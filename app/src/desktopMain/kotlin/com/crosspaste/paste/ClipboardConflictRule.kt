@@ -24,14 +24,14 @@ data class ClipboardMetadata(
 /**
  * Outbound sync policy for a clipboard item captured on this device.
  *
- * Ties together the two persistence/routing flags that must always agree:
- * real-time sync targets ([PasteSourceContext.targetAppInstanceIds]) and the
- * persisted `remote` flag ([PasteSourceContext.remote]), which suppresses both
- * live sync tasks and history-pull export (`AND remote = 0`).
+ * Ties together [PasteSourceContext.targetAppInstanceIds] and
+ * [PasteSourceContext.remote] so platform pasteboard services never assemble
+ * them ad hoc. Like [SkipPlatforms] (Universal Clipboard / Xcode sync), these
+ * policies govern live outbound sync and do not alter core history-pull SQL.
  */
 sealed interface ClipboardSyncPolicy {
 
-    /** Normal local copy: push live to all paired peers and export via history pull. */
+    /** Normal local copy: push live to all paired peers. */
     data object SyncAll : ClipboardSyncPolicy
 
     /**
@@ -46,9 +46,9 @@ sealed interface ClipboardSyncPolicy {
 
     /**
      * Content received over an OS-agnostic external sync channel (e.g. RustDesk
-     * or other remote-desktop / KVM tools): keep in local history only — never
-     * push live and persist `remote = true` so history pull never exports it
-     * back to any peer.
+     * or other remote-desktop / KVM tools): keep in local history and suppress
+     * live outbound sync (`remote = true`, empty sync target set) so it cannot
+     * echo back through the external channel.
      */
     data object LocalOnly : ClipboardSyncPolicy
 
