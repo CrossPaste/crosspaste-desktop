@@ -33,6 +33,7 @@ import com.crosspaste.utils.StripedMutex
 import com.crosspaste.utils.buildUrl
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.util.collections.ConcurrentMap
+import io.ktor.util.collections.ConcurrentSet
 import kotlin.coroutines.cancellation.CancellationException
 
 class SyncResolver(
@@ -74,6 +75,12 @@ class SyncResolver(
     // WS reconnects re-advertise once. Any non-success drops the entry too, and
     // MarkExit/RemoveDevice clear it on departure.
     private val lastHeartbeatAdvertised: MutableMap<String, HeartbeatAdvertiseKey> = ConcurrentMap()
+
+    // Peers whose heartbeat SyncInfo advertisement was deferred because the local inbound
+    // server had not bound a listening port yet (port <= 0). Tracked so verifyConnection()
+    // still flushes one authenticated POST once a port becomes ready, even if an outbound
+    // WebSocket upgraded after the fallback GET heartbeat and now short-circuits HTTP checks.
+    private val pendingHeartbeatAdvertise: MutableSet<String> = ConcurrentSet()
 
     private fun SyncEvent.appInstanceId(): String =
         when (this) {
@@ -163,11 +170,13 @@ class SyncResolver(
                         // so the entry can't linger after a graceful exit (a reconnect starts
                         // with an empty marker and re-advertises, which is what we want).
                         lastHeartbeatAdvertised.remove(syncRuntimeInfo.appInstanceId)
+                        pendingHeartbeatAdvertise.remove(syncRuntimeInfo.appInstanceId)
                     }
 
                     is SyncEvent.RemoveDevice -> {
                         syncDeviceManager.removeDevice(syncRuntimeInfo)
                         lastHeartbeatAdvertised.remove(syncRuntimeInfo.appInstanceId)
+                        pendingHeartbeatAdvertise.remove(syncRuntimeInfo.appInstanceId)
                     }
                 }
             } else {
@@ -449,6 +458,11 @@ class SyncResolver(
             if (!wsSessionManager.supportsHeartbeatAck(appInstanceId) ||
                 wsSessionManager.probe(appInstanceId)
             ) {
+                if (appInstanceId in pendingHeartbeatAdvertise) {
+                    connectHostAddress?.let { host ->
+                        flushPendingHeartbeatAdvertise(host, port, appInstanceId)
+                    }
+                }
                 logger.debug { "WebSocket active for $appInstanceId, skipping HTTP heartbeat" }
                 return connectState
             }
@@ -605,7 +619,16 @@ class SyncResolver(
         val advertiseKey = buildHeartbeatAdvertiseKey(host, currentInterfaces, advertiseHostInfo)
         val advertiseSyncInfo =
             if (hasLocalInterface && lastHeartbeatAdvertised[targetAppInstanceId] != advertiseKey) {
-                syncInfoFactory.createSyncInfo(advertiseHostInfo)
+                // Non-blocking: if the local inbound server is not yet listening (e.g.
+                // during mobile foreground resume or after a bind failure), fall back to a
+                // plain GET heartbeat without stalling on portFlow while holding deviceMutex.
+                // Record the deferred target so a subsequent verifyConnection() pass flushes
+                // it once a listening port becomes available, even if WebSocket upgrades first.
+                syncInfoFactory.createSyncInfoIfReady(advertiseHostInfo).also { ready ->
+                    if (ready == null) {
+                        pendingHeartbeatAdvertise.add(targetAppInstanceId)
+                    }
+                }
             } else {
                 null
             }
@@ -620,7 +643,10 @@ class SyncResolver(
 
         if (result is SuccessResult) {
             // Mark delivered only on success, so a failed heartbeat re-advertises next time.
-            advertiseSyncInfo?.let { lastHeartbeatAdvertised[targetAppInstanceId] = advertiseKey }
+            advertiseSyncInfo?.let {
+                lastHeartbeatAdvertised[targetAppInstanceId] = advertiseKey
+                pendingHeartbeatAdvertise.remove(targetAppInstanceId)
+            }
         } else {
             // Forget on any failure so the next successful heartbeat (e.g. after a reconnect)
             // re-advertises our address to the peer.
@@ -874,6 +900,33 @@ class SyncResolver(
                 },
         )
 
+    private suspend fun flushPendingHeartbeatAdvertise(
+        host: String,
+        port: Int,
+        targetAppInstanceId: String,
+    ) {
+        val currentInterfaces = networkInterfaceService.getCurrentUseNetworkInterfaces()
+        if (currentInterfaces.isEmpty()) return
+        val advertiseHostInfo = subnetMatchedHostInfo(host, currentInterfaces)
+        val advertiseKey = buildHeartbeatAdvertiseKey(host, currentInterfaces, advertiseHostInfo)
+        if (lastHeartbeatAdvertised[targetAppInstanceId] == advertiseKey) {
+            pendingHeartbeatAdvertise.remove(targetAppInstanceId)
+            return
+        }
+        val advertiseSyncInfo = syncInfoFactory.createSyncInfoIfReady(advertiseHostInfo) ?: return
+        val result =
+            syncClientApi.heartbeat(
+                syncInfo = advertiseSyncInfo,
+                targetAppInstanceId = targetAppInstanceId,
+            ) {
+                buildUrl(HostAndPort(host, port))
+            }
+        if (result is SuccessResult) {
+            lastHeartbeatAdvertised[targetAppInstanceId] = advertiseKey
+            pendingHeartbeatAdvertise.remove(targetAppInstanceId)
+        }
+    }
+
     /**
      * Heartbeat that always carries our subnet-matched address — used by the trust handshakes,
      * where the peer must receive our [SyncInfo] to finish pairing. Records what we advertised
@@ -897,6 +950,7 @@ class SyncResolver(
         if (result is SuccessResult) {
             lastHeartbeatAdvertised[appInstanceId] =
                 buildHeartbeatAdvertiseKey(host, currentInterfaces, advertiseHostInfo)
+            pendingHeartbeatAdvertise.remove(appInstanceId)
         }
     }
 }
