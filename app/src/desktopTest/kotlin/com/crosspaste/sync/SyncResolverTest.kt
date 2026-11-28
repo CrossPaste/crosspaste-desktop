@@ -822,6 +822,141 @@ class SyncResolverTest {
         }
 
     @Test
+    fun verifyConnection_wsUpgradesBeforePortReady_flushesDeferredAdvertiseOncePortReady() =
+        runTest {
+            // Reproduces mobile foreground resume: GET heartbeat succeeds while local server
+            // port is still 0, triggering outbound WS upgrade to desktop. Once WS is healthy,
+            // subsequent Resolve passes must avoid redundant GETs while port stays 0, flush
+            // one authenticated POST once port becomes ready, and then stay quiet on WS.
+            val deps = TestDeps()
+            every { deps.localPlatform.isDesktop() } returns false
+            val portFlow = MutableStateFlow(0)
+            val resolver = deps.createResolver(syncInfoFactoryOverride = createRealSyncInfoFactory(deps, portFlow))
+            val syncRuntimeInfo =
+                createConnectedSyncRuntimeInfo(
+                    appInstanceId = "desktop-peer",
+                    hostAddress = "100.64.0.9",
+                ).copy(
+                    platform =
+                        Platform(
+                            name = Platform.MACOS,
+                            arch = "arm64",
+                            bitMode = 64,
+                            version = "15.0",
+                        ),
+                )
+
+            deps.stubDbRead(syncRuntimeInfo)
+            every { deps.networkInterfaceService.getCurrentUseNetworkInterfaces() } returns
+                listOf(NetworkInterfaceInfo("en0", 24, "192.168.1.2"))
+
+            var wsConnected = false
+            every { deps.wsSessionManager.isConnected(syncRuntimeInfo.appInstanceId) } answers { wsConnected }
+            every { deps.wsSessionManager.supportsHeartbeatAck(syncRuntimeInfo.appInstanceId) } returns true
+            coEvery { deps.wsSessionManager.probe(syncRuntimeInfo.appInstanceId) } returns true
+
+            val advertised = mutableListOf<SyncInfo?>()
+            coEvery {
+                deps.syncClientApi.heartbeat(captureNullable(advertised), any(), any())
+            } returns SuccessResult(VersionRelation.EQUAL_TO)
+
+            // Pass 1: port == 0, WS disconnected -> fallback GET + WS upgrade attempt.
+            resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+            coVerify(exactly = 1) {
+                deps.wsClientConnector.connectAsync("100.64.0.9", syncRuntimeInfo.port, syncRuntimeInfo.appInstanceId)
+            }
+
+            // WS is now healthy while local port is still 0 -> must not send redundant GET.
+            wsConnected = true
+            resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+            assertEquals(1, advertised.size, "healthy WS must not send extra GET while port is still 0")
+
+            // Local server finishes binding -> next Resolve flushes one authenticated POST.
+            portFlow.value = 13129
+            resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+            // Steady state after flush -> stays quiet on healthy WS.
+            resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+
+            assertEquals(2, advertised.size)
+            assertNull(advertised[0], "initial pass with port == 0 must send plain GET")
+            val flushed = assertNotNull(advertised[1], "deferred advertisement must flush once port is ready")
+            assertEquals(13129, flushed.endpointInfo.port)
+            assertEquals(emptyList(), flushed.endpointInfo.hostInfoList)
+        }
+
+    @Test
+    fun authenticate_wsUpgradesBeforePortReady_retriesDeferredAdvertiseOnTransientFailure() =
+        runTest {
+            // Reproduces reconnect from DISCONNECTED via authenticate(): fallback GET succeeds
+            // and upgrades WS while port == 0. After port binds, a transient POST failure must
+            // keep the peer CONNECTED over healthy WS and retry on the next Resolve until success.
+            val deps = TestDeps()
+            every { deps.localPlatform.isDesktop() } returns false
+            val portFlow = MutableStateFlow(0)
+            val resolver = deps.createResolver(syncInfoFactoryOverride = createRealSyncInfoFactory(deps, portFlow))
+            val disconnected =
+                createSyncRuntimeInfo(
+                    appInstanceId = "desktop-peer",
+                    connectState = SyncState.DISCONNECTED,
+                    hostInfoList = listOf(HostInfo(32, "100.64.0.9")),
+                ).copy(
+                    platform =
+                        Platform(
+                            name = Platform.MACOS,
+                            arch = "arm64",
+                            bitMode = 64,
+                            version = "15.0",
+                        ),
+                )
+            val connected =
+                disconnected.copy(
+                    connectState = SyncState.CONNECTED,
+                    connectHostAddress = "100.64.0.9",
+                    connectNetworkPrefixLength = 32,
+                )
+
+            deps.stubDbRead(disconnected)
+            coEvery { deps.telnetHelper.switchHost(any(), any(), any(), any()) } returns
+                Pair(HostInfo(32, "100.64.0.9"), TelnetResult(VersionRelation.EQUAL_TO, disconnected.appInstanceId))
+            coEvery { deps.secureStore.existCryptPublicKey(disconnected.appInstanceId) } returns true
+            every { deps.networkInterfaceService.getCurrentUseNetworkInterfaces() } returns
+                listOf(NetworkInterfaceInfo("en0", 24, "192.168.1.2"))
+
+            var wsConnected = false
+            every { deps.wsSessionManager.isConnected(disconnected.appInstanceId) } answers { wsConnected }
+            every { deps.wsSessionManager.supportsHeartbeatAck(disconnected.appInstanceId) } returns true
+            coEvery { deps.wsSessionManager.probe(disconnected.appInstanceId) } returns true
+
+            val advertised = mutableListOf<SyncInfo?>()
+            coEvery {
+                deps.syncClientApi.heartbeat(captureNullable(advertised), any(), any())
+            } returnsMany
+                listOf(
+                    SuccessResult(VersionRelation.EQUAL_TO),
+                    ConnectionRefused,
+                    SuccessResult(VersionRelation.EQUAL_TO),
+                )
+
+            // Pass 1: DISCONNECTED -> authenticate() with port == 0 sends GET and upgrades WS.
+            resolver.emitEvent(SyncEvent.Resolve(disconnected, createTestCallback()))
+            wsConnected = true
+            deps.stubDbRead(connected)
+            portFlow.value = 13129
+
+            // Pass 2: flush POST transiently fails -> healthy WS stays intact, pending flag kept.
+            resolver.emitEvent(SyncEvent.Resolve(connected, createTestCallback()))
+            // Pass 3: ForceResolve retries POST and succeeds.
+            resolver.emitEvent(SyncEvent.ForceResolve(connected, createTestCallback()))
+            // Pass 4: steady state stays quiet.
+            resolver.emitEvent(SyncEvent.Resolve(connected, createTestCallback()))
+
+            assertEquals(3, advertised.size)
+            assertNull(advertised[0], "initial authenticate() pass with port == 0 must send GET")
+            assertEquals(13129, assertNotNull(advertised[1]).endpointInfo.port)
+            assertEquals(13129, assertNotNull(advertised[2]).endpointInfo.port)
+        }
+
+    @Test
     fun verifyConnection_noLocalInterface_advertisesNothing() =
         runTest {
             val deps = TestDeps()
