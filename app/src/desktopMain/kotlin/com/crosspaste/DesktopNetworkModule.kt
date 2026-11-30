@@ -71,7 +71,6 @@ import com.crosspaste.sync.MarketingNearbyDeviceManager
 import com.crosspaste.sync.MarketingSyncManager
 import com.crosspaste.sync.NearbyDeviceManager
 import com.crosspaste.sync.PendingExchangeLedger
-import com.crosspaste.sync.PendingKeyExchangeStore
 import com.crosspaste.sync.PushSessionManager
 import com.crosspaste.sync.SharePushOrchestrator
 import com.crosspaste.sync.SyncDeviceManager
@@ -98,9 +97,7 @@ fun desktopNetworkModule(
         single<CliEndpointFile> { CliEndpointFile(get(), devCliEndpointPointerPath(get())) }
         single<CliPairingService> {
             CliPairingService(
-                appTokenApi = get(),
                 nearbyDeviceManager = get(),
-                pendingKeyExchangeStore = get(),
                 pairingCapabilityFlag = get(),
                 pairingV3UiController = get(),
                 pasteBonjourService = get(),
@@ -199,7 +196,6 @@ fun desktopNetworkModule(
                 networkInterfaceService = get(),
                 pairingProtocolV3Service = get(),
                 pairingVersionCoordinator = get(),
-                pendingKeyExchangeStore = get(),
                 pasteboardService = get(),
                 pasteDao = get(),
                 pasteReleaseService = get(),
@@ -303,7 +299,6 @@ fun desktopNetworkModule(
             }
         }
         single<PendingExchangeLedger> { PendingExchangeLedger() }
-        single<PendingKeyExchangeStore> { PendingKeyExchangeStore() }
         single<PushSessionManager> {
             PushSessionManager(
                 pasteDao = get(),

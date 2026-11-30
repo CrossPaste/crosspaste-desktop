@@ -952,22 +952,22 @@ class PairingV3IntegrationTest {
     // ---- Downgrade guard ----
 
     @Test
-    fun testV2ExchangeAndConfirmRemainCompatibleWithoutV3Session() =
+    fun testV2ExchangeAndConfirmAreRefused() =
         runBlocking {
             val a = createInstance("legacy-a")
             val b = createInstance("legacy-b")
             a.start()
             b.start()
 
-            assertIs<SuccessResult>(b.syncClientApi.exchangeKeys(a.appInstanceId, 2000L, urlFor(a)))
-            assertIs<SuccessResult>(
+            assertIs<FailureResult>(b.syncClientApi.exchangeKeys(a.appInstanceId, 2000L, urlFor(a)))
+            assertIs<FailureResult>(
                 b.syncClientApi.trustV2Confirm(a.appInstanceId, "localhost", urlFor(a)),
             )
-            assertTrue(a.secureIO.existCryptPublicKey(b.appInstanceId))
+            assertTrue(!a.secureIO.existCryptPublicKey(b.appInstanceId))
         }
 
     @Test
-    fun testDowngradeGuardRejectsV2TrustDuringActiveV3Session() =
+    fun testDowngradeGuardRejectsQrTrustDuringActiveV3Session() =
         runBlocking {
             val a = createInstance("guard-a")
             val b = createInstance("guard-b")
@@ -977,43 +977,12 @@ class PairingV3IntegrationTest {
 
             startPairing(b, a)
 
-            val v2Trust = b.syncClientApi.trust(a.appInstanceId, "localhost", a.getToken(), urlFor(a))
-            assertIs<FailureResult>(v2Trust)
+            val qrTrust = b.syncClientApi.trust(a.appInstanceId, "localhost", a.getToken(), urlFor(a))
+            assertIs<FailureResult>(qrTrust)
             assertEquals(
                 PairingV3ErrorCode.PAIRING_VERSION_UNSUPPORTED,
-                pairingV3ErrorCodeOf(v2Trust.exception.getErrorCode().code),
+                pairingV3ErrorCodeOf(qrTrust.exception.getErrorCode().code),
             )
-        }
-
-    @Test
-    fun testDowngradeGuardRejectsV2ExchangeAndConfirmDuringActiveV3Session() =
-        runBlocking {
-            val a = createInstance("guard2-a")
-            val b = createInstance("guard2-b")
-            a.start()
-            b.start()
-            a.pairingAcceptanceWindow.open(WindowOpenSource.LOCAL)
-
-            // The v2 exchange completes BEFORE any v3 session exists
-            val exchange = b.syncClientApi.exchangeKeys(a.appInstanceId, 3000L, urlFor(a))
-            assertIs<SuccessResult>(exchange)
-
-            startPairing(b, a)
-
-            // With a v3 session in flight, both remaining v2 legs are refused
-            val v2Exchange = b.syncClientApi.exchangeKeys(a.appInstanceId, 4000L, urlFor(a))
-            assertIs<FailureResult>(v2Exchange)
-            assertEquals(
-                PairingV3ErrorCode.PAIRING_VERSION_UNSUPPORTED,
-                pairingV3ErrorCodeOf(v2Exchange.exception.getErrorCode().code),
-            )
-            val v2Confirm = b.syncClientApi.trustV2Confirm(a.appInstanceId, "localhost", urlFor(a))
-            assertIs<FailureResult>(v2Confirm)
-            assertEquals(
-                PairingV3ErrorCode.PAIRING_VERSION_UNSUPPORTED,
-                pairingV3ErrorCodeOf(v2Confirm.exception.getErrorCode().code),
-            )
-            assertTrue(!a.secureIO.existCryptPublicKey(b.appInstanceId))
         }
 
     @Test
@@ -1027,11 +996,11 @@ class PairingV3IntegrationTest {
 
             startPairing(b, a)
 
-            val reverseV2Exchange = a.syncClientApi.exchangeKeys(b.appInstanceId, 5000L, urlFor(b))
-            assertIs<FailureResult>(reverseV2Exchange)
+            val reverseQrTrust = a.syncClientApi.trust(b.appInstanceId, "localhost", b.getToken(), urlFor(b))
+            assertIs<FailureResult>(reverseQrTrust)
             assertEquals(
                 PairingV3ErrorCode.PAIRING_VERSION_UNSUPPORTED,
-                pairingV3ErrorCodeOf(reverseV2Exchange.exception.getErrorCode().code),
+                pairingV3ErrorCodeOf(reverseQrTrust.exception.getErrorCode().code),
             )
             assertTrue(!b.secureIO.existCryptPublicKey(a.appInstanceId))
         }

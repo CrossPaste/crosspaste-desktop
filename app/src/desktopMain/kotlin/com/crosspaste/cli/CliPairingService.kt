@@ -1,6 +1,5 @@
 package com.crosspaste.cli
 
-import com.crosspaste.app.AppTokenApi
 import com.crosspaste.db.sync.SyncRuntimeInfo
 import com.crosspaste.db.sync.SyncState
 import com.crosspaste.dto.sync.SyncInfo
@@ -11,7 +10,6 @@ import com.crosspaste.pairing.v3.PakeRole
 import com.crosspaste.sync.NearbyDeviceManager
 import com.crosspaste.sync.PairingCredentialRefreshResult
 import com.crosspaste.sync.PairingCredentialType
-import com.crosspaste.sync.PendingKeyExchangeStore
 import com.crosspaste.sync.SasCode
 import com.crosspaste.sync.SyncManager
 import com.crosspaste.sync.V3Pin
@@ -55,9 +53,7 @@ import kotlin.time.Duration.Companion.seconds
  * Pairing codes are never logged.
  */
 class CliPairingService(
-    private val appTokenApi: AppTokenApi,
     private val nearbyDeviceManager: NearbyDeviceManager,
-    private val pendingKeyExchangeStore: PendingKeyExchangeStore,
     private val pairingCapabilityFlag: PairingCapabilityFlag,
     private val pairingV3UiController: PairingV3UiController,
     private val pasteBonjourService: PasteBonjourService,
@@ -146,29 +142,10 @@ class CliPairingService(
     }
 
     /**
-     * Acceptor-side snapshot of the pending pairing codes. Each code comes
-     * from the requester's OWN stored key exchange ([PendingKeyExchangeStore]),
-     * never from the single-slot display token: under concurrent pairings the
-     * global token holds only the latest exchange's SAS, and pairing it with
-     * the full verifier list would caption one requester's name with another
-     * requester's code. Verifiers without a live exchange (legacy QR peers,
-     * expired exchanges) are excluded — their code is not a per-peer SAS.
-     * Read-only, and the codes are never logged.
+     * Acceptor-side snapshot of active v3 pairing PINs. Read-only, and the
+     * codes are never logged.
      */
-    fun pairingToken(): CliPairTokenDto =
-        CliPairTokenDto(
-            requests =
-                appTokenApi.pendingVerifiers.value.mapNotNull { appInstanceId ->
-                    pendingKeyExchangeStore.get(appInstanceId)?.let { exchange ->
-                        CliPairRequestDto(
-                            appInstanceId = appInstanceId,
-                            deviceName = resolveDeviceName(appInstanceId),
-                            token = exchange.sas.toString().padStart(6, '0'),
-                            credentialType = CliPairCredential.V2_SAS,
-                        )
-                    }
-                } + v3AcceptorRequests(),
-        )
+    fun pairingToken(): CliPairTokenDto = CliPairTokenDto(requests = v3AcceptorRequests())
 
     /**
      * Active v3 acceptor sessions currently showing a PIN — the same predicate

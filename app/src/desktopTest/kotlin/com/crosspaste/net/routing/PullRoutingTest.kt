@@ -1,12 +1,38 @@
 package com.crosspaste.net.routing
 
 import com.crosspaste.app.AppControl
+import com.crosspaste.app.AppInfo
 import com.crosspaste.config.TestAppConfig
+import com.crosspaste.config.TestConfigManager
+import com.crosspaste.dto.pull.PullFileRequest
+import com.crosspaste.exception.StandardErrorCode
+import com.crosspaste.net.clientapi.FailResponse
 import com.crosspaste.paste.PasteCollection
 import com.crosspaste.paste.PasteData
+import com.crosspaste.paste.PasteState
 import com.crosspaste.paste.PasteType
 import com.crosspaste.paste.item.CreatePasteItemHelper.createFilesPasteItem
+import com.crosspaste.sync.PullTestStore
+import com.crosspaste.sync.SyncHandler
+import com.crosspaste.sync.SyncTestFixtures
+import com.crosspaste.sync.pullTestPaste
+import com.crosspaste.utils.HEADER_APP_INSTANCE_ID
+import com.crosspaste.utils.HEADER_TARGET_APP_INSTANCE_ID
 import com.crosspaste.utils.getJsonUtils
+import io.ktor.client.request.get
+import io.ktor.client.request.header
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
+import io.ktor.serialization.kotlinx.json.json
+import io.ktor.server.application.install
+import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.server.routing.routing
+import io.ktor.server.testing.testApplication
+import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.serialization.builtins.ListSerializer
@@ -83,6 +109,87 @@ class PullRoutingTest {
 
         assertEquals(listOf("text", "small"), allowed.map { it.source })
     }
+
+    @Test
+    fun `pull routes reject unencrypted requests when enableEncryptSync is enabled`() =
+        testApplication {
+            val store = PullTestStore()
+            store.dao.createPasteData(pullTestPaste(1L, 1L), PasteState.LOADED)
+            val handler = mockk<SyncHandler>()
+            every { handler.currentSyncRuntimeInfo } returns
+                SyncTestFixtures.createSyncRuntimeInfo(appInstanceId = "caller").copy(allowSend = true)
+            val sync = mockk<SyncRoutingApi>()
+            every { sync.getSyncHandler("caller") } returns handler
+            val control = mockk<AppControl>()
+            every { control.isFileSizeSyncEnabled(any()) } returns true
+            val cacheManager = mockk<com.crosspaste.paste.CacheManager>()
+            coEvery { cacheManager.getFilesIndex(any()) } returns null
+
+            application {
+                install(ContentNegotiation) { json(json) }
+                routing {
+                    pullRouting(
+                        control,
+                        AppInfo("peer", "1", "1", "test"),
+                        cacheManager,
+                        TestConfigManager(TestAppConfig(enableEncryptSync = true)),
+                        store.dao,
+                        sync,
+                        mockk(),
+                    )
+                }
+            }
+
+            fun assertDecryptFail(
+                status: HttpStatusCode,
+                body: String,
+            ) {
+                assertEquals(HttpStatusCode.BadRequest, status)
+                assertEquals(
+                    StandardErrorCode.DECRYPT_FAIL.toErrorCode().code,
+                    json.decodeFromString<FailResponse>(body).errorCode,
+                )
+            }
+
+            val batchUnencrypted =
+                client.get("/pull/pasteBatch") {
+                    header(HEADER_APP_INSTANCE_ID, "caller")
+                    header(HEADER_TARGET_APP_INSTANCE_ID, "peer")
+                }
+            assertDecryptFail(batchUnencrypted.status, batchUnencrypted.bodyAsText())
+
+            val batchByIdUnencrypted =
+                client.get("/pull/pasteBatchById?afterId=0") {
+                    header(HEADER_APP_INSTANCE_ID, "caller")
+                    header(HEADER_TARGET_APP_INSTANCE_ID, "peer")
+                }
+            assertDecryptFail(batchByIdUnencrypted.status, batchByIdUnencrypted.bodyAsText())
+
+            val latestUnencrypted =
+                client.get("/pull/paste") {
+                    header(HEADER_APP_INSTANCE_ID, "caller")
+                    header(HEADER_TARGET_APP_INSTANCE_ID, "peer")
+                }
+            assertDecryptFail(latestUnencrypted.status, latestUnencrypted.bodyAsText())
+
+            val fileUnencrypted =
+                client.post("/pull/file") {
+                    header(HEADER_APP_INSTANCE_ID, "caller")
+                    header(HEADER_TARGET_APP_INSTANCE_ID, "peer")
+                    contentType(ContentType.Application.Json)
+                    setBody(json.encodeToString(PullFileRequest.serializer(), PullFileRequest(id = 1L, chunkIndex = 0)))
+                }
+            assertDecryptFail(fileUnencrypted.status, fileUnencrypted.bodyAsText())
+
+            val batchEncrypted =
+                client.get("/pull/pasteBatch") {
+                    header(HEADER_APP_INSTANCE_ID, "caller")
+                    header(HEADER_TARGET_APP_INSTANCE_ID, "peer")
+                    header("secure", "1")
+                }
+            assertEquals(HttpStatusCode.OK, batchEncrypted.status)
+            assertEquals(1, json.decodeFromString(pasteDataListSerializer, batchEncrypted.bodyAsText()).size)
+        }
 
     private fun filePasteData(
         source: String,

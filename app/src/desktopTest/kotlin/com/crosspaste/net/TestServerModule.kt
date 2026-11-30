@@ -10,13 +10,13 @@ import com.crosspaste.net.routing.SyncRoutingApi
 import com.crosspaste.net.routing.pairingV3Routing
 import com.crosspaste.net.routing.syncRouting
 import com.crosspaste.pairing.v3.PairingProtocolV3Service
+import com.crosspaste.pairing.v3.PairingRateLimiter
 import com.crosspaste.pairing.v3.PairingVersionCoordinator
 import com.crosspaste.pairing.v3.WindowOpenSource
 import com.crosspaste.secure.SecureKeyPairSerializer
 import com.crosspaste.secure.SecureStore
 import com.crosspaste.sync.MarketingNearbyDeviceManager
 import com.crosspaste.sync.NearbyDeviceManager
-import com.crosspaste.sync.PendingKeyExchangeStore
 import com.crosspaste.utils.getJsonUtils
 import io.ktor.serialization.kotlinx.json.*
 import io.ktor.server.application.*
@@ -30,7 +30,6 @@ class TestServerModule(
     private val exceptionHandler: ExceptionHandler,
     private val nearbyDeviceManager: NearbyDeviceManager = MarketingNearbyDeviceManager(),
     private val networkInterfaceService: NetworkInterfaceService,
-    private val pendingKeyExchangeStore: PendingKeyExchangeStore,
     private val secureKeyPairSerializer: SecureKeyPairSerializer,
     private val secureStore: SecureStore,
     private val serverEncryptPluginFactory: ServerEncryptPluginFactory,
@@ -40,6 +39,7 @@ class TestServerModule(
     private val syncRoutingApi: SyncRoutingApi,
     private val pairingProtocolV3Service: PairingProtocolV3Service? = null,
     private val pairingVersionCoordinator: PairingVersionCoordinator = PairingVersionCoordinator(),
+    private val qrTrustRateLimiter: PairingRateLimiter = PairingRateLimiter(),
 ) : ServerModule {
     override fun installModules(): Application.() -> Unit =
         {
@@ -56,33 +56,23 @@ class TestServerModule(
                     exceptionHandler,
                     nearbyDeviceManager,
                     networkInterfaceService,
-                    pendingKeyExchangeStore,
                     secureKeyPairSerializer,
                     secureStore,
                     syncApi,
                     syncInfoFactory,
                     syncRoutingApi,
                     { _, _, _, _ -> },
-                    { appInstanceId ->
-                        if (pendingKeyExchangeStore.remove(appInstanceId)) {
-                            appTokenApi.releaseVerifier(appInstanceId)
-                        }
-                    },
                     pairingVersionCoordinator,
                     { appInstanceId ->
                         pairingProtocolV3Service?.hasActiveSession(appInstanceId) ?: false
                     },
                     { pairingProtocolV3Service?.acceptanceWindow?.open(WindowOpenSource.REMOTE) ?: true },
+                    qrTrustRateLimiter = qrTrustRateLimiter,
                 )
                 pairingProtocolV3Service?.let { service ->
                     pairingV3Routing(
                         service,
                         pairingVersionCoordinator,
-                        { appInstanceId ->
-                            if (pendingKeyExchangeStore.remove(appInstanceId)) {
-                                appTokenApi.releaseVerifier(appInstanceId)
-                            }
-                        },
                     ) { _, _, _, _ -> }
                 }
             }
