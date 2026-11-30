@@ -1,6 +1,8 @@
 package com.crosspaste.net
 
 import com.crosspaste.db.sync.HostInfo
+import com.crosspaste.dto.secure.PairingRequest
+import com.crosspaste.dto.secure.TrustRequest
 import com.crosspaste.dto.sync.AuthenticatedControlRequest
 import com.crosspaste.dto.sync.ControlChallenge
 import com.crosspaste.dto.sync.ControlOperation
@@ -10,8 +12,11 @@ import com.crosspaste.exception.StandardErrorCode
 import com.crosspaste.net.clientapi.ClientApiResult
 import com.crosspaste.net.clientapi.FailureResult
 import com.crosspaste.net.clientapi.SuccessResult
+import com.crosspaste.pairing.v3.PairingRateLimiter
 import com.crosspaste.sync.SyncHandler
 import com.crosspaste.test.IntegrationTest
+import com.crosspaste.utils.CryptographyUtils
+import com.crosspaste.utils.DateUtils
 import com.crosspaste.utils.HostAndPort
 import com.crosspaste.utils.buildUrl
 import io.ktor.client.call.body
@@ -39,7 +44,10 @@ class SyncIntegrationTest {
 
     private val instances = mutableListOf<TestInstance>()
 
-    private fun createInstance(id: String): TestInstance = TestInstance(id).also { instances.add(it) }
+    private fun createInstance(
+        id: String,
+        qrTrustRateLimiter: PairingRateLimiter = PairingRateLimiter(),
+    ): TestInstance = TestInstance(id, qrTrustRateLimiter = qrTrustRateLimiter).also { instances.add(it) }
 
     @AfterTest
     fun tearDown() {
@@ -314,19 +322,16 @@ class SyncIntegrationTest {
             a.start()
             b.start()
 
-            // Production path: the initiator opens the session via GET /sync/showToken.
-            assertTrue(b.syncClientApi.showToken(urlFor(a)) is SuccessResult)
-            withTimeout(5.seconds) { a.appTokenApi.refresh.first { it } }
-            val staleToken = a.getToken()
-            a.appTokenApi.releaseVerifier(b.appInfo.appInstanceId)
+            // Production path: the local Pairing Code / QR view opens and closes the session.
+            val staleToken = a.openPairingSession()
+            a.appTokenApi.stopRefresh(hideToken = false)
             withTimeout(5.seconds) { a.appTokenApi.refresh.first { !it } }
 
             val stale = b.syncClientApi.trust(a.appInfo.appInstanceId, "localhost", staleToken, urlFor(a))
             assertTokenInvalid(stale)
 
-            assertTrue(b.syncClientApi.showToken(urlFor(a)) is SuccessResult)
-            withTimeout(5.seconds) { a.appTokenApi.refresh.first { it } }
-            val fresh = b.syncClientApi.trust(a.appInfo.appInstanceId, "localhost", a.getToken(), urlFor(a))
+            val freshToken = a.openPairingSession()
+            val fresh = b.syncClientApi.trust(a.appInfo.appInstanceId, "localhost", freshToken, urlFor(a))
             assertTrue(fresh is SuccessResult)
         }
 
@@ -551,17 +556,103 @@ class SyncIntegrationTest {
             assertTrue(a.syncRoutingApi.innerSyncHandlers.containsKey(b.appInfo.appInstanceId))
         }
 
-    // ---- Test 12: Show token ----
+    // ---- Test 12: Remote showToken and v2 trust routes are removed ----
 
     @Test
-    fun testShowToken() =
+    fun testShowTokenRouteIsRemoved() =
         runBlocking {
             val a = createInstance("device-a")
             val b = createInstance("device-b")
             a.start()
 
-            val result = b.syncClientApi.showToken(urlFor(a))
+            val response =
+                b.pasteClient.get(
+                    urlBuilder = {
+                        urlFor(a)(this)
+                        buildUrl("sync", "showToken")
+                    },
+                )
 
-            assertTrue(result is SuccessResult)
+            assertEquals(HttpStatusCode.NotFound, response.status)
+            assertFalse(b.syncClientApi.showToken(urlFor(a)) is SuccessResult)
+            assertFalse(a.appTokenApi.refresh.value)
+        }
+
+    @Test
+    fun testV2TrustRoutesAreRemoved() =
+        runBlocking {
+            val a = createInstance("v2-victim")
+            val b = createInstance("v2-attacker")
+            a.start()
+            b.start()
+
+            assertIs<FailureResult>(b.syncClientApi.exchangeKeys(a.appInfo.appInstanceId, 1000L, urlFor(a)))
+            assertIs<FailureResult>(b.syncClientApi.trustV2Confirm(a.appInfo.appInstanceId, "localhost", urlFor(a)))
+            assertIs<FailureResult>(b.syncClientApi.trustV2Cancel(1000L, urlFor(a)))
+            assertFalse(a.secureIO.existCryptPublicKey(b.appInfo.appInstanceId))
+        }
+
+    // ---- Test 13: QR /sync/trust rate limiting & key validation ----
+
+    @Test
+    fun testQrTrustIsRateLimitedBySourceIpAndGlobalQuota() =
+        runBlocking {
+            val a = createInstance("rate-a", qrTrustRateLimiter = PairingRateLimiter(maxPerKey = 2, maxGlobal = 10))
+            val b = createInstance("rate-b")
+            val c = createInstance("rate-c")
+            a.start()
+            b.start()
+            c.start()
+
+            val token = a.openPairingSession()
+            val wrongToken = (token + 1) % 1_000_000
+
+            assertTokenInvalid(b.syncClientApi.trust(a.appInfo.appInstanceId, "localhost", wrongToken, urlFor(a)))
+            assertTokenInvalid(b.syncClientApi.trust(a.appInfo.appInstanceId, "localhost", wrongToken, urlFor(a)))
+
+            // Rotating appInstanceId from the same IP must still hit the IP limit.
+            val rateLimited = c.syncClientApi.trust(a.appInfo.appInstanceId, "localhost", token, urlFor(a))
+            assertIs<FailureResult>(rateLimited)
+            assertEquals(
+                StandardErrorCode.PAIRING_RATE_LIMITED.toErrorCode(),
+                rateLimited.exception.getErrorCode(),
+            )
+            assertFalse(a.secureIO.existCryptPublicKey(c.appInfo.appInstanceId))
+        }
+
+    @Test
+    fun testQrTrustRejectsInvalidCryptPublicKey() =
+        runBlocking {
+            val a = createInstance("key-a")
+            val b = createInstance("key-b")
+            a.start()
+            b.start()
+
+            val token = a.openPairingSession()
+            val signPublicKey = b.secureKeyPair.getSignPublicKeyBytes(TestInstance.secureKeyPairSerializer)
+            val pairingRequest =
+                PairingRequest(
+                    signPublicKey = signPublicKey,
+                    cryptPublicKey = byteArrayOf(1, 2, 3, 4),
+                    token = token,
+                    timestamp = DateUtils.nowEpochMilliseconds(),
+                )
+            val signature =
+                CryptographyUtils.signPairingRequest(
+                    b.secureKeyPair.signKeyPair.privateKey,
+                    pairingRequest,
+                )
+            val response =
+                b.pasteClient.post(
+                    TrustRequest(pairingRequest = pairingRequest, signature = signature),
+                    typeInfo<TrustRequest>(),
+                    urlBuilder = {
+                        urlFor(a)(this)
+                        buildUrl("sync", "trust")
+                    },
+                )
+
+            assertTrue(response.status.value >= 400)
+            assertFalse(a.secureIO.existCryptPublicKey(b.appInfo.appInstanceId))
         }
 }

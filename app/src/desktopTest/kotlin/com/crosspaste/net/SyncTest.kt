@@ -28,7 +28,6 @@ import com.crosspaste.platform.Platform
 import com.crosspaste.secure.GeneralSecureStore
 import com.crosspaste.secure.SecureKeyPairSerializer
 import com.crosspaste.secure.SecureStore
-import com.crosspaste.sync.PendingKeyExchangeStore
 import com.crosspaste.test.IntegrationTest
 import com.crosspaste.utils.CryptographyUtils.generateSecureKeyPair
 import com.crosspaste.utils.DesktopDeviceUtils
@@ -37,8 +36,6 @@ import com.crosspaste.utils.HostAndPort
 import com.crosspaste.utils.buildUrl
 import com.crosspaste.utils.getPlatformUtils
 import io.ktor.server.cio.CIOApplicationEngine
-import io.ktor.util.reflect.*
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -51,8 +48,8 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
-import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 @IntegrationTest
@@ -73,8 +70,6 @@ class SyncTest : KoinTest {
     private val clientSecureIO by inject<SecureIO>(named("clientSecureIO"))
 
     private val syncClientApi by inject<SyncClientApi>()
-
-    private val pasteClient by inject<PasteClient>()
 
     companion object {
 
@@ -132,7 +127,6 @@ class SyncTest : KoinTest {
                     )
                 }
                 single<CommonConfigManager> { TestConfigManager(TestAppConfig()) }
-                single<PendingKeyExchangeStore> { PendingKeyExchangeStore() }
                 single<SyncApi> { SyncApi }
                 single<ServerFactory<CIOApplicationEngine, CIOApplicationEngine.Configuration>> {
                     DesktopServerFactory()
@@ -145,7 +139,6 @@ class SyncTest : KoinTest {
                         configManager = get(),
                         exceptionHandler = get(),
                         networkInterfaceService = get(),
-                        pendingKeyExchangeStore = get(),
                         secureKeyPairSerializer = get(),
                         secureStore = get(named("serverSecureStore")),
                         serverEncryptPluginFactory = get(),
@@ -278,111 +271,23 @@ class SyncTest : KoinTest {
         runBlocking { pasteServer.stop() }
     }
 
-    private suspend fun exchangeAndAwaitPending(exchangeGeneration: Long) {
-        val exchangeResult =
-            syncClientApi.exchangeKeys(serverAppInfo.appInstanceId, exchangeGeneration) {
+    @Test
+    fun testRemovedV2PairingAndShowTokenRoutesAreRejected() {
+        runBlocking {
+            pasteServer.start()
+            val serverUrl: io.ktor.http.URLBuilder.() -> Unit = {
                 buildUrl(HostAndPort("localhost", readWritePort.getValue()))
             }
-        assertTrue(exchangeResult is SuccessResult)
 
-        // The exchange parks one token-refresh count and one pending verifier
-        // on the responder (both updated asynchronously).
-        withTimeout(5.seconds) {
-            appTokenApi.refresh.first { it }
-            appTokenApi.pendingVerifiers.first { clientAppInfo.appInstanceId in it }
-        }
-    }
+            assertTrue(syncClientApi.showToken(serverUrl) is FailureResult)
+            assertFalse(appTokenApi.refresh.value)
 
-    @Test
-    fun testV2ExchangeCancelReleasesPendingExchange() {
-        runBlocking {
-            pasteServer.start()
-
-            exchangeAndAwaitPending(exchangeGeneration = 1000L)
-
-            val cancelResult =
-                syncClientApi.trustV2Cancel(1000L) {
-                    buildUrl(HostAndPort("localhost", readWritePort.getValue()))
-                }
-            assertTrue(cancelResult is SuccessResult)
-
-            // Cancel funnels through the unified release path: the verifier is
-            // removed and the refresh count drains back to zero (#4684).
-            withTimeout(5.seconds) {
-                appTokenApi.refresh.first { !it }
-                appTokenApi.pendingVerifiers.first { it.isEmpty() }
-            }
-
-            // The pending exchange was consumed, so a late confirm cannot match.
-            val confirmResult =
-                syncClientApi.trustV2Confirm(serverAppInfo.appInstanceId, "localhost") {
-                    buildUrl(HostAndPort("localhost", readWritePort.getValue()))
-                }
-            assertTrue(confirmResult is FailureResult)
-
-            pasteServer.stop()
-        }
-    }
-
-    @Test
-    fun testV2StaleCancelDoesNotReleaseNewerExchange() {
-        runBlocking {
-            pasteServer.start()
-
-            exchangeAndAwaitPending(exchangeGeneration = 1000L)
-
-            // A second exchange supersedes the first entry under a distinct
-            // client-generated generation.
-            exchangeAndAwaitPending(exchangeGeneration = 2000L)
-
-            // The stale cancel names the superseded exchange: the responder
-            // must keep the current one alive.
-            val staleCancel =
-                syncClientApi.trustV2Cancel(1000L) {
-                    buildUrl(HostAndPort("localhost", readWritePort.getValue()))
-                }
-            assertTrue(staleCancel is SuccessResult)
-            delay(200.milliseconds)
-            assertTrue(appTokenApi.refresh.value)
-            assertTrue(clientAppInfo.appInstanceId in appTokenApi.pendingVerifiers.value)
-
-            // Cancelling the current generation releases it.
-            val currentCancel =
-                syncClientApi.trustV2Cancel(2000L) {
-                    buildUrl(HostAndPort("localhost", readWritePort.getValue()))
-                }
-            assertTrue(currentCancel is SuccessResult)
-            withTimeout(5.seconds) {
-                appTokenApi.refresh.first { !it }
-                appTokenApi.pendingVerifiers.first { it.isEmpty() }
-            }
-
-            pasteServer.stop()
-        }
-    }
-
-    @Test
-    fun testV2CancelWithoutGenerationHeaderKeepsLegacySemantics() {
-        runBlocking {
-            pasteServer.start()
-
-            exchangeAndAwaitPending(exchangeGeneration = 1000L)
-
-            // Older extension versions without the generation header keep the
-            // original unconditional-release behaviour.
-            pasteClient.post(
-                "",
-                typeInfo<String>(),
-                urlBuilder = {
-                    buildUrl(HostAndPort("localhost", readWritePort.getValue()))
-                    buildUrl("sync", "trust", "v2", "cancel")
-                },
+            assertTrue(syncClientApi.exchangeKeys(serverAppInfo.appInstanceId, 1000L, serverUrl) is FailureResult)
+            assertTrue(
+                syncClientApi.trustV2Confirm(serverAppInfo.appInstanceId, "localhost", serverUrl) is FailureResult,
             )
-
-            withTimeout(5.seconds) {
-                appTokenApi.refresh.first { !it }
-                appTokenApi.pendingVerifiers.first { it.isEmpty() }
-            }
+            assertTrue(syncClientApi.trustV2Cancel(1000L, serverUrl) is FailureResult)
+            assertFalse(serverSecureIO.existCryptPublicKey(clientAppInfo.appInstanceId))
 
             pasteServer.stop()
         }

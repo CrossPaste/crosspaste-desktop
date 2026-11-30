@@ -36,7 +36,6 @@ private suspend inline fun <reified T : Any> ApplicationCall.receivePairingV3OrN
 fun Routing.pairingV3Routing(
     pairingProtocolV3Service: PairingProtocolV3Service,
     pairingVersionCoordinator: PairingVersionCoordinator,
-    releasePendingKeyExchange: (String) -> Unit,
     trustSyncInfo: (String, String?, SyncInfo?, String?) -> Unit,
 ) {
     post("/sync/pairing/v3/intent") {
@@ -56,12 +55,7 @@ fun Routing.pairingV3Routing(
                 // blowing the initiator's 3s request timeout (#4874).
                 val remoteAddress = runCatching { call.request.origin.remoteAddress }.getOrNull()
                 when (val result = pairingProtocolV3Service.handleIntent(intent, appInstanceId, remoteAddress)) {
-                    is PairingV3ServerResult.Ok -> {
-                        // The v3 takeover consumes the peer's v2 pending exchange;
-                        // release its refresh count and verifier with it.
-                        releasePendingKeyExchange(appInstanceId)
-                        successResponse(call, result.value)
-                    }
+                    is PairingV3ServerResult.Ok -> successResponse(call, result.value)
 
                     is PairingV3ServerResult.Refused ->
                         failResponse(call, result.code.toStandardErrorCode().toErrorCode())

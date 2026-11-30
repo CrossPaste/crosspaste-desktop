@@ -36,8 +36,12 @@ class ServerEncryptPluginFactory(
                         }
                         logger.debug { "server encrypt $appInstanceId" }
                         val processor = secureStore.getMessageProcessor(appInstanceId)
-                        transformBodyTo(body) { bytes ->
-                            processor.encrypt(bytes)
+                        val encrypted =
+                            transformBodyTo(body) { bytes ->
+                                processor.encrypt(bytes)
+                            }
+                        if (encrypted && call.response.headers["secure"] == null) {
+                            call.response.headers.append("secure", "1")
                         }
                     }
                 }
@@ -57,7 +61,7 @@ object EncryptResponse :
         suspend fun transformBodyTo(
             body: OutgoingContent,
             encrypt: suspend (ByteArray) -> ByteArray,
-        ) {
+        ): Boolean =
             when (body) {
                 is OutgoingContent.ByteArrayContent -> {
                     val bytes = body.bytes()
@@ -67,6 +71,7 @@ object EncryptResponse :
                             contentType = body.contentType,
                             status = body.status,
                         )
+                    true
                 }
 
                 is OutgoingContent.ReadChannelContent -> {
@@ -79,6 +84,7 @@ object EncryptResponse :
                             contentType = body.contentType,
                             status = body.status,
                         )
+                    true
                 }
 
                 is OutgoingContent.WriteChannelContent -> {
@@ -123,13 +129,14 @@ object EncryptResponse :
                             status = body.status,
                         )
                     context.subject = content
+                    true
                 }
 
                 else -> {
                     context.subject = body
+                    false
                 }
             }
-        }
     }
 
     override fun install(

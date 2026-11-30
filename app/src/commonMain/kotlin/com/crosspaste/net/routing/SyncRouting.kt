@@ -3,11 +3,7 @@ package com.crosspaste.net.routing
 import com.crosspaste.app.AppInfo
 import com.crosspaste.app.AppTokenApi
 import com.crosspaste.config.CommonConfigManager
-import com.crosspaste.dto.secure.KeyExchangeRequest
-import com.crosspaste.dto.secure.KeyExchangeResponse
 import com.crosspaste.dto.secure.PairingResponse
-import com.crosspaste.dto.secure.TrustConfirmRequest
-import com.crosspaste.dto.secure.TrustConfirmResponse
 import com.crosspaste.dto.secure.TrustRequest
 import com.crosspaste.dto.secure.TrustResponse
 import com.crosspaste.dto.sync.AuthenticatedControlRequest
@@ -20,17 +16,15 @@ import com.crosspaste.net.SyncInfoFactory
 import com.crosspaste.net.SyncInfoHeaderCodec
 import com.crosspaste.net.advertiseHostInfo
 import com.crosspaste.net.exception.ExceptionHandler
+import com.crosspaste.pairing.v3.PairingAttemptSource
+import com.crosspaste.pairing.v3.PairingRateLimiter
 import com.crosspaste.pairing.v3.PairingVersionCoordinator
 import com.crosspaste.secure.SecureKeyPairSerializer
 import com.crosspaste.secure.SecureStore
 import com.crosspaste.sync.NearbyDeviceManager
-import com.crosspaste.sync.PendingKeyExchange
-import com.crosspaste.sync.PendingKeyExchangeLookup
-import com.crosspaste.sync.PendingKeyExchangeStore
 import com.crosspaste.utils.CryptographyUtils
 import com.crosspaste.utils.DateUtils.nowEpochMilliseconds
 import com.crosspaste.utils.HEADER_APP_INSTANCE_ID
-import com.crosspaste.utils.HEADER_EXCHANGE_TIMESTAMP
 import com.crosspaste.utils.failResponse
 import com.crosspaste.utils.getAppInstanceId
 import com.crosspaste.utils.successResponse
@@ -47,22 +41,23 @@ fun Routing.syncRouting(
     exceptionHandler: ExceptionHandler,
     nearbyDeviceManager: NearbyDeviceManager,
     networkInterfaceService: NetworkInterfaceService,
-    pendingKeyExchangeStore: PendingKeyExchangeStore,
     secureKeyPairSerializer: SecureKeyPairSerializer,
     secureStore: SecureStore,
     syncApi: SyncApi,
     syncInfoFactory: SyncInfoFactory,
     syncRoutingApi: SyncRoutingApi,
     trustSyncInfo: (String, String?, SyncInfo?, String?) -> Unit,
-    releasePendingKeyExchange: (String) -> Unit,
     pairingVersionCoordinator: PairingVersionCoordinator,
     // No-downgrade rule (pairing v3 design §17.2): while a v3 pairing session is
-    // active for a peer, that peer must not be able to fall back to v2 trust.
+    // active for a peer, that peer must not be able to fall back to QR trust.
     hasActivePairingV3Session: (String) -> Boolean = { false },
     // Returns false when the acceptance window is locked (its proof-failure budget is
     // spent) — a remote request cannot re-open it; a local Add Device gesture must.
     openPairingV3AcceptanceWindow: () -> Boolean = { true },
     controlChallengeStore: ControlChallengeStore = ControlChallengeStore(),
+    // Independent sliding-window rate limiter for QR bearer-token /sync/trust
+    // (separate from Pairing v3 quota).
+    qrTrustRateLimiter: PairingRateLimiter = PairingRateLimiter(),
 ) {
     val logger = KotlinLogging.logger {}
 
@@ -202,18 +197,6 @@ fun Routing.syncRouting(
         handleAuthenticatedControl(call, ControlOperation.NOTIFY_REMOVE, syncRoutingApi::removeSyncHandler)
     }
 
-    get("/sync/showToken") {
-        val appInstanceId = call.request.headers["appInstanceId"]
-        val host = call.request.host()
-        if (appInstanceId != null) {
-            appTokenApi.acquireVerifier(appInstanceId)
-        } else {
-            appTokenApi.startRefresh(showToken = true)
-        }
-        logger.info { "show token requested from $host" }
-        successResponse(call)
-    }
-
     get("/sync/showPairingCode") {
         val host = call.request.host()
         if (!configManager.getCurrentConfig().enableRemoteShowPairingCode) {
@@ -263,8 +246,20 @@ fun Routing.syncRouting(
         successResponse(call, syncApi.VERSION)
     }
 
+    // QR bearer-token trust endpoint scanned by CrossPaste mobile while the local
+    // Pairing Code / QR view is open. Rate-limited independently of pairing v3 and
+    // rejected whenever no local pairing session is active or a v3 session is open
+    // for the same peer.
     post("/sync/trust") {
         getAppInstanceId(call)?.let { appInstanceId ->
+            val remoteAddress = runCatching { call.request.origin.remoteAddress }.getOrNull()
+            // Rate-limit unauthenticated QR requests only by connection IP and global quota so a
+            // spoofed appInstanceId header cannot exhaust another device's pairing budget.
+            if (!qrTrustRateLimiter.tryAcquire(PairingAttemptSource(remoteAddress = remoteAddress))) {
+                logger.warn { "QR trust rate-limited for $appInstanceId from $remoteAddress" }
+                failResponse(call, StandardErrorCode.PAIRING_RATE_LIMITED.toErrorCode())
+                return@let
+            }
             // Read the body BEFORE taking the per-peer lock (same order as the
             // pairing v3 routes): receive() suspends on client network I/O, and a
             // peer that dies mid-request would otherwise park this handler inside
@@ -278,7 +273,7 @@ fun Routing.syncRouting(
                 }
             pairingVersionCoordinator.withPeerLock(appInstanceId) {
                 if (hasActivePairingV3Session(appInstanceId)) {
-                    logger.warn { "refusing v1 trust during active pairing v3 session for $appInstanceId" }
+                    logger.warn { "refusing QR trust during active pairing v3 session for $appInstanceId" }
                     failResponse(call, StandardErrorCode.PAIRING_VERSION_UNSUPPORTED.toErrorCode())
                     return@withPeerLock
                 }
@@ -309,6 +304,8 @@ fun Routing.syncRouting(
                         return@withPeerLock
                     }
 
+                    secureKeyPairSerializer.decodeCryptPublicKey(trustRequest.pairingRequest.cryptPublicKey)
+
                     secureStore.saveCryptPublicKey(appInstanceId, trustRequest.pairingRequest.cryptPublicKey)
 
                     val signPublicKey = secureStore.secureKeyPair.getSignPublicKeyBytes(secureKeyPairSerializer)
@@ -331,11 +328,7 @@ fun Routing.syncRouting(
                     )
                 }.onSuccess { trustResponse ->
                     val host = call.request.headers["crosspaste-host"]
-                    val remoteAddress = runCatching { call.request.origin.remoteAddress }.getOrNull()
                     val clientSyncInfo = call.clientSyncInfo()
-                    // Atomic release: decrements the refresh count only if this
-                    // verifier was still pending (a QR token-cache trust never
-                    // requested /sync/showToken, so it has nothing to release).
                     appTokenApi.releaseVerifier(appInstanceId)
                     trustSyncInfo(appInstanceId, host, clientSyncInfo, remoteAddress)
                     successResponse(call, trustResponse)
@@ -343,203 +336,6 @@ fun Routing.syncRouting(
                     logger.error(e) { "Trust request failed for $appInstanceId" }
                     failResponse(call, StandardErrorCode.TRUST_FAIL.toErrorCode())
                 }
-            }
-        }
-    }
-
-    post("/sync/trust/v2/exchange") {
-        getAppInstanceId(call)?.let { appInstanceId ->
-            // Body read stays outside the per-peer lock — see /sync/trust.
-            val request =
-                runCatching { call.receive(KeyExchangeRequest::class) }.getOrElse { e ->
-                    logger.error(e) { "v2 exchange failed for $appInstanceId" }
-                    failResponse(call, StandardErrorCode.EXCHANGE_FAIL.toErrorCode())
-                    return@let
-                }
-            pairingVersionCoordinator.withPeerLock(appInstanceId) {
-                if (hasActivePairingV3Session(appInstanceId)) {
-                    logger.warn { "refusing v2 exchange during active pairing v3 session for $appInstanceId" }
-                    failResponse(call, StandardErrorCode.PAIRING_VERSION_UNSUPPORTED.toErrorCode())
-                    return@withPeerLock
-                }
-                runCatching {
-                    val receiveSignPublicKey =
-                        secureKeyPairSerializer.decodeSignPublicKey(request.signPublicKey)
-
-                    val verifyResult =
-                        CryptographyUtils.verifyKeyExchangeRequest(
-                            receiveSignPublicKey,
-                            request,
-                        )
-
-                    if (!verifyResult) {
-                        logger.warn { "v2 exchange verify fail for $appInstanceId" }
-                        failResponse(call, StandardErrorCode.SIGN_INVALID.toErrorCode())
-                        return@withPeerLock
-                    }
-
-                    val localCryptPublicKey =
-                        secureStore.secureKeyPair.getCryptPublicKeyBytes(secureKeyPairSerializer)
-                    val localSignPublicKey =
-                        secureStore.secureKeyPair.getSignPublicKeyBytes(secureKeyPairSerializer)
-
-                    val sas =
-                        CryptographyUtils.computeSAS(
-                            localCryptPublicKey,
-                            request.cryptPublicKey,
-                        )
-
-                    val currentTimestamp = nowEpochMilliseconds()
-
-                    // A repeat exchange from the same peer (initiator warm-up +
-                    // real exchange, or a client retry) supersedes its earlier
-                    // pending entry: release that entry's resources first so one
-                    // confirm brings the counter back to zero and the SAS overlay
-                    // auto-closes (#4684).
-                    releasePendingKeyExchange(appInstanceId)
-                    pendingKeyExchangeStore.put(
-                        appInstanceId,
-                        PendingKeyExchange(
-                            signPublicKey = request.signPublicKey,
-                            cryptPublicKey = request.cryptPublicKey,
-                            sas = sas,
-                            timestamp = currentTimestamp,
-                            // The signed request timestamp is the initiator's
-                            // generation marker; a client cancel must echo it.
-                            generation = request.timestamp,
-                        ),
-                    )
-
-                    appTokenApi.setSASToken(sas)
-                    appTokenApi.acquireVerifier(appInstanceId)
-
-                    val signature =
-                        CryptographyUtils.signKeyExchangeResponse(
-                            secureStore.secureKeyPair.signKeyPair.privateKey,
-                            localSignPublicKey,
-                            localCryptPublicKey,
-                            currentTimestamp,
-                        )
-
-                    KeyExchangeResponse(
-                        signPublicKey = localSignPublicKey,
-                        cryptPublicKey = localCryptPublicKey,
-                        timestamp = currentTimestamp,
-                        signature = signature,
-                    )
-                }.onSuccess { response ->
-                    successResponse(call, response)
-                }.onFailure { e ->
-                    logger.error(e) { "v2 exchange failed for $appInstanceId" }
-                    failResponse(call, StandardErrorCode.EXCHANGE_FAIL.toErrorCode())
-                }
-            }
-        }
-    }
-
-    post("/sync/trust/v2/confirm") {
-        getAppInstanceId(call)?.let { appInstanceId ->
-            // Body read stays outside the per-peer lock — see /sync/trust.
-            val request =
-                runCatching { call.receive(TrustConfirmRequest::class) }.getOrElse { e ->
-                    logger.error(e) { "v2 confirm failed for $appInstanceId" }
-                    failResponse(call, StandardErrorCode.TRUST_FAIL.toErrorCode())
-                    return@let
-                }
-            pairingVersionCoordinator.withPeerLock(appInstanceId) {
-                if (hasActivePairingV3Session(appInstanceId)) {
-                    releasePendingKeyExchange(appInstanceId)
-                    logger.warn { "refusing v2 confirm during active pairing v3 session for $appInstanceId" }
-                    failResponse(call, StandardErrorCode.PAIRING_VERSION_UNSUPPORTED.toErrorCode())
-                    return@withPeerLock
-                }
-                runCatching {
-                    val pending =
-                        when (val lookup = pendingKeyExchangeStore.lookup(appInstanceId)) {
-                            is PendingKeyExchangeLookup.Live -> lookup.exchange
-                            PendingKeyExchangeLookup.Expired -> {
-                                // The expired exchange still owns one token-refresh
-                                // count and one pending verifier; release both so the
-                                // overlay can close once the peer retries (#4684).
-                                releasePendingKeyExchange(appInstanceId)
-                                logger.warn { "v2 confirm: pending exchange expired for $appInstanceId" }
-                                failResponse(call, StandardErrorCode.EXCHANGE_TIMEOUT.toErrorCode())
-                                return@withPeerLock
-                            }
-
-                            PendingKeyExchangeLookup.None -> {
-                                logger.warn { "v2 confirm: no pending exchange for $appInstanceId" }
-                                failResponse(call, StandardErrorCode.EXCHANGE_TIMEOUT.toErrorCode())
-                                return@withPeerLock
-                            }
-                        }
-
-                    val receiveSignPublicKey =
-                        secureKeyPairSerializer.decodeSignPublicKey(pending.signPublicKey)
-
-                    val verifyResult =
-                        CryptographyUtils.verifyTrustConfirm(
-                            receiveSignPublicKey,
-                            request,
-                        )
-
-                    if (!verifyResult) {
-                        logger.warn { "v2 confirm verify fail for $appInstanceId" }
-                        failResponse(call, StandardErrorCode.SIGN_INVALID.toErrorCode())
-                        return@withPeerLock
-                    }
-
-                    secureStore.saveCryptPublicKey(appInstanceId, pending.cryptPublicKey)
-
-                    val currentTimestamp = nowEpochMilliseconds()
-                    val signature =
-                        CryptographyUtils.signTrustConfirm(
-                            secureStore.secureKeyPair.signKeyPair.privateKey,
-                            currentTimestamp,
-                        )
-
-                    TrustConfirmResponse(
-                        timestamp = currentTimestamp,
-                        signature = signature,
-                    )
-                }.onSuccess { response ->
-                    val host = call.request.headers["crosspaste-host"]
-                    val remoteAddress = runCatching { call.request.origin.remoteAddress }.getOrNull()
-                    val clientSyncInfo = call.clientSyncInfo()
-                    // Consumes the pending exchange and unconditionally releases
-                    // its refresh count + verifier — the stored entry, not the
-                    // overlay's visibility, owns those resources.
-                    releasePendingKeyExchange(appInstanceId)
-                    trustSyncInfo(appInstanceId, host, clientSyncInfo, remoteAddress)
-                    successResponse(call, response)
-                }.onFailure { e ->
-                    logger.error(e) { "v2 confirm failed for $appInstanceId" }
-                    failResponse(call, StandardErrorCode.TRUST_FAIL.toErrorCode())
-                }
-            }
-        }
-    }
-
-    // Client-side cancellation of a pending v2 exchange (pairing dialog was
-    // closed before confirm). Idempotent: releasing a peer with no pending
-    // entry is a no-op. When the caller echoes the exchange timestamp it
-    // received (generation marker), only that exact exchange is released — a
-    // cancel delayed past a newer exchange from the same peer must not tear
-    // down the newer one. Callers without the header (older extension versions)
-    // keep the original unconditional-release semantics.
-    post("/sync/trust/v2/cancel") {
-        getAppInstanceId(call)?.let { appInstanceId ->
-            pairingVersionCoordinator.withPeerLock(appInstanceId) {
-                val requestedGeneration = call.request.headers[HEADER_EXCHANGE_TIMESTAMP]?.toLongOrNull()
-                if (requestedGeneration == null ||
-                    pendingKeyExchangeStore.generationMatches(appInstanceId, requestedGeneration)
-                ) {
-                    releasePendingKeyExchange(appInstanceId)
-                    logger.info { "v2 exchange cancelled by $appInstanceId" }
-                } else {
-                    logger.info { "v2 cancel from $appInstanceId ignored (exchange superseded)" }
-                }
-                successResponse(call)
             }
         }
     }

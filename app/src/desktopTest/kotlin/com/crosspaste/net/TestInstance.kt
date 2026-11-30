@@ -32,7 +32,6 @@ import com.crosspaste.secure.GeneralSecureStore
 import com.crosspaste.secure.SecureKeyPair
 import com.crosspaste.secure.SecureKeyPairSerializer
 import com.crosspaste.secure.SecureStore
-import com.crosspaste.sync.PendingKeyExchangeStore
 import com.crosspaste.utils.CryptographyUtils.generateSecureKeyPair
 import com.crosspaste.utils.DesktopDeviceUtils
 import com.crosspaste.utils.DeviceUtils
@@ -50,6 +49,7 @@ class TestInstance(
     pairingGenerationGrace: Duration = PairingV3.DEFAULT_GENERATION_GRACE,
     pairingSessionTtl: Duration = PairingV3.DEFAULT_SESSION_TTL,
     pairingRateLimiter: PairingRateLimiter = PairingRateLimiter(),
+    qrTrustRateLimiter: PairingRateLimiter = PairingRateLimiter(),
     pakeProvider: PakeProvider = TestPakeProvider(),
     pairingV3Enabled: Boolean = true,
     acceptanceWindowMaxProofFailures: Int = PairingV3.MAX_ACCEPTOR_PROOF_FAILURES,
@@ -135,8 +135,6 @@ class TestInstance(
     private val syncInfoFactory =
         SyncInfoFactory(appInfo, endpointInfoFactory)
 
-    private val pendingKeyExchangeStore = PendingKeyExchangeStore()
-
     private val serverModule =
         TestServerModule(
             appInfo = appInfo,
@@ -144,7 +142,6 @@ class TestInstance(
             configManager = TestConfigManager(TestAppConfig()),
             exceptionHandler = exceptionHandler,
             networkInterfaceService = networkInterfaceService,
-            pendingKeyExchangeStore = pendingKeyExchangeStore,
             secureKeyPairSerializer = secureKeyPairSerializer,
             secureStore = secureStore,
             serverEncryptPluginFactory = ServerEncryptPluginFactory(secureStore),
@@ -154,6 +151,7 @@ class TestInstance(
             syncRoutingApi = syncRoutingApi,
             pairingProtocolV3Service = pairingProtocolV3Service,
             pairingVersionCoordinator = pairingVersionCoordinator,
+            qrTrustRateLimiter = qrTrustRateLimiter,
         )
 
     val pasteServer: Server =
