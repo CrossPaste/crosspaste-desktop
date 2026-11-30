@@ -57,7 +57,6 @@ import com.crosspaste.pairing.v3.PairingProtocolV3Service
 import com.crosspaste.pairing.v3.PairingRateLimiter
 import com.crosspaste.pairing.v3.PairingReceiptCache
 import com.crosspaste.pairing.v3.PairingSessionStore
-import com.crosspaste.pairing.v3.PairingV3
 import com.crosspaste.pairing.v3.PairingVersionCoordinator
 import com.crosspaste.pairing.v3.PakeProvider
 import com.crosspaste.pairing.v3.Spake2PakeProvider
@@ -395,13 +394,14 @@ internal fun resolveDesktopPairingBackend(
             }.onFailure { e ->
                 KotlinLogging.logger {}.warn(e) {
                     "OpenSSL libcrypto unavailable, pairing v3 stays disabled; " +
-                        "advertising v2 so peers negotiate SAS pairing"
+                        "advertising v1 (QR bearer-token only)"
                 }
             }
     }
-    // Fail-closed fallback: no reviewed backend loaded, so advertise the
-    // highest version that works without one (v2 SAS).
-    val fallbackVersion = PairingV3.PROTOCOL_VERSION - 1
+    // Fail-closed fallback: no reviewed PAKE backend loaded, and v2 routes are
+    // retired, so advertise only the QR bearer-token protocol (v1) that the
+    // server still accepts.
+    val fallbackVersion = 1
     return DesktopPairingBackend(PairingCapabilityFlag(fallbackVersion), UnavailablePakeProvider)
 }
 

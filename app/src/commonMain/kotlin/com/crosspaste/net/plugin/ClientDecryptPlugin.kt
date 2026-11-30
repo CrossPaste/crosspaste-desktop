@@ -27,52 +27,55 @@ class ClientDecryptPlugin(
         scope: HttpClient,
     ) {
         scope.receivePipeline.intercept(HttpReceivePipeline.Before) {
-            val headers = it.call.request.headers
-            headers["targetAppInstanceId"]?.let { appInstanceId ->
-                headers["secure"]?.let { _ ->
-                    if (!it.call.response.status
-                            .isSuccess()
-                    ) {
-                        return@intercept
-                    }
-                    logger.debug { "client decrypt $appInstanceId" }
-                    val byteReadChannel: ByteReadChannel = it.bodyAsChannel()
+            val requestHeaders = it.call.request.headers
+            requestHeaders["targetAppInstanceId"]?.let { appInstanceId ->
+                val isEncryptedResponse =
+                    it.headers["secure"] == "1" || requestHeaders["secure"] != null
+                if (!isEncryptedResponse) {
+                    return@let
+                }
+                if (!it.call.response.status
+                        .isSuccess()
+                ) {
+                    return@intercept
+                }
+                logger.debug { "client decrypt $appInstanceId" }
+                val byteReadChannel: ByteReadChannel = it.bodyAsChannel()
 
-                    val contentType = it.call.response.contentType()
+                val contentType = it.call.response.contentType()
 
-                    val processor = secureStore.getMessageProcessor(appInstanceId)
+                val processor = secureStore.getMessageProcessor(appInstanceId)
 
-                    if (contentType?.match(ContentType.Application.Json) == true) {
-                        val decrypt = decryptJsonResponse(byteReadChannel, decrypt = processor::decrypt)
+                if (contentType?.match(ContentType.Application.Json) == true) {
+                    val decrypt = decryptJsonResponse(byteReadChannel, decrypt = processor::decrypt)
 
-                        // Create a new ByteReadChannel to contain the decrypted content
-                        val newChannel = ByteReadChannel(decrypt)
-                        val responseData =
-                            HttpResponseData(
-                                it.status,
-                                it.requestTime,
-                                updateContentLength(it.headers, decrypt.size.toString()),
-                                it.version,
-                                newChannel,
-                                it.coroutineContext,
-                            )
-                        proceedWith(DefaultHttpResponse(it.call, responseData))
-                    } else if (contentType?.match(ContentType.Application.OctetStream) == true) {
-                        val byteArray =
-                            decryptChunkedResponse(byteReadChannel, decrypt = processor::decrypt)
-                        val contentLength = byteArray.size.toString()
-                        val newChannel = ByteReadChannel(byteArray)
-                        val responseData =
-                            HttpResponseData(
-                                it.status,
-                                it.requestTime,
-                                updateContentLength(it.headers, contentLength),
-                                it.version,
-                                newChannel,
-                                it.coroutineContext,
-                            )
-                        proceedWith(DefaultHttpResponse(it.call, responseData))
-                    }
+                    // Create a new ByteReadChannel to contain the decrypted content
+                    val newChannel = ByteReadChannel(decrypt)
+                    val responseData =
+                        HttpResponseData(
+                            it.status,
+                            it.requestTime,
+                            updateContentLength(it.headers, decrypt.size.toString()),
+                            it.version,
+                            newChannel,
+                            it.coroutineContext,
+                        )
+                    proceedWith(DefaultHttpResponse(it.call, responseData))
+                } else if (contentType?.match(ContentType.Application.OctetStream) == true) {
+                    val byteArray =
+                        decryptChunkedResponse(byteReadChannel, decrypt = processor::decrypt)
+                    val contentLength = byteArray.size.toString()
+                    val newChannel = ByteReadChannel(byteArray)
+                    val responseData =
+                        HttpResponseData(
+                            it.status,
+                            it.requestTime,
+                            updateContentLength(it.headers, contentLength),
+                            it.version,
+                            newChannel,
+                            it.coroutineContext,
+                        )
+                    proceedWith(DefaultHttpResponse(it.call, responseData))
                 }
             }
         }
