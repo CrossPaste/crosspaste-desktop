@@ -1,3 +1,23 @@
+# [2.3.2] - 2026-12-01
+
+## 🔒 Stronger pairing & sync security, better VPN connectivity
+Retired legacy v2 pairing, rejected pairing tokens when no pairing session is open, rate-limited QR pairing requests, and enforced encryption on pull requests whenever encrypted sync is turned on. Sync over VPNs such as Tailscale or across subnets now learns reachable peer addresses automatically, and re-entering an existing device's IP updates it and reconnects right away. WebSocket reconnection, pause handling, and heartbeat startup are also more reliable.
+
+## 📋 Clipboard conflict protection & smoother desktop behavior
+CrossPaste now recognizes RustDesk clipboard writes and Xcode device pasteboard sync on macOS to prevent sync loops and let Source Exclusions match RustDesk even in the background. When both Apple Universal Clipboard and CrossPaste sync the same Apple devices, a one-time notice explains how to avoid duplicate writes. The floating paste button now hides automatically while a full-screen app is on its display, and Windows window activation is more reliable.
+
+## 🔔 Persistent Notifications & background alerts
+Added a persistent **Notifications** panel in the desktop app so you can review past notices at any time. While the main window is hidden, errors and warnings are delivered through macOS Notification Center and Windows tray balloons.
+
+## 🤖 MCP improvements
+MCP agents can now read the latest clipboard item directly, receive image content and file paths, and connect over Streamable HTTP.
+
+## 🧩 Chrome extension local-only mode
+Retired LAN sync and pairing from the Chrome extension while Cloud Clipboard is in development; the extension continues to work as a standalone local clipboard history manager.
+
+## ✨ Device icons & runtime updates
+Device lists now show distinct icons for iPhone, iPad, and iPhone Duo. Updated the bundled runtime with fixes for Windows shutdown hangs, macOS rendering and full-screen menu bar clicks, and Wayland.
+
 # [2.3.1] - 2026-10-28
 
 ## 📋 Floating paste button fixes
