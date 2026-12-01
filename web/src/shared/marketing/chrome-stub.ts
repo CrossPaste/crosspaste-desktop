@@ -1,4 +1,3 @@
-import { getMarketingDevices } from "./marketing-devices";
 import { getMarketingPastes, invalidateMarketingCache } from "./marketing-fixtures";
 
 type Listener = (msg: Record<string, unknown>, sender?: unknown, sendResponse?: (r: unknown) => void) => void | boolean;
@@ -46,22 +45,11 @@ async function handleSendMessage(message: Record<string, unknown>): Promise<unkn
       return { success: true };
     case "DOWNLOAD_FILE":
       return { success: true };
-    case "GET_DEVICES":
-      return { devices: getMarketingDevices() };
-    case "GET_WS_STATUS": {
-      const statuses: Record<string, string> = {};
-      for (const d of getMarketingDevices()) {
-        statuses[d.targetAppInstanceId] = "ws_connected";
-      }
-      return { statuses };
-    }
     case "GET_DESKTOP_STATUS":
       return { desktopConnected: false };
-    case "CONNECT":
-    case "PAIR":
-    case "REPAIR":
-    case "REMOVE_DEVICE":
-    case "UPDATE_NOTE":
+    case "GET_SYNC_RETIRED_NOTICE":
+      return { show: false };
+    case "DISMISS_SYNC_RETIRED_NOTICE":
     case "LOCAL_COPY":
     case "COPY_ITEM":
       return { success: true };
