@@ -200,14 +200,25 @@ function resumeFromDesktop(): void {
 
 // ─── Startup ────────────────────────────────────────────────────────────
 
+let migrationPromise: Promise<void> | null = null;
 let initialized = false;
 let initPromise: Promise<void> | null = null;
+
+function ensureMigrated(): Promise<void> {
+  if (!migrationPromise) {
+    migrationPromise = retireLegacySyncState().catch((e) => {
+      migrationPromise = null;
+      throw e;
+    });
+  }
+  return migrationPromise;
+}
 
 async function initialize(): Promise<void> {
   if (initialized) return;
   if (!initPromise) {
     initPromise = (async () => {
-      await retireLegacySyncState();
+      await ensureMigrated();
       await ensureOffscreen();
 
       const desktopRunning = await initNativeHost({
@@ -309,9 +320,9 @@ async function handleDownloadFile(
 async function handleMessage(
   message: Record<string, unknown>,
 ): Promise<unknown> {
-  // Ensure one-time migration and clipboard polling are active even if the
-  // MV3 service worker was woken up directly by a side panel message.
-  await initialize().catch(() => {});
+  // Kick off background initialization (offscreen + native host + polling)
+  // without blocking side panel requests on the native host handshake.
+  void initialize().catch(() => {});
 
   switch (message.type) {
     case "GET_PASTES":
@@ -335,8 +346,10 @@ async function handleMessage(
     case "GET_DESKTOP_STATUS":
       return { desktopConnected: isDesktopConnected() };
     case "GET_SYNC_RETIRED_NOTICE":
+      await ensureMigrated();
       return { show: await isSyncRetiredNoticePending() };
     case "DISMISS_SYNC_RETIRED_NOTICE":
+      await ensureMigrated();
       await dismissSyncRetiredNotice();
       return { success: true };
     default:
