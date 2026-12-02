@@ -23,7 +23,8 @@ for login in "${logins[@]}"; do
   html+="<a href=\"https://github.com/${login}\"><img src=\"https://wsrv.nl/?url=github.com/${login}.png&w=120&h=120&fit=cover&mask=circle&output=png\" width=\"60\" height=\"60\" alt=\"${login}\" /></a>&nbsp;"
 done
 
-for file in README.md README.zh-CN.md; do
+shopt -s nullglob
+for file in README.md README.*.md; do
   CONTRIBUTORS_HTML="$html" perl -0777 -pi -e \
     's/<!-- contributors -->.*?<!-- contributors -->/"<!-- contributors -->" . $ENV{CONTRIBUTORS_HTML} . "<!-- contributors -->"/se' \
     "$file"
