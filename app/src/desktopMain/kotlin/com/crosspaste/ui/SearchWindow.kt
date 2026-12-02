@@ -90,7 +90,7 @@ fun SearchWindow(windowIcon: Painter?) {
         remember {
             platform.isWindows() &&
                 WindowsVersionHelper.isWindows11_22H2OrGreater &&
-                SkikoProperties.renderApi != GraphicsApi.OPENGL &&
+                SkikoProperties.renderApi == GraphicsApi.DIRECT3D &&
                 System.getProperty("crosspaste.windows.blur", "true").toBoolean()
         }
 
