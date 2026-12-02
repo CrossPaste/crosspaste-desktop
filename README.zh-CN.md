@@ -7,6 +7,8 @@
       <br />
       <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.md">English</a>
        ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.tr.md">Türkçe</a>
+       ·
       <a href="https://crosspaste.com/en/" target="_blank">Official Website</a>
        ·
       <a href="https://deepwiki.com/CrossPaste/crosspaste-desktop" target="_blank">Wiki</a>
