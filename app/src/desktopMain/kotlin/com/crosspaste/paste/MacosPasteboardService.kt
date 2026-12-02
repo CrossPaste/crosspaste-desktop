@@ -4,6 +4,7 @@ import com.crosspaste.app.AppName
 import com.crosspaste.app.DesktopAppWindowManager
 import com.crosspaste.config.CommonConfigManager
 import com.crosspaste.notification.NotificationManager
+import com.crosspaste.paste.item.PasteItem
 import com.crosspaste.platform.macos.MacAppUtils
 import com.crosspaste.sound.SoundService
 import com.crosspaste.utils.getControlUtils
@@ -17,7 +18,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.awt.Toolkit
 import java.awt.datatransfer.Clipboard
+import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.Transferable
+import java.io.File
+import java.net.URL
 import kotlin.time.Duration.Companion.milliseconds
 
 class MacosPasteboardService(
@@ -156,6 +160,42 @@ class MacosPasteboardService(
         return if (firstChange && source == AppName) null else source
     }
 
+    override fun writePasteboard(
+        pasteItem: PasteItem,
+        transferable: DesktopWriteTransferable,
+    ) {
+        write(transferable)
+    }
+
+    override fun writePasteboard(
+        pasteData: PasteData,
+        transferable: DesktopWriteTransferable,
+    ) {
+        write(transferable)
+    }
+
+    private fun write(transferable: DesktopWriteTransferable) {
+        val fileRequest = extractNativeFileWriteRequest(transferable)
+        if (fileRequest != null) {
+            val writeChangeCount =
+                runCatching {
+                    MacAppUtils.writeFilePathsToPasteboard(
+                        paths = fileRequest.paths,
+                        plainText = fileRequest.plainText,
+                    )
+                }.onFailure { e ->
+                    logger.warn(e) { "Native macOS file pasteboard write failed, falling back to AWT" }
+                }.getOrDefault(-1)
+            if (writeChangeCount >= 0) {
+                return
+            }
+            logger.warn {
+                "Native macOS file pasteboard write returned $writeChangeCount, falling back to AWT"
+            }
+        }
+        systemClipboard.setContents(transferable, this)
+    }
+
     override fun lostOwnership(
         clipboard: Clipboard?,
         contents: Transferable?,
@@ -177,6 +217,56 @@ class MacosPasteboardService(
     }
 
     companion object {
+        internal data class NativeFileWriteRequest(
+            val paths: List<String>,
+            val plainText: String?,
+        )
+
+        private val NATIVE_FILE_WRITE_ALLOWED_FLAVORS: Set<DataFlavor> =
+            setOf(
+                DataFlavor.javaFileListFlavor,
+                DataFlavor.stringFlavor,
+                PasteDataFlavors.URI_LIST_FLAVOR,
+                PasteDataFlavors.URL_FLAVOR,
+                LocalOnlyFlavor,
+            )
+
+        /**
+         * Returns a native macOS `NSPasteboard` file-write request when [transferable]
+         * carries a non-empty file list and no rich non-file flavors (such as images,
+         * HTML, or RTF). Writing pure file pastes natively avoids OpenJDK/JBR
+         * `CClipboard`'s `declareTypes` + `writeObjects` mismatch, which leaves a
+         * ghost `pasteboardItems[0]` without `public.file-url` and an empty
+         * `text/uri-list` declaration that apps like Codex reject on `Cmd+V`.
+         */
+        internal fun extractNativeFileWriteRequest(transferable: DesktopWriteTransferable): NativeFileWriteRequest? {
+            val flavors = transferable.transferDataFlavors
+            if (DataFlavor.javaFileListFlavor !in flavors) return null
+            if (flavors.any { it !in NATIVE_FILE_WRITE_ALLOWED_FLAVORS }) return null
+            if (PasteDataFlavors.URL_FLAVOR in flavors) {
+                val url = transferable.getTransferData(PasteDataFlavors.URL_FLAVOR) as? URL
+                if (url != null && !url.protocol.equals("file", ignoreCase = true)) return null
+            }
+
+            val files =
+                (transferable.getTransferData(DataFlavor.javaFileListFlavor) as? List<*>)
+                    ?.filterIsInstance<File>()
+                    ?: return null
+            if (files.isEmpty()) return null
+
+            val plainText =
+                if (DataFlavor.stringFlavor in flavors) {
+                    transferable.getTransferData(DataFlavor.stringFlavor) as? String
+                } else {
+                    null
+                }
+
+            return NativeFileWriteRequest(
+                paths = files.map { it.absolutePath },
+                plainText = plainText,
+            )
+        }
+
         /**
          * Reads the pasteboard and keeps the result only if no other write landed
          * while it was being read. AWT reads one type at a time, so a write in
