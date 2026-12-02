@@ -21,26 +21,23 @@ jobs:
           file: 'README.md'
           template: '<a href="https://github.com/{{{ login }}}"><img src="https://wsrv.nl/?url=github.com/{{{ login }}}.png&w=120&h=120&fit=cover&mask=circle&output=png" width="60" height="60" alt="{{{ name }}}" /></a>&nbsp;'
 
-      - name: Update sponsors in README.zh-CN.md
-        uses: JamesIves/github-sponsors-readme-action@v1
-        with:
-          token: ${{ secrets.SPONSORS_TOKEN }}
-          organization: true
-          active-only: false
-          file: 'README.zh-CN.md'
-          template: '<a href="https://github.com/{{{ login }}}"><img src="https://wsrv.nl/?url=github.com/{{{ login }}}.png&w=120&h=120&fit=cover&mask=circle&output=png" width="60" height="60" alt="{{{ name }}}" /></a>&nbsp;'
-
-      - name: Update sponsors in README.tr.md
-        uses: JamesIves/github-sponsors-readme-action@v1
-        with:
-          token: ${{ secrets.SPONSORS_TOKEN }}
-          organization: true
-          active-only: false
-          file: 'README.tr.md'
-          template: '<a href="https://github.com/{{{ login }}}"><img src="https://wsrv.nl/?url=github.com/{{{ login }}}.png&w=120&h=120&fit=cover&mask=circle&output=png" width="60" height="60" alt="{{{ name }}}" /></a>&nbsp;'
+      - name: Sync sponsors to translated READMEs
+        run: |
+          set -euo pipefail
+          sponsors_block=$(perl -0777 -ne 'print $1 if /(<!-- sponsors -->.*?<!-- sponsors -->)/s' README.md)
+          if [ -z "$sponsors_block" ]; then
+            echo "No sponsors block found in README.md, aborting." >&2
+            exit 1
+          fi
+          shopt -s nullglob
+          for file in README.*.md; do
+            SPONSORS_BLOCK="$sponsors_block" perl -0777 -pi -e \
+              's/<!-- sponsors -->.*?<!-- sponsors -->/$ENV{SPONSORS_BLOCK}/s' \
+              "$file"
+          done
 
       - name: Commit and push changes
         uses: stefanzweifel/git-auto-commit-action@v5
         with:
           commit_message: ":construction_worker: update sponsors in README"
-          file_pattern: 'README.md README.zh-CN.md README.tr.md'
+          file_pattern: 'README.md README.*.md'

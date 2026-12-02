@@ -7,15 +7,33 @@
       <br />
       <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.md">English</a>
        ·
+      <b>简体中文</b>
+       ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.zh-Hant.md">繁體中文</a>
+       ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.ja.md">日本語</a>
+       ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.ko.md">한국어</a>
+       ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.de.md">Deutsch</a>
+       ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.es.md">Español</a>
+       ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.fr.md">Français</a>
+       ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.pt.md">Português</a>
+       ·
       <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.tr.md">Türkçe</a>
        ·
-      <a href="https://crosspaste.com/en/" target="_blank">Official Website</a>
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.fa.md">فارسی</a>
+      <br />
+      <a href="https://crosspaste.com/" target="_blank">官方网站</a>
        ·
       <a href="https://deepwiki.com/CrossPaste/crosspaste-desktop" target="_blank">Wiki</a>
        ·
-      <a href="https://crosspaste.com/download" target="_blank">Download</a>
+      <a href="https://crosspaste.com/download" target="_blank">下载</a>
        ·
-      <a href="https://crosspaste.com/video?from=github" target="_blank">Video</a>
+      <a href="https://crosspaste.com/video?from=github" target="_blank">视频</a>
       <br />
    </p>
 

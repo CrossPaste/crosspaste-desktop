@@ -9,8 +9,24 @@
        ·
       <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.zh-CN.md">简体中文</a>
        ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.zh-Hant.md">繁體中文</a>
+       ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.ja.md">日本語</a>
+       ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.ko.md">한국어</a>
+       ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.de.md">Deutsch</a>
+       ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.es.md">Español</a>
+       ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.fr.md">Français</a>
+       ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.pt.md">Português</a>
+       ·
       <b>Türkçe</b>
        ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.fa.md">فارسی</a>
+      <br />
       <a href="https://crosspaste.com/en/" target="_blank">Resmi Web Sitesi</a>
        ·
       <a href="https://deepwiki.com/CrossPaste/crosspaste-desktop" target="_blank">Wiki</a>
