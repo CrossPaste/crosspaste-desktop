@@ -162,7 +162,7 @@ abstract class DesktopAppWindowManager(
         MutableStateFlow(
             WindowInfo(
                 show = false,
-                state = appSize.getSearchWindowState(true),
+                state = appSize.getSearchWindowState(),
                 trigger = WindowTrigger.INIT,
             ),
         )
@@ -449,14 +449,14 @@ abstract class DesktopAppWindowManager(
             _searchWindowInfo.value =
                 _searchWindowInfo.value.copy(
                     show = true,
-                    state = appSize.getSearchWindowState(false),
+                    state = appSize.getSearchWindowState(),
                     trigger = windowTrigger,
                 )
         }
     }
 
     fun showSearchWindow(windowTrigger: WindowTrigger) {
-        val state = appSize.getSearchWindowState(false)
+        val state = appSize.getSearchWindowState()
         _searchWindowInfo.update { current ->
             current.copy(
                 show = true,
@@ -467,7 +467,7 @@ abstract class DesktopAppWindowManager(
     }
 
     fun showSearchWindowPreview() {
-        val state = appSize.getSearchWindowState(false)
+        val state = appSize.getSearchWindowState()
         _searchWindowInfo.update { current ->
             current.copy(
                 show = true,
@@ -478,7 +478,7 @@ abstract class DesktopAppWindowManager(
     }
 
     fun refreshSearchWindowState() {
-        val state = appSize.getSearchWindowState(false)
+        val state = appSize.getSearchWindowState()
         _searchWindowInfo.update { current -> current.copy(state = state) }
     }
 

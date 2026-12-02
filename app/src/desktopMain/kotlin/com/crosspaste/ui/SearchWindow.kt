@@ -570,7 +570,7 @@ fun SearchWindow(windowIcon: Painter?) {
 
             SearchWindowContext(searchWindowInfo) {
                 Box {
-                    SideSearchWindowContent()
+                    SideSearchWindowContent(isWindowsBlurEnabled = isWindowsAndSupportBlurEffect)
                     if (bubbleWindowInfo.show) {
                         BubbleModalBarrier(onPress = appWindowManager::requestBubbleAttention)
                     }

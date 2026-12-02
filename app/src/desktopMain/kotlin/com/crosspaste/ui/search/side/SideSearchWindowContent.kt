@@ -10,7 +10,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.*
 import com.crosspaste.platform.Platform
-import com.crosspaste.platform.windows.WindowsVersionHelper
 import com.crosspaste.ui.NotificationHost
 import com.crosspaste.ui.base.ProvideSystemDoubleClickInterval
 import com.crosspaste.ui.model.FocusedElement
@@ -22,22 +21,18 @@ import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
 
 @Composable
-fun SideSearchWindowContent() {
+fun SideSearchWindowContent(isWindowsBlurEnabled: Boolean) {
     val viewModel = koinInject<PasteSelectionViewModel>()
     val platform = koinInject<Platform>()
 
     val isMac = remember { platform.isMacos() }
-    val isWindowsAndSupportBlurEffect =
-        remember {
-            platform.isWindows() && WindowsVersionHelper.isWindows11_22H2OrGreater
-        }
 
     val scope = rememberCoroutineScope()
 
     val backgroundModifier =
         if (isMac) {
             Modifier
-        } else if (isWindowsAndSupportBlurEffect) {
+        } else if (isWindowsBlurEnabled) {
             Modifier.background(AppUIColors.generalBackground.copy(alpha = 0.3f))
         } else {
             Modifier.background(AppUIColors.generalBackground)

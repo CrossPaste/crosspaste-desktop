@@ -32,6 +32,7 @@ import kotlinx.coroutines.launch
 import java.awt.GraphicsConfiguration
 import java.awt.GraphicsDevice
 import java.awt.GraphicsEnvironment
+import java.awt.MouseInfo
 import java.awt.Point
 import java.awt.Toolkit
 import kotlin.math.roundToInt
@@ -228,20 +229,35 @@ class DesktopAppSize(
 
     private var point: Point? = null
 
+    @Volatile
+    private var windowsPointerDeviceId: String? = null
+
     override fun nativeMousePressed(nativeEvent: NativeMouseEvent) {
-        point = nativeEvent.point
+        if (platform.isWindows()) {
+            // Ask AWT for the device instead of comparing physical hook pixels with logical bounds.
+            windowsPointerDeviceId =
+                runCatching { MouseInfo.getPointerInfo()?.device?.getIDstring() }.getOrNull()
+        } else {
+            point = nativeEvent.point
+        }
     }
 
     override fun getGraphicsDevice(): GraphicsDevice {
         val ge = GraphicsEnvironment.getLocalGraphicsEnvironment()
-        val bounds = ge.defaultScreenDevice.defaultConfiguration.bounds
+        val defaultDevice = ge.defaultScreenDevice
         val scDevices = ge.screenDevices
 
+        if (platform.isWindows()) {
+            val deviceId = windowsPointerDeviceId
+            return scDevices.firstOrNull { it.getIDstring() == deviceId } ?: defaultDevice
+        }
+
+        val bounds = defaultDevice.defaultConfiguration.bounds
         return point?.let {
             scDevices.firstOrNull { device ->
                 device.contains(it, bounds.x, bounds.y)
             }
-        } ?: ge.defaultScreenDevice
+        } ?: defaultDevice
     }
 
     override fun getMainWindowState(): WindowState =
@@ -275,7 +291,7 @@ class DesktopAppSize(
             )
         }.getOrNull()
 
-    override fun getSearchWindowState(init: Boolean): WindowState {
+    override fun getSearchWindowState(): WindowState {
         val graphicsDevice = getGraphicsDevice()
         val bounds = graphicsDevice.defaultConfiguration.bounds
         val sideSearchWindowHeight = _appSizeValue.value.sideSearchWindowHeight.toWindowUnits()
