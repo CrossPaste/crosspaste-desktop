@@ -40,5 +40,9 @@ jobs:
       - name: Commit and push changes
         uses: stefanzweifel/git-auto-commit-action@v5
         with:
+          # Explicitly target the default branch: on pull_request_target,
+          # git-auto-commit-action defaults to github.head_ref (the PR branch),
+          # which does not exist in the base repo for fork PRs.
+          branch: ${{ github.event.repository.default_branch }}
           commit_message: ":construction_worker: update contributors in README"
           file_pattern: 'README.md README.zh-CN.md'
