@@ -280,12 +280,7 @@ class DesktopAppSize(
         val bounds = graphicsDevice.defaultConfiguration.bounds
         val sideSearchWindowHeight = _appSizeValue.value.sideSearchWindowHeight.toWindowUnits()
         val x = bounds.x.dp
-        val y =
-            if (init) {
-                bounds.y.dp + bounds.height.dp
-            } else {
-                bounds.y.dp + bounds.height.dp - sideSearchWindowHeight
-            }
+        val y = bounds.y.dp + bounds.height.dp - sideSearchWindowHeight
         return WindowState(
             placement = WindowPlacement.Floating,
             position = WindowPosition(x, y),

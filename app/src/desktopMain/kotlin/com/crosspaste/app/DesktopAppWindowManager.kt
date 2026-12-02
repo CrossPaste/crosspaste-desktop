@@ -370,6 +370,11 @@ abstract class DesktopAppWindowManager(
     }
 
     fun showMainWindow(windowTrigger: WindowTrigger) {
+        // Close the always-on-top search window before raising the main window so
+        // the two Compose/Direct3D windows do not fight over Win32 foreground focus.
+        if (_searchWindowInfo.value.show) {
+            hideSearchWindow()
+        }
         // Re-clamp on every show: resolution, scale, taskbar size or the active
         // display may have changed since the last one. Only the size is updated,
         // so a position the user dragged the window to is preserved.

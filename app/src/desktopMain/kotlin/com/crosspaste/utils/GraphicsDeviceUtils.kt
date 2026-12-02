@@ -11,8 +11,8 @@ fun GraphicsDevice.contains(
     defaultY: Int = 0,
 ): Boolean {
     val bounds = this.defaultConfiguration.bounds
-    val width: Int = this.displayMode.width
-    val height: Int = this.displayMode.height
+    val width: Int = bounds.width
+    val height: Int = bounds.height
 
     val topX = bounds.x - defaultX
     val topY = bounds.y - defaultY
