@@ -18,6 +18,12 @@ interface MacosApi : Library {
         resolver: FileResolverCallback,
     ): Int
 
+    fun writeFilePathsToPasteboard(
+        paths: Array<String>,
+        count: Int,
+        plainText: String?,
+    ): Int
+
     fun getProvideDataCallCount(): Int
 
     fun resetProvideDataCallCount()

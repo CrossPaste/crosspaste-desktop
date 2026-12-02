@@ -85,6 +85,20 @@ object MacAppUtils {
     fun getPasteboardSourceAppInfo(expectedChangeCount: Int): String? =
         MacosApi.getString(INSTANCE.getPasteboardSourceAppInfo(expectedChangeCount))
 
+    /**
+     * Writes [paths] directly to `NSPasteboard.general` as clean `NSPasteboardItem`
+     * entries carrying `public.file-url` (and optional `public.utf8-plain-text` on
+     * the first item) plus the `com.crosspaste` self-origin marker. Returns the new
+     * pasteboard change count on success, or -1 on failure.
+     */
+    fun writeFilePathsToPasteboard(
+        paths: List<String>,
+        plainText: String? = null,
+    ): Int {
+        if (paths.isEmpty()) return -1
+        return INSTANCE.writeFilePathsToPasteboard(paths.toTypedArray(), paths.size, plainText)
+    }
+
     fun isApplicationActive(): Boolean = INSTANCE.isApplicationActive() != 0
 
     fun isPointerOnStatusItem(): Boolean = INSTANCE.isPointerOnStatusItem() != 0

@@ -40,6 +40,7 @@ public func getPasteboardTypes(expectedChangeCount: Int) -> UnsafePointer<CChar>
 
 private var provideDataCallCount: Int32 = 0
 private var activeProviders: [LazyFilePasteboardProvider] = []
+private let pasteboardWriteLock = NSLock()
 
 class LazyFilePasteboardProvider: NSObject, NSPasteboardItemDataProvider {
     private let pathProvider: () -> String?
@@ -69,6 +70,9 @@ public func writeFilesToPasteboard(
     guard count > 0 else { return -1 }
 
     let pasteboard = NSPasteboard.general
+    pasteboardWriteLock.lock()
+    defer { pasteboardWriteLock.unlock() }
+
     pasteboard.clearContents()
 
     activeProviders.removeAll()
@@ -94,6 +98,53 @@ public func writeFilesToPasteboard(
         item.setData(Data(), forType: NSPasteboard.PasteboardType("com.crosspaste"))
         items.append(item)
     }
+
+    let success = pasteboard.writeObjects(items)
+    return success ? pasteboard.changeCount : -1
+}
+
+// Writes file paths directly via NSPasteboard.clearContents() + writeObjects(_:)
+// so each file is a clean NSPasteboardItem with public.file-url on item[0..n-1].
+// Avoids OpenJDK/JBR CClipboard's declareTypes + writeObjects mix, which leaves
+// an empty legacy item[0] (without public.file-url) and a declared-but-empty
+// text/uri-list type ahead of the actual file URL item.
+@_cdecl("writeFilePathsToPasteboard")
+public func writeFilePathsToPasteboard(
+    paths: UnsafePointer<UnsafePointer<CChar>?>?,
+    count: Int32,
+    plainText: UnsafePointer<CChar>?
+) -> Int {
+    guard let paths = paths, count > 0 else { return -1 }
+
+    let crosspasteType = NSPasteboard.PasteboardType("com.crosspaste")
+    let text = plainText.map { String(cString: $0) }
+
+    var items: [NSPasteboardItem] = []
+    items.reserveCapacity(Int(count))
+
+    for i in 0..<Int(count) {
+        guard let cPath = paths[i] else { continue }
+        let path = String(cString: cPath)
+        guard !path.isEmpty else { continue }
+
+        let url = URL(fileURLWithPath: path)
+        let item = NSPasteboardItem()
+        item.setString(url.absoluteString, forType: .fileURL)
+        if items.isEmpty, let text = text {
+            item.setString(text, forType: .string)
+        }
+        item.setData(Data(), forType: crosspasteType)
+        items.append(item)
+    }
+
+    guard !items.isEmpty else { return -1 }
+
+    let pasteboard = NSPasteboard.general
+    pasteboardWriteLock.lock()
+    defer { pasteboardWriteLock.unlock() }
+
+    pasteboard.clearContents()
+    activeProviders.removeAll()
 
     let success = pasteboard.writeObjects(items)
     return success ? pasteboard.changeCount : -1
