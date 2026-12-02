@@ -5,10 +5,28 @@
       <b>Copy anything and paste it on any device, seamlessly</b>
       <br />
       <br />
+      <b>English</b>
+       ·
       <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.zh-CN.md">简体中文</a>
+       ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.zh-Hant.md">繁體中文</a>
+       ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.ja.md">日本語</a>
+       ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.ko.md">한국어</a>
+       ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.de.md">Deutsch</a>
+       ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.es.md">Español</a>
+       ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.fr.md">Français</a>
+       ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.pt.md">Português</a>
        ·
       <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.tr.md">Türkçe</a>
        ·
+      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.fa.md">فارسی</a>
+      <br />
       <a href="https://crosspaste.com/en/" target="_blank">Official Website</a>
        ·
       <a href="https://deepwiki.com/CrossPaste/crosspaste-desktop" target="_blank">Wiki</a>
@@ -48,7 +66,7 @@
 - **🧹 Smart Space Management**: Auto-cleanup options manage pasteboard storage without manual effort.
 - **🔍 Built-in OCR**: Extract text from images locally — no network calls, your screenshots never leave the device.
 - **🤖 MCP Server**: Expose your pasteboard history to AI assistants (Claude, etc.) via the Model Context Protocol.
-- **🌍 Chrome Extension**: Sync clipboard with the browser — copy on a web page, paste on any device.
+- **🌍 Chrome Extension**: Manage local clipboard history right in the browser — use the native apps for cross-device sync.
 - **⌨️ Command-Line**: Copy, paste, and search your history from the terminal and scripts. See the [CLI guide](doc/en/CLI.md).
 
 ## 🏗 Getting Started with Development
@@ -91,7 +109,7 @@ Additionally, a series of technical [blogs](https://crosspaste.com/en/blog/intro
 
 ### 🌍 Building the Chrome Extension
 
-The Chrome extension lives in [`web/`](./web) and is built via Gradle. Node.js (>= 18) is required — the `npmInstall` task will fetch dependencies on first build.
+The Chrome extension lives in [`web/`](./web) and is built via Gradle. Node.js (>= 20) is required — the `npmInstall` task will fetch dependencies on first build.
 
 1. Build the extension
 
@@ -107,7 +125,7 @@ The Chrome extension lives in [`web/`](./web) and is built via Gradle. Node.js (
    - Enable **Developer mode** in the top-right corner
    - Click **Load unpacked** and select the `web/dist/` directory
 
-The extension auto-discovers a CrossPaste desktop app running on the same machine and syncs clipboard content with it. To iterate on extension code, run `npm run dev` inside `web/` for a fast Vite dev loop, then reload the extension in Chrome. The extension imports a Kotlin/JS `core` library produced by `./gradlew :core:jsBrowserProductionLibraryDistribution` (also run as part of `:web:build`) — re-run that task whenever you change `core/` sources.
+The extension works as a standalone local clipboard history manager in Chrome and automatically pauses its clipboard polling when a CrossPaste desktop app is running on the same machine (use the native apps for cross-device sync). To iterate on extension code, run `npm run dev` inside `web/` for a fast Vite dev loop, then reload the extension in Chrome. The extension imports a Kotlin/JS `core` library produced by `./gradlew :core:jsBrowserProductionLibraryDistribution` (also run as part of `:web:build`) — re-run that task whenever you change `core/` sources.
 
 ## 🗺️ Roadmap
 CrossPaste is continuously evolving! **v2.2** brings a full command-line mode — copy, paste, and search your history straight from the terminal. Here's what we're working on next:
