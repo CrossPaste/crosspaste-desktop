@@ -66,7 +66,7 @@
 - **🧹 智慧空間管理**：自動清理選項輕鬆管理剪貼簿儲存空間，無須手動介入。
 - **🔍 內建 OCR**：本機從圖片擷取文字，全程離線，截圖永遠不會離開你的裝置。
 - **🤖 MCP 伺服器**：透過 Model Context Protocol 將剪貼簿歷史提供給 AI 助理（如 Claude 等）使用。
-- **🌍 Chrome 擴充功能**：剪貼簿與瀏覽器同步——在網頁複製，在任意裝置貼上。
+- **🌍 Chrome 擴充功能**：在瀏覽器內管理本機剪貼簿歷史；跨裝置同步請使用原生應用程式。
 - **⌨️ 命令列工具**：在終端機與腳本中複製、貼上及搜尋歷史紀錄。請參閱[命令列指南](doc/zh/CLI.md)。
 
 ## 🏗 開發起步
@@ -109,7 +109,7 @@ systemProp.http.nonProxyHosts=*.nonproxyrepos.com|localhost
 
 ### 🌍 建置 Chrome 擴充功能
 
-Chrome 擴充功能位於 [`web/`](./web) 目錄，透過 Gradle 建置。需要安裝 Node.js（>= 18），首次建置時 `npmInstall` 任務會自動下載相依套件。
+Chrome 擴充功能位於 [`web/`](./web) 目錄，透過 Gradle 建置。需要安裝 Node.js（>= 20），首次建置時 `npmInstall` 任務會自動下載相依套件。
 
 1. 建置擴充功能
 
@@ -125,7 +125,7 @@ Chrome 擴充功能位於 [`web/`](./web) 目錄，透過 Gradle 建置。需要
    - 在右上角開啟**開發人員模式（Developer mode）**
    - 點擊**載入未封裝項目（Load unpacked）**並選擇 `web/dist/` 目錄
 
-擴充功能會自動探索在同一台機器上執行的 CrossPaste 桌面應用程式，並與之同步剪貼簿內容。若要快速迭代擴充功能程式碼，可在 `web/` 中執行 `npm run dev` 進行 Vite 開發循環，接著在 Chrome 中重新載入擴充功能。擴充功能會匯入由 `./gradlew :core:jsBrowserProductionLibraryDistribution` 產生的 Kotlin/JS `core` 函式庫（`:web:build` 也會執行此任務）——每當修改 `core/` 原始碼後，請重新執行此任務。
+擴充功能在 Chrome 中作為獨立的本機剪貼簿歷史管理器運作，當偵測到同一台機器上執行 CrossPaste 桌面應用程式時，會自動暫停自身的剪貼簿輪詢（如需跨裝置同步，請使用原生應用程式）。若要快速迭代擴充功能程式碼，可在 `web/` 中執行 `npm run dev` 進行 Vite 開發循環，接著在 Chrome 中重新載入擴充功能。擴充功能會匯入由 `./gradlew :core:jsBrowserProductionLibraryDistribution` 產生的 Kotlin/JS `core` 函式庫（`:web:build` 也會執行此任務）——每當修改 `core/` 原始碼後，請重新執行此任務。
 
 ## 🗺️ 路線圖
 CrossPaste 正在持續演進！**v2.2** 帶來完整的命令列模式——直接從終端機複製、貼上並搜尋歷史紀錄。接下來我們正在開發：

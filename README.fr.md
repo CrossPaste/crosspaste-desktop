@@ -66,7 +66,7 @@
 - **🧹 Gestion intelligente de l'espace** : Des options de nettoyage automatique gèrent le stockage du presse-papiers sans intervention manuelle.
 - **🔍 OCR intégré** : Extrayez du texte à partir d'images localement — aucun appel réseau, vos captures d'écran ne quittent jamais l'appareil.
 - **🤖 Serveur MCP** : Exposez l'historique de votre presse-papiers aux assistants IA (Claude, etc.) via le Model Context Protocol.
-- **🌍 Extension Chrome** : Synchronisez le presse-papiers avec le navigateur — copiez sur une page web, collez sur n'importe quel appareil.
+- **🌍 Extension Chrome** : Gérez votre historique local du presse-papiers directement dans le navigateur — utilisez les applications natives pour la synchronisation entre appareils.
 - **⌨️ Ligne de commande** : Copiez, collez et recherchez dans votre historique depuis le terminal et vos scripts. Consultez le [guide CLI](doc/en/CLI.md).
 
 ## 🏗 Démarrer le développement
@@ -109,7 +109,7 @@ Par ailleurs, une série d'[articles techniques](https://crosspaste.com/en/blog/
 
 ### 🌍 Compiler l'extension Chrome
 
-L'extension Chrome se trouve dans [`web/`](./web) et est compilée via Gradle. Node.js (>= 18) est requis — la tâche `npmInstall` téléchargera automatiquement les dépendances lors de la première compilation.
+L'extension Chrome se trouve dans [`web/`](./web) et est compilée via Gradle. Node.js (>= 20) est requis — la tâche `npmInstall` téléchargera automatiquement les dépendances lors de la première compilation.
 
 1. Compiler l'extension
 
@@ -125,7 +125,7 @@ L'extension Chrome se trouve dans [`web/`](./web) et est compilée via Gradle. N
    - Activez le **Mode développeur (Developer mode)** en haut à droite
    - Cliquez sur **Charger l'extension non empaquetée (Load unpacked)** et sélectionnez le répertoire `web/dist/`
 
-L'extension détecte automatiquement une application de bureau CrossPaste en cours d'exécution sur la même machine et synchronise le presse-papiers avec elle. Pour itérer rapidement sur le code de l'extension, exécutez `npm run dev` dans `web/` afin de profiter du mode développement Vite, puis rechargez l'extension dans Chrome. L'extension importe une bibliothèque Kotlin/JS `core` produite par `./gradlew :core:jsBrowserProductionLibraryDistribution` (également exécutée dans le cadre de `:web:build`) — relancez cette tâche à chaque modification des sources de `core/`.
+L'extension fonctionne dans Chrome comme gestionnaire autonome d'historique local du presse-papiers et met automatiquement en pause son interrogation du presse-papiers lorsqu'une application de bureau CrossPaste s'exécute sur la même machine (utilisez les applications natives pour la synchronisation entre appareils). Pour itérer rapidement sur le code de l'extension, exécutez `npm run dev` dans `web/` afin de profiter du mode développement Vite, puis rechargez l'extension dans Chrome. L'extension importe une bibliothèque Kotlin/JS `core` produite par `./gradlew :core:jsBrowserProductionLibraryDistribution` (également exécutée dans le cadre de `:web:build`) — relancez cette tâche à chaque modification des sources de `core/`.
 
 ## 🗺️ Feuille de route
 CrossPaste évolue en permanence ! La **v2.2** apporte un mode ligne de commande complet permettant de copier, coller et rechercher dans votre historique directement depuis le terminal. Voici ce sur quoi nous travaillons ensuite :

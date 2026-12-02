@@ -66,7 +66,7 @@
 - **🧹 Intelligente Speicherverwaltung**: Automatische Bereinigungsoptionen verwalten den Speicherplatz der Zwischenablage ohne manuellen Aufwand.
 - **🔍 Integrierte OCR**: Extrahiere Text lokal aus Bildern – ohne Netzwerkaufrufe, deine Screenshots verlassen niemals das Gerät.
 - **🤖 MCP-Server**: Stelle deinen Zwischenablage-Verlauf über das Model Context Protocol KI-Assistenten (wie Claude usw.) zur Verfügung.
-- **🌍 Chrome-Erweiterung**: Synchronisiere die Zwischenablage mit dem Browser – auf einer Webseite kopieren, auf jedem Gerät einfügen.
+- **🌍 Chrome-Erweiterung**: Verwalte deinen lokalen Zwischenablage-Verlauf direkt im Browser – nutze für geräteübergreifende Synchronisierung die nativen Apps.
 - **⌨️ Kommandozeile**: Kopiere, füge ein und durchsuche deinen Verlauf direkt im Terminal und in Skripten. Siehe die [CLI-Anleitung](doc/en/CLI.md).
 
 ## 🏗 Einstieg in die Entwicklung
@@ -109,7 +109,7 @@ Zusätzlich erscheint eine Reihe technischer [Blogbeiträge](https://crosspaste.
 
 ### 🌍 Chrome-Erweiterung bauen
 
-Die Chrome-Erweiterung befindet sich in [`web/`](./web) und wird über Gradle gebaut. Node.js (>= 18) ist erforderlich – der Task `npmInstall` lädt beim ersten Build automatisch die Abhängigkeiten herunter.
+Die Chrome-Erweiterung befindet sich in [`web/`](./web) und wird über Gradle gebaut. Node.js (>= 20) ist erforderlich – der Task `npmInstall` lädt beim ersten Build automatisch die Abhängigkeiten herunter.
 
 1. Erweiterung bauen
 
@@ -125,7 +125,7 @@ Die Chrome-Erweiterung befindet sich in [`web/`](./web) und wird über Gradle ge
    - Oben rechts den **Entwicklermodus (Developer mode)** aktivieren
    - Auf **Entpackte Erweiterung laden (Load unpacked)** klicken und das Verzeichnis `web/dist/` auswählen
 
-Die Erweiterung erkennt automatisch eine auf demselben Rechner laufende CrossPaste-Desktop-App und synchronisiert die Zwischenablage mit ihr. Für schnelle Iterationen am Erweiterungscode führe `npm run dev` in `web/` für einen Vite-Dev-Loop aus und lade die Erweiterung anschließend in Chrome neu. Die Erweiterung importiert eine Kotlin/JS-`core`-Bibliothek, die von `./gradlew :core:jsBrowserProductionLibraryDistribution` erzeugt wird (wird auch im Rahmen von `:web:build` ausgeführt) – führe diesen Task nach jeder Änderung an den `core/`-Quellen erneut aus.
+Die Erweiterung fungiert in Chrome als eigenständiger lokaler Verlauf-Manager für die Zwischenablage und pausiert ihr eigenes Zwischenablage-Polling automatisch, sobald auf demselben Rechner eine CrossPaste-Desktop-App läuft (für geräteübergreifende Synchronisierung nutze die nativen Apps). Für schnelle Iterationen am Erweiterungscode führe `npm run dev` in `web/` für einen Vite-Dev-Loop aus und lade die Erweiterung anschließend in Chrome neu. Die Erweiterung importiert eine Kotlin/JS-`core`-Bibliothek, die von `./gradlew :core:jsBrowserProductionLibraryDistribution` erzeugt wird (wird auch im Rahmen von `:web:build` ausgeführt) – führe diesen Task nach jeder Änderung an den `core/`-Quellen erneut aus.
 
 ## 🗺️ Roadmap
 CrossPaste entwickelt sich ständig weiter! **v2.2** bringt einen vollständigen Kommandozeilenmodus – kopiere, füge ein und durchsuche deinen Verlauf direkt aus dem Terminal. Daran arbeiten wir als Nächstes:

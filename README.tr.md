@@ -66,7 +66,7 @@
 - **🧹 Akıllı Alan Yönetimi**: Otomatik temizleme seçenekleri pano depolamasını manuel çaba gerektirmeden yönetir.
 - **🔍 Yerleşik OCR**: Görsellerden yerel olarak metin çıkarın — ağ çağrısı yok, ekran görüntüleriniz cihazdan asla çıkmaz.
 - **🤖 MCP Sunucusu**: Model Context Protocol aracılığıyla pano geçmişinizi yapay zeka asistanlarına (Claude vb.) açın.
-- **🌍 Chrome Uzantısı**: Panoyu tarayıcıyla senkronize edin — bir web sayfasında kopyalayın, herhangi bir cihaza yapıştırın.
+- **🌍 Chrome Uzantısı**: Yerel pano geçmişinizi doğrudan tarayıcıda yönetin — cihazlar arası senkronizasyon için yerel (native) uygulamaları kullanın.
 - **⌨️ Komut Satırı**: Terminalden ve betiklerden geçmişinizi kopyalayın, yapıştırın ve arayın. [CLI kılavuzuna](doc/en/CLI.md) bakın.
 
 ## 🏗 Geliştirmeye Başlama
@@ -109,7 +109,7 @@ Ek olarak, CrossPaste hakkında bir dizi teknik [blog yazısı](https://crosspas
 
 ### 🌍 Chrome Uzantısını Derleme
 
-Chrome uzantısı [`web/`](./web) içinde yer alır ve Gradle aracılığıyla derlenir. Node.js (>= 18) gereklidir — `npmInstall` görevi ilk derlemede bağımlılıkları indirecektir.
+Chrome uzantısı [`web/`](./web) içinde yer alır ve Gradle aracılığıyla derlenir. Node.js (>= 20) gereklidir — `npmInstall` görevi ilk derlemede bağımlılıkları indirecektir.
 
 1. Uzantıyı derleyin
 
@@ -125,7 +125,7 @@ Chrome uzantısı [`web/`](./web) içinde yer alır ve Gradle aracılığıyla d
    - Sağ üst köşedeki **Geliştirici modu (Developer mode)** seçeneğini etkinleştirin
    - **Paketlenmemiş öğe yükle (Load unpacked)** seçeneğine tıklayın ve `web/dist/` dizinini seçin
 
-Uzantı, aynı makinede çalışan bir CrossPaste masaüstü uygulamasını otomatik olarak keşfeder ve pano içeriğini onunla senkronize eder. Uzantı kodu üzerinde yineleme yapmak için hızlı bir Vite geliştirme döngüsü amacıyla `web/` içinde `npm run dev` komutunu çalıştırın, ardından uzantıyı Chrome'da yeniden yükleyin. Uzantı, `./gradlew :core:jsBrowserProductionLibraryDistribution` tarafından üretilen (`:web:build` kapsamında da çalıştırılan) bir Kotlin/JS `core` kütüphanesini içe aktarır — `core/` kaynaklarını her değiştirdiğinizde bu görevi yeniden çalıştırın.
+Uzantı, Chrome içinde bağımsız bir yerel pano geçmişi yöneticisi olarak çalışır ve aynı makinede bir CrossPaste masaüstü uygulamasının çalıştığını algıladığında kendi pano izlemesini otomatik olarak duraklatır (cihazlar arası senkronizasyon için yerel uygulamaları kullanın). Uzantı kodu üzerinde yineleme yapmak için hızlı bir Vite geliştirme döngüsü amacıyla `web/` içinde `npm run dev` komutunu çalıştırın, ardından uzantıyı Chrome'da yeniden yükleyin. Uzantı, `./gradlew :core:jsBrowserProductionLibraryDistribution` tarafından üretilen (`:web:build` kapsamında da çalıştırılan) bir Kotlin/JS `core` kütüphanesini içe aktarır — `core/` kaynaklarını her değiştirdiğinizde bu görevi yeniden çalıştırın.
 
 ## 🗺️ Yol Haritası
 CrossPaste sürekli gelişiyor! **v2.2**, doğrudan terminalden geçmişinizi kopyalayıp yapıştırmanızı ve aramanızı sağlayan tam bir komut satırı modu getiriyor. Sırada üzerinde çalıştığımız özellikler:

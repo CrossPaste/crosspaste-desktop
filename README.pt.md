@@ -66,7 +66,7 @@
 - **🧹 Gerenciamento inteligente de espaço**: Opções de limpeza automática gerenciam o armazenamento da área de transferência sem esforço manual.
 - **🔍 OCR integrado**: Extraia texto de imagens localmente — sem chamadas de rede; suas capturas de tela nunca saem do dispositivo.
 - **🤖 Servidor MCP**: Exponha o histórico da sua área de transferência para assistentes de IA (Claude, etc.) via Model Context Protocol.
-- **🌍 Extensão do Chrome**: Sincronize a área de transferência com o navegador — copie em uma página da web e cole em qualquer dispositivo.
+- **🌍 Extensão do Chrome**: Gerencie o histórico local da área de transferência direto no navegador — use os aplicativos nativos para sincronização entre dispositivos.
 - **⌨️ Linha de comando**: Copie, cole e pesquise seu histórico pelo terminal e por scripts. Veja o [guia da CLI](doc/en/CLI.md).
 
 ## 🏗 Primeiros passos no desenvolvimento
@@ -109,7 +109,7 @@ Além disso, estamos publicando uma série de [artigos técnicos](https://crossp
 
 ### 🌍 Compilando a extensão do Chrome
 
-A extensão do Chrome fica em [`web/`](./web) e é compilada via Gradle. É necessário ter Node.js (>= 18) — a tarefa `npmInstall` baixará as dependências na primeira compilação.
+A extensão do Chrome fica em [`web/`](./web) e é compilada via Gradle. É necessário ter Node.js (>= 20) — a tarefa `npmInstall` baixará as dependências na primeira compilação.
 
 1. Compile a extensão
 
@@ -125,7 +125,7 @@ A extensão do Chrome fica em [`web/`](./web) e é compilada via Gradle. É nece
    - Ative o **Modo do desenvolvedor (Developer mode)** no canto superior direito
    - Clique em **Carregar sem compactação (Load unpacked)** e selecione o diretório `web/dist/`
 
-A extensão descobre automaticamente um aplicativo desktop do CrossPaste em execução na mesma máquina e sincroniza o conteúdo da área de transferência com ele. Para iterar rapidamente no código da extensão, execute `npm run dev` dentro de `web/` para um ciclo rápido de desenvolvimento com Vite e depois recarregue a extensão no Chrome. A extensão importa uma biblioteca Kotlin/JS `core` gerada por `./gradlew :core:jsBrowserProductionLibraryDistribution` (também executada como parte de `:web:build`) — execute essa tarefa novamente sempre que alterar os arquivos em `core/`.
+A extensão funciona no Chrome como um gerenciador independente de histórico local da área de transferência e pausa automaticamente sua captura quando detecta um aplicativo desktop do CrossPaste em execução na mesma máquina (use os aplicativos nativos para sincronização entre dispositivos). Para iterar rapidamente no código da extensão, execute `npm run dev` dentro de `web/` para um ciclo rápido de desenvolvimento com Vite e depois recarregue a extensão no Chrome. A extensão importa uma biblioteca Kotlin/JS `core` gerada por `./gradlew :core:jsBrowserProductionLibraryDistribution` (também executada como parte de `:web:build`) — execute essa tarefa novamente sempre que alterar os arquivos em `core/`.
 
 ## 🗺️ Roteiro (Roadmap)
 O CrossPaste está em constante evolução! A versão **v2.2** traz um modo completo de linha de comando para copiar, colar e pesquisar seu histórico diretamente do terminal. Veja no que estamos trabalhando a seguir:

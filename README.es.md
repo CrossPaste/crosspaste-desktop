@@ -66,7 +66,7 @@
 - **🧹 Gestión inteligente de espacio**: Las opciones de limpieza automática gestionan el almacenamiento del portapapeles sin esfuerzo manual.
 - **🔍 OCR integrado**: Extrae texto de imágenes localmente — sin llamadas de red; tus capturas de pantalla nunca salen del dispositivo.
 - **🤖 Servidor MCP**: Expone el historial de tu portapapeles a asistentes de IA (Claude, etc.) mediante el Model Context Protocol.
-- **🌍 Extensión de Chrome**: Sincroniza el portapapeles con el navegador — copia en una página web y pega en cualquier dispositivo.
+- **🌍 Extensión de Chrome**: Gestiona el historial local del portapapeles directamente en el navegador — usa las aplicaciones nativas para la sincronización entre dispositivos.
 - **⌨️ Línea de comandos**: Copia, pega y busca en tu historial desde la terminal y scripts. Consulta la [guía de CLI](doc/en/CLI.md).
 
 ## 🏗 Primeros pasos para el desarrollo
@@ -109,7 +109,7 @@ Además, estamos publicando una serie de [artículos técnicos](https://crosspas
 
 ### 🌍 Compilar la extensión de Chrome
 
-La extensión de Chrome se encuentra en [`web/`](./web) y se compila mediante Gradle. Se requiere Node.js (>= 18); la tarea `npmInstall` descargará las dependencias en la primera compilación.
+La extensión de Chrome se encuentra en [`web/`](./web) y se compila mediante Gradle. Se requiere Node.js (>= 20); la tarea `npmInstall` descargará las dependencias en la primera compilación.
 
 1. Compila la extensión
 
@@ -125,7 +125,7 @@ La extensión de Chrome se encuentra en [`web/`](./web) y se compila mediante Gr
    - Activa el **Modo de desarrollador (Developer mode)** en la esquina superior derecha
    - Haz clic en **Cargar descomprimida (Load unpacked)** y selecciona el directorio `web/dist/`
 
-La extensión detecta automáticamente una aplicación de escritorio de CrossPaste en ejecución en la misma máquina y sincroniza el contenido del portapapeles con ella. Para iterar rápidamente sobre el código de la extensión, ejecuta `npm run dev` dentro de `web/` para usar Vite en modo desarrollo y luego recarga la extensión en Chrome. La extensión importa una biblioteca Kotlin/JS `core` generada por `./gradlew :core:jsBrowserProductionLibraryDistribution` (que también se ejecuta como parte de `:web:build`); vuelve a ejecutar esa tarea cada vez que modifiques los archivos fuente de `core/`.
+La extensión funciona en Chrome como un gestor independiente de historial local del portapapeles y pausa automáticamente su sondeo del portapapeles cuando detecta una aplicación de escritorio de CrossPaste en ejecución en la misma máquina (usa las aplicaciones nativas para la sincronización entre dispositivos). Para iterar rápidamente sobre el código de la extensión, ejecuta `npm run dev` dentro de `web/` para usar Vite en modo desarrollo y luego recarga la extensión en Chrome. La extensión importa una biblioteca Kotlin/JS `core` generada por `./gradlew :core:jsBrowserProductionLibraryDistribution` (que también se ejecuta como parte de `:web:build`); vuelve a ejecutar esa tarea cada vez que modifiques los archivos fuente de `core/`.
 
 ## 🗺️ Hoja de ruta
 ¡CrossPaste sigue evolucionando! **v2.2** incorpora un modo completo de línea de comandos para copiar, pegar y buscar en tu historial directamente desde la terminal. Esto es en lo que estamos trabajando a continuación:
