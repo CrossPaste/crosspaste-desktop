@@ -69,6 +69,36 @@ object MacAppUtils {
 
     fun getCurrentActiveAppInfo(): String? = MacosApi.getString(INSTANCE.getCurrentActiveAppInfo())
 
+    fun getPasteboardChangeCount(): Int = INSTANCE.getPasteboardChangeCount()
+
+    /**
+     * Returns the distinct UTI/type strings on the general pasteboard when its
+     * change count still equals [expectedChangeCount], or null if another write
+     * has already landed.
+     */
+    fun getPasteboardTypes(expectedChangeCount: Int): Set<String>? {
+        val raw = MacosApi.getString(INSTANCE.getPasteboardTypes(expectedChangeCount)) ?: return null
+        if (raw.isEmpty()) return emptySet()
+        return raw.split('\n').filterTo(LinkedHashSet()) { it.isNotEmpty() }
+    }
+
+    fun getPasteboardSourceAppInfo(expectedChangeCount: Int): String? =
+        MacosApi.getString(INSTANCE.getPasteboardSourceAppInfo(expectedChangeCount))
+
+    /**
+     * Writes [paths] directly to `NSPasteboard.general` as clean `NSPasteboardItem`
+     * entries carrying `public.file-url` (and optional `public.utf8-plain-text` on
+     * the first item) plus the `com.crosspaste` self-origin marker. Returns the new
+     * pasteboard change count on success, or -1 on failure.
+     */
+    fun writeFilePathsToPasteboard(
+        paths: List<String>,
+        plainText: String? = null,
+    ): Int {
+        if (paths.isEmpty()) return -1
+        return INSTANCE.writeFilePathsToPasteboard(paths.toTypedArray(), paths.size, plainText)
+    }
+
     fun isApplicationActive(): Boolean = INSTANCE.isApplicationActive() != 0
 
     fun isPointerOnStatusItem(): Boolean = INSTANCE.isPointerOnStatusItem() != 0

@@ -162,7 +162,7 @@ abstract class DesktopAppWindowManager(
         MutableStateFlow(
             WindowInfo(
                 show = false,
-                state = appSize.getSearchWindowState(true),
+                state = appSize.getSearchWindowState(),
                 trigger = WindowTrigger.INIT,
             ),
         )
@@ -370,6 +370,11 @@ abstract class DesktopAppWindowManager(
     }
 
     fun showMainWindow(windowTrigger: WindowTrigger) {
+        // Close the always-on-top search window before raising the main window so
+        // the two Compose/Direct3D windows do not fight over Win32 foreground focus.
+        if (_searchWindowInfo.value.show) {
+            hideSearchWindow()
+        }
         // Re-clamp on every show: resolution, scale, taskbar size or the active
         // display may have changed since the last one. Only the size is updated,
         // so a position the user dragged the window to is preserved.
@@ -444,14 +449,14 @@ abstract class DesktopAppWindowManager(
             _searchWindowInfo.value =
                 _searchWindowInfo.value.copy(
                     show = true,
-                    state = appSize.getSearchWindowState(false),
+                    state = appSize.getSearchWindowState(),
                     trigger = windowTrigger,
                 )
         }
     }
 
     fun showSearchWindow(windowTrigger: WindowTrigger) {
-        val state = appSize.getSearchWindowState(false)
+        val state = appSize.getSearchWindowState()
         _searchWindowInfo.update { current ->
             current.copy(
                 show = true,
@@ -462,7 +467,7 @@ abstract class DesktopAppWindowManager(
     }
 
     fun showSearchWindowPreview() {
-        val state = appSize.getSearchWindowState(false)
+        val state = appSize.getSearchWindowState()
         _searchWindowInfo.update { current ->
             current.copy(
                 show = true,
@@ -473,7 +478,7 @@ abstract class DesktopAppWindowManager(
     }
 
     fun refreshSearchWindowState() {
-        val state = appSize.getSearchWindowState(false)
+        val state = appSize.getSearchWindowState()
         _searchWindowInfo.update { current -> current.copy(state = state) }
     }
 
@@ -484,6 +489,13 @@ abstract class DesktopAppWindowManager(
     }
 
     abstract fun getCurrentActiveAppName(): String?
+
+    /**
+     * Resolves the app name declared directly on the pasteboard (e.g. macOS
+     * `org.nspasteboard.source`) when [expectedChangeCount] still matches the
+     * current pasteboard, or null when no explicit source metadata is present.
+     */
+    open fun getPasteboardSourceAppName(expectedChangeCount: Int): String? = null
 
     abstract fun getRunningAppNames(): List<String>
 

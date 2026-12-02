@@ -51,6 +51,8 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import org.jetbrains.skiko.GraphicsApi
+import org.jetbrains.skiko.SkikoProperties
 import org.koin.compose.koinInject
 import java.awt.Desktop
 import java.awt.EventQueue
@@ -86,7 +88,10 @@ fun SearchWindow(windowIcon: Painter?) {
     val isWindows = remember { platform.isWindows() }
     val isWindowsAndSupportBlurEffect =
         remember {
-            platform.isWindows() && WindowsVersionHelper.isWindows11_22H2OrGreater
+            platform.isWindows() &&
+                WindowsVersionHelper.isWindows11_22H2OrGreater &&
+                SkikoProperties.renderApi == GraphicsApi.DIRECT3D &&
+                System.getProperty("crosspaste.windows.blur", "true").toBoolean()
         }
 
     val animationProgress by animateFloatAsState(
@@ -565,7 +570,7 @@ fun SearchWindow(windowIcon: Painter?) {
 
             SearchWindowContext(searchWindowInfo) {
                 Box {
-                    SideSearchWindowContent()
+                    SideSearchWindowContent(isWindowsBlurEnabled = isWindowsAndSupportBlurEffect)
                     if (bubbleWindowInfo.show) {
                         BubbleModalBarrier(onPress = appWindowManager::requestBubbleAttention)
                     }

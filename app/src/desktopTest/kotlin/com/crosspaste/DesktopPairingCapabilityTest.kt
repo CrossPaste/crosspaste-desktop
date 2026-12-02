@@ -54,10 +54,10 @@ class DesktopPairingCapabilityTest {
     }
 
     @Test
-    fun developmentBackendLoadFailureFallsBackToAdvertisingV2() {
+    fun developmentBackendLoadFailureFallsBackToAdvertisingV1() {
         // Capability and provider must stay consistent: a broken libcrypto
-        // means we advertise v2 so peers negotiate v2 instead of selecting a
-        // V3_PIN flow that is doomed to fail at the PAKE provider.
+        // means we advertise v1 (the only non-v3 protocol the server still
+        // accepts) instead of a V3_PIN flow doomed to fail at the PAKE provider.
         val backend =
             resolveDesktopPairingBackend(
                 appEnv = AppEnv.DEVELOPMENT,
@@ -65,13 +65,13 @@ class DesktopPairingCapabilityTest {
                 loadPakeProvider = failingLoader,
             )
 
-        assertEquals(2, backend.capabilityFlag.advertisedPairingVersion)
+        assertEquals(1, backend.capabilityFlag.advertisedPairingVersion)
         assertFalse(backend.capabilityFlag.isPairingV3Enabled)
         assertSame(UnavailablePakeProvider, backend.pakeProvider)
     }
 
     @Test
-    fun developmentInteropOptOutUsesV2WithoutTouchingTheBackend() {
+    fun developmentInteropOptOutUsesV1WithoutTouchingTheBackend() {
         val backend =
             resolveDesktopPairingBackend(
                 appEnv = AppEnv.DEVELOPMENT,
@@ -79,7 +79,7 @@ class DesktopPairingCapabilityTest {
                 loadPakeProvider = forbiddenLoader,
             )
 
-        assertEquals(2, backend.capabilityFlag.advertisedPairingVersion)
+        assertEquals(1, backend.capabilityFlag.advertisedPairingVersion)
         assertFalse(backend.capabilityFlag.isPairingV3Enabled)
         assertSame(UnavailablePakeProvider, backend.pakeProvider)
     }
@@ -94,7 +94,7 @@ class DesktopPairingCapabilityTest {
                     loadPakeProvider = forbiddenLoader,
                 )
 
-            assertEquals(2, backend.capabilityFlag.advertisedPairingVersion)
+            assertEquals(1, backend.capabilityFlag.advertisedPairingVersion)
             assertFalse(backend.capabilityFlag.isPairingV3Enabled)
             assertSame(UnavailablePakeProvider, backend.pakeProvider)
         }
@@ -126,10 +126,10 @@ class DesktopPairingCapabilityTest {
     }
 
     @Test
-    fun bundledLoadFailureDegradesToAdvertisingV2() {
-        // A broken/missing bundled libcrypto must not take pairing down with
-        // it: the device falls back to advertising v2 so peers negotiate SAS,
-        // and the provider stays fail-closed.
+    fun bundledLoadFailureDegradesToAdvertisingV1() {
+        // A broken/missing bundled libcrypto falls back to advertising v1
+        // (QR bearer-token only, since v2 routes are removed) and keeps the
+        // PAKE provider fail-closed.
         val backend =
             resolveDesktopPairingBackend(
                 appEnv = AppEnv.PRODUCTION,
@@ -138,16 +138,16 @@ class DesktopPairingCapabilityTest {
                 loadPakeProvider = failingLoader,
             )
 
-        assertEquals(2, backend.capabilityFlag.advertisedPairingVersion)
+        assertEquals(1, backend.capabilityFlag.advertisedPairingVersion)
         assertFalse(backend.capabilityFlag.isPairingV3Enabled)
         assertSame(UnavailablePakeProvider, backend.pakeProvider)
     }
 
     @Test
-    fun libcryptoLoadFailureComposesIntoSasCredentialSelection() {
-        // The rollout plan's degradation chain end to end: bundled libcrypto
-        // missing -> advertise v2 -> pairing with a v3-capable peer selects
-        // the v2 SAS credential instead of a doomed V3_PIN flow.
+    fun libcryptoLoadFailureComposesIntoQrBearerCredentialSelection() {
+        // Degradation chain end to end: bundled libcrypto missing -> advertise
+        // v1 -> a v3-capable initiator pairing with this acceptor selects
+        // QR_BEARER_TOKEN rather than removed v2 SAS or a doomed V3_PIN flow.
         val backend =
             resolveDesktopPairingBackend(
                 appEnv = AppEnv.PRODUCTION,
@@ -157,10 +157,10 @@ class DesktopPairingCapabilityTest {
             )
 
         assertEquals(
-            PairingCredentialType.SAS_CODE,
+            PairingCredentialType.QR_BEARER_TOKEN,
             selectPairingCredentialType(
-                localPairingVersion = backend.capabilityFlag.advertisedPairingVersion,
-                remotePairingVersion = 3,
+                localPairingVersion = 3,
+                remotePairingVersion = backend.capabilityFlag.advertisedPairingVersion,
             ),
         )
     }
@@ -176,7 +176,7 @@ class DesktopPairingCapabilityTest {
                     loadPakeProvider = forbiddenLoader,
                 )
 
-            assertEquals(2, backend.capabilityFlag.advertisedPairingVersion)
+            assertEquals(1, backend.capabilityFlag.advertisedPairingVersion)
             assertSame(UnavailablePakeProvider, backend.pakeProvider)
         }
     }

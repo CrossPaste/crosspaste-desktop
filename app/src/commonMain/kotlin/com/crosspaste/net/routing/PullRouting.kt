@@ -22,6 +22,7 @@ import com.crosspaste.utils.requireTargetAppInstance
 import com.crosspaste.utils.successResponse
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.*
+import io.ktor.server.application.*
 import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
@@ -42,9 +43,24 @@ fun Routing.pullRouting(
 
     val fileUtils = getFileUtils()
 
+    suspend fun requireSecureIfEnabled(
+        call: ApplicationCall,
+        fromAppInstanceId: String,
+    ): Boolean {
+        if (configManager.getCurrentConfig().enableEncryptSync && call.request.headers["secure"] != "1") {
+            logger.warn {
+                "Rejected unencrypted pull request from $fromAppInstanceId while enableEncryptSync is enabled"
+            }
+            failResponse(call, StandardErrorCode.DECRYPT_FAIL.toErrorCode())
+            return false
+        }
+        return true
+    }
+
     post("/pull/file") {
         getAppInstanceId(call)?.let { fromAppInstanceId ->
             if (!requireTargetAppInstance(call, appInfo)) return@let
+            if (!requireSecureIfEnabled(call, fromAppInstanceId)) return@let
             val pullFileRequest: PullFileRequest = call.receive()
 
             val syncHandler = requireSyncHandler(call, syncRoutingApi, fromAppInstanceId) ?: return@let
@@ -116,6 +132,7 @@ fun Routing.pullRouting(
     get("/pull/pasteBatch") {
         getAppInstanceId(call)?.let { fromAppInstanceId ->
             if (!requireTargetAppInstance(call, appInfo)) return@let
+            if (!requireSecureIfEnabled(call, fromAppInstanceId)) return@let
 
             val syncHandler = requireSyncHandler(call, syncRoutingApi, fromAppInstanceId) ?: return@let
 
@@ -149,6 +166,7 @@ fun Routing.pullRouting(
     get("/pull/pasteBatchById") {
         getAppInstanceId(call)?.let { fromAppInstanceId ->
             if (!requireTargetAppInstance(call, appInfo)) return@let
+            if (!requireSecureIfEnabled(call, fromAppInstanceId)) return@let
 
             val syncHandler = requireSyncHandler(call, syncRoutingApi, fromAppInstanceId) ?: return@let
 
@@ -180,6 +198,7 @@ fun Routing.pullRouting(
     get("/pull/paste") {
         getAppInstanceId(call)?.let { fromAppInstanceId ->
             if (!requireTargetAppInstance(call, appInfo)) return@let
+            if (!requireSecureIfEnabled(call, fromAppInstanceId)) return@let
 
             val syncHandler = requireSyncHandler(call, syncRoutingApi, fromAppInstanceId) ?: return@let
 

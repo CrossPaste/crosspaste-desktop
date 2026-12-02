@@ -20,7 +20,6 @@ import com.crosspaste.path.UserDataPathProvider
 import com.crosspaste.secure.SecureKeyPairSerializer
 import com.crosspaste.secure.SecureStore
 import com.crosspaste.sync.NearbyDeviceManager
-import com.crosspaste.sync.PendingKeyExchangeStore
 import com.crosspaste.sync.PushSessionManager
 import io.ktor.server.application.*
 import io.ktor.server.plugins.compression.*
@@ -36,7 +35,6 @@ class DesktopServerModule(
     networkInterfaceService: NetworkInterfaceService,
     pairingProtocolV3Service: PairingProtocolV3Service,
     pairingVersionCoordinator: PairingVersionCoordinator,
-    pendingKeyExchangeStore: PendingKeyExchangeStore,
     pasteboardService: PasteboardService,
     pasteDao: PasteDao,
     pasteReleaseService: PasteReleaseService,
@@ -62,7 +60,6 @@ class DesktopServerModule(
         networkInterfaceService,
         pairingProtocolV3Service,
         pairingVersionCoordinator,
-        pendingKeyExchangeStore,
         pasteboardService,
         pasteDao,
         pasteReleaseService,

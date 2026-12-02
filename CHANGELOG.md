@@ -2,6 +2,105 @@
 
 All notable changes to this project will be documented in this file.
 
+# [2.3.2] - 2026-12-01
+# Highlights 🌟
+
+- 🔒 **Pairing & pull-route hardening**
+  Retired legacy server-side v2 pairing and unauthenticated remote token triggering,
+  rejected pairing tokens whenever no pairing session is open, rate-limited QR
+  bearer-token trust requests, and enforced encrypted pull requests when encrypted
+  sync is enabled (#5322 #5355).
+
+- 🌐 **Cross-VPN / cross-subnet peer discovery & WebSocket stability**
+  Authenticated pairing and heartbeat requests now record the observed TCP source
+  IP so peers across VPNs (such as Tailscale) or different subnets can learn
+  reachable return addresses automatically, and re-entering an existing peer's IP
+  updates it and reconnects immediately. Outbound heartbeats no longer block when
+  the local server port is not ready, and WebSocket reconnect upgrade, pause
+  gating, queue budgets, and heartbeat probes were tightened (#5345 #5346 #5349
+  #5350 #5353).
+
+- 📋 **Unified clipboard conflict policy (RustDesk, Universal Clipboard & Xcode)**
+  Unified desktop clipboard conflict rules across macOS, Windows, and Linux;
+  recognized RustDesk clipboard markers and macOS Xcode device pasteboard sync to
+  prevent rewrite loops and allow Source Exclusions to match RustDesk in the
+  background; added a one-time hint when Apple Universal Clipboard and CrossPaste
+  both sync Apple devices (#5310 #5311 #5315 #5351 #5352).
+
+- 🔔 **Persistent desktop Notifications & background system alerts**
+  Added a persistent in-app Notifications panel to review saved notices, and
+  delivered error/warning notifications through macOS Notification Center and
+  Windows tray balloons while the main window is hidden (#5316 #5317 #5325
+  #5336).
+
+- 🤖 **MCP latest-item & image content support**
+  `get_paste_item` now returns the latest clipboard item when `id` is omitted,
+  includes absolute file paths and image content, and MCP prefers Streamable HTTP
+  (#5326 #5338).
+
+- 🧩 **Chrome extension converted to local-only clipboard manager**
+  Retired LAN sync and pairing from the Chrome extension while Cloud Clipboard is
+  in development, tightening manifest permissions and keeping standalone local
+  clipboard history management (#5356).
+
+# Bug Fixes 🐛
+
+- :lock: Harden pairing and pull routes (#5355)
+- :bug: Avoid blocking outbound heartbeats when local server port is not ready (#5353)
+- :bug: Recognize RustDesk clipboard marker and unify desktop clipboard conflict policy (#5352)
+- :bug: Record observed peer source IP on authenticated sync requests (#5350)
+- :bug: Add WS pause gating, inbound business queue budget, and extension heartbeat_ack support (#5346)
+- :bug: Fix WebSocket reconnect upgrade, pending request fast-fail, cancellation handling, and heartbeat probe (#5345)
+- :bug: Reject pairing tokens while no pairing session is open (#5322)
+- :bug: Show notifications as tray balloons on Windows while the main window is hidden (#5317)
+- :bug: Post notifications to Notification Center on macOS while the main window is hidden (#5316)
+- :bug: Use the local paste id when writing a received non-file paste to the pasteboard (#5314)
+- :bug: Treat Xcode device pasteboard sync content like Universal Clipboard on macOS (#5310)
+- :bug: Route basePath storage through expect encodeStoredPath/decodeStoredPath (#5308)
+- :bug: Keep bringing the window to the front when AttachThreadInput fails on Windows (#5304)
+- :bug: Hide the paste panel button while a full-screen app is on its display (#5302)
+
+# New Features ✨
+
+- :lipstick: Distinguish iPhone, iPad, and iPhone Duo in device lists (#5342)
+- :sparkles: Let MCP agents read the latest clipboard item and see image content (#5338)
+- :sparkles: Add a persistent desktop notification center (#5325)
+- :sparkles: Show a one-time hint when Universal Clipboard and CrossPaste both sync Apple devices (#5315)
+
+# Multiplatform · Refactor · Code Style 🔨
+
+- :recycle: Convert Chrome extension to local-only clipboard manager (#5356)
+- :hammer: Defer the launch state in GuidePasteDataService (#5343)
+- :globe_with_meridians: Rename the notification center title to avoid the system Notification Center name (#5336)
+- :zap: Log network interface diagnostics only when they change (#5327)
+- :hammer: Replace deprecated Ktor reads and prefer Streamable HTTP for MCP (#5326)
+- :white_check_mark: Remove never-failing and duplicate unit tests (#5306)
+- :art: Fix Kotlin compiler warnings in CI build output (#5303)
+
+# Build & CI 👷
+
+- :construction_worker: Use GITHUB_TOKEN for issue translation and Claude review instead of a bot account PAT (#5333)
+
+# Dependencies ⬆️
+
+- :arrow_up: Bump ch.qos.logback:logback-classic from 1.6.6 to 1.6.8 (#5348)
+- :arrow_up: Bump com.helger:ph-css from 8.4.0 to 8.4.1 (#5347)
+- :arrow_up: Bump gradle-wrapper from 9.9.0 to 9.9.1 (#5344)
+- :arrow_up: Bump com.helger:ph-css from 8.2.3 to 8.4.0 (#5340)
+- :arrow_up: Bump io.mockk:mockk from 1.14.11 to 1.14.12 (#5339)
+- :arrow_up: Bump bundled JBR from 25.0.4.1 b610.67 to b635.79 (#5334)
+- :arrow_up: Bump jmdns from 3.6.3 to 3.6.5 (#5332)
+- :arrow_up: Bump io.github.oshai:kotlin-logging from 8.0.4 to 8.0.6 (#5330)
+- :arrow_up: Bump metadata-extractor from 2.21.0 to 2.22.0 (#5329)
+- :arrow_up: Bump gradle wrapper from 9.8.1 to 9.9.0 (#5328)
+- :arrow_up: Bump io.modelcontextprotocol:kotlin-sdk-server (#5320)
+- :arrow_up: Bump io.github.vinceglb:filekit-dialogs from 0.16.0 to 0.17.0 (#5319)
+- :arrow_up: Bump ktor from 3.5.2 to 3.6.1 (#5318)
+- :arrow_up: Bump com.ibm.icu:icu4j from 78.3 to 79.1 (#5299)
+- :arrow_up: Bump ch.qos.logback:logback-classic from 1.6.5 to 1.6.6 (#5298)
+- :arrow_up: Bump org.jetbrains.kotlinx:kotlinx-serialization-json (#5297)
+- :arrow_up: Bump web vite to 6.4.5 and vitest to 4.1.12 for security fixes (#5295)
+
 # [2.3.1] - 2026-10-28
 # Highlights 🌟
 

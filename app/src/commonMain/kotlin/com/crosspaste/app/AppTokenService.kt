@@ -20,9 +20,9 @@ abstract class AppTokenService : AppTokenApi {
 
     private val scope = namedScope(ioDispatcher, "AppTokenService")
 
-    // Every state mutation (verifier set, refresh counter, overlay visibility,
-    // SAS mode) runs on one consumer coroutine in submission order. Verifier
-    // acquire/release commands update ownership and its counter together.
+    // Every state mutation (verifier set, refresh counter, overlay visibility)
+    // runs on one consumer coroutine in submission order. Verifier acquire and
+    // release commands update ownership and its counter together.
     private val commands = Channel<() -> Unit>(Channel.UNLIMITED)
 
     private val _refreshProgress = MutableStateFlow(0f)
@@ -43,10 +43,6 @@ abstract class AppTokenService : AppTokenApi {
     private val _pendingVerifiers = MutableStateFlow<Set<String>>(emptySet())
 
     override val pendingVerifiers: StateFlow<Set<String>> = _pendingVerifiers.asStateFlow()
-
-    // Written only on the command consumer coroutine; also read by the refresh
-    // loop (a stale read at worst regenerates one random token — benign).
-    private var _sasMode = false
 
     private val _token = MutableStateFlow(randomToken())
 
@@ -96,14 +92,6 @@ abstract class AppTokenService : AppTokenApi {
             this.token.value
                 .concatToString()
                 .toInt()
-
-    override fun setSASToken(sas: Int) {
-        submit {
-            val padded = sas.toString().padStart(6, '0')
-            _token.value = padded.toCharArray()
-            _sasMode = true
-        }
-    }
 
     override fun startRefresh(showToken: Boolean) {
         submit {
@@ -186,14 +174,11 @@ abstract class AppTokenService : AppTokenApi {
         if (refreshCounter == 0) {
             _refresh.value = false
             _showToken.value = false
-            _sasMode = false
         }
     }
 
     private fun refreshToken() {
-        if (!_sasMode) {
-            _token.value = randomToken()
-        }
+        _token.value = randomToken()
         _refreshProgress.value = 0.0f
     }
 

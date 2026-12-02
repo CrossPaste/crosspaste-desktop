@@ -37,8 +37,10 @@ class ClientEncryptPlugin(
                             val processor = secureStore.getMessageProcessor(targetAppInstanceId)
                             val bytes = body.bytes()
                             val ciphertextMessageBytes = processor.encrypt(bytes)
-                            context.body =
+                            val encryptedContent =
                                 ByteArrayContent(ciphertextMessageBytes, contentType = ContentType.Application.Json)
+                            context.body = encryptedContent
+                            proceedWith(encryptedContent)
                         }
                         is OutgoingContent.NoContent -> {
                             // GET / DELETE etc.: the `secure` header only tells the server to

@@ -38,7 +38,7 @@ class AppWindowManagerTest {
         val platform = getPlatformUtils().platform
         val appSize =
             spyk(DesktopAppSize(platform, createConfigManager())) {
-                every { getSearchWindowState(any()) } returns WindowState()
+                every { getSearchWindowState() } returns WindowState()
             }
         return TestWindowManager(appSize, MockOS())
     }
@@ -51,7 +51,7 @@ class AppWindowManagerTest {
 
         val mockDesktopAppSize =
             spyk(DesktopAppSize(platform, createConfigManager())) {
-                every { getSearchWindowState(any()) } returns WindowState()
+                every { getSearchWindowState() } returns WindowState()
             }
 
         val testAppWindowManager =
@@ -201,7 +201,7 @@ class AppWindowManagerTest {
         val defaultState = WindowState(position = WindowPosition(1000.dp, 400.dp), size = DpSize(48.dp, 48.dp))
         val appSize =
             spyk(DesktopAppSize(getPlatformUtils().platform, createConfigManager())) {
-                every { getSearchWindowState(any()) } returns WindowState()
+                every { getSearchWindowState() } returns WindowState()
                 every { getPastePanelButtonWindowState() } returns defaultState
                 // Panel placement asks the real displays, which a headless CI runner lacks
                 every { getPastePanelWindowState(any()) } returns WindowState()

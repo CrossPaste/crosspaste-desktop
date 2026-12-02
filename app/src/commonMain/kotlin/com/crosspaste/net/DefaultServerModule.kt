@@ -22,6 +22,7 @@ import com.crosspaste.net.ws.WS_MAX_FRAME_SIZE
 import com.crosspaste.net.ws.WsMessageHandler
 import com.crosspaste.net.ws.WsSessionManager
 import com.crosspaste.pairing.v3.PairingProtocolV3Service
+import com.crosspaste.pairing.v3.PairingRateLimiter
 import com.crosspaste.pairing.v3.PairingVersionCoordinator
 import com.crosspaste.pairing.v3.WindowOpenSource
 import com.crosspaste.paste.CacheManager
@@ -31,7 +32,6 @@ import com.crosspaste.path.UserDataPathProvider
 import com.crosspaste.secure.SecureKeyPairSerializer
 import com.crosspaste.secure.SecureStore
 import com.crosspaste.sync.NearbyDeviceManager
-import com.crosspaste.sync.PendingKeyExchangeStore
 import com.crosspaste.sync.PushSessionManager
 import com.crosspaste.utils.failResponse
 import com.crosspaste.utils.getJsonUtils
@@ -55,7 +55,6 @@ open class DefaultServerModule(
     private val networkInterfaceService: NetworkInterfaceService,
     private val pairingProtocolV3Service: PairingProtocolV3Service,
     private val pairingVersionCoordinator: PairingVersionCoordinator,
-    private val pendingKeyExchangeStore: PendingKeyExchangeStore,
     private val pasteboardService: PasteboardService,
     private val pasteDao: PasteDao,
     private val pasteReleaseService: PasteReleaseService,
@@ -73,6 +72,8 @@ open class DefaultServerModule(
 ) : ServerModule {
 
     private val logger = KotlinLogging.logger {}
+
+    private val qrTrustRateLimiter = PairingRateLimiter()
 
     override fun installModules(): Application.() -> Unit =
         {
@@ -116,22 +117,20 @@ open class DefaultServerModule(
                     exceptionHandler,
                     nearbyDeviceManager,
                     networkInterfaceService,
-                    pendingKeyExchangeStore,
                     secureKeyPairSerializer,
                     secureStore,
                     syncApi,
                     syncInfoFactory,
                     syncRoutingApi,
                     ::trustSyncInfo,
-                    ::releasePendingKeyExchange,
                     pairingVersionCoordinator,
                     pairingProtocolV3Service::hasActiveSession,
                     { pairingProtocolV3Service.acceptanceWindow.open(WindowOpenSource.REMOTE) },
+                    qrTrustRateLimiter = qrTrustRateLimiter,
                 )
                 pairingV3Routing(
                     pairingProtocolV3Service,
                     pairingVersionCoordinator,
-                    ::releasePendingKeyExchange,
                     ::trustSyncInfo,
                 )
                 pasteRouting(
@@ -165,21 +164,6 @@ open class DefaultServerModule(
                 )
             }
         }
-
-    /**
-     * The single release path for a peer's pending v2 key exchange. Every
-     * stored exchange owns exactly one token-refresh count and one pending
-     * verifier; whoever removes the entry must release both, so all routes
-     * (confirm success/expiry, client cancel, v3 takeover) funnel through here.
-     */
-    private fun releasePendingKeyExchange(appInstanceId: String) {
-        if (pendingKeyExchangeStore.remove(appInstanceId)) {
-            // releaseVerifier decrements only when the verifier is still
-            // pending, so a UI reap that already released this peer (device
-            // went offline) cannot be double-counted here.
-            appTokenApi.releaseVerifier(appInstanceId)
-        }
-    }
 
     private fun trustSyncInfo(
         appInstanceId: String,
