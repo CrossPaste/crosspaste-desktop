@@ -40,6 +40,7 @@ public func getPasteboardTypes(expectedChangeCount: Int) -> UnsafePointer<CChar>
 
 private var provideDataCallCount: Int32 = 0
 private var activeProviders: [LazyFilePasteboardProvider] = []
+private let pasteboardWriteLock = NSLock()
 
 class LazyFilePasteboardProvider: NSObject, NSPasteboardItemDataProvider {
     private let pathProvider: () -> String?
@@ -69,6 +70,9 @@ public func writeFilesToPasteboard(
     guard count > 0 else { return -1 }
 
     let pasteboard = NSPasteboard.general
+    pasteboardWriteLock.lock()
+    defer { pasteboardWriteLock.unlock() }
+
     pasteboard.clearContents()
 
     activeProviders.removeAll()
@@ -136,6 +140,9 @@ public func writeFilePathsToPasteboard(
     guard !items.isEmpty else { return -1 }
 
     let pasteboard = NSPasteboard.general
+    pasteboardWriteLock.lock()
+    defer { pasteboardWriteLock.unlock() }
+
     pasteboard.clearContents()
     activeProviders.removeAll()
 

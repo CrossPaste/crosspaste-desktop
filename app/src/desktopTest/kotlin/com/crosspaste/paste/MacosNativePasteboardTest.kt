@@ -333,6 +333,60 @@ class MacosNativePasteboardTest {
     }
 
     @Test
+    fun `concurrent writeFilePathsToPasteboard calls leave a single complete payload on NSPasteboard`() {
+        val fileA = File.createTempFile("native-pb-concurrent-a", ".zip")
+        val fileB = File.createTempFile("native-pb-concurrent-b", ".pdf")
+        try {
+            fileA.writeText("a")
+            fileB.writeText("b")
+            val expectedPaths = setOf(fileA.canonicalPath, fileB.canonicalPath)
+
+            repeat(15) {
+                val startGate = java.util.concurrent.CountDownLatch(1)
+                val threadError =
+                    java.util.concurrent.atomic
+                        .AtomicReference<Throwable?>()
+                val t1 =
+                    kotlin.concurrent.thread(start = true) {
+                        runCatching {
+                            startGate.await()
+                            assertTrue(MacAppUtils.writeFilePathsToPasteboard(listOf(fileA.absolutePath)) >= 0)
+                        }.onFailure { threadError.compareAndSet(null, it) }
+                    }
+                val t2 =
+                    kotlin.concurrent.thread(start = true) {
+                        runCatching {
+                            startGate.await()
+                            assertTrue(MacAppUtils.writeFilePathsToPasteboard(listOf(fileB.absolutePath)) >= 0)
+                        }.onFailure { threadError.compareAndSet(null, it) }
+                    }
+                startGate.countDown()
+                t1.join(5_000)
+                t2.join(5_000)
+                threadError.get()?.let { throw it }
+
+                val contents = systemClipboard.getContents(null)
+                assertNotNull(contents)
+                @Suppress("UNCHECKED_CAST")
+                val files = contents.getTransferData(DataFlavor.javaFileListFlavor) as List<File>
+                assertEquals(
+                    1,
+                    files.size,
+                    "Concurrent writes must not merge files from two pastes; got ${files.map { it.name }}",
+                )
+                assertTrue(
+                    files[0].canonicalPath in expectedPaths,
+                    "Expected one of $expectedPaths, got ${files[0].canonicalPath}",
+                )
+            }
+        } finally {
+            fileA.delete()
+            fileB.delete()
+            cleanupClipboard()
+        }
+    }
+
+    @Test
     fun `getPasteboardTypes detects concealed types`() {
         try {
             val process =

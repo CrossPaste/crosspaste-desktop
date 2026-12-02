@@ -51,6 +51,11 @@ class MacosPasteboardService(
 
     private var job: Job? = null
 
+    // Serializes in-process writes across both the native NSPasteboard path and
+    // AWT's Clipboard.setContents so clearContents() + writeObjects() cannot
+    // interleave and merge two separate pastes onto the clipboard.
+    private val writeLock = Any()
+
     init {
         startRemotePasteboardListener()
     }
@@ -175,25 +180,13 @@ class MacosPasteboardService(
     }
 
     private fun write(transferable: DesktopWriteTransferable) {
-        val fileRequest = extractNativeFileWriteRequest(transferable)
-        if (fileRequest != null) {
-            val writeChangeCount =
-                runCatching {
-                    MacAppUtils.writeFilePathsToPasteboard(
-                        paths = fileRequest.paths,
-                        plainText = fileRequest.plainText,
-                    )
-                }.onFailure { e ->
-                    logger.warn(e) { "Native macOS file pasteboard write failed, falling back to AWT" }
-                }.getOrDefault(-1)
-            if (writeChangeCount >= 0) {
-                return
-            }
-            logger.warn {
-                "Native macOS file pasteboard write returned $writeChangeCount, falling back to AWT"
-            }
-        }
-        systemClipboard.setContents(transferable, this)
+        writeSerialized(
+            lock = writeLock,
+            transferable = transferable,
+            logger = logger,
+            writeNativeFiles = MacAppUtils::writeFilePathsToPasteboard,
+            writeAwt = { systemClipboard.setContents(it, this) },
+        )
     }
 
     override fun lostOwnership(
@@ -265,6 +258,33 @@ class MacosPasteboardService(
                 paths = files.map { it.absolutePath },
                 plainText = plainText,
             )
+        }
+
+        internal fun writeSerialized(
+            lock: Any,
+            transferable: DesktopWriteTransferable,
+            logger: KLogger,
+            writeNativeFiles: (paths: List<String>, plainText: String?) -> Int,
+            writeAwt: (Transferable) -> Unit,
+        ) {
+            synchronized(lock) {
+                val fileRequest = extractNativeFileWriteRequest(transferable)
+                if (fileRequest != null) {
+                    val writeChangeCount =
+                        runCatching {
+                            writeNativeFiles(fileRequest.paths, fileRequest.plainText)
+                        }.onFailure { e ->
+                            logger.warn(e) { "Native macOS file pasteboard write failed, falling back to AWT" }
+                        }.getOrDefault(-1)
+                    if (writeChangeCount >= 0) {
+                        return
+                    }
+                    logger.warn {
+                        "Native macOS file pasteboard write returned $writeChangeCount, falling back to AWT"
+                    }
+                }
+                writeAwt(transferable)
+            }
         }
 
         /**
