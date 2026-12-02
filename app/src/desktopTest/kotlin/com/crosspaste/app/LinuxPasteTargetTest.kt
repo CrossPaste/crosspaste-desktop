@@ -24,7 +24,7 @@ class LinuxPasteTargetTest {
         val appSize =
             mockk<DesktopAppSize> {
                 every { getMainWindowState() } returns WindowState()
-                every { getSearchWindowState(any()) } returns WindowState()
+                every { getSearchWindowState() } returns WindowState()
             }
         val shortcutKeys =
             mockk<ShortcutKeys> {

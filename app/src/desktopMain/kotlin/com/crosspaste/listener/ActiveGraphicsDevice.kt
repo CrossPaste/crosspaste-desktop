@@ -9,5 +9,5 @@ interface ActiveGraphicsDevice {
 
     fun getMainWindowState(): WindowState
 
-    fun getSearchWindowState(init: Boolean): WindowState
+    fun getSearchWindowState(): WindowState
 }
