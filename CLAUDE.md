@@ -177,3 +177,7 @@ Language: English for commit messages
 ## Issue and Pull Request Language
 
 All GitHub issue titles/bodies and pull request titles/bodies (including summaries, descriptions, and notes) MUST be written in English. Do not use Chinese or any other language in issue/PR content, even when the conversation with the user is in another language. If translating existing non-English text, preserve the technical detail and intent exactly.
+
+## Contributors README Sync
+
+`.github/workflows/contributors.yml` is manually triggered (`workflow_dispatch` only). When you notice or help merge a PR from a new external contributor (a GitHub user not yet listed in the README contributors section), remind the user to trigger the **Update Contributors** workflow.
