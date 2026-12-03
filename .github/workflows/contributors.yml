@@ -2,6 +2,12 @@ name: Update Contributors
 
 on:
   workflow_dispatch:
+    inputs:
+      ensure_login:
+        description: "Optional GitHub login to include if the contributors API cache lags a fresh merge"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -15,6 +21,7 @@ jobs:
       - name: Update contributors in README
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ENSURE_LOGIN: ${{ inputs.ensure_login }}
         run: bash .github/scripts/update-contributors.sh ${{ github.repository }}
 
       - name: Commit and push changes

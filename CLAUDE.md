@@ -180,4 +180,4 @@ All GitHub issue titles/bodies and pull request titles/bodies (including summari
 
 ## Contributors README Sync
 
-`.github/workflows/contributors.yml` is manually triggered (`workflow_dispatch` only). When you notice or help merge a PR from a new external contributor (a GitHub user not yet listed in the README contributors section), remind the user to trigger the **Update Contributors** workflow.
+`.github/workflows/contributors.yml` is manually triggered (`workflow_dispatch` only). When you notice or help merge a PR from a new external contributor (a GitHub user not yet listed in the README contributors section), remind the user to trigger the **Update Contributors** workflow and pass the PR author's GitHub login via the optional `ensure_login` input (so a stale GitHub contributors API cache won't miss them).
