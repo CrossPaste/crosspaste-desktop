@@ -16,6 +16,9 @@ import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import okio.Path.Companion.toOkioPath
+import java.awt.Color
+import java.awt.color.ColorSpace
+import java.awt.color.ICC_Profile
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.Transferable
 import java.awt.datatransfer.UnsupportedFlavorException
@@ -23,11 +26,17 @@ import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.util.zip.Deflater
+import javax.imageio.IIOImage
 import javax.imageio.ImageIO
+import javax.imageio.ImageTypeSpecifier
+import javax.imageio.metadata.IIOMetadataNode
 import kotlin.io.path.createTempDirectory
+import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -234,6 +243,248 @@ class MacosPasteboardNativeImageTest {
                 tempDir.deleteRecursively()
             }
         }
+
+    @Test
+    fun `consumer applies EXIF orientation 6 when saving native jpeg bytes`() =
+        runTest {
+            val tempDir = createTempDirectory("macos-exif-orientation-test").toFile()
+            try {
+                // 80x40 image with distinct corner blocks:
+                // top-left = red, top-right = green, bottom-left = blue, bottom-right = yellow
+                val raw = BufferedImage(80, 40, BufferedImage.TYPE_INT_RGB)
+                val g = raw.createGraphics()
+                g.color = Color(255, 0, 0)
+                g.fillRect(0, 0, 40, 20)
+                g.color = Color(0, 255, 0)
+                g.fillRect(40, 0, 40, 20)
+                g.color = Color(0, 0, 255)
+                g.fillRect(0, 20, 40, 20)
+                g.color = Color(255, 255, 0)
+                g.fillRect(40, 20, 40, 20)
+                g.dispose()
+
+                val jpegWithExif6 = encodeJpegWithExifOrientation(raw, orientation = 6)
+                val fallback = BufferedImage(10, 10, BufferedImage.TYPE_INT_RGB)
+                val delegate = simpleTransferable(macosAwtImageFlavor to fallback)
+                val wrapped =
+                    MacosPasteboardService.wrapWithNativeImage(
+                        awtContents = delegate,
+                        types = setOf("public.jpeg"),
+                    ) { jpegWithExif6 }
+
+                val releasedItems = mutableListOf<PasteItem>()
+                val consumer = createConsumer(tempDir, releasedItems)
+
+                val result =
+                    consumer.consume(
+                        DesktopReadTransferable(wrapped),
+                        PasteSourceContext(source = "Preview", remote = true),
+                    )
+                assertTrue(result.isSuccess)
+                assertEquals(1, releasedItems.size)
+
+                val imagesItem = releasedItems.single() as ImagesPasteItem
+                val saved = ImageIO.read(imagesItem.getFilePaths(tempPathProvider(tempDir)).single().toFile())
+                // Rotating 80x40 by 90 deg CW produces 40x80:
+                // old top-left (red) -> top-right; old bottom-left (blue) -> top-left
+                assertEquals(40, saved.width)
+                assertEquals(80, saved.height)
+                assertColorClose(Color(0, 0, 255), Color(saved.getRGB(5, 5)), tolerance = 20)
+                assertColorClose(Color(255, 0, 0), Color(saved.getRGB(35, 5)), tolerance = 20)
+                assertColorClose(Color(0, 255, 0), Color(saved.getRGB(35, 75)), tolerance = 20)
+                assertColorClose(Color(255, 255, 0), Color(saved.getRGB(5, 75)), tolerance = 20)
+            } finally {
+                tempDir.deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `consumer converts embedded non-sRGB PNG iCCP profile to sRGB on save`() =
+        runTest {
+            val tempDir = createTempDirectory("macos-iccp-srgb-test").toFile()
+            try {
+                // Linear RGB (128, 128, 128) converts to ~188 in sRGB (~0.5^(1/2.2) * 255),
+                // whereas dropping iCCP leaves the saved PNG at 128.
+                val linearProfileBytes = ICC_Profile.getInstance(ColorSpace.CS_LINEAR_RGB).data
+                val pngBytes = encodePngWithIccp(80, 40, Color(128, 128, 128), linearProfileBytes)
+                val downscaled = BufferedImage(40, 20, BufferedImage.TYPE_INT_ARGB)
+                val delegate = simpleTransferable(macosAwtImageFlavor to downscaled)
+                val wrapped =
+                    MacosPasteboardService.wrapWithNativeImage(
+                        awtContents = delegate,
+                        types = setOf("public.png"),
+                    ) { pngBytes }
+
+                val releasedItems = mutableListOf<PasteItem>()
+                val consumer = createConsumer(tempDir, releasedItems)
+
+                val result =
+                    consumer.consume(
+                        DesktopReadTransferable(wrapped),
+                        PasteSourceContext(source = "screencapture", remote = true),
+                    )
+                assertTrue(result.isSuccess)
+                assertEquals(1, releasedItems.size)
+
+                val imagesItem = releasedItems.single() as ImagesPasteItem
+                val saved = ImageIO.read(imagesItem.getFilePaths(tempPathProvider(tempDir)).single().toFile())
+                assertEquals(80, saved.width)
+                assertEquals(40, saved.height)
+                val savedColor = Color(saved.getRGB(10, 10))
+                assertColorClose(Color(188, 188, 188), savedColor, tolerance = 5)
+            } finally {
+                tempDir.deleteRecursively()
+            }
+        }
+
+    @Test
+    fun `decodeNormalizedImage applies EXIF orientation 3 and 8 accurately`() {
+        val raw = BufferedImage(40, 20, BufferedImage.TYPE_INT_RGB)
+        val g = raw.createGraphics()
+        g.color = Color(255, 0, 0)
+        g.fillRect(0, 0, 20, 10)
+        g.color = Color(0, 255, 0)
+        g.fillRect(20, 0, 20, 10)
+        g.color = Color(0, 0, 255)
+        g.fillRect(0, 10, 20, 10)
+        g.color = Color(255, 255, 0)
+        g.fillRect(20, 10, 20, 10)
+        g.dispose()
+
+        val rotated180 = assertNotNull(DesktopImageHandler.decodeNormalizedImage(encodeJpegWithExifOrientation(raw, 3)))
+        assertEquals(40, rotated180.width)
+        assertEquals(20, rotated180.height)
+        assertColorClose(Color(255, 255, 0), Color(rotated180.getRGB(5, 5)), tolerance = 20)
+        assertColorClose(Color(255, 0, 0), Color(rotated180.getRGB(35, 15)), tolerance = 20)
+
+        val rotated270 = assertNotNull(DesktopImageHandler.decodeNormalizedImage(encodeJpegWithExifOrientation(raw, 8)))
+        assertEquals(20, rotated270.width)
+        assertEquals(40, rotated270.height)
+        // Rotating 90 deg CCW: old top-right (green) -> top-left; old top-left (red) -> bottom-left
+        assertColorClose(Color(0, 255, 0), Color(rotated270.getRGB(5, 5)), tolerance = 20)
+        assertColorClose(Color(255, 0, 0), Color(rotated270.getRGB(5, 35)), tolerance = 20)
+    }
+
+    private fun encodeJpegWithExifOrientation(
+        image: BufferedImage,
+        orientation: Int,
+    ): ByteArray {
+        val rawOut = ByteArrayOutputStream()
+        assertTrue(ImageIO.write(image, "jpg", rawOut))
+        val jpeg = rawOut.toByteArray()
+        assertTrue(jpeg.size > 2 && jpeg[0] == 0xFF.toByte() && jpeg[1] == 0xD8.toByte())
+
+        // Minimal big-endian EXIF APP1 segment containing IFD0 with Orientation (tag 0x0112)
+        val exifPayload =
+            byteArrayOf(
+                'E'.code.toByte(),
+                'x'.code.toByte(),
+                'i'.code.toByte(),
+                'f'.code.toByte(),
+                0,
+                0,
+                'M'.code.toByte(),
+                'M'.code.toByte(),
+                0,
+                42,
+                0,
+                0,
+                0,
+                8,
+                0,
+                1,
+                0x01,
+                0x12,
+                0,
+                3,
+                0,
+                0,
+                0,
+                1,
+                ((orientation ushr 8) and 0xFF).toByte(),
+                (orientation and 0xFF).toByte(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+        val segmentLength = exifPayload.size + 2
+        val out = ByteArrayOutputStream(jpeg.size + exifPayload.size + 4)
+        out.write(jpeg, 0, 2)
+        out.write(0xFF)
+        out.write(0xE1)
+        out.write((segmentLength ushr 8) and 0xFF)
+        out.write(segmentLength and 0xFF)
+        out.write(exifPayload)
+        out.write(jpeg, 2, jpeg.size - 2)
+        return out.toByteArray()
+    }
+
+    private fun encodePngWithIccp(
+        width: Int,
+        height: Int,
+        fill: Color,
+        iccProfileBytes: ByteArray,
+    ): ByteArray {
+        val image = BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB)
+        val g = image.createGraphics()
+        g.color = fill
+        g.fillRect(0, 0, width, height)
+        g.dispose()
+
+        val writer = ImageIO.getImageWritersByFormatName("png").next()
+        val out = ByteArrayOutputStream()
+        try {
+            val metadata = writer.getDefaultImageMetadata(ImageTypeSpecifier(image), writer.defaultWriteParam)
+            val root = IIOMetadataNode("javax_imageio_png_1.0")
+            val iccp = IIOMetadataNode("iCCP")
+            iccp.setAttribute("profileName", "TestProfile")
+            iccp.setAttribute("compressionMethod", "deflate")
+            iccp.userObject = deflate(iccProfileBytes)
+            root.appendChild(iccp)
+            metadata.mergeTree("javax_imageio_png_1.0", root)
+
+            ImageIO.createImageOutputStream(out).use { ios ->
+                writer.output = ios
+                writer.write(null, IIOImage(image, null, metadata), writer.defaultWriteParam)
+            }
+        } finally {
+            writer.dispose()
+        }
+        return out.toByteArray()
+    }
+
+    private fun deflate(input: ByteArray): ByteArray {
+        val deflater = Deflater()
+        return try {
+            deflater.setInput(input)
+            deflater.finish()
+            val out = ByteArrayOutputStream()
+            val buffer = ByteArray(4096)
+            while (!deflater.finished()) {
+                val count = deflater.deflate(buffer)
+                if (count > 0) out.write(buffer, 0, count)
+            }
+            out.toByteArray()
+        } finally {
+            deflater.end()
+        }
+    }
+
+    private fun assertColorClose(
+        expected: Color,
+        actual: Color,
+        tolerance: Int,
+    ) {
+        assertTrue(
+            abs(expected.red - actual.red) <= tolerance &&
+                abs(expected.green - actual.green) <= tolerance &&
+                abs(expected.blue - actual.blue) <= tolerance,
+            "Expected color close to $expected (tolerance=$tolerance) but got $actual",
+        )
+    }
 
     private fun tempPathProvider(root: File): UserDataPathProvider =
         mockk {
