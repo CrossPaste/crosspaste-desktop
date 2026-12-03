@@ -1,5 +1,6 @@
 package com.crosspaste.paste
 
+import com.crosspaste.paste.plugin.type.DesktopImageTypePlugin
 import com.crosspaste.platform.macos.MacAppUtils
 import com.crosspaste.platform.macos.api.FileResolverCallback
 import com.crosspaste.platform.macos.api.MacosApi
@@ -11,12 +12,17 @@ import org.junit.jupiter.api.condition.EnabledIf
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
 import java.awt.GraphicsEnvironment
+import java.awt.Image
 import java.awt.Toolkit
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
+import java.awt.image.BufferedImage
 import java.io.File
+import java.io.InputStream
+import javax.imageio.ImageIO
 import javax.swing.SwingUtilities
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
@@ -585,4 +591,123 @@ class MacosNativePasteboardTest {
             cleanupClipboard()
         }
     }
+
+    @Test
+    fun `getPasteboardData preserves full physical resolution for 144 DPI HiDPI PNG on NSPasteboard`() {
+        val tempPng = File.createTempFile("native-pb-hidpi-", ".png")
+        try {
+            val source = BufferedImage(400, 200, BufferedImage.TYPE_INT_ARGB)
+            assertTrue(ImageIO.write(source, "png", tempPng))
+            assertEquals(
+                0,
+                ProcessBuilder("sips", "-s", "dpiWidth", "144", "-s", "dpiHeight", "144", tempPng.absolutePath)
+                    .start()
+                    .waitFor(),
+                "sips should tag PNG as 144 DPI",
+            )
+            val expectedBytes = tempPng.readBytes()
+
+            val writeProcess =
+                ProcessBuilder(
+                    "osascript",
+                    "-l",
+                    "JavaScript",
+                    "-e",
+                    """
+                    ObjC.import("AppKit");
+                    var data = $.NSData.dataWithContentsOfFile(${jsQuoted(tempPng.absolutePath)});
+                    var pb = $.NSPasteboard.generalPasteboard;
+                    pb.clearContents;
+                    pb.setDataForType(data, $("public.png"));
+                    """.trimIndent(),
+                ).start()
+            assertEquals(0, writeProcess.waitFor(), "osascript should write 144 DPI PNG to NSPasteboard")
+
+            val changeCount = MacAppUtils.getPasteboardChangeCount()
+            val types = assertNotNull(MacAppUtils.getPasteboardTypes(changeCount))
+            assertTrue("public.png" in types)
+
+            // Confirm stale changeCount returns null and matching changeCount returns exact bytes
+            assertNull(MacAppUtils.getPasteboardData(changeCount - 1, "public.png"))
+            val rawBytes = assertNotNull(MacAppUtils.getPasteboardData(changeCount, "public.png"))
+            assertContentEquals(expectedBytes, rawBytes)
+
+            val awtContents = assertNotNull(systemClipboard.getContents(null))
+            val awtImage = awtContents.getTransferData(DataFlavor.imageFlavor) as Image
+            assertEquals(200, awtImage.getWidth(null), "AWT CImage downscales 144 DPI PNG to logical width")
+            assertEquals(100, awtImage.getHeight(null), "AWT CImage downscales 144 DPI PNG to logical height")
+
+            val wrapped =
+                MacosPasteboardService.wrapWithNativeImage(awtContents, types) { typeName ->
+                    MacAppUtils.getPasteboardData(changeCount, typeName)
+                }
+            val nativeFlavor = wrapped.transferDataFlavors.first { it.isRepresentationClassInputStream }
+            val awtFlavor = wrapped.transferDataFlavors.first { it == DataFlavor.imageFlavor }
+            assertEquals(DesktopImageTypePlugin.X_JAVA_IMAGE, nativeFlavor.humanPresentableName)
+            assertEquals(awtFlavor.humanPresentableName, nativeFlavor.humanPresentableName)
+            val decoded = ImageIO.read(wrapped.getTransferData(nativeFlavor) as InputStream)
+            assertEquals(400, decoded.width)
+            assertEquals(200, decoded.height)
+        } finally {
+            tempPng.delete()
+            cleanupClipboard()
+        }
+    }
+
+    @Test
+    fun `getPasteboardData preserves full physical resolution for 144 DPI HiDPI TIFF on NSPasteboard`() {
+        val tempPng = File.createTempFile("native-pb-hidpi-tiff-", ".png")
+        try {
+            val source = BufferedImage(400, 200, BufferedImage.TYPE_INT_ARGB)
+            assertTrue(ImageIO.write(source, "png", tempPng))
+            assertEquals(
+                0,
+                ProcessBuilder("sips", "-s", "dpiWidth", "144", "-s", "dpiHeight", "144", tempPng.absolutePath)
+                    .start()
+                    .waitFor(),
+                "sips should tag PNG as 144 DPI",
+            )
+
+            val writeProcess =
+                ProcessBuilder(
+                    "osascript",
+                    "-l",
+                    "JavaScript",
+                    "-e",
+                    """
+                    ObjC.import("AppKit");
+                    var data = $.NSData.dataWithContentsOfFile(${jsQuoted(tempPng.absolutePath)});
+                    var rep = $.NSBitmapImageRep.imageRepWithData(data);
+                    var tiff = rep.TIFFRepresentation;
+                    var pb = $.NSPasteboard.generalPasteboard;
+                    pb.clearContents;
+                    pb.setDataForType(tiff, $("public.tiff"));
+                    """.trimIndent(),
+                ).start()
+            assertEquals(0, writeProcess.waitFor(), "osascript should write 144 DPI TIFF to NSPasteboard")
+
+            val changeCount = MacAppUtils.getPasteboardChangeCount()
+            val types = assertNotNull(MacAppUtils.getPasteboardTypes(changeCount))
+            assertTrue("public.tiff" in types)
+            assertFalse("public.png" in types)
+
+            val awtContents = assertNotNull(systemClipboard.getContents(null))
+            val wrapped =
+                MacosPasteboardService.wrapWithNativeImage(awtContents, types) { typeName ->
+                    MacAppUtils.getPasteboardData(changeCount, typeName)
+                }
+            val nativeFlavor = wrapped.transferDataFlavors.first { it.isRepresentationClassInputStream }
+            val awtFlavor = wrapped.transferDataFlavors.first { it == DataFlavor.imageFlavor }
+            assertEquals(DesktopImageTypePlugin.X_JAVA_IMAGE, nativeFlavor.humanPresentableName)
+            assertEquals(awtFlavor.humanPresentableName, nativeFlavor.humanPresentableName)
+            val decoded = ImageIO.read(wrapped.getTransferData(nativeFlavor) as InputStream)
+            assertEquals(400, decoded.width)
+            assertEquals(200, decoded.height)
+        } finally {
+            tempPng.delete()
+            cleanupClipboard()
+        }
+    }
+
+    private fun jsQuoted(value: String): String = "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 }

@@ -36,6 +36,30 @@ public func getPasteboardTypes(expectedChangeCount: Int) -> UnsafePointer<CChar>
     return UnsafePointer<CChar>(strdup(types.joined(separator: "\n")))
 }
 
+// Reads raw bytes for the requested NSPasteboard type while verifying that
+// the pasteboard changeCount matches expectedChangeCount both before and
+// after reading. Returns a malloc'd buffer (caller frees via free) and writes
+// its byte length to outLength, or returns nil when unavailable.
+@_cdecl("getPasteboardData")
+public func getPasteboardData(
+    expectedChangeCount: Int32,
+    typeName: UnsafePointer<CChar>,
+    outLength: UnsafeMutablePointer<Int32>
+) -> UnsafeMutableRawPointer? {
+    outLength.pointee = 0
+    let pasteboard = NSPasteboard.general
+    let expected = Int(expectedChangeCount)
+    guard pasteboard.changeCount == expected else { return nil }
+    let pbType = NSPasteboard.PasteboardType(String(cString: typeName))
+    guard let data = pasteboard.data(forType: pbType) else { return nil }
+    guard pasteboard.changeCount == expected else { return nil }
+    guard !data.isEmpty, data.count <= Int(Int32.max) else { return nil }
+    guard let buffer = malloc(data.count) else { return nil }
+    data.copyBytes(to: buffer.assumingMemoryBound(to: UInt8.self), count: data.count)
+    outLength.pointee = Int32(data.count)
+    return buffer
+}
+
 // MARK: - Lazy file pasteboard support (NSPasteboardItemDataProvider)
 
 private var provideDataCallCount: Int32 = 0

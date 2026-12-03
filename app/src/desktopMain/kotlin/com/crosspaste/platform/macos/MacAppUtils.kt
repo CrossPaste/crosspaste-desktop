@@ -3,6 +3,7 @@ package com.crosspaste.platform.macos
 import com.crosspaste.platform.macos.api.MacosApi
 import com.crosspaste.platform.macos.api.MacosApi.Companion.INSTANCE
 import com.sun.jna.Pointer
+import com.sun.jna.ptr.IntByReference
 import java.awt.Rectangle
 
 object MacAppUtils {
@@ -80,6 +81,19 @@ object MacAppUtils {
         val raw = MacosApi.getString(INSTANCE.getPasteboardTypes(expectedChangeCount)) ?: return null
         if (raw.isEmpty()) return emptySet()
         return raw.split('\n').filterTo(LinkedHashSet()) { it.isNotEmpty() }
+    }
+
+    /**
+     * Reads raw bytes for [typeName] from the general pasteboard when its change
+     * count still equals [expectedChangeCount], or null when unavailable or moved.
+     */
+    fun getPasteboardData(
+        expectedChangeCount: Int,
+        typeName: String,
+    ): ByteArray? {
+        val length = IntByReference()
+        val ptr = INSTANCE.getPasteboardData(expectedChangeCount, typeName, length)
+        return MacosApi.getByteArray(ptr, length.value)
     }
 
     fun getPasteboardSourceAppInfo(expectedChangeCount: Int): String? =

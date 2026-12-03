@@ -5,6 +5,7 @@ import com.crosspaste.app.DesktopAppWindowManager
 import com.crosspaste.config.CommonConfigManager
 import com.crosspaste.notification.NotificationManager
 import com.crosspaste.paste.item.PasteItem
+import com.crosspaste.paste.plugin.type.DesktopImageTypePlugin
 import com.crosspaste.platform.macos.MacAppUtils
 import com.crosspaste.sound.SoundService
 import com.crosspaste.utils.getControlUtils
@@ -20,6 +21,7 @@ import java.awt.Toolkit
 import java.awt.datatransfer.Clipboard
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.Transferable
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.net.URL
 import kotlin.time.Duration.Companion.milliseconds
@@ -134,12 +136,23 @@ class MacosPasteboardService(
 
         val contents =
             readUnchangedSnapshot(expectedChangeCount, MacAppUtils::getPasteboardChangeCount, logger) {
-                controlUtils.exponentialBackoffUntilValid(
-                    initTime = 20L,
-                    maxTime = 1000L,
-                    isValidResult = ::isValidContents,
-                ) {
-                    getPasteboardContentsBySafe()
+                val awtContents =
+                    controlUtils.exponentialBackoffUntilValid(
+                        initTime = 20L,
+                        maxTime = 1000L,
+                        isValidResult = ::isValidContents,
+                    ) {
+                        getPasteboardContentsBySafe()
+                    } ?: return@readUnchangedSnapshot null
+                if (awtContents == ownerTransferable) {
+                    return@readUnchangedSnapshot awtContents
+                }
+                wrapWithNativeImage(awtContents, types) { typeName ->
+                    runCatching {
+                        MacAppUtils.getPasteboardData(expectedChangeCount, typeName)
+                    }.onFailure { e ->
+                        logger.warn(e) { "Failed to read native macOS pasteboard data for type $typeName" }
+                    }.getOrNull()
                 }
             }
         if (contents == null || contents == ownerTransferable) return
@@ -210,6 +223,56 @@ class MacosPasteboardService(
     }
 
     companion object {
+        private const val MACOS_FILE_URL_TYPE = "public.file-url"
+
+        // Use DesktopImageTypePlugin.X_JAVA_IMAGE ("image/x-java-image") rather than
+        // DataFlavor.imageFlavor.humanPresentableName (which is "Image" with a capital I,
+        // whereas macOS CClipboard reports "image/x-java-image"). Sharing the same
+        // humanPresentableName groups the native InputStream flavor and the AWT Image
+        // fallback under one itemIndex so only a single ImagesPasteItem is created.
+        private fun nativeImageFlavor(mimeType: String): DataFlavor =
+            DataFlavor("$mimeType;class=java.io.InputStream", DesktopImageTypePlugin.X_JAVA_IMAGE)
+
+        // Ordered best-first: prefer lossless compressed PNG, then JPEG, then
+        // uncompressed/multi-format TIFF.
+        internal val NATIVE_IMAGE_TYPES: List<Pair<String, DataFlavor>> =
+            listOf(
+                "public.png" to nativeImageFlavor("image/png"),
+                "Apple PNG pasteboard type" to nativeImageFlavor("image/png"),
+                "public.jpeg" to nativeImageFlavor("image/jpeg"),
+                "public.tiff" to nativeImageFlavor("image/tiff"),
+                "NeXT TIFF v4.0 pasteboard type" to nativeImageFlavor("image/tiff"),
+            )
+
+        /**
+         * Wraps [awtContents] with raw image bytes read directly from `NSPasteboard`
+         * ahead of [DataFlavor.imageFlavor]. On macOS, OpenJDK/JBR's `CImage` decodes
+         * 144 DPI HiDPI screenshots at their logical point size (half width and height),
+         * whereas feeding the raw PNG/JPEG/TIFF bytes through `ImageIO` preserves the
+         * full physical pixel dimensions. If decoding the raw bytes ever fails, the
+         * consumer falls back to the original AWT [DataFlavor.imageFlavor].
+         */
+        internal fun wrapWithNativeImage(
+            awtContents: Transferable,
+            types: Set<String>,
+            readPasteboardData: (String) -> ByteArray?,
+        ): Transferable {
+            if (MACOS_FILE_URL_TYPE in types || awtContents.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                return awtContents
+            }
+            if (!awtContents.isDataFlavorSupported(DataFlavor.imageFlavor)) {
+                return awtContents
+            }
+            for ((typeName, flavor) in NATIVE_IMAGE_TYPES) {
+                if (typeName !in types) continue
+                val bytes = readPasteboardData(typeName)
+                if (bytes != null && bytes.isNotEmpty()) {
+                    return MacosNativeImageTransferable(awtContents, flavor, bytes)
+                }
+            }
+            return awtContents
+        }
+
         internal data class NativeFileWriteRequest(
             val paths: List<String>,
             val plainText: String?,
@@ -311,6 +374,49 @@ class MacosPasteboardService(
                 return null
             }
             return snapshot
+        }
+    }
+}
+
+private class MacosNativeImageTransferable(
+    private val delegate: Transferable,
+    private val nativeImageFlavor: DataFlavor,
+    private val nativeImageBytes: ByteArray,
+) : Transferable {
+
+    private val flavors: Array<DataFlavor> = buildFlavors(delegate.transferDataFlavors, nativeImageFlavor)
+
+    override fun getTransferDataFlavors(): Array<DataFlavor> = flavors.clone()
+
+    override fun isDataFlavorSupported(flavor: DataFlavor): Boolean =
+        flavor == nativeImageFlavor || delegate.isDataFlavorSupported(flavor)
+
+    override fun getTransferData(flavor: DataFlavor): Any =
+        if (flavor == nativeImageFlavor) {
+            ByteArrayInputStream(nativeImageBytes)
+        } else {
+            delegate.getTransferData(flavor)
+        }
+
+    companion object {
+        private fun buildFlavors(
+            delegateFlavors: Array<DataFlavor>,
+            nativeImageFlavor: DataFlavor,
+        ): Array<DataFlavor> {
+            val result = ArrayList<DataFlavor>(delegateFlavors.size + 1)
+            var inserted = false
+            for (flavor in delegateFlavors) {
+                if (flavor == nativeImageFlavor) continue
+                if (!inserted && flavor == DataFlavor.imageFlavor) {
+                    result.add(nativeImageFlavor)
+                    inserted = true
+                }
+                result.add(flavor)
+            }
+            if (!inserted) {
+                result.add(nativeImageFlavor)
+            }
+            return result.toTypedArray()
         }
     }
 }
