@@ -365,6 +365,88 @@ class MacosPasteboardNativeImageTest {
         assertColorClose(Color(255, 0, 0), Color(rotated270.getRGB(5, 35)), tolerance = 20)
     }
 
+    @Test
+    fun `consumer preserves untagged 8-bit and 16-bit grayscale PNG sample values and bit depth`() =
+        runTest {
+            val tempDir = createTempDirectory("macos-untagged-gray-test").toFile()
+            try {
+                // 8-bit untagged grayscale PNG with sample 128
+                val gray8 = BufferedImage(40, 20, BufferedImage.TYPE_BYTE_GRAY)
+                for (y in 0 until 20) {
+                    for (x in 0 until 40) {
+                        gray8.raster.setSample(x, y, 0, 128)
+                    }
+                }
+                val gray8Bytes =
+                    ByteArrayOutputStream()
+                        .apply { assertTrue(ImageIO.write(gray8, "png", this)) }
+                        .toByteArray()
+
+                val fallback = BufferedImage(20, 10, BufferedImage.TYPE_INT_ARGB)
+                val wrapped8 =
+                    MacosPasteboardService.wrapWithNativeImage(
+                        awtContents = simpleTransferable(macosAwtImageFlavor to fallback),
+                        types = setOf("public.png"),
+                    ) { gray8Bytes }
+                val released8 = mutableListOf<PasteItem>()
+                val consumer8 = createConsumer(tempDir, released8)
+                assertTrue(
+                    consumer8
+                        .consume(
+                            DesktopReadTransferable(wrapped8),
+                            PasteSourceContext(source = "test", remote = true),
+                        ).isSuccess,
+                )
+                val saved8 =
+                    ImageIO.read(
+                        (released8.single() as ImagesPasteItem)
+                            .getFilePaths(tempPathProvider(tempDir))
+                            .single()
+                            .toFile(),
+                    )
+                assertEquals(BufferedImage.TYPE_BYTE_GRAY, saved8.type)
+                assertEquals(128, saved8.raster.getSample(10, 10, 0))
+
+                // 16-bit untagged grayscale PNG with sample 32768
+                val gray16 = BufferedImage(40, 20, BufferedImage.TYPE_USHORT_GRAY)
+                for (y in 0 until 20) {
+                    for (x in 0 until 40) {
+                        gray16.raster.setSample(x, y, 0, 32768)
+                    }
+                }
+                val gray16Bytes =
+                    ByteArrayOutputStream()
+                        .apply { assertTrue(ImageIO.write(gray16, "png", this)) }
+                        .toByteArray()
+
+                val wrapped16 =
+                    MacosPasteboardService.wrapWithNativeImage(
+                        awtContents = simpleTransferable(macosAwtImageFlavor to fallback),
+                        types = setOf("public.png"),
+                    ) { gray16Bytes }
+                val released16 = mutableListOf<PasteItem>()
+                val consumer16 = createConsumer(tempDir, released16)
+                assertTrue(
+                    consumer16
+                        .consume(
+                            DesktopReadTransferable(wrapped16),
+                            PasteSourceContext(source = "test", remote = true),
+                        ).isSuccess,
+                )
+                val saved16 =
+                    ImageIO.read(
+                        (released16.single() as ImagesPasteItem)
+                            .getFilePaths(tempPathProvider(tempDir))
+                            .single()
+                            .toFile(),
+                    )
+                assertEquals(BufferedImage.TYPE_USHORT_GRAY, saved16.type)
+                assertEquals(32768, saved16.raster.getSample(10, 10, 0))
+            } finally {
+                tempDir.deleteRecursively()
+            }
+        }
+
     private fun encodeJpegWithExifOrientation(
         image: BufferedImage,
         orientation: Int,

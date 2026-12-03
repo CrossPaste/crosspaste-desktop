@@ -168,10 +168,10 @@ object DesktopImageHandler : ImageHandler<BufferedImage> {
                 reader.setInput(iis, true, false)
                 val image = reader.read(0) ?: return null
                 // JDK's PNGImageReader ignores the PNG iCCP chunk and tags the
-                // resulting BufferedImage as sRGB, so recover the embedded ICC profile
-                // from PNG metadata when present.
+                // resulting BufferedImage with a default color space (CS_sRGB or CS_GRAY),
+                // so recover the embedded ICC profile from PNG metadata when present.
                 val embeddedPngIcc =
-                    if (image.colorModel.colorSpace.isCS_sRGB) {
+                    if (image.colorModel.colorSpace.isDefaultUntaggedColorSpace()) {
                         runCatching {
                             extractPngIccProfile(reader.getImageMetadata(0))?.let { iccBytes ->
                                 ICC_ColorSpace(ICC_Profile.getInstance(iccBytes))
@@ -234,17 +234,23 @@ object DesktopImageHandler : ImageHandler<BufferedImage> {
         }
     }
 
+    private fun ColorSpace.isDefaultUntaggedColorSpace(): Boolean =
+        isCS_sRGB || this == ColorSpace.getInstance(ColorSpace.CS_GRAY)
+
     private fun convertToSrgb(
         image: BufferedImage,
         explicitSourceCs: ColorSpace?,
     ): BufferedImage {
+        if (explicitSourceCs == null && image.colorModel.colorSpace.isDefaultUntaggedColorSpace()) {
+            return image
+        }
         val sourceCs = explicitSourceCs ?: image.colorModel.colorSpace
         if (sourceCs.isCS_sRGB) return image
 
         return runCatching {
             val hasAlpha = image.colorModel.hasAlpha()
             val sourceForConvert =
-                if (explicitSourceCs != null && image.colorModel.colorSpace.isCS_sRGB) {
+                if (explicitSourceCs != null && image.colorModel.colorSpace.isDefaultUntaggedColorSpace()) {
                     tagImageWithColorSpace(image, sourceCs) ?: return image
                 } else {
                     image
@@ -335,12 +341,14 @@ object DesktopImageHandler : ImageHandler<BufferedImage> {
                 8 -> AffineTransform(0.0, -1.0, 1.0, 0.0, 0.0, w)
                 else -> return image
             }
-        val dest =
-            BufferedImage(
-                destWidth,
-                destHeight,
-                if (image.colorModel.hasAlpha()) BufferedImage.TYPE_INT_ARGB else BufferedImage.TYPE_INT_RGB,
-            )
+        val destType =
+            when (image.type) {
+                BufferedImage.TYPE_BYTE_GRAY,
+                BufferedImage.TYPE_USHORT_GRAY,
+                -> image.type
+                else -> if (image.colorModel.hasAlpha()) BufferedImage.TYPE_INT_ARGB else BufferedImage.TYPE_INT_RGB
+            }
+        val dest = BufferedImage(destWidth, destHeight, destType)
         val g2d = dest.createGraphics()
         g2d.drawImage(image, transform, null)
         g2d.dispose()
