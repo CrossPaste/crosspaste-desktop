@@ -454,7 +454,14 @@ jobs:
         id: upload_release_app
         run: |
           echo "Uploading release app to OSS..."
-          ossutil cp -r output/ oss://crosspaste-desktop/${{ env.VERSION }}.${{ env.REVISION }}/
+          # Tune concurrency and multipart sizing for cross-border GitHub
+          # runner -> Shenzhen OSS uploads: default -j 3 and 100 MB threshold
+          # leave 38-81 MB .delta files single-threaded and split 160 MB
+          # packages into tiny ~2.5 MB parts that stall under high RTT.
+          ossutil cp -r -f \
+            --jobs 8 --parallel 4 \
+            --bigfile-threshold 10485760 --part-size 10485760 \
+            output/ "oss://crosspaste-desktop/${{ env.VERSION }}.${{ env.REVISION }}/"
 
       # Stage the Conveyor site to a version-named staging prefix (#4629). The
       # build never touches the live site/ prefix that clients poll for
@@ -468,7 +475,11 @@ jobs:
       # quickly through the CDN and browser caches.
       - name: Stage update site to OSS staging
         run: |
-          mkdir update-site-meta
+          VERSION_FULL="${{ env.VERSION }}.${{ env.REVISION }}"
+          RELEASE_PREFIX="oss://crosspaste-desktop/${VERSION_FULL}"
+          STAGING_PREFIX="oss://crosspaste-desktop/site-staging/${VERSION_FULL}"
+
+          mkdir -p update-site-meta update-site-upload
           for f in metadata.properties appcast-*.rss crosspaste.appinstaller \
                    InRelease Release Packages Packages.xz install.ps1 \
                    download.html icon.svg crosspaste.exe crosspaste.crt; do
@@ -492,13 +503,53 @@ jobs:
           # Drop any marker left by a previous run of this version first, so a
           # re-run never exposes a "complete" flag over a half-re-uploaded
           # staging prefix (|| true: the marker usually doesn't exist yet).
-          ossutil rm -f oss://crosspaste-desktop/site-staging/${{ env.VERSION }}.${{ env.REVISION }}/staging-complete || true
-          ossutil cp -r -f --meta "Cache-Control:public, max-age=2592000" update-site/ oss://crosspaste-desktop/site-staging/${{ env.VERSION }}.${{ env.REVISION }}/packages/
-          ossutil cp -r -f --meta "Cache-Control:public, max-age=300" update-site-meta/ oss://crosspaste-desktop/site-staging/${{ env.VERSION }}.${{ env.REVISION }}/meta/
+          ossutil rm -f "${STAGING_PREFIX}/staging-complete" || true
+
+          # Almost every large package in update-site/ (installers, deltas,
+          # debs, rpms) was just uploaded to ${RELEASE_PREFIX}/ in the step
+          # above. Copy byte-identical objects server-side inside OSS instead
+          # of re-uploading ~2.3 GB across the ocean, and only upload any
+          # remaining files that do not have an exact match in output/.
+          copied=0
+          to_upload=0
+          pkg_list="$(mktemp)"
+          trap 'rm -f "$pkg_list"' EXIT
+          (cd update-site && find . -type f -print0) > "$pkg_list"
+          while IFS= read -r -d '' rel; do
+            rel="${rel#./}"
+            base="$(basename "$rel")"
+            if [ -f "output/$base" ] && cmp -s "update-site/$rel" "output/$base"; then
+              # 512 MB threshold keeps all current packages on single-request
+              # CopyObject (OSS limit is 1 GB) while still falling back to
+              # UploadPartCopy if a future artifact exceeds 512 MB.
+              ossutil cp -f --bigfile-threshold 536870912 \
+                --meta "Cache-Control:public, max-age=2592000" \
+                "${RELEASE_PREFIX}/${base}" \
+                "${STAGING_PREFIX}/packages/${rel}"
+              copied=$((copied + 1))
+            else
+              mkdir -p "update-site-upload/$(dirname "$rel")"
+              mv "update-site/$rel" "update-site-upload/$rel"
+              to_upload=$((to_upload + 1))
+            fi
+          done < "$pkg_list"
+
+          echo "Staged packages: ${copied} server-side copied from ${VERSION_FULL}/, ${to_upload} queued for local upload."
+          if [ "$to_upload" -gt 0 ]; then
+            ossutil cp -r -f \
+              --jobs 8 --parallel 4 \
+              --bigfile-threshold 10485760 --part-size 10485760 \
+              --meta "Cache-Control:public, max-age=2592000" \
+              update-site-upload/ "${STAGING_PREFIX}/packages/"
+          fi
+
+          ossutil cp -r -f --jobs 8 \
+            --meta "Cache-Control:public, max-age=300" \
+            update-site-meta/ "${STAGING_PREFIX}/meta/"
           # Written last: publish-release.yml refuses to publish a staging
           # prefix that lacks this marker (i.e. an unfinished upload).
-          echo "${{ env.VERSION }}.${{ env.REVISION }}" > staging-complete
-          ossutil cp -f staging-complete oss://crosspaste-desktop/site-staging/${{ env.VERSION }}.${{ env.REVISION }}/staging-complete
+          echo "${VERSION_FULL}" > staging-complete
+          ossutil cp -f staging-complete "${STAGING_PREFIX}/staging-complete"
 
       # conveyor default cache directory is .conveyor/cache
       # Avoid caching it, causing Github space payment
