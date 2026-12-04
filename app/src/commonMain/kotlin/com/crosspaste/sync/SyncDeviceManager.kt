@@ -125,6 +125,12 @@ class SyncDeviceManager(
                     }
                 if (result is SuccessResult) {
                     logger.info { "showToken success $host ${syncRuntimeInfo.port}" }
+                } else if (result is FailureResult &&
+                    result.exception.match(StandardErrorCode.NOT_FOUND_API)
+                ) {
+                    // Hardened peers retired GET /sync/showToken (#5355); keep the peer
+                    // UNVERIFIED so the user can still submit a manually opened pairing code.
+                    logger.info { "showToken unsupported (404) on $host ${syncRuntimeInfo.port}; staying UNVERIFIED" }
                 } else {
                     syncRuntimeInfoDao.updateConnectInfo(
                         syncRuntimeInfo.copy(

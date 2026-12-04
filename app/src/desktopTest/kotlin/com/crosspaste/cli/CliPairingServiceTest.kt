@@ -237,10 +237,13 @@ class CliPairingServiceTest {
     @Test
     fun `nearby maps sync infos with the negotiated credential type`() =
         runTest {
-            val fixture = Fixture(localPairingVersion = 2)
+            val fixture = Fixture(localPairingVersion = 1)
             fixture.nearbySyncInfos.value =
                 listOf(
                     syncInfo(pairingVersion = 3),
+                    syncInfo(pairingVersion = 2).let {
+                        it.copy(appInfo = it.appInfo.copy(appInstanceId = "v2-peer"))
+                    },
                     syncInfo(pairingVersion = null).let {
                         it.copy(appInfo = it.appInfo.copy(appInstanceId = "legacy-peer"))
                     },
@@ -248,10 +251,12 @@ class CliPairingServiceTest {
 
             val devices = fixture.service.nearbyDevices(refresh = false)
 
-            assertEquals(2, devices.size)
-            // Local advertises v2, so a v3-capable peer still negotiates SAS
-            assertEquals("SAS_CODE", devices[0].credentialType)
-            assertEquals("QR_BEARER_TOKEN", devices[1].credentialType)
+            assertEquals(3, devices.size)
+            // Hardened v3 peers retired v2 SAS routes (#5355), so a degraded local peer
+            // negotiates QR_BEARER_TOKEN with v3 peers and SAS_CODE only with legacy v2 peers.
+            assertEquals("QR_BEARER_TOKEN", devices[0].credentialType)
+            assertEquals("SAS_CODE", devices[1].credentialType)
+            assertEquals("QR_BEARER_TOKEN", devices[2].credentialType)
             verify(exactly = 0) { fixture.pasteBonjourService.refreshAll() }
         }
 
