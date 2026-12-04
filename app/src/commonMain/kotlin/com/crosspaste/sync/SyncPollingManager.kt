@@ -98,7 +98,7 @@ class SyncPollingManager(
         val newTime = currentNow + delayTime
         val existing = nextExecutionTime.value
         val updatedTime =
-            if (preserveEarlierDeadline && existing > currentNow) {
+            if (preserveEarlierDeadline && existing > 0L) {
                 min(existing, newTime)
             } else {
                 newTime
