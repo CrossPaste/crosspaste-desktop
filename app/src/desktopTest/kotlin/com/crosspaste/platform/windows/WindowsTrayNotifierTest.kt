@@ -32,8 +32,8 @@ class WindowsTrayNotifierTest {
             1
         }
         every { user32.GetClassNameW(ownTray, any(), any()) } answers {
-            "TRAY".toCharArray().copyInto(secondArg())
-            4
+            TRAY_WINDOW_CLASS.toCharArray().copyInto(secondArg())
+            TRAY_WINDOW_CLASS.length
         }
     }
 

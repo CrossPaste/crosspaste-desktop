@@ -43,8 +43,8 @@ ph-css = "8.4.1"
 richeditor = "1.2.1"
 semver = "3.1.0"
 sqldelight = "2.4.1"
-# WindowsTrayIcon (hit test + balloon notifications) relies on ComposeNativeTray internals (window class "TRAY", icon uID 1000); recheck it when bumping.
-native-tray = "2.1.7"
+# WindowsTrayIcon (hit test + balloon notifications) relies on nucleus.tray internals (window class "NucleusTrayWindow", icon uID 1001); recheck it when bumping.
+native-tray = "3.0.0"
 tesseract-platform = "5.5.1-1.5.12"
 turbine = "1.2.1"
 webp-imageio = "0.11.0"
@@ -132,7 +132,7 @@ semver = { module = "io.github.z4kn4fein:semver", version.ref = "semver" }
 sqlite-driver = { module = "app.cash.sqldelight:sqlite-driver", version.ref = "sqldelight" }
 sqlite-native-driver = { module = "app.cash.sqldelight:native-driver", version.ref = "sqldelight" }
 sqldelight-coroutines-extensions = { module = "app.cash.sqldelight:coroutines-extensions", version.ref = "sqldelight" }
-native-tray = { module = "dev.nucleusframework:composenativetray-jvm", version.ref = "native-tray" }
+native-tray = { module = "dev.nucleusframework:nucleus.tray", version.ref = "native-tray" }
 tesseract-platform = { module = "org.bytedeco:tesseract-platform", version.ref = "tesseract-platform" }
 webp-imageio = { module = "com.github.usefulness:webp-imageio", version.ref = "webp-imageio" }
 yaml = { module = "org.yaml:snakeyaml", version.ref = "yaml" }

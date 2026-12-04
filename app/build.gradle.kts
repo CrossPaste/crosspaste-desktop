@@ -355,10 +355,6 @@ private fun initJvmArgs(
             ),
         )
     }
-
-    if (os.isLinux || buildFullPlatform) {
-        jvmArgs(arrayOf("-Dlinux.force.trayType=AppIndicator"))
-    }
 }
 
 tasks.withType<ComposeHotRun>().configureEach {

@@ -25,9 +25,9 @@ import com.crosspaste.platform.Platform
 import com.crosspaste.ui.LocalExitApplication
 import com.crosspaste.ui.base.MenuHelper
 import com.crosspaste.utils.GlobalCoroutineScope.mainCoroutineDispatcher
-import dev.nucleusframework.composenativetray.menu.api.TrayMenuBuilder
-import dev.nucleusframework.composenativetray.tray.api.Tray
-import dev.nucleusframework.composenativetray.utils.isMenuBarInDarkMode
+import dev.nucleusframework.tray.Tray
+import dev.nucleusframework.tray.menu.TrayMenuBuilder
+import dev.nucleusframework.tray.utils.isMenuBarInDarkMode
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.painterResource

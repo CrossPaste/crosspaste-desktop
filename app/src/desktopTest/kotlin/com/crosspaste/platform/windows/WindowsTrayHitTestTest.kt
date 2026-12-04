@@ -42,13 +42,13 @@ class WindowsTrayHitTestTest {
             1
         }
         every { user32.GetClassNameW(any(), any(), any()) } answers {
-            "TRAY".toCharArray().copyInto(secondArg())
-            4
+            TRAY_WINDOW_CLASS.toCharArray().copyInto(secondArg())
+            TRAY_WINDOW_CLASS.length
         }
         every { shell32.Shell_NotifyIconGetRect(any(), any()) } answers {
             val identifier = firstArg<Shell32.NotifyIconIdentifier>()
             assertEquals(ownTray, identifier.hWnd)
-            assertEquals(1000, identifier.uID)
+            assertEquals(TRAY_ICON_ID, identifier.uID)
             assertEquals(if (com.sun.jna.Native.POINTER_SIZE == 8) 40 else 28, identifier.cbSize)
             secondArg<com.sun.jna.platform.win32.WinDef.RECT>().apply {
                 left = -100
