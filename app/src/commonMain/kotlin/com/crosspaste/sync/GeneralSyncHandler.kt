@@ -60,11 +60,15 @@ class GeneralSyncHandler(
             }
     }
 
-    private fun createCallback(onComplete: () -> Unit = {}): ResolveCallback =
+    private fun createCallback(
+        onComplete: () -> Unit = {},
+        onReconnectFailure: suspend () -> Unit = {},
+    ): ResolveCallback =
         ResolveCallback(
             updateVersionRelation = ::updateVersionRelation,
             markPollFailure = {},
             onComplete = onComplete,
+            onReconnectFailure = onReconnectFailure,
         )
 
     // @VisibleForTesting
@@ -183,12 +187,21 @@ class GeneralSyncHandler(
     }
 
     override suspend fun fastReconnect() {
-        // A paired-but-DISCONNECTED peer just proved reachable via mDNS serviceResolved.
-        // Treat that reachability edge as a fresh start: clear the connection-failure
-        // backoff so the polling fallback retries promptly if this immediate attempt
-        // races the peer's server coming up, then drive an immediate reconnect.
-        syncPollingManager.reset()
-        forceResolve()
+        // A paired-but-DISCONNECTED peer just proved reachable via mDNS serviceResolved
+        // or a user-initiated reconnect (QR scan / manual IP entry). Clear the failure
+        // backoff without pushing any already-scheduled earlier poll further out, and
+        // if this immediate attempt still lands in DISCONNECTED (e.g. racing the peer's
+        // server coming up), fall back to the first short retry step while preserving
+        // any earlier scheduled deadline.
+        syncPollingManager.resetBackoffPreservingEarlierDeadline()
+        emitEvent(
+            SyncEvent.ForceResolve(
+                currentSyncRuntimeInfo,
+                createCallback(
+                    onReconnectFailure = { syncPollingManager.failPreservingEarlierDeadline() },
+                ),
+            ),
+        )
     }
 
     override suspend fun updateAllowSend(allowSend: Boolean) {

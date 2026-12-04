@@ -50,6 +50,18 @@ class SyncPollingManager(
         }
     }
 
+    /**
+     * Clears the failure count for a fast-reconnect attempt without pushing an
+     * already-scheduled earlier poll further into the future.
+     */
+    suspend fun resetBackoffPreservingEarlierDeadline() {
+        stateMutex.withLock {
+            failTimeRef.value = 0
+            stateVersionRef.update { it + 1 }
+            updateNextExecutionTimeInternal(preserveEarlierDeadline = true)
+        }
+    }
+
     suspend fun fail() {
         stateMutex.withLock {
             failTimeRef.update { it + 1 }
@@ -59,7 +71,20 @@ class SyncPollingManager(
         }
     }
 
-    private fun updateNextExecutionTimeInternal() {
+    /**
+     * Advances to the next backoff step after a failed fast-reconnect attempt,
+     * keeping whichever is earlier between the newly computed backoff deadline
+     * and any already-scheduled future poll.
+     */
+    suspend fun failPreservingEarlierDeadline() {
+        stateMutex.withLock {
+            failTimeRef.update { it + 1 }
+            stateVersionRef.update { it + 1 }
+            updateNextExecutionTimeInternal(preserveEarlierDeadline = true)
+        }
+    }
+
+    private fun updateNextExecutionTimeInternal(preserveEarlierDeadline: Boolean = false) {
         val currentFailTime = failTimeRef.value
         val delayTime =
             if (currentFailTime > 0) {
@@ -69,8 +94,16 @@ class SyncPollingManager(
                 DEFAULT_POLL_INTERVAL
             }
 
-        val newTime = now() + delayTime
-        nextExecutionTime.value = newTime
+        val currentNow = now()
+        val newTime = currentNow + delayTime
+        val existing = nextExecutionTime.value
+        val updatedTime =
+            if (preserveEarlierDeadline && existing > 0L) {
+                min(existing, newTime)
+            } else {
+                newTime
+            }
+        nextExecutionTime.value = updatedTime
     }
 
     fun startPollingResolve(action: suspend () -> Unit): Job =

@@ -206,4 +206,111 @@ class SyncPollingManagerTest {
             assertEquals(1, h.actionCount, "Action must not run again after cancellation")
             h.scope.cancel()
         }
+
+    @Test
+    fun resetBackoffPreservingEarlierDeadline_keepsEarlierScheduledPoll() =
+        runTest {
+            val h = Harness(this)
+            repeat(7) { h.manager.fail() }
+            h.manager.startPollingResolve { h.actionCount++ }
+            runCurrent()
+            // 60.5s backoff active; advance until 5s remain before the next poll.
+            advanceTimeBy(55_500)
+            runCurrent()
+
+            h.manager.resetBackoffPreservingEarlierDeadline()
+
+            assertEquals(0, h.manager.currentFailCount)
+            assertFiresAt(h, 5_000)
+            h.scope.cancel()
+        }
+
+    @Test
+    fun resetBackoffPreservingEarlierDeadline_capsLongerBackoffToDefaultInterval() =
+        runTest {
+            val h = Harness(this)
+            repeat(7) { h.manager.fail() }
+            h.manager.startPollingResolve { h.actionCount++ }
+            runCurrent()
+
+            // Existing deadline is 60.5s out; resetting caps it to the 60s default.
+            h.manager.resetBackoffPreservingEarlierDeadline()
+
+            assertEquals(0, h.manager.currentFailCount)
+            assertFiresAt(h, 60_000)
+            h.scope.cancel()
+        }
+
+    @Test
+    fun failPreservingEarlierDeadline_pullsFarDeadlineForwardToFirstBackoff() =
+        runTest {
+            val h = Harness(this)
+            h.manager.startPollingResolve { h.actionCount++ }
+            runCurrent()
+            advanceTimeBy(10_000)
+            runCurrent()
+
+            // 50s left on default schedule; a failed fast reconnect pulls retry forward to 1.5s.
+            h.manager.failPreservingEarlierDeadline()
+
+            assertEquals(1, h.manager.currentFailCount)
+            assertFiresAt(h, 1_500)
+            h.scope.cancel()
+        }
+
+    @Test
+    fun failPreservingEarlierDeadline_keepsEvenEarlierScheduledPoll() =
+        runTest {
+            val h = Harness(this)
+            h.manager.startPollingResolve { h.actionCount++ }
+            runCurrent()
+            // Only 500ms remain before the next poll.
+            advanceTimeBy(59_500)
+            runCurrent()
+
+            h.manager.failPreservingEarlierDeadline()
+
+            assertEquals(1, h.manager.currentFailCount)
+            assertFiresAt(h, 500)
+            h.scope.cancel()
+        }
+
+    @Test
+    fun resetBackoffPreservingEarlierDeadline_whenPollAlreadyDue_stillExecutesImmediately() =
+        runTest {
+            val h = Harness(this)
+            repeat(3) { h.manager.fail() }
+            h.manager.startPollingResolve { h.actionCount++ }
+            runCurrent()
+            // Advance exactly to the 4.5s due timestamp without resuming the task scheduled at 4.5s.
+            advanceTimeBy(4_500)
+            assertEquals(0, h.actionCount)
+
+            h.manager.resetBackoffPreservingEarlierDeadline()
+            runCurrent()
+
+            assertEquals(0, h.manager.currentFailCount)
+            assertEquals(1, h.actionCount, "Due poll must not be deferred by fast-reconnect reset")
+            assertFiresAt(h, 60_000)
+            h.scope.cancel()
+        }
+
+    @Test
+    fun failPreservingEarlierDeadline_whenPollAlreadyDue_stillExecutesImmediately() =
+        runTest {
+            val h = Harness(this)
+            h.manager.startPollingResolve { h.actionCount++ }
+            runCurrent()
+            // Advance exactly to the 60s due timestamp without resuming the task scheduled at 60s.
+            advanceTimeBy(60_000)
+            assertEquals(0, h.actionCount)
+
+            h.manager.failPreservingEarlierDeadline()
+            runCurrent()
+
+            assertEquals(1, h.manager.currentFailCount)
+            assertEquals(1, h.actionCount, "Due poll must not be deferred by fast-reconnect failure")
+            assertFiresAt(h, 1_500)
+            h.scope.cancel()
+        }
 }

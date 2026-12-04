@@ -118,7 +118,9 @@ class SyncResolver(
                     }
 
                     is SyncEvent.ForceResolve -> {
-                        syncRuntimeInfo.forceResolve(event.callback)
+                        if (syncRuntimeInfo.forceResolve(event.callback) == SyncState.DISCONNECTED) {
+                            event.callback.onReconnectFailure()
+                        }
                     }
 
                     is SyncEvent.TrustByBearerToken -> {
@@ -508,7 +510,7 @@ class SyncResolver(
         } ?: discoverAndConnect(callback)
     }
 
-    private suspend fun SyncRuntimeInfo.forceResolve(callback: ResolveCallback) {
+    private suspend fun SyncRuntimeInfo.forceResolve(callback: ResolveCallback): Int {
         logger.info { "Force resolve $appInstanceId" }
         // Invalidate the heartbeat advertisement cache so explicit refreshes, fast reconnects,
         // and WebSocket drop recoveries re-send one authenticated SyncInfo heartbeat (allowing
@@ -516,7 +518,7 @@ class SyncResolver(
         // stays empty).
         lastHeartbeatAdvertised.remove(appInstanceId)
         refreshSyncInfo(appInstanceId, hostInfoList)
-        resolve(callback)
+        return resolve(callback)
     }
 
     /**
