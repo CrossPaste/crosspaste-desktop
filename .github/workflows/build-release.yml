@@ -512,6 +512,9 @@ jobs:
           # remaining files that do not have an exact match in output/.
           copied=0
           to_upload=0
+          pkg_list="$(mktemp)"
+          trap 'rm -f "$pkg_list"' EXIT
+          (cd update-site && find . -type f -print0) > "$pkg_list"
           while IFS= read -r -d '' rel; do
             rel="${rel#./}"
             base="$(basename "$rel")"
@@ -529,7 +532,7 @@ jobs:
               mv "update-site/$rel" "update-site-upload/$rel"
               to_upload=$((to_upload + 1))
             fi
-          done < <(cd update-site && find . -type f -print0)
+          done < "$pkg_list"
 
           echo "Staged packages: ${copied} server-side copied from ${VERSION_FULL}/, ${to_upload} queued for local upload."
           if [ "$to_upload" -gt 0 ]; then
