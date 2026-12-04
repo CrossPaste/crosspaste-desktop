@@ -624,4 +624,53 @@ class GeneralSyncHandlerTest {
             assertEquals(before, after)
             childScope.cancel()
         }
+
+    @Test
+    fun fastReconnectCallback_onReconnectFailure_incrementsFailCount() =
+        runTest {
+            val emitter = TestEmitter()
+            val childScope = CoroutineScope(coroutineContext + Job())
+            val syncRuntimeInfo = createSyncRuntimeInfo(connectState = SyncState.DISCONNECTED)
+
+            val handler = GeneralSyncHandler(syncRuntimeInfo, emitter.emitEvent, childScope)
+            advanceTimeBy(SMALL_ADVANCE_MS)
+
+            repeat(3) { handler.createPollingCallback().markPollFailure() }
+            emitter.events.clear()
+
+            handler.fastReconnect()
+            advanceTimeBy(SMALL_ADVANCE_MS)
+
+            assertEquals(0, handler.syncPollingManager.currentFailCount)
+            val forceEvent = emitter.events.filterIsInstance<SyncEvent.ForceResolve>().single()
+
+            // Ordinary poll-failure hook stays a no-op; fast-reconnect failure hook advances to step 1.
+            forceEvent.callback.markPollFailure()
+            assertEquals(0, handler.syncPollingManager.currentFailCount)
+
+            forceEvent.callback.onReconnectFailure()
+            assertEquals(1, handler.syncPollingManager.currentFailCount)
+            childScope.cancel()
+        }
+
+    @Test
+    fun forceResolveCallback_onReconnectFailure_isNoOp() =
+        runTest {
+            val emitter = TestEmitter()
+            val childScope = CoroutineScope(coroutineContext + Job())
+            val syncRuntimeInfo = createConnectedSyncRuntimeInfo()
+
+            val handler = GeneralSyncHandler(syncRuntimeInfo, emitter.emitEvent, childScope)
+            advanceTimeBy(SMALL_ADVANCE_MS)
+
+            handler.forceResolve()
+            advanceTimeBy(SMALL_ADVANCE_MS)
+
+            val forceEvent = emitter.events.filterIsInstance<SyncEvent.ForceResolve>().single()
+            val before = handler.syncPollingManager.currentFailCount
+            forceEvent.callback.onReconnectFailure()
+
+            assertEquals(before, handler.syncPollingManager.currentFailCount)
+            childScope.cancel()
+        }
 }

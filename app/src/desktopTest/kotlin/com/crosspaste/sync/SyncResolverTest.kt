@@ -2060,6 +2060,54 @@ class SyncResolverTest {
             assertEquals(0, counter.calls)
         }
 
+    @Test
+    fun forceResolve_unreachable_invokesOnReconnectFailureWithoutMarkingPollFailure() =
+        runTest {
+            val deps = TestDeps()
+            val resolver = deps.createResolver()
+            val syncRuntimeInfo = createSyncRuntimeInfo()
+            deps.stubDbRead(syncRuntimeInfo)
+            deps.stubUnreachable()
+
+            var pollFailures = 0
+            var reconnectFailures = 0
+            val callback =
+                ResolveCallback(
+                    updateVersionRelation = {},
+                    markPollFailure = { pollFailures++ },
+                    onReconnectFailure = { reconnectFailures++ },
+                )
+            resolver.emitEvent(SyncEvent.ForceResolve(syncRuntimeInfo, callback))
+
+            assertEquals(0, pollFailures)
+            assertEquals(1, reconnectFailures)
+        }
+
+    @Test
+    fun forceResolve_reconnects_doesNotInvokeOnReconnectFailure() =
+        runTest {
+            val deps = TestDeps()
+            val resolver = deps.createResolver()
+            val syncRuntimeInfo = createSyncRuntimeInfo()
+            deps.stubDbRead(syncRuntimeInfo)
+            coEvery { deps.telnetHelper.telnet(any(), any(), any()) } returns null
+            coEvery { deps.telnetHelper.switchHost(any(), any(), any(), any()) } returns
+                Pair(HostInfo(24, "192.168.1.100"), TelnetResult(VersionRelation.EQUAL_TO, null))
+            coEvery { deps.secureStore.existCryptPublicKey(any()) } returns true
+            coEvery { deps.syncClientApi.heartbeat(any(), any(), any()) } returns
+                SuccessResult(VersionRelation.EQUAL_TO)
+
+            var reconnectFailures = 0
+            val callback =
+                ResolveCallback(
+                    updateVersionRelation = {},
+                    onReconnectFailure = { reconnectFailures++ },
+                )
+            resolver.emitEvent(SyncEvent.ForceResolve(syncRuntimeInfo, callback))
+
+            assertEquals(0, reconnectFailures)
+        }
+
     // ========== F. resolveExtension ==========
 
     @Test
