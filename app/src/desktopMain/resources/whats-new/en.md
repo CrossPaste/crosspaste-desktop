@@ -1,7 +1,10 @@
-# [2.3.2] - 2026-12-01
+# [2.3.2] - 2026-12-04
 
 ## 🔒 Stronger pairing & sync security, better VPN connectivity
-Retired legacy v2 pairing, rejected pairing tokens when no pairing session is open, rate-limited QR pairing requests, and enforced encryption on pull requests whenever encrypted sync is turned on. Sync over VPNs such as Tailscale or across subnets now learns reachable peer addresses automatically, and re-entering an existing device's IP updates it and reconnects right away. WebSocket reconnection, pause handling, and heartbeat startup are also more reliable.
+Retired legacy v2 pairing, rejected pairing tokens when no pairing session is open, rate-limited QR pairing requests, and enforced encryption on pull requests whenever encrypted sync is turned on. Sync over VPNs such as Tailscale or across subnets now learns reachable peer addresses automatically, and re-entering an existing device's IP updates it and reconnects right away. WebSocket reconnection, pause handling, heartbeat startup, and retry timing after reconnect failures are also more reliable.
+
+## 🖥️ macOS, Windows & Linux fixes
+On macOS, screenshots now preserve their full HiDPI resolution with Display P3 color normalization and EXIF orientation applied, and file pastes are written directly via the native pasteboard. On Windows, multi-monitor, portrait, and HiDPI display detection, window focus transitions, and Windows 11 search window blur handling have been fixed. On Linux, migrating the system tray backend resolves abnormal left-click behavior on KDE Plasma.
 
 ## 📋 Clipboard conflict protection & smoother desktop behavior
 CrossPaste now recognizes RustDesk clipboard writes and Xcode device pasteboard sync on macOS to prevent sync loops and let Source Exclusions match RustDesk even in the background. When both Apple Universal Clipboard and CrossPaste sync the same Apple devices, a one-time notice explains how to avoid duplicate writes. The floating paste button now hides automatically while a full-screen app is on its display, and Windows window activation is more reliable.
@@ -16,7 +19,7 @@ MCP agents can now read the latest clipboard item directly, receive image conten
 Retired LAN sync and pairing from the Chrome extension while Cloud Clipboard is in development; the extension continues to work as a standalone local clipboard history manager.
 
 ## ✨ Device icons & runtime updates
-Device lists now show distinct icons for iPhone, iPad, and iPhone Duo. Updated the bundled runtime with fixes for Windows shutdown hangs, macOS rendering and full-screen menu bar clicks, and Wayland.
+Device lists now show distinct icons for iPhone, iPad, and iPhone Duo. Updated the UI framework and bundled runtime with fixes for Windows shutdown hangs, macOS rendering and full-screen menu bar clicks, and Wayland.
 
 # [2.3.1] - 2026-10-28
 

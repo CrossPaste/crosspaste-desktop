@@ -2,23 +2,34 @@
 
 All notable changes to this project will be documented in this file.
 
-# [2.3.2] - 2026-12-01
+# [2.3.2] - 2026-12-04
 # Highlights 🌟
 
 - 🔒 **Pairing & pull-route hardening**
   Retired legacy server-side v2 pairing and unauthenticated remote token triggering,
   rejected pairing tokens whenever no pairing session is open, rate-limited QR
-  bearer-token trust requests, and enforced encrypted pull requests when encrypted
-  sync is enabled (#5322 #5355).
+  bearer-token trust requests, enforced encrypted pull requests when encrypted sync
+  is enabled, and ensured degraded peers fall back cleanly instead of calling
+  removed v2 routes (#5322 #5355 #5371).
 
 - 🌐 **Cross-VPN / cross-subnet peer discovery & WebSocket stability**
   Authenticated pairing and heartbeat requests now record the observed TCP source
   IP so peers across VPNs (such as Tailscale) or different subnets can learn
   reachable return addresses automatically, and re-entering an existing peer's IP
   updates it and reconnects immediately. Outbound heartbeats no longer block when
-  the local server port is not ready, and WebSocket reconnect upgrade, pause
+  the local server port is not ready, `fastReconnect` preserves earlier poll
+  deadlines and retries promptly on failure, and WebSocket reconnect upgrade, pause
   gating, queue budgets, and heartbeat probes were tightened (#5345 #5346 #5349
-  #5350 #5353).
+  #5350 #5353 #5369).
+
+- 🖥️ **macOS native clipboard, Windows multi-monitor, and Linux tray fixes**
+  macOS clipboard image reads now pull raw bytes directly from `NSPasteboard` to
+  preserve full HiDPI screenshot resolution with Display P3 sRGB normalization and
+  EXIF orientation, and file pastes write directly via native `NSPasteboard`.
+  Windows multi-monitor/portrait/HiDPI detection, focus contention, and Windows 11
+  search window blur compatibility were fixed. System tray migrated from
+  `ComposeNativeTray` to `nucleus.tray 3.0.0`, resolving abnormal KDE Plasma tray
+  left-click behavior (#5208 #5358 #5360 #5361 #5364 #5366 #5367).
 
 - 📋 **Unified clipboard conflict policy (RustDesk, Universal Clipboard & Xcode)**
   Unified desktop clipboard conflict rules across macOS, Windows, and Linux;
@@ -45,6 +56,11 @@ All notable changes to this project will be documented in this file.
 
 # Bug Fixes 🐛
 
+- :bug: Avoid removed v2 SAS negotiation and keep peer unverified on showToken 404 (#5371)
+- :bug: Preserve earlier poll deadline and retry promptly on fastReconnect failure (#5369)
+- :bug: Preserve full HiDPI screenshot resolution when reading macOS clipboard (#5367)
+- :bug: Write macOS file pastes directly via native NSPasteboard (#5361)
+- :bug: Fix Windows multi-monitor display detection, focus contention, and search window blur (#5358)
 - :lock: Harden pairing and pull routes (#5355)
 - :bug: Avoid blocking outbound heartbeats when local server port is not ready (#5353)
 - :bug: Recognize RustDesk clipboard marker and unify desktop clipboard conflict policy (#5352)
@@ -77,12 +93,22 @@ All notable changes to this project will be documented in this file.
 - :white_check_mark: Remove never-failing and duplicate unit tests (#5306)
 - :art: Fix Kotlin compiler warnings in CI build output (#5303)
 
+# Documentation 📝
+
+- :memo: Add multilingual READMEs for all supported app languages (#5362)
+- :memo: Add Turkish README translation (#5354)
+
 # Build & CI 👷
 
+- :construction_worker: Make contributors workflow manual-only (workflow_dispatch) (#5368)
+- :construction_worker: Target default branch in contributors workflow (#5359)
 - :construction_worker: Use GITHUB_TOKEN for issue translation and Claude review instead of a bot account PAT (#5333)
 
 # Dependencies ⬆️
 
+- :arrow_up: Migrate from ComposeNativeTray 2.1.7 to nucleus.tray 3.0.0 (#5364)
+- :arrow_up: Bump gradle-wrapper from 9.9.1 to 9.9.3 (#5365)
+- :arrow_up: Upgrade Compose Multiplatform to 1.13.0 and align sub-dependencies (#5363)
 - :arrow_up: Bump ch.qos.logback:logback-classic from 1.6.6 to 1.6.8 (#5348)
 - :arrow_up: Bump com.helger:ph-css from 8.4.0 to 8.4.1 (#5347)
 - :arrow_up: Bump gradle-wrapper from 9.9.0 to 9.9.1 (#5344)
