@@ -1,25 +1,25 @@
 # [2.3.2] - 2026-12-04
 
-## 🔒 Stronger pairing & sync security, better VPN connectivity
-Retired legacy v2 pairing, rejected pairing tokens when no pairing session is open, rate-limited QR pairing requests, and enforced encryption on pull requests whenever encrypted sync is turned on. Sync over VPNs such as Tailscale or across subnets now learns reachable peer addresses automatically, and re-entering an existing device's IP updates it and reconnects right away. WebSocket reconnection, pause handling, heartbeat startup, and retry timing after reconnect failures are also more reliable.
+## 🔒 Pairing security & VPN connectivity
+Retired v2 pairing, rejected tokens without an open session, rate-limited QR pairing, and enforced encrypted pulls when encryption is on. VPN/cross-subnet sync now learns peer addresses, re-entering an IP reconnects immediately, and WebSocket reconnect/retry is steadier.
 
 ## 🖥️ macOS, Windows & Linux fixes
-On macOS, screenshots now preserve their full HiDPI resolution with Display P3 color normalization and EXIF orientation applied, and file pastes are written directly via the native pasteboard. On Windows, multi-monitor, portrait, and HiDPI display detection, window focus transitions, and Windows 11 search window blur handling have been fixed. On Linux, migrating the system tray backend resolves abnormal left-click behavior on KDE Plasma.
+macOS screenshots preserve full HiDPI resolution (Display P3 and EXIF), and file pastes write natively. Windows fixes multi-monitor/HiDPI detection, focus contention, and Win11 blur. Linux migrates the tray backend, fixing KDE Plasma left-click issues.
 
-## 📋 Clipboard conflict protection & smoother desktop behavior
-CrossPaste now recognizes RustDesk clipboard writes and Xcode device pasteboard sync on macOS to prevent sync loops and let Source Exclusions match RustDesk even in the background. When both Apple Universal Clipboard and CrossPaste sync the same Apple devices, a one-time notice explains how to avoid duplicate writes. The floating paste button now hides automatically while a full-screen app is on its display, and Windows window activation is more reliable.
+## 📋 Clipboard conflict protection
+Recognizes RustDesk and macOS Xcode sync to stop loops and match RustDesk in Source Exclusions. Adds a one-time Universal Clipboard overlap hint, hides the floating button in full-screen apps, and improves Windows activation.
 
-## 🔔 Persistent Notifications & background alerts
-Added a persistent **Notifications** panel in the desktop app so you can review past notices at any time. While the main window is hidden, errors and warnings are delivered through macOS Notification Center and Windows tray balloons.
+## 🔔 Notifications & background alerts
+Added a persistent **Notifications** panel, plus macOS Notification Center and Windows tray alerts for errors and warnings while hidden.
 
 ## 🤖 MCP improvements
-MCP agents can now read the latest clipboard item directly, receive image content and file paths, and connect over Streamable HTTP.
+MCP agents can read the latest item directly, get images and file paths, and use Streamable HTTP.
 
 ## 🧩 Chrome extension local-only mode
-Retired LAN sync and pairing from the Chrome extension while Cloud Clipboard is in development; the extension continues to work as a standalone local clipboard history manager.
+Retired LAN sync and pairing during Cloud Clipboard work; it stays a standalone local clipboard manager.
 
 ## ✨ Device icons & runtime updates
-Device lists now show distinct icons for iPhone, iPad, and iPhone Duo. Updated the UI framework and bundled runtime with fixes for Windows shutdown hangs, macOS rendering and full-screen menu bar clicks, and Wayland.
+Distinct iPhone, iPad, and iPhone Duo icons, plus UI framework and runtime updates for Windows, macOS, and Wayland.
 
 # [2.3.1] - 2026-10-28
 
