@@ -163,6 +163,15 @@ class DesktopPairingCapabilityTest {
                 remotePairingVersion = backend.capabilityFlag.advertisedPairingVersion,
             ),
         )
+        // Reverse direction: a degraded local initiator pairing with a hardened v3
+        // acceptor must also select QR_BEARER_TOKEN instead of retired v2 SAS.
+        assertEquals(
+            PairingCredentialType.QR_BEARER_TOKEN,
+            selectPairingCredentialType(
+                localPairingVersion = backend.capabilityFlag.advertisedPairingVersion,
+                remotePairingVersion = 3,
+            ),
+        )
     }
 
     @Test

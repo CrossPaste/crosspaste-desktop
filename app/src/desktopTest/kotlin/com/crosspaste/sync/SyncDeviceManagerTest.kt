@@ -316,6 +316,22 @@ class SyncDeviceManagerTest {
         }
 
     @Test
+    fun showToken_unverifiedAndNotFound_keepsUnverified() =
+        runTest {
+            val deps = TestDeps()
+            val manager = deps.createManager()
+            val syncRuntimeInfo = createUnverifiedSyncRuntimeInfo()
+
+            coEvery { deps.syncClientApi.showToken(any()) } returns
+                createFailureResult(StandardErrorCode.NOT_FOUND_API, "Not found Api")
+
+            manager.showToken(syncRuntimeInfo)
+
+            coVerify(exactly = 1) { deps.syncClientApi.showToken(any()) }
+            coVerify(exactly = 0) { deps.syncRuntimeInfoDao.updateConnectInfo(any()) }
+        }
+
+    @Test
     fun showToken_notUnverified_doesNothing() =
         runTest {
             val deps = TestDeps()

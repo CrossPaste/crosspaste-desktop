@@ -53,7 +53,10 @@ class GeneralSyncManagerTest {
     fun pairingCredentialType_requiresBothPeersForV3() {
         assertEquals(PairingCredentialType.V3_PIN, selectPairingCredentialType(3, 3))
         assertEquals(PairingCredentialType.SAS_CODE, selectPairingCredentialType(3, 2))
-        assertEquals(PairingCredentialType.SAS_CODE, selectPairingCredentialType(2, 3))
+        assertEquals(PairingCredentialType.SAS_CODE, selectPairingCredentialType(1, 2))
+        assertEquals(PairingCredentialType.QR_BEARER_TOKEN, selectPairingCredentialType(1, 3))
+        assertEquals(PairingCredentialType.QR_BEARER_TOKEN, selectPairingCredentialType(2, 3))
+        assertEquals(PairingCredentialType.QR_BEARER_TOKEN, selectPairingCredentialType(3, 1))
         assertEquals(PairingCredentialType.QR_BEARER_TOKEN, selectPairingCredentialType(3, null))
     }
 

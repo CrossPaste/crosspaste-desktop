@@ -563,7 +563,11 @@ internal fun selectPairingCredentialType(
             SyncApi.supportsPairingV3(remotePairingVersion) ->
             PairingCredentialType.V3_PIN
 
-        SyncApi.supportsSASPairing(remotePairingVersion) ->
+        // Hardened v3 peers retired server-side v2 SAS routes (#5355), so only
+        // legacy v2-only peers accept SAS_CODE. A degraded local peer (< v3)
+        // pairing with a v3 peer falls back to QR_BEARER_TOKEN (/sync/trust).
+        SyncApi.supportsSASPairing(remotePairingVersion) &&
+            !SyncApi.supportsPairingV3(remotePairingVersion) ->
             PairingCredentialType.SAS_CODE
 
         else -> PairingCredentialType.QR_BEARER_TOKEN
