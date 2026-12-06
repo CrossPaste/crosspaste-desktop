@@ -100,12 +100,17 @@ All notable changes to this project will be documented in this file.
 
 # Build & CI 👷
 
+- :zap: Avoid duplicate cross-border OSS upload and tune ossutil concurrency (#5376)
 - :construction_worker: Make contributors workflow manual-only (workflow_dispatch) (#5368)
 - :construction_worker: Target default branch in contributors workflow (#5359)
 - :construction_worker: Use GITHUB_TOKEN for issue translation and Claude review instead of a bot account PAT (#5333)
 
 # Dependencies ⬆️
 
+- :arrow_up: Bump com.github.ajalt.clikt:clikt from 5.1.0 to 5.2.1 (#5374)
+- :arrow_up: Bump io.mockk:mockk from 1.14.12 to 1.14.13 (#5375)
+- :arrow_up: Bump nucleus.tray to 3.0.2 and filekit to 0.17.1 (#5377)
+- :arrow_up: Bump ktor from 3.6.1 to 3.6.2 (#5373)
 - :arrow_up: Migrate from ComposeNativeTray 2.1.7 to nucleus.tray 3.0.0 (#5364)
 - :arrow_up: Bump gradle-wrapper from 9.9.1 to 9.9.3 (#5365)
 - :arrow_up: Upgrade Compose Multiplatform to 1.13.0 and align sub-dependencies (#5363)
