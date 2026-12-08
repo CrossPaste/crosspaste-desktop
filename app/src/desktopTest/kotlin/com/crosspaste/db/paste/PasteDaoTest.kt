@@ -7,6 +7,9 @@ import com.crosspaste.Database
 import com.crosspaste.app.AppInfo
 import com.crosspaste.db.TestDriverFactory
 import com.crosspaste.db.createDatabase
+import com.crosspaste.db.task.DelayedDeleteExtraInfo
+import com.crosspaste.db.task.SqlTaskDao
+import com.crosspaste.db.task.TaskType
 import com.crosspaste.paste.PasteCollection
 import com.crosspaste.paste.PasteData
 import com.crosspaste.paste.PasteState
@@ -664,6 +667,45 @@ class PasteDaoTest {
             pasteDao.createPasteData(createTestPasteData(text = "c"), PasteState.LOADING)
 
             assertEquals(listOf(remoteLoading), pasteDao.getRemoteLoadingPasteIds())
+        }
+
+    @Test
+    fun `deleted paste ids return only rows in DELETED state`() =
+        runTest {
+            stubDeleteTaskSubmission()
+            val deleted = pasteDao.createPasteData(createTestPasteData(text = "gone"))
+            pasteDao.markDeletePasteData(deleted)
+            pasteDao.createPasteData(createTestPasteData(text = "loaded"), PasteState.LOADED)
+            pasteDao.createPasteData(createTestPasteData(text = "loading"), PasteState.LOADING)
+
+            assertEquals(listOf(deleted), pasteDao.getDeletedPasteIds())
+        }
+
+    @Test
+    fun `pending delayed delete deadlines return executeAfter only when latest delete task is delayed`() =
+        runTest {
+            val taskDao = SqlTaskDao(database)
+            val cutId = pasteDao.createPasteData(createTestPasteData(text = "cut"), PasteState.DELETED)
+            val cancelledThenDeletedId =
+                pasteDao.createPasteData(createTestPasteData(text = "cancel-then-delete"), PasteState.DELETED)
+            val plainDeletedId = pasteDao.createPasteData(createTestPasteData(text = "deleted"), PasteState.DELETED)
+
+            val deadline = DateUtils.nowEpochMilliseconds() + 60_000L
+            taskDao.createTaskBlock(cutId, TaskType.DELAYED_DELETE_PASTE_TASK, DelayedDeleteExtraInfo(deadline))
+
+            taskDao.createTaskBlock(
+                cancelledThenDeletedId,
+                TaskType.DELAYED_DELETE_PASTE_TASK,
+                DelayedDeleteExtraInfo(deadline),
+            )
+            taskDao.createTaskBlock(cancelledThenDeletedId, TaskType.DELETE_PASTE_TASK)
+
+            taskDao.createTaskBlock(plainDeletedId, TaskType.DELETE_PASTE_TASK)
+
+            val deadlines =
+                pasteDao.getPendingDelayedDeleteDeadlines(listOf(cutId, cancelledThenDeletedId, plainDeletedId))
+
+            assertEquals(mapOf(cutId to deadline), deadlines)
         }
 
     @Test

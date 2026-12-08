@@ -4,6 +4,9 @@ import app.cash.sqldelight.Query
 import app.cash.sqldelight.coroutines.asFlow
 import com.crosspaste.Database
 import com.crosspaste.app.AppInfo
+import com.crosspaste.db.task.DelayedDeleteExtraInfo
+import com.crosspaste.db.task.PasteTaskExtraInfo
+import com.crosspaste.db.task.TaskType
 import com.crosspaste.paste.PasteCollection
 import com.crosspaste.paste.PasteData
 import com.crosspaste.paste.PasteExportParam
@@ -17,6 +20,7 @@ import com.crosspaste.path.UserDataPathProvider
 import com.crosspaste.task.TaskSubmitter
 import com.crosspaste.utils.DateUtils
 import com.crosspaste.utils.LoggerExtension.logExecutionTime
+import com.crosspaste.utils.SharedJsonUtils
 import com.crosspaste.utils.ioDispatcher
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.flow.Flow
@@ -78,6 +82,39 @@ class SqlPasteDao(
         withContext(ioDispatcher) {
             pasteDatabaseQueries.getRemoteLoadingPasteIds().executeAsList()
         }
+
+    override suspend fun getDeletedPasteIds(): List<Long> =
+        withContext(ioDispatcher) {
+            pasteDatabaseQueries.getDeletedPasteIds().executeAsList()
+        }
+
+    override suspend fun getPendingDelayedDeleteDeadlines(pasteIds: List<Long>): Map<Long, Long> {
+        if (pasteIds.isEmpty()) return emptyMap()
+        return withContext(ioDispatcher) {
+            val deadlines = mutableMapOf<Long, Long>()
+            val seenPasteIds = HashSet<Long>()
+            pasteIds.distinct().chunked(500).forEach { chunk ->
+                database.pasteTaskDatabaseQueries
+                    .getDeleteTasksByPasteDataIds(chunk)
+                    .executeAsList()
+                    .forEach { row ->
+                        val pasteDataId = row.pasteDataId ?: return@forEach
+                        if (!seenPasteIds.add(pasteDataId)) return@forEach
+                        if (row.taskType == TaskType.DELAYED_DELETE_PASTE_TASK) {
+                            val extraInfo =
+                                runCatching {
+                                    SharedJsonUtils.JSON.decodeFromString<PasteTaskExtraInfo>(row.extraInfo)
+                                        as? DelayedDeleteExtraInfo
+                                }.getOrNull()
+                            if (extraInfo != null) {
+                                deadlines[pasteDataId] = extraInfo.executeAfter
+                            }
+                        }
+                    }
+            }
+            deadlines
+        }
+    }
 
     override suspend fun getLoadingPasteData(id: Long): PasteData? =
         withContext(ioDispatcher) {

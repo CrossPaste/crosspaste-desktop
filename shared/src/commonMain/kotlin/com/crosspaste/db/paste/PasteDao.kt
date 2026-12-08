@@ -20,6 +20,10 @@ interface PasteDao : SearchPasteData {
 
     suspend fun getRemoteLoadingPasteIds(): List<Long>
 
+    suspend fun getDeletedPasteIds(): List<Long> = emptyList()
+
+    suspend fun getPendingDelayedDeleteDeadlines(pasteIds: List<Long>): Map<Long, Long> = emptyMap()
+
     fun getLoadedPasteDataBlock(id: Long): PasteData?
 
     suspend fun getLatestLoadedPasteData(): PasteData?

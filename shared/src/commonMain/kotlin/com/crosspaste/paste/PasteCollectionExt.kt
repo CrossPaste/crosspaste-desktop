@@ -8,9 +8,10 @@ import com.crosspaste.path.UserDataPathProvider
 fun PasteCollection.clear(
     clearResource: Boolean = true,
     userDataPathProvider: UserDataPathProvider,
+    ownerCoordinate: PasteCoordinate? = null,
 ) {
     pasteItems.forEach {
-        it.clear(clearResource, userDataPathProvider)
+        it.clear(clearResource, userDataPathProvider, ownerCoordinate)
     }
 }
 

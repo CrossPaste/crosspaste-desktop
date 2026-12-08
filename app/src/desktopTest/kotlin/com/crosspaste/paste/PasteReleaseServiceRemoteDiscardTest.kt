@@ -1,20 +1,30 @@
 package com.crosspaste.paste
 
 import com.crosspaste.Database
+import com.crosspaste.app.AppInfo
+import com.crosspaste.config.AppConfig
 import com.crosspaste.config.CommonConfigManager
 import com.crosspaste.config.TestAppConfig
+import com.crosspaste.db.TestDriverFactory
+import com.crosspaste.db.createDatabase
 import com.crosspaste.db.paste.PasteDao
+import com.crosspaste.db.paste.SqlPasteDao
 import com.crosspaste.db.sync.SyncRuntimeInfoDao
 import com.crosspaste.notification.NotificationManager
 import com.crosspaste.paste.item.CreatePasteItemHelper.createFilesPasteItem
 import com.crosspaste.paste.item.CreatePasteItemHelper.createTextPasteItem
+import com.crosspaste.paste.item.DefaultPasteItemReader
+import com.crosspaste.paste.item.PasteCoordinate
 import com.crosspaste.paste.item.PasteItemReader
 import com.crosspaste.paste.item.TextPasteItem
+import com.crosspaste.path.PlatformUserDataPathProvider
 import com.crosspaste.path.UserDataPathProvider
 import com.crosspaste.presist.SingleFileInfoTree
 import com.crosspaste.sync.PastePullCursorManager
 import com.crosspaste.task.TaskBuilder
 import com.crosspaste.task.TaskSubmitter
+import com.crosspaste.utils.DateUtils
+import com.crosspaste.utils.getFileUtils
 import com.crosspaste.utils.getJsonUtils
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -22,6 +32,9 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.runBlocking
+import okio.Path.Companion.toOkioPath
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -49,6 +62,7 @@ class PasteReleaseServiceRemoteDiscardTest {
         pastePullCursorManager: PastePullCursorManager = mockk(relaxed = true),
         syncRuntimeInfoDao: SyncRuntimeInfoDao = mockk(relaxed = true),
         taskSubmitter: TaskSubmitter = mockk(relaxed = true),
+        userDataPathProvider: UserDataPathProvider = mockk(relaxed = true),
     ): PasteReleaseService =
         PasteReleaseService(
             commonConfigManager = commonConfigManager,
@@ -62,7 +76,7 @@ class PasteReleaseServiceRemoteDiscardTest {
             searchContentService = mockk(relaxed = true),
             syncRuntimeInfoDao = syncRuntimeInfoDao,
             taskSubmitter = taskSubmitter,
-            userDataPathProvider = mockk<UserDataPathProvider>(relaxed = true),
+            userDataPathProvider = userDataPathProvider,
         )
 
     /** Runs the submitted block so the clipboard/release side effects actually happen. */
@@ -381,21 +395,239 @@ class PasteReleaseServiceRemoteDiscardTest {
         }
 
     @Test
-    fun `receives interrupted by the last shutdown are discarded`() =
+    fun `receives interrupted by the last shutdown are discarded and orphaned deleted rows queued for reclamation`() =
         runBlocking {
             val pasteDao = mockk<PasteDao>(relaxed = true)
+            val queuedDeletes = mutableListOf<Long>()
+            val taskSubmitter =
+                mockk<TaskSubmitter>().also { submitter ->
+                    coEvery { submitter.submit(any()) } coAnswers {
+                        val builder =
+                            mockk<TaskBuilder>(relaxed = true).also { b ->
+                                every { b.addDeletePasteTasks(any()) } answers {
+                                    queuedDeletes += firstArg<List<Long>>()
+                                    b
+                                }
+                            }
+                        firstArg<suspend TaskBuilder.() -> Unit>().invoke(builder)
+                    }
+                }
+            coEvery { pasteDao.getDeletedPasteIds() } returns listOf(1L, 2L)
             coEvery { pasteDao.getRemoteLoadingPasteIds() } returns listOf(3L, 5L)
             coEvery { pasteDao.markDeleteFailedReceive(any()) } returns Result.success(Unit)
-            val service = newService(pasteDao = pasteDao)
+            val service = newService(pasteDao = pasteDao, taskSubmitter = taskSubmitter)
 
             service.discardInterruptedReceives()
 
+            assertEquals(listOf(1L, 2L), queuedDeletes)
+            coVerify(exactly = 0) { pasteDao.deletePasteData(any()) }
             coVerify(exactly = 1) { pasteDao.markDeleteFailedReceive(3L) }
             coVerify(exactly = 1) { pasteDao.markDeleteFailedReceive(5L) }
             // The pre-allocated files outside managed storage are looked up per row
             coVerify(exactly = 1) { pasteDao.getLoadingPasteData(3L) }
             coVerify(exactly = 1) { pasteDao.getLoadingPasteData(5L) }
         }
+
+    @Test
+    fun `startup sweep reschedules unexpired cut rows and queues expired ones for background deletion`() =
+        runBlocking {
+            val pasteDao = mockk<PasteDao>(relaxed = true)
+            val now = DateUtils.nowEpochMilliseconds()
+            val queuedDeletes = mutableListOf<Long>()
+            val rescheduled = mutableListOf<Pair<Long, Long>>()
+            val taskSubmitter =
+                mockk<TaskSubmitter>().also { submitter ->
+                    coEvery { submitter.submit(any()) } coAnswers {
+                        val builder =
+                            mockk<TaskBuilder>(relaxed = true).also { b ->
+                                every { b.addDeletePasteTasks(any()) } answers {
+                                    queuedDeletes += firstArg<List<Long>>()
+                                    b
+                                }
+                                every { b.addDelayedDeletePasteTask(any(), any()) } answers {
+                                    rescheduled += firstArg<Long>() to secondArg<Long>()
+                                    b
+                                }
+                            }
+                        firstArg<suspend TaskBuilder.() -> Unit>().invoke(builder)
+                    }
+                }
+            coEvery { pasteDao.getDeletedPasteIds() } returns listOf(1L, 2L, 3L)
+            coEvery { pasteDao.getPendingDelayedDeleteDeadlines(listOf(1L, 2L, 3L)) } returns
+                mapOf(
+                    1L to now + 30_000L,
+                    2L to now - 1_000L,
+                )
+            coEvery { pasteDao.getRemoteLoadingPasteIds() } returns emptyList()
+            val service = newService(pasteDao = pasteDao, taskSubmitter = taskSubmitter)
+
+            service.discardInterruptedReceives()
+
+            coVerify(exactly = 0) { pasteDao.deletePasteData(any()) }
+            assertEquals(listOf(2L, 3L), queuedDeletes)
+            assertEquals(1, rescheduled.size)
+            assertEquals(1L, rescheduled.single().first)
+            assertTrue(
+                rescheduled.single().second in 1L..30_000L,
+                "Expected remaining delay in (0, 30_000], got ${rescheduled.single().second}",
+            )
+        }
+
+    @Test
+    fun `remote file receive inserts placeholder loading row without sender paths before binding`() =
+        runBlocking {
+            val created = mutableListOf<PasteData>()
+            val updated = mutableListOf<PasteData>()
+            val pasteDao = mockk<PasteDao>(relaxed = true)
+            coEvery { pasteDao.createPasteData(capture(created), PasteState.LOADING) } returns 99L
+            coEvery { pasteDao.updateFilePath(capture(updated)) } returns Unit
+            val service = newService(pasteDao = pasteDao, taskSubmitter = immediateSubmitter())
+
+            val senderFiles =
+                createFilesPasteItem(
+                    relativePathList = listOf("remote-device/2026-12-08/1/doc.pdf"),
+                    fileInfoTreeMap = mapOf("doc.pdf" to SingleFileInfoTree(size = 128L, hash = "h-doc")),
+                )
+            val remoteFilePaste =
+                PasteData(
+                    id = 1L,
+                    appInstanceId = "remote-device",
+                    pasteAppearItem = senderFiles,
+                    pasteCollection = PasteCollection(emptyList()),
+                    pasteType = PasteType.FILE_TYPE.type,
+                    source = null,
+                    size = 128L,
+                    hash = senderFiles.hash,
+                    remote = true,
+                )
+
+            val result = service.releaseRemotePasteData(remoteFilePaste) {}
+
+            assertTrue(result.isSuccess)
+            assertEquals(1, created.size)
+            assertNull(created.single().pasteAppearItem, "Initial LOADING row must not persist sender file paths")
+            assertTrue(
+                created
+                    .single()
+                    .pasteCollection.pasteItems
+                    .isEmpty(),
+            )
+            assertEquals(1, updated.size)
+            assertEquals(99L, updated.single().id)
+            assertNotNull(updated.single().pasteAppearItem)
+            Unit
+        }
+
+    @Test
+    fun `reclaiming legacy deleted receive row preserves active history file with colliding sender path`(
+        @TempDir storage: File,
+    ) = runBlocking {
+        val appConfig = mockk<AppConfig>()
+        every { appConfig.useDefaultStoragePath } returns true
+        val storageConfigManager = mockk<CommonConfigManager>()
+        every { storageConfigManager.getCurrentConfig() } returns appConfig
+        val platformProvider = mockk<PlatformUserDataPathProvider>()
+        every { platformProvider.getUserDefaultStoragePath() } returns storage.toOkioPath()
+        val pathProvider = UserDataPathProvider(storageConfigManager, platformProvider)
+
+        val driverFactory = TestDriverFactory()
+        val database = createDatabase(driverFactory)
+        try {
+            val queuedDeletes = mutableListOf<Long>()
+            val taskSubmitter =
+                mockk<TaskSubmitter>().also { submitter ->
+                    coEvery { submitter.submit(any()) } coAnswers {
+                        val builder =
+                            mockk<TaskBuilder>(relaxed = true).also { b ->
+                                every { b.addDeletePasteTasks(any()) } answers {
+                                    queuedDeletes += firstArg<List<Long>>()
+                                    b
+                                }
+                            }
+                        firstArg<suspend TaskBuilder.() -> Unit>().invoke(builder)
+                    }
+                }
+            val realDao =
+                SqlPasteDao(
+                    appInfo = AppInfo("local-device", "1.0.0", "rev", "tester"),
+                    database = database,
+                    pasteItemReader = DefaultPasteItemReader(),
+                    searchContentService = mockk(relaxed = true),
+                    taskSubmitter = taskSubmitter,
+                    userDataPathProvider = pathProvider,
+                )
+            val service =
+                newService(
+                    pasteDao = realDao,
+                    taskSubmitter = taskSubmitter,
+                    userDataPathProvider = pathProvider,
+                )
+
+            val day = 1_700_000_000_000L
+            val activeRelPath =
+                getFileUtils().createPasteRelativePath(
+                    PasteCoordinate(id = 1L, appInstanceId = "remote-device", createTime = day),
+                    "doc.pdf",
+                )
+            val activeFile =
+                storage.resolve("files").resolve(activeRelPath).also {
+                    it.parentFile.mkdirs()
+                    it.writeText("keep-me")
+                }
+
+            val activeItem =
+                createFilesPasteItem(
+                    relativePathList = listOf(activeRelPath),
+                    fileInfoTreeMap = mapOf("doc.pdf" to SingleFileInfoTree(size = 7L, hash = "h-doc")),
+                )
+            val activeId =
+                realDao.createPasteData(
+                    PasteData(
+                        appInstanceId = "remote-device",
+                        pasteAppearItem = activeItem,
+                        pasteCollection = PasteCollection(emptyList()),
+                        pasteType = PasteType.FILE_TYPE.type,
+                        size = 7L,
+                        hash = activeItem.hash,
+                        createTime = day,
+                        remote = true,
+                    ),
+                    PasteState.LOADED,
+                )
+            assertEquals(1L, activeId)
+
+            // Simulate a pre-upgrade remote receive whose bind failed before updateFilePath and
+            // exited while still in DELETED state, leaving the sender's colliding path persisted.
+            val legacyDeletedId =
+                realDao.createPasteData(
+                    PasteData(
+                        appInstanceId = "remote-device",
+                        pasteAppearItem = activeItem,
+                        pasteCollection = PasteCollection(emptyList()),
+                        pasteType = PasteType.FILE_TYPE.type,
+                        size = 7L,
+                        hash = activeItem.hash,
+                        createTime = day,
+                        remote = true,
+                    ),
+                    PasteState.DELETED,
+                )
+            assertEquals(2L, legacyDeletedId)
+
+            service.discardInterruptedReceives()
+
+            assertEquals(listOf(legacyDeletedId), queuedDeletes)
+            queuedDeletes.forEach { realDao.deletePasteData(it) }
+
+            assertTrue(realDao.getDeletedPasteIds().isEmpty())
+            assertNull(realDao.getDeletePasteData(legacyDeletedId))
+            assertNotNull(realDao.getLoadedPasteDataBlock(activeId))
+            assertTrue(activeFile.exists(), "Active history file must not be deleted by legacy DELETED row sweep")
+            assertEquals("keep-me", activeFile.readText())
+        } finally {
+            driverFactory.sqlDriver?.close()
+        }
+    }
 
     @Test
     fun `deleteUnfinishedReceiveFiles falls back to deleted row if already marked deleted`() =
