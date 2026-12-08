@@ -23,6 +23,7 @@ import com.crosspaste.presist.SingleFileInfoTree
 import com.crosspaste.sync.PastePullCursorManager
 import com.crosspaste.task.TaskBuilder
 import com.crosspaste.task.TaskSubmitter
+import com.crosspaste.utils.DateUtils
 import com.crosspaste.utils.getFileUtils
 import com.crosspaste.utils.getJsonUtils
 import io.mockk.coEvery
@@ -412,6 +413,47 @@ class PasteReleaseServiceRemoteDiscardTest {
             // The pre-allocated files outside managed storage are looked up per row
             coVerify(exactly = 1) { pasteDao.getLoadingPasteData(3L) }
             coVerify(exactly = 1) { pasteDao.getLoadingPasteData(5L) }
+        }
+
+    @Test
+    fun `startup sweep reschedules unexpired cut rows and immediately reclaims expired ones`() =
+        runBlocking {
+            val pasteDao = mockk<PasteDao>(relaxed = true)
+            val now = DateUtils.nowEpochMilliseconds()
+            val rescheduled = mutableListOf<Pair<Long, Long>>()
+            val taskSubmitter =
+                mockk<TaskSubmitter>().also { submitter ->
+                    coEvery { submitter.submit(any()) } coAnswers {
+                        val builder =
+                            mockk<TaskBuilder>(relaxed = true).also { b ->
+                                every { b.addDelayedDeletePasteTask(any(), any()) } answers {
+                                    rescheduled += firstArg<Long>() to secondArg<Long>()
+                                    b
+                                }
+                            }
+                        firstArg<suspend TaskBuilder.() -> Unit>().invoke(builder)
+                    }
+                }
+            coEvery { pasteDao.getDeletedPasteIds() } returns listOf(1L, 2L, 3L)
+            coEvery { pasteDao.getPendingDelayedDeleteDeadlines(listOf(1L, 2L, 3L)) } returns
+                mapOf(
+                    1L to now + 30_000L,
+                    2L to now - 1_000L,
+                )
+            coEvery { pasteDao.getRemoteLoadingPasteIds() } returns emptyList()
+            val service = newService(pasteDao = pasteDao, taskSubmitter = taskSubmitter)
+
+            service.discardInterruptedReceives()
+
+            coVerify(exactly = 0) { pasteDao.deletePasteData(1L) }
+            assertEquals(1, rescheduled.size)
+            assertEquals(1L, rescheduled.single().first)
+            assertTrue(
+                rescheduled.single().second in 1L..30_000L,
+                "Expected remaining delay in (0, 30_000], got ${rescheduled.single().second}",
+            )
+            coVerify(exactly = 1) { pasteDao.deletePasteData(2L) }
+            coVerify(exactly = 1) { pasteDao.deletePasteData(3L) }
         }
 
     @Test

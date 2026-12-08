@@ -46,3 +46,10 @@ cleanFail:
 DELETE FROM PasteTaskEntity
 WHERE status = 3 AND
 modifyTime <= :time;
+
+getDeleteTasksByPasteDataIds:
+SELECT pasteDataId, taskType, extraInfo
+FROM PasteTaskEntity
+WHERE pasteDataId IN :pasteDataIds
+  AND taskType IN (1, 10)
+ORDER BY taskId DESC;
