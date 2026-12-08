@@ -395,19 +395,32 @@ class PasteReleaseServiceRemoteDiscardTest {
         }
 
     @Test
-    fun `receives interrupted by the last shutdown are discarded and orphaned deleted rows reclaimed`() =
+    fun `receives interrupted by the last shutdown are discarded and orphaned deleted rows queued for reclamation`() =
         runBlocking {
             val pasteDao = mockk<PasteDao>(relaxed = true)
+            val queuedDeletes = mutableListOf<Long>()
+            val taskSubmitter =
+                mockk<TaskSubmitter>().also { submitter ->
+                    coEvery { submitter.submit(any()) } coAnswers {
+                        val builder =
+                            mockk<TaskBuilder>(relaxed = true).also { b ->
+                                every { b.addDeletePasteTasks(any()) } answers {
+                                    queuedDeletes += firstArg<List<Long>>()
+                                    b
+                                }
+                            }
+                        firstArg<suspend TaskBuilder.() -> Unit>().invoke(builder)
+                    }
+                }
             coEvery { pasteDao.getDeletedPasteIds() } returns listOf(1L, 2L)
-            coEvery { pasteDao.deletePasteData(1L) } throws RuntimeException("disk busy")
             coEvery { pasteDao.getRemoteLoadingPasteIds() } returns listOf(3L, 5L)
             coEvery { pasteDao.markDeleteFailedReceive(any()) } returns Result.success(Unit)
-            val service = newService(pasteDao = pasteDao)
+            val service = newService(pasteDao = pasteDao, taskSubmitter = taskSubmitter)
 
             service.discardInterruptedReceives()
 
-            coVerify(exactly = 1) { pasteDao.deletePasteData(1L) }
-            coVerify(exactly = 1) { pasteDao.deletePasteData(2L) }
+            assertEquals(listOf(1L, 2L), queuedDeletes)
+            coVerify(exactly = 0) { pasteDao.deletePasteData(any()) }
             coVerify(exactly = 1) { pasteDao.markDeleteFailedReceive(3L) }
             coVerify(exactly = 1) { pasteDao.markDeleteFailedReceive(5L) }
             // The pre-allocated files outside managed storage are looked up per row
@@ -416,16 +429,21 @@ class PasteReleaseServiceRemoteDiscardTest {
         }
 
     @Test
-    fun `startup sweep reschedules unexpired cut rows and immediately reclaims expired ones`() =
+    fun `startup sweep reschedules unexpired cut rows and queues expired ones for background deletion`() =
         runBlocking {
             val pasteDao = mockk<PasteDao>(relaxed = true)
             val now = DateUtils.nowEpochMilliseconds()
+            val queuedDeletes = mutableListOf<Long>()
             val rescheduled = mutableListOf<Pair<Long, Long>>()
             val taskSubmitter =
                 mockk<TaskSubmitter>().also { submitter ->
                     coEvery { submitter.submit(any()) } coAnswers {
                         val builder =
                             mockk<TaskBuilder>(relaxed = true).also { b ->
+                                every { b.addDeletePasteTasks(any()) } answers {
+                                    queuedDeletes += firstArg<List<Long>>()
+                                    b
+                                }
                                 every { b.addDelayedDeletePasteTask(any(), any()) } answers {
                                     rescheduled += firstArg<Long>() to secondArg<Long>()
                                     b
@@ -445,15 +463,14 @@ class PasteReleaseServiceRemoteDiscardTest {
 
             service.discardInterruptedReceives()
 
-            coVerify(exactly = 0) { pasteDao.deletePasteData(1L) }
+            coVerify(exactly = 0) { pasteDao.deletePasteData(any()) }
+            assertEquals(listOf(2L, 3L), queuedDeletes)
             assertEquals(1, rescheduled.size)
             assertEquals(1L, rescheduled.single().first)
             assertTrue(
                 rescheduled.single().second in 1L..30_000L,
                 "Expected remaining delay in (0, 30_000], got ${rescheduled.single().second}",
             )
-            coVerify(exactly = 1) { pasteDao.deletePasteData(2L) }
-            coVerify(exactly = 1) { pasteDao.deletePasteData(3L) }
         }
 
     @Test
@@ -516,16 +533,35 @@ class PasteReleaseServiceRemoteDiscardTest {
         val driverFactory = TestDriverFactory()
         val database = createDatabase(driverFactory)
         try {
+            val queuedDeletes = mutableListOf<Long>()
+            val taskSubmitter =
+                mockk<TaskSubmitter>().also { submitter ->
+                    coEvery { submitter.submit(any()) } coAnswers {
+                        val builder =
+                            mockk<TaskBuilder>(relaxed = true).also { b ->
+                                every { b.addDeletePasteTasks(any()) } answers {
+                                    queuedDeletes += firstArg<List<Long>>()
+                                    b
+                                }
+                            }
+                        firstArg<suspend TaskBuilder.() -> Unit>().invoke(builder)
+                    }
+                }
             val realDao =
                 SqlPasteDao(
                     appInfo = AppInfo("local-device", "1.0.0", "rev", "tester"),
                     database = database,
                     pasteItemReader = DefaultPasteItemReader(),
                     searchContentService = mockk(relaxed = true),
-                    taskSubmitter = immediateSubmitter(),
+                    taskSubmitter = taskSubmitter,
                     userDataPathProvider = pathProvider,
                 )
-            val service = newService(pasteDao = realDao, userDataPathProvider = pathProvider)
+            val service =
+                newService(
+                    pasteDao = realDao,
+                    taskSubmitter = taskSubmitter,
+                    userDataPathProvider = pathProvider,
+                )
 
             val day = 1_700_000_000_000L
             val activeRelPath =
@@ -579,6 +615,9 @@ class PasteReleaseServiceRemoteDiscardTest {
             assertEquals(2L, legacyDeletedId)
 
             service.discardInterruptedReceives()
+
+            assertEquals(listOf(legacyDeletedId), queuedDeletes)
+            queuedDeletes.forEach { realDao.deletePasteData(it) }
 
             assertTrue(realDao.getDeletedPasteIds().isEmpty())
             assertNull(realDao.getDeletePasteData(legacyDeletedId))
