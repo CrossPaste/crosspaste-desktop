@@ -144,6 +144,10 @@ getRemoteLoadingPasteIds:
 SELECT id FROM PasteDataEntity
 WHERE remote = 1 AND pasteState = 0;
 
+getDeletedPasteIds:
+SELECT id FROM PasteDataEntity
+WHERE pasteState = -1;
+
 markDeletePasteData:
 UPDATE PasteDataEntity
 SET pasteState = -1

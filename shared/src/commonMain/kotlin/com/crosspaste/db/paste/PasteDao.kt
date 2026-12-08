@@ -20,6 +20,8 @@ interface PasteDao : SearchPasteData {
 
     suspend fun getRemoteLoadingPasteIds(): List<Long>
 
+    suspend fun getDeletedPasteIds(): List<Long> = emptyList()
+
     fun getLoadedPasteDataBlock(id: Long): PasteData?
 
     suspend fun getLatestLoadedPasteData(): PasteData?

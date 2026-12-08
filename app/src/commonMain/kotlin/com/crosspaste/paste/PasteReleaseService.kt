@@ -289,13 +289,26 @@ class PasteReleaseService(
     }
 
     /**
-     * Discards remote file receives an earlier run left unfinished. Pull tasks and push
-     * sessions do not survive a restart, and are deliberately not replayed (#4797), so
-     * their LOADING rows would otherwise stay forever, along with pre-allocated files.
-     * Must run before the sync server starts, while no receive of this run can exist.
+     * Discards remote file receives an earlier run left unfinished and reclaims any rows
+     * left in [PasteState.DELETED] whose in-memory delete task did not finish before exit.
+     * Pull tasks, delete tasks, and push sessions do not survive a restart and are
+     * deliberately not replayed (#4797), so those rows and their managed files would
+     * otherwise stay forever. Must run before the sync server starts, while no receive or
+     * delete task of this run can exist.
      */
     suspend fun discardInterruptedReceives() {
         runCatching {
+            val orphanedDeletedIds = pasteDao.getDeletedPasteIds()
+            if (orphanedDeletedIds.isNotEmpty()) {
+                logger.info {
+                    "Reclaiming ${orphanedDeletedIds.size} orphaned deleted paste(s) from the last shutdown"
+                }
+            }
+            orphanedDeletedIds.forEach { id ->
+                runCatching { pasteDao.deletePasteData(id) }
+                    .onFailure { e -> logger.warn(e) { "Failed to reclaim orphaned deleted paste $id" } }
+            }
+
             val ids = pasteDao.getRemoteLoadingPasteIds()
             if (ids.isNotEmpty()) {
                 logger.info { "Discarding ${ids.size} receive(s) interrupted by the last shutdown" }
@@ -445,7 +458,16 @@ class PasteReleaseService(
 
         userDataPathProvider.validateReceivePaths(pasteData.appInstanceId, pasteFiles)
 
-        val id = pasteDao.createPasteData(pasteData, PasteState.LOADING)
+        // Persist a placeholder without sender file paths first: if the process is killed
+        // before updateFilePath writes the locally bound paths, startup cleanup must never
+        // interpret the sender's relativePathList as locally owned (which could collide with
+        // an existing local history entry whose id matches the sender's remote id).
+        val placeholderPaste =
+            pasteData.copy(
+                pasteAppearItem = null,
+                pasteCollection = PasteCollection(emptyList()),
+            )
+        val id = pasteDao.createPasteData(placeholderPaste, PasteState.LOADING)
 
         return try {
             pastePullCursorManager.bindFile(pasteData.appInstanceId, pasteData.id, id)

@@ -381,20 +381,69 @@ class PasteReleaseServiceRemoteDiscardTest {
         }
 
     @Test
-    fun `receives interrupted by the last shutdown are discarded`() =
+    fun `receives interrupted by the last shutdown are discarded and orphaned deleted rows reclaimed`() =
         runBlocking {
             val pasteDao = mockk<PasteDao>(relaxed = true)
+            coEvery { pasteDao.getDeletedPasteIds() } returns listOf(1L, 2L)
+            coEvery { pasteDao.deletePasteData(1L) } throws RuntimeException("disk busy")
             coEvery { pasteDao.getRemoteLoadingPasteIds() } returns listOf(3L, 5L)
             coEvery { pasteDao.markDeleteFailedReceive(any()) } returns Result.success(Unit)
             val service = newService(pasteDao = pasteDao)
 
             service.discardInterruptedReceives()
 
+            coVerify(exactly = 1) { pasteDao.deletePasteData(1L) }
+            coVerify(exactly = 1) { pasteDao.deletePasteData(2L) }
             coVerify(exactly = 1) { pasteDao.markDeleteFailedReceive(3L) }
             coVerify(exactly = 1) { pasteDao.markDeleteFailedReceive(5L) }
             // The pre-allocated files outside managed storage are looked up per row
             coVerify(exactly = 1) { pasteDao.getLoadingPasteData(3L) }
             coVerify(exactly = 1) { pasteDao.getLoadingPasteData(5L) }
+        }
+
+    @Test
+    fun `remote file receive inserts placeholder loading row without sender paths before binding`() =
+        runBlocking {
+            val created = mutableListOf<PasteData>()
+            val updated = mutableListOf<PasteData>()
+            val pasteDao = mockk<PasteDao>(relaxed = true)
+            coEvery { pasteDao.createPasteData(capture(created), PasteState.LOADING) } returns 99L
+            coEvery { pasteDao.updateFilePath(capture(updated)) } returns Unit
+            val service = newService(pasteDao = pasteDao, taskSubmitter = immediateSubmitter())
+
+            val senderFiles =
+                createFilesPasteItem(
+                    relativePathList = listOf("remote-device/2026-12-08/1/doc.pdf"),
+                    fileInfoTreeMap = mapOf("doc.pdf" to SingleFileInfoTree(size = 128L, hash = "h-doc")),
+                )
+            val remoteFilePaste =
+                PasteData(
+                    id = 1L,
+                    appInstanceId = "remote-device",
+                    pasteAppearItem = senderFiles,
+                    pasteCollection = PasteCollection(emptyList()),
+                    pasteType = PasteType.FILE_TYPE.type,
+                    source = null,
+                    size = 128L,
+                    hash = senderFiles.hash,
+                    remote = true,
+                )
+
+            val result = service.releaseRemotePasteData(remoteFilePaste) {}
+
+            assertTrue(result.isSuccess)
+            assertEquals(1, created.size)
+            assertNull(created.single().pasteAppearItem, "Initial LOADING row must not persist sender file paths")
+            assertTrue(
+                created
+                    .single()
+                    .pasteCollection.pasteItems
+                    .isEmpty(),
+            )
+            assertEquals(1, updated.size)
+            assertEquals(99L, updated.single().id)
+            assertNotNull(updated.single().pasteAppearItem)
+            Unit
         }
 
     @Test

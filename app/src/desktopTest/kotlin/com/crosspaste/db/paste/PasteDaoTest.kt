@@ -667,6 +667,18 @@ class PasteDaoTest {
         }
 
     @Test
+    fun `deleted paste ids return only rows in DELETED state`() =
+        runTest {
+            stubDeleteTaskSubmission()
+            val deleted = pasteDao.createPasteData(createTestPasteData(text = "gone"))
+            pasteDao.markDeletePasteData(deleted)
+            pasteDao.createPasteData(createTestPasteData(text = "loaded"), PasteState.LOADED)
+            pasteDao.createPasteData(createTestPasteData(text = "loading"), PasteState.LOADING)
+
+            assertEquals(listOf(deleted), pasteDao.getDeletedPasteIds())
+        }
+
+    @Test
     fun `deletePasteData removes the paste's tag links`() =
         runTest {
             stubDeleteTaskSubmission()

@@ -79,6 +79,11 @@ class SqlPasteDao(
             pasteDatabaseQueries.getRemoteLoadingPasteIds().executeAsList()
         }
 
+    override suspend fun getDeletedPasteIds(): List<Long> =
+        withContext(ioDispatcher) {
+            pasteDatabaseQueries.getDeletedPasteIds().executeAsList()
+        }
+
     override suspend fun getLoadingPasteData(id: Long): PasteData? =
         withContext(ioDispatcher) {
             pasteDatabaseQueries
