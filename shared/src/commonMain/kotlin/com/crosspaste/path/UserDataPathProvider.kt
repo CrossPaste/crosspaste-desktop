@@ -9,6 +9,7 @@ import com.crosspaste.paste.PasteData
 import com.crosspaste.paste.item.PasteFiles
 import com.crosspaste.paste.item.getAppFileType
 import com.crosspaste.paste.item.getFilePaths
+import com.crosspaste.paste.item.ownedManagedRelativeSegments
 import com.crosspaste.paste.item.resolveBasePath
 import com.crosspaste.presist.DirFileInfoTree
 import com.crosspaste.presist.FileInfoTree
@@ -152,10 +153,10 @@ class UserDataPathProvider(
      */
     fun deletePasteDirectories(pasteData: PasteData) {
         if (pasteData.id <= 0) return
-        val id = pasteData.id.toString()
+        val pasteCoordinate = pasteData.getPasteCoordinate()
         val coordinateDir =
             fileUtils
-                .createPasteRelativePath(pasteData.getPasteCoordinate(), "_")
+                .createPasteRelativePath(pasteCoordinate, "_")
                 .toPath()
                 .parent
         // The date in stored paths can differ from the coordinate's (updateCreateTime)
@@ -165,8 +166,7 @@ class UserDataPathProvider(
                 .filterIsInstance<PasteFiles>()
                 .filter { it.basePath == null }
                 .flatMap { it.relativePathList }
-                .map { it.toPath().segments }
-                .filter { it.size > 3 && it[2] == id }
+                .mapNotNull { ownedManagedRelativeSegments(it, pasteCoordinate) }
                 .map { it.take(3).joinToString("/").toPath() }
         val pasteDirs = (listOfNotNull(coordinateDir) + storedDirs).distinct()
         for (appFileType in PASTE_DIRECTORY_FILE_TYPES) {

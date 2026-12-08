@@ -200,4 +200,34 @@ class PasteDirectoryCleanupTest {
 
         assertFalse(file.parentFile.exists())
     }
+
+    @Test
+    fun `deleting a paste does not delete managed files belonging to another paste id`(
+        @TempDir storage: File,
+    ) {
+        val provider = provider(storage)
+        val day = 1_700_000_000_000L
+        val activePath = relativePath(1L, day, "doc.pdf")
+        val activeFile = storage.resolve("files").write(activePath)
+        val ownFile = storage.resolve("files").write(relativePath(50L, day, "temp.part"))
+
+        pasteData(50L, day, listOf(activePath)).clear(provider)
+
+        assertTrue(activeFile.exists(), "active paste's managed file must survive colliding legacy path")
+        assertFalse(ownFile.parentFile.exists(), "deleted paste's own coordinate directory should still be removed")
+    }
+
+    @Test
+    fun `deleting a paste does not delete managed files belonging to another app instance`(
+        @TempDir storage: File,
+    ) {
+        val provider = provider(storage)
+        val day = 1_700_000_000_000L
+        val otherDevicePath = fileUtils.createPasteRelativePath(PasteCoordinate(7L, "other-app", day), "doc.pdf")
+        val otherDeviceFile = storage.resolve("files").write(otherDevicePath)
+
+        pasteData(7L, day, listOf(otherDevicePath)).clear(provider)
+
+        assertTrue(otherDeviceFile.exists(), "another device's managed file must survive")
+    }
 }
