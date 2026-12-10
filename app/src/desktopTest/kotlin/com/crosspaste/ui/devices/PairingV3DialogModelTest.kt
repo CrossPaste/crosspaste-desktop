@@ -32,6 +32,7 @@ class PairingV3DialogModelTest {
     fun freshSessionWithCompletePinCanSubmitAndShowsConfirm() {
         val m = model(pinComplete = true)
         assertTrue(m.canSubmit)
+        assertTrue(m.canAutoSubmit)
         assertTrue(m.showConfirm)
         assertFalse(m.canRetry)
         assertFalse(m.inputLocked)
@@ -41,6 +42,7 @@ class PairingV3DialogModelTest {
     fun incompletePinCannotSubmitButConfirmStillShows() {
         val m = model(pinComplete = false)
         assertFalse(m.canSubmit)
+        assertFalse(m.canAutoSubmit)
         assertTrue(m.showConfirm)
         assertFalse(m.inputLocked)
     }
@@ -121,6 +123,7 @@ class PairingV3DialogModelTest {
         // token input row while an action is in flight.
         val m = model(isLoading = true, pinComplete = true)
         assertTrue(m.inputLocked)
+        assertFalse(m.canAutoSubmit)
     }
 
     @Test
