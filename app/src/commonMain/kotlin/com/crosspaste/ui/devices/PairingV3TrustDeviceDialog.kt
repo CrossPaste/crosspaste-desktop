@@ -21,6 +21,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -82,6 +83,7 @@ fun DeviceScope.PairingV3TrustDeviceDialog() {
         remember(appInstanceId, session?.sessionId, session?.tokenGeneration) {
             List(PAIRING_PIN_LENGTH) { FocusRequester() }
         }
+    val autoConfirmGate = remember(appInstanceId) { TokenAutoConfirmGate() }
 
     val dialogUi by dialogState.uiState.collectAsState()
 
@@ -96,26 +98,38 @@ fun DeviceScope.PairingV3TrustDeviceDialog() {
         },
     )
 
+    val model =
+        PairingV3DialogModel(
+            deviceDisplayName = syncRuntimeInfo.getDeviceDisplayName(),
+            peerKeyFingerprint = session?.peerKeyFingerprintDisplay,
+            sessionState = session?.state,
+            isLoading = dialogUi.isLoading,
+            uiError = dialogUi.uiError,
+            recovery = dialogUi.recovery,
+            pinComplete = tokens.all { it.length == 1 },
+        )
+
+    val submitAction: () -> Unit = {
+        session?.let {
+            autoConfirmGate.markConsumed()
+            dialogState.submitPin(it.sessionId, tokens.joinToString(""))
+        }
+    }
+
+    val latestSubmitAction by rememberUpdatedState(submitAction)
+    LaunchedEffect(appInstanceId, session?.sessionId, model.canAutoSubmit) {
+        if (autoConfirmGate.tryConsume(model.canAutoSubmit)) {
+            latestSubmitAction()
+        }
+    }
+
     PairingV3TrustDeviceDialogContent(
         copywriter = copywriter,
-        model =
-            PairingV3DialogModel(
-                deviceDisplayName = syncRuntimeInfo.getDeviceDisplayName(),
-                peerKeyFingerprint = session?.peerKeyFingerprintDisplay,
-                sessionState = session?.state,
-                isLoading = dialogUi.isLoading,
-                uiError = dialogUi.uiError,
-                recovery = dialogUi.recovery,
-                pinComplete = tokens.all { it.length == 1 },
-            ),
+        model = model,
         tokens = tokens,
         focusRequesters = focusRequesters,
         dialogWidth = LocalAppSizeValueState.current.dialogWidth,
-        onSubmit = {
-            session?.let {
-                dialogState.submitPin(it.sessionId, tokens.joinToString(""))
-            }
-        },
+        onSubmit = submitAction,
         onRetry = {
             dialogState.retry(session?.sessionId)
         },
@@ -392,6 +406,9 @@ data class PairingV3DialogModel(
                 uiError == null &&
                 recovery == PairingV3Recovery.NONE &&
                 pinComplete
+
+    val canAutoSubmit: Boolean
+        get() = canSubmit && !isLoading
 
     val inputLocked: Boolean
         get() =

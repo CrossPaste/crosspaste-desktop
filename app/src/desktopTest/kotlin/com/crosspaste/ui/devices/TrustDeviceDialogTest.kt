@@ -13,6 +13,8 @@ import io.mockk.verify
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
 class TrustDeviceDialogTest {
@@ -117,4 +119,29 @@ class TrustDeviceDialogTest {
             assertEquals(PairingCredentialRefreshResult.IdentityMismatch, result)
             assertEquals(emptyList(), delays)
         }
+
+    @Test
+    fun tokenAutoConfirmGate_consumesOnlyOnceOnFirstReadyCompletion() {
+        val gate = TokenAutoConfirmGate()
+
+        assertFalse(gate.tryConsume(canAutoConfirm = false))
+        assertFalse(gate.consumed)
+
+        assertTrue(gate.tryConsume(canAutoConfirm = true))
+        assertTrue(gate.consumed)
+
+        // Simulates failure followed by re-entering or retrying within the same dialog.
+        assertFalse(gate.tryConsume(canAutoConfirm = false))
+        assertFalse(gate.tryConsume(canAutoConfirm = true))
+    }
+
+    @Test
+    fun tokenAutoConfirmGate_manualSubmissionPreventsAutoConfirmAfterFailure() {
+        val gate = TokenAutoConfirmGate()
+
+        gate.markConsumed()
+
+        assertTrue(gate.consumed)
+        assertFalse(gate.tryConsume(canAutoConfirm = true))
+    }
 }

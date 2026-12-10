@@ -21,6 +21,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,8 +69,11 @@ fun DeviceScope.TrustDeviceDialog() {
     var isError by remember(appInstanceId, pairingCredentialType) { mutableStateOf(false) }
 
     var isLoading by remember(appInstanceId, pairingCredentialType) { mutableStateOf(false) }
+    val autoConfirmGate = remember(appInstanceId, pairingCredentialType) { TokenAutoConfirmGate() }
 
     val focusRequesters = remember(appInstanceId, pairingCredentialType) { List(tokenCount) { FocusRequester() } }
+    val isTokenComplete = tokens.all { it.length == 1 }
+    val canSubmit = isPairingTypeKnown && !isLoading && isTokenComplete
 
     val setError = { value: Boolean ->
         isError = value
@@ -79,6 +83,9 @@ fun DeviceScope.TrustDeviceDialog() {
     val confirmAction = confirm@{
         val credentialType = pairingCredentialType ?: return@confirm
         if (!isLoading) {
+            if (tokens.all { it.length == 1 }) {
+                autoConfirmGate.markConsumed()
+            }
             isLoading = true
             isError = false
             confirmToken(
@@ -89,6 +96,13 @@ fun DeviceScope.TrustDeviceDialog() {
                 syncRuntimeInfo = syncRuntimeInfo,
                 pairingCredentialType = credentialType,
             )
+        }
+    }
+
+    val latestConfirmAction by rememberUpdatedState(confirmAction)
+    LaunchedEffect(appInstanceId, pairingCredentialType, canSubmit) {
+        if (autoConfirmGate.tryConsume(canSubmit)) {
+            latestConfirmAction()
         }
     }
 
@@ -196,7 +210,7 @@ fun DeviceScope.TrustDeviceDialog() {
                     isError,
                     isLoading || !isPairingTypeKnown,
                     focusRequesters,
-                    confirmAction,
+                    { if (canSubmit) confirmAction() },
                     cancelAction,
                 )
             }
@@ -205,7 +219,7 @@ fun DeviceScope.TrustDeviceDialog() {
             DialogActionButton(
                 text = copywriter.getText("confirm"),
                 type = DialogButtonType.FILLED,
-                enabled = isPairingTypeKnown,
+                enabled = isPairingTypeKnown && isTokenComplete,
                 isLoading = isLoading,
             ) {
                 confirmAction()
@@ -276,4 +290,26 @@ fun cancelVerification(
     syncRuntimeInfo: SyncRuntimeInfo,
 ) {
     syncManager.ignoreVerify(syncRuntimeInfo.appInstanceId)
+}
+
+/**
+ * One-shot gate for auto-confirming a verification dialog the first time all
+ * digits are entered. Once consumed (by auto-confirm or a complete manual
+ * submission), subsequent attempts in the same dialog require an explicit
+ * Confirm action so editing a mistyped digit or retrying after failure does
+ * not trigger unintended submissions.
+ */
+class TokenAutoConfirmGate {
+    var consumed: Boolean = false
+        private set
+
+    fun tryConsume(canAutoConfirm: Boolean): Boolean {
+        if (!canAutoConfirm || consumed) return false
+        consumed = true
+        return true
+    }
+
+    fun markConsumed() {
+        consumed = true
+    }
 }
