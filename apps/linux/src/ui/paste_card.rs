@@ -25,9 +25,9 @@ use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 
 use crate::card_helpers::{
-    TitleEditDecision, compose_file_subtitle, decide_title_edit, format_count_badge,
-    format_file_bytes, image_format_label, middle_ellipsis_url, parse_rtf_to_rich_text,
-    url_char_budget,
+    TitleEditDecision, decide_title_edit, format_count_badge, format_file_bytes,
+    image_format_label, middle_ellipsis_url, parse_rtf_to_rich_text,
+    resolve_file_card_display_info, url_char_budget,
 };
 use crate::color::ArgbColor;
 use crate::icons::CrossPasteIcon;
@@ -1609,7 +1609,7 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> CardHeaderParts {
                     if !cancel {
                         let edited = entry.text().to_string();
                         let prev = orig.borrow().clone();
-                        if let TitleEditDecision::Commit(new_title) =
+                        if let TitleEditDecision::Commit { title: new_title } =
                             decide_title_edit(&prev, &edited)
                         {
                             label.set_text(&new_title);
@@ -2587,39 +2587,22 @@ fn build_file_body_parts(
         .external_folder_name
         .as_deref()
         .map(|f| (callbacks.translate_arg)("in_folder", "folder", f));
-
-    let (title, detail_sub) = if file_count > 1 {
-        let list_preview = if !card.preview.is_empty() {
-            card.preview.clone()
-        } else {
-            card.primary_file_name.clone().unwrap_or_default()
-        };
-        (None, list_preview)
-    } else {
-        let title = card
-            .primary_file_name
-            .clone()
-            .or_else(|| {
-                card.primary_file_path.as_deref().and_then(|p| {
-                    Path::new(p)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                })
-            })
-            .unwrap_or_else(|| card.preview.clone());
-        let sub = if cached_file_meta.is_some_and(|m| m.is_dir) {
-            (callbacks.translate)("folder")
-        } else {
-            let size = cached_file_meta
-                .map(|m| m.file_size_bytes)
-                .filter(|&b| b > 0)
-                .or_else(|| (card.size_bytes > 0).then_some(card.size_bytes as u64));
-            size.map(format_file_bytes).unwrap_or_default()
-        };
-        (Some(title), sub)
-    };
-
-    let subtitle = compose_file_subtitle(in_folder.as_deref(), &detail_sub);
+    let folder_label = (callbacks.translate)("folder");
+    let display_info = resolve_file_card_display_info(
+        file_count,
+        card.primary_file_name.as_deref(),
+        card.primary_file_path.as_deref(),
+        &card.preview,
+        in_folder.as_deref(),
+        card.size_bytes,
+        cached_file_meta.map(|m| m.is_dir),
+        cached_file_meta
+            .filter(|m| !m.is_dir && m.file_size_bytes > 0)
+            .map(|m| m.file_size_bytes.min(i64::MAX as u64) as i64),
+        &folder_label,
+    );
+    let title = display_info.title;
+    let subtitle = display_info.subtitle;
 
     if let Some(t) = title.as_deref().filter(|s| !s.is_empty()) {
         let title_lbl = gtk4::Label::new(Some(sanitize_for_gtk_label(t).as_ref()));

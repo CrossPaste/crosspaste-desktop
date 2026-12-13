@@ -8,6 +8,7 @@
 //!   subscriptions with generation-guarded out-of-order slow-query discarding.
 //! - [`AppHost::copy_paste`] and [`AppHost::paste_selected`]: clipboard write / paste commands.
 
+pub mod card_display;
 pub mod changelog;
 pub mod cli_tool;
 pub mod color;
@@ -35,6 +36,40 @@ pub mod sync_progress;
 pub mod theme;
 pub mod updates;
 
+pub use card_display::{
+    AnimatedFrameSamplingPlan, CARD_DRAG_PREVIEW_OPACITY, CARD_DRAG_PREVIEW_SCALE,
+    CARD_DRAG_SOURCE_DIM_OPACITY, CARD_DRAG_SOURCE_SCALE, CardDragAnchorPoint, CardDragHotspot,
+    CardDragPreviewSize, DEFAULT_ANIMATION_FRAME_DELAY_MS, DecodedTransformSizes,
+    FileCardDisplayInfo, IMAGE_INFO_LABEL_BACKGROUND_ARGB, IMAGE_INFO_LABEL_BOTTOM_MARGIN,
+    IMAGE_INFO_LABEL_CHARACTER_SPACING, IMAGE_INFO_LABEL_CHIP_SPACING,
+    IMAGE_INFO_LABEL_CORNER_RADIUS, IMAGE_INFO_LABEL_FONT_SIZE,
+    IMAGE_INFO_LABEL_HORIZONTAL_PADDING, IMAGE_INFO_LABEL_TEXT_ALPHA,
+    IMAGE_INFO_LABEL_VERTICAL_PADDING, MIN_ANIMATION_FRAME_DELAY_MS,
+    PASTE_DETAIL_DEFAULT_COLOR_SWATCH_HEIGHT, PASTE_DETAIL_DEFAULT_IMAGE_PREVIEW_MAX_HEIGHT,
+    PASTE_DETAIL_DEFAULT_MAX_HEIGHT, PASTE_DETAIL_DEFAULT_WIDTH, PASTE_DETAIL_HORIZONTAL_MARGIN,
+    PASTE_DETAIL_MIN_COLOR_SWATCH_HEIGHT, PASTE_DETAIL_MIN_HEIGHT,
+    PASTE_DETAIL_MIN_IMAGE_PREVIEW_MAX_HEIGHT, PASTE_DETAIL_MIN_WIDTH,
+    PASTE_DETAIL_VERTICAL_MARGIN, PasteDetailLayoutMetrics, RICH_TEXT_MAX_RTF_INPUT_BYTES,
+    RICH_TEXT_PREVIEW_MAX_CHARS, RICH_TEXT_PREVIEW_MAX_LINES, RTF_PREVIEW_MAX_HEADER_BYTES,
+    RTF_PREVIEW_MAX_OUTPUT_BYTES, SMART_IMAGE_DEFAULT_ASPECT_RATIO_DIFF_THRESHOLD,
+    SMART_IMAGE_DEFAULT_DECODE_MAX_CAP, SMART_IMAGE_DEFAULT_LONG_SCREENSHOT_MIN_HEIGHT,
+    SMART_IMAGE_DEFAULT_LONG_SCREENSHOT_THRESHOLD, SmartImageAlignment, SmartImageContentScale,
+    SmartImageDisplayResult, SmartImageDisplayStrategy, SmartImageDrawRect, SvgDimensions,
+    TRANSPARENT_CHECKER_GRAY_ARGB, TRANSPARENT_CHECKER_LIGHT_ARGB, TRANSPARENT_CHECKER_SQUARE_SIZE,
+    TitleEditDecision, VIDEO_EXTENSIONS, build_animated_frame_sampling_plan,
+    build_image_info_labels, build_image_metadata_chips, clamp_animation_frame_delay_ms,
+    clamp_min_animation_frame_delay_ms, compose_file_subtitle, compute_card_drag_anchor_point,
+    compute_card_drag_hotspot, compute_card_drag_preview_size, compute_exif_transform_sizes,
+    compute_paste_detail_layout_metrics, compute_rich_text_preview_cache_key,
+    compute_rich_text_preview_digest, count_badge_label, decide_title_edit, format_card_bytes,
+    format_count_badge, image_file_size_label, image_format_label, image_format_label_from_path,
+    image_resolution_label, inject_rtf_default_font_size, is_animated_image_path, is_svg_file_path,
+    is_video_file_path, merge_rich_text_styles, middle_ellipsis_url, parse_html_preview,
+    parse_rtf_to_rich_text, parse_svg_dimensions, remove_url_scheme,
+    resolve_file_card_display_info, resolve_text_card_font_size, rich_text_from_styled_segments,
+    rtf_has_explicit_font_table, truncate_rich_text_for_preview, truncate_rtf_for_preview,
+    url_char_budget, url_middle_ellipsis_allocation,
+};
 pub use changelog::{
     ChangelogEntry, is_newer_version, load_changelog_entries, parse_changelog,
     should_show_changelog_badge,

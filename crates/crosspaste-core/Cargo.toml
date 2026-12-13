@@ -23,7 +23,7 @@ ego-tree.workspace = true
 html5ever.workspace = true
 scraper.workspace = true
 # The `\fcharset` code pages of RTF text (Kotlin uses the JDK charsets).
-encoding_rs = "0.8"
+encoding_rs.workspace = true
 # URL validity for the URL-item heuristic (Kotlin uses `java.net.URI`/`URL`).
 url = "2"
 

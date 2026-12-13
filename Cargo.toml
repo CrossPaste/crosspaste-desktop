@@ -13,6 +13,7 @@ publish = false
 [workspace.dependencies]
 base64 = "0.22"
 ego-tree = "0.11"
+encoding_rs = "0.8"
 fluent-bundle = "0.15"
 fluent-syntax = "0.11"
 html5ever = "0.40"

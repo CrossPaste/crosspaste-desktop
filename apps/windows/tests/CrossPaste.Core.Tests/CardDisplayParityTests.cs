@@ -93,6 +93,7 @@ public sealed class CardDisplayParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void PasteDetailLayoutMetrics_FitsWithinCompactSearchWindowHeights()
     {
         var minHost = PasteDetailLayoutMetrics.Compute(1280, SearchWindowMetrics.MinHeight);
@@ -114,6 +115,7 @@ public sealed class CardDisplayParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void SmartImageDisplayStrategy_MatchesKotlinThresholdsAndDecodeSizing()
     {
         var strategy = SmartImageDisplayStrategy.Default;
@@ -143,6 +145,7 @@ public sealed class CardDisplayParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void ImageCardDisplayHelper_FormatsBytesLabelsBadgesAndVideoExtensionsLikeKotlin()
     {
         Assert.Equal(string.Empty, ImageCardDisplayHelper.FormatBytes(0));
@@ -177,6 +180,7 @@ public sealed class CardDisplayParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void UrlMiddleEllipsisFormatter_StripsSchemeAndEllipsizesSingleAndMultiLine()
     {
         Assert.Equal("crosspaste.com/docs", UrlMiddleEllipsisFormatter.RemoveUrlScheme("https://crosspaste.com/docs"));
@@ -216,6 +220,7 @@ public sealed class CardDisplayParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public async Task FileCardDisplayInfoAndMetadataCache_ResolveSingleFolderMultiFileAndRefreshOnRecopy()
     {
         static string InFolder(string f) => $"In {f}";
@@ -287,6 +292,7 @@ public sealed class CardDisplayParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void RichTextPreviewHelper_ParsesLargeRtfBoundedAndGuardsBinOverflow()
     {
         // Huge/malformed \binN must never overflow or crash.
@@ -364,6 +370,7 @@ public sealed class CardDisplayParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void ImageCardDisplayHelper_ComputesPreRotationExifTransformSizesAndSvgHelpers()
     {
         // EXIF-rotated 90°/270° (raw 1200x600 -> oriented 600x1200): BitmapTransform scales raw axes
@@ -443,6 +450,7 @@ public sealed class CardDisplayParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void RichTextPreviewHelper_EqualLengthContentChangesProduceDistinctDigestsAndCacheKeys()
     {
         const string boldHtml = "<b>Hello</b>";
@@ -468,6 +476,7 @@ public sealed class CardDisplayParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void ImageCardDisplayHelper_AnimatedFrameSamplingCoversFullTimelineAndPreservesDuration()
     {
         // Short animation within budget: keeps every frame verbatim with clamped delays.

@@ -119,10 +119,7 @@ public final class UrlMiddleEllipsisFormatter: @unchecked Sendable {
 
     /// Exact port of Kotlin `UrlUtils.removeUrlScheme(url)`.
     public static func removeUrlScheme(_ url: String) -> String {
-        guard let range = url.range(of: "://") else {
-            return url
-        }
-        return String(url[range.upperBound...])
+        CrossPasteFFI.removeUrlScheme(url: url)
     }
 
     /// Exact 1:1 port of Kotlin `UrlUtils.createMiddleEllipsisText`:
@@ -540,37 +537,21 @@ public struct FileCardDisplayInfo: Equatable, Sendable {
         folderLabel: String,
         inFolderFormatter: (String) -> String
     ) -> FileCardDisplayInfo {
-        let title: String?
-        let baseSubtitle: String
-
-        if fileCount > 1 {
-            title = nil
-            let trimmedPreview = preview.trimmingCharacters(in: .whitespacesAndNewlines)
-            baseSubtitle = trimmedPreview.isEmpty ? (primaryFileName ?? "") : trimmedPreview
-        } else {
-            let resolvedName: String? = {
-                if let name = primaryFileName, !name.isEmpty { return name }
-                if let path = primaryFilePath, !path.isEmpty { return (path as NSString).lastPathComponent }
-                let trimmed = preview.trimmingCharacters(in: .whitespacesAndNewlines)
-                return trimmed.isEmpty ? nil : trimmed
-            }()
-            title = resolvedName
-            if metadata?.isDirectory == true {
-                baseSubtitle = folderLabel
-            } else {
-                let effectiveBytes = metadata?.fileSizeBytes ?? fallbackSizeBytes
-                baseSubtitle = ColorFormatting.formatByteCount(effectiveBytes)
-            }
-        }
-
-        let subtitleParts = [
-            externalFolderName.flatMap { $0.isEmpty ? nil : inFolderFormatter($0) },
-            baseSubtitle.isEmpty ? nil : baseSubtitle,
-        ].compactMap { $0 }
-
+        let inFolderLabel = externalFolderName.flatMap { $0.isEmpty ? nil : inFolderFormatter($0) }
+        let resolved = CrossPasteFFI.resolveFileCardDisplayInfo(
+            fileCount: UInt32(max(0, fileCount)),
+            primaryFileName: primaryFileName,
+            primaryFilePath: primaryFilePath,
+            preview: preview,
+            inFolderLabel: inFolderLabel,
+            fallbackSizeBytes: fallbackSizeBytes,
+            isDirectory: metadata?.isDirectory,
+            metadataFileSizeBytes: metadata?.fileSizeBytes,
+            folderLabel: folderLabel
+        )
         return FileCardDisplayInfo(
-            title: title,
-            subtitle: subtitleParts.joined(separator: " · ")
+            title: resolved.title,
+            subtitle: resolved.subtitle
         )
     }
 }

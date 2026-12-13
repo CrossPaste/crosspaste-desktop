@@ -247,20 +247,10 @@ public static class CardDragVisualHelper
     /// </summary>
     public static CardDragPreviewSize ComputePreviewSize(
         double cardWidthDip,
-        double cardHeightDip)
-    {
-        var safeWidth = double.IsFinite(cardWidthDip) && cardWidthDip > 0.0 ? cardWidthDip : 0.0;
-        var safeHeight = double.IsFinite(cardHeightDip) && cardHeightDip > 0.0 ? cardHeightDip : 0.0;
-        if (safeWidth <= 0.0 || safeHeight <= 0.0)
-        {
-            return new CardDragPreviewSize(0, 0);
-        }
-
-        var width = Math.Max(1, (int)Math.Round(safeWidth * PreviewScale, MidpointRounding.AwayFromZero));
-        var height = Math.Max(1, (int)Math.Round(safeHeight * PreviewScale, MidpointRounding.AwayFromZero));
-
-        return new CardDragPreviewSize(width, height);
-    }
+        double cardHeightDip) =>
+        CrosspasteFfiMethods.ComputeCardDragPreviewSize(cardWidthDip, cardHeightDip) is { } size
+            ? new CardDragPreviewSize(size.Width, size.Height)
+            : new CardDragPreviewSize(0, 0);
 
     /// <summary>
     /// Maps the pointer grab position inside the source card (DIPs) proportionally into the
@@ -274,21 +264,14 @@ public static class CardDragVisualHelper
         int bitmapPixelWidth,
         int bitmapPixelHeight)
     {
-        if (bitmapPixelWidth <= 0 || bitmapPixelHeight <= 0)
-        {
-            return new CardDragAnchorPoint(0.0, 0.0);
-        }
-
-        var normX = double.IsFinite(grabXDip) && double.IsFinite(cardWidthDip) && cardWidthDip > 0.0
-            ? Math.Clamp(grabXDip / cardWidthDip, 0.0, 1.0)
-            : 0.5;
-        var normY = double.IsFinite(grabYDip) && double.IsFinite(cardHeightDip) && cardHeightDip > 0.0
-            ? Math.Clamp(grabYDip / cardHeightDip, 0.0, 1.0)
-            : 0.5;
-
-        return new CardDragAnchorPoint(
-            Math.Clamp(normX * bitmapPixelWidth, 0.0, bitmapPixelWidth),
-            Math.Clamp(normY * bitmapPixelHeight, 0.0, bitmapPixelHeight));
+        var anchor = CrosspasteFfiMethods.ComputeCardDragAnchorPoint(
+            grabXDip,
+            grabYDip,
+            cardWidthDip,
+            cardHeightDip,
+            bitmapPixelWidth,
+            bitmapPixelHeight);
+        return new CardDragAnchorPoint(anchor.X, anchor.Y);
     }
 
     /// <summary>

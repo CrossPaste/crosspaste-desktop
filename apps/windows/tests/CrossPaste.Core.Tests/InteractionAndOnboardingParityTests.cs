@@ -201,6 +201,7 @@ public sealed class InteractionAndOnboardingParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void CardDragVisualHelper_ComputePreviewSizeShrinksByFifteenPercentInDipSpace()
     {
         // Standard 260x260 DIP card shrinks 15% -> 221x221 (WinUI DragUI applies display DPI scaling).
@@ -225,6 +226,7 @@ public sealed class InteractionAndOnboardingParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void CardDragVisualHelper_ComputeAnchorPointMapsProportionallyAndClamps()
     {
         var center = CardDragVisualHelper.ComputeAnchorPoint(130.0, 130.0, 260.0, 260.0, 374, 374);

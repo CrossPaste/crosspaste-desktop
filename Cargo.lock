@@ -855,7 +855,6 @@ version = "3.0.0"
 dependencies = [
  "cc",
  "crosspaste-ui-core",
- "encoding_rs",
  "futures-util",
  "gdk4",
  "gtk4",
@@ -922,6 +921,7 @@ dependencies = [
  "crosspaste-crypto",
  "crosspaste-platform",
  "crosspaste-storage",
+ "encoding_rs",
  "fluent-bundle",
  "fluent-syntax",
  "html5ever",

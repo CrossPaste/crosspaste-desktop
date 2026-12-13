@@ -399,24 +399,22 @@ public final class TitleEditCommitter {
     ) {
         guard !committing else { return }
         committing = true
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
+        switch CrossPasteFFI.decideTitleEdit(originalTitle: originalTitle, editedText: text) {
+        case .revert:
             committing = false
             onRevert()
-            return
-        }
-        if trimmed == originalTitle {
+        case let .unchanged(trimmed):
             committing = false
             onSaved(trimmed)
-            return
-        }
-        updateName(trimmed) { [weak self] succeeded in
-            if succeeded {
-                self?.committing = false
-                onSaved(trimmed)
-            } else {
-                self?.committing = false
-                onFailure()
+        case let .commit(trimmed):
+            updateName(trimmed) { [weak self] succeeded in
+                if succeeded {
+                    self?.committing = false
+                    onSaved(trimmed)
+                } else {
+                    self?.committing = false
+                    onFailure()
+                }
             }
         }
     }

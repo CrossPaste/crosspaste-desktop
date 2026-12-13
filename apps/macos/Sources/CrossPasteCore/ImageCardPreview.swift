@@ -1,4 +1,5 @@
 import AppKit
+import CrossPasteFFI
 import Foundation
 import ImageIO
 import SwiftUI
@@ -42,44 +43,45 @@ public struct SmartImageDisplayStrategy: Equatable, Sendable {
         self.aspectRatioDifferenceThreshold = aspectRatioDifferenceThreshold
     }
 
+    private var ffiConfig: UiSmartImageStrategyConfig {
+        UiSmartImageStrategyConfig(
+            longScreenshotThreshold: Double(longScreenshotThreshold),
+            longScreenshotMinHeight: Double(longScreenshotMinHeight),
+            aspectRatioDifferenceThreshold: Double(aspectRatioDifferenceThreshold)
+        )
+    }
+
     public func compute(srcSize: CGSize, dstSize: CGSize) -> DisplayResult {
-        guard srcSize.width > 0, srcSize.height > 0, dstSize.width > 0, dstSize.height > 0 else {
-            return DisplayResult(contentScale: .fit, alignment: .center)
+        let result = CrossPasteFFI.smartImageCompute(
+            strategy: ffiConfig,
+            srcWidth: Double(srcSize.width),
+            srcHeight: Double(srcSize.height),
+            dstWidth: Double(dstSize.width),
+            dstHeight: Double(dstSize.height)
+        )
+        let scaleMode: ContentScaleMode = switch result.contentScale {
+        case .fillWidth: .fillWidth
+        case .crop: .crop
+        case .fit: .fit
         }
-
-        let aspectRatio = srcSize.height / srcSize.width
-        if aspectRatio > longScreenshotThreshold && srcSize.height > longScreenshotMinHeight {
-            return DisplayResult(contentScale: .fillWidth, alignment: .top)
+        let alignment: Alignment = switch result.alignment {
+        case .topCenter: .top
+        case .center: .center
         }
-
-        let scaleX = dstSize.width / srcSize.width
-        let scaleY = dstSize.height / srcSize.height
-        let maxScale = max(scaleX, scaleY)
-        guard maxScale > 0 else {
-            return DisplayResult(contentScale: .fit, alignment: .center)
-        }
-        let ratioDifference = abs(scaleX - scaleY) / maxScale
-
-        if ratioDifference < aspectRatioDifferenceThreshold {
-            return DisplayResult(contentScale: .crop, alignment: .center)
-        }
-        return DisplayResult(contentScale: .fit, alignment: .center)
+        return DisplayResult(contentScale: scaleMode, alignment: alignment)
     }
 
     /// Exact port of Kotlin `SmartImageDisplayStrategy.computeRequestSize`.
     public func computeRequestSize(srcSize: CGSize, dstSize: CGSize) -> CGSize {
-        guard srcSize.width > 0, srcSize.height > 0, dstSize.width > 0, dstSize.height > 0 else {
-            return dstSize
-        }
-        let scaleX = dstSize.width / srcSize.width
-        let scaleY = dstSize.height / srcSize.height
-        let maxScale = max(scaleX, scaleY)
-        guard maxScale > 0 else {
-            return dstSize
-        }
-        let ratioDifference = abs(scaleX - scaleY) / maxScale
-        let scale = ratioDifference < aspectRatioDifferenceThreshold ? maxScale : min(scaleX, scaleY)
-        return CGSize(width: srcSize.width * scale, height: srcSize.height * scale)
+        let size = CrossPasteFFI.smartImageComputeRequestSize(
+            strategy: ffiConfig,
+            srcWidth: Double(srcSize.width),
+            srcHeight: Double(srcSize.height),
+            dstWidth: Double(dstSize.width),
+            dstHeight: Double(dstSize.height),
+            includeFillWidth: false
+        )
+        return CGSize(width: CGFloat(size.width), height: CGFloat(size.height))
     }
 
     /// Computes the ImageIO `kCGImageSourceThumbnailMaxPixelSize` needed for sharp Retina display
@@ -90,26 +92,18 @@ public struct SmartImageDisplayStrategy: Equatable, Sendable {
         targetSizePx: CGSize,
         maxCap: Int = 4096
     ) -> Int {
-        let safeCap = max(maxCap, 1)
-        let targetMax = max(targetSizePx.width, targetSizePx.height)
-        guard let srcSize, srcSize.width > 0, srcSize.height > 0 else {
-            return max(1, min(safeCap, Int(ceil(max(targetMax * 1.5, 512)))))
-        }
-
-        let display = compute(srcSize: srcSize, dstSize: targetSizePx)
-        let desiredEdge: CGFloat
-        switch display.contentScale {
-        case .fillWidth:
-            let widthScale = targetSizePx.width / srcSize.width
-            desiredEdge = max(targetSizePx.width, srcSize.height * widthScale)
-        case .crop, .fit:
-            let req = computeRequestSize(srcSize: srcSize, dstSize: targetSizePx)
-            desiredEdge = max(req.width, req.height)
-        }
-
-        let nativeMax = max(srcSize.width, srcSize.height)
-        let bounded = min(desiredEdge, nativeMax)
-        return max(1, min(safeCap, Int(ceil(bounded))))
+        Int(
+            CrossPasteFFI.smartImageComputeDecodeMaxPixelSize(
+                strategy: ffiConfig,
+                srcWidth: srcSize.map { Double($0.width) },
+                srcHeight: srcSize.map { Double($0.height) },
+                targetWidthPx: Double(targetSizePx.width),
+                targetHeightPx: Double(targetSizePx.height),
+                maxCap: UInt32(max(maxCap, 1)),
+                unknownSourceScale: 1.5,
+                unknownSourceMinPx: 512.0
+            )
+        )
     }
 
     /// Computes the exact SwiftUI rendered frame size for `bitmapSize` inside `dstSize` under `scaleMode`.
@@ -118,19 +112,19 @@ public struct SmartImageDisplayStrategy: Equatable, Sendable {
         in dstSize: CGSize,
         scaleMode: ContentScaleMode
     ) -> CGSize {
-        guard bitmapSize.width > 0, bitmapSize.height > 0, dstSize.width > 0, dstSize.height > 0 else {
-            return .zero
+        let ffiMode: UiSmartImageContentScale = switch scaleMode {
+        case .fillWidth: .fillWidth
+        case .crop: .crop
+        case .fit: .fit
         }
-        let scale: CGFloat
-        switch scaleMode {
-        case .fillWidth:
-            scale = dstSize.width / bitmapSize.width
-        case .crop:
-            scale = max(dstSize.width / bitmapSize.width, dstSize.height / bitmapSize.height)
-        case .fit:
-            scale = min(dstSize.width / bitmapSize.width, dstSize.height / bitmapSize.height)
-        }
-        return CGSize(width: bitmapSize.width * scale, height: bitmapSize.height * scale)
+        let size = CrossPasteFFI.smartImageComputeRenderedSize(
+            bitmapWidth: Double(bitmapSize.width),
+            bitmapHeight: Double(bitmapSize.height),
+            dstWidth: Double(dstSize.width),
+            dstHeight: Double(dstSize.height),
+            scaleMode: ffiMode
+        )
+        return CGSize(width: CGFloat(size.width), height: CGFloat(size.height))
     }
 }
 
@@ -404,55 +398,7 @@ public final class ImageMetadataCache: @unchecked Sendable {
     }
 
     public static func parseSVGDimensions(fromHeader text: String) -> (width: Int, height: Int)? {
-        guard let svgRange = text.range(of: "<svg", options: [.caseInsensitive]) else {
-            return nil
-        }
-        let afterTag = text[svgRange.lowerBound...]
-        guard let endTag = afterTag.firstIndex(of: ">") else {
-            return nil
-        }
-        let tag = String(afterTag[...endTag])
-
-        func numericAttribute(_ name: String) -> Double? {
-            let pattern = #"\b\#(name)\s*=\s*["']\s*([0-9]+(?:\.[0-9]+)?)(?:px)?\s*["']"#
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-                  let match = regex.firstMatch(in: tag, range: NSRange(tag.startIndex..., in: tag)),
-                  let valueRange = Range(match.range(at: 1), in: tag)
-            else {
-                return nil
-            }
-            return Double(tag[valueRange])
-        }
-
-        func toPositiveInt(_ value: Double) -> Int? {
-            guard value.isFinite, value > 0 else { return nil }
-            guard let rounded = Int(exactly: value.rounded()), rounded > 0 else {
-                return nil
-            }
-            return rounded
-        }
-
-        if let rawW = numericAttribute("width"),
-           let rawH = numericAttribute("height"),
-           let w = toPositiveInt(rawW),
-           let h = toPositiveInt(rawH)
-        {
-            return (w, h)
-        }
-
-        let viewBoxPattern = #"\bviewBox\s*=\s*["']\s*[-+0-9.]+\s*[,\s]\s*[-+0-9.]+\s*[,\s]\s*([0-9]+(?:\.[0-9]+)?)\s*[,\s]\s*([0-9]+(?:\.[0-9]+)?)\s*["']"#
-        if let regex = try? NSRegularExpression(pattern: viewBoxPattern, options: [.caseInsensitive]),
-           let match = regex.firstMatch(in: tag, range: NSRange(tag.startIndex..., in: tag)),
-           let wRange = Range(match.range(at: 1), in: tag),
-           let hRange = Range(match.range(at: 2), in: tag),
-           let rawW = Double(tag[wRange]),
-           let rawH = Double(tag[hRange]),
-           let w = toPositiveInt(rawW),
-           let h = toPositiveInt(rawH)
-        {
-            return (w, h)
-        }
-        return nil
+        CrossPasteFFI.parseSvgDimensions(headerText: text).map { (Int($0.width), Int($0.height)) }
     }
 }
 
@@ -472,7 +418,7 @@ public final class AnimatedImageFrameDecoder: @unchecked Sendable {
     private let frameDelaysMs: [Int]
 
     public static func clampedFrameDurationMs(_ rawDurationMs: Int?) -> Int {
-        max(rawDurationMs ?? minFrameDurationMs, minFrameDurationMs)
+        Int(CrossPasteFFI.clampMinAnimationFrameDelayMs(rawDelayMs: rawDurationMs.map { Int32(clamping: $0) }))
     }
 
     public init?(path: String, maxPixelSize: Int) {
@@ -1038,23 +984,18 @@ public struct ImageInfoLabelsView: View {
     }
 
     public static func formatLabel(from format: String?) -> String? {
-        guard let trimmed = format?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty
-        else {
-            return nil
-        }
-        return trimmed.uppercased()
+        CrossPasteFFI.imageFormatLabel(rawExtension: format)
     }
 
     public static func resolutionLabel(width: Int?, height: Int?) -> String? {
-        guard let w = width, let h = height, w > 0, h > 0 else { return nil }
-        return "\(w) × \(h)"
+        CrossPasteFFI.imageResolutionLabel(
+            width: width.map { Int32(clamping: $0) },
+            height: height.map { Int32(clamping: $0) }
+        )
     }
 
     public static func fileSizeLabel(bytes: Int64) -> String? {
-        guard bytes > 0 else { return nil }
-        let formatted = ColorFormatting.formatByteCount(bytes)
-        return formatted.isEmpty ? nil : formatted
+        CrossPasteFFI.imageFileSizeLabel(bytes: bytes)
     }
 
     public var body: some View {
@@ -1097,7 +1038,7 @@ public struct ImageCountBadgeView: View {
     }
 
     public static func formattedLabel(for count: UInt32) -> String {
-        count > 99 ? "99+" : "\(count)"
+        CrossPasteFFI.countBadgeLabel(count: count)
     }
 
     public var body: some View {

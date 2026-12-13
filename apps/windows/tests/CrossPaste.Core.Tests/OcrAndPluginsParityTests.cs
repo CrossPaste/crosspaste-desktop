@@ -343,6 +343,7 @@ public sealed class OcrAndPluginsParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void WindowsOcrEligibility_ExcludesSingleSvgCardsAndAllowsRasterAndMultiImageCards()
     {
         static PasteCardViewModel MakeImageCard(

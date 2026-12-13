@@ -111,6 +111,7 @@ public sealed class SearchWindowScrollPerformanceTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void UrlMiddleEllipsis_SingleLineFastPathSkipsFullLayoutMeasure()
     {
         var formatter = new UrlMiddleEllipsisFormatter();

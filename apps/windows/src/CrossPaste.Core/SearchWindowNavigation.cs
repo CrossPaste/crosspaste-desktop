@@ -341,19 +341,24 @@ public sealed class TitleEditCommitter
         }
         _committing = true;
 
-        var trimmed = (text ?? string.Empty).Trim();
-        if (string.IsNullOrEmpty(trimmed))
+        string trimmed;
+        switch (CrosspasteFfiMethods.DecideTitleEdit(originalTitle ?? string.Empty, text ?? string.Empty))
         {
-            _committing = false;
-            onRevert();
-            return;
-        }
-
-        if (string.Equals(trimmed, originalTitle, StringComparison.Ordinal))
-        {
-            _committing = false;
-            onSaved(trimmed);
-            return;
+            case UiTitleEditDecision.Revert:
+                _committing = false;
+                onRevert();
+                return;
+            case UiTitleEditDecision.Unchanged unchanged:
+                _committing = false;
+                onSaved(unchanged.Title);
+                return;
+            case UiTitleEditDecision.Commit commit:
+                trimmed = commit.Title;
+                break;
+            default:
+                _committing = false;
+                onRevert();
+                return;
         }
 
         bool succeeded;

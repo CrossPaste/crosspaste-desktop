@@ -13,6 +13,7 @@ crosspaste-core = { path = "../crosspaste-core" }
 crosspaste-crypto = { path = "../crosspaste-crypto" }
 crosspaste-platform = { path = "../crosspaste-platform" }
 crosspaste-storage = { path = "../crosspaste-storage" }
+encoding_rs = { workspace = true }
 fluent-bundle = { workspace = true }
 fluent-syntax = { workspace = true }
 html5ever = { workspace = true }

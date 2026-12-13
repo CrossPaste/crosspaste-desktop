@@ -1,8 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
-using System.Security.Cryptography;
 using System.Text;
-using System.Text.RegularExpressions;
 using CrossPaste.FFI;
 
 namespace CrossPaste.Core;
@@ -118,17 +116,13 @@ public readonly record struct PasteDetailLayoutMetrics(
 
     public static PasteDetailLayoutMetrics Compute(double hostWidth, double hostHeight)
     {
-        var width = hostWidth > 0
-            ? Math.Clamp(hostWidth - HorizontalMargin, Math.Min(MinWidth, hostWidth), DefaultWidth)
-            : DefaultWidth;
-        var maxHeight = hostHeight > 0
-            ? Math.Clamp(hostHeight - VerticalMargin, Math.Min(MinHeight, hostHeight), DefaultMaxHeight)
-            : DefaultMaxHeight;
-        var imageMaxWidth = Math.Max(120.0, width - 32.0);
-        var availableBodyHeight = Math.Max(0.0, maxHeight - NonBodyChromeReserveHeight);
-        var imageMaxHeight = Math.Clamp(availableBodyHeight, MinImagePreviewMaxHeight, DefaultImagePreviewMaxHeight);
-        var swatchHeight = Math.Clamp(availableBodyHeight, MinColorSwatchHeight, DefaultColorSwatchHeight);
-        return new PasteDetailLayoutMetrics(width, maxHeight, imageMaxWidth, imageMaxHeight, swatchHeight);
+        var m = CrosspasteFfiMethods.ComputePasteDetailLayoutMetrics(hostWidth, hostHeight);
+        return new PasteDetailLayoutMetrics(
+            m.Width,
+            m.MaxHeight,
+            m.ImagePreviewMaxWidth,
+            m.ImagePreviewMaxHeight,
+            m.ColorSwatchHeight);
     }
 }
 
@@ -177,33 +171,26 @@ public sealed class SmartImageDisplayStrategy
         CropTolerance = cropTolerance;
     }
 
+    private UiSmartImageStrategyConfig ToFfiConfig() =>
+        new(LongScreenshotRatioThreshold, LongScreenshotMinHeight, CropTolerance);
+
     public SmartImageDisplayResult Compute(double srcWidth, double srcHeight, double dstWidth, double dstHeight)
     {
-        if (srcWidth <= 0 || srcHeight <= 0 || dstWidth <= 0 || dstHeight <= 0)
+        var result = CrosspasteFfiMethods.SmartImageCompute(ToFfiConfig(), srcWidth, srcHeight, dstWidth, dstHeight);
+        var scale = result.ContentScale switch
         {
-            return new SmartImageDisplayResult(SmartImageContentScale.Fit, SmartImageAlignment.Center);
-        }
-
-        if (IsLongScreenshot(srcWidth, srcHeight))
-        {
-            return new SmartImageDisplayResult(SmartImageContentScale.FillWidth, SmartImageAlignment.TopCenter);
-        }
-
-        var srcRatio = srcWidth / srcHeight;
-        var dstRatio = dstWidth / dstHeight;
-        var ratioDiff = Math.Abs(srcRatio - dstRatio) / Math.Max(srcRatio, dstRatio);
-        if (ratioDiff < CropTolerance)
-        {
-            return new SmartImageDisplayResult(SmartImageContentScale.Crop, SmartImageAlignment.Center);
-        }
-
-        return new SmartImageDisplayResult(SmartImageContentScale.Fit, SmartImageAlignment.Center);
+            UiSmartImageContentScale.FillWidth => SmartImageContentScale.FillWidth,
+            UiSmartImageContentScale.Crop => SmartImageContentScale.Crop,
+            _ => SmartImageContentScale.Fit,
+        };
+        var alignment = result.Alignment == UiSmartImageAlignment.TopCenter
+            ? SmartImageAlignment.TopCenter
+            : SmartImageAlignment.Center;
+        return new SmartImageDisplayResult(scale, alignment);
     }
 
     public bool IsLongScreenshot(double srcWidth, double srcHeight) =>
-        srcWidth > 0 && srcHeight > 0
-        && (srcHeight / srcWidth) > LongScreenshotRatioThreshold
-        && srcHeight > LongScreenshotMinHeight;
+        CrosspasteFfiMethods.SmartImageIsLongScreenshot(ToFfiConfig(), srcWidth, srcHeight);
 
     public (double Width, double Height) ComputeRequestSize(
         double srcWidth,
@@ -211,19 +198,14 @@ public sealed class SmartImageDisplayStrategy
         double dstWidth,
         double dstHeight)
     {
-        if (srcWidth <= 0 || srcHeight <= 0 || dstWidth <= 0 || dstHeight <= 0)
-        {
-            return (Math.Max(1.0, dstWidth), Math.Max(1.0, dstHeight));
-        }
-
-        var result = Compute(srcWidth, srcHeight, dstWidth, dstHeight);
-        var scale = result.ContentScale switch
-        {
-            SmartImageContentScale.FillWidth => dstWidth / srcWidth,
-            SmartImageContentScale.Crop => Math.Max(dstWidth / srcWidth, dstHeight / srcHeight),
-            _ => Math.Min(dstWidth / srcWidth, dstHeight / srcHeight),
-        };
-        return (Math.Max(1.0, srcWidth * scale), Math.Max(1.0, srcHeight * scale));
+        var size = CrosspasteFfiMethods.SmartImageComputeRequestSize(
+            ToFfiConfig(),
+            srcWidth,
+            srcHeight,
+            dstWidth,
+            dstHeight,
+            includeFillWidth: true);
+        return (size.Width, size.Height);
     }
 
     public int ComputeDecodeMaxPixelSize(
@@ -231,20 +213,16 @@ public sealed class SmartImageDisplayStrategy
         double? srcHeight,
         double targetWidthPx,
         double targetHeightPx,
-        int maxCap = 4096)
-    {
-        var fallbackMax = Math.Max(1, (int)Math.Ceiling(Math.Max(targetWidthPx, targetHeightPx)));
-        if (srcWidth is not double sw || srcHeight is not double sh || sw <= 0 || sh <= 0)
-        {
-            return Math.Min(fallbackMax, maxCap);
-        }
-
-        var (reqW, reqH) = ComputeRequestSize(sw, sh, targetWidthPx, targetHeightPx);
-        var desiredMax = Math.Max(reqW, reqH);
-        var nativeMax = Math.Max(sw, sh);
-        var clamped = Math.Min(desiredMax, Math.Min(nativeMax, maxCap));
-        return Math.Max(1, (int)Math.Ceiling(clamped));
-    }
+        int maxCap = 4096) =>
+        (int)CrosspasteFfiMethods.SmartImageComputeDecodeMaxPixelSize(
+            ToFfiConfig(),
+            srcWidth,
+            srcHeight,
+            targetWidthPx,
+            targetHeightPx,
+            (uint)Math.Max(1, maxCap),
+            unknownSourceScale: 1.0,
+            unknownSourceMinPx: 1.0);
 }
 
 // MARK: - Image & Video Display Helpers (1:1 with Kotlin FileUtils & ImageSidePreviewView)
@@ -268,106 +246,38 @@ public static class ImageCardDisplayHelper
     public const int MinAnimationFrameDelayMs = 20;
     public const int DefaultAnimationFrameDelayMs = 100;
 
-    /// <summary>
-    /// Exact Kotlin <c>FileUtils.videoExtensions</c> (excluding TypeScript <c>.ts</c>).
-    /// </summary>
-    private static readonly HashSet<string> KotlinVideoExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".mp4", ".mkv", ".mov", ".avi", ".wmv", ".webm", ".m4v", ".flv",
-        ".3gp", ".3g2", ".mpg", ".mpeg", ".mts", ".m2ts", ".vob", ".ogv",
-        ".asf", ".rm", ".rmvb",
-    };
-
-    public static bool IsVideoFile(string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return false;
-        }
-        var ext = Path.GetExtension(path);
-        return !string.IsNullOrEmpty(ext) && KotlinVideoExtensions.Contains(ext);
-    }
+    public static bool IsVideoFile(string? path) =>
+        !string.IsNullOrWhiteSpace(path) && CrosspasteFfiMethods.IsVideoFilePath(path);
 
     public static bool IsSvgFile(string? path) =>
-        !string.IsNullOrWhiteSpace(path)
-        && string.Equals(Path.GetExtension(path), ".svg", StringComparison.OrdinalIgnoreCase);
+        !string.IsNullOrWhiteSpace(path) && CrosspasteFfiMethods.IsSvgFilePath(path);
 
     /// <summary>
     /// Clamps an animated image frame delay in milliseconds, matching Kotlin/macOS's 20 ms floor
     /// and 100 ms default when metadata reports 0 or missing delay.
     /// </summary>
     public static int ClampAnimationFrameDelayMs(int rawDelayMs) =>
-        rawDelayMs <= 0 ? DefaultAnimationFrameDelayMs : Math.Max(MinAnimationFrameDelayMs, rawDelayMs);
+        CrosspasteFfiMethods.ClampAnimationFrameDelayMs(rawDelayMs);
 
     /// <summary>
-    /// Builds a bounded frame-sampling plan covering the entire animation timeline
-    /// (<c>0 .. frameDelaysMs.Count - 1</c>). When all frames fit within <paramref name="maxKeptFrames"/>,
-    /// every frame is kept verbatim. Otherwise <paramref name="maxKeptFrames"/> evenly spaced frames
-    /// (always including frame <c>0</c> and the final frame <c>Count - 1</c>) are retained and each
-    /// skipped frame's clamped delay is merged into its preceding kept frame so total loop duration
-    /// matches the original animation exactly.
+    /// Builds a bounded frame-sampling plan covering the entire animation timeline.
     /// </summary>
     public static AnimatedFrameSamplingPlan BuildAnimatedFrameSamplingPlan(
         IReadOnlyList<int> frameDelaysMs,
         int maxKeptFrames)
     {
-        var count = frameDelaysMs.Count;
-        if (count == 0 || maxKeptFrames <= 0)
+        if (frameDelaysMs.Count == 0 || maxKeptFrames <= 0)
         {
             return new AnimatedFrameSamplingPlan(Array.Empty<int>(), Array.Empty<int>());
         }
-
-        if (count <= maxKeptFrames)
-        {
-            var allIndices = new int[count];
-            var allDelays = new int[count];
-            for (var i = 0; i < count; i++)
-            {
-                allIndices[i] = i;
-                allDelays[i] = ClampAnimationFrameDelayMs(frameDelaysMs[i]);
-            }
-            return new AnimatedFrameSamplingPlan(allIndices, allDelays);
-        }
-
-        if (maxKeptFrames == 1)
-        {
-            long totalMs = 0;
-            for (var i = 0; i < count; i++)
-            {
-                totalMs += ClampAnimationFrameDelayMs(frameDelaysMs[i]);
-            }
-            return new AnimatedFrameSamplingPlan([0], [(int)Math.Min(totalMs, int.MaxValue)]);
-        }
-
-        var indices = new int[maxKeptFrames];
-        var delays = new int[maxKeptFrames];
-        for (var slot = 0; slot < maxKeptFrames; slot++)
-        {
-            indices[slot] = (int)((long)slot * (count - 1) / (maxKeptFrames - 1));
-        }
-
-        for (var slot = 0; slot < maxKeptFrames; slot++)
-        {
-            var start = indices[slot];
-            var endExclusive = slot + 1 < maxKeptFrames ? indices[slot + 1] : count;
-            long sumMs = 0;
-            for (var i = start; i < endExclusive; i++)
-            {
-                sumMs += ClampAnimationFrameDelayMs(frameDelaysMs[i]);
-            }
-            delays[slot] = (int)Math.Min(sumMs, int.MaxValue);
-        }
-
-        return new AnimatedFrameSamplingPlan(indices, delays);
+        var array = frameDelaysMs as int[] ?? frameDelaysMs.ToArray();
+        var plan = CrosspasteFfiMethods.BuildAnimatedFrameSamplingPlan(array, (uint)maxKeptFrames);
+        return new AnimatedFrameSamplingPlan(plan.KeptFrameIndices, plan.MergedFrameDelaysMs);
     }
 
     /// <summary>
     /// Computes pre-rotation <c>BitmapTransform.ScaledWidth/ScaledHeight</c> and post-rotation
-    /// oriented output dimensions for WinRT <c>BitmapDecoder</c> when decoding with
-    /// <c>ExifOrientationMode.RespectExifOrientation</c>.
-    /// WinRT applies <c>BitmapTransform</c> scaling BEFORE EXIF orientation rotation, so scaling
-    /// must be calculated from raw <paramref name="rawWidth"/>/<paramref name="rawHeight"/> while
-    /// the returned pixel buffer has swapped dimensions for 90°/270° EXIF orientations (5–8).
+    /// oriented output dimensions for WinRT <c>BitmapDecoder</c>.
     /// </summary>
     public static DecodedTransformSizes ComputeExifTransformSizes(
         int rawWidth,
@@ -376,34 +286,18 @@ public static class ImageCardDisplayHelper
         int orientedHeight,
         int maxPixelSize)
     {
-        var safeRawW = Math.Max(1, rawWidth);
-        var safeRawH = Math.Max(1, rawHeight);
-        var safeOrientedW = Math.Max(1, orientedWidth);
-        var safeOrientedH = Math.Max(1, orientedHeight);
-        var swapped = safeRawW != safeOrientedW || safeRawH != safeOrientedH;
-
-        var maxDim = Math.Max(safeRawW, safeRawH);
-        if (maxPixelSize > 0 && maxDim > maxPixelSize)
-        {
-            var scale = maxPixelSize / (double)maxDim;
-            var scaledRawW = Math.Max(1, (int)Math.Round(safeRawW * scale));
-            var scaledRawH = Math.Max(1, (int)Math.Round(safeRawH * scale));
-            var outW = swapped ? scaledRawH : scaledRawW;
-            var outH = swapped ? scaledRawW : scaledRawH;
-            return new DecodedTransformSizes(
-                TransformScaledWidth: (uint)scaledRawW,
-                TransformScaledHeight: (uint)scaledRawH,
-                OutputOrientedWidth: outW,
-                OutputOrientedHeight: outH,
-                NeedsScaling: true);
-        }
-
+        var r = CrosspasteFfiMethods.ComputeExifTransformSizes(
+            rawWidth,
+            rawHeight,
+            orientedWidth,
+            orientedHeight,
+            maxPixelSize);
         return new DecodedTransformSizes(
-            TransformScaledWidth: (uint)safeRawW,
-            TransformScaledHeight: (uint)safeRawH,
-            OutputOrientedWidth: safeOrientedW,
-            OutputOrientedHeight: safeOrientedH,
-            NeedsScaling: false);
+            r.TransformScaledWidth,
+            r.TransformScaledHeight,
+            r.OutputOrientedWidth,
+            r.OutputOrientedHeight,
+            r.NeedsScaling);
     }
 
     /// <summary>
@@ -470,126 +364,54 @@ public static class ImageCardDisplayHelper
     }
 
     /// <summary>
-    /// Exact 1:1 port of Kotlin <c>FileUtils.formatBytes(bytes)</c>: floor to 1 decimal place
-    /// (<c>floor(value * 10) / 10</c>) and drop trailing <c>.0</c>.
+    /// Exact 1:1 port of Kotlin <c>FileUtils.formatBytes(bytes)</c>.
     /// </summary>
-    public static string FormatBytes(long bytes)
-    {
-        if (bytes <= 0)
-        {
-            return string.Empty;
-        }
+    public static string FormatBytes(long bytes) =>
+        CrosspasteFfiMethods.FormatCardBytes(bytes);
 
-        const double kb = 1024.0;
-        const double mb = kb * 1024.0;
-        const double gb = mb * 1024.0;
-
-        if (bytes < 1024)
-        {
-            return $"{bytes} B";
-        }
-
-        static string FormatFloorOneDecimal(double value, string unit)
-        {
-            var floored = Math.Floor(value * 10.0) / 10.0;
-            return Math.Abs(floored - Math.Truncate(floored)) < 0.001
-                ? $"{(long)floored} {unit}"
-                : string.Format(CultureInfo.InvariantCulture, "{0:0.0} {1}", floored, unit);
-        }
-
-        if (bytes < 1024L * 1024L)
-        {
-            return FormatFloorOneDecimal(bytes / kb, "KB");
-        }
-        if (bytes < 1024L * 1024L * 1024L)
-        {
-            return FormatFloorOneDecimal(bytes / mb, "MB");
-        }
-        return FormatFloorOneDecimal(bytes / gb, "GB");
-    }
-
-    public static string? FormatLabel(string? rawExtension)
-    {
-        if (string.IsNullOrWhiteSpace(rawExtension))
-        {
-            return null;
-        }
-        var trimmed = rawExtension.Trim().TrimStart('.');
-        return trimmed.Length == 0 ? null : trimmed.ToUpperInvariant();
-    }
+    public static string? FormatLabel(string? rawExtension) =>
+        CrosspasteFfiMethods.ImageFormatLabel(rawExtension);
 
     public static string? ResolutionLabel(int? width, int? height) =>
-        width is int w && height is int h && w > 0 && h > 0
-            ? $"{w} × {h}"
-            : null;
+        CrosspasteFfiMethods.ImageResolutionLabel(width, height);
 
-    public static string? FileSizeLabel(long bytes)
-    {
-        var formatted = FormatBytes(bytes);
-        return string.IsNullOrEmpty(formatted) ? null : formatted;
-    }
+    public static string? FileSizeLabel(long bytes) =>
+        CrosspasteFfiMethods.ImageFileSizeLabel(bytes);
 
     public static string CountBadgeLabel(uint count) =>
-        count > 99 ? "99+" : count.ToString(CultureInfo.InvariantCulture);
+        CrosspasteFfiMethods.CountBadgeLabel(count);
 
     public static IReadOnlyList<string> BuildImageInfoLabels(
         string? externalFolderLabel,
         string? fileFormat,
         int? pixelWidth,
         int? pixelHeight,
-        long fileSizeBytes)
-    {
-        var labels = new List<string>(4);
-        if (!string.IsNullOrWhiteSpace(externalFolderLabel))
-        {
-            labels.Add(externalFolderLabel.Trim());
-        }
-        labels.AddRange(BuildImageMetadataChips(fileFormat, pixelWidth, pixelHeight, fileSizeBytes));
-        return labels;
-    }
+        long fileSizeBytes) =>
+        CrosspasteFfiMethods.BuildImageInfoLabels(
+            externalFolderLabel,
+            fileFormat,
+            pixelWidth,
+            pixelHeight,
+            fileSizeBytes);
 
     /// <summary>
     /// Builds the centered <c>FlowRow</c> metadata chips (<c>[format, resolution, size]</c>)
-    /// displayed below any optional <c>in_folder</c> pill row, matching Kotlin
-    /// <c>ImageSidePreviewView.kt</c> and macOS <c>ImageInfoLabelsView</c>.
+    /// displayed below any optional <c>in_folder</c> pill row.
     /// </summary>
     public static IReadOnlyList<string> BuildImageMetadataChips(
         string? fileFormat,
         int? pixelWidth,
         int? pixelHeight,
-        long fileSizeBytes)
-    {
-        var chips = new List<string>(3);
-        if (FormatLabel(fileFormat) is { } fmt)
-        {
-            chips.Add(fmt);
-        }
-        if (ResolutionLabel(pixelWidth, pixelHeight) is { } res)
-        {
-            chips.Add(res);
-        }
-        if (FileSizeLabel(fileSizeBytes) is { } size)
-        {
-            chips.Add(size);
-        }
-        return chips;
-    }
-
-    private static readonly Regex SvgWidthRegex = new(
-        @"\bwidth\s*=\s*[""']\s*([0-9]+(?:\.[0-9]+)?)(?:px)?\s*[""']",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    private static readonly Regex SvgHeightRegex = new(
-        @"\bheight\s*=\s*[""']\s*([0-9]+(?:\.[0-9]+)?)(?:px)?\s*[""']",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    private static readonly Regex SvgViewBoxRegex = new(
-        @"\bviewBox\s*=\s*[""']\s*[-+0-9.]+\s*[,\s]\s*[-+0-9.]+\s*[,\s]\s*([0-9]+(?:\.[0-9]+)?)\s*[,\s]\s*([0-9]+(?:\.[0-9]+)?)\s*[""']",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        long fileSizeBytes) =>
+        CrosspasteFfiMethods.BuildImageMetadataChips(
+            fileFormat,
+            pixelWidth,
+            pixelHeight,
+            fileSizeBytes);
 
     /// <summary>
     /// Lightweight <c>&lt;svg&gt;</c> root header parser for <c>width</c>/<c>height</c> or
-    /// <c>viewBox</c> dimensions, matching macOS <c>ImageMetadataCache.parseSVGDimensions</c>.
+    /// <c>viewBox</c> dimensions, backed by <c>crosspaste-ui-core</c>.
     /// </summary>
     public static (int Width, int Height)? ParseSvgDimensions(string? headerText)
     {
@@ -597,56 +419,11 @@ public static class ImageCardDisplayHelper
         {
             return null;
         }
-
-        var svgStart = headerText.IndexOf("<svg", StringComparison.OrdinalIgnoreCase);
-        if (svgStart < 0)
+        if (CrosspasteFfiMethods.ParseSvgDimensions(headerText) is { } dims)
         {
-            return null;
+            return (dims.Width, dims.Height);
         }
-        var svgEnd = headerText.IndexOf('>', svgStart);
-        if (svgEnd <= svgStart)
-        {
-            return null;
-        }
-        var tag = headerText[svgStart..(svgEnd + 1)];
-
-        var widthMatch = SvgWidthRegex.Match(tag);
-        var heightMatch = SvgHeightRegex.Match(tag);
-        if (widthMatch.Success
-            && heightMatch.Success
-            && TryParsePositiveDimension(widthMatch.Groups[1].Value, out var w)
-            && TryParsePositiveDimension(heightMatch.Groups[1].Value, out var h))
-        {
-            return (w, h);
-        }
-
-        var viewBoxMatch = SvgViewBoxRegex.Match(tag);
-        if (viewBoxMatch.Success
-            && TryParsePositiveDimension(viewBoxMatch.Groups[1].Value, out var vbW)
-            && TryParsePositiveDimension(viewBoxMatch.Groups[2].Value, out var vbH))
-        {
-            return (vbW, vbH);
-        }
-
         return null;
-
-        static bool TryParsePositiveDimension(string raw, out int value)
-        {
-            value = 0;
-            if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var d)
-                || !double.IsFinite(d)
-                || d <= 0)
-            {
-                return false;
-            }
-            var rounded = Math.Round(d, MidpointRounding.AwayFromZero);
-            if (rounded is < 1 or > int.MaxValue)
-            {
-                return false;
-            }
-            value = (int)rounded;
-            return true;
-        }
     }
 
     public static (int Width, int Height)? TryParseSvgDimensionsFromFile(string path)
@@ -691,7 +468,7 @@ public static class ImageCardDisplayHelper
     /// when the Search Window is configured to a compact height.
     /// </summary>
     public static double ResolveTextCardFontSize(double cardContentHeight) =>
-        cardContentHeight < 155.0 ? 15.0 : 16.0;
+        CrosspasteFfiMethods.ResolveTextCardFontSize(cardContentHeight);
 }
 
 // MARK: - URL Scheme Stripping & 60% Middle Ellipsis (1:1 with Kotlin UrlUtils.kt)
@@ -717,15 +494,8 @@ public sealed class UrlMiddleEllipsisFormatter
         _maxEntries = Math.Max(16, maxEntries);
     }
 
-    public static string RemoveUrlScheme(string url)
-    {
-        if (string.IsNullOrEmpty(url))
-        {
-            return string.Empty;
-        }
-        var idx = url.IndexOf("://", StringComparison.Ordinal);
-        return idx < 0 ? url : url[(idx + 3)..];
-    }
+    public static string RemoveUrlScheme(string url) =>
+        string.IsNullOrEmpty(url) ? string.Empty : CrosspasteFfiMethods.RemoveUrlScheme(url);
 
     public string Format(
         string url,
@@ -1052,57 +822,20 @@ public readonly record struct FileCardDisplayInfo(string? Title, string Subtitle
         string folderLabel,
         Func<string, string> inFolderFormatter)
     {
-        string? title;
-        string baseSubtitle;
-
-        if (fileCount > 1)
-        {
-            title = null;
-            var trimmedPreview = (preview ?? string.Empty).Trim();
-            baseSubtitle = trimmedPreview.Length == 0 ? (primaryFileName ?? string.Empty) : trimmedPreview;
-        }
-        else
-        {
-            if (!string.IsNullOrWhiteSpace(primaryFileName))
-            {
-                title = primaryFileName;
-            }
-            else if (!string.IsNullOrWhiteSpace(primaryFilePath))
-            {
-                title = Path.GetFileName(primaryFilePath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
-                if (string.IsNullOrWhiteSpace(title))
-                {
-                    title = primaryFilePath;
-                }
-            }
-            else
-            {
-                var trimmed = (preview ?? string.Empty).Trim();
-                title = trimmed.Length == 0 ? null : trimmed;
-            }
-
-            if (metadata?.IsDirectory == true)
-            {
-                baseSubtitle = folderLabel;
-            }
-            else
-            {
-                var effectiveBytes = metadata?.FileSizeBytes ?? fallbackSizeBytes;
-                baseSubtitle = ImageCardDisplayHelper.FormatBytes(effectiveBytes);
-            }
-        }
-
-        var parts = new List<string>(2);
-        if (!string.IsNullOrWhiteSpace(externalFolderName))
-        {
-            parts.Add(inFolderFormatter(externalFolderName));
-        }
-        if (!string.IsNullOrWhiteSpace(baseSubtitle))
-        {
-            parts.Add(baseSubtitle);
-        }
-
-        return new FileCardDisplayInfo(title, string.Join(" · ", parts));
+        var inFolderLabel = !string.IsNullOrWhiteSpace(externalFolderName)
+            ? inFolderFormatter(externalFolderName)
+            : null;
+        var resolved = CrosspasteFfiMethods.ResolveFileCardDisplayInfo(
+            fileCount: (uint)Math.Max(0, fileCount),
+            primaryFileName: primaryFileName,
+            primaryFilePath: primaryFilePath,
+            preview: preview ?? string.Empty,
+            inFolderLabel: inFolderLabel,
+            fallbackSizeBytes: fallbackSizeBytes,
+            isDirectory: metadata?.IsDirectory,
+            metadataFileSizeBytes: metadata?.FileSizeBytes,
+            folderLabel: folderLabel);
+        return new FileCardDisplayInfo(resolved.Title, resolved.Subtitle);
     }
 }
 
@@ -1119,19 +852,11 @@ public static class RichTextPreviewHelper
     /// <c>&lt;b&gt;Hello&lt;/b&gt;</c> -&gt; <c>&lt;i&gt;Hello&lt;/i&gt;</c>) invalidate both
     /// <c>BodyContentSignature</c> and <c>RichTextPreviewCache</c>.
     /// </summary>
-    public static string ComputeContentDigest(string? html, string? rtf)
-    {
-        if (string.IsNullOrEmpty(html) && string.IsNullOrEmpty(rtf))
-        {
-            return "0";
-        }
-        var payload = $"{html ?? string.Empty}\0{rtf ?? string.Empty}";
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(payload));
-        return Convert.ToHexString(hash.AsSpan(0, 8));
-    }
+    public static string ComputeContentDigest(string? html, string? rtf) =>
+        CrosspasteFfiMethods.ComputeRichTextPreviewDigest(html, rtf);
 
     public static string ComputePreviewCacheKey(long cardId, long sizeBytes, string? html, string? rtf) =>
-        $"{cardId}-{sizeBytes}-{ComputeContentDigest(html, rtf)}";
+        CrosspasteFfiMethods.ComputeRichTextPreviewCacheKey(cardId, sizeBytes, html, rtf);
 
     public static RichTextDocument TruncateForPreview(
         RichTextDocument? document,
@@ -1139,80 +864,16 @@ public static class RichTextPreviewHelper
         int maxChars = PreviewMaxChars)
     {
         var normalized = RichTextDocumentHelpers.Normalize(document);
-        var paragraphs = new List<RichTextParagraph>(Math.Min(normalized.Paragraphs.Length, maxLines));
-        var remainingChars = Math.Max(0, maxChars);
-
-        foreach (var paragraph in normalized.Paragraphs)
-        {
-            if (paragraphs.Count >= maxLines || remainingChars <= 0)
-            {
-                break;
-            }
-
-            var runs = new List<RichTextRun>(paragraph.Runs.Length);
-            foreach (var run in paragraph.Runs)
-            {
-                if (remainingChars <= 0)
-                {
-                    break;
-                }
-                if (string.IsNullOrEmpty(run.Text))
-                {
-                    continue;
-                }
-                if (run.Text.Length <= remainingChars)
-                {
-                    runs.Add(run);
-                    remainingChars -= run.Text.Length;
-                }
-                else
-                {
-                    var cut = remainingChars;
-                    if (cut > 0 && cut < run.Text.Length && char.IsLowSurrogate(run.Text[cut]))
-                    {
-                        cut--;
-                    }
-                    if (cut > 0)
-                    {
-                        runs.Add(run with { Text = run.Text[..cut] });
-                    }
-                    remainingChars = 0;
-                    break;
-                }
-            }
-
-            paragraphs.Add(new RichTextParagraph(runs.ToArray()));
-            if (remainingChars > 0)
-            {
-                remainingChars = Math.Max(0, remainingChars - 1);
-            }
-        }
-
-        return paragraphs.Count == 0
-            ? RichTextDocumentHelpers.EmptyDocument()
-            : new RichTextDocument(paragraphs.ToArray());
+        return CrosspasteFfiMethods.TruncateRichTextForPreview(
+            normalized,
+            (uint)Math.Max(0, maxLines),
+            (uint)Math.Max(0, maxChars));
     }
 
-    public static string ToPlainText(RichTextDocument? document)
-    {
-        if (document is null || document.Paragraphs.Length == 0)
-        {
-            return string.Empty;
-        }
-        var sb = new System.Text.StringBuilder();
-        for (var i = 0; i < document.Paragraphs.Length; i++)
-        {
-            if (i > 0)
-            {
-                sb.Append('\n');
-            }
-            foreach (var run in document.Paragraphs[i].Runs)
-            {
-                sb.Append(run.Text);
-            }
-        }
-        return sb.ToString();
-    }
+    public static string ToPlainText(RichTextDocument? document) =>
+        document is null || document.Paragraphs.Length == 0
+            ? string.Empty
+            : CrosspasteFfiMethods.RichTextToPlainText(document);
 
     public static RichTextDocument? ParseHtmlPreview(string? html)
     {
@@ -1222,10 +883,7 @@ public static class RichTextPreviewHelper
         }
         try
         {
-            var doc = CrosspasteFfiMethods.ParseHtmlToRichText(html);
-            var truncated = TruncateForPreview(doc);
-            var plain = ToPlainText(truncated);
-            return string.IsNullOrWhiteSpace(plain) ? null : truncated;
+            return CrosspasteFfiMethods.ParseHtmlPreview(html, PreviewMaxLines, PreviewMaxChars);
         }
         catch
         {
