@@ -296,7 +296,7 @@ final class BubbleEditorTests: XCTestCase {
         }
 
         let searchPanel = CrossPastePanel(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 332))
-        controller.state.isLoading = true
+        controller.store.isLoading = true
         controller.updateAnchor(searchFrame: searchPanel.frame, itemCenterX: 400)
         controller.window.orderFrontRegardless()
         XCTAssertTrue(controller.isVisible)
@@ -408,7 +408,7 @@ final class BubbleEditorTests: XCTestCase {
 
         // Kick off save for session A (pasteId = 1), which blocks on `allowSaveFinish`.
         var sessionACompletionCalled = false
-        controller.saveText(pasteId: 1, text: "edited A", originalHash: "hash-1") { _ in
+        controller.store.saveText(pasteId: 1, text: "edited A", originalHash: "hash-1") { _ in
             sessionACompletionCalled = true
             controller.hide(restoreSearchFocus: true)
         }
@@ -428,7 +428,7 @@ final class BubbleEditorTests: XCTestCase {
 
         // Release A's stale save; serial ioQueue runs B's load next while generation guard drops A's callback.
         allowSaveFinish.signal()
-        for _ in 0..<40 where controller.state.session?.pasteId != 2 {
+        for _ in 0..<40 where controller.store.session?.pasteId != 2 {
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
         try? await Task.sleep(nanoseconds: 50_000_000)
@@ -436,7 +436,7 @@ final class BubbleEditorTests: XCTestCase {
         XCTAssertFalse(sessionACompletionCalled)
         XCTAssertTrue(editOutcomes.isEmpty)
         XCTAssertTrue(controller.isVisible)
-        XCTAssertEqual(controller.state.session?.pasteId, 2)
+        XCTAssertEqual(controller.store.session?.pasteId, 2)
 
         controller.hide(restoreSearchFocus: false)
     }
@@ -505,13 +505,13 @@ final class BubbleEditorTests: XCTestCase {
             themeMode: .light,
             fontFamily: nil
         )
-        for _ in 0..<40 where controller.state.session?.originalContentHash != "hash-v1" {
+        for _ in 0..<40 where controller.store.session?.originalContentHash != "hash-v1" {
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
-        XCTAssertEqual(controller.state.session?.text, "v1")
+        XCTAssertEqual(controller.store.session?.text, "v1")
 
         // Start saving v2, then immediately close and reopen the same pasteId before v2 commits.
-        controller.saveText(pasteId: 1, text: "v2", originalHash: "hash-v1") { _ in }
+        controller.store.saveText(pasteId: 1, text: "v2", originalHash: "hash-v1") { _ in }
         XCTAssertEqual(firstSaveEntered.wait(timeout: .now() + .seconds(2)), .success)
 
         controller.hide(restoreSearchFocus: false)
@@ -526,19 +526,19 @@ final class BubbleEditorTests: XCTestCase {
 
         // Release v2 commit; serial ioQueue must load the committed v2 snapshot for the reopened session.
         allowFirstSaveCommit.signal()
-        for _ in 0..<40 where controller.state.session == nil {
+        for _ in 0..<40 where controller.store.session == nil {
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
-        XCTAssertEqual(controller.state.session?.text, "v2")
-        XCTAssertEqual(controller.state.session?.originalContentHash, "hash-v2")
+        XCTAssertEqual(controller.store.session?.text, "v2")
+        XCTAssertEqual(controller.store.session?.originalContentHash, "hash-v2")
 
         // Saving v3 from the reopened session succeeds instead of hitting a stale-hash conflict.
         let secondSaveDone = expectation(description: "reopened session save succeeds")
         var secondSaveResult = false
-        controller.saveText(
+        controller.store.saveText(
             pasteId: 1,
             text: "v3",
-            originalHash: controller.state.session?.originalContentHash ?? ""
+            originalHash: controller.store.session?.originalContentHash ?? ""
         ) { saved in
             secondSaveResult = saved
             secondSaveDone.fulfill()
@@ -548,31 +548,247 @@ final class BubbleEditorTests: XCTestCase {
 
         controller.hide(restoreSearchFocus: false)
     }
+
+    // MARK: - GUI-Free BubbleEditorStore Unit Tests
+
+    @MainActor
+    func testBubbleEditorStoreLoadErrorAndDetachResetWithoutWindow() async {
+        let store = BubbleEditorStore()
+        var outcomes: [Bool] = []
+        store.onEditOutcome = { outcomes.append($0) }
+
+        // Saving before any host is attached fails synchronously and notifies outcome.
+        var noHostSaved: Bool?
+        store.saveText(pasteId: 99, text: "hello", originalHash: "h") { noHostSaved = $0 }
+        XCTAssertEqual(noHostSaved, false)
+        XCTAssertEqual(outcomes, [false])
+
+        // Load error populates `loadError` cleanly without a window.
+        let failingHost = StaleSaveProbeHost(
+            onLoadThrowing: { pasteId in
+                throw CrossPasteError.PasteNotFound(pasteId: pasteId)
+            },
+            onSaveText: { _ in .updated }
+        )
+        store.open(pasteId: 42, host: failingHost)
+        XCTAssertTrue(store.isOpen)
+        XCTAssertEqual(store.pasteId, 42)
+        XCTAssertTrue(store.isLoading)
+
+        for _ in 0..<40 where store.isLoading {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertFalse(store.isLoading)
+        XCTAssertNil(store.session)
+        XCTAssertEqual(store.loadError, "Paste item 42 was not found.")
+
+        // Detach resets state and releases the host so subsequent saves fail cleanly.
+        store.detach()
+        XCTAssertFalse(store.isOpen)
+        XCTAssertEqual(store.pasteId, 0)
+        XCTAssertNil(store.loadError)
+
+        var detachedSaved: Bool?
+        store.saveRichText(
+            pasteId: 42,
+            document: RichTextDocument(paragraphs: []),
+            originalHash: "h"
+        ) { detachedSaved = $0 }
+        XCTAssertEqual(detachedSaved, false)
+        XCTAssertEqual(outcomes, [false, false])
+    }
+
+    @MainActor
+    func testBubbleEditorStoreRichTextSaveReportsConflictAndSuccess() async {
+        let store = BubbleEditorStore()
+        var outcomes: [Bool] = []
+        store.onEditOutcome = { outcomes.append($0) }
+
+        final class OutcomeBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: PasteEditOutcome = .conflict
+
+            func get() -> PasteEditOutcome {
+                lock.withLock { value }
+            }
+
+            func set(_ next: PasteEditOutcome) {
+                lock.withLock { value = next }
+            }
+        }
+        let outcomeBox = OutcomeBox()
+
+        let host = StaleSaveProbeHost(
+            onSaveText: { _ in .updated },
+            onSaveRichText: { _, _, _ in outcomeBox.get() }
+        )
+
+        store.open(pasteId: 7, host: host)
+        for _ in 0..<40 where store.session == nil {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(store.session?.pasteId, 7)
+
+        let conflictDone = expectation(description: "conflict save returns false")
+        var conflictResult: Bool?
+        store.saveRichText(
+            pasteId: 7,
+            document: RichTextDocument(paragraphs: []),
+            originalHash: "stale"
+        ) { saved in
+            conflictResult = saved
+            conflictDone.fulfill()
+        }
+        await fulfillment(of: [conflictDone], timeout: 2.0)
+        XCTAssertEqual(conflictResult, false)
+        XCTAssertFalse(store.isSaving)
+
+        outcomeBox.set(.updated)
+
+        let successDone = expectation(description: "updated save returns true")
+        var successResult: Bool?
+        store.saveRichText(
+            pasteId: 7,
+            document: RichTextDocument(paragraphs: []),
+            originalHash: "hash-7"
+        ) { saved in
+            successResult = saved
+            successDone.fulfill()
+        }
+        await fulfillment(of: [successDone], timeout: 2.0)
+        XCTAssertEqual(successResult, true)
+        XCTAssertEqual(outcomes, [false, true])
+
+        store.close()
+        XCTAssertFalse(store.isOpen)
+        XCTAssertNil(store.session)
+    }
+
+    @MainActor
+    func testBubbleEditorStoreRejectsStaleSaveAfterCloseOrSessionSwitchWithoutStickingIsSaving() async {
+        let store = BubbleEditorStore()
+        var outcomes: [Bool] = []
+        store.onEditOutcome = { outcomes.append($0) }
+
+        final class WriteRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var savedIds: [Int64] = []
+
+            func record(_ pasteId: Int64) {
+                lock.withLock { savedIds.append(pasteId) }
+            }
+
+            func snapshot() -> [Int64] {
+                lock.withLock { savedIds }
+            }
+        }
+        let recorder = WriteRecorder()
+        let host = StaleSaveProbeHost(
+            onSaveText: { pasteId in
+                recorder.record(pasteId)
+                return .updated
+            },
+            onSaveRichText: { pasteId, _, _ in
+                recorder.record(pasteId)
+                return .updated
+            }
+        )
+
+        // Open item A, load it, then close it.
+        store.open(pasteId: 1, host: host)
+        for _ in 0..<40 where store.session?.pasteId != 1 {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        store.close()
+
+        // Stale save for A after close must not hit the host or leave isSaving stuck.
+        var closedSaveResult: Bool?
+        store.saveText(pasteId: 1, text: "stale after close", originalHash: "hash-1") {
+            closedSaveResult = $0
+        }
+        XCTAssertEqual(closedSaveResult, false)
+        XCTAssertFalse(store.isSaving)
+        XCTAssertTrue(outcomes.isEmpty)
+
+        // Open item B and attempt a stale save captured for item A.
+        store.open(pasteId: 2, host: host)
+        for _ in 0..<40 where store.session?.pasteId != 2 {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        var switchedTextResult: Bool?
+        store.saveText(pasteId: 1, text: "stale while B open", originalHash: "hash-1") {
+            switchedTextResult = $0
+        }
+        var switchedRichResult: Bool?
+        store.saveRichText(
+            pasteId: 1,
+            document: RichTextDocument(paragraphs: []),
+            originalHash: "hash-1"
+        ) {
+            switchedRichResult = $0
+        }
+
+        XCTAssertEqual(switchedTextResult, false)
+        XCTAssertEqual(switchedRichResult, false)
+        XCTAssertFalse(store.isSaving)
+        XCTAssertTrue(outcomes.isEmpty)
+        XCTAssertTrue(recorder.snapshot().isEmpty)
+
+        // Saving the active item B still succeeds cleanly.
+        let saveBDone = expectation(description: "active item B save succeeds")
+        var saveBResult: Bool?
+        store.saveText(pasteId: 2, text: "edited B", originalHash: "hash-2") { saved in
+            saveBResult = saved
+            saveBDone.fulfill()
+        }
+        await fulfillment(of: [saveBDone], timeout: 2.0)
+
+        XCTAssertEqual(saveBResult, true)
+        XCTAssertFalse(store.isSaving)
+        XCTAssertEqual(outcomes, [true])
+        XCTAssertEqual(recorder.snapshot(), [2])
+
+        store.close()
+    }
 }
 
 private final class StaleSaveProbeHost: AppHostProtocol, @unchecked Sendable {
-    let onLoad: (@Sendable (Int64) -> PasteEditSession)?
+    let onLoad: (@Sendable (Int64) throws -> PasteEditSession)?
     let onSaveTextWithHash: @Sendable (Int64, String, String) -> PasteEditOutcome
+    let onSaveRichText: (@Sendable (Int64, RichTextDocument, String) -> PasteEditOutcome)?
 
     init(
         onLoad: (@Sendable (Int64) -> PasteEditSession)? = nil,
+        onSaveText: @escaping @Sendable (Int64) -> PasteEditOutcome,
+        onSaveRichText: (@Sendable (Int64, RichTextDocument, String) -> PasteEditOutcome)? = nil
+    ) {
+        self.onLoad = onLoad.map { fn in { @Sendable pasteId in fn(pasteId) } }
+        self.onSaveTextWithHash = { pasteId, _, _ in onSaveText(pasteId) }
+        self.onSaveRichText = onSaveRichText
+    }
+
+    init(
+        onLoadThrowing: @escaping @Sendable (Int64) throws -> PasteEditSession,
         onSaveText: @escaping @Sendable (Int64) -> PasteEditOutcome
     ) {
-        self.onLoad = onLoad
+        self.onLoad = onLoadThrowing
         self.onSaveTextWithHash = { pasteId, _, _ in onSaveText(pasteId) }
+        self.onSaveRichText = nil
     }
 
     init(
         onLoad: (@Sendable (Int64) -> PasteEditSession)? = nil,
         onSaveTextWithHash: @escaping @Sendable (Int64, String, String) -> PasteEditOutcome
     ) {
-        self.onLoad = onLoad
+        self.onLoad = onLoad.map { fn in { @Sendable pasteId in fn(pasteId) } }
         self.onSaveTextWithHash = onSaveTextWithHash
+        self.onSaveRichText = nil
     }
 
     func loadPasteForEdit(pasteId: Int64) throws -> PasteEditSession {
         if let onLoad {
-            return onLoad(pasteId)
+            return try onLoad(pasteId)
         }
         return PasteEditSession(
             pasteId: pasteId,
@@ -597,7 +813,7 @@ private final class StaleSaveProbeHost: AppHostProtocol, @unchecked Sendable {
         document: RichTextDocument,
         originalContentHash: String
     ) throws -> PasteEditOutcome {
-        .updated
+        onSaveRichText?(pasteId, document, originalContentHash) ?? .updated
     }
 
     func updatePasteColor(

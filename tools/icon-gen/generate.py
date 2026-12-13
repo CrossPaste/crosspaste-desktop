@@ -7,7 +7,7 @@ Single source of truth:
     assets/icons/custom/*.svg
 
 Generated outputs:
-    apps/macos/Sources/CrossPasteCore/Icons/CrossPasteIcons.swift
+    apps/macos/Sources/CrossPasteCore/Theme/Icons/CrossPasteIcons.swift
     apps/windows/src/CrossPaste.Windows/Icons/CrossPasteIcons.g.cs
     apps/linux/src/icons.rs
     apps/linux/data/icons/hicolor/scalable/actions/cp-*.svg
@@ -40,6 +40,7 @@ MACOS_OUT = (
     / "macos"
     / "Sources"
     / "CrossPasteCore"
+    / "Theme"
     / "Icons"
     / "CrossPasteIcons.swift"
 )

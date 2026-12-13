@@ -2,24 +2,6 @@ import AppKit
 import CrossPasteFFI
 import Foundation
 
-/// Thread-safe cancellation token checked between background page reads and before applying results.
-final class CancellationToken: @unchecked Sendable {
-    private let lock = NSLock()
-    private var cancelled = false
-
-    var isCancelled: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return cancelled
-    }
-
-    func cancel() {
-        lock.lock()
-        cancelled = true
-        lock.unlock()
-    }
-}
-
 private struct TailRefreshRequest: Sendable {
     let firstPageItems: [PasteCardViewModel]
     let initialCursor: HistoryCursor

@@ -1063,8 +1063,8 @@ final class CrossPasteThemeTests: XCTestCase {
         XCTAssertEqual(searchWin.appearance?.name, .darkAqua)
 
         // 2. Bubble Editor (`BubbleEditorRootView`)
-        let bubbleState = BubbleEditorState()
-        bubbleState.themeMode = .light
+        let bubbleStore = BubbleEditorStore()
+        bubbleStore.themeMode = .light
         let bubbleWin = NSWindow(
             contentRect: NSRect(origin: .zero, size: BubbleWindowMetrics.windowSize),
             styleMask: [.borderless],
@@ -1073,11 +1073,9 @@ final class CrossPasteThemeTests: XCTestCase {
         )
         let bubbleHost = NSHostingView(
             rootView: BubbleEditorRootView(
-                state: bubbleState,
+                store: bubbleStore,
                 localeStore: LocaleStore(),
                 systemAppearance: systemAppearance,
-                onSaveText: { _, _, _, done in done(false) },
-                onSaveRichText: { _, _, _, done in done(false) },
                 onClose: {}
             )
         )
@@ -1087,7 +1085,7 @@ final class CrossPasteThemeTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         XCTAssertEqual(bubbleWin.appearance?.name, .aqua)
 
-        bubbleState.themeMode = .system
+        bubbleStore.themeMode = .system
         bubbleWin.layoutIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         XCTAssertEqual(bubbleWin.appearance?.name, .darkAqua)

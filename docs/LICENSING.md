@@ -28,7 +28,7 @@ GPLv2-only sources, so new code must not translate such sources into Rust.
   preserved in `charsets.rs`; no JDK/Swing code or data is used.
 - Shared Material Symbols Rounded SVGs in `assets/icons/material/` — along with the normalized
   `0 0 24 24` path data and platform catalogs generated from them into
-  `apps/macos/Sources/CrossPasteCore/Icons/CrossPasteIcons.swift`,
+  `apps/macos/Sources/CrossPasteCore/Theme/Icons/CrossPasteIcons.swift`,
   `apps/windows/src/CrossPaste.Windows/Icons/CrossPasteIcons.g.cs`, `apps/linux/src/icons.rs`, and
   `apps/linux/data/icons/hicolor/scalable/actions/cp-*.svg` — are derived from
   [google/material-design-icons](https://github.com/google/material-design-icons) under the

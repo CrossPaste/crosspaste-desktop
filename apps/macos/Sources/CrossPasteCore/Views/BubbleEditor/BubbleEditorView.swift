@@ -2,70 +2,48 @@ import AppKit
 import CrossPasteFFI
 import SwiftUI
 
-/// Observable state owned by `BubbleWindowController` and rendered by `BubbleEditorRootView`.
-@MainActor
-public final class BubbleEditorState: ObservableObject {
-    @Published public var pasteId: Int64 = 0
-    @Published public var isLoading: Bool = false
-    @Published public var session: PasteEditSession?
-    @Published public var loadError: String?
-    @Published public var isSaving: Bool = false
-    @Published public var tailCenterFraction: CGFloat = 0.5
-    @Published public var attentionFlashAlpha: Double = 0
-    @Published public var themeMode: ThemeMode = .system
-    @Published public var uiFontFamily: String?
-
-    public init() {}
-}
-
 /// Root SwiftUI view rendered inside `CrossPasteBubblePanel` (1:1 with Kotlin `BubbleWindowContent`).
 public struct BubbleEditorRootView: View {
-    @ObservedObject public var state: BubbleEditorState
+    @ObservedObject public var store: BubbleEditorStore
     @ObservedObject public var localeStore: LocaleStore
-    public let onSaveText: (Int64, String, String, @escaping @MainActor (Bool) -> Void) -> Void
-    public let onSaveRichText: (Int64, RichTextDocument, String, @escaping @MainActor (Bool) -> Void) -> Void
     public let onClose: () -> Void
 
     @ObservedObject private var systemAppearance: SystemAppearanceObserver
 
     private var theme: CrossPasteTheme {
         let isDark = CrossPasteFFI.resolveIsDark(
-            themeMode: state.themeMode,
+            themeMode: store.themeMode,
             isSystemDark: systemAppearance.isSystemDark
         )
-        return CrossPasteTheme.resolve(isDark: isDark, fontFamily: state.uiFontFamily)
+        return CrossPasteTheme.resolve(isDark: isDark, fontFamily: store.uiFontFamily)
     }
 
     @MainActor
     public init(
-        state: BubbleEditorState,
+        store: BubbleEditorStore,
         localeStore: LocaleStore,
         systemAppearance: SystemAppearanceObserver? = nil,
-        onSaveText: @escaping (Int64, String, String, @escaping @MainActor (Bool) -> Void) -> Void,
-        onSaveRichText: @escaping (Int64, RichTextDocument, String, @escaping @MainActor (Bool) -> Void) -> Void,
         onClose: @escaping () -> Void
     ) {
-        self.state = state
+        self.store = store
         self.localeStore = localeStore
         self._systemAppearance = ObservedObject(wrappedValue: systemAppearance ?? .shared)
-        self.onSaveText = onSaveText
-        self.onSaveRichText = onSaveRichText
         self.onClose = onClose
     }
 
     public var body: some View {
         let activeTheme = theme
-        let shape = BubbleShape(tailCenterFraction: state.tailCenterFraction)
+        let shape = BubbleShape(tailCenterFraction: CGFloat(store.tailCenterFraction))
 
         ZStack {
             shape
                 .fill(activeTheme.contentBackground)
 
             Group {
-                if state.isLoading {
+                if store.isLoading {
                     ProgressView()
                         .controlSize(.regular)
-                } else if let error = state.loadError {
+                } else if let error = store.loadError {
                     VStack(spacing: 10) {
                         CrossPasteIconView(.warningFilled, size: 24)
                             .foregroundStyle(activeTheme.error)
@@ -77,15 +55,20 @@ public struct BubbleEditorRootView: View {
                         Button(localeStore.t("close"), action: onClose)
                             .controlSize(.small)
                     }
-                } else if let session = state.session {
+                } else if let session = store.session {
                     switch session.kind {
                     case .text:
                         PasteTextBubbleEditorView(
                             session: session,
-                            isSaving: state.isSaving,
+                            isSaving: store.isSaving,
                             localeStore: localeStore,
                             onSave: { newText, done in
-                                onSaveText(session.pasteId, newText, session.originalContentHash, done)
+                                store.saveText(
+                                    pasteId: session.pasteId,
+                                    text: newText,
+                                    originalHash: session.originalContentHash,
+                                    completion: done
+                                )
                             },
                             onClose: onClose
                         )
@@ -93,10 +76,15 @@ public struct BubbleEditorRootView: View {
                     case .html:
                         PasteHtmlBubbleEditorView(
                             session: session,
-                            isSaving: state.isSaving,
+                            isSaving: store.isSaving,
                             localeStore: localeStore,
                             onSave: { newDoc, done in
-                                onSaveRichText(session.pasteId, newDoc, session.originalContentHash, done)
+                                store.saveRichText(
+                                    pasteId: session.pasteId,
+                                    document: newDoc,
+                                    originalHash: session.originalContentHash,
+                                    completion: done
+                                )
                             },
                             onClose: onClose
                         )
@@ -116,10 +104,10 @@ public struct BubbleEditorRootView: View {
                 .allowsHitTesting(false)
 
             // Attention flash stroke matching Kotlin `BubbleWindow.kt` (clipped at 2× stroke width).
-            if state.attentionFlashAlpha > 0 {
+            if store.attentionFlashAlpha > 0 {
                 shape
                     .stroke(
-                        activeTheme.primary.opacity(state.attentionFlashAlpha),
+                        activeTheme.primary.opacity(store.attentionFlashAlpha),
                         lineWidth: BubbleWindowMetrics.attentionFlashStrokeWidth * 2
                     )
                     .allowsHitTesting(false)
