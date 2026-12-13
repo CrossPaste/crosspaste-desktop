@@ -24,6 +24,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import com.composables.icons.materialsymbols.MaterialSymbols
+import com.composables.icons.materialsymbols.rounded.Animation
 import com.composables.icons.materialsymbols.rounded.Dock
 import com.composables.icons.materialsymbols.rounded.Height
 import com.composables.icons.materialsymbols.rounded.Photo_size_select_small
@@ -144,6 +145,16 @@ fun AppearanceSettingsContentView() {
                                 modifier = Modifier.width(xxLarge),
                             )
                         }
+                    },
+                )
+                HorizontalDivider(modifier = Modifier.padding(start = xxxxLarge))
+                SettingListSwitchItem(
+                    title = "search_window_animation",
+                    subtitle = "search_window_animation_description",
+                    icon = IconData(MaterialSymbols.Rounded.Animation, themeExt.violetIconColor),
+                    checked = config.enableSearchWindowAnimation,
+                    onCheckedChange = { enabled ->
+                        configManager.updateConfig("enableSearchWindowAnimation", enabled)
                     },
                 )
             }
