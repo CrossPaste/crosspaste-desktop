@@ -2,54 +2,6 @@ using CrossPaste.FFI;
 
 namespace CrossPaste.Core;
 
-internal sealed class NetworkInterfacesListenerBridge : NetworkInterfacesListener
-{
-    private readonly object _gate = new();
-    private readonly IUiDispatcher _dispatcher;
-    private readonly Action<NetworkInterfacesSnapshot> _onDeliver;
-    private bool _isActive = true;
-
-    public NetworkInterfacesListenerBridge(
-        IUiDispatcher dispatcher,
-        Action<NetworkInterfacesSnapshot> onDeliver)
-    {
-        _dispatcher = dispatcher;
-        _onDeliver = onDeliver;
-    }
-
-    public void Invalidate()
-    {
-        lock (_gate)
-        {
-            _isActive = false;
-        }
-    }
-
-    public void OnSnapshot(NetworkInterfacesSnapshot snapshot)
-    {
-        lock (_gate)
-        {
-            if (!_isActive)
-            {
-                return;
-            }
-        }
-
-        _dispatcher.TryEnqueue(() =>
-        {
-            lock (_gate)
-            {
-                if (!_isActive)
-                {
-                    return;
-                }
-            }
-
-            _onDeliver(snapshot);
-        });
-    }
-}
-
 /// <summary>
 /// Shared observable settings store backed by Rust's abstracted <c>ConfigStore</c> /
 /// <c>ConfigManager</c>, mirroring macOS <c>SettingsStore.swift</c>.

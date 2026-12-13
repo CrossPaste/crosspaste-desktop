@@ -3,60 +3,6 @@ using CrossPaste.FFI;
 namespace CrossPaste.Core;
 
 /// <summary>
-/// Thread-safe bridge from Rust's synchronous <see cref="TransferProgressListener"/> callback
-/// onto <see cref="IUiDispatcher"/>.
-/// </summary>
-internal sealed class TransferProgressListenerBridge : TransferProgressListener
-{
-    private readonly object _gate = new();
-    private readonly IUiDispatcher _dispatcher;
-    private readonly Action<double> _onUpdate;
-    private bool _isActive = true;
-
-    public TransferProgressListenerBridge(IUiDispatcher dispatcher, Action<double> onUpdate)
-    {
-        _dispatcher = dispatcher;
-        _onUpdate = onUpdate;
-    }
-
-    public void Invalidate()
-    {
-        lock (_gate)
-        {
-            _isActive = false;
-        }
-    }
-
-    public void OnProgress(float progress)
-    {
-        lock (_gate)
-        {
-            if (!_isActive)
-            {
-                return;
-            }
-        }
-
-        var clamped = float.IsNaN(progress) || float.IsInfinity(progress)
-            ? 0.0
-            : Math.Clamp((double)progress, 0.0, 1.0);
-
-        _dispatcher.TryEnqueue(() =>
-        {
-            lock (_gate)
-            {
-                if (!_isActive)
-                {
-                    return;
-                }
-            }
-
-            _onUpdate(clamped);
-        });
-    }
-}
-
-/// <summary>
 /// Persisted import result card state surviving route switches (Kotlin <c>ImportOutcome</c>).
 /// </summary>
 public sealed record ImportOutcomeModel(string FileName, ImportResult Result);

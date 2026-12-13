@@ -4,22 +4,6 @@ import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Bridges Rust's synchronous `TransferProgressListener` callback onto `@MainActor`.
-final class TransferProgressListenerBridge: TransferProgressListener, @unchecked Sendable {
-    private let onUpdate: @MainActor (Double) -> Void
-
-    init(onUpdate: @escaping @MainActor (Double) -> Void) {
-        self.onUpdate = onUpdate
-    }
-
-    func onProgress(progress: Float) {
-        let clamped = progress.isNaN ? 0.0 : Double(min(max(progress, 0), 1))
-        Task { @MainActor in
-            self.onUpdate(clamped)
-        }
-    }
-}
-
 /// Persisted import result card state surviving navigation away and back (Kotlin `ImportOutcome`).
 public struct ImportOutcomeModel: Equatable, Sendable {
     public let fileName: String
@@ -71,6 +55,8 @@ public final class StorageStore: ObservableObject {
 
     private var host: AppHostProtocol?
     private var migrationProgressTask: Task<Void, Never>?
+    private var activeExportListener: TransferProgressListenerBridge?
+    private var activeImportListener: TransferProgressListenerBridge?
     private var hasSyncedDefaultExportLimit = false
 
     public var onRequestRelaunchAfterMigration: (() -> Void)?
@@ -92,6 +78,10 @@ public final class StorageStore: ObservableObject {
     public func detach() {
         migrationProgressTask?.cancel()
         migrationProgressTask = nil
+        activeExportListener?.invalidate()
+        activeExportListener = nil
+        activeImportListener?.invalidate()
+        activeImportListener = nil
         host = nil
     }
 
@@ -334,14 +324,21 @@ public final class StorageStore: ObservableObject {
             maxFileSizeMib: exportSizeFilterEnabled ? Int64(max(0, exportMaxFileSizeMib)) : nil,
             exportDir: dirURL.path
         )
+        activeExportListener?.invalidate()
         let listener = TransferProgressListenerBridge { [weak self] value in
-            self?.exportProgress = value
+            guard let self, self.isExporting else { return }
+            self.exportProgress = value
         }
+        activeExportListener = listener
 
         Task.detached(priority: .userInitiated) {
             let result = Result { try host.exportPastes(request: request, listener: listener) }
             await MainActor.run { [weak self] in
+                listener.invalidate()
                 guard let self else { return }
+                if self.activeExportListener === listener {
+                    self.activeExportListener = nil
+                }
                 self.isExporting = false
                 self.exportProgress = 0.0
                 if case let .failure(error) = result {
@@ -392,14 +389,21 @@ public final class StorageStore: ObservableObject {
 
         let fileName = fileURL.lastPathComponent
         let archivePath = fileURL.path
+        activeImportListener?.invalidate()
         let listener = TransferProgressListenerBridge { [weak self] value in
-            self?.importProgress = value
+            guard let self, self.isImporting else { return }
+            self.importProgress = value
         }
+        activeImportListener = listener
 
         Task.detached(priority: .userInitiated) {
             let result = Result { try host.importPastes(archivePath: archivePath, listener: listener) }
             await MainActor.run { [weak self] in
+                listener.invalidate()
                 guard let self else { return }
+                if self.activeImportListener === listener {
+                    self.activeImportListener = nil
+                }
                 self.isImporting = false
                 self.importProgress = 0.0
                 self.selectedImportURL = nil

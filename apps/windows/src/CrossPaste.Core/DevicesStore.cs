@@ -3,44 +3,6 @@ using CrossPaste.FFI;
 namespace CrossPaste.Core;
 
 /// <summary>
-/// Thread-safe bridge from Rust's background <see cref="DevicesListener"/> callback onto
-/// <see cref="IUiDispatcher"/>.
-/// </summary>
-internal sealed class DevicesListenerBridge : DevicesListener
-{
-    private readonly IUiDispatcher _dispatcher;
-    private readonly Action<DevicesSnapshot> _onDeliver;
-    private volatile bool _active = true;
-
-    public DevicesListenerBridge(IUiDispatcher dispatcher, Action<DevicesSnapshot> onDeliver)
-    {
-        _dispatcher = dispatcher;
-        _onDeliver = onDeliver;
-    }
-
-    public void Invalidate()
-    {
-        _active = false;
-    }
-
-    public void OnDevicesChanged(DevicesSnapshot snapshot)
-    {
-        if (!_active)
-        {
-            return;
-        }
-
-        _dispatcher.TryEnqueue(() =>
-        {
-            if (_active)
-            {
-                _onDeliver(snapshot);
-            }
-        });
-    }
-}
-
-/// <summary>
 /// Modal dialogs presented over the Main Window for device actions (1:1 with Kotlin dialogs).
 /// </summary>
 public abstract record DevicesDialog

@@ -2,54 +2,6 @@ using CrossPaste.FFI;
 
 namespace CrossPaste.Core;
 
-internal sealed class NetworkProfileListenerBridge : NetworkProfileListener
-{
-    private readonly object _gate = new();
-    private readonly IUiDispatcher _dispatcher;
-    private readonly Action<NetworkProfileSnapshot> _onDeliver;
-    private bool _isActive = true;
-
-    public NetworkProfileListenerBridge(
-        IUiDispatcher dispatcher,
-        Action<NetworkProfileSnapshot> onDeliver)
-    {
-        _dispatcher = dispatcher;
-        _onDeliver = onDeliver;
-    }
-
-    public void Invalidate()
-    {
-        lock (_gate)
-        {
-            _isActive = false;
-        }
-    }
-
-    public void OnSnapshot(NetworkProfileSnapshot snapshot)
-    {
-        lock (_gate)
-        {
-            if (!_isActive)
-            {
-                return;
-            }
-        }
-
-        _dispatcher.TryEnqueue(() =>
-        {
-            lock (_gate)
-            {
-                if (!_isActive)
-                {
-                    return;
-                }
-            }
-
-            _onDeliver(snapshot);
-        });
-    }
-}
-
 /// <summary>
 /// Shared observable store for Windows network profile &amp; firewall discovery diagnostics
 /// (1:1 port of Kotlin <c>NetworkProfileService</c> / <c>DesktopNetworkProfileService</c>).

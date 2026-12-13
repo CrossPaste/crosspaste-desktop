@@ -542,56 +542,6 @@ public static class WindowsShortcutKeyMapper
 }
 
 /// <summary>
-/// Thread-safe bridge from Rust's background <see cref="ShortcutsListener"/> callbacks onto
-/// <see cref="IUiDispatcher"/>.
-/// </summary>
-internal sealed class ShortcutsListenerBridge : ShortcutsListener
-{
-    private readonly object _gate = new();
-    private readonly IUiDispatcher _dispatcher;
-    private readonly Action<ShortcutsSnapshot> _onDeliver;
-    private bool _isActive = true;
-
-    public ShortcutsListenerBridge(IUiDispatcher dispatcher, Action<ShortcutsSnapshot> onDeliver)
-    {
-        _dispatcher = dispatcher;
-        _onDeliver = onDeliver;
-    }
-
-    public void Invalidate()
-    {
-        lock (_gate)
-        {
-            _isActive = false;
-        }
-    }
-
-    public void OnSnapshot(ShortcutsSnapshot snapshot)
-    {
-        lock (_gate)
-        {
-            if (!_isActive)
-            {
-                return;
-            }
-        }
-
-        _dispatcher.TryEnqueue(() =>
-        {
-            lock (_gate)
-            {
-                if (!_isActive)
-                {
-                    return;
-                }
-            }
-
-            _onDeliver(snapshot);
-        });
-    }
-}
-
-/// <summary>
 /// Shared observable global shortcuts store backed by Rust's <c>ShortcutKeysManager</c>
 /// (<c>shortcut-keys.properties</c>), mirroring macOS <c>ShortcutsStore.swift</c>.
 /// </summary>

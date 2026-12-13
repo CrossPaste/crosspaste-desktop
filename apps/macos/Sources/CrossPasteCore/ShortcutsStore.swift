@@ -41,42 +41,6 @@ public extension ShortcutAction {
     ]
 }
 
-/// Thread-safe bridge from Rust's background `ShortcutsListener` callback onto `@MainActor`.
-final class ShortcutsListenerBridge: ShortcutsListener, @unchecked Sendable {
-    private let lock = NSLock()
-    private var isActive = true
-    private let onDeliver: @MainActor (ShortcutsSnapshot) -> Void
-
-    init(onDeliver: @escaping @MainActor (ShortcutsSnapshot) -> Void) {
-        self.onDeliver = onDeliver
-    }
-
-    func invalidate() {
-        lock.lock()
-        isActive = false
-        lock.unlock()
-    }
-
-    func onSnapshot(snapshot: ShortcutsSnapshot) {
-        let active: Bool = {
-            lock.lock()
-            defer { lock.unlock() }
-            return isActive
-        }()
-        guard active else { return }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let stillActive: Bool = {
-                self.lock.lock()
-                defer { self.lock.unlock() }
-                return self.isActive
-            }()
-            guard stillActive else { return }
-            self.onDeliver(snapshot)
-        }
-    }
-}
-
 /// Shared observable global shortcuts store backed by Rust's `ShortcutKeysManager`
 /// (`shortcut-keys.properties`).
 @MainActor

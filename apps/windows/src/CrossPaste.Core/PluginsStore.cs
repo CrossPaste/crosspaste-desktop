@@ -128,20 +128,17 @@ public sealed class PluginsStore : IDisposable
             // Ignore initial query failure; subscription will still deliver updates if attached.
         }
 
-        _listenerBridge = new PluginsListenerBridge(snapshot =>
+        _listenerBridge = new PluginsListenerBridge(_dispatcher, snapshot =>
         {
-            _dispatcher.TryEnqueue(() =>
+            if (epoch != Volatile.Read(ref _attachEpoch))
             {
-                if (epoch != Volatile.Read(ref _attachEpoch))
-                {
-                    return;
-                }
+                return;
+            }
 
-                if (ApplySnapshotCore(snapshot))
-                {
-                    PluginsChanged?.Invoke();
-                }
-            });
+            if (ApplySnapshotCore(snapshot))
+            {
+                PluginsChanged?.Invoke();
+            }
         });
 
         try
@@ -159,6 +156,8 @@ public sealed class PluginsStore : IDisposable
     public void Detach()
     {
         Interlocked.Increment(ref _attachEpoch);
+        _listenerBridge?.Invalidate();
+        _listenerBridge = null;
         try
         {
             _subscription?.Cancel();
@@ -170,7 +169,6 @@ public sealed class PluginsStore : IDisposable
 
         (_subscription as IDisposable)?.Dispose();
         _subscription = null;
-        _listenerBridge = null;
         _host = null;
         _appliedRevision = 0;
         _isReloading = false;
@@ -409,17 +407,5 @@ public sealed class PluginsStore : IDisposable
 
         _plugins = snapshot.Plugins;
         return true;
-    }
-
-    private sealed class PluginsListenerBridge : PluginsListener
-    {
-        private readonly Action<PluginListSnapshot> _onChanged;
-
-        public PluginsListenerBridge(Action<PluginListSnapshot> onChanged)
-        {
-            _onChanged = onChanged;
-        }
-
-        public void OnPluginsChanged(PluginListSnapshot snapshot) => _onChanged(snapshot);
     }
 }

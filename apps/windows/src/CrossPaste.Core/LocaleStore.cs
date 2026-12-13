@@ -3,55 +3,6 @@ using CrossPaste.FFI;
 namespace CrossPaste.Core;
 
 /// <summary>
-/// Thread-safe bridge from Rust's background <see cref="LocaleListener"/> callbacks onto
-/// <see cref="IUiDispatcher"/>.
-/// </summary>
-internal sealed class LocaleListenerBridge : LocaleListener
-{
-    private readonly object _gate = new();
-    private readonly IUiDispatcher _dispatcher;
-    private readonly Action<LocaleSnapshot> _onDeliver;
-    private bool _isActive = true;
-
-    public LocaleListenerBridge(IUiDispatcher dispatcher, Action<LocaleSnapshot> onDeliver)
-    {
-        _dispatcher = dispatcher;
-        _onDeliver = onDeliver;
-    }
-
-    public void Invalidate()
-    {
-        lock (_gate)
-        {
-            _isActive = false;
-        }
-    }
-
-    public void OnLocaleChanged(LocaleSnapshot snapshot)
-    {
-        lock (_gate)
-        {
-            if (!_isActive)
-            {
-                return;
-            }
-        }
-
-        _dispatcher.TryEnqueue(() =>
-        {
-            lock (_gate)
-            {
-                if (!_isActive)
-                {
-                    return;
-                }
-            }
-            _onDeliver(snapshot);
-        });
-    }
-}
-
-/// <summary>
 /// Shared observable localization store backed by the Rust Fluent catalog (<c>crosspaste-ui-core</c>).
 /// Publishes active locale and layout direction (<see cref="LayoutDirection.RightToLeft"/> for Persian)
 /// so WinUI views and tray menus refresh together whenever the UI language changes.

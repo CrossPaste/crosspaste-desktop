@@ -20,18 +20,6 @@ public struct PluginContributedMenuItem: Equatable, Identifiable, Sendable {
     }
 }
 
-private final class PluginsListenerAdapter: PluginsListener, @unchecked Sendable {
-    private let onUpdate: @Sendable (PluginListSnapshot) -> Void
-
-    init(onUpdate: @escaping @Sendable (PluginListSnapshot) -> Void) {
-        self.onUpdate = onUpdate
-    }
-
-    func onPluginsChanged(snapshot: PluginListSnapshot) {
-        onUpdate(snapshot)
-    }
-}
-
 /// Observable store for local plugins, mirroring Kotlin `PluginRepository` + `PluginMenuContributor`
 /// + `ProcessPluginRunner` invocation on macOS.
 @MainActor
@@ -47,6 +35,7 @@ public final class PluginsStore: ObservableObject {
 
     private var host: AppHostProtocol?
     private var subscription: PluginsSubscriptionHandle?
+    private var listenerBridge: PluginsListenerBridge?
     private var lastRevision: UInt64 = 0
 
     private let managementQueue = DispatchQueue(
@@ -76,15 +65,16 @@ public final class PluginsStore: ObservableObject {
             apply(snapshot: current)
         }
 
-        let listener = PluginsListenerAdapter { [weak self] snapshot in
-            Task { @MainActor [weak self] in
-                self?.apply(snapshot: snapshot)
-            }
+        let listener = PluginsListenerBridge { [weak self] snapshot in
+            self?.apply(snapshot: snapshot)
         }
+        listenerBridge = listener
         subscription = try? host.subscribePlugins(listener: listener)
     }
 
     public func detach() {
+        listenerBridge?.invalidate()
+        listenerBridge = nil
         subscription?.cancel()
         subscription = nil
         host = nil

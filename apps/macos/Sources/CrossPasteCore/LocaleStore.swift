@@ -3,42 +3,6 @@ import CrossPasteFFI
 import Foundation
 import SwiftUI
 
-/// Thread-safe bridge from Rust's background `LocaleListener` callback onto the Swift `@MainActor`.
-final class LocaleListenerBridge: LocaleListener, @unchecked Sendable {
-    private let lock = NSLock()
-    private var isActive = true
-    private let onDeliver: @MainActor (LocaleSnapshot) -> Void
-
-    init(onDeliver: @escaping @MainActor (LocaleSnapshot) -> Void) {
-        self.onDeliver = onDeliver
-    }
-
-    func invalidate() {
-        lock.lock()
-        isActive = false
-        lock.unlock()
-    }
-
-    func onLocaleChanged(snapshot: LocaleSnapshot) {
-        let active: Bool = {
-            lock.lock()
-            defer { lock.unlock() }
-            return isActive
-        }()
-        guard active else { return }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let stillActive: Bool = {
-                self.lock.lock()
-                defer { self.lock.unlock() }
-                return self.isActive
-            }()
-            guard stillActive else { return }
-            self.onDeliver(snapshot)
-        }
-    }
-}
-
 /// Shared observable localization store backed by the Rust Fluent catalog (`crosspaste-ui-core`).
 ///
 /// Publishes active locale and layout direction (`leftToRight` / `rightToLeft` for Persian `fa`)
