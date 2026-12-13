@@ -52,6 +52,7 @@ Older clients that only implement pairing v1/v2 must update to a v3 build before
 | Document | Contents |
 |---|---|
 | [Native UI architecture](rewrite/ui-architecture.md) | Process lifecycle, shared presentation API, platform integration, and Phase 7 verification. |
+| [Three-platform UI design patterns](rewrite/ui-patterns.md) | Shared 4-layer UI architecture, UDF + coalescing mailbox contract, canonical Store/Controller catalog, and `crosspaste-ui-core` pure-logic sinking roadmap across macOS, Windows, and Linux. |
 | [UI 1:1 parity specs](rewrite/ui-spec/README.md) | Per-window Kotlin UI specifications, design tokens, and Kotlin source maps for macOS, Windows, and Linux. |
 | [Kotlin → Rust map](rewrite/port-map/README.md) | Every ported Kotlin file or area, its Rust counterpart, and its status. Update it when porting a type. |
 | [Golden fixtures](rewrite/golden-fixtures.md) | The Kotlin-generated fixtures that gate every wire and storage format, and how to regenerate them. |

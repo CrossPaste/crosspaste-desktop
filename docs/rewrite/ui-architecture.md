@@ -34,6 +34,8 @@ GTK shell ---------------------------+                                 ^
 
 `crosspaste-ui-core` exposes typed queries, commands, and observable snapshots. It calls application services and maps their results into presentation data. The shells access history, settings, pairing, and sync through this public API. Each shell keeps its own transient view state. `crosspaste-ffi` adapts the same API to foreign types, async calls, callbacks, and handles.
 
+For the shared four-layer UI pattern contract (Core vs. Store vs. Controller/Platform vs. View boundaries, generic coalescing mailbox, canonical domain store catalog, cross-platform directory map, and pure-logic sinking roadmap), see [Three-Platform Native UI Design Patterns & Convergence Contract](ui-patterns.md).
+
 ## Application Lifecycle
 
 - **One Rust service host per GUI process.** Extract the existing bootstrap, service wiring, and start/shutdown flow into a library target in `crosspaste-app`. The GUI holds one application handle through the presentation API. The Rust host owns Tokio, the database, the single-instance lock, and background services. Startup, commands, and shutdown run asynchronously from the native UI's perspective.
