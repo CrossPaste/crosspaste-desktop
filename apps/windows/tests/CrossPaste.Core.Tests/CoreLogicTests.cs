@@ -2912,18 +2912,26 @@ public sealed class CoreLogicTests
     [Trait("Category", "FfiSmoke")]
     public void ChangelogEntrySelector_PicksCurrentVersionOrFallsBackToFirst()
     {
+        static void AssertEntryEqual(ChangelogEntry expected, ChangelogEntry? actual)
+        {
+            Assert.NotNull(actual);
+            Assert.Equal(expected.Version, actual!.Version);
+            Assert.Equal(expected.Date, actual.Date);
+            Assert.Equal(expected.Body, actual.Body);
+        }
+
         var v3 = new ChangelogEntry("3.0.0", "2026-11-26", ["## Highlights", "- Native rewrite"]);
         var v2 = new ChangelogEntry("2.3.1", "2026-09-01", ["- Previous release"]);
 
         var (primary, rest) = ChangelogEntrySelector.Select([v3, v2], "2.3.1");
-        Assert.Equal(v2, primary);
+        AssertEntryEqual(v2, primary);
         Assert.Single(rest);
-        Assert.Equal(v3, rest[0]);
+        AssertEntryEqual(v3, rest[0]);
 
         var (fallback, fallbackRest) = ChangelogEntrySelector.Select([v3, v2], "9.9.9");
-        Assert.Equal(v3, fallback);
+        AssertEntryEqual(v3, fallback);
         Assert.Single(fallbackRest);
-        Assert.Equal(v2, fallbackRest[0]);
+        AssertEntryEqual(v2, fallbackRest[0]);
     }
 
     [Fact]
