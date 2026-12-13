@@ -2,6 +2,7 @@ using CrossPaste.Core;
 using CrossPaste.FFI;
 using CrossPaste.Windows.Icons;
 using Microsoft.UI;
+using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -15,13 +16,13 @@ namespace CrossPaste.Windows;
 
 /// <summary>
 /// Strictly non-activating, always-on-top WinUI 3 floating Quick Paste Panel
-/// (<c>CrossPaste Paste Panel</c>, <c>300 × 420</c>), porting Kotlin <c>PastePanelWindow.kt</c>
-/// and <c>PastePanelContent.kt</c> 1:1.
-///
-/// Uses Windows <c>PastePanelSurface.CARD</c> styling: opaque <c>generalBackground</c> rounded card
-/// with a <c>1 epx</c> <c>sectionCardBorder</c> hairline border, <c>44 epx</c> clickable history
-/// rows (source icon or paste type icon + single-line ellipsis title), infinite cursor pagination,
-/// highlight tracking by paste ID, and an embedded <see cref="NotificationToastOverlay"/>.
+/// (<c>CrossPaste Paste Panel</c>, <c>300 × 420</c>), styled to match macOS
+/// <c>PastePanelListPanel</c> and <c>PastePanelContentView</c>:
+/// <list type="bullet">
+///   <item>Truly borderless Win32 chrome (strips residual non-client frame styles and disables DWM's default border so zero white frame ever appears).</item>
+///   <item>Windows 11 always-active frosted acrylic backdrop (<see cref="AlwaysActiveDesktopAcrylicBackdrop"/>) with native DWM rounded corners, drop shadow, and subtle translucent glass rim; opaque rounded card fallback on Windows 10.</item>
+///   <item><c>44 epx</c> clickable history rows (source icon or paste type icon + single-line ellipsis title), infinite cursor pagination, highlight tracking by paste ID, macOS-style lingering <see cref="VerticalOverlayScrollbar"/>, and an embedded <see cref="NotificationToastOverlay"/>.</item>
+/// </list>
 /// </summary>
 internal sealed class FloatingPastePanelWindow : Window
 {
@@ -32,16 +33,19 @@ internal sealed class FloatingPastePanelWindow : Window
     private readonly Action _onWindowHideRequested;
 
     private readonly nint _hwnd;
+    private readonly bool _useAcrylicSurface;
     private readonly Border _surfaceBorder;
     private readonly Grid _contentHost;
     private readonly ScrollViewer _scrollViewer;
     private readonly StackPanel _rowsPanel;
+    private readonly VerticalOverlayScrollbar _verticalScrollbar;
     private readonly Grid _emptyStatePanel;
     private readonly TextBlock _emptyStateText;
     private readonly NotificationToastOverlay _toastOverlay;
 
     private readonly List<RowVisual> _renderedRows = new();
 
+    private AlwaysActiveDesktopAcrylicBackdrop? _acrylicBackdrop;
     private ThemePalette _palette;
     private string? _fontUri;
     private bool _isVisible;
@@ -86,12 +90,15 @@ internal sealed class FloatingPastePanelWindow : Window
             HorizontalScrollMode = ScrollMode.Disabled,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             VerticalScrollMode = ScrollMode.Auto,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
             IsTabStop = false,
             AllowFocusOnInteraction = false,
             Content = _rowsPanel,
         };
         _scrollViewer.ViewChanged += ScrollViewer_ViewChanged;
+
+        _verticalScrollbar = new VerticalOverlayScrollbar();
+        _verticalScrollbar.Attach(_scrollViewer, _rowsPanel);
 
         _emptyStateText = new TextBlock
         {
@@ -127,10 +134,13 @@ internal sealed class FloatingPastePanelWindow : Window
         };
         _contentHost.Children.Add(_scrollViewer);
         _contentHost.Children.Add(_emptyStatePanel);
+        _contentHost.Children.Add(_verticalScrollbar);
         _contentHost.Children.Add(_toastOverlay);
 
-        // Windows 11 DWM rounds top-level windows at 8 epx; matching inner corner radius avoids
-        // corner seam gaps while Win10 uses a 12 epx region clip matching Kotlin's CARD surface.
+        _useAcrylicSurface = Win32Interop.SupportsWindows11Blur && DesktopAcrylicController.IsSupported();
+
+        // Windows 11 DWM rounds top-level windows at 8 epx; matching inner corner radius hugs the
+        // rounded DWM perimeter seamlessly while Win10 clips at 12 epx via SetWindowRgn.
         var cornerRadius = Win32Interop.SupportsWindows11Blur ? 8.0 : PastePanelMetrics.PanelCornerRadius;
         _surfaceBorder = new Border
         {
@@ -141,6 +151,7 @@ internal sealed class FloatingPastePanelWindow : Window
             AllowFocusOnInteraction = false,
             Child = _contentHost,
         };
+        _surfaceBorder.PointerExited += SurfaceBorder_PointerExited;
 
         Content = _surfaceBorder;
 
@@ -164,11 +175,14 @@ internal sealed class FloatingPastePanelWindow : Window
         _hoveredPasteId = null;
         _pressedPasteId = null;
         _scrollViewer.ChangeView(null, 0, null, disableAnimation: true);
+        _verticalScrollbar.ResetVisibility();
 
+        Win32Interop.ApplyNonActivatingToolWindowStyle(_hwnd);
         ApplyCornerStyling(rect, dpiScale);
         Win32Interop.ShowWindowNoActivateTopMost(_hwnd, rect);
         Win32Interop.InstallNoActivateSubclassTree(_hwnd);
         _isVisible = true;
+        _verticalScrollbar.SyncFromScrollViewer(revealIfOffsetChanged: false);
     }
 
     public void MoveTo(PixelRect rect, double dpiScale)
@@ -187,6 +201,7 @@ internal sealed class FloatingPastePanelWindow : Window
         _isVisible = false;
         _hoveredPasteId = null;
         _pressedPasteId = null;
+        _verticalScrollbar.ResetVisibility();
         Win32Interop.ShowWindow(_hwnd, Win32Interop.SwHide);
     }
 
@@ -199,18 +214,31 @@ internal sealed class FloatingPastePanelWindow : Window
         _surfaceBorder.FlowDirection = _localeStore.IsRightToLeft
             ? FlowDirection.RightToLeft
             : FlowDirection.LeftToRight;
-        _surfaceBorder.Background = ThemeBrushHelper.BrushFromArgb(palette.Ui.GeneralBackground);
-        _surfaceBorder.BorderBrush = ThemeBrushHelper.BrushFromArgb(palette.Ui.SectionCardBorder);
+
+        if (_useAcrylicSurface)
+        {
+            _acrylicBackdrop?.UpdateAppearance(palette);
+            _surfaceBorder.Background = new SolidColorBrush(Colors.Transparent);
+            _surfaceBorder.BorderBrush = ThemeBrushHelper.BrushFromArgb(
+                palette.Scheme.OnSurface,
+                palette.IsDark ? 0.12 : 0.10);
+        }
+        else
+        {
+            _surfaceBorder.Background = ThemeBrushHelper.BrushFromArgb(palette.Ui.GeneralBackground);
+            _surfaceBorder.BorderBrush = ThemeBrushHelper.BrushFromArgb(palette.Ui.SectionCardBorder);
+        }
 
         if (Win32Interop.SupportsWindows11Blur)
         {
-            Win32Interop.ApplyWindowsRoundedCorners(_hwnd, palette.IsDark);
+            Win32Interop.ApplyPastePanelDwmChrome(_hwnd, palette.IsDark);
         }
 
         _emptyStateText.Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnSurfaceVariant);
         ThemeBrushHelper.ApplyFontFamily(_emptyStateText, fontUri);
         _emptyStateText.Text = _localeStore.T("no_pasteboard_activity_detected_yet");
 
+        _verticalScrollbar.UpdateTheme(palette);
         _toastOverlay.UpdateAppearance(palette, fontUri);
         RebuildRows(forceRebuild: true);
     }
@@ -226,7 +254,11 @@ internal sealed class FloatingPastePanelWindow : Window
         _isVisible = false;
         _store.StateChanged -= OnStoreStateChanged;
         _scrollViewer.ViewChanged -= ScrollViewer_ViewChanged;
+        _surfaceBorder.PointerExited -= SurfaceBorder_PointerExited;
+        _verticalScrollbar.Detach();
         _toastOverlay.Detach();
+        SystemBackdrop = null;
+        _acrylicBackdrop = null;
         Win32Interop.RemoveNoActivateSubclassTree(_hwnd);
         Close();
     }
@@ -235,6 +267,8 @@ internal sealed class FloatingPastePanelWindow : Window
     {
         var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(_hwnd);
         var appWindow = AppWindow.GetFromWindowId(windowId);
+
+        ExtendsContentIntoTitleBar = true;
 
         if (appWindow.Presenter is OverlappedPresenter presenter)
         {
@@ -245,7 +279,17 @@ internal sealed class FloatingPastePanelWindow : Window
             presenter.SetBorderAndTitleBar(hasBorder: false, hasTitleBar: false);
         }
 
+        if (_useAcrylicSurface)
+        {
+            _acrylicBackdrop = new AlwaysActiveDesktopAcrylicBackdrop(_palette);
+            SystemBackdrop = _acrylicBackdrop;
+        }
+
         Win32Interop.ApplyNonActivatingToolWindowStyle(_hwnd);
+        if (Win32Interop.SupportsWindows11Blur)
+        {
+            Win32Interop.ApplyPastePanelDwmChrome(_hwnd, _palette.IsDark);
+        }
         Win32Interop.InstallNoActivateSubclass(_hwnd);
 
         appWindow.Closing += (_, args) =>
@@ -262,12 +306,28 @@ internal sealed class FloatingPastePanelWindow : Window
     {
         if (Win32Interop.SupportsWindows11Blur)
         {
-            Win32Interop.ApplyWindowsRoundedCorners(_hwnd, _palette.IsDark);
+            Win32Interop.ApplyPastePanelDwmChrome(_hwnd, _palette.IsDark);
         }
         else
         {
             var radiusPx = PastePanelMetrics.ScaleDipToPixels(PastePanelMetrics.PanelCornerRadius, dpiScale);
             Win32Interop.ApplyRoundRectRegion(_hwnd, rect.Width, rect.Height, radiusPx);
+        }
+    }
+
+    private void SurfaceBorder_PointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        if (_hoveredPasteId is null && _pressedPasteId is null)
+        {
+            return;
+        }
+
+        _hoveredPasteId = null;
+        _pressedPasteId = null;
+        var highlightedId = _store.HighlightedPasteId;
+        foreach (var visual in _renderedRows)
+        {
+            ApplyRowStateBrush(visual, visual.Card.Id == highlightedId);
         }
     }
 
@@ -292,6 +352,7 @@ internal sealed class FloatingPastePanelWindow : Window
         {
             _rowsPanel.Children.Clear();
             _renderedRows.Clear();
+            _verticalScrollbar.ResetVisibility();
             return;
         }
 
@@ -468,7 +529,16 @@ internal sealed class FloatingPastePanelWindow : Window
             if (props.IsLeftButtonPressed)
             {
                 _pressedPasteId = visual.Card.Id;
+                ApplyRowStateBrush(visual, visual.Card.Id == _store.HighlightedPasteId);
                 e.Handled = true;
+            }
+        };
+        root.PointerCanceled += (_, _) =>
+        {
+            if (_pressedPasteId == visual.Card.Id)
+            {
+                _pressedPasteId = null;
+                ApplyRowStateBrush(visual, visual.Card.Id == _store.HighlightedPasteId);
             }
         };
         root.PointerReleased += (_, e) =>
@@ -476,6 +546,7 @@ internal sealed class FloatingPastePanelWindow : Window
             if (_pressedPasteId == visual.Card.Id)
             {
                 _pressedPasteId = null;
+                ApplyRowStateBrush(visual, visual.Card.Id == _store.HighlightedPasteId);
                 e.Handled = true;
                 _onRowClick(visual.Card);
             }
@@ -494,20 +565,29 @@ internal sealed class FloatingPastePanelWindow : Window
                 {
                     DecodePixelWidth = 64,
                 };
-                return new Border
+                var image = new Image
+                {
+                    Source = bitmap,
+                    Width = PastePanelMetrics.RowIconSize,
+                    Height = PastePanelMetrics.RowIconSize,
+                    Stretch = Stretch.Uniform,
+                };
+                var container = new Border
                 {
                     Width = PastePanelMetrics.RowIconSize,
                     Height = PastePanelMetrics.RowIconSize,
                     CornerRadius = new CornerRadius(4),
                     VerticalAlignment = VerticalAlignment.Center,
-                    Child = new Image
-                    {
-                        Source = bitmap,
-                        Width = PastePanelMetrics.RowIconSize,
-                        Height = PastePanelMetrics.RowIconSize,
-                        Stretch = Stretch.Uniform,
-                    },
+                    Child = image,
                 };
+                image.ImageFailed += (_, _) =>
+                {
+                    if (!_isClosingForShutdown)
+                    {
+                        container.Child = BuildDefaultTypeIcon(card.Kind);
+                    }
+                };
+                return container;
             }
             catch
             {
@@ -515,10 +595,15 @@ internal sealed class FloatingPastePanelWindow : Window
             }
         }
 
-        var iconColors = ThemePaletteHelper.DefaultTypeIconColors(_palette, card.Kind);
+        return BuildDefaultTypeIcon(card.Kind);
+    }
+
+    private FrameworkElement BuildDefaultTypeIcon(PasteKind kind)
+    {
+        var iconColors = ThemePaletteHelper.DefaultTypeIconColors(_palette, kind);
         return new CrossPasteIconView
         {
-            Icon = ThemeBrushHelper.IconForKind(card.Kind),
+            Icon = ThemeBrushHelper.IconForKind(kind),
             IconSize = PastePanelMetrics.RowIconSize,
             Foreground = ThemeBrushHelper.BrushFromArgb(iconColors.Color),
             VerticalAlignment = VerticalAlignment.Center,
@@ -529,12 +614,23 @@ internal sealed class FloatingPastePanelWindow : Window
     {
         if (isHighlighted)
         {
-            visual.Root.Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.PrimaryContainer);
+            visual.Root.Background = _useAcrylicSurface
+                ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.PrimaryContainer, 0.88)
+                : ThemeBrushHelper.BrushFromArgb(_palette.Scheme.PrimaryContainer);
             visual.TitleText.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnPrimaryContainer);
+        }
+        else if (_pressedPasteId == visual.Card.Id)
+        {
+            visual.Root.Background = ThemeBrushHelper.BrushFromArgb(
+                _palette.Scheme.OnSurface,
+                _palette.IsDark ? 0.14 : 0.11);
+            visual.TitleText.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface);
         }
         else if (_hoveredPasteId == visual.Card.Id)
         {
-            visual.Root.Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, 0.06);
+            visual.Root.Background = ThemeBrushHelper.BrushFromArgb(
+                _palette.Scheme.OnSurface,
+                _palette.IsDark ? 0.08 : 0.06);
             visual.TitleText.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface);
         }
         else

@@ -604,4 +604,67 @@ public sealed class PastePanelTests
         }
         Assert.True(hasBrightWhiteGlyphPixel);
     }
+
+    [Fact]
+    public void VerticalScrollbarMetrics_HandlesNonScrollableClampingAndThumbMapping()
+    {
+        var nonScrollable = VerticalScrollbarMetrics.Calculate(
+            contentOffsetY: 0,
+            viewportHeight: 420,
+            contentHeight: 300,
+            trackHeight: 408);
+        Assert.False(nonScrollable.IsScrollable);
+        Assert.Equal(0.0, nonScrollable.ThumbHeight);
+        Assert.Equal(0.0, nonScrollable.ThumbOffsetY);
+
+        var midScroll = VerticalScrollbarMetrics.Calculate(
+            contentOffsetY: 440,
+            viewportHeight: 420,
+            contentHeight: 1300,
+            trackHeight: 408);
+        Assert.True(midScroll.IsScrollable);
+        Assert.Equal(880.0, midScroll.MaxScrollOffset);
+        Assert.Equal(408.0 * (420.0 / 1300.0), midScroll.ThumbHeight, precision: 6);
+        Assert.Equal((408.0 - midScroll.ThumbHeight) * 0.5, midScroll.ThumbOffsetY, precision: 6);
+
+        var mappedOffset = VerticalScrollbarMetrics.ContentOffsetYForThumbOffset(
+            thumbOffsetY: midScroll.ThumbOffsetY,
+            thumbHeight: midScroll.ThumbHeight,
+            trackHeight: 408,
+            maxScrollOffset: midScroll.MaxScrollOffset);
+        Assert.Equal(440.0, mappedOffset, precision: 6);
+
+        // Very tall list clamps thumb height to MinThumbHeight (24)
+        var hugeList = VerticalScrollbarMetrics.Calculate(
+            contentOffsetY: 50_000,
+            viewportHeight: 420,
+            contentHeight: 100_000,
+            trackHeight: 408);
+        Assert.True(hugeList.IsScrollable);
+        Assert.Equal(VerticalScrollbarMetrics.MinThumbHeight, hugeList.ThumbHeight);
+
+        // Visibility rules honor Windows AutoHideScrollBars setting
+        Assert.False(VerticalScrollbarMetrics.ShouldShowThumb(false, false, true, true, true));
+        Assert.True(VerticalScrollbarMetrics.ShouldShowThumb(true, autoHideScrollBars: false, false, false, false));
+        Assert.False(VerticalScrollbarMetrics.ShouldShowThumb(true, autoHideScrollBars: true, false, false, false));
+        Assert.True(VerticalScrollbarMetrics.ShouldShowThumb(true, autoHideScrollBars: true, isTemporarilyVisible: true, false, false));
+        Assert.True(VerticalScrollbarMetrics.ShouldShowThumb(true, autoHideScrollBars: true, false, isHovered: true, false));
+        Assert.True(VerticalScrollbarMetrics.ShouldShowThumb(true, autoHideScrollBars: true, false, false, isDragging: true));
+
+        // Vertical mouse wheel forwarding: negative delta scrolls down, positive scrolls up, clamped to [0, max]
+        Assert.Equal(48.0, VerticalScrollbarMetrics.NextOffsetForWheelDelta(0.0, -120, 500.0), precision: 6);
+        Assert.Equal(96.0, VerticalScrollbarMetrics.NextOffsetForWheelDelta(48.0, -120, 500.0), precision: 6);
+        Assert.Equal(48.0, VerticalScrollbarMetrics.NextOffsetForWheelDelta(96.0, 120, 500.0), precision: 6);
+        Assert.Equal(0.0, VerticalScrollbarMetrics.NextOffsetForWheelDelta(20.0, 120, 500.0), precision: 6);
+        Assert.Equal(500.0, VerticalScrollbarMetrics.NextOffsetForWheelDelta(480.0, -120, 500.0), precision: 6);
+        Assert.Equal(24.0, VerticalScrollbarMetrics.NextOffsetForWheelDelta(0.0, -60, 500.0), precision: 6);
+        Assert.Equal(0.0, VerticalScrollbarMetrics.NextOffsetForWheelDelta(10.0, -120, 0.0), precision: 6);
+
+        // Viewport-scaled wheel step matches WinUI ScrollViewer (max(48, viewportHeight * 0.15))
+        Assert.Equal(48.0, VerticalScrollbarMetrics.WheelScrollStepDip(200.0), precision: 6);
+        Assert.Equal(48.0, VerticalScrollbarMetrics.WheelScrollStepDip(320.0), precision: 6);
+        Assert.Equal(62.7, VerticalScrollbarMetrics.WheelScrollStepDip(418.0), precision: 6);
+        Assert.Equal(62.7, VerticalScrollbarMetrics.NextOffsetForWheelDelta(
+            0.0, -120, 1000.0, VerticalScrollbarMetrics.WheelScrollStepDip(418.0)), precision: 6);
+    }
 }

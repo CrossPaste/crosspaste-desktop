@@ -54,6 +54,7 @@ public static class PastePanelMetrics
     public const double ButtonIdleAlpha = 0.6;
     public const double ButtonGlyphFraction = 0.55;
     public const double ButtonDragThresholdDip = 4.0;
+    public const double AcrylicTintAlpha = 0.6;
 
     public const double RowIconSize = 24.0;
     public const double RowHorizontalPadding = 16.0;

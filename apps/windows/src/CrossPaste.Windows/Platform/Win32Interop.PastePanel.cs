@@ -354,6 +354,13 @@ internal static unsafe partial class Win32Interop
         }
     }
 
+    /// <summary>
+    /// Configures a floating WinUI 3 tool window as strictly non-activating, always-on-top, and
+    /// truly borderless by stripping residual Win32 non-client frame styles (<c>WS_CAPTION</c>,
+    /// <c>WS_THICKFRAME</c>, <c>WS_BORDER</c>, <c>WS_DLGFRAME</c>, <c>WS_SYSMENU</c>,
+    /// <c>WS_EX_WINDOWEDGE</c>, etc.) that WinUI's <c>SetBorderAndTitleBar(false, false)</c>
+    /// otherwise leaves behind (which paint a visible white frame around all four edges).
+    /// </summary>
     public static void ApplyNonActivatingToolWindowStyle(nint hWnd)
     {
         if (hWnd == 0)
@@ -361,8 +368,23 @@ internal static unsafe partial class Win32Interop
             return;
         }
 
+        var style = GetWindowLongPtr(hWnd, GwlStyle);
+        var cleanStyle = style & ~(WsCaption | WsThickFrame | WsBorder | WsDlgFrame | WsSysMenu);
+        if (cleanStyle != style)
+        {
+            _ = SetWindowLongPtr(hWnd, GwlStyle, cleanStyle);
+        }
+
         var exStyle = GetWindowLongPtr(hWnd, GwlExStyle);
-        _ = SetWindowLongPtr(hWnd, GwlExStyle, exStyle | WsExToolWindow | WsExNoActivate | WsExTopMost);
+        var cleanExStyle = (exStyle & ~(WsExWindowEdge | WsExDlgModalFrame | WsExClientEdge | WsExStaticEdge))
+            | WsExToolWindow
+            | WsExNoActivate
+            | WsExTopMost;
+        if (cleanExStyle != exStyle)
+        {
+            _ = SetWindowLongPtr(hWnd, GwlExStyle, cleanExStyle);
+        }
+
         _ = SetWindowPos(
             hWnd,
             HwndTopMost,
@@ -371,6 +393,28 @@ internal static unsafe partial class Win32Interop
             0,
             0,
             SwpNoMove | SwpNoSize | SwpNoActivate | SwpFrameChanged);
+    }
+
+    /// <summary>
+    /// Applies Windows 11 DWM rounded corners (with native drop shadow) and suppresses DWM's
+    /// default system window border (<c>DWMWA_COLOR_NONE</c>) so the floating Quick Paste Panel
+    /// renders edge-to-edge with zero white outer border.
+    /// </summary>
+    public static void ApplyPastePanelDwmChrome(nint hWnd, bool isDark)
+    {
+        if (hWnd == 0)
+        {
+            return;
+        }
+
+        var darkValue = isDark ? 1 : 0;
+        _ = DwmSetWindowAttribute(hWnd, DwmwaUseImmersiveDarkMode, &darkValue, sizeof(int));
+
+        var cornerPreference = DwmwcpRound;
+        _ = DwmSetWindowAttribute(hWnd, DwmwaWindowCornerPreference, &cornerPreference, sizeof(int));
+
+        var borderColor = DwmwaColorNone;
+        _ = DwmSetWindowAttribute(hWnd, DwmwaBorderColor, &borderColor, sizeof(uint));
     }
 
     public static void ShowWindowNoActivateTopMost(nint hWnd, PixelRect rect)
