@@ -28,7 +28,7 @@ use crate::ui::main_window::widgets::apply_inline_css;
 use crate::ui::media_cache::{
     CachedCardImage, CachedSourceIcon, decode_card_image, frame_to_texture,
 };
-use crate::ui::paste_card::{build_checkerboard_canvas, sanitize_for_gtk_label};
+use crate::ui::search::paste_card::{build_checkerboard_canvas, sanitize_for_gtk_label};
 
 const DETAIL_WINDOW_WIDTH: i32 = 600;
 const DETAIL_WINDOW_HEIGHT: i32 = 480;

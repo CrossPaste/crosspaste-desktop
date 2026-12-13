@@ -46,6 +46,67 @@ impl UpdateCheckMode {
     }
 }
 
+/// Result of completing an in-flight release update check inside [`UpdateCheckStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateCheckCompletion {
+    pub mode: UpdateCheckMode,
+    pub result: Result<Option<UpdateCheckEvaluation>, String>,
+}
+
+/// GTK-free presentation store for release update checks and cached update evaluation state.
+///
+/// Canonical L2 store matching macOS `UpdateCheckStore.swift` and Windows `UpdateCheckStore.cs`.
+#[derive(Debug, Default)]
+pub struct UpdateCheckStore {
+    in_flight: Option<UpdateCheckMode>,
+    latest_update: Option<UpdateCheckEvaluation>,
+}
+
+impl UpdateCheckStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Begins an update check in `mode`.
+    ///
+    /// Returns `true` if the caller should spawn a background fetch, or `false` if a check is
+    /// already in flight (in which case the in-flight mode is promoted via [`UpdateCheckMode::merge`]
+    /// so a manual check requested during a background check still surfaces UI feedback).
+    pub fn begin_check(&mut self, mode: UpdateCheckMode) -> bool {
+        if let Some(active) = self.in_flight {
+            self.in_flight = Some(active.merge(mode));
+            return false;
+        }
+        self.in_flight = Some(mode);
+        true
+    }
+
+    /// Completes the active update check, updating `latest_update` on `Ok(...)` and returning the
+    /// resolved mode + result for UI feedback.
+    pub fn complete_check(
+        &mut self,
+        result: Result<Option<UpdateCheckEvaluation>, String>,
+    ) -> UpdateCheckCompletion {
+        let mode = self.in_flight.take().unwrap_or(UpdateCheckMode::Manual);
+        if let Ok(ref eval) = result {
+            self.latest_update = eval.clone();
+        }
+        UpdateCheckCompletion { mode, result }
+    }
+
+    pub fn in_flight_mode(&self) -> Option<UpdateCheckMode> {
+        self.in_flight
+    }
+
+    pub fn latest_update(&self) -> Option<&UpdateCheckEvaluation> {
+        self.latest_update.as_ref()
+    }
+
+    pub fn set_latest_update(&mut self, eval: Option<UpdateCheckEvaluation>) {
+        self.latest_update = eval;
+    }
+}
+
 /// Resolved endpoints for a single update check pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedUpdateEndpoints {
@@ -328,5 +389,35 @@ mod tests {
             UpdateCheckMode::Manual.merge(UpdateCheckMode::Background),
             UpdateCheckMode::Manual
         );
+    }
+
+    #[test]
+    fn update_check_store_deduplicates_in_flight_checks_and_caches_latest_eval() {
+        let mut store = UpdateCheckStore::new();
+        assert!(store.begin_check(UpdateCheckMode::Background));
+        assert_eq!(store.in_flight_mode(), Some(UpdateCheckMode::Background));
+
+        // Second check while in flight does not spawn a duplicate fetch, but promotes mode to Manual.
+        assert!(!store.begin_check(UpdateCheckMode::Manual));
+        assert_eq!(store.in_flight_mode(), Some(UpdateCheckMode::Manual));
+
+        let eval = UpdateCheckEvaluation {
+            has_update: true,
+            current_version: "3.0.0".into(),
+            latest_version: "3.1.0".into(),
+            latest_tag: "v3.1.0".into(),
+            release_url: "https://crosspaste.com/download".into(),
+        };
+        let done = store.complete_check(Ok(Some(eval.clone())));
+        assert_eq!(done.mode, UpdateCheckMode::Manual);
+        assert_eq!(store.in_flight_mode(), None);
+        assert_eq!(store.latest_update(), Some(&eval));
+
+        // Error preserves prior cached evaluation and clears in-flight state.
+        assert!(store.begin_check(UpdateCheckMode::Background));
+        let err_done = store.complete_check(Err("network down".into()));
+        assert_eq!(err_done.mode, UpdateCheckMode::Background);
+        assert!(err_done.result.is_err());
+        assert_eq!(store.latest_update(), Some(&eval));
     }
 }

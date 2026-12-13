@@ -24,23 +24,23 @@ use gtk4::pango;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 
-use crate::bubble_editor_model::{
+use crate::card_helpers::{merge_rich_text_styles, rich_text_from_styled_segments};
+use crate::color::ArgbColor;
+use crate::controllers::session::DisplayServer;
+use crate::icons::CrossPasteIcon;
+use crate::layout_metrics::{TOP_BAR_HEIGHT, WindowBounds};
+use crate::platform::wayland_layer_shell;
+use crate::platform::x11_window;
+use crate::stores::bubble_editor_store::{
     ATTENTION_FLASH_MS, BUBBLE_BODY_WIDTH, BUBBLE_CORNER_RADIUS, BUBBLE_TAIL_HEIGHT,
     BUBBLE_TAIL_WIDTH, BUBBLE_WINDOW_HEIGHT, BUBBLE_WINDOW_TITLE, EditHistory,
     HTML_UNDO_DEBOUNCE_MS, RichTextFormatToggle, bubble_layer_placement,
     bubble_tail_clamped_center_x, bubble_window_bounds, resolve_html_editor_colors,
     text_edit_has_changes,
 };
-use crate::card_helpers::{merge_rich_text_styles, rich_text_from_styled_segments};
-use crate::color::ArgbColor;
-use crate::icons::CrossPasteIcon;
-use crate::layout_metrics::{TOP_BAR_HEIGHT, WindowBounds};
-use crate::session::DisplayServer;
 use crate::ui::icons::icon_image;
-use crate::ui::paste_card::sanitize_for_gtk_label;
-use crate::ui::top_bar::apply_inline_css;
-use crate::wayland_layer_shell;
-use crate::x11_window;
+use crate::ui::search::paste_card::sanitize_for_gtk_label;
+use crate::ui::search::top_bar::apply_inline_css;
 
 const TAG_BOLD: &str = "cp_rt_bold";
 const TAG_ITALIC: &str = "cp_rt_italic";
@@ -384,7 +384,9 @@ impl BubbleEditorWindow {
             if self.scroll_hide_source.borrow().is_none() {
                 let weak = Rc::downgrade(self);
                 let src = glib::timeout_add_local_once(
-                    Duration::from_millis(crate::bubble_editor_model::SCROLL_OUT_HIDE_DELAY_MS),
+                    Duration::from_millis(
+                        crate::stores::bubble_editor_store::SCROLL_OUT_HIDE_DELAY_MS,
+                    ),
                     move || {
                         if let Some(h) = weak.upgrade() {
                             h.scroll_hide_source.borrow_mut().take();

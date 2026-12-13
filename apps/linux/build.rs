@@ -50,7 +50,7 @@ fn main() {
         gen_dir.join("wlr-layer-shell-unstable-v1.c"),
         gen_dir.join("xdg-shell.c"),
         gen_dir.join("ext-session-lock-v1.c"),
-        manifest_dir.join("src/wayland_usable_area.c"),
+        manifest_dir.join("src/platform/wayland_usable_area.c"),
     ];
 
     for path in &c_sources {

@@ -33,11 +33,13 @@ use zbus::MatchRule;
 use zbus::message::Type as MessageType;
 use zbus::zvariant::OwnedObjectPath;
 
-use crate::wayland_shortcuts::{
+use crate::platform::wayland_shortcuts::{
     PORTAL_SHORTCUT_ACTIONS, action_from_portal_shortcut_id, portal_shortcut_description,
     portal_shortcut_id,
 };
-use crate::x11_hotkeys::{GlobalHotkeyTrigger, HotkeySuppression, is_standalone_function_key};
+use crate::platform::x11_hotkeys::{
+    GlobalHotkeyTrigger, HotkeySuppression, is_standalone_function_key,
+};
 
 pub const KGLOBALACCEL_BUS_NAME: &str = "org.kde.kglobalaccel";
 pub const KGLOBALACCEL_OBJECT_PATH: &str = "/kglobalaccel";

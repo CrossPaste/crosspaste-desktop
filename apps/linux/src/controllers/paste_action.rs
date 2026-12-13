@@ -30,9 +30,9 @@ use std::time::Duration;
 
 use crosspaste_ui_core::{AppHost, PasteWriteMode, PasteWriteOutcome, ShortcutPasteKind, UiError};
 
-use crate::wayland_portal::{RemoteDesktopPortalKeyboard, WAYLAND_FOCUS_RETURN_DELAY};
-use crate::x11_hotkeys::{HotkeySuppression, PASTE_INJECTION_SUPPRESS_DURATION};
-use crate::x11_window::{
+use crate::platform::wayland_portal::{RemoteDesktopPortalKeyboard, WAYLAND_FOCUS_RETURN_DELAY};
+use crate::platform::x11_hotkeys::{HotkeySuppression, PASTE_INJECTION_SUPPRESS_DURATION};
+use crate::platform::x11_window::{
     X11_ACTIVATION_TIMEOUT, X11_MODIFIER_RELEASE_TIMEOUT, X11AppWindow,
     activate_x11_window_and_await, await_x11_window_active, has_x11_input_focus,
     inject_x11_paste_keycodes, is_x11_window_active, wait_until_x11_keys_released,

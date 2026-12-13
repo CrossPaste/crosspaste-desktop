@@ -31,7 +31,7 @@ use crate::ui::main_window::widgets::{
     wrap_centered_modal_card,
 };
 use crate::ui::main_window::{ActiveAppModal, MainWindowController, clear_box};
-use crate::ui::paste_card::sanitize_for_gtk_label;
+use crate::ui::search::paste_card::sanitize_for_gtk_label;
 
 // ============================================================================
 // Settings Overview (`SettingsContentView.kt` + `MainSettingsContentView.kt`
@@ -41,9 +41,9 @@ use crate::ui::paste_card::sanitize_for_gtk_label;
 pub fn build_settings_overview_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
-    let settings = ctrl.settings.borrow().clone();
+    let settings = ctrl.stores.settings.borrow().snapshot().cloned();
     let locales = ctrl.supported_locales();
-    let current_locale = ctrl.locale_code.borrow().clone();
+    let current_locale = ctrl.stores.locale.borrow().locale_code().to_owned();
 
     // General section
     root.append(&section_header(&ctrl.translate("general"), 0, None));
@@ -76,7 +76,9 @@ pub fn build_settings_overview_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wi
             188,
             Rc::new(move |idx| {
                 if let Some(loc) = locs.get(idx)
-                    && !loc.code.eq_ignore_ascii_case(&c.locale_code.borrow())
+                    && !loc
+                        .code
+                        .eq_ignore_ascii_case(c.stores.locale.borrow().locale_code())
                 {
                     c.set_locale(loc.code.clone());
                 }
@@ -191,7 +193,7 @@ pub fn build_settings_overview_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wi
 pub fn build_appearance_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
-    let Some(settings) = ctrl.settings.borrow().clone() else {
+    let Some(settings) = ctrl.stores.settings.borrow().snapshot().cloned() else {
         return root.upcast();
     };
 
@@ -411,7 +413,7 @@ pub fn build_appearance_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::
 pub fn build_pasteboard_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
-    let Some(settings) = ctrl.settings.borrow().clone() else {
+    let Some(settings) = ctrl.stores.settings.borrow().snapshot().cloned() else {
         return root.upcast();
     };
 
@@ -430,16 +432,17 @@ pub fn build_pasteboard_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::
             true,
             Box::new(move |v| {
                 let sound_enabled = c1
+                    .stores
                     .settings
                     .borrow()
-                    .as_ref()
+                    .snapshot()
                     .is_some_and(|s| s.enable_sound_effect);
-                crate::sound::play_sound_if_enabled(
+                crate::platform::sound::play_sound_if_enabled(
                     sound_enabled,
                     if v {
-                        crate::sound::SoundEffect::EnablePasteboardListening
+                        crate::platform::sound::SoundEffect::EnablePasteboardListening
                     } else {
-                        crate::sound::SoundEffect::DisablePasteboardListening
+                        crate::platform::sound::SoundEffect::DisablePasteboardListening
                     },
                 );
                 c1.update_settings_patch(SettingsPatch {
@@ -517,7 +520,7 @@ pub fn build_pasteboard_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::
 pub fn build_source_control_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
-    let Some(settings) = ctrl.settings.borrow().clone() else {
+    let Some(settings) = ctrl.stores.settings.borrow().snapshot().cloned() else {
         return root.upcast();
     };
 
@@ -762,16 +765,17 @@ pub fn build_exclude_app_picker_modal(ctrl: &Rc<MainWindowController>) -> gtk4::
     stack.append(&desc);
 
     let existing = ctrl
+        .stores
         .settings
         .borrow()
-        .as_ref()
+        .snapshot()
         .map(|s| s.source_exclusions.clone())
         .unwrap_or_default();
     let mut candidate_set = BTreeSet::new();
-    for s in ctrl.distinct_sources.borrow().iter() {
+    for s in ctrl.stores.settings.borrow().distinct_sources().iter() {
         candidate_set.insert(s.clone());
     }
-    for s in crate::x11_window::list_running_x11_app_names(std::process::id()) {
+    for s in crate::platform::x11_window::list_running_x11_app_names(std::process::id()) {
         candidate_set.insert(s);
     }
     if let Some(host) = ctrl.lifecycle.active_host() {
@@ -919,7 +923,7 @@ pub fn build_exclude_app_picker_modal(ctrl: &Rc<MainWindowController>) -> gtk4::
 pub fn build_network_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
-    let Some(settings) = ctrl.settings.borrow().clone() else {
+    let Some(settings) = ctrl.stores.settings.borrow().snapshot().cloned() else {
         return root.upcast();
     };
     let small_opts = SettingRowOptions::small();
@@ -927,7 +931,7 @@ pub fn build_network_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
     // Section 1: Local Devices (Discovery toggle + Network interfaces + read-only Port)
     root.append(&section_header(&ctrl.translate("local_devices"), 0, None));
 
-    let ifaces_snapshot = ctrl.network_interfaces.borrow().clone();
+    let ifaces_snapshot = ctrl.stores.settings.borrow().network_interfaces().cloned();
     let available_iface_names: Vec<String> = ifaces_snapshot
         .as_ref()
         .map(|s| s.interfaces.iter().map(|i| i.name.clone()).collect())
@@ -1245,9 +1249,10 @@ pub fn build_network_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
     // Section 4: Blacklist
     root.append(&section_header(&ctrl.translate("blacklist"), 16, None));
     let blocked = ctrl
+        .stores
         .devices
         .borrow()
-        .as_ref()
+        .snapshot()
         .map(|s| s.blocked_devices.clone())
         .unwrap_or_default();
     if blocked.is_empty() {
@@ -1427,12 +1432,12 @@ fn render_storage_stat_slot(slot: &gtk4::Box, text: Option<&str>) {
 pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
-    let Some(settings) = ctrl.settings.borrow().clone() else {
+    let Some(settings) = ctrl.stores.settings.borrow().snapshot().cloned() else {
         return root.upcast();
     };
 
     // 1. Storage Statistics (with All / Tagged AnimatedSegmentedControl in header)
-    let tagged_only = ctrl.storage_stats_tagged_only.get();
+    let tagged_only = ctrl.stores.storage.borrow().storage_stats_tagged_only();
     let filter_labels = vec![ctrl.translate("all"), ctrl.translate("tagged")];
     let (filter_toggle, filter_handle) = {
         let c = ctrl.clone();
@@ -1472,13 +1477,14 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
     } else {
         ctrl.translate("storage_path_custom")
     };
-    let change_btn = gtk4::Button::with_label(&if ctrl.is_migrating.get() {
+    let is_migrating = ctrl.stores.storage.borrow().is_migrating();
+    let change_btn = gtk4::Button::with_label(&if is_migrating {
         ctrl.translate("loading")
     } else {
         ctrl.translate("change")
     });
     change_btn.add_css_class("cp-tonal-btn");
-    change_btn.set_sensitive(!ctrl.is_migrating.get());
+    change_btn.set_sensitive(!is_migrating);
     {
         let c = ctrl.clone();
         change_btn.connect_clicked(move |_| {
@@ -1836,7 +1842,7 @@ fn build_storage_statistics_card(
     ctrl: &Rc<MainWindowController>,
 ) -> (gtk4::Box, [StorageStatSlotPair; 8]) {
     let palette = ctrl.palette.get();
-    let stats = ctrl.storage_stats.borrow().clone();
+    let stats = ctrl.stores.storage.borrow().storage_stats().cloned();
 
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     card.add_css_class("cp-setting-card");

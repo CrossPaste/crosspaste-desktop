@@ -1,0 +1,926 @@
+//! Shared host commands, clipboard/share actions, transfer launchers, and translation
+//! helpers invoked by Main Window sub-pages.
+
+use super::*;
+
+impl MainWindowController {
+    // ========================================================================
+    // Shared Host Commands & Helpers for Sub-pages
+    // ========================================================================
+
+    pub fn translate(&self, key: &str) -> String {
+        if let Some(host) = self.lifecycle.active_host() {
+            host.translate(key, &[])
+        } else {
+            self.stores.locale.borrow().translate(key)
+        }
+    }
+
+    pub fn translate_arg(&self, key: &str, name: &str, value: &str) -> String {
+        let arg = [TextArg::new(name, value)];
+        self.translate_args(key, &arg)
+    }
+
+    pub fn translate_args(&self, key: &str, args: &[TextArg]) -> String {
+        if let Some(host) = self.lifecycle.active_host() {
+            host.translate(key, args)
+        } else {
+            self.stores.locale.borrow().translate_args(key, args)
+        }
+    }
+
+    pub fn supported_locales(&self) -> Vec<LocaleInfo> {
+        if let Some(host) = self.lifecycle.active_host() {
+            host.supported_locales()
+        } else {
+            crosspaste_ui_core::supported_locales()
+        }
+    }
+
+    pub fn set_locale(&self, locale: String) {
+        let Some(host) = self.lifecycle.active_host() else {
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            if let Err(err) = host.set_locale(&locale) {
+                events.post(MainEvent::ActionError(format!(
+                    "Failed to switch language: {err}"
+                )));
+            }
+        });
+    }
+
+    pub fn update_settings_patch(&self, patch: SettingsPatch) {
+        let Some(host) = self.lifecycle.active_host() else {
+            return;
+        };
+        let events = self.events.clone();
+        let err_title = self.translate("failed_to_save_config");
+        std::thread::spawn(move || {
+            if let Err(err) = host.update_settings(patch) {
+                events.post(MainEvent::Toast {
+                    title: err_title,
+                    message: Some(err.to_string()),
+                    kind: NotificationMessageType::Error,
+                    duration_ms: 4_000,
+                });
+            }
+        });
+    }
+
+    pub fn spawn_update_mcp_settings(self: &Rc<Self>, patch: SettingsPatch) {
+        {
+            let mut store = self.stores.settings.borrow_mut();
+            if store.is_mcp_updating() {
+                if let Some(enabled) = patch.enable_mcp_server {
+                    store.set_pending_mcp_toggle(Some(enabled));
+                }
+                return;
+            }
+            store.set_mcp_updating(true);
+            store.set_in_flight_mcp_toggle(patch.enable_mcp_server);
+        }
+        // Update MCP controls in place without rebuilding the page so pointer release on a
+        // sibling button (switch or Copy) after port Entry focus-leave is never swallowed.
+        if let Some(settings) = self.stores.settings.borrow().snapshot().cloned() {
+            let _ = self.sync_mcp_page_in_place(&settings, false);
+        }
+        let Some(host) = self.lifecycle.active_host() else {
+            {
+                let mut store = self.stores.settings.borrow_mut();
+                store.set_mcp_updating(false);
+                store.set_in_flight_mcp_toggle(None);
+            }
+            if let Some(settings) = self.stores.settings.borrow().snapshot().cloned() {
+                let _ = self.sync_mcp_page_in_place(&settings, false);
+            }
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let res = host
+                .update_settings(patch)
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            events.post(MainEvent::McpSettingsUpdateFinished(res));
+        });
+    }
+
+    pub fn request_toggle_mcp_server(self: &Rc<Self>, enabled: bool) {
+        if self.stores.settings.borrow().is_mcp_updating() {
+            self.stores
+                .settings
+                .borrow_mut()
+                .set_pending_mcp_toggle(Some(enabled));
+            if let Some(settings) = self.stores.settings.borrow().snapshot().cloned() {
+                let _ = self.sync_mcp_page_in_place(&settings, false);
+            }
+            return;
+        }
+        self.spawn_update_mcp_settings(SettingsPatch {
+            enable_mcp_server: Some(enabled),
+            ..Default::default()
+        });
+    }
+
+    pub fn request_copy_mcp_config(&self) {
+        if self.stores.settings.borrow().is_mcp_updating() {
+            self.stores.settings.borrow_mut().set_pending_mcp_copy(true);
+            return;
+        }
+        let port = self
+            .stores
+            .settings
+            .borrow()
+            .snapshot()
+            .map(|s| McpExtensionConfig::resolve_port(s.mcp_server_port))
+            .unwrap_or(McpExtensionConfig::DEFAULT_PORT);
+        let cmd = McpExtensionConfig::claude_command(port);
+        let copied_title = self.translate("mcp_config_copied");
+        self.copy_text_to_clipboard_with_toast(&cmd, &copied_title);
+    }
+
+    /// Returns the effective OCR language string (latest queued/in-flight edit if any, else persisted).
+    pub fn effective_ocr_language(&self) -> String {
+        let store = self.stores.settings.borrow();
+        let persisted = store
+            .snapshot()
+            .map(|s| s.ocr_language.as_str())
+            .unwrap_or_default();
+        store
+            .ocr_save_queue()
+            .effective_language(persisted)
+            .to_owned()
+    }
+
+    /// Applies an OCR language list mutation sequentially onto the latest draft and serializes
+    /// background persistence so rapid consecutive edits never overwrite each other.
+    pub fn mutate_ocr_languages(self: &Rc<Self>, transform: impl FnOnce(&[String]) -> Vec<String>) {
+        let (persisted, current_effective) = {
+            let store = self.stores.settings.borrow();
+            let persisted = store
+                .snapshot()
+                .map(|s| s.ocr_language.clone())
+                .unwrap_or_default();
+            let current_effective = store
+                .ocr_save_queue()
+                .effective_language(&persisted)
+                .to_owned();
+            (persisted, current_effective)
+        };
+        let current_langs = crate::platform::ocr::split_ocr_languages(&current_effective);
+        let next_langs = transform(&current_langs);
+        let next_str = crate::platform::ocr::join_ocr_languages(&next_langs);
+        if next_str == current_effective {
+            return;
+        }
+        let to_dispatch = self
+            .stores
+            .settings
+            .borrow_mut()
+            .ocr_save_queue_mut()
+            .enqueue(next_str, &persisted);
+        if self.router.borrow().current_route() == MainWindowRoute::OcrSettings {
+            self.render_content();
+        }
+        if let Some(val) = to_dispatch {
+            self.dispatch_ocr_language_save(val);
+        }
+    }
+
+    pub(super) fn dispatch_ocr_language_save(&self, ocr_language: String) {
+        let Some(host) = self.lifecycle.active_host() else {
+            self.stores
+                .settings
+                .borrow_mut()
+                .ocr_save_queue_mut()
+                .finish(false);
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let res = host
+                .update_settings(SettingsPatch {
+                    ocr_language: Some(ocr_language),
+                    ..Default::default()
+                })
+                .map(Box::new)
+                .map_err(|e| e.to_string());
+            events.post(MainEvent::OcrLanguageSaveFinished(res));
+        });
+    }
+
+    pub fn copy_text_to_clipboard(&self, text: &str) {
+        self.copy_text_to_clipboard_with_toast(text, &self.translate("copy_successful"));
+    }
+
+    pub fn copy_text_to_clipboard_with_toast(&self, text: &str, success_title: &str) {
+        if let Some(display) = gdk::Display::default() {
+            display.clipboard().set_text(text);
+            self.show_toast(success_title, None, NotificationMessageType::Success, 2_500);
+        } else {
+            self.show_toast(
+                &self.translate("copy_failed"),
+                None,
+                NotificationMessageType::Error,
+                3_000,
+            );
+        }
+    }
+
+    /// Writes `text` to the system clipboard with CrossPaste's local-only MIME marker so
+    /// CrossPaste's own pasteboard listener ignores the self-write (1:1 macOS `com.crosspaste`
+    /// and Windows `"CrossPaste"` local-only writes).
+    pub fn copy_text_local_only(&self, text: &str) -> bool {
+        let Some(display) = gdk::Display::default() else {
+            return false;
+        };
+        let text_bytes = glib::Bytes::from(text.as_bytes());
+        let marker_bytes = glib::Bytes::from_static(CROSSPASTE_LOCAL_ONLY_MARKER);
+        let text_provider =
+            gdk::ContentProvider::for_bytes("text/plain;charset=utf-8", &text_bytes);
+        let plain_provider = gdk::ContentProvider::for_bytes("text/plain", &text_bytes);
+        let marker_provider =
+            gdk::ContentProvider::for_bytes(CROSSPASTE_LOCAL_ONLY_MIME, &marker_bytes);
+        let union =
+            gdk::ContentProvider::new_union(&[text_provider, plain_provider, marker_provider]);
+        display.clipboard().set_content(Some(&union)).is_ok()
+    }
+
+    /// Executes the Kotlin/macOS/Windows-parity Share action for `platform`:
+    /// - For `Facebook` / `LinkedIn` / `Mail` / `Clipboard`: copies `share_text` locally (no
+    ///   self-capture), emits `copy_successful` toast, and opens the target URL after 2s (unless
+    ///   cancelled by route exit, window hide, or another click).
+    /// - For `X` / `Weibo` / `Reddit` / `Telegram`: opens the target URL immediately.
+    pub fn trigger_share_platform(
+        self: &Rc<Self>,
+        platform: SharePlatform,
+        title: String,
+        content: String,
+        download_url: String,
+    ) {
+        self.cancel_pending_share_action();
+        let share_text = format!("{content}\n{download_url}");
+        let mut did_copy = false;
+        if platform.copies_before_opening() {
+            did_copy = self.copy_text_local_only(&share_text);
+            if did_copy {
+                self.show_toast(
+                    &self.translate("copy_successful"),
+                    None,
+                    NotificationMessageType::Success,
+                    2_500,
+                );
+            } else {
+                self.show_toast(
+                    &self.translate("copy_failed"),
+                    None,
+                    NotificationMessageType::Error,
+                    3_000,
+                );
+            }
+        }
+        let Some(target_url) = platform.build_url(&title, &content, &download_url) else {
+            return;
+        };
+        if did_copy {
+            let ctrl_weak = Rc::downgrade(self);
+            let src = glib::timeout_add_local_once(
+                Duration::from_millis(SHARE_COPY_BEFORE_OPEN_DELAY_MS),
+                move || {
+                    let Some(ctrl) = ctrl_weak.upgrade() else {
+                        return;
+                    };
+                    ctrl.share_pending_source.borrow_mut().take();
+                    ctrl.spawn_open_share_target(platform, target_url);
+                },
+            );
+            *self.share_pending_source.borrow_mut() = Some(src);
+        } else {
+            self.spawn_open_share_target(platform, target_url);
+        }
+    }
+
+    pub(super) fn spawn_open_share_target(&self, platform: SharePlatform, target_url: String) {
+        self.spawn_open_share_target_with(
+            platform,
+            target_url,
+            crate::platform::portal_settings::open_external_target,
+        );
+    }
+
+    pub(super) fn spawn_open_share_target_with<F>(
+        &self,
+        platform: SharePlatform,
+        target_url: String,
+        opener: F,
+    ) where
+        F: FnOnce(&str) -> Result<(), String> + Send + 'static,
+    {
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            if opener(&target_url).is_err() {
+                events.post(MainEvent::ShareOpenFailed {
+                    platform,
+                    target_url,
+                });
+            }
+        });
+    }
+
+    pub(super) fn mark_changelog_seen(&self) {
+        let Some(settings) = self.stores.settings.borrow().snapshot().cloned() else {
+            return;
+        };
+        if settings.show_changelog_badge {
+            self.update_settings_patch(SettingsPatch {
+                last_seen_changelog_version: Some(settings.app_version),
+                ..Default::default()
+            });
+        }
+    }
+
+    pub fn spawn_load_storage_stats(&self) {
+        self.spawn_load_storage_stats_inner(false);
+    }
+
+    pub(super) fn spawn_load_storage_stats_periodic(&self) {
+        self.spawn_load_storage_stats_inner(true);
+    }
+
+    pub(super) fn spawn_load_storage_stats_inner(&self, is_periodic: bool) {
+        let Some(host) = self.lifecycle.active_host() else {
+            return;
+        };
+        let (tagged_only, token) = {
+            let mut store = self.stores.storage.borrow_mut();
+            let tagged_only = store.storage_stats_tagged_only();
+            let Some(token) = store.begin_stats_request(is_periodic) else {
+                return;
+            };
+            (tagged_only, token)
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            events.post(MainEvent::StorageStats {
+                token,
+                result: Box::new(host.get_storage_statistics(tagged_only)),
+            });
+        });
+    }
+
+    pub fn spawn_clear_untagged(&self) {
+        let Some(host) = self.lifecycle.active_host() else {
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            events.post(MainEvent::ClearUntaggedFinished(
+                host.clear_untagged_pastes(),
+            ));
+        });
+    }
+
+    pub fn spawn_migrate_storage(self: &Rc<Self>, target_path: String) {
+        if self.stores.storage.borrow().is_migrating() {
+            return;
+        }
+        let Some(host) = self.lifecycle.active_host() else {
+            return;
+        };
+        self.stores.storage.borrow_mut().set_migrating(true);
+        self.render_sidebar();
+        self.render_content();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            events.post(MainEvent::MigrateFinished(
+                host.migrate_storage_and_shutdown(target_path),
+            ));
+        });
+    }
+
+    pub fn toggle_export_kind(self: &Rc<Self>, kind: PasteKind) {
+        let updated = {
+            let mut storage = self.stores.storage.borrow_mut();
+            let st = storage.export_state_mut();
+            if !st.toggle_kind(kind) {
+                return;
+            }
+            (
+                st.selected_kinds.clone(),
+                st.is_exporting,
+                st.progress,
+                st.can_export(),
+            )
+        };
+        if self.router.borrow().current_route() == MainWindowRoute::ExportData {
+            let (selected_kinds, running, progress, can_export) = updated;
+            let chips_ok = self
+                .active_export_chips
+                .borrow()
+                .as_ref()
+                .is_some_and(|h| h.sync_selected(&selected_kinds));
+            let bar_ok = self
+                .active_transfer_bottom_bar
+                .borrow()
+                .as_ref()
+                .filter(|h| h.mode() == transfer_pages::TransferBottomBarMode::Export)
+                .is_some_and(|h| h.sync(self, running, progress, can_export));
+            if !(chips_ok && bar_ok) {
+                self.render_content();
+            }
+        }
+    }
+
+    pub fn set_export_tagged_only(self: &Rc<Self>, enabled: bool) {
+        let _ = self
+            .stores
+            .storage
+            .borrow_mut()
+            .export_state_mut()
+            .set_tagged_only(enabled);
+    }
+
+    pub fn set_export_size_filter_enabled(self: &Rc<Self>, enabled: bool) {
+        if self
+            .stores
+            .storage
+            .borrow_mut()
+            .export_state_mut()
+            .set_size_filter_enabled(enabled)
+            && self.router.borrow().current_route() == MainWindowRoute::ExportData
+        {
+            self.render_content();
+        }
+    }
+
+    pub fn set_export_max_file_size_mib(&self, value: i64) {
+        let _ = self
+            .stores
+            .storage
+            .borrow_mut()
+            .export_state_mut()
+            .set_max_file_size_mib(value);
+    }
+
+    pub fn start_configured_export(self: &Rc<Self>, export_dir: String) {
+        let Some(request) = self
+            .stores
+            .storage
+            .borrow()
+            .export_state()
+            .build_request(export_dir)
+        else {
+            return;
+        };
+        self.spawn_export_pastes(request);
+    }
+
+    pub fn spawn_export_pastes(self: &Rc<Self>, request: ExportRequest) {
+        let Some(host) = self.lifecycle.active_host() else {
+            return;
+        };
+        let listener = {
+            let mut store = self.stores.storage.borrow_mut();
+            store.export_state_mut().begin_export();
+            store.begin_export_progress_listener(|| {
+                glib::idle_add_once(drain_storage_progress_on_main_thread);
+            })
+        };
+        if self.router.borrow().current_route() == MainWindowRoute::ExportData {
+            self.render_content();
+        }
+
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let res = host.export_pastes(request, Some(listener));
+            events.post(MainEvent::ExportFinished(res));
+        });
+    }
+
+    pub fn select_import_file(self: &Rc<Self>, path: PathBuf) {
+        if self
+            .stores
+            .storage
+            .borrow_mut()
+            .import_state_mut()
+            .select_file(path)
+            && self.router.borrow().current_route() == MainWindowRoute::ImportData
+        {
+            self.render_content();
+        }
+    }
+
+    pub fn clear_selected_import_file(self: &Rc<Self>) {
+        if self
+            .stores
+            .storage
+            .borrow_mut()
+            .import_state_mut()
+            .clear_selected_file()
+            && self.router.borrow().current_route() == MainWindowRoute::ImportData
+        {
+            self.render_content();
+        }
+    }
+
+    pub fn dismiss_import_outcome(self: &Rc<Self>) {
+        if self
+            .stores
+            .storage
+            .borrow_mut()
+            .import_state_mut()
+            .dismiss_outcome()
+            && self.router.borrow().current_route() == MainWindowRoute::ImportData
+        {
+            self.render_content();
+        }
+    }
+
+    pub fn start_selected_import(self: &Rc<Self>) {
+        let Some(host) = self.lifecycle.active_host() else {
+            return;
+        };
+        let (archive_path, file_name, listener) = {
+            let mut store = self.stores.storage.borrow_mut();
+            let Some((archive_path, file_name)) = store.import_state_mut().begin_import() else {
+                return;
+            };
+            let listener = store.begin_import_progress_listener(|| {
+                glib::idle_add_once(drain_storage_progress_on_main_thread);
+            });
+            (archive_path, file_name, listener)
+        };
+        if self.router.borrow().current_route() == MainWindowRoute::ImportData {
+            self.render_content();
+        }
+
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = host.import_pastes(archive_path, Some(listener));
+            events.post(MainEvent::ImportFinished { file_name, result });
+        });
+    }
+
+    pub(super) fn spawn_consume_dropped_files(&self, file_paths: Vec<PathBuf>) {
+        let Some(host) = self.lifecycle.active_host() else {
+            return;
+        };
+        let events = self.events.clone();
+        let ok_title = self.translate("copy_successful");
+        std::thread::spawn(move || {
+            let payload = DroppedPastePayload {
+                file_paths,
+                ..Default::default()
+            };
+            match host.consume_dropped_content(payload) {
+                Ok(_) => events.post(MainEvent::Toast {
+                    title: ok_title,
+                    message: None,
+                    kind: NotificationMessageType::Success,
+                    duration_ms: 2_500,
+                }),
+                Err(err) => events.post(MainEvent::ActionError(err.to_string())),
+            }
+        });
+    }
+
+    pub fn spawn_load_distinct_sources(&self) {
+        let Some(host) = self.lifecycle.active_host() else {
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            if let Ok(sources) = host.distinct_paste_sources() {
+                events.post(MainEvent::SourcesLoaded(sources));
+            }
+        });
+    }
+
+    pub fn spawn_inspect_cli_tool(&self) {
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            events.post(MainEvent::CliStatus(inspect_cli_tool(true)));
+        });
+    }
+
+    pub fn spawn_probe_ocr(&self) {
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            events.post(MainEvent::OcrEnv(crate::platform::ocr::probe_linux_ocr()));
+        });
+    }
+
+    pub fn spawn_install_cli_tool(self: &Rc<Self>) {
+        if self.cli_installing.replace(true) {
+            return;
+        }
+        self.render_content();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            events.post(MainEvent::CliInstallFinished(install_cli_tool()));
+        });
+    }
+
+    pub fn spawn_reload_plugins(self: &Rc<Self>) {
+        {
+            let mut store = self.stores.plugins.borrow_mut();
+            if store.is_reloading() {
+                return;
+            }
+            store.set_reloading(true);
+        }
+        if self.router.borrow().current_route() == MainWindowRoute::Plugins {
+            self.render_content();
+        }
+        let Some(host) = self.lifecycle.active_host() else {
+            self.stores.plugins.borrow_mut().set_reloading(false);
+            if self.router.borrow().current_route() == MainWindowRoute::Plugins {
+                self.render_content();
+            }
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let res = host.reload_plugins().map(|_| ());
+            events.post(MainEvent::PluginsReloadFinished(res));
+        });
+    }
+
+    pub fn spawn_set_plugin_enabled(
+        &self,
+        directory_path: String,
+        enabled: bool,
+        approval: Option<PluginEnableApproval>,
+    ) {
+        let Some(host) = self.lifecycle.active_host() else {
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            if let Err(err) = host.set_plugin_enabled(directory_path, enabled, approval) {
+                events.post(MainEvent::ActionError(err.to_string()));
+            }
+        });
+    }
+
+    pub fn spawn_refresh_all_devices(&self) {
+        let Some(host) = self.lifecycle.active_host() else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let _ = host.refresh_all_devices();
+        });
+    }
+
+    pub fn spawn_refresh_device(self: &Rc<Self>, app_instance_id: String) {
+        if !self
+            .stores
+            .devices
+            .borrow_mut()
+            .start_manual_refresh(app_instance_id.clone())
+        {
+            return;
+        }
+        self.render_content();
+        let started_at_ms = now_epoch_ms();
+        let Some(host) = self.lifecycle.active_host() else {
+            self.finish_device_manual_refresh(&app_instance_id);
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let _ = host.refresh_device(&app_instance_id);
+            events.post(MainEvent::DeviceRefreshFinished {
+                app_instance_id,
+                started_at_ms,
+            });
+        });
+    }
+
+    pub(super) fn finish_device_manual_refresh(self: &Rc<Self>, app_instance_id: &str) {
+        if self
+            .stores
+            .devices
+            .borrow_mut()
+            .finish_manual_refresh(app_instance_id)
+            && matches!(
+                self.router.borrow().current_route(),
+                MainWindowRoute::Devices | MainWindowRoute::DeviceDetail
+            )
+        {
+            self.render_content();
+        }
+    }
+
+    pub fn spawn_add_device_manually(&self, ip: String, port: u16) {
+        let dialog_seq = self.add_device_dialog_seq.get();
+        self.in_flight_add_device_seq.set(Some(dialog_seq));
+        let Some(host) = self.lifecycle.active_host() else {
+            self.events.post(MainEvent::AddDeviceFinished {
+                dialog_seq,
+                ip,
+                port,
+                result: Err(UiError::HostStopped),
+            });
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = host.add_device_manually(&ip, port);
+            events.post(MainEvent::AddDeviceFinished {
+                dialog_seq,
+                ip,
+                port,
+                result,
+            });
+        });
+    }
+
+    pub fn spawn_pairing_v3_start(&self, peer_app_instance_id: String) {
+        let Some(host) = self.lifecycle.active_host() else {
+            self.events.post(MainEvent::PairingStartFinished {
+                peer_app_instance_id,
+                result: Err(UiError::HostStopped),
+            });
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = host.pairing_v3_start(&peer_app_instance_id);
+            events.post(MainEvent::PairingStartFinished {
+                peer_app_instance_id,
+                result,
+            });
+        });
+    }
+
+    pub fn spawn_pairing_v3_submit_pin(
+        &self,
+        peer_app_instance_id: String,
+        session_id: String,
+        pin: String,
+    ) {
+        let Some(host) = self.lifecycle.active_host() else {
+            self.events.post(MainEvent::PairingStepFinished {
+                peer_app_instance_id,
+                session_id,
+                from_submit_pin: true,
+                result: Err(UiError::HostStopped),
+            });
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = host.pairing_v3_submit_pin(&session_id, &pin);
+            events.post(MainEvent::PairingStepFinished {
+                peer_app_instance_id,
+                session_id,
+                from_submit_pin: true,
+                result,
+            });
+        });
+    }
+
+    pub fn spawn_pairing_v3_recover(&self, peer_app_instance_id: String, session_id: String) {
+        let Some(host) = self.lifecycle.active_host() else {
+            self.events.post(MainEvent::PairingStepFinished {
+                peer_app_instance_id,
+                session_id,
+                from_submit_pin: false,
+                result: Err(UiError::HostStopped),
+            });
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = host.pairing_v3_recover(&session_id);
+            events.post(MainEvent::PairingStepFinished {
+                peer_app_instance_id,
+                session_id,
+                from_submit_pin: false,
+                result,
+            });
+        });
+    }
+
+    pub fn spawn_pairing_v3_restart(&self, peer_app_instance_id: String, session_id: String) {
+        let Some(host) = self.lifecycle.active_host() else {
+            self.events.post(MainEvent::PairingStepFinished {
+                peer_app_instance_id,
+                session_id,
+                from_submit_pin: false,
+                result: Err(UiError::HostStopped),
+            });
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = host.pairing_v3_restart(&session_id, &peer_app_instance_id);
+            events.post(MainEvent::PairingStepFinished {
+                peer_app_instance_id,
+                session_id,
+                from_submit_pin: false,
+                result,
+            });
+        });
+    }
+
+    pub fn spawn_update_shortcut(
+        &self,
+        action: ShortcutAction,
+        keys: Vec<ShortcutKeyViewModel>,
+        modal_seq: u64,
+    ) {
+        let Some(host) = self.lifecycle.active_host() else {
+            return;
+        };
+        let codes: Vec<i32> = keys.into_iter().map(|k| k.code).collect();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = host.update_shortcut(action, codes);
+            events.post(MainEvent::ShortcutUpdated {
+                action,
+                modal_seq,
+                result,
+            });
+        });
+    }
+
+    pub fn spawn_load_saved_notifications(self: &Rc<Self>) {
+        self.stores
+            .notifications
+            .borrow_mut()
+            .set_load_failed(false);
+        let Some(host) = self.lifecycle.active_host() else {
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let res = host.load_saved_notifications();
+            events.post(MainEvent::SavedNotificationsLoadResult(res));
+        });
+    }
+
+    pub fn spawn_clear_saved_notifications(self: &Rc<Self>) {
+        {
+            let mut store = self.stores.notifications.borrow_mut();
+            if store.is_clearing() {
+                return;
+            }
+            store.set_clearing(true);
+        }
+        if self.router.borrow().current_route() == MainWindowRoute::NotificationCenter {
+            self.render_content();
+        }
+        let Some(host) = self.lifecycle.active_host() else {
+            self.stores.notifications.borrow_mut().set_clearing(false);
+            if self.router.borrow().current_route() == MainWindowRoute::NotificationCenter {
+                self.render_content();
+            }
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let res = host.clear_saved_notifications();
+            events.post(MainEvent::SavedNotificationsClearResult(res));
+        });
+    }
+
+    pub fn pairing_error_text(&self, err: PairingV3UiError) -> String {
+        let key = match err {
+            PairingV3UiError::PinExpired => "pairing_v3_pin_expired",
+            PairingV3UiError::IncorrectPin => "pairing_v3_incorrect_pin",
+            PairingV3UiError::NetworkFailure => "pairing_v3_network_failure",
+            PairingV3UiError::NotAccepting => "pairing_v3_not_accepting",
+            PairingV3UiError::Rejected => "pairing_v3_rejected",
+            PairingV3UiError::Cancelled => "pairing_v3_cancelled",
+            PairingV3UiError::SessionExpired => "pairing_v3_session_expired",
+            PairingV3UiError::RateLimited => "pairing_v3_rate_limited",
+            PairingV3UiError::CapacityExceeded => "pairing_v3_capacity_exceeded",
+            PairingV3UiError::Unsupported => "pairing_v3_unsupported",
+            PairingV3UiError::IdentityInvalid => "pairing_v3_identity_invalid",
+            PairingV3UiError::Failed => "pairing_v3_failed",
+        };
+        self.translate(key)
+    }
+
+    pub fn pairing_state_text(&self, state: PairingSessionState) -> String {
+        let key = match state {
+            PairingSessionState::IntentReceived | PairingSessionState::PinAvailable => {
+                "pairing_v3_waiting"
+            }
+            PairingSessionState::PakeNegotiating => "pairing_v3_negotiating",
+            PairingSessionState::PeerConfirmed | PairingSessionState::Committing => {
+                "pairing_v3_confirming"
+            }
+            PairingSessionState::Trusted => "pairing_v3_trusted",
+            PairingSessionState::Rejected => "pairing_v3_rejected",
+            PairingSessionState::Cancelled => "pairing_v3_cancelled",
+            PairingSessionState::Expired => "pairing_v3_session_expired",
+            PairingSessionState::Failed => "pairing_v3_failed",
+        };
+        self.translate(key)
+    }
+}

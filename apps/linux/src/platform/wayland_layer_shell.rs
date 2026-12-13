@@ -17,9 +17,9 @@ use gtk4::gdk;
 use gtk4::glib::translate::ToGlibPtr;
 use gtk4::prelude::*;
 
-use crate::bubble_editor_model::BubbleLayerPlacement;
+use crate::controllers::session::DisplayServer;
 use crate::layout_metrics::WindowBounds;
-use crate::session::DisplayServer;
+use crate::stores::bubble_editor_store::BubbleLayerPlacement;
 
 /// Layer-shell z-order layer (`GtkLayerShellLayer`).
 #[repr(C)]

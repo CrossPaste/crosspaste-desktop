@@ -7,9 +7,12 @@
 use std::time::{Duration, Instant};
 
 use crosspaste_ui_core::layout_metrics as core_metrics;
-use crosspaste_ui_core::{PasteCardViewModel, PastePanelButtonSize};
+use crosspaste_ui_core::{PasteCardViewModel, PastePanelButtonSize, UiError};
 
 use crate::layout_metrics::WindowBounds;
+use crate::stores::history_store::{
+    HistoryHost, HistoryStore, LoadMoreAction, TailFetchRequest, TailFetchResult,
+};
 
 /// Exact window titles matching Kotlin `DesktopAppWindowManager.kt`.
 pub const BUTTON_WINDOW_TITLE: &str = core_metrics::PASTE_PANEL_BUTTON_WINDOW_TITLE;
@@ -262,6 +265,144 @@ impl RepeatPressGuard {
     }
 }
 
+/// GTK-free presentation store for the Floating Edge Button and Quick Paste Panel.
+///
+/// Canonical L2 store matching macOS `PastePanelStore.swift` and Windows `PastePanelStore.cs`.
+/// Owns live history pagination (via [`HistoryStore`]), the 500 ms [`RepeatPressGuard`],
+/// settings-driven visibility/size state, and fullscreen suppression flags without depending on
+/// GTK4 widgets.
+pub struct PastePanelStore {
+    history: HistoryStore,
+    repeat_guard: RepeatPressGuard,
+    button_enabled: bool,
+    button_size: PastePanelButtonSize,
+    fullscreen_suppressed: bool,
+    fullscreen_override_revealed: bool,
+    panel_open: bool,
+}
+
+impl Default for PastePanelStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PastePanelStore {
+    pub fn new() -> Self {
+        Self {
+            history: HistoryStore::new(PASTE_PANEL_PAGE_SIZE),
+            repeat_guard: RepeatPressGuard::new(),
+            button_enabled: false,
+            button_size: PastePanelButtonSize::Normal,
+            fullscreen_suppressed: false,
+            fullscreen_override_revealed: false,
+            panel_open: false,
+        }
+    }
+
+    pub fn attach<W>(&mut self, host: &dyn HistoryHost, schedule_wakeup: W) -> Result<(), UiError>
+    where
+        W: Fn() + Send + Sync + 'static,
+    {
+        self.history.attach(host, schedule_wakeup)
+    }
+
+    pub fn reset_for_window_open(&mut self) {
+        self.history.reset_for_window_open();
+    }
+
+    pub fn detach(&mut self) {
+        self.history.detach();
+    }
+
+    pub fn drain_mailbox(&mut self) -> bool {
+        self.history.drain_mailbox()
+    }
+
+    pub fn take_tail_fetch_request(&mut self) -> Option<TailFetchRequest> {
+        self.history.take_tail_fetch_request()
+    }
+
+    pub fn request_load_more(&mut self) -> LoadMoreAction {
+        self.history.request_load_more()
+    }
+
+    pub fn apply_tail_fetch(
+        &mut self,
+        request_id: u64,
+        result: Result<TailFetchResult, UiError>,
+        generation: u64,
+    ) -> bool {
+        self.history
+            .apply_tail_fetch(request_id, result, generation)
+    }
+
+    pub fn items(&self) -> &[PasteCardViewModel] {
+        self.history.items()
+    }
+
+    pub fn has_more(&self) -> bool {
+        self.history.has_more()
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.history.is_loading()
+    }
+
+    pub fn allow_paste(&mut self, paste_id: i64, now: Instant) -> bool {
+        self.repeat_guard.allow(paste_id, now)
+    }
+
+    pub fn reset_repeat_guard(&mut self) {
+        self.repeat_guard.reset();
+    }
+
+    pub fn button_enabled(&self) -> bool {
+        self.button_enabled
+    }
+
+    pub fn set_button_enabled(&mut self, enabled: bool) {
+        self.button_enabled = enabled;
+    }
+
+    pub fn button_size(&self) -> PastePanelButtonSize {
+        self.button_size
+    }
+
+    pub fn set_button_size(&mut self, size: PastePanelButtonSize) {
+        self.button_size = size;
+    }
+
+    pub fn fullscreen_suppressed(&self) -> bool {
+        self.fullscreen_suppressed
+    }
+
+    pub fn set_fullscreen_suppressed(&mut self, suppressed: bool) {
+        self.fullscreen_suppressed = suppressed;
+    }
+
+    pub fn fullscreen_override_revealed(&self) -> bool {
+        self.fullscreen_override_revealed
+    }
+
+    pub fn set_fullscreen_override_revealed(&mut self, revealed: bool) {
+        self.fullscreen_override_revealed = revealed;
+    }
+
+    pub fn panel_open(&self) -> bool {
+        self.panel_open
+    }
+
+    pub fn set_panel_open(&mut self, open: bool) {
+        self.panel_open = open;
+    }
+
+    /// Returns whether the floating edge button should currently be visible on screen.
+    pub fn should_show_button(&self) -> bool {
+        self.button_enabled && (!self.fullscreen_suppressed || self.fullscreen_override_revealed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crosspaste_ui_core::PasteKind;
@@ -462,5 +603,25 @@ mod tests {
             },
             &displays
         ));
+    }
+
+    #[test]
+    fn paste_panel_store_tracks_button_visibility_and_repeat_guard() {
+        let mut store = PastePanelStore::new();
+        assert!(!store.should_show_button());
+
+        store.set_button_enabled(true);
+        assert!(store.should_show_button());
+
+        store.set_fullscreen_suppressed(true);
+        assert!(!store.should_show_button());
+
+        store.set_fullscreen_override_revealed(true);
+        assert!(store.should_show_button());
+
+        let t0 = Instant::now();
+        assert!(store.allow_paste(42, t0));
+        assert!(!store.allow_paste(42, t0 + Duration::from_millis(100)));
+        assert!(store.allow_paste(42, t0 + Duration::from_millis(REPEAT_PRESS_GUARD_MS)));
     }
 }

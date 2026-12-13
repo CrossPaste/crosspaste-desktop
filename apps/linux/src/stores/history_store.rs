@@ -5,15 +5,17 @@
 //! `MAX_HISTORY_LIMIT`) while delegating querying and live updates to `crosspaste-ui-core`
 //! through [`LatestValueMailbox`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crosspaste_ui_core::{
     AppHost, DEFAULT_HISTORY_LIMIT, HistoryCursor, HistoryListener, HistoryQuery, HistorySnapshot,
-    MAX_HISTORY_LIMIT, PasteCardViewModel, PasteKind, SubscriptionHandle, UiError,
+    MAX_HISTORY_LIMIT, PasteCardViewModel, PasteKind, SubscriptionHandle, SyncProgressListener,
+    SyncProgressSnapshot, UiError,
 };
 
 use crate::mailbox::LatestValueMailbox;
+use crate::stores::CancelableSubscription;
 
 /// Abstract subscription handle so [`HistoryStore`] can be unit-tested without a real runtime.
 pub trait HistorySubscription: Send + Sync {
@@ -54,6 +56,43 @@ impl HistoryHost for AppHost {
 
     fn query_history_page(&self, query: HistoryQuery) -> Result<HistorySnapshot, UiError> {
         AppHost::query_history_page(self, query)
+    }
+}
+
+/// Abstract sync-progress host implemented by [`AppHost`].
+pub trait SyncProgressHost: Send + Sync {
+    fn subscribe_sync_progress(
+        &self,
+        listener: Arc<dyn SyncProgressListener>,
+    ) -> Result<Box<dyn CancelableSubscription>, UiError>;
+}
+
+impl SyncProgressHost for AppHost {
+    fn subscribe_sync_progress(
+        &self,
+        listener: Arc<dyn SyncProgressListener>,
+    ) -> Result<Box<dyn CancelableSubscription>, UiError> {
+        AppHost::subscribe_sync_progress(self, listener)
+            .map(|handle| Box::new(handle) as Box<dyn CancelableSubscription>)
+    }
+}
+
+struct MailboxSyncProgressListener<W>
+where
+    W: Fn() + Send + Sync + 'static,
+{
+    mailbox: Arc<LatestValueMailbox<SyncProgressSnapshot>>,
+    schedule_wakeup: W,
+}
+
+impl<W> SyncProgressListener for MailboxSyncProgressListener<W>
+where
+    W: Fn() + Send + Sync + 'static,
+{
+    fn on_snapshot(&self, snapshot: SyncProgressSnapshot) {
+        if self.mailbox.push(snapshot) {
+            (self.schedule_wakeup)();
+        }
     }
 }
 
@@ -229,6 +268,9 @@ pub struct HistoryStore {
     error_message: Option<String>,
     subscription: Option<Box<dyn HistorySubscription>>,
     mailbox: Option<Arc<LatestValueMailbox<HistorySnapshot>>>,
+    sync_progress: HashMap<i64, f32>,
+    sync_progress_sub: Option<Box<dyn CancelableSubscription>>,
+    sync_progress_mailbox: Option<Arc<LatestValueMailbox<SyncProgressSnapshot>>>,
 }
 
 impl Default for HistoryStore {
@@ -277,6 +319,9 @@ impl HistoryStore {
             error_message: None,
             subscription: None,
             mailbox: None,
+            sync_progress: HashMap::new(),
+            sync_progress_sub: None,
+            sync_progress_mailbox: None,
         }
     }
 
@@ -500,6 +545,58 @@ impl HistoryStore {
             return false;
         };
         self.apply_snapshot(snapshot)
+    }
+
+    /// Attaches an app-scoped coalesced sync-progress subscription for card progress overlays.
+    pub fn attach_sync_progress<W>(
+        &mut self,
+        host: &dyn SyncProgressHost,
+        schedule_wakeup: W,
+    ) -> Result<(), UiError>
+    where
+        W: Fn() + Send + Sync + 'static,
+    {
+        self.detach_sync_progress();
+        let mailbox = LatestValueMailbox::new();
+        let listener: Arc<dyn SyncProgressListener> = Arc::new(MailboxSyncProgressListener {
+            mailbox: mailbox.clone(),
+            schedule_wakeup,
+        });
+        let sub = host.subscribe_sync_progress(listener)?;
+        self.sync_progress_mailbox = Some(mailbox);
+        self.sync_progress_sub = Some(sub);
+        Ok(())
+    }
+
+    /// Cancels the active sync-progress subscription and closes its mailbox immediately.
+    pub fn detach_sync_progress(&mut self) {
+        if let Some(mailbox) = self.sync_progress_mailbox.take() {
+            mailbox.close();
+        }
+        if let Some(sub) = self.sync_progress_sub.take() {
+            sub.cancel();
+        }
+    }
+
+    /// Drains the latest coalesced sync-progress snapshot, updating the per-paste progress map.
+    /// Returns `true` if a snapshot arrived.
+    pub fn drain_sync_progress_mailbox(&mut self) -> bool {
+        let Some(snapshot) = self
+            .sync_progress_mailbox
+            .as_ref()
+            .and_then(|m| m.take_latest())
+        else {
+            return false;
+        };
+        self.sync_progress.clear();
+        for item in snapshot.items {
+            self.sync_progress.insert(item.paste_id, item.progress);
+        }
+        true
+    }
+
+    pub fn sync_progress_map(&self) -> &HashMap<i64, f32> {
+        &self.sync_progress
     }
 
     /// Updates the committed search text (from `search-changed`) and submits a new
@@ -916,6 +1013,13 @@ impl HistoryStore {
                 .unwrap_or(0);
             self.selected_ids.push(self.items[idx].id);
         }
+    }
+}
+
+impl Drop for HistoryStore {
+    fn drop(&mut self) {
+        self.detach();
+        self.detach_sync_progress();
     }
 }
 
@@ -2086,5 +2190,90 @@ mod tests {
 
         assert_eq!(store.selected_id(), Some(99));
         assert_eq!(store.items()[idx_before].id, 99);
+    }
+
+    #[test]
+    fn sync_progress_coalesces_and_survives_window_history_detach() {
+        use crosspaste_ui_core::PasteSyncProgressItem;
+
+        struct FakeCancelSub(Arc<AtomicBool>);
+        impl CancelableSubscription for FakeCancelSub {
+            fn cancel(&self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct FakeSyncHost {
+            listener: Mutex<Option<Arc<dyn SyncProgressListener>>>,
+            cancelled: Arc<AtomicBool>,
+        }
+
+        impl SyncProgressHost for FakeSyncHost {
+            fn subscribe_sync_progress(
+                &self,
+                listener: Arc<dyn SyncProgressListener>,
+            ) -> Result<Box<dyn CancelableSubscription>, UiError> {
+                *self.listener.lock().unwrap() = Some(listener);
+                Ok(Box::new(FakeCancelSub(self.cancelled.clone())))
+            }
+        }
+
+        let sync_host = FakeSyncHost {
+            listener: Mutex::new(None),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let w = wakeups.clone();
+
+        let mut store = HistoryStore::new(20);
+        store
+            .attach_sync_progress(&sync_host, move || {
+                w.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+
+        let emit = |revision: u64, items: Vec<PasteSyncProgressItem>| {
+            sync_host
+                .listener
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .on_snapshot(SyncProgressSnapshot { revision, items });
+        };
+
+        emit(
+            1,
+            vec![PasteSyncProgressItem {
+                paste_id: 7,
+                progress: 0.25,
+            }],
+        );
+        emit(
+            2,
+            vec![PasteSyncProgressItem {
+                paste_id: 7,
+                progress: 0.85,
+            }],
+        );
+        assert_eq!(wakeups.load(Ordering::SeqCst), 1);
+
+        // Detaching window-scoped history must NOT cancel app-scoped sync_progress.
+        store.detach();
+        assert!(!sync_host.cancelled.load(Ordering::SeqCst));
+
+        assert!(store.drain_sync_progress_mailbox());
+        assert_eq!(store.sync_progress_map().get(&7).copied(), Some(0.85));
+
+        emit(
+            3,
+            vec![PasteSyncProgressItem {
+                paste_id: 7,
+                progress: 1.0,
+            }],
+        );
+        store.detach_sync_progress();
+        assert!(sync_host.cancelled.load(Ordering::SeqCst));
+        assert!(!store.drain_sync_progress_mailbox());
     }
 }

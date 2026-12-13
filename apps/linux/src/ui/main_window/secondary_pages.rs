@@ -15,8 +15,9 @@ use gtk4::pango;
 use gtk4::prelude::*;
 
 use crate::color::format_css_u32;
+use crate::controllers::launch::format_trigger_command;
+use crate::controllers::session::DisplayServer;
 use crate::icons::CrossPasteIcon;
-use crate::launch::format_trigger_command;
 use crate::main_window_model::{
     ChangelogInlineSegment, ChangelogLineKind, CliToolPresentation, CrossPasteWebUrl,
     MainWindowRoute, McpExtensionConfig, ProxySettingsHelper, SHORTCUT_PASTE_ACTIONS,
@@ -25,7 +26,7 @@ use crate::main_window_model::{
     move_ocr_language, parse_changelog_inline, parse_changelog_line, remove_ocr_language,
     select_changelog_entries,
 };
-use crate::session::DisplayServer;
+use crate::platform::wayland_shortcuts::WaylandShortcutBackend;
 use crate::ui::animated_logo::build_animated_crosspaste_logo;
 use crate::ui::icons::icon_image;
 use crate::ui::main_window::transfer_pages::build_inline_alert_card;
@@ -36,8 +37,7 @@ use crate::ui::main_window::widgets::{
     setting_section_card, wrap_centered_modal_card,
 };
 use crate::ui::main_window::{ActiveAppModal, MainWindowController};
-use crate::ui::paste_card::sanitize_for_gtk_label;
-use crate::wayland_shortcuts::WaylandShortcutBackend;
+use crate::ui::search::paste_card::sanitize_for_gtk_label;
 
 // ============================================================================
 // Shortcuts Page (`ShortcutKeysContentView.kt` / macOS `ShortcutKeysView`
@@ -47,10 +47,10 @@ use crate::wayland_shortcuts::WaylandShortcutBackend;
 pub fn build_shortcuts_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
-    let snapshot = ctrl.shortcuts.borrow().clone();
-    let conflicts = ctrl.hotkey_conflicts.borrow().clone();
+    let snapshot = ctrl.stores.shortcuts.borrow().snapshot().clone();
+    let conflicts = ctrl.stores.shortcuts.borrow().hotkey_conflicts().clone();
     let is_wayland = ctrl.display_server == DisplayServer::Wayland;
-    let wayland_state = ctrl.wayland_shortcuts.borrow().clone();
+    let wayland_state = ctrl.stores.shortcuts.borrow().wayland_shortcuts().clone();
     let editable_in_app =
         !is_wayland || wayland_state.backend == WaylandShortcutBackend::KdeKGlobalAccel;
     let unassigned = ctrl.translate("unassigned");
@@ -574,7 +574,7 @@ fn build_proxy_labeled_entry(
 pub fn build_extension_overview_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
-    let settings = ctrl.settings.borrow().clone();
+    let settings = ctrl.stores.settings.borrow().snapshot().cloned();
 
     // Collapsible Proxy section card (`ProxySection.kt` / macOS `ProxySectionCard` / Windows `BuildProxySectionCard`)
     if let Some(s) = settings {
@@ -879,12 +879,12 @@ pub fn build_mcp_settings_page(
 ) -> (gtk4::Widget, Option<ActiveMcpPageHandle>) {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
-    let Some(settings) = ctrl.settings.borrow().clone() else {
+    let Some(settings) = ctrl.stores.settings.borrow().snapshot().cloned() else {
         return (root.upcast(), None);
     };
     let port = McpExtensionConfig::resolve_port(settings.mcp_server_port);
     let current_port = Rc::new(std::cell::Cell::new(port));
-    let updating = ctrl.mcp_updating.get();
+    let updating = ctrl.stores.settings.borrow().is_mcp_updating();
 
     // Card 1: MCP server toggle + Server port counter (1024..65535)
     let (port_counter, port_handle) = {
@@ -1013,7 +1013,7 @@ pub fn build_mcp_settings_page(
 // ============================================================================
 
 pub fn build_ocr_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
-    use crate::ocr::{KNOWN_OCR_LANGUAGES, split_ocr_languages};
+    use crate::platform::ocr::{KNOWN_OCR_LANGUAGES, split_ocr_languages};
 
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
@@ -1484,8 +1484,8 @@ fn build_cli_shell_row(
 pub fn build_plugins_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
-    let snapshot = ctrl.plugins.borrow().clone();
-    let is_reloading = ctrl.plugins_reloading.get();
+    let snapshot = ctrl.stores.plugins.borrow().snapshot().cloned();
+    let is_reloading = ctrl.stores.plugins.borrow().is_reloading();
 
     let dir_path = snapshot
         .as_ref()
@@ -1805,12 +1805,19 @@ pub fn build_notification_center_page(
 ) -> (gtk4::Widget, Option<ActiveNotificationCenterHandle>) {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let palette = ctrl.palette.get();
-    let snap = ctrl.saved_notifications.borrow().clone();
+    let (snap, loaded, load_failed, clear_failed, is_clearing) = {
+        let store = ctrl.stores.notifications.borrow();
+        let snap = store.saved_notifications().cloned();
+        let loaded = store.is_loaded() || snap.as_ref().is_some_and(|s| s.loaded);
+        (
+            snap,
+            loaded,
+            store.has_load_failed(),
+            store.has_clear_failed(),
+            store.is_clearing(),
+        )
+    };
     let entries = snap.as_ref().map(|s| s.entries.clone()).unwrap_or_default();
-    let loaded = ctrl.notifications_loaded.get() || snap.as_ref().is_some_and(|s| s.loaded);
-    let load_failed = ctrl.notifications_load_failed.get();
-    let clear_failed = ctrl.notifications_clear_failed.get();
-    let is_clearing = ctrl.notifications_clearing.get();
     let has_entries = !entries.is_empty();
 
     let clear_btn = gtk4::Button::with_label(&ctrl.translate("notification_center_clear_all"));
@@ -2019,7 +2026,7 @@ pub fn build_changelog_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 16);
     root.set_margin_bottom(8);
 
-    if let Some(eval) = ctrl.latest_update.borrow().clone()
+    if let Some(eval) = ctrl.stores.update_check.borrow().latest_update().cloned()
         && eval.has_update
     {
         let banner = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
@@ -2050,11 +2057,14 @@ pub fn build_changelog_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
         .lifecycle
         .active_host()
         .map(|h| h.load_changelog_entries())
-        .unwrap_or_else(|| crosspaste_ui_core::load_changelog_entries(&ctrl.locale_code.borrow()));
+        .unwrap_or_else(|| {
+            crosspaste_ui_core::load_changelog_entries(ctrl.stores.locale.borrow().locale_code())
+        });
     let current_ver = ctrl
+        .stores
         .settings
         .borrow()
-        .as_ref()
+        .snapshot()
         .map(|s| s.app_version.clone())
         .unwrap_or_default();
 
@@ -2211,7 +2221,7 @@ pub fn build_about_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     // `PolicyType::Automatic` ScrolledWindow fallback for clamped short screens.
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     let palette = ctrl.palette.get();
-    let settings = ctrl.settings.borrow().clone();
+    let settings = ctrl.stores.settings.borrow().snapshot().cloned();
     let debug_mode = settings.as_ref().is_some_and(|s| s.enable_debug_mode);
     let version = settings
         .as_ref()
@@ -2233,9 +2243,10 @@ pub fn build_about_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
         let c = ctrl.clone();
         Rc::new(move || {
             let next_debug = !c
+                .stores
                 .settings
                 .borrow()
-                .as_ref()
+                .snapshot()
                 .is_some_and(|s| s.enable_debug_mode);
             c.update_settings_patch(SettingsPatch {
                 enable_debug_mode: Some(next_debug),
@@ -2265,7 +2276,7 @@ pub fn build_about_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     social_row.set_halign(gtk4::Align::Center);
     social_row.set_margin_top(10);
 
-    let web_url = CrossPasteWebUrl::web_url(&ctrl.locale_code.borrow(), "");
+    let web_url = CrossPasteWebUrl::web_url(ctrl.stores.locale.borrow().locale_code(), "");
     let official_website_label = ctrl.translate("official_website");
     let socials = [
         (
@@ -2314,7 +2325,7 @@ pub fn build_about_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let open_web = ctrl.callbacks.on_open_external.clone();
     let web_url_c = web_url;
     let open_tut = ctrl.callbacks.on_open_external.clone();
-    let tut_url = CrossPasteWebUrl::tutorial_url(&ctrl.locale_code.borrow());
+    let tut_url = CrossPasteWebUrl::tutorial_url(ctrl.stores.locale.borrow().locale_code());
     let c_cl = ctrl.clone();
     let res_rows = vec![
         about_nav_row(
@@ -2436,7 +2447,7 @@ pub fn build_share_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     root.set_margin_bottom(16);
 
     let palette = ctrl.palette.get();
-    let locale = ctrl.locale_code.borrow().clone();
+    let locale = ctrl.stores.locale.borrow().locale_code().to_owned();
     let download_url = CrossPasteWebUrl::download_url(&locale);
     let share_title = ctrl.translate("share_title");
     let share_content = ctrl.translate("share_content");

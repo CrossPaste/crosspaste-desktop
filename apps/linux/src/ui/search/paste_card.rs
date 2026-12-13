@@ -35,8 +35,8 @@ use crate::layout_metrics::{MAX_SIDE_ICON_WIDTH_RATIO, SearchWindowMetrics, past
 use crate::source_icon_cropper::side_card_display_size;
 use crate::ui::icons::icon_image;
 use crate::ui::media_cache::{CachedCardImage, CachedSourceIcon, FileCardMeta};
+use crate::ui::search::top_bar::{apply_inline_css, kind_to_icon, replace_inline_css};
 use crate::ui::theme_css::bottom_gradient_css;
-use crate::ui::top_bar::{apply_inline_css, kind_to_icon, replace_inline_css};
 
 pub type TranslateArgFn = Rc<dyn Fn(&str, &str, &str) -> String>;
 
@@ -1223,7 +1223,7 @@ pub(super) fn show_paste_context_menu(
 
         // 1b. Contributed actions (Kotlin `DesktopPasteComponentModule`: OCR then Plugins)
         if kind == PasteKind::Image
-            && crate::ocr::can_extract_text_from_image_path(primary_file_path)
+            && crate::platform::ocr::can_extract_text_from_image_path(primary_file_path)
         {
             let on_extract = callbacks.on_extract_text.clone();
             add_action(

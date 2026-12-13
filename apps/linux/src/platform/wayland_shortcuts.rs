@@ -25,11 +25,11 @@ use zbus::MatchRule;
 use zbus::message::Type as MessageType;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
-use crate::wayland_portal::{
+use crate::platform::wayland_portal::{
     PORTAL_BUS_NAME, PORTAL_OBJECT_PATH, PORTAL_SESSION_IFACE, PortalError, PortalHandles,
     extract_string_result, portal_request, register_portal_app_id,
 };
-use crate::x11_hotkeys::{GlobalHotkeyTrigger, HotkeySuppression};
+use crate::platform::x11_hotkeys::{GlobalHotkeyTrigger, HotkeySuppression};
 
 pub const GLOBAL_SHORTCUTS_IFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
 

@@ -32,7 +32,7 @@ use crate::main_window_model::{
 use crate::ui::icons::icon_image;
 use crate::ui::main_window::widgets::{apply_inline_css, platform_icon};
 use crate::ui::main_window::{MainWindowController, now_epoch_ms};
-use crate::ui::paste_card::sanitize_for_gtk_label;
+use crate::ui::search::paste_card::sanitize_for_gtk_label;
 
 const RELEASES_URL: &str = "https://github.com/CrossPaste/crosspaste-desktop/releases";
 const QR_DISPLAY_SIZE: i32 = 240;
@@ -175,7 +175,7 @@ pub fn build_devices_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     list.set_vexpand(false);
     list.set_valign(gtk4::Align::Start);
 
-    let devices_opt = ctrl.devices.borrow().clone();
+    let devices_opt = ctrl.stores.devices.borrow().snapshot().cloned();
     let Some(snapshot) = devices_opt else {
         list.append(&build_searching_nearby_card(ctrl));
         return list.upcast();
@@ -211,7 +211,7 @@ pub fn build_devices_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     }
 
     // Offline paired devices (when expanded)
-    if ctrl.show_offline_devices.get() {
+    if ctrl.stores.devices.borrow().show_offline_devices() {
         for dev in &snapshot.offline_devices {
             let c = ctrl.clone();
             let id = dev.app_instance_id.clone();
@@ -429,7 +429,7 @@ fn device_section_header(
 }
 
 fn build_offline_devices_toggle(ctrl: &Rc<MainWindowController>, count: usize) -> gtk4::Box {
-    let expanded = ctrl.show_offline_devices.get();
+    let expanded = ctrl.stores.devices.borrow().show_offline_devices();
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     row.set_valign(gtk4::Align::Center);
 
@@ -441,8 +441,11 @@ fn build_offline_devices_toggle(ctrl: &Rc<MainWindowController>, count: usize) -
     {
         let c = ctrl.clone();
         sw.connect_state_set(move |_, state| {
-            if c.show_offline_devices.get() != state {
-                c.show_offline_devices.set(state);
+            if c.stores.devices.borrow().show_offline_devices() != state {
+                c.stores
+                    .devices
+                    .borrow_mut()
+                    .set_show_offline_devices(state);
                 c.render_content();
             }
             glib::Propagation::Proceed
@@ -1164,7 +1167,7 @@ fn build_not_found_nearby_card(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
     {
         let c = ctrl.clone();
         dl_btn.connect_clicked(move |_| {
-            let url = CrossPasteWebUrl::download_url(&c.locale_code.borrow());
+            let url = CrossPasteWebUrl::download_url(c.stores.locale.borrow().locale_code());
             (c.callbacks.on_open_external)(&url);
         });
     }
@@ -1463,11 +1466,11 @@ impl ActivePairingCodeView {
 pub fn refresh_pairing_code_countdown(ctrl: &MainWindowController) -> bool {
     let view = ctrl.active_pairing_code_view.borrow().clone();
     if let Some(view) = view {
-        let snapshot = ctrl.devices.borrow();
-        if view.sync_from_snapshot(ctrl, snapshot.as_ref(), now_epoch_ms()) {
+        let store = ctrl.stores.devices.borrow();
+        if view.sync_from_snapshot(ctrl, store.snapshot(), now_epoch_ms()) {
             return true;
         }
-        drop(snapshot);
+        drop(store);
         ctrl.active_pairing_code_view.borrow_mut().take();
     }
     false
@@ -1542,7 +1545,7 @@ fn populate_qr_box(qr_box: &gtk4::Box, payload: Option<&str>) {
 }
 
 pub fn build_pairing_code_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
-    let snapshot = ctrl.devices.borrow().clone();
+    let snapshot = ctrl.stores.devices.borrow().snapshot().cloned();
     let now_ms = now_epoch_ms();
 
     let outer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -1641,7 +1644,7 @@ pub fn build_pairing_code_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
     inner.append(&qr_expiry_label);
 
     // 7. Inline transparent `allow_remote_show_pairing_code` switch row
-    if let Some(settings) = ctrl.settings.borrow().clone() {
+    if let Some(settings) = ctrl.stores.settings.borrow().snapshot().cloned() {
         let toggle_row_inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
         toggle_row_inner.set_hexpand(true);
         toggle_row_inner.set_valign(gtk4::Align::Center);
@@ -1765,8 +1768,8 @@ pub struct ActivePairingV3Modal {
 
 impl ActivePairingV3Modal {
     fn current_session(&self, ctrl: &MainWindowController) -> Option<PairingSessionViewModel> {
-        let snap = ctrl.devices.borrow();
-        let s = snap.as_ref()?;
+        let store = ctrl.stores.devices.borrow();
+        let s = store.snapshot()?;
         PairingTokenCardLogic::latest_initiator_session(
             &s.pairing_sessions,
             &self.peer_app_instance_id,
@@ -1915,7 +1918,7 @@ impl ActivePairingV3Modal {
             return;
         }
         if cancel_active
-            && let Some(snap) = ctrl.devices.borrow().as_ref()
+            && let Some(snap) = ctrl.stores.devices.borrow().snapshot()
             && let Some(active) = PairingTokenCardLogic::latest_active_initiator_session(
                 &snap.pairing_sessions,
                 &self.peer_app_instance_id,
@@ -2719,9 +2722,10 @@ pub fn build_pairing_v3_trust_modal(
         labels_vec.try_into().expect("exact 6 digit labels");
 
     let initial_gen = ctrl
+        .stores
         .devices
         .borrow()
-        .as_ref()
+        .snapshot()
         .and_then(|s| {
             PairingTokenCardLogic::latest_initiator_session(
                 &s.pairing_sessions,

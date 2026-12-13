@@ -125,11 +125,11 @@ pub fn build_search_window_css(
     let scrollbar_hover = format_css_u32(palette.scheme.on_surface);
     let scrollbar_strip_idle = format_css_u32(with_alpha(
         palette.scheme.on_surface,
-        crate::ui::horizontal_scrollbar::IDLE_THUMB_ALPHA as f32,
+        crate::ui::search::horizontal_scrollbar::IDLE_THUMB_ALPHA as f32,
     ));
     let scrollbar_strip_active = format_css_u32(with_alpha(
         palette.scheme.on_surface,
-        crate::ui::horizontal_scrollbar::ACTIVE_THUMB_ALPHA as f32,
+        crate::ui::search::horizontal_scrollbar::ACTIVE_THUMB_ALPHA as f32,
     ));
     let card_shadow = if palette.is_dark {
         "rgba(0, 0, 0, 0.45)"

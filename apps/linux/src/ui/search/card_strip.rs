@@ -18,13 +18,13 @@ use crate::card_helpers::{
 };
 use crate::icons::CrossPasteIcon;
 use crate::layout_metrics::SearchWindowMetrics;
-use crate::ui::horizontal_scrollbar::{
+use crate::ui::icons::icon_image;
+use crate::ui::media_cache::{CachedCardImage, CachedSourceIcon, FileCardMeta, MediaCache};
+use crate::ui::search::horizontal_scrollbar::{
     HorizontalStripScrollbar, HorizontalWheelScrollTranslator, SmoothHorizontalWheelAnimator,
     VERTICAL_WHEEL_SCROLL_STEP_PX, WheelScrollAction, classify_scroll_event_detail,
 };
-use crate::ui::icons::icon_image;
-use crate::ui::media_cache::{CachedCardImage, CachedSourceIcon, FileCardMeta, MediaCache};
-use crate::ui::paste_card::{
+use crate::ui::search::paste_card::{
     CardCallbacks, RenderedCardHandle, build_card_drag_preview_paintable,
     build_drag_content_provider, show_paste_context_menu,
 };
@@ -1307,10 +1307,10 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
     use crate::layout_metrics::{
         TAG_ADD_CHIP_MIN_WIDTH, TAG_CHIP_HEIGHT, default_tag_color_for_next_sort_order,
     };
-    use crate::ui::horizontal_scrollbar::HorizontalScrollbarMetrics;
-    use crate::ui::paste_card::{CardCallbacks, CardRenderContext, build_paste_card};
+    use crate::ui::search::horizontal_scrollbar::HorizontalScrollbarMetrics;
+    use crate::ui::search::paste_card::{CardCallbacks, CardRenderContext, build_paste_card};
+    use crate::ui::search::top_bar::{SearchTopBar, TopBarCallbacks};
     use crate::ui::theme_css::build_search_window_css;
-    use crate::ui::top_bar::{SearchTopBar, TopBarCallbacks};
     use crosspaste_ui_core::PasteTagViewModel;
 
     let palette = theme_palette(false);
@@ -1786,7 +1786,7 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
 
     // 3b. Inject real X11 vertical (button 5) and horizontal (button 7) wheel events directly
     //     onto the bottom 10px scrollbar strip to ensure neither scroll axis is swallowed.
-    if let Some(win_bounds) = crate::x11_window::query_x11_window_bounds(
+    if let Some(win_bounds) = crate::platform::x11_window::query_x11_window_bounds(
         "CrossPaste Search Layout Test",
         std::process::id(),
     ) && let Ok((conn, screen_num)) = x11rb::connect(None)
@@ -1899,7 +1899,7 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
     //     never amplified by discrete wheel step (~472 px).
     if gtk4::minor_version() >= 8 {
         assert!(
-            crate::ui::horizontal_scrollbar::has_runtime_scroll_unit_symbol(),
+            crate::ui::search::horizontal_scrollbar::has_runtime_scroll_unit_symbol(),
             "GTK 4.8+ must resolve gdk_scroll_event_get_unit via RTLD_DEFAULT"
         );
     }

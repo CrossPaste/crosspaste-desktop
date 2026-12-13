@@ -13,7 +13,7 @@ use crate::color::{ArgbColor, format_css_u32};
 use crate::icons::CrossPasteIcon;
 use crate::main_window_model::{counter_parse_value, counter_stepped_value};
 use crate::ui::icons::icon_image;
-use crate::ui::paste_card::sanitize_for_gtk_label;
+use crate::ui::search::paste_card::sanitize_for_gtk_label;
 
 /// Standard divider inset aligning with row text after a normal `36 px` icon badge (`16 + 36 + 14 = 66`, rounded to `64`).
 pub const DIVIDER_INSET_NORMAL: i32 = 64;

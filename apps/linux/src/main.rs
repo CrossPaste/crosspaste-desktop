@@ -2,8 +2,8 @@ use std::process::ExitCode;
 
 use tracing_subscriber::EnvFilter;
 
-use crosspaste_linux::launch::LaunchOptions;
-use crosspaste_linux::session::SessionCapabilities;
+use crosspaste_linux::controllers::launch::LaunchOptions;
+use crosspaste_linux::controllers::session::SessionCapabilities;
 
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().collect();

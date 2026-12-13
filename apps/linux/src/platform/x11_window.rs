@@ -18,7 +18,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::layout_metrics::WindowBounds;
-use crate::paste_panel_model::{StackedWindow, is_fullscreen_on_top};
+use crate::stores::paste_panel_store::{StackedWindow, is_fullscreen_on_top};
 
 /// Default timeout when waiting for an X11 window manager to honor `_NET_ACTIVE_WINDOW`
 /// (matches Kotlin `X11Api.ACTIVATION_TIMEOUT`).

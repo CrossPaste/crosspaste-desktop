@@ -24,7 +24,7 @@ use crate::ui::main_window::widgets::{
     section_header, setting_counter_control, setting_list_item, setting_list_item_with_options,
     setting_section_card, setting_switch_item,
 };
-use crate::ui::paste_card::sanitize_for_gtk_label;
+use crate::ui::search::paste_card::sanitize_for_gtk_label;
 
 /// Identifies whether a mounted bottom action bar belongs to Export or Import.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +136,7 @@ pub fn build_export_page(
     ActiveExportChipsHandle,
 ) {
     let palette = ctrl.palette.get();
-    let state = ctrl.export_state.borrow().clone();
+    let state = ctrl.stores.storage.borrow().export_state().clone();
     let is_exporting = state.is_exporting;
 
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
@@ -238,7 +238,7 @@ pub fn build_export_page(
         {
             let c = ctrl.clone();
             Rc::new(move || {
-                if !c.export_state.borrow().can_export() {
+                if !c.stores.storage.borrow().export_state().can_export() {
                     return;
                 }
                 let c2 = c.clone();
@@ -302,7 +302,7 @@ fn build_export_type_chip(
 pub fn build_import_page(
     ctrl: &Rc<MainWindowController>,
 ) -> (gtk4::Widget, gtk4::Widget, TransferBottomBarHandle) {
-    let state = ctrl.import_state.borrow().clone();
+    let state = ctrl.stores.storage.borrow().import_state().clone();
     let is_importing = state.is_importing;
 
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 16);
@@ -352,7 +352,7 @@ pub fn build_import_page(
 }
 
 fn open_import_file_picker(ctrl: &Rc<MainWindowController>) {
-    if ctrl.import_state.borrow().is_importing {
+    if ctrl.stores.storage.borrow().import_state().is_importing {
         return;
     }
     let c = ctrl.clone();

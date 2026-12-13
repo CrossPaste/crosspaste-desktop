@@ -13,7 +13,7 @@ use futures_util::StreamExt;
 use tracing::{debug, info, warn};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
-use crate::wayland_portal::{PortalError, portal_request, register_portal_app_id};
+use crate::platform::wayland_portal::{PortalError, portal_request, register_portal_app_id};
 
 const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";

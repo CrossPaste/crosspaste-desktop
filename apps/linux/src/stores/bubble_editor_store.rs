@@ -3,6 +3,7 @@
 //! `TextEditHistory.kt`).
 
 use crosspaste_ui_core::layout_metrics as core_metrics;
+use crosspaste_ui_core::{PasteEditOutcome, PasteEditSession, UiError};
 
 use crate::color::ArgbColor;
 use crate::layout_metrics::WindowBounds;
@@ -293,6 +294,142 @@ pub enum RichTextFormatToggle {
     Strikethrough,
 }
 
+/// Classification of a completed Bubble Editor save attempt after stale-dialog filtering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BubbleSaveCompletion {
+    /// Result belonged to a previously closed or superseded editor session and was ignored.
+    Stale,
+    /// Save persisted cleanly; caller may close the editor and show success feedback.
+    Updated,
+    /// Optimistic-concurrency conflict (`PasteEditOutcome::Conflict`).
+    Conflict,
+    /// Item is no longer editable (`PasteEditOutcome::NotEditable`).
+    NotEditable,
+    /// Content failed validation (`PasteEditOutcome::InvalidContent`).
+    InvalidContent(String),
+    /// Host or transport error.
+    Error(String),
+}
+
+/// GTK-free presentation store coordinating the Bubble Editor (`CrossPaste Editor`) edit session
+/// lifecycle, monotonic dialog IDs, in-flight save locking, and stale-completion rejection.
+///
+/// Canonical L2 store matching macOS `BubbleEditorStore.swift` and Windows `BubbleEditorStore.cs`.
+#[derive(Debug, Default)]
+pub struct BubbleEditorStore {
+    next_dialog_id: u64,
+    active_dialog_id: Option<u64>,
+    active_paste_id: Option<i64>,
+    session: Option<PasteEditSession>,
+    is_saving: bool,
+}
+
+impl BubbleEditorStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Allocates a new monotonic dialog/session ID (shared with detail dialogs that reuse the
+    /// same edit-save callback pipeline).
+    pub fn allocate_dialog_id(&mut self) -> u64 {
+        self.next_dialog_id = self.next_dialog_id.wrapping_add(1);
+        self.next_dialog_id
+    }
+
+    /// Starts a new active Bubble Editor session for `session`, returning its assigned `dialog_id`.
+    pub fn open_session(&mut self, session: PasteEditSession) -> u64 {
+        let dialog_id = self.allocate_dialog_id();
+        self.active_dialog_id = Some(dialog_id);
+        self.active_paste_id = Some(session.paste_id);
+        self.session = Some(session);
+        self.is_saving = false;
+        dialog_id
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.active_dialog_id.is_some()
+    }
+
+    pub fn active_dialog_id(&self) -> Option<u64> {
+        self.active_dialog_id
+    }
+
+    pub fn active_paste_id(&self) -> Option<i64> {
+        self.active_paste_id
+    }
+
+    pub fn session(&self) -> Option<&PasteEditSession> {
+        self.session.as_ref()
+    }
+
+    pub fn is_saving(&self) -> bool {
+        self.is_saving
+    }
+
+    /// Marks a save in flight if `dialog_id` matches the active session and no save is running.
+    /// Returns `true` if the save is permitted to proceed.
+    pub fn begin_save(&mut self, dialog_id: u64) -> bool {
+        if self.active_dialog_id != Some(dialog_id) || self.is_saving {
+            return false;
+        }
+        self.is_saving = true;
+        true
+    }
+
+    /// Completes a save attempt for `dialog_id`.
+    ///
+    /// If `dialog_id` matches the active Bubble Editor session, resets `is_saving` and returns
+    /// the classified [`BubbleSaveCompletion`]. For non-bubble dialogs (e.g. detail dialog saves
+    /// using an allocated `dialog_id`), `classify_edit_outcome` can be used directly or this
+    /// method returns `Stale` when a different bubble session is active.
+    pub fn complete_save(
+        &mut self,
+        dialog_id: u64,
+        result: Result<PasteEditOutcome, UiError>,
+    ) -> BubbleSaveCompletion {
+        if self.active_dialog_id != Some(dialog_id) {
+            return BubbleSaveCompletion::Stale;
+        }
+        self.is_saving = false;
+        let completion = Self::classify_outcome(result);
+        if completion == BubbleSaveCompletion::Updated {
+            self.close();
+        }
+        completion
+    }
+
+    /// Classifies an edit persistence result independent of active Bubble Editor session ownership.
+    pub fn classify_outcome(result: Result<PasteEditOutcome, UiError>) -> BubbleSaveCompletion {
+        match result {
+            Ok(PasteEditOutcome::Updated) => BubbleSaveCompletion::Updated,
+            Ok(PasteEditOutcome::Conflict) => BubbleSaveCompletion::Conflict,
+            Ok(PasteEditOutcome::NotEditable) => BubbleSaveCompletion::NotEditable,
+            Ok(PasteEditOutcome::InvalidContent { reason }) => {
+                BubbleSaveCompletion::InvalidContent(reason)
+            }
+            Err(err) => BubbleSaveCompletion::Error(err.to_string()),
+        }
+    }
+
+    /// Closes the active session only if `dialog_id` matches.
+    pub fn close_if_matches(&mut self, dialog_id: u64) -> bool {
+        if self.active_dialog_id == Some(dialog_id) {
+            self.close();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ends the active Bubble Editor session and clears transient edit state.
+    pub fn close(&mut self) {
+        self.active_dialog_id = None;
+        self.active_paste_id = None;
+        self.session = None;
+        self.is_saving = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,5 +606,59 @@ mod tests {
         let (eff_bg2, text2) = resolve_html_editor_colors(Some(0), light_bg, light_fg, false);
         assert_eq!(eff_bg2, light_bg);
         assert_eq!(text2, light_fg);
+    }
+
+    #[test]
+    fn bubble_editor_store_guards_sessions_saves_and_stale_completions() {
+        use crosspaste_ui_core::PasteKind;
+
+        let make_session = |paste_id: i64| PasteEditSession {
+            paste_id,
+            kind: PasteKind::Text,
+            original_content_hash: format!("hash-{paste_id}"),
+            text: Some("hello".into()),
+            rich_document: None,
+            html_background_argb: None,
+        };
+
+        let mut store = BubbleEditorStore::new();
+        assert!(!store.is_open());
+
+        let d1 = store.open_session(make_session(10));
+        assert!(store.is_open());
+        assert_eq!(store.active_dialog_id(), Some(d1));
+        assert_eq!(store.active_paste_id(), Some(10));
+
+        // Only one save at a time per active session.
+        assert!(store.begin_save(d1));
+        assert!(!store.begin_save(d1));
+        assert!(!store.begin_save(d1 + 99));
+
+        // Opening a new session supersedes the old one; stale completion from d1 is rejected.
+        let d2 = store.open_session(make_session(20));
+        assert_ne!(d1, d2);
+        assert_eq!(
+            store.complete_save(d1, Ok(PasteEditOutcome::Updated)),
+            BubbleSaveCompletion::Stale
+        );
+        assert!(store.is_open());
+        assert_eq!(store.active_dialog_id(), Some(d2));
+
+        // Conflict keeps session open but clears is_saving.
+        assert!(store.begin_save(d2));
+        assert_eq!(
+            store.complete_save(d2, Ok(PasteEditOutcome::Conflict)),
+            BubbleSaveCompletion::Conflict
+        );
+        assert!(store.is_open());
+        assert!(!store.is_saving());
+
+        // Successful save closes the active session.
+        assert!(store.begin_save(d2));
+        assert_eq!(
+            store.complete_save(d2, Ok(PasteEditOutcome::Updated)),
+            BubbleSaveCompletion::Updated
+        );
+        assert!(!store.is_open());
     }
 }

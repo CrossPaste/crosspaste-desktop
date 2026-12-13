@@ -5,7 +5,7 @@ and SHA-256 `checksum.txt` for CrossPaste Linux release bundles.
 The emitted metadata matches the exact parser contract in:
   - `crates/crosspaste-ui-core/src/update_check.rs` (`parse_metadata_properties`,
     `parse_desktop_version_json`)
-  - `apps/linux/src/update_check.rs`
+  - `apps/linux/src/stores/update_check_store.rs`
 """
 
 from __future__ import annotations

@@ -28,29 +28,31 @@ use gtk4::pango;
 use gtk4::prelude::*;
 
 use crate::color::ArgbColor;
-use crate::history_store::{
-    HistoryStore, LoadMoreAction, TailFetchRequest, TailFetchResult, execute_tail_fetch,
+use crate::controllers::paste_action::{
+    PasteActionController, PasteDispatchResult, PasteExecutionPlan,
 };
+use crate::controllers::session::DisplayServer;
 use crate::icons::CrossPasteIcon;
 use crate::layout_metrics::{MonitorGeometry, WindowBounds};
 use crate::main_window_model::MainWindowRoute;
-use crate::paste_action::{PasteActionController, PasteDispatchResult, PasteExecutionPlan};
-use crate::paste_panel_model::{
+use crate::platform::sound::SoundEffect;
+use crate::platform::wayland_layer_shell;
+use crate::platform::x11_window;
+use crate::stores::history_store::{
+    LoadMoreAction, TailFetchRequest, TailFetchResult, execute_tail_fetch,
+};
+use crate::stores::paste_panel_store::{
     BRAND_GRADIENT_BOTTOM_RGB, BRAND_GRADIENT_MID_RGB, BRAND_GRADIENT_TOP_RGB, BUTTON_DRAG_SLOP_PX,
     BUTTON_GLYPH_FRACTION, BUTTON_IDLE_ALPHA, BUTTON_WINDOW_TITLE, FULLSCREEN_POLL_INTERVAL_MS,
     LINUX_HOVER_HOLD_MS, MENU_GAP, MENU_WINDOW_TITLE, PANEL_HEIGHT, PANEL_ROW_HEIGHT, PANEL_WIDTH,
-    PANEL_WINDOW_TITLE, PASTE_PANEL_LOAD_MORE_THRESHOLD, PASTE_PANEL_PAGE_SIZE,
-    PastePanelButtonMenuEntry, RepeatPressGuard, SCROLLBAR_LINGER_MS, button_size_px,
-    default_button_bounds, format_paste_panel_row_title, is_bounds_on_any_display,
-    menu_position_beside, panel_bounds_beside, resized_button_bounds,
+    PANEL_WINDOW_TITLE, PASTE_PANEL_LOAD_MORE_THRESHOLD, PastePanelButtonMenuEntry,
+    PastePanelStore, SCROLLBAR_LINGER_MS, button_size_px, default_button_bounds,
+    format_paste_panel_row_title, is_bounds_on_any_display, menu_position_beside,
+    panel_bounds_beside, resized_button_bounds,
 };
-use crate::session::DisplayServer;
-use crate::sound::SoundEffect;
 use crate::ui::icons::icon_image;
-use crate::ui::paste_card::sanitize_for_gtk_label;
-use crate::ui::top_bar::apply_inline_css;
-use crate::wayland_layer_shell;
-use crate::x11_window;
+use crate::ui::search::paste_card::sanitize_for_gtk_label;
+use crate::ui::search::top_bar::apply_inline_css;
 
 enum PanelAsyncEvent {
     TailFetched {
@@ -132,12 +134,7 @@ pub struct PastePanelController {
     callbacks: PastePanelCallbacks,
     paste_controller: Arc<PasteActionController>,
 
-    // Settings-driven visibility & sizing
-    button_enabled: Cell<bool>,
-    button_size: Cell<PastePanelButtonSize>,
-    fullscreen_suppressed: Cell<bool>,
-    fullscreen_override_revealed: Cell<bool>,
-    panel_open: Cell<bool>,
+    // View theme & text direction
     palette: Cell<ThemePalette>,
     rtl: Cell<bool>,
 
@@ -158,11 +155,10 @@ pub struct PastePanelController {
 
     menu_window: RefCell<Option<gtk4::Window>>,
 
-    // Live history & pagination state backed by the shared `HistoryStore`
-    store: RefCell<HistoryStore>,
+    // L2 GTK-free presentation store (live history, repeat guard, visibility & fullscreen state)
+    store: RefCell<PastePanelStore>,
     queue: Arc<PanelEventQueue>,
     highlighted_id: Cell<Option<i64>>,
-    repeat_guard: RefCell<RepeatPressGuard>,
     source_icon_cache: RefCell<HashMap<String, Option<gdk::Texture>>>,
 
     // Fullscreen suppression polling timer (X11 `_NET_WM_STATE_FULLSCREEN` + Wayland toplevel/IPC, 500 ms)
@@ -184,11 +180,6 @@ impl PastePanelController {
             display_server,
             callbacks,
             paste_controller,
-            button_enabled: Cell::new(false),
-            button_size: Cell::new(PastePanelButtonSize::Normal),
-            fullscreen_suppressed: Cell::new(false),
-            fullscreen_override_revealed: Cell::new(false),
-            panel_open: Cell::new(false),
             palette: Cell::new(palette),
             rtl: Cell::new(false),
             button_window: RefCell::new(None),
@@ -204,10 +195,9 @@ impl PastePanelController {
             panel_toast_stack: RefCell::new(None),
             scrollbar_linger_source: RefCell::new(None),
             menu_window: RefCell::new(None),
-            store: RefCell::new(HistoryStore::new(PASTE_PANEL_PAGE_SIZE)),
+            store: RefCell::new(PastePanelStore::new()),
             queue: PanelEventQueue::new(),
             highlighted_id: Cell::new(None),
-            repeat_guard: RefCell::new(RepeatPressGuard::new()),
             source_icon_cache: RefCell::new(HashMap::new()),
             fullscreen_poll_source: RefCell::new(None),
             fullscreen_check_in_flight: Arc::new(AtomicBool::new(false)),
@@ -235,13 +225,21 @@ impl PastePanelController {
 
     /// Synchronizes floating button visibility and size with `SettingsSnapshot`.
     pub fn apply_settings(self: &Rc<Self>, show_button: bool, size: PastePanelButtonSize) {
-        let size_changed = self.button_size.replace(size) != size;
-        let enabled_changed = self.button_enabled.replace(show_button) != show_button;
+        let (size_changed, enabled_changed) = {
+            let mut store = self.store.borrow_mut();
+            let size_changed = store.button_size() != size;
+            let enabled_changed = store.button_enabled() != show_button;
+            store.set_button_size(size);
+            store.set_button_enabled(show_button);
+            if !show_button {
+                store.set_fullscreen_suppressed(false);
+                store.set_fullscreen_override_revealed(false);
+            }
+            (size_changed, enabled_changed)
+        };
 
         if !show_button {
             self.stop_fullscreen_polling();
-            self.fullscreen_suppressed.set(false);
-            self.fullscreen_override_revealed.set(false);
             self.hide_menu();
             self.hide_panel();
             if let Some(btn) = self.button_window.borrow().as_ref() {
@@ -265,11 +263,19 @@ impl PastePanelController {
     /// display, temporarily reveals it above the fullscreen app and returns `true` (matches Kotlin
     /// `DesktopShortKeysAction.switchPastePanelButton` → `revealPastePanelButton()`).
     pub fn reveal_if_fullscreen_suppressed(&self) -> bool {
-        if self.button_enabled.get()
-            && self.fullscreen_suppressed.get()
-            && !self.fullscreen_override_revealed.get()
-        {
-            self.fullscreen_override_revealed.set(true);
+        let revealed = {
+            let mut store = self.store.borrow_mut();
+            if store.button_enabled()
+                && store.fullscreen_suppressed()
+                && !store.fullscreen_override_revealed()
+            {
+                store.set_fullscreen_override_revealed(true);
+                true
+            } else {
+                false
+            }
+        };
+        if revealed {
             self.sync_button_visibility();
             return true;
         }
@@ -278,7 +284,7 @@ impl PastePanelController {
 
     /// Toggles the Quick Paste Panel open/closed (used by button click).
     pub fn toggle_panel(self: &Rc<Self>) {
-        if self.panel_open.get() {
+        if self.store.borrow().panel_open() {
             self.hide_panel();
         } else {
             self.show_panel();
@@ -288,7 +294,7 @@ impl PastePanelController {
     /// Updates theme colors and re-renders visible rows.
     pub fn update_theme(self: &Rc<Self>, palette: ThemePalette) {
         self.palette.set(palette);
-        if self.panel_open.get() {
+        if self.store.borrow().panel_open() {
             self.render_panel_rows();
         }
     }
@@ -312,7 +318,7 @@ impl PastePanelController {
         if let Some(btn) = self.button_window.borrow().as_ref() {
             btn.set_tooltip_text(Some(&(self.callbacks.translate)("paste_panel")));
         }
-        if self.panel_open.get() {
+        if self.store.borrow().panel_open() {
             self.render_panel_rows();
         }
     }
@@ -332,8 +338,11 @@ impl PastePanelController {
 
     /// Cancels timers, detaches subscriptions, and destroys all floating windows on shutdown.
     pub fn shutdown(&self) {
-        self.button_enabled.set(false);
-        self.panel_open.set(false);
+        {
+            let mut store = self.store.borrow_mut();
+            store.set_button_enabled(false);
+            store.set_panel_open(false);
+        }
         self.stop_fullscreen_polling();
         if let Some(src) = self.hover_reset_source.borrow_mut().take() {
             src.remove();
@@ -366,7 +375,7 @@ impl PastePanelController {
         if self.button_window.borrow().is_some() {
             return;
         }
-        let size = button_size_px(self.button_size.get());
+        let size = button_size_px(self.store.borrow().button_size());
         let bounds = self.resolve_button_bounds(size);
 
         let win = gtk4::Window::builder()
@@ -460,9 +469,9 @@ impl PastePanelController {
                         None
                     };
                     start_ptr.set(ptr);
-                    start_bounds.set(Some(
-                        ctrl_b.resolve_button_bounds(button_size_px(ctrl_b.button_size.get())),
-                    ));
+                    start_bounds.set(Some(ctrl_b.resolve_button_bounds(button_size_px(
+                        ctrl_b.store.borrow().button_size(),
+                    ))));
                 });
             }
 
@@ -512,7 +521,7 @@ impl PastePanelController {
                         };
                         ctrl_u.button_bounds.set(Some(next));
                         ctrl_u.apply_button_x11_bounds(next);
-                        if ctrl_u.panel_open.get() {
+                        if ctrl_u.store.borrow().panel_open() {
                             ctrl_u.reposition_panel();
                         }
                     } else if dragging.get()
@@ -523,8 +532,9 @@ impl PastePanelController {
                         let delta_x = dx.round() as i32;
                         let delta_y = dy.round() as i32;
                         if delta_x != 0 || delta_y != 0 {
-                            let cur = ctrl_u
-                                .resolve_button_bounds(button_size_px(ctrl_u.button_size.get()));
+                            let cur = ctrl_u.resolve_button_bounds(button_size_px(
+                                ctrl_u.store.borrow().button_size(),
+                            ));
                             let (usable, monitor) = ctrl_u.monitor_for_bounds(cur);
                             let (left, top) = wayland_layer_shell::clamp_top_left_margins(
                                 WindowBounds {
@@ -548,7 +558,7 @@ impl PastePanelController {
                                 left,
                                 top,
                             );
-                            if ctrl_u.panel_open.get() {
+                            if ctrl_u.store.borrow().panel_open() {
                                 ctrl_u.reposition_panel();
                             }
                         }
@@ -587,7 +597,8 @@ impl PastePanelController {
         {
             let ctrl = self.clone();
             win.connect_map(move |_| {
-                let b = ctrl.resolve_button_bounds(button_size_px(ctrl.button_size.get()));
+                let b =
+                    ctrl.resolve_button_bounds(button_size_px(ctrl.store.borrow().button_size()));
                 ctrl.apply_button_x11_bounds(b);
             });
         }
@@ -596,7 +607,7 @@ impl PastePanelController {
         {
             let ctrl = self.clone();
             win.connect_close_request(move |w| {
-                if ctrl.button_enabled.get() {
+                if ctrl.store.borrow().button_enabled() {
                     w.set_visible(false);
                     ctrl.hide_panel();
                     ctrl.hide_menu();
@@ -635,7 +646,7 @@ impl PastePanelController {
             glyph.set_pixel_size(glyph_px);
         }
         self.apply_button_x11_bounds(next);
-        if self.panel_open.get() {
+        if self.store.borrow().panel_open() {
             self.reposition_panel();
         }
     }
@@ -668,7 +679,7 @@ impl PastePanelController {
 
     fn update_button_opacity(&self) {
         if let Some(win) = self.button_window.borrow().as_ref() {
-            let alpha = if self.button_hovered.get() || self.panel_open.get() {
+            let alpha = if self.button_hovered.get() || self.store.borrow().panel_open() {
                 1.0
             } else {
                 BUTTON_IDLE_ALPHA
@@ -678,13 +689,15 @@ impl PastePanelController {
     }
 
     fn sync_button_visibility(&self) {
-        let should_show = self.button_enabled.get()
-            && (!self.fullscreen_suppressed.get() || self.fullscreen_override_revealed.get());
+        let (should_show, button_size) = {
+            let store = self.store.borrow();
+            (store.should_show_button(), store.button_size())
+        };
         let win = self.button_window.borrow().clone();
         if let Some(win) = win {
             if should_show {
                 if !win.is_visible() {
-                    let b = self.resolve_button_bounds(button_size_px(self.button_size.get()));
+                    let b = self.resolve_button_bounds(button_size_px(button_size));
                     self.show_non_activating_window(&win, BUTTON_WINDOW_TITLE, b);
                 }
             } else {
@@ -748,11 +761,18 @@ impl PastePanelController {
     // ========================================================================
 
     fn apply_fullscreen_state(&self, suppressed: bool) {
-        if !suppressed {
-            self.fullscreen_override_revealed.set(false);
-        }
-        if self.fullscreen_suppressed.replace(suppressed) != suppressed {
-            if suppressed && !self.fullscreen_override_revealed.get() {
+        let (changed, should_hide_overlays) = {
+            let mut store = self.store.borrow_mut();
+            if !suppressed {
+                store.set_fullscreen_override_revealed(false);
+            }
+            let changed = store.fullscreen_suppressed() != suppressed;
+            store.set_fullscreen_suppressed(suppressed);
+            let hide = changed && suppressed && !store.fullscreen_override_revealed();
+            (changed, hide)
+        };
+        if changed {
+            if should_hide_overlays {
                 self.hide_menu();
                 self.hide_panel();
             }
@@ -780,13 +800,13 @@ impl PastePanelController {
                 let Some(ctrl) = weak.upgrade() else {
                     return glib::ControlFlow::Break;
                 };
-                if !ctrl.button_enabled.get() {
+                if !ctrl.store.borrow().button_enabled() {
                     ctrl.fullscreen_poll_source.borrow_mut().take();
                     return glib::ControlFlow::Break;
                 }
                 match ctrl.display_server {
                     DisplayServer::X11 => {
-                        let size = button_size_px(ctrl.button_size.get());
+                        let size = button_size_px(ctrl.store.borrow().button_size());
                         let logical = ctrl.resolve_button_bounds(size);
                         let phys = logical.scaled(ctrl.scale_factor_for_bounds(logical));
                         let suppressed =
@@ -854,7 +874,7 @@ impl PastePanelController {
 
     fn show_menu(self: &Rc<Self>) {
         self.hide_menu();
-        let size = button_size_px(self.button_size.get());
+        let size = button_size_px(self.store.borrow().button_size());
         let anchor = self.resolve_button_bounds(size);
         let (usable, monitor) = self.monitor_for_bounds(anchor);
         let (init_x, init_y) = menu_position_beside(anchor, 190, 210, usable, MENU_GAP);
@@ -1053,7 +1073,8 @@ impl PastePanelController {
             .build();
         win.add_css_class("cp-paste-panel-window");
         win.set_size_request(PANEL_WIDTH, PANEL_HEIGHT);
-        let btn_bounds = self.resolve_button_bounds(button_size_px(self.button_size.get()));
+        let btn_bounds =
+            self.resolve_button_bounds(button_size_px(self.store.borrow().button_size()));
         let (usable, monitor) = self.monitor_for_bounds(btn_bounds);
         let init_panel = panel_bounds_beside(btn_bounds, usable);
         let (panel_left, panel_top) =
@@ -1168,13 +1189,16 @@ impl PastePanelController {
 
     fn show_panel(self: &Rc<Self>) {
         self.ensure_panel_window();
-        self.panel_open.set(true);
+        {
+            let mut store = self.store.borrow_mut();
+            store.set_panel_open(true);
+            store.reset_repeat_guard();
+        }
         self.highlighted_id.set(None);
-        self.repeat_guard.borrow_mut().reset();
         self.update_button_opacity();
         self.attach_history();
 
-        let size = button_size_px(self.button_size.get());
+        let size = button_size_px(self.store.borrow().button_size());
         let btn_bounds = self.resolve_button_bounds(size);
         let usable = self.usable_screen_for_bounds(btn_bounds);
         let panel_bounds = panel_bounds_beside(btn_bounds, usable);
@@ -1189,14 +1213,20 @@ impl PastePanelController {
     /// Hides the Quick Paste Panel (and button context menu) if open; returns `true` if anything
     /// was closed. Used by the global `HideWindow` shortcut.
     pub fn hide_panel_if_open(&self) -> bool {
-        let was_open = self.panel_open.get();
+        let was_open = self.store.borrow().panel_open();
         self.hide_menu();
         self.hide_panel();
         was_open
     }
 
     fn hide_panel(&self) {
-        if !self.panel_open.replace(false) {
+        let was_open = {
+            let mut store = self.store.borrow_mut();
+            let was = store.panel_open();
+            store.set_panel_open(false);
+            was
+        };
+        if !was_open {
             return;
         }
         self.detach_history();
@@ -1207,7 +1237,7 @@ impl PastePanelController {
     }
 
     fn reposition_panel(&self) {
-        let size = button_size_px(self.button_size.get());
+        let size = button_size_px(self.store.borrow().button_size());
         let btn_bounds = self.resolve_button_bounds(size);
         let (usable, monitor) = self.monitor_for_bounds(btn_bounds);
         let logical = panel_bounds_beside(btn_bounds, usable);
@@ -1255,7 +1285,7 @@ impl PastePanelController {
         };
         self.store.borrow_mut().reset_for_window_open();
         let _ = self.store.borrow_mut().attach(host.as_ref(), || {
-            glib::MainContext::default().invoke(drain_paste_panel_history_on_main_thread);
+            glib::idle_add_once(drain_paste_panel_history_on_main_thread);
         });
     }
 
@@ -1275,7 +1305,7 @@ impl PastePanelController {
         {
             self.spawn_tail_fetch(host, req);
         }
-        if changed && self.panel_open.get() {
+        if changed && self.store.borrow().panel_open() {
             self.render_panel_rows();
         }
     }
@@ -1329,7 +1359,7 @@ impl PastePanelController {
                     {
                         self.spawn_tail_fetch(host, req);
                     }
-                    if changed && self.panel_open.get() {
+                    if changed && self.store.borrow().panel_open() {
                         self.render_panel_rows();
                     }
                 }
@@ -1362,12 +1392,12 @@ impl PastePanelController {
                     }
                 },
                 PanelAsyncEvent::FullscreenChecked(FullscreenState::Active) => {
-                    if self.button_enabled.get() {
+                    if self.store.borrow().button_enabled() {
                         self.apply_fullscreen_state(true);
                     }
                 }
                 PanelAsyncEvent::FullscreenChecked(FullscreenState::Inactive) => {
-                    if self.button_enabled.get() {
+                    if self.store.borrow().button_enabled() {
                         self.apply_fullscreen_state(false);
                     }
                 }
@@ -1480,9 +1510,9 @@ impl PastePanelController {
 
     fn on_row_clicked(self: &Rc<Self>, paste_id: i64) {
         if !self
-            .repeat_guard
+            .store
             .borrow_mut()
-            .allow(paste_id, Instant::now())
+            .allow_paste(paste_id, Instant::now())
         {
             return;
         }
@@ -1617,8 +1647,16 @@ impl PastePanelController {
         let bounds_changed = self.ensure_button_bounds_on_display();
         if bounds_changed || self.display_server == DisplayServer::Wayland {
             self.hide_menu();
-            if self.button_enabled.get() && !self.fullscreen_suppressed.get() {
-                let size = button_size_px(self.button_size.get());
+            let (show_btn, btn_size, panel_open) = {
+                let store = self.store.borrow();
+                (
+                    store.button_enabled() && !store.fullscreen_suppressed(),
+                    store.button_size(),
+                    store.panel_open(),
+                )
+            };
+            if show_btn {
+                let size = button_size_px(btn_size);
                 let bounds = self.resolve_button_bounds(size);
                 if bounds_changed {
                     self.apply_button_x11_bounds(bounds);
@@ -1627,7 +1665,7 @@ impl PastePanelController {
                     self.apply_layer_top_left_bounds(win, bounds);
                 }
             }
-            if self.panel_open.get() {
+            if panel_open {
                 self.reposition_panel();
             }
         }
@@ -1646,7 +1684,7 @@ impl PastePanelController {
                 height: m.height,
             })
             .collect();
-        let size = button_size_px(self.button_size.get());
+        let size = button_size_px(self.store.borrow().button_size());
         if let Some(cur) = self.button_bounds.get()
             && is_bounds_on_any_display(cur, &displays)
         {

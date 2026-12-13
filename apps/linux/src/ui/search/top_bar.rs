@@ -19,11 +19,11 @@ use crate::layout_metrics::{
     default_tag_color_for_next_sort_order, paste_kind_i18n_key,
 };
 use crate::search_keys::FocusZone;
-use crate::ui::horizontal_scrollbar::{
+use crate::ui::icons::icon_image;
+use crate::ui::search::horizontal_scrollbar::{
     HorizontalWheelScrollTranslator, SmoothHorizontalWheelAnimator, WheelScrollAction,
     classify_scroll_event_detail,
 };
-use crate::ui::icons::icon_image;
 
 /// Callbacks dispatched from the top bar to the Search Window controller.
 #[derive(Clone)]
