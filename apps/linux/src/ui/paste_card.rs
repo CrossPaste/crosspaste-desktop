@@ -3,26 +3,31 @@
 //! and `DesktopPasteMenuService.kt` context menu.
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
 use crosspaste_ui_core::{
     ConnectedDeviceViewModel, PasteCardViewModel, PasteDetailViewModel, PasteKind,
-    PasteTagViewModel, PluginItemViewModel, ThemePalette, parse_html_to_rich_text,
+    PasteTagViewModel, PluginItemViewModel, RichTextDocument, ThemePalette,
+    parse_html_to_rich_text,
 };
 use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
+use gtk4::graphene;
+use gtk4::gsk;
 use gtk4::pango;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 
 use crate::card_helpers::{
-    SmartImageDisplayStrategy, TitleEditDecision, compose_file_subtitle, decide_title_edit,
-    format_count_badge, format_file_bytes, image_format_label, middle_ellipsis_url,
-    parse_rtf_to_rich_text, url_char_budget,
+    TitleEditDecision, compose_file_subtitle, decide_title_edit, format_count_badge,
+    format_file_bytes, image_format_label, middle_ellipsis_url, parse_rtf_to_rich_text,
+    url_char_budget,
 };
 use crate::color::ArgbColor;
 use crate::icons::CrossPasteIcon;
@@ -31,7 +36,7 @@ use crate::source_icon_cropper::side_card_display_size;
 use crate::ui::icons::icon_image;
 use crate::ui::media_cache::{CachedCardImage, CachedSourceIcon, FileCardMeta};
 use crate::ui::theme_css::bottom_gradient_css;
-use crate::ui::top_bar::{apply_inline_css, kind_to_icon};
+use crate::ui::top_bar::{apply_inline_css, kind_to_icon, replace_inline_css};
 
 pub type TranslateArgFn = Rc<dyn Fn(&str, &str, &str) -> String>;
 
@@ -79,9 +84,25 @@ pub struct CardRenderContext<'a> {
     pub callbacks: &'a CardCallbacks,
 }
 
+/// Slot metadata enabling in-place media updates when background decoding finishes, so the
+/// horizontal card strip never tears down or interrupts active kinetic scrolling.
+enum CardMediaSlot {
+    None,
+    Image {
+        media_holder: gtk4::Box,
+        info_col_holder: gtk4::Box,
+    },
+    Url {
+        preview_slot: gtk4::Box,
+    },
+    File {
+        body_holder: gtk4::Box,
+    },
+}
+
 /// Handle returned for each rendered card so the strip can cheaply toggle selection border,
-/// Top-9 badge visibility, live sync progress, and container-level hit-tested pointer/DnD
-/// interactions without rebuilding the card widget tree.
+/// Top-9 badge visibility, live sync progress, in-place media slots, viewport animation state,
+/// and container-level hit-tested pointer/DnD interactions without rebuilding the card widget tree.
 pub struct RenderedCardHandle {
     pub paste_id: i64,
     pub card: PasteCardViewModel,
@@ -92,6 +113,17 @@ pub struct RenderedCardHandle {
     pub progress_track: Option<gtk4::Box>,
     pub shimmer_bar: Option<gtk4::Box>,
     pub card_size: i32,
+    header_box: Option<gtk4::Box>,
+    header_css_provider: RefCell<Option<gtk4::CssProvider>>,
+    header_fg: Rc<Cell<ArgbColor>>,
+    header_right_slot: Option<gtk4::Box>,
+    pub source_icon_path: Option<String>,
+    pub thumbnail_path: Option<String>,
+    video_thumb_path: RefCell<Option<String>>,
+    media_slot: CardMediaSlot,
+    anim_paintable: RefCell<Option<SmartImagePaintable>>,
+    loading_spinner: RefCell<Option<gtk4::Spinner>>,
+    viewport_active: Cell<bool>,
 }
 
 impl RenderedCardHandle {
@@ -128,12 +160,202 @@ impl RenderedCardHandle {
             }
         }
     }
+
+    /// Starts or pauses per-card animated GIF/WebP timers and loading spinners based on whether
+    /// this card is currently visible inside the Search Window viewport.
+    pub fn set_viewport_active(&self, active: bool) {
+        if self.viewport_active.replace(active) == active {
+            return;
+        }
+        if let Some(paintable) = self.anim_paintable.borrow().as_ref() {
+            paintable.set_animating(active);
+        }
+        if let Some(spinner) = self.loading_spinner.borrow().as_ref() {
+            if active {
+                spinner.start();
+            } else {
+                spinner.stop();
+            }
+        }
+    }
+
+    pub fn matches_video_thumb(&self, path: &str) -> bool {
+        self.video_thumb_path.borrow().as_deref() == Some(path)
+    }
+
+    #[cfg(test)]
+    pub fn is_loading_spinner_spinning(&self) -> bool {
+        self.loading_spinner
+            .borrow()
+            .as_ref()
+            .is_some_and(gtk4::Spinner::is_spinning)
+    }
+
+    /// Patches the card header color and source app icon in-place without rebuilding the card.
+    pub fn update_source_icon(
+        &self,
+        icon: &CachedSourceIcon,
+        metrics: SearchWindowMetrics,
+        palette: ThemePalette,
+    ) {
+        let Some(header) = self.header_box.as_ref() else {
+            return;
+        };
+        let default_bg = ArgbColor::from_u32(palette.header_background_for_kind(self.card.kind));
+        let header_bg = icon.dominant_color.unwrap_or(default_bg);
+        let fg = header_bg.best_text_color();
+        self.header_fg.set(fg);
+
+        let css = format!(
+            "box.cp-card-header {{ background-color: {}; color: {}; padding-left: 16px; }}",
+            header_bg.to_css_rgba(),
+            fg.to_css_rgba()
+        );
+        let next_provider =
+            replace_inline_css(header, self.header_css_provider.borrow().as_ref(), &css);
+        *self.header_css_provider.borrow_mut() = Some(next_provider);
+
+        if let Some(right_slot) = self.header_right_slot.as_ref()
+            && let Some(surface) = icon.surface.as_ref()
+        {
+            clear_box_children(right_slot);
+            let canvas =
+                build_source_icon_canvas(surface.clone(), icon.width, icon.height, metrics);
+            right_slot.append(&canvas);
+        }
+    }
+
+    /// Patches a decoded card image (Image, URL OG image, or File video thumbnail) in-place.
+    pub fn update_card_image(
+        &self,
+        cached: Option<&CachedCardImage>,
+        file_meta: Option<&FileCardMeta>,
+        metrics: SearchWindowMetrics,
+        palette: ThemePalette,
+        callbacks: &CardCallbacks,
+    ) {
+        let active = self.viewport_active.get();
+        match &self.media_slot {
+            CardMediaSlot::Image {
+                media_holder,
+                info_col_holder,
+            } => {
+                if let Some(prev) = self.anim_paintable.borrow_mut().take() {
+                    prev.set_animating(false);
+                }
+                if let Some(spinner) = self.loading_spinner.borrow_mut().take() {
+                    spinner.stop();
+                }
+                clear_box_children(media_holder);
+                match cached {
+                    Some(img) if img.first_texture().is_some() => {
+                        let (picture, paintable) =
+                            build_smart_image_picture(img.clone(), true, active);
+                        media_holder.append(&picture);
+                        *self.anim_paintable.borrow_mut() = Some(paintable);
+                    }
+                    _ => {
+                        media_holder.append(&build_broken_image_fallback());
+                    }
+                }
+                clear_box_children(info_col_holder);
+                if let Some(info_col) = build_image_info_col(&self.card, Some(cached), callbacks) {
+                    info_col_holder.append(&info_col);
+                }
+            }
+            CardMediaSlot::Url { preview_slot } => {
+                if let Some(img) = cached
+                    && img.first_texture().is_some()
+                {
+                    if let Some(prev) = self.anim_paintable.borrow_mut().take() {
+                        prev.set_animating(false);
+                    }
+                    clear_box_children(preview_slot);
+                    let (picture, paintable) =
+                        build_smart_image_picture(img.clone(), false, active);
+                    preview_slot.append(&picture);
+                    *self.anim_paintable.borrow_mut() = Some(paintable);
+                }
+            }
+            CardMediaSlot::File { body_holder } => {
+                if let Some(meta) = file_meta {
+                    self.rebuild_file_body_in_place(
+                        body_holder,
+                        Some(meta),
+                        Some(cached),
+                        metrics,
+                        palette,
+                        callbacks,
+                    );
+                }
+            }
+            CardMediaSlot::None => {}
+        }
+    }
+
+    /// Patches a File card's metadata and optional video thumbnail in-place.
+    pub fn update_file_meta(
+        &self,
+        meta: &FileCardMeta,
+        cached_video_thumb: Option<Option<&CachedCardImage>>,
+        metrics: SearchWindowMetrics,
+        palette: ThemePalette,
+        callbacks: &CardCallbacks,
+    ) {
+        *self.video_thumb_path.borrow_mut() = meta.video_thumb_path.clone();
+        if let CardMediaSlot::File { body_holder } = &self.media_slot {
+            self.rebuild_file_body_in_place(
+                body_holder,
+                Some(meta),
+                cached_video_thumb,
+                metrics,
+                palette,
+                callbacks,
+            );
+        }
+    }
+
+    fn rebuild_file_body_in_place(
+        &self,
+        body_holder: &gtk4::Box,
+        file_meta: Option<&FileCardMeta>,
+        cached_video_thumb: Option<Option<&CachedCardImage>>,
+        metrics: SearchWindowMetrics,
+        palette: ThemePalette,
+        callbacks: &CardCallbacks,
+    ) {
+        if let Some(prev) = self.anim_paintable.borrow_mut().take() {
+            prev.set_animating(false);
+        }
+        clear_box_children(body_holder);
+        let (body, paintable) = build_file_body_parts(
+            &self.card,
+            metrics,
+            palette,
+            file_meta,
+            cached_video_thumb,
+            callbacks,
+            self.viewport_active.get(),
+        );
+        body_holder.append(&body);
+        *self.anim_paintable.borrow_mut() = paintable;
+    }
+}
+
+fn clear_box_children(container: &gtk4::Box) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
 }
 
 /// Builds a 1:1 square GTK4 Paste Card widget for `ctx.card`.
 pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
     let card = ctx.card;
     let metrics = ctx.metrics;
+    // Start newly constructed handles inactive so appended offscreen cards never leave
+    // loading spinners or animated GIF/WebP timers running; HorizontalCardStrip activates
+    // strictly the handles inside the visible viewport window.
+    let initial_active = false;
 
     // Outer frame is strictly `card_size x card_size` (matching macOS `PasteCardRowView` and
     // Windows `PasteCardControl`). The 3px selection stroke is rendered by a non-measured overlay
@@ -174,6 +396,13 @@ pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
     let mut progress_fill = None;
     let mut progress_track = None;
     let mut shimmer_bar = None;
+    let mut header_box = None;
+    let mut header_css_provider = None;
+    let mut header_fg = Rc::new(Cell::new(ArgbColor::WHITE));
+    let mut header_right_slot = None;
+    let mut media_slot = CardMediaSlot::None;
+    let mut anim_paintable = None;
+    let mut loading_spinner = None;
 
     if card.is_loading {
         let (loading_view, track, fill, shimmer) = build_loading_skeleton(ctx);
@@ -192,13 +421,20 @@ pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
         card_col.set_halign(gtk4::Align::Fill);
         card_col.set_valign(gtk4::Align::Fill);
 
-        let header = build_card_header(ctx);
-        card_col.append(&header);
+        let header_parts = build_card_header(ctx);
+        card_col.append(&header_parts.header);
+        header_box = Some(header_parts.header);
+        header_css_provider = Some(header_parts.css_provider);
+        header_fg = header_parts.fg;
+        header_right_slot = Some(header_parts.right_slot);
 
-        let body = build_card_body(ctx);
-        body.set_vexpand(true);
-        body.set_hexpand(true);
-        card_col.append(&body);
+        let body_parts = build_card_body(ctx, initial_active);
+        body_parts.widget.set_vexpand(true);
+        body_parts.widget.set_hexpand(true);
+        card_col.append(&body_parts.widget);
+        media_slot = body_parts.media_slot;
+        anim_paintable = body_parts.anim_paintable;
+        loading_spinner = body_parts.loading_spinner;
 
         overlay.add_overlay(&card_col);
         overlay.set_measure_overlay(&card_col, false);
@@ -249,6 +485,20 @@ pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
         progress_track,
         shimmer_bar,
         card_size: metrics.card_size,
+        header_box,
+        header_css_provider: RefCell::new(header_css_provider),
+        header_fg,
+        header_right_slot,
+        source_icon_path: card.source_icon_path.clone(),
+        thumbnail_path: card.thumbnail_path.clone(),
+        video_thumb_path: RefCell::new(
+            ctx.cached_file_meta
+                .and_then(|m| m.video_thumb_path.clone()),
+        ),
+        media_slot,
+        anim_paintable: RefCell::new(anim_paintable),
+        loading_spinner: RefCell::new(loading_spinner),
+        viewport_active: Cell::new(initial_active),
     }
 }
 
@@ -1233,7 +1483,14 @@ fn build_loading_skeleton(
 // Card Header (SidePasteTitleView.kt + SidePasteTypeIconView.kt)
 // ============================================================================
 
-fn build_card_header(ctx: &CardRenderContext<'_>) -> gtk4::Box {
+struct CardHeaderParts {
+    header: gtk4::Box,
+    css_provider: gtk4::CssProvider,
+    fg: Rc<Cell<ArgbColor>>,
+    right_slot: gtk4::Box,
+}
+
+fn build_card_header(ctx: &CardRenderContext<'_>) -> CardHeaderParts {
     let card = ctx.card;
     let palette = ctx.palette;
     let default_bg = ArgbColor::from_u32(palette.header_background_for_kind(card.kind));
@@ -1242,6 +1499,7 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> gtk4::Box {
         .and_then(|icon| icon.dominant_color)
         .unwrap_or(default_bg);
     let fg = header_bg.best_text_color();
+    let fg_cell = Rc::new(Cell::new(fg));
 
     let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     header.add_css_class("cp-card-header");
@@ -1252,8 +1510,9 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> gtk4::Box {
     header.set_vexpand(false);
     // Clip flush top-right source icons cleanly to the header's top-right corner radius.
     header.set_overflow(gtk4::Overflow::Hidden);
-    apply_inline_css(
+    let css_provider = replace_inline_css(
         &header,
+        None,
         &format!(
             "box.cp-card-header {{ background-color: {}; color: {}; padding-left: 16px; }}",
             header_bg.to_css_rgba(),
@@ -1261,7 +1520,7 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> gtk4::Box {
         ),
     );
 
-    // Left column: inline-editable Title + Relative Time
+    // Left column: lazily-editable Title + Relative Time
     let left_col = gtk4::Box::new(
         gtk4::Orientation::Vertical,
         ctx.metrics.card_title_spacing(),
@@ -1275,9 +1534,8 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> gtk4::Box {
         .unwrap_or_else(|| (ctx.callbacks.translate)(paste_kind_i18n_key(Some(card.kind))));
     let safe_title = sanitize_for_gtk_label(&display_title).into_owned();
 
-    let title_stack = gtk4::Stack::new();
-    title_stack.set_hhomogeneous(false);
-    title_stack.set_vhomogeneous(false);
+    let title_host = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    title_host.set_hexpand(true);
 
     let title_label = gtk4::Label::new(Some(&safe_title));
     title_label.add_css_class("cp-card-header-title");
@@ -1285,116 +1543,114 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> gtk4::Box {
     title_label.set_ellipsize(pango::EllipsizeMode::End);
     title_label.set_max_width_chars(16);
     title_label.set_tooltip_text(Some(&safe_title));
+    title_host.append(&title_label);
 
-    let title_entry = gtk4::Entry::new();
-    title_entry.add_css_class("cp-card-title-entry");
-    title_entry.set_text(&safe_title);
-    apply_inline_css(
-        &title_entry,
-        &format!(
-            "entry.cp-card-title-entry {{ color: {}; }}",
-            fg.to_css_rgba()
-        ),
-    );
-
-    title_stack.add_named(&title_label, Some("view"));
-    title_stack.add_named(&title_entry, Some("edit"));
-    title_stack.set_visible_child_name("view");
-
-    // Click title to enter inline editing (CAS committer pattern; uses WeakRefs to avoid GTK cycles).
-    let committed = Rc::new(Cell::new(false));
+    // Lazily mount `gtk4::Entry` only when the user actually clicks the title to rename it,
+    // avoiding per-card IM context and 3 event controllers during strip rendering/scrolling.
     let original_title = Rc::new(RefCell::new(safe_title));
     {
-        let stack_weak = title_stack.downgrade();
-        let entry_weak = title_entry.downgrade();
-        let orig_ref = original_title.clone();
-        let comm_ref = committed.clone();
+        let host_weak = title_host.downgrade();
+        let label_weak = title_label.downgrade();
+        let orig_ref = original_title;
+        let fg_ref = fg_cell.clone();
+        let on_rename = ctx.callbacks.on_rename_title.clone();
+        let paste_id = card.id;
         let click = gtk4::GestureClick::new();
         click.set_button(1);
         click.connect_released(move |gesture, n_press, _, _| {
-            if n_press == 1
-                && !gesture
+            if n_press != 1
+                || gesture
                     .current_event_state()
                     .contains(gdk::ModifierType::SHIFT_MASK)
             {
-                gesture.set_state(gtk4::EventSequenceState::Claimed);
-                comm_ref.set(false);
-                if let (Some(stack), Some(entry)) = (stack_weak.upgrade(), entry_weak.upgrade()) {
-                    entry.set_text(&orig_ref.borrow());
-                    stack.set_visible_child_name("edit");
-                    entry.grab_focus();
-                    entry.select_region(0, -1);
-                }
+                return;
+            }
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+            let (Some(host), Some(label)) = (host_weak.upgrade(), label_weak.upgrade()) else {
+                return;
+            };
+            if !label.is_visible() {
+                return;
+            }
+
+            let entry = gtk4::Entry::new();
+            entry.add_css_class("cp-card-title-entry");
+            entry.set_hexpand(true);
+            entry.set_text(&orig_ref.borrow());
+            apply_inline_css(
+                &entry,
+                &format!(
+                    "entry.cp-card-title-entry {{ color: {}; }}",
+                    fg_ref.get().to_css_rgba()
+                ),
+            );
+
+            label.set_visible(false);
+            host.append(&entry);
+            entry.grab_focus();
+            entry.select_region(0, -1);
+
+            let committed = Rc::new(Cell::new(false));
+            let finish_edit = {
+                let host_w = host.downgrade();
+                let label_w = label.downgrade();
+                let entry_w = entry.downgrade();
+                let orig = orig_ref.clone();
+                let rename_cb = on_rename.clone();
+                Rc::new(move |cancel: bool| {
+                    if committed.replace(true) {
+                        return;
+                    }
+                    let (Some(host), Some(label), Some(entry)) =
+                        (host_w.upgrade(), label_w.upgrade(), entry_w.upgrade())
+                    else {
+                        return;
+                    };
+                    if !cancel {
+                        let edited = entry.text().to_string();
+                        let prev = orig.borrow().clone();
+                        if let TitleEditDecision::Commit(new_title) =
+                            decide_title_edit(&prev, &edited)
+                        {
+                            label.set_text(&new_title);
+                            label.set_tooltip_text(Some(&new_title));
+                            *orig.borrow_mut() = new_title.clone();
+                            rename_cb(paste_id, new_title);
+                        }
+                    }
+                    host.remove(&entry);
+                    label.set_visible(true);
+                })
+            };
+
+            {
+                let f = finish_edit.clone();
+                entry.connect_activate(move |_| f(false));
+            }
+            {
+                let f = finish_edit.clone();
+                let focus = gtk4::EventControllerFocus::new();
+                focus.connect_leave(move |_| f(false));
+                entry.add_controller(focus);
+            }
+            {
+                let f = finish_edit;
+                let key = gtk4::EventControllerKey::new();
+                key.connect_key_pressed(move |_, k, _, _| {
+                    if k == gdk::Key::Escape {
+                        f(true);
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
+                });
+                entry.add_controller(key);
             }
         });
         title_label.add_controller(click);
     }
 
-    let finish_edit = {
-        let stack_weak = title_stack.downgrade();
-        let label_weak = title_label.downgrade();
-        let entry_weak = title_entry.downgrade();
-        let orig_ref = original_title.clone();
-        let comm_ref = committed.clone();
-        let on_rename = ctx.callbacks.on_rename_title.clone();
-        let paste_id = card.id;
-        Rc::new(move |cancel: bool| {
-            if comm_ref.replace(true) {
-                return;
-            }
-            let (Some(stack), Some(label), Some(entry)) = (
-                stack_weak.upgrade(),
-                label_weak.upgrade(),
-                entry_weak.upgrade(),
-            ) else {
-                return;
-            };
-            if cancel {
-                stack.set_visible_child_name("view");
-                return;
-            }
-            let edited = entry.text().to_string();
-            let prev = orig_ref.borrow().clone();
-            match decide_title_edit(&prev, &edited) {
-                TitleEditDecision::Revert | TitleEditDecision::Unchanged => {
-                    entry.set_text(&prev);
-                }
-                TitleEditDecision::Commit(new_title) => {
-                    label.set_text(&new_title);
-                    label.set_tooltip_text(Some(&new_title));
-                    *orig_ref.borrow_mut() = new_title.clone();
-                    on_rename(paste_id, new_title);
-                }
-            }
-            stack.set_visible_child_name("view");
-        })
-    };
-
-    {
-        let f = finish_edit.clone();
-        title_entry.connect_activate(move |_| f(false));
-    }
-    {
-        let f = finish_edit.clone();
-        let focus = gtk4::EventControllerFocus::new();
-        focus.connect_leave(move |_| f(false));
-        title_entry.add_controller(focus);
-    }
-    {
-        let f = finish_edit;
-        let key = gtk4::EventControllerKey::new();
-        key.connect_key_pressed(move |_, k, _, _| {
-            if k == gdk::Key::Escape {
-                f(true);
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
-            }
-        });
-        title_entry.add_controller(key);
-    }
-
-    left_col.append(&title_stack);
+    left_col.append(&title_host);
 
     if let Some(rel) = ctx.relative_time_text {
         let time_label = gtk4::Label::new(Some(rel));
@@ -1406,14 +1662,19 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> gtk4::Box {
 
     header.append(&left_col);
 
-    // Right: cropped source app icon flush to top-right (Kotlin `SideAppSourceIcon`),
-    // else Kotlin `SideDefaultPasteTypeIcon` (rounded-left badge).
+    // Right slot: cropped source app icon flush to top-right (Kotlin `SideAppSourceIcon`),
+    // else Kotlin `SideDefaultPasteTypeIcon` (rounded-left badge). Wrapped in a stable slot so
+    // late-arriving icons can swap in-place without rebuilding the card.
+    let right_slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    right_slot.set_vexpand(true);
+    right_slot.set_valign(gtk4::Align::Fill);
+    right_slot.set_halign(gtk4::Align::End);
     if let Some(icon) = ctx.cached_source_icon
         && let Some(surface) = icon.surface.as_ref()
     {
         let canvas =
             build_source_icon_canvas(surface.clone(), icon.width, icon.height, ctx.metrics);
-        header.append(&canvas);
+        right_slot.append(&canvas);
     } else {
         let pair = palette.type_icon_for_kind(card.kind);
         let icon_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -1432,10 +1693,16 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> gtk4::Box {
         let glyph = icon_image(kind_to_icon(Some(card.kind)), glyph_px);
         glyph.set_valign(gtk4::Align::Center);
         icon_box.append(&glyph);
-        header.append(&icon_box);
+        right_slot.append(&icon_box);
     }
+    header.append(&right_slot);
 
-    header
+    CardHeaderParts {
+        header,
+        css_provider,
+        fg: fg_cell,
+        right_slot,
+    }
 }
 
 fn source_icon_slot_dimensions(
@@ -1513,14 +1780,32 @@ fn build_source_icon_canvas(
 // Card Body Dispatcher (All 7 Paste Types)
 // ============================================================================
 
-fn build_card_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
+struct CardBodyParts {
+    widget: gtk4::Widget,
+    media_slot: CardMediaSlot,
+    anim_paintable: Option<SmartImagePaintable>,
+    loading_spinner: Option<gtk4::Spinner>,
+}
+
+impl CardBodyParts {
+    fn plain(widget: gtk4::Widget) -> Self {
+        Self {
+            widget,
+            media_slot: CardMediaSlot::None,
+            anim_paintable: None,
+            loading_spinner: None,
+        }
+    }
+}
+
+fn build_card_body(ctx: &CardRenderContext<'_>, viewport_active: bool) -> CardBodyParts {
     match ctx.card.kind {
-        PasteKind::Text | PasteKind::Unknown => build_text_body(ctx),
-        PasteKind::Html | PasteKind::Rtf => build_rich_text_body(ctx),
-        PasteKind::Color => build_color_body(ctx),
-        PasteKind::Url => build_url_body(ctx),
-        PasteKind::Image => build_image_body(ctx),
-        PasteKind::File => build_file_body(ctx),
+        PasteKind::Text | PasteKind::Unknown => CardBodyParts::plain(build_text_body(ctx)),
+        PasteKind::Html | PasteKind::Rtf => CardBodyParts::plain(build_rich_text_body(ctx)),
+        PasteKind::Color => CardBodyParts::plain(build_color_body(ctx)),
+        PasteKind::Url => build_url_body(ctx, viewport_active),
+        PasteKind::Image => build_image_body(ctx, viewport_active),
+        PasteKind::File => build_file_body(ctx, viewport_active),
     }
 }
 
@@ -1611,7 +1896,55 @@ fn build_text_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
     overlay.upcast()
 }
 
-/// 2 & 3. HTML / RTF (`RichTextSidePreviewView.kt`)
+const MAX_RICH_TEXT_DOC_CACHE: usize = 256;
+type RichTextCacheKey = (i64, bool, u64);
+type RichTextDocCache = (
+    HashMap<RichTextCacheKey, Rc<Option<RichTextDocument>>>,
+    VecDeque<RichTextCacheKey>,
+);
+
+thread_local! {
+    static RICH_TEXT_DOC_CACHE: RefCell<RichTextDocCache> =
+        RefCell::new((HashMap::new(), VecDeque::new()));
+}
+
+fn parse_cached_rich_text(
+    paste_id: i64,
+    html: Option<&str>,
+    rtf: Option<&str>,
+) -> Rc<Option<RichTextDocument>> {
+    let (is_html, raw) = if let Some(h) = html {
+        (true, h)
+    } else if let Some(r) = rtf {
+        (false, r)
+    } else {
+        return Rc::new(None);
+    };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    raw.hash(&mut hasher);
+    let key = (paste_id, is_html, hasher.finish());
+
+    RICH_TEXT_DOC_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(existing) = cache.0.get(&key) {
+            return existing.clone();
+        }
+        let parsed = if is_html {
+            Some(parse_html_to_rich_text(raw))
+        } else {
+            parse_rtf_to_rich_text(raw)
+        };
+        let entry = Rc::new(parsed);
+        if cache.0.len() >= MAX_RICH_TEXT_DOC_CACHE
+            && let Some(oldest) = cache.1.pop_front()
+        {
+            cache.0.remove(&oldest);
+        }
+        cache.1.push_back(key);
+        cache.0.insert(key, entry.clone());
+        entry
+    })
+}
 fn build_rich_text_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
     let theme_bg = ArgbColor::from_u32(ctx.palette.scheme.background);
     let item_bg = match ctx.card.rich_background_argb {
@@ -1668,20 +2001,14 @@ fn build_rich_text_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
     label.set_lines(9);
     label.set_ellipsize(pango::EllipsizeMode::End);
 
-    let rich_doc = ctx
-        .card
-        .rich_preview_html
-        .as_deref()
-        .map(parse_html_to_rich_text)
-        .or_else(|| {
-            ctx.card
-                .rich_preview_rtf
-                .as_deref()
-                .and_then(parse_rtf_to_rich_text)
-        });
+    let rich_doc = parse_cached_rich_text(
+        ctx.card.id,
+        ctx.card.rich_preview_html.as_deref(),
+        ctx.card.rich_preview_rtf.as_deref(),
+    );
 
-    if let Some(doc) = rich_doc {
-        let (text, attrs) = rich_text_doc_to_pango(&doc);
+    if let Some(doc) = rich_doc.as_ref() {
+        let (text, attrs) = rich_text_doc_to_pango(doc);
         let safe = sanitize_for_gtk_label(&text);
         if safe.trim().is_empty() {
             let fallback = sanitize_for_gtk_label(&ctx.card.preview);
@@ -1905,7 +2232,7 @@ fn build_color_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
 }
 
 /// 5. URL (`UrlSidePreviewView.kt` + `UrlBottomSolid.kt`)
-fn build_url_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
+fn build_url_body(ctx: &CardRenderContext<'_>, viewport_active: bool) -> CardBodyParts {
     let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     vbox.set_hexpand(true);
     vbox.set_vexpand(true);
@@ -1916,12 +2243,14 @@ fn build_url_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
     preview_slot.set_vexpand(true);
     preview_slot.set_overflow(gtk4::Overflow::Hidden);
 
+    let mut anim_paintable = None;
     if let Some(Some(cached_img)) = ctx.cached_image
         && cached_img.first_texture().is_some()
     {
-        let canvas =
-            build_smart_image_canvas(cached_img.clone(), false, ctx.window_visible.clone());
-        preview_slot.append(&canvas);
+        let (picture, paintable) =
+            build_smart_image_picture(cached_img.clone(), false, viewport_active);
+        preview_slot.append(&picture);
+        anim_paintable = Some(paintable);
     } else {
         let fallback_wrap = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         fallback_wrap.set_hexpand(true);
@@ -1995,34 +2324,111 @@ fn build_url_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
 
     bottom.append(&inner_col);
     vbox.append(&bottom);
-    vbox.upcast()
+    CardBodyParts {
+        widget: vbox.upcast(),
+        media_slot: CardMediaSlot::Url { preview_slot },
+        anim_paintable,
+        loading_spinner: None,
+    }
+}
+
+fn build_broken_image_fallback() -> gtk4::Box {
+    let err_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    err_box.set_hexpand(true);
+    err_box.set_vexpand(true);
+    err_box.set_halign(gtk4::Align::Center);
+    err_box.set_valign(gtk4::Align::Center);
+    err_box.append(&icon_image(CrossPasteIcon::BrokenImage, 48));
+    err_box
+}
+
+fn build_image_info_col(
+    card: &PasteCardViewModel,
+    cached_image: Option<Option<&CachedCardImage>>,
+    callbacks: &CardCallbacks,
+) -> Option<gtk4::Box> {
+    let info_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    info_col.set_halign(gtk4::Align::Center);
+    info_col.set_valign(gtk4::Align::End);
+    info_col.set_can_target(false);
+
+    if let Some(folder) = card.external_folder_name.as_deref() {
+        let folder_text = (callbacks.translate_arg)("in_folder", "folder", folder);
+        let pill = gtk4::Label::new(Some(&folder_text));
+        pill.add_css_class("cp-image-info-pill");
+        pill.set_ellipsize(pango::EllipsizeMode::End);
+        pill.set_max_width_chars(24);
+        info_col.append(&pill);
+    }
+
+    let pills_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    pills_row.set_halign(gtk4::Align::Center);
+
+    if let Some(path) = card.primary_file_path.as_deref()
+        && let Some(fmt) = image_format_label(Path::new(path))
+    {
+        let pill = gtk4::Label::new(Some(&fmt));
+        pill.add_css_class("cp-image-info-pill");
+        pills_row.append(&pill);
+    }
+
+    let dims = cached_image
+        .flatten()
+        .map(|img| (img.intrinsic_width, img.intrinsic_height))
+        .or_else(|| card.image_width.zip(card.image_height));
+    if let Some((w, h)) = dims
+        && w > 0
+        && h > 0
+    {
+        let pill = gtk4::Label::new(Some(&format!("{w}×{h}")));
+        pill.add_css_class("cp-image-info-pill");
+        pills_row.append(&pill);
+    }
+
+    let bytes = cached_image
+        .flatten()
+        .map(|img| img.file_size_bytes)
+        .filter(|&b| b > 0)
+        .or_else(|| (card.size_bytes > 0).then_some(card.size_bytes as u64));
+    if let Some(b) = bytes {
+        let pill = gtk4::Label::new(Some(&format_file_bytes(b)));
+        pill.add_css_class("cp-image-info-pill");
+        pills_row.append(&pill);
+    }
+
+    if pills_row.first_child().is_some() {
+        info_col.append(&pills_row);
+    }
+    info_col.first_child().is_some().then_some(info_col)
 }
 
 /// 6. IMAGE (`ImageSidePreviewView.kt` + `StaticImageSidePreview.kt` + `AnimatedImageSidePreview.kt`)
-fn build_image_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
+fn build_image_body(ctx: &CardRenderContext<'_>, viewport_active: bool) -> CardBodyParts {
     let overlay = gtk4::Overlay::new();
     overlay.set_hexpand(true);
     overlay.set_vexpand(true);
     overlay.set_overflow(gtk4::Overflow::Hidden);
 
+    let media_holder = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    media_holder.set_hexpand(true);
+    media_holder.set_vexpand(true);
+    media_holder.set_overflow(gtk4::Overflow::Hidden);
+
+    let mut anim_paintable = None;
+    let mut loading_spinner = None;
+
     match ctx.cached_image {
         Some(Some(cached_img)) if cached_img.first_texture().is_some() => {
-            let canvas =
-                build_smart_image_canvas(cached_img.clone(), true, ctx.window_visible.clone());
-            overlay.set_child(Some(&canvas));
+            let (picture, paintable) =
+                build_smart_image_picture(cached_img.clone(), true, viewport_active);
+            media_holder.append(&picture);
+            anim_paintable = Some(paintable);
         }
         Some(None) => {
-            // Broken image fallback icon (`Broken_image`).
-            let err_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-            err_box.set_hexpand(true);
-            err_box.set_vexpand(true);
-            err_box.set_halign(gtk4::Align::Center);
-            err_box.set_valign(gtk4::Align::Center);
-            err_box.append(&icon_image(CrossPasteIcon::BrokenImage, 48));
-            overlay.set_child(Some(&err_box));
+            media_holder.append(&build_broken_image_fallback());
         }
         _ => {
-            // Loading spinner while background worker decodes image.
+            // Loading spinner while background worker decodes image; only runs while in viewport.
             let spin_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
             spin_box.set_hexpand(true);
             spin_box.set_vexpand(true);
@@ -2030,11 +2436,15 @@ fn build_image_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
             spin_box.set_valign(gtk4::Align::Center);
             let spinner = gtk4::Spinner::new();
             spinner.set_size_request(36, 36);
-            spinner.start();
+            if viewport_active {
+                spinner.start();
+            }
             spin_box.append(&spinner);
-            overlay.set_child(Some(&spin_box));
+            media_holder.append(&spin_box);
+            loading_spinner = Some(spinner);
         }
     }
+    overlay.set_child(Some(&media_holder));
 
     // Multi-image count badge (top-end, 16px margin, Material 3 `error`/`onError`).
     if let Some(count) = ctx.card.file_count
@@ -2051,78 +2461,65 @@ fn build_image_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
     }
 
     // Bottom centered info pills (`ImageInfoLabels`: optional `in_folder` + format / resolution / size).
-    let info_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    info_col.set_halign(gtk4::Align::Center);
-    info_col.set_valign(gtk4::Align::End);
-    info_col.set_margin_bottom(12);
-    info_col.set_can_target(false);
-
-    if let Some(folder) = ctx.card.external_folder_name.as_deref() {
-        let folder_text = (ctx.callbacks.translate_arg)("in_folder", "folder", folder);
-        let pill = gtk4::Label::new(Some(&folder_text));
-        pill.add_css_class("cp-image-info-pill");
-        pill.set_ellipsize(pango::EllipsizeMode::End);
-        pill.set_max_width_chars(24);
-        info_col.append(&pill);
+    let info_col_holder = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    info_col_holder.set_halign(gtk4::Align::Center);
+    info_col_holder.set_valign(gtk4::Align::End);
+    info_col_holder.set_margin_bottom(12);
+    info_col_holder.set_can_target(false);
+    if let Some(info_col) = build_image_info_col(ctx.card, ctx.cached_image, ctx.callbacks) {
+        info_col_holder.append(&info_col);
     }
+    overlay.add_overlay(&info_col_holder);
 
-    let pills_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    pills_row.set_halign(gtk4::Align::Center);
-
-    if let Some(path) = ctx.card.primary_file_path.as_deref()
-        && let Some(fmt) = image_format_label(Path::new(path))
-    {
-        let pill = gtk4::Label::new(Some(&fmt));
-        pill.add_css_class("cp-image-info-pill");
-        pills_row.append(&pill);
+    CardBodyParts {
+        widget: overlay.upcast(),
+        media_slot: CardMediaSlot::Image {
+            media_holder,
+            info_col_holder,
+        },
+        anim_paintable,
+        loading_spinner,
     }
-
-    let dims = ctx
-        .cached_image
-        .flatten()
-        .map(|img| (img.intrinsic_width, img.intrinsic_height))
-        .or_else(|| ctx.card.image_width.zip(ctx.card.image_height));
-    if let Some((w, h)) = dims
-        && w > 0
-        && h > 0
-    {
-        let pill = gtk4::Label::new(Some(&format!("{w}×{h}")));
-        pill.add_css_class("cp-image-info-pill");
-        pills_row.append(&pill);
-    }
-
-    let bytes = ctx
-        .cached_image
-        .flatten()
-        .map(|img| img.file_size_bytes)
-        .filter(|&b| b > 0)
-        .or_else(|| (ctx.card.size_bytes > 0).then_some(ctx.card.size_bytes as u64));
-    if let Some(b) = bytes {
-        let pill = gtk4::Label::new(Some(&format_file_bytes(b)));
-        pill.add_css_class("cp-image-info-pill");
-        pills_row.append(&pill);
-    }
-
-    if pills_row.first_child().is_some() {
-        info_col.append(&pills_row);
-    }
-    if info_col.first_child().is_some() {
-        overlay.add_overlay(&info_col);
-    }
-
-    overlay.upcast()
 }
 
 /// 7. FILE (`FilesSidePreviewView.kt` + `VideoFilePreviewContent.kt` + `FileBottomSolid.kt`)
-fn build_file_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
+fn build_file_body(ctx: &CardRenderContext<'_>, viewport_active: bool) -> CardBodyParts {
+    let body_holder = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    body_holder.set_hexpand(true);
+    body_holder.set_vexpand(true);
+    let (content, anim_paintable) = build_file_body_parts(
+        ctx.card,
+        ctx.metrics,
+        ctx.palette,
+        ctx.cached_file_meta,
+        ctx.cached_video_thumb,
+        ctx.callbacks,
+        viewport_active,
+    );
+    body_holder.append(&content);
+    CardBodyParts {
+        widget: body_holder.clone().upcast(),
+        media_slot: CardMediaSlot::File { body_holder },
+        anim_paintable,
+        loading_spinner: None,
+    }
+}
+
+fn build_file_body_parts(
+    card: &PasteCardViewModel,
+    metrics: SearchWindowMetrics,
+    palette: ThemePalette,
+    cached_file_meta: Option<&FileCardMeta>,
+    cached_video_thumb: Option<Option<&CachedCardImage>>,
+    callbacks: &CardCallbacks,
+    viewport_active: bool,
+) -> (gtk4::Box, Option<SmartImagePaintable>) {
     let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     vbox.set_hexpand(true);
     vbox.set_vexpand(true);
 
-    let file_count = ctx.card.file_count.unwrap_or(1);
-    let is_single_video = ctx
-        .cached_file_meta
-        .is_some_and(|meta| meta.is_single_video);
+    let file_count = card.file_count.unwrap_or(1);
+    let is_single_video = cached_file_meta.is_some_and(|meta| meta.is_single_video);
 
     // Main top box (leaves 60px bottom solid bar).
     let main_overlay = gtk4::Overlay::new();
@@ -2130,14 +2527,18 @@ fn build_file_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
     main_overlay.set_vexpand(true);
     main_overlay.set_overflow(gtk4::Overflow::Hidden);
 
+    let mut anim_paintable = None;
     if is_single_video {
-        if let Some(Some(thumb)) = ctx.cached_video_thumb
+        if let Some(Some(thumb)) = cached_video_thumb
             && thumb.first_texture().is_some()
         {
-            let canvas = build_smart_image_canvas(thumb.clone(), false, ctx.window_visible.clone());
-            main_overlay.set_child(Some(&canvas));
+            let (picture, paintable) =
+                build_smart_image_picture(thumb.clone(), false, viewport_active);
+            main_overlay.set_child(Some(&picture));
+            anim_paintable = Some(paintable);
         } else {
-            let icon_holder = build_file_icon_widget(ctx, file_count);
+            let icon_holder =
+                build_file_icon_widget(card, metrics, palette, cached_file_meta, file_count);
             main_overlay.set_child(Some(&icon_holder));
         }
 
@@ -2154,7 +2555,8 @@ fn build_file_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
         play_circle.set_can_target(false);
         main_overlay.add_overlay(&play_circle);
     } else {
-        let icon_holder = build_file_icon_widget(ctx, file_count);
+        let icon_holder =
+            build_file_icon_widget(card, metrics, palette, cached_file_meta, file_count);
         main_overlay.set_child(Some(&icon_holder));
     }
 
@@ -2181,40 +2583,37 @@ fn build_file_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
     inner_col.set_valign(gtk4::Align::Center);
     inner_col.set_vexpand(true);
 
-    let in_folder = ctx
-        .card
+    let in_folder = card
         .external_folder_name
         .as_deref()
-        .map(|f| (ctx.callbacks.translate_arg)("in_folder", "folder", f));
+        .map(|f| (callbacks.translate_arg)("in_folder", "folder", f));
 
     let (title, detail_sub) = if file_count > 1 {
-        let list_preview = if !ctx.card.preview.is_empty() {
-            ctx.card.preview.clone()
+        let list_preview = if !card.preview.is_empty() {
+            card.preview.clone()
         } else {
-            ctx.card.primary_file_name.clone().unwrap_or_default()
+            card.primary_file_name.clone().unwrap_or_default()
         };
         (None, list_preview)
     } else {
-        let title = ctx
-            .card
+        let title = card
             .primary_file_name
             .clone()
             .or_else(|| {
-                ctx.card.primary_file_path.as_deref().and_then(|p| {
+                card.primary_file_path.as_deref().and_then(|p| {
                     Path::new(p)
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                 })
             })
-            .unwrap_or_else(|| ctx.card.preview.clone());
-        let sub = if ctx.cached_file_meta.is_some_and(|m| m.is_dir) {
-            (ctx.callbacks.translate)("folder")
+            .unwrap_or_else(|| card.preview.clone());
+        let sub = if cached_file_meta.is_some_and(|m| m.is_dir) {
+            (callbacks.translate)("folder")
         } else {
-            let size = ctx
-                .cached_file_meta
+            let size = cached_file_meta
                 .map(|m| m.file_size_bytes)
                 .filter(|&b| b > 0)
-                .or_else(|| (ctx.card.size_bytes > 0).then_some(ctx.card.size_bytes as u64));
+                .or_else(|| (card.size_bytes > 0).then_some(card.size_bytes as u64));
             size.map(format_file_bytes).unwrap_or_default()
         };
         (Some(title), sub)
@@ -2242,7 +2641,7 @@ fn build_file_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
 
     bottom.append(&inner_col);
     vbox.append(&bottom);
-    vbox.upcast()
+    (vbox, anim_paintable)
 }
 
 /// Height of the solid bottom bar on URL and File cards (`FileBottomSolid.kt`).
@@ -2268,7 +2667,13 @@ fn file_icon_pixel_sizes(metrics: SearchWindowMetrics, is_multi_file: bool) -> (
     }
 }
 
-fn build_file_icon_widget(ctx: &CardRenderContext<'_>, file_count: u32) -> gtk4::Box {
+fn build_file_icon_widget(
+    card: &PasteCardViewModel,
+    metrics: SearchWindowMetrics,
+    palette: ThemePalette,
+    cached_file_meta: Option<&FileCardMeta>,
+    file_count: u32,
+) -> gtk4::Box {
     let holder = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     holder.set_hexpand(true);
     holder.set_vexpand(true);
@@ -2276,12 +2681,12 @@ fn build_file_icon_widget(ctx: &CardRenderContext<'_>, file_count: u32) -> gtk4:
     holder.set_valign(gtk4::Align::Center);
 
     let is_multi_file = file_count > 1;
-    let (primary_px, back_px) = file_icon_pixel_sizes(ctx.metrics, is_multi_file);
-    let primary_icon = resolve_file_gtk_image(ctx, primary_px);
+    let (primary_px, back_px) = file_icon_pixel_sizes(metrics, is_multi_file);
+    let primary_icon = resolve_file_gtk_image(card, palette, cached_file_meta, primary_px);
     if is_multi_file {
         // Multi-file stacked look matching Kotlin `MultiFileIcon`.
         let stack_overlay = gtk4::Overlay::new();
-        let back_icon = resolve_file_gtk_image(ctx, back_px);
+        let back_icon = resolve_file_gtk_image(card, palette, cached_file_meta, back_px);
         back_icon.set_opacity(0.45);
         back_icon.set_margin_start(14);
         back_icon.set_margin_bottom(MULTI_FILE_BACK_MARGIN_BOTTOM);
@@ -2297,11 +2702,16 @@ fn build_file_icon_widget(ctx: &CardRenderContext<'_>, file_count: u32) -> gtk4:
     holder
 }
 
-fn resolve_file_gtk_image(ctx: &CardRenderContext<'_>, pixel_size: i32) -> gtk4::Image {
-    let is_dir = ctx.cached_file_meta.is_some_and(|m| m.is_dir);
+fn resolve_file_gtk_image(
+    card: &PasteCardViewModel,
+    palette: ThemePalette,
+    cached_file_meta: Option<&FileCardMeta>,
+    pixel_size: i32,
+) -> gtk4::Image {
+    let is_dir = cached_file_meta.is_some_and(|m| m.is_dir);
     if is_dir {
         let img = icon_image(CrossPasteIcon::Folder, pixel_size);
-        let pair = ctx.palette.paste_type_icons.for_kind(PasteKind::File);
+        let pair = palette.paste_type_icons.for_kind(PasteKind::File);
         apply_inline_css(
             &img,
             &format!(
@@ -2312,7 +2722,7 @@ fn resolve_file_gtk_image(ctx: &CardRenderContext<'_>, pixel_size: i32) -> gtk4:
         return img;
     }
 
-    if let Some(path) = ctx.card.primary_file_path.as_deref() {
+    if let Some(path) = card.primary_file_path.as_deref() {
         let (mime, _) = gio::content_type_guess(Some(path), &[]);
         let gicon = gio::content_type_get_icon(&mime);
         let img = gtk4::Image::from_gicon(&gicon);
@@ -2321,7 +2731,7 @@ fn resolve_file_gtk_image(ctx: &CardRenderContext<'_>, pixel_size: i32) -> gtk4:
     }
 
     let fallback = icon_image(CrossPasteIcon::Docs, pixel_size);
-    let pair = ctx.palette.paste_type_icons.for_kind(PasteKind::File);
+    let pair = palette.paste_type_icons.for_kind(PasteKind::File);
     apply_inline_css(
         &fallback,
         &format!(
@@ -2354,167 +2764,298 @@ fn build_bottom_gradient(text: &str, background: ArgbColor) -> gtk4::Box {
     gradient
 }
 
-/// 5px `#E2E2E2` / `#FFFFFF` checkerboard matching Kotlin `TransparentBackground`.
-pub(crate) fn build_checkerboard_canvas() -> gtk4::DrawingArea {
-    let area = gtk4::DrawingArea::new();
-    area.set_hexpand(true);
-    area.set_vexpand(true);
-    area.set_draw_func(|_, cr, w, h| {
-        draw_checkerboard_cairo(cr, w, h);
-    });
-    area
+thread_local! {
+    /// Pre-rendered 10x10 RGBA tile (two 5x5 `#FFFFFF` / `#E2E2E2` checker cells) uploaded once
+    /// to GPU and tiled via `gsk::RepeatNode` in a single draw call instead of 1,200+ Cairo rects.
+    static CHECKERBOARD_TILE_TEXTURE: OnceCell<gdk::Texture> = const { OnceCell::new() };
 }
 
-fn draw_checkerboard_cairo(cr: &gtk4::cairo::Context, width: i32, height: i32) {
-    const CELL: i32 = 5;
-    cr.set_source_rgb(1.0, 1.0, 1.0);
-    let _ = cr.paint();
-
-    cr.set_source_rgb(226.0 / 255.0, 226.0 / 255.0, 226.0 / 255.0);
-    let mut y = 0;
-    while y < height {
-        let row_odd = (y / CELL) % 2;
-        let mut x = row_odd * CELL;
-        while x < width {
-            cr.rectangle(f64::from(x), f64::from(y), f64::from(CELL), f64::from(CELL));
-            x += CELL * 2;
-        }
-        y += CELL;
-    }
-    let _ = cr.fill();
-}
-
-/// Custom GTK4 snapshot-backed image view applying [`SmartImageDisplayStrategy`] (long screenshot
-/// fill-width top, aspect crop, or aspect fit), optional 5px checkerboard transparent backdrop,
-/// and pause-on-hide frame-by-frame GIF/WebP animation.
-fn build_smart_image_canvas(
-    cached: CachedCardImage,
-    draw_checkerboard: bool,
-    window_visible: Rc<Cell<bool>>,
-) -> gtk4::DrawingArea {
-    let area = gtk4::DrawingArea::new();
-    area.set_hexpand(true);
-    area.set_vexpand(true);
-
-    let frame_idx = Rc::new(Cell::new(0usize));
-    let cached_rc = Rc::new(cached);
-
-    // Draw checkerboard + SmartImageDisplayStrategy-placed texture via GTK snapshot paintable or Cairo.
-    // Note: DrawingArea gives us exact Cairo context; we render textures via GDK texture download
-    // or a lightweight Picture inside an Overlay! Even better: use `gtk4::Fixed` / custom layout or
-    // render directly via a small `gdk::Texture::download` cached ImageSurface for crisp GPU/CPU drawing.
-    // Let's keep it zero-copy GPU-accelerated using `gtk4::Picture` for Fit/Crop OR Snapshot-backed
-    // Cairo surface cache when `FillWidthTop`! Actually, rendering via Cairo ImageSurface for card-sized
-    // (<= 340px) decoded frames is ~400 KB and instantaneous, and gives pixel-exact `SmartImageDisplayStrategy`
-    // alignment (including `FillWidthTop` long screenshots + 5px checkerboard in one pass!).
-    let surfaces: Rc<Vec<gtk4::cairo::ImageSurface>> = Rc::new(
-        cached_rc
-            .frames
-            .iter()
-            .filter_map(|(tex, _)| texture_to_cairo_surface(tex))
-            .collect(),
-    );
-
-    {
-        let surfaces_draw = surfaces.clone();
-        let idx_draw = frame_idx.clone();
-        let intrinsic_w = cached_rc.intrinsic_width as f32;
-        let intrinsic_h = cached_rc.intrinsic_height as f32;
-        area.set_draw_func(move |_, cr, width, height| {
-            if draw_checkerboard {
-                draw_checkerboard_cairo(cr, width, height);
+fn shared_checkerboard_texture() -> gdk::Texture {
+    CHECKERBOARD_TILE_TEXTURE.with(|cell| {
+        cell.get_or_init(|| {
+            const CELL: usize = 5;
+            const TILE: usize = CELL * 2;
+            let mut pixels = vec![0u8; TILE * TILE * 4];
+            for y in 0..TILE {
+                for x in 0..TILE {
+                    let is_gray = ((x / CELL) + (y / CELL)) % 2 == 1;
+                    let v = if is_gray { 226u8 } else { 255u8 };
+                    let idx = (y * TILE + x) * 4;
+                    pixels[idx] = v;
+                    pixels[idx + 1] = v;
+                    pixels[idx + 2] = v;
+                    pixels[idx + 3] = 255;
+                }
             }
-            let Some(surface) = surfaces_draw
-                .get(idx_draw.get())
-                .or_else(|| surfaces_draw.first())
+            let bytes = glib::Bytes::from_owned(pixels);
+            gdk::MemoryTexture::new(
+                TILE as i32,
+                TILE as i32,
+                gdk::MemoryFormat::R8g8b8a8,
+                &bytes,
+                TILE * 4,
+            )
+            .upcast::<gdk::Texture>()
+        })
+        .clone()
+    })
+}
+
+fn append_checkerboard_repeat(gtk_snap: &gtk4::Snapshot, width: f64, height: f64) {
+    let bounds = graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
+    let tile_rect = graphene::Rect::new(0.0, 0.0, 10.0, 10.0);
+    let tex = shared_checkerboard_texture();
+    let tile_node = gsk::TextureNode::new(&tex, &tile_rect);
+    let repeat_node = gsk::RepeatNode::new(&bounds, &tile_node, Some(&tile_rect));
+    gtk_snap.append_node(&repeat_node);
+}
+
+mod checkerboard_paintable_imp {
+    use gtk4::gdk;
+    use gtk4::gdk::subclass::prelude::*;
+    use gtk4::glib;
+    use gtk4::prelude::*;
+
+    #[derive(Default)]
+    pub(super) struct CheckerboardPaintable;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for CheckerboardPaintable {
+        const NAME: &'static str = "CrossPasteCheckerboardPaintable";
+        type Type = super::CheckerboardPaintable;
+        type Interfaces = (gdk::Paintable,);
+    }
+
+    impl ObjectImpl for CheckerboardPaintable {}
+
+    impl PaintableImpl for CheckerboardPaintable {
+        fn flags(&self) -> gdk::PaintableFlags {
+            gdk::PaintableFlags::CONTENTS | gdk::PaintableFlags::SIZE
+        }
+
+        fn snapshot(&self, snapshot: &gdk::Snapshot, width: f64, height: f64) {
+            if width <= 0.0 || height <= 0.0 {
+                return;
+            }
+            if let Some(gtk_snap) = snapshot.downcast_ref::<gtk4::Snapshot>() {
+                super::append_checkerboard_repeat(gtk_snap, width, height);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    struct CheckerboardPaintable(ObjectSubclass<checkerboard_paintable_imp::CheckerboardPaintable>)
+        @implements gdk::Paintable;
+}
+
+impl CheckerboardPaintable {
+    fn new() -> Self {
+        glib::Object::new()
+    }
+}
+
+/// 5px `#E2E2E2` / `#FFFFFF` GPU-tiled checkerboard matching Kotlin `TransparentBackground`.
+pub(crate) fn build_checkerboard_canvas() -> gtk4::Picture {
+    let paintable = CheckerboardPaintable::new();
+    let picture = gtk4::Picture::for_paintable(&paintable);
+    picture.set_can_shrink(true);
+    #[allow(deprecated)]
+    picture.set_keep_aspect_ratio(false);
+    picture.set_hexpand(true);
+    picture.set_vexpand(true);
+    picture
+}
+
+mod smart_image_paintable_imp {
+    use std::cell::{Cell, RefCell};
+
+    use gtk4::gdk;
+    use gtk4::gdk::subclass::prelude::*;
+    use gtk4::glib;
+    use gtk4::graphene;
+    use gtk4::prelude::*;
+
+    use crate::card_helpers::SmartImageDisplayStrategy;
+    use crate::ui::media_cache::CachedCardImage;
+
+    #[derive(Default)]
+    pub(super) struct SmartImagePaintable {
+        pub(super) cached: RefCell<Option<CachedCardImage>>,
+        pub(super) draw_checkerboard: Cell<bool>,
+        pub(super) frame_idx: Cell<usize>,
+        pub(super) animating: Cell<bool>,
+        pub(super) timer: RefCell<Option<glib::SourceId>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for SmartImagePaintable {
+        const NAME: &'static str = "CrossPasteSmartImagePaintable";
+        type Type = super::SmartImagePaintable;
+        type Interfaces = (gdk::Paintable,);
+    }
+
+    impl ObjectImpl for SmartImagePaintable {
+        fn dispose(&self) {
+            self.animating.set(false);
+            if let Some(id) = self.timer.borrow_mut().take() {
+                id.remove();
+            }
+        }
+    }
+
+    impl PaintableImpl for SmartImagePaintable {
+        fn flags(&self) -> gdk::PaintableFlags {
+            gdk::PaintableFlags::SIZE
+        }
+
+        fn snapshot(&self, snapshot: &gdk::Snapshot, width: f64, height: f64) {
+            if width <= 0.0 || height <= 0.0 {
+                return;
+            }
+            let Some(gtk_snap) = snapshot.downcast_ref::<gtk4::Snapshot>() else {
+                return;
+            };
+            let borrowed = self.cached.borrow();
+            let Some(cached) = borrowed.as_ref() else {
+                return;
+            };
+            let Some((tex, _)) = cached
+                .frames
+                .get(self.frame_idx.get())
+                .or_else(|| cached.frames.first())
             else {
                 return;
             };
-            let surf_w = surface.width() as f64;
-            let surf_h = surface.height() as f64;
-            if surf_w <= 0.0 || surf_h <= 0.0 || width <= 0 || height <= 0 {
-                return;
+
+            let clip_rect = graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
+            gtk_snap.push_clip(&clip_rect);
+            if self.draw_checkerboard.get() && cached.has_transparency {
+                super::append_checkerboard_repeat(gtk_snap, width, height);
             }
+            let iw = if cached.intrinsic_width > 0 {
+                cached.intrinsic_width as f32
+            } else {
+                tex.width().max(1) as f32
+            };
+            let ih = if cached.intrinsic_height > 0 {
+                cached.intrinsic_height as f32
+            } else {
+                tex.height().max(1) as f32
+            };
             let (dx, dy, dw, dh) = SmartImageDisplayStrategy::default().compute_draw_rect(
-                if intrinsic_w > 0.0 {
-                    intrinsic_w
-                } else {
-                    surf_w as f32
-                },
-                if intrinsic_h > 0.0 {
-                    intrinsic_h
-                } else {
-                    surf_h as f32
-                },
+                iw,
+                ih,
                 width as f32,
                 height as f32,
             );
-            let _ = cr.save();
-            cr.rectangle(0.0, 0.0, f64::from(width), f64::from(height));
-            cr.clip();
-            cr.translate(dx, dy);
-            cr.scale(dw / surf_w, dh / surf_h);
-            let _ = cr.set_source_surface(surface, 0.0, 0.0);
-            let _ = cr.paint();
-            let _ = cr.restore();
-        });
-    }
-
-    // Pause-on-hide frame-by-frame animation timer for animated GIF/WebP (`frames.len() > 1`).
-    if cached_rc.is_animated() && surfaces.len() > 1 {
-        let weak_area = area.downgrade();
-        let delays: Rc<Vec<std::time::Duration>> =
-            Rc::new(cached_rc.frames.iter().map(|(_, d)| *d).collect());
-        schedule_next_animation_frame(weak_area, frame_idx, delays, window_visible);
-    }
-
-    area
-}
-
-fn schedule_next_animation_frame(
-    weak_area: glib::WeakRef<gtk4::DrawingArea>,
-    frame_idx: Rc<Cell<usize>>,
-    delays: Rc<Vec<std::time::Duration>>,
-    window_visible: Rc<Cell<bool>>,
-) {
-    let current = frame_idx.get();
-    let delay = delays
-        .get(current)
-        .copied()
-        .unwrap_or(std::time::Duration::from_millis(100));
-    glib::timeout_add_local_once(delay, move || {
-        let Some(area) = weak_area.upgrade() else {
-            return;
-        };
-        if window_visible.get() && area.is_mapped() {
-            let next = (frame_idx.get() + 1) % delays.len().max(1);
-            frame_idx.set(next);
-            area.queue_draw();
+            gtk_snap.append_texture(
+                tex,
+                &graphene::Rect::new(dx as f32, dy as f32, dw as f32, dh as f32),
+            );
+            gtk_snap.pop();
         }
-        schedule_next_animation_frame(weak_area, frame_idx, delays, window_visible);
-    });
+    }
 }
 
-fn texture_to_cairo_surface(tex: &gdk::Texture) -> Option<gtk4::cairo::ImageSurface> {
-    let w = tex.width();
-    let h = tex.height();
-    if w <= 0 || h <= 0 {
-        return None;
+glib::wrapper! {
+    /// Pure-GPU `gdk::Paintable` rendering [`CachedCardImage`] directly from uploaded
+    /// `gdk::Texture` frames with `SmartImageDisplayStrategy` alignment, optional GPU-tiled
+    /// checkerboard (only for transparent images), and viewport-gated GIF/WebP animation.
+    struct SmartImagePaintable(ObjectSubclass<smart_image_paintable_imp::SmartImagePaintable>)
+        @implements gdk::Paintable;
+}
+
+impl SmartImagePaintable {
+    fn new(cached: CachedCardImage, draw_checkerboard: bool) -> Self {
+        let obj: Self = glib::Object::new();
+        let imp = obj.imp();
+        *imp.cached.borrow_mut() = Some(cached);
+        imp.draw_checkerboard.set(draw_checkerboard);
+        obj
     }
-    let stride = gtk4::cairo::Format::ARgb32
-        .stride_for_width(w as u32)
-        .ok()? as usize;
-    let mut argb32 = vec![0u8; stride * (h as usize)];
-    // `gdk::Texture::download` writes native-endian premultiplied pixels matching `CAIRO_FORMAT_ARGB32` directly.
-    tex.download(&mut argb32, stride);
-    gtk4::cairo::ImageSurface::create_for_data(
-        argb32,
-        gtk4::cairo::Format::ARgb32,
-        w,
-        h,
-        stride as i32,
-    )
-    .ok()
+
+    fn set_animating(&self, active: bool) {
+        let imp = self.imp();
+        imp.animating.set(active);
+        if !active {
+            if let Some(id) = imp.timer.borrow_mut().take() {
+                id.remove();
+            }
+            return;
+        }
+        let is_animated = imp
+            .cached
+            .borrow()
+            .as_ref()
+            .is_some_and(CachedCardImage::is_animated);
+        if !is_animated || imp.timer.borrow().is_some() {
+            return;
+        }
+        self.schedule_next_frame();
+    }
+
+    fn schedule_next_frame(&self) {
+        let imp = self.imp();
+        if !imp.animating.get() {
+            return;
+        }
+        let (frame_count, delay) = {
+            let borrowed = imp.cached.borrow();
+            let Some(cached) = borrowed.as_ref() else {
+                return;
+            };
+            let count = cached.frames.len();
+            if count <= 1 {
+                return;
+            }
+            let delay = cached
+                .frames
+                .get(imp.frame_idx.get())
+                .map(|(_, d)| *d)
+                .unwrap_or(Duration::from_millis(100));
+            (count, delay)
+        };
+
+        let weak = self.downgrade();
+        let source = glib::timeout_add_local_once(delay, move || {
+            let Some(paintable) = weak.upgrade() else {
+                return;
+            };
+            let imp = paintable.imp();
+            imp.timer.borrow_mut().take();
+            if !imp.animating.get() {
+                return;
+            }
+            let next = (imp.frame_idx.get() + 1) % frame_count;
+            imp.frame_idx.set(next);
+            paintable.invalidate_contents();
+            paintable.schedule_next_frame();
+        });
+        *imp.timer.borrow_mut() = Some(source);
+    }
+}
+
+fn build_smart_image_picture(
+    cached: CachedCardImage,
+    draw_checkerboard: bool,
+    viewport_active: bool,
+) -> (gtk4::Picture, SmartImagePaintable) {
+    let paintable = SmartImagePaintable::new(cached, draw_checkerboard);
+    paintable.set_animating(viewport_active);
+    let picture = gtk4::Picture::for_paintable(&paintable);
+    picture.set_can_shrink(true);
+    #[allow(deprecated)]
+    picture.set_keep_aspect_ratio(false);
+    picture.set_hexpand(true);
+    picture.set_vexpand(true);
+    let paintable_unmap = paintable.downgrade();
+    picture.connect_unmap(move |_| {
+        if let Some(p) = paintable_unmap.upgrade() {
+            p.set_animating(false);
+        }
+    });
+    (picture, paintable)
 }
 
 /// Replaces embedded NUL bytes with U+FFFD before passing strings to GLib/GTK C APIs,

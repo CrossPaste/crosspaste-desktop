@@ -2,7 +2,7 @@
 //! `SearchTrailingIcon.kt`, and `SearchTagsView.kt`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -19,6 +19,10 @@ use crate::layout_metrics::{
     default_tag_color_for_next_sort_order, paste_kind_i18n_key,
 };
 use crate::search_keys::FocusZone;
+use crate::ui::horizontal_scrollbar::{
+    HorizontalWheelScrollTranslator, SmoothHorizontalWheelAnimator, WheelScrollAction,
+    classify_scroll_event_detail,
+};
 use crate::ui::icons::icon_image;
 
 /// Callbacks dispatched from the top bar to the Search Window controller.
@@ -424,18 +428,49 @@ impl SearchTopBar {
             self.settings_button.connect_clicked(move |_| cb());
         }
 
-        // Translate vertical wheel over tags strip into horizontal scroll.
+        // Translate vertical wheel/touchpad gestures over the tags strip into horizontal scroll
+        // using the shared axis-locked translator (avoiding 36x Wayland touchpad blasts).
         {
             let scrolled = self.tags_scrolled.clone();
-            let scroll_ctrl =
-                gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
-            scroll_ctrl.connect_scroll(move |_, _dx, dy| {
-                let hadj = scrolled.hadjustment();
-                let max_val = (hadj.upper() - hadj.page_size()).max(0.0);
-                let next = (hadj.value() + dy * 36.0).clamp(0.0, max_val);
-                hadj.set_value(next);
-                glib::Propagation::Stop
-            });
+            let animator = SmoothHorizontalWheelAnimator::new(&scrolled);
+            let translator = Rc::new(RefCell::new(HorizontalWheelScrollTranslator::new(36.0)));
+            let scroll_ctrl = gtk4::EventControllerScroll::new(
+                gtk4::EventControllerScrollFlags::VERTICAL
+                    | gtk4::EventControllerScrollFlags::HORIZONTAL,
+            );
+            {
+                let tr = translator.clone();
+                scroll_ctrl.connect_scroll_begin(move |_| tr.borrow_mut().reset());
+            }
+            {
+                let tr = translator.clone();
+                scroll_ctrl.connect_scroll_end(move |_| tr.borrow_mut().reset());
+            }
+            {
+                let tr = translator;
+                let anim = animator;
+                scroll_ctrl.connect_scroll(move |ctrl, dx, dy| {
+                    let class = classify_scroll_event_detail(ctrl, dx, dy);
+                    let action = tr
+                        .borrow_mut()
+                        .translate(class, dx, dy, glib::monotonic_time());
+                    match action {
+                        WheelScrollAction::PassThrough => glib::Propagation::Proceed,
+                        WheelScrollAction::ApplyImmediate(delta) => {
+                            anim.cancel();
+                            let hadj = scrolled.hadjustment();
+                            let max_val = (hadj.upper() - hadj.page_size()).max(0.0);
+                            let next = (hadj.value() + delta).clamp(0.0, max_val);
+                            hadj.set_value(next);
+                            glib::Propagation::Stop
+                        }
+                        WheelScrollAction::SmoothDelta(delta) => {
+                            anim.add_delta(delta);
+                            glib::Propagation::Stop
+                        }
+                    }
+                });
+            }
             self.tags_scrolled.add_controller(scroll_ctrl);
         }
 
@@ -1619,13 +1654,58 @@ pub fn kind_to_icon(kind: Option<PasteKind>) -> CrossPasteIcon {
     }
 }
 
+const MAX_INLINE_CSS_CACHE: usize = 512;
+
+thread_local! {
+    static INLINE_CSS_CACHE: RefCell<(HashMap<String, gtk4::CssProvider>, VecDeque<String>)> =
+        RefCell::new((HashMap::new(), VecDeque::new()));
+}
+
+fn cached_inline_css_provider(css: &str) -> gtk4::CssProvider {
+    INLINE_CSS_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(existing) = cache.0.get(css) {
+            return existing.clone();
+        }
+        let provider = gtk4::CssProvider::new();
+        provider.load_from_data(css);
+        if cache.0.len() >= MAX_INLINE_CSS_CACHE
+            && let Some(oldest) = cache.1.pop_front()
+        {
+            cache.0.remove(&oldest);
+        }
+        let key = css.to_owned();
+        cache.1.push_back(key.clone());
+        cache.0.insert(key, provider.clone());
+        provider
+    })
+}
+
 pub fn apply_inline_css<W: IsA<gtk4::Widget>>(widget: &W, css: &str) {
-    let provider = gtk4::CssProvider::new();
-    provider.load_from_data(css);
+    let provider = cached_inline_css_provider(css);
     #[allow(deprecated)]
     widget
         .style_context()
         .add_provider(&provider, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+}
+
+pub fn replace_inline_css<W: IsA<gtk4::Widget>>(
+    widget: &W,
+    prev: Option<&gtk4::CssProvider>,
+    css: &str,
+) -> gtk4::CssProvider {
+    let provider = cached_inline_css_provider(css);
+    #[allow(deprecated)]
+    let ctx = widget.style_context();
+    if let Some(old) = prev
+        && old != &provider
+    {
+        #[allow(deprecated)]
+        ctx.remove_provider(old);
+    }
+    #[allow(deprecated)]
+    ctx.add_provider(&provider, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+    provider
 }
 
 /// Computes the horizontal scroll target for an active inline tag editor chip without oscillating.

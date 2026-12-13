@@ -31,6 +31,15 @@ pub const ACTIVE_THUMB_ALPHA: f64 = 0.62;
 const AUTO_HIDE_DELAY_MS: u64 = 1_000;
 /// Vertical mouse wheel -> horizontal scroll delta multiplier matching Kotlin & `card_strip.rs`.
 pub const VERTICAL_WHEEL_SCROLL_STEP_PX: f64 = 50.0;
+/// Gesture axis-lock timeout for continuous touchpad/wheel streams (`120 ms`).
+const GESTURE_AXIS_LOCK_TIMEOUT_US: i64 = 120_000;
+/// Exponential smoothing time constant (`55 ms`) for discrete mouse-wheel horizontal easing.
+const SMOOTH_WHEEL_TAU_SECS: f64 = 0.055;
+/// Snap threshold (in logical pixels) to finish discrete wheel easing cleanly.
+const SMOOTH_WHEEL_SNAP_EPSILON_PX: f64 = 0.5;
+/// Threshold (in logical pixels) to detect external scroll movement (keyboard/scrollbar/touchpad)
+/// so the smooth wheel animator yields immediately without fighting user input.
+const EXTERNAL_SCROLL_YIELD_EPSILON_PX: f64 = 1.5;
 
 /// Geometry constants for the bottom-docked horizontal card-strip scrollbar, matching macOS
 /// `HorizontalScrollbarMetrics` and Windows `HorizontalScrollbarMetrics`.
@@ -186,9 +195,346 @@ pub fn handle_scrollbar_scroll(
     glib::Propagation::Stop
 }
 
+/// Detailed classification of a GTK scroll event distinguishing wheel-notch units, Wayland
+/// surface pixels, and discrete clicks vs. continuous smooth streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollEventClass {
+    pub kind: ScrollDeltaKind,
+    pub is_discrete_wheel: bool,
+}
+
+pub(crate) fn classify_scroll_event_detail_from_parts(
+    direction: gdk::ScrollDirection,
+    unit: Option<libc::c_int>,
+    dy: f64,
+    dx: f64,
+) -> ScrollEventClass {
+    let kind = classify_scroll_event_from_parts(direction, unit);
+    let is_discrete_wheel = match (kind, direction) {
+        (
+            ScrollDeltaKind::Wheel,
+            gdk::ScrollDirection::Up
+            | gdk::ScrollDirection::Down
+            | gdk::ScrollDirection::Left
+            | gdk::ScrollDirection::Right,
+        ) => true,
+        // Standard stepped mouse wheels on Wayland/X11 often arrive as `Smooth + WHEEL` with
+        // whole-detent deltas (`|dy| >= 0.99`, `dx ≈ 0`), whereas X11 XInput2 touchpads emit
+        // fractional continuous deltas (`|dy| < 0.99`).
+        (ScrollDeltaKind::Wheel, gdk::ScrollDirection::Smooth) => {
+            dy.abs() >= 0.99 && dx.abs() < 0.01
+        }
+        _ => false,
+    };
+    ScrollEventClass {
+        kind,
+        is_discrete_wheel,
+    }
+}
+
+pub fn classify_scroll_event_detail(
+    ctrl: &gtk4::EventControllerScroll,
+    dx: f64,
+    dy: f64,
+) -> ScrollEventClass {
+    let Some(event) = ctrl.current_event() else {
+        return ScrollEventClass {
+            kind: ScrollDeltaKind::Surface,
+            is_discrete_wheel: false,
+        };
+    };
+    let Ok(scroll) = event.downcast::<gdk::ScrollEvent>() else {
+        return ScrollEventClass {
+            kind: ScrollDeltaKind::Surface,
+            is_discrete_wheel: false,
+        };
+    };
+    classify_scroll_event_detail_from_parts(scroll.direction(), scroll_event_unit(&scroll), dy, dx)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockedScrollAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// Action returned by [`HorizontalWheelScrollTranslator::translate`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WheelScrollAction {
+    /// Leave the event for GTK's native `ScrolledWindow` horizontal / kinetic scroll handling.
+    PassThrough,
+    /// Apply `delta_x` immediately to `hadjustment` (1:1 continuous touchpad tracking).
+    ApplyImmediate(f64),
+    /// Feed `delta_x` into [`SmoothHorizontalWheelAnimator`] for display-synced wheel easing.
+    SmoothDelta(f64),
+}
+
+/// Stateful per-gesture horizontal/vertical scroll translator for horizontal strips.
+///
+/// Mirrors macOS `HorizontalWheelScrollTranslator`:
+/// - Prevents Wayland `GDK_SCROLL_UNIT_SURFACE` touchpad pixel deltas from being multiplied by
+///   `step_px` (50× / 36×).
+/// - Locks a continuous two-finger gesture onto its dominant axis so slight diagonal finger drift
+///   never stalls vertical-to-horizontal translation or fights native horizontal scrolling.
+/// - Routes discrete vertical mouse-wheel detents into display-synced smooth easing.
+#[derive(Debug, Clone)]
+pub struct HorizontalWheelScrollTranslator {
+    step_px: f64,
+    locked_axis: Option<LockedScrollAxis>,
+    last_event_us: i64,
+}
+
+impl HorizontalWheelScrollTranslator {
+    pub fn new(step_px: f64) -> Self {
+        Self {
+            step_px,
+            locked_axis: None,
+            last_event_us: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.locked_axis = None;
+        self.last_event_us = 0;
+    }
+
+    pub fn translate(
+        &mut self,
+        class: ScrollEventClass,
+        dx: f64,
+        dy: f64,
+        now_us: i64,
+    ) -> WheelScrollAction {
+        if self.last_event_us > 0
+            && now_us.saturating_sub(self.last_event_us) > GESTURE_AXIS_LOCK_TIMEOUT_US
+        {
+            self.locked_axis = None;
+        }
+        self.last_event_us = now_us;
+
+        match class.kind {
+            ScrollDeltaKind::Surface => {
+                let axis = match self.locked_axis {
+                    Some(axis) => axis,
+                    None => {
+                        if dx.abs() <= f64::EPSILON && dy.abs() <= f64::EPSILON {
+                            return WheelScrollAction::PassThrough;
+                        }
+                        let decided = if dx.abs() >= dy.abs() * 0.75 && dx.abs() > 0.0 {
+                            LockedScrollAxis::Horizontal
+                        } else {
+                            LockedScrollAxis::Vertical
+                        };
+                        self.locked_axis = Some(decided);
+                        decided
+                    }
+                };
+                match axis {
+                    LockedScrollAxis::Horizontal => WheelScrollAction::PassThrough,
+                    LockedScrollAxis::Vertical => {
+                        if dy.abs() > f64::EPSILON {
+                            // Surface deltas are already in logical pixels (1.0x).
+                            WheelScrollAction::ApplyImmediate(dy)
+                        } else {
+                            WheelScrollAction::PassThrough
+                        }
+                    }
+                }
+            }
+            ScrollDeltaKind::Wheel => {
+                if class.is_discrete_wheel {
+                    self.locked_axis = None;
+                    if dy.abs() > f64::EPSILON && dx.abs() < 0.01 {
+                        WheelScrollAction::SmoothDelta(dy * self.step_px)
+                    } else {
+                        WheelScrollAction::PassThrough
+                    }
+                } else {
+                    // Continuous wheel-unit stream (e.g. X11 XInput2 touchpad or high-res wheel).
+                    let axis = match self.locked_axis {
+                        Some(axis) => axis,
+                        None => {
+                            if dx.abs() <= f64::EPSILON && dy.abs() <= f64::EPSILON {
+                                return WheelScrollAction::PassThrough;
+                            }
+                            let decided = if dx.abs() >= dy.abs() * 0.75 && dx.abs() > 0.0 {
+                                LockedScrollAxis::Horizontal
+                            } else {
+                                LockedScrollAxis::Vertical
+                            };
+                            self.locked_axis = Some(decided);
+                            decided
+                        }
+                    };
+                    match axis {
+                        LockedScrollAxis::Horizontal => WheelScrollAction::PassThrough,
+                        LockedScrollAxis::Vertical => {
+                            if dy.abs() > f64::EPSILON {
+                                WheelScrollAction::ApplyImmediate(dy * self.step_px)
+                            } else {
+                                WheelScrollAction::PassThrough
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Pure exponential smoothing step used by [`SmoothHorizontalWheelAnimator`].
+/// Returns `(next_value, reached_target)`.
+pub(crate) fn step_smooth_scroll(current: f64, target: f64, dt_secs: f64) -> (f64, bool) {
+    let diff = target - current;
+    if diff.abs() <= SMOOTH_WHEEL_SNAP_EPSILON_PX {
+        return (target, true);
+    }
+    let clamped_dt = dt_secs.clamp(0.001, 0.050);
+    let alpha = 1.0 - (-clamped_dt / SMOOTH_WHEEL_TAU_SECS).exp();
+    let next = current + diff * alpha;
+    if (target - next).abs() <= SMOOTH_WHEEL_SNAP_EPSILON_PX {
+        (target, true)
+    } else {
+        (next, false)
+    }
+}
+
+/// Display-synced (`FrameClock`) smooth horizontal scroll animator for discrete mouse-wheel input.
+///
+/// Accumulates rapid wheel notches onto a clamped target offset and glides smoothly at native
+/// monitor refresh rate, yielding immediately if the adjustment is moved externally (keyboard,
+/// scrollbar drag, touchpad gesture, or programmatic jump) or when animations are disabled.
+pub struct SmoothHorizontalWheelAnimator {
+    scrolled: gtk4::ScrolledWindow,
+    adjustment: gtk4::Adjustment,
+    active: Cell<bool>,
+    target_x: Cell<f64>,
+    last_applied_x: Cell<f64>,
+    last_frame_us: Cell<i64>,
+    tick_id: RefCell<Option<gtk4::TickCallbackId>>,
+}
+
+impl SmoothHorizontalWheelAnimator {
+    pub fn new(scrolled: &gtk4::ScrolledWindow) -> Rc<Self> {
+        let adjustment = scrolled.hadjustment();
+        Rc::new(Self {
+            scrolled: scrolled.clone(),
+            adjustment,
+            active: Cell::new(false),
+            target_x: Cell::new(0.0),
+            last_applied_x: Cell::new(0.0),
+            last_frame_us: Cell::new(0),
+            tick_id: RefCell::new(None),
+        })
+    }
+
+    pub fn add_delta(self: &Rc<Self>, delta_x: f64) {
+        let max_val = (self.adjustment.upper() - self.adjustment.page_size()).max(0.0);
+        if max_val <= 0.0 || delta_x.abs() <= f64::EPSILON {
+            return;
+        }
+        let animations_enabled =
+            gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations());
+        if !animations_enabled || !self.scrolled.is_mapped() {
+            self.cancel();
+            let next = (self.adjustment.value() + delta_x).clamp(0.0, max_val);
+            self.adjustment.set_value(next);
+            return;
+        }
+
+        let current = self.adjustment.value();
+        let base = if self.active.get()
+            && (current - self.last_applied_x.get()).abs() <= EXTERNAL_SCROLL_YIELD_EPSILON_PX
+        {
+            self.target_x.get()
+        } else {
+            current
+        };
+        let next_target = (base + delta_x).clamp(0.0, max_val);
+        self.target_x.set(next_target);
+        self.last_applied_x.set(current);
+
+        if (next_target - current).abs() <= SMOOTH_WHEEL_SNAP_EPSILON_PX {
+            self.adjustment.set_value(next_target);
+            self.cancel();
+            return;
+        }
+
+        if !self.active.replace(true) {
+            self.last_frame_us.set(0);
+            self.start_tick();
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.active.set(false);
+        self.last_frame_us.set(0);
+        if let Some(id) = self.tick_id.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    fn start_tick(self: &Rc<Self>) {
+        if self.tick_id.borrow().is_some() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let id = self.scrolled.add_tick_callback(move |_widget, clock| {
+            let Some(anim) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if !anim.active.get() {
+                anim.tick_id.borrow_mut().take();
+                return glib::ControlFlow::Break;
+            }
+            let current = anim.adjustment.value();
+            if (current - anim.last_applied_x.get()).abs() > EXTERNAL_SCROLL_YIELD_EPSILON_PX {
+                // External scroll (touchpad/keyboard/scrollbar drag/programmatic): yield cleanly.
+                anim.active.set(false);
+                anim.last_frame_us.set(0);
+                anim.tick_id.borrow_mut().take();
+                return glib::ControlFlow::Break;
+            }
+
+            let now_us = clock.frame_time();
+            let prev_us = anim.last_frame_us.replace(now_us);
+            let dt_secs = if prev_us > 0 && now_us > prev_us {
+                (now_us - prev_us) as f64 / 1_000_000.0
+            } else {
+                1.0 / 60.0
+            };
+
+            let max_val = (anim.adjustment.upper() - anim.adjustment.page_size()).max(0.0);
+            let target = anim.target_x.get().clamp(0.0, max_val);
+            anim.target_x.set(target);
+
+            let (next, done) = step_smooth_scroll(current, target, dt_secs);
+            anim.last_applied_x.set(next);
+            anim.adjustment.set_value(next);
+
+            if done {
+                anim.active.set(false);
+                anim.last_frame_us.set(0);
+                anim.tick_id.borrow_mut().take();
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+        *self.tick_id.borrow_mut() = Some(id);
+    }
+}
+
+impl Drop for SmoothHorizontalWheelAnimator {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 /// Translates a vertical-only mouse wheel event `(dx, dy)` into horizontal scroll on `hadj`,
 /// leaving horizontal scroll / trackpad gestures (`dx != 0`) for GTK's native `ScrolledWindow`
 /// handler.
+#[allow(dead_code)]
 pub fn handle_vertical_wheel_as_horizontal(
     hadj: &gtk4::Adjustment,
     dx: f64,
@@ -217,6 +563,7 @@ pub struct HorizontalStripScrollbar {
     is_hovered: Cell<bool>,
     is_dragging: Cell<bool>,
     hide_timer: RefCell<Option<glib::SourceId>>,
+    hide_deadline_us: Cell<i64>,
 }
 
 impl HorizontalStripScrollbar {
@@ -245,6 +592,7 @@ impl HorizontalStripScrollbar {
             is_hovered: Cell::new(false),
             is_dragging: Cell::new(false),
             hide_timer: RefCell::new(None),
+            hide_deadline_us: Cell::new(0),
         });
 
         bar.wire();
@@ -443,22 +791,42 @@ impl HorizontalStripScrollbar {
     }
 
     fn schedule_hide(self: &Rc<Self>) {
-        self.cancel_hide_timer();
+        // Coalesce rapid scroll frames onto a single GLib timer by extending the monotonic
+        // deadline instead of tearing down and recreating a `GSource` on every scroll pixel.
+        let delay_us = (AUTO_HIDE_DELAY_MS as i64) * 1_000;
+        let now_us = glib::monotonic_time();
+        self.hide_deadline_us.set(now_us.saturating_add(delay_us));
+        if self.hide_timer.borrow().is_some() {
+            return;
+        }
+        self.arm_hide_timer(Duration::from_millis(AUTO_HIDE_DELAY_MS));
+    }
+
+    fn arm_hide_timer(self: &Rc<Self>, duration: Duration) {
         let weak = Rc::downgrade(self);
-        let source =
-            glib::timeout_add_local_once(Duration::from_millis(AUTO_HIDE_DELAY_MS), move || {
-                if let Some(bar) = weak.upgrade() {
-                    bar.hide_timer.borrow_mut().take();
-                    if !bar.is_hovered.get() && !bar.is_dragging.get() {
-                        bar.is_visible.set(false);
-                        bar.update_visuals();
-                    }
+        let source = glib::timeout_add_local_once(duration, move || {
+            if let Some(bar) = weak.upgrade() {
+                bar.hide_timer.borrow_mut().take();
+                if bar.is_hovered.get() || bar.is_dragging.get() {
+                    return;
                 }
-            });
+                let remaining_us = bar
+                    .hide_deadline_us
+                    .get()
+                    .saturating_sub(glib::monotonic_time());
+                if remaining_us > 16_000 {
+                    bar.arm_hide_timer(Duration::from_micros(remaining_us as u64));
+                    return;
+                }
+                bar.is_visible.set(false);
+                bar.update_visuals();
+            }
+        });
         *self.hide_timer.borrow_mut() = Some(source);
     }
 
     fn cancel_hide_timer(&self) {
+        self.hide_deadline_us.set(0);
         if let Some(source) = self.hide_timer.borrow_mut().take() {
             source.remove();
         }
@@ -563,5 +931,75 @@ mod tests {
             compute_scrollbar_scroll_delta(ScrollDeltaKind::Surface, 1280.0, 0.0, 0.0),
             None
         );
+    }
+
+    #[test]
+    fn wheel_translator_prevents_wayland_surface_blast_and_locks_diagonal_axis() {
+        let mut tr = HorizontalWheelScrollTranslator::new(VERTICAL_WHEEL_SCROLL_STEP_PX);
+        let surface = ScrollEventClass {
+            kind: ScrollDeltaKind::Surface,
+            is_discrete_wheel: false,
+        };
+
+        // Vertical Wayland touchpad swipe stays 1.0x pixel delta (never 50x).
+        assert_eq!(
+            tr.translate(surface, 0.0, 6.0, 1_000),
+            WheelScrollAction::ApplyImmediate(6.0)
+        );
+        // Subsequent diagonal finger drift stays locked to vertical instead of stalling/jumping.
+        assert_eq!(
+            tr.translate(surface, 1.5, 5.0, 17_000),
+            WheelScrollAction::ApplyImmediate(5.0)
+        );
+        // After gesture pause (>120ms), horizontal swipe passes through natively.
+        assert_eq!(
+            tr.translate(surface, 8.0, 2.0, 200_000),
+            WheelScrollAction::PassThrough
+        );
+        assert_eq!(
+            tr.translate(surface, 2.0, 5.0, 216_000),
+            WheelScrollAction::PassThrough
+        );
+
+        // Discrete mouse wheel routes into smooth display-synced delta.
+        let discrete = ScrollEventClass {
+            kind: ScrollDeltaKind::Wheel,
+            is_discrete_wheel: true,
+        };
+        assert_eq!(
+            tr.translate(discrete, 0.0, 1.0, 400_000),
+            WheelScrollAction::SmoothDelta(VERTICAL_WHEEL_SCROLL_STEP_PX)
+        );
+
+        // X11 XI2 continuous sub-detent wheel stream stays immediate without lag.
+        let xi2 = classify_scroll_event_detail_from_parts(
+            gdk::ScrollDirection::Smooth,
+            Some(GDK_SCROLL_UNIT_WHEEL),
+            0.12,
+            0.01,
+        );
+        assert!(!xi2.is_discrete_wheel);
+        assert_eq!(
+            tr.translate(xi2, 0.01, 0.12, 600_000),
+            WheelScrollAction::ApplyImmediate(0.12 * VERTICAL_WHEEL_SCROLL_STEP_PX)
+        );
+    }
+
+    #[test]
+    fn smooth_scroll_step_converges_monotonically_and_snaps() {
+        let mut pos = 0.0;
+        let target = 150.0;
+        let mut frames = 0;
+        loop {
+            let (next, done) = step_smooth_scroll(pos, target, 1.0 / 60.0);
+            assert!(next > pos && next <= target);
+            pos = next;
+            frames += 1;
+            if done {
+                break;
+            }
+            assert!(frames < 120, "smooth scroll should converge well under 2s");
+        }
+        assert_eq!(pos, target);
     }
 }

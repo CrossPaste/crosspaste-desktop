@@ -568,7 +568,9 @@ struct ShellController {
     events: Arc<EventBridge>,
     media_worker: MediaWorker,
     media_cache: RefCell<MediaCache>,
-    media_rerender_scheduled: Cell<bool>,
+    render_epoch: Cell<u64>,
+    last_render_epoch: Cell<u64>,
+    cached_search_geometry: Cell<Option<(WindowBounds, Option<i32>, i32)>>,
 
     // Subscriptions
     settings_sub: RefCell<Option<SettingsSubscriptionHandle>>,
@@ -881,7 +883,15 @@ impl ShellController {
                 let w = shell_weak.clone();
                 Rc::new(move || {
                     if let Some(shell) = w.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
-                        shell.reposition_bubble_editor();
+                        shell.reposition_bubble_editor_cached();
+                    }
+                })
+            },
+            on_viewport_range_changed: {
+                let w = shell_weak.clone();
+                Rc::new(move |start, end| {
+                    if let Some(shell) = w.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
+                        shell.prefetch_media_for_range(start, end);
                     }
                 })
             },
@@ -1007,7 +1017,9 @@ impl ShellController {
             events,
             media_worker,
             media_cache: RefCell::new(MediaCache::default()),
-            media_rerender_scheduled: Cell::new(false),
+            render_epoch: Cell::new(1),
+            last_render_epoch: Cell::new(0),
+            cached_search_geometry: Cell::new(None),
             settings_sub: RefCell::new(None),
             locale_sub: RefCell::new(None),
             sync_progress_sub: RefCell::new(None),
@@ -1050,6 +1062,7 @@ impl ShellController {
         });
 
         *shell_weak.borrow_mut() = Some(Rc::downgrade(&controller));
+        controller.card_strip.set_window_visible(!start_minimized);
         controller.init_main_window();
         controller.init_paste_panel();
         controller.wire_window_controllers();
@@ -1275,8 +1288,11 @@ impl ShellController {
         {
             let shell = self.clone();
             self.window.connect_scale_factor_notify(move |_| {
+                shell.cached_search_geometry.set(None);
                 if shell.window_visible.get() && !shell.store.borrow().items().is_empty() {
-                    shell.schedule_media_rerender();
+                    let total = shell.store.borrow().items().len();
+                    let (start, end) = shell.card_strip.current_prefetch_range(total);
+                    shell.prefetch_media_for_range(start, end);
                 }
             });
         }
@@ -1306,7 +1322,7 @@ impl ShellController {
         {
             let shell = self.clone();
             self.window.connect_close_request(move |_| {
-                shell.window_visible.set(false);
+                shell.set_window_visible(false);
                 shell.reset_focus_session();
                 shell.set_ctrl_held(false);
                 shell.top_bar.close_popovers();
@@ -1456,10 +1472,17 @@ impl ShellController {
         });
     }
 
+    fn set_window_visible(&self, visible: bool) {
+        self.window_visible.set(visible);
+        self.card_strip.set_window_visible(visible);
+    }
+
     fn present(self: &Rc<Self>) {
         self.capture_prev_target_window();
         self.apply_window_size();
-        self.window_visible.set(true);
+        self.set_window_visible(true);
+        self.render_epoch
+            .set(self.render_epoch.get().wrapping_add(1));
         let focus_session_id = self.begin_focus_session();
         self.set_ctrl_held(false);
 
@@ -1502,6 +1525,7 @@ impl ShellController {
     }
 
     fn apply_window_size(&self) {
+        self.cached_search_geometry.set(None);
         let mon = active_monitor_geometry(self.capabilities.display_server);
         let bounds = self
             .metrics
@@ -1622,7 +1646,25 @@ impl ShellController {
         let Some(bubble) = self.bubble_editor.borrow().as_ref().cloned() else {
             return;
         };
-        let (search_bounds, usable_top, _) = self.current_search_window_geometry();
+        let geom = self.current_search_window_geometry();
+        self.cached_search_geometry.set(Some(geom));
+        let (search_bounds, usable_top, _) = geom;
+        let item_center_x = self.card_strip.card_center_x_in_viewport(bubble.paste_id);
+        bubble.update_anchor(search_bounds, item_center_x, usable_top);
+    }
+
+    /// Lightweight scroll-time bubble repositioning reusing the cached Search Window geometry so
+    /// horizontal scrolling never executes synchronous X11 round-trips per scroll frame.
+    fn reposition_bubble_editor_cached(&self) {
+        let Some(bubble) = self.bubble_editor.borrow().as_ref().cloned() else {
+            return;
+        };
+        let geom = self.cached_search_geometry.get().unwrap_or_else(|| {
+            let fresh = self.current_search_window_geometry();
+            self.cached_search_geometry.set(Some(fresh));
+            fresh
+        });
+        let (search_bounds, usable_top, _) = geom;
         let item_center_x = self.card_strip.card_center_x_in_viewport(bubble.paste_id);
         bubble.update_anchor(search_bounds, item_center_x, usable_top);
     }
@@ -1773,7 +1815,7 @@ impl ShellController {
 
     fn close_or_hide_window_returning_focus(&self, return_focus: bool) {
         let prev = self.prev_target_window.borrow().clone();
-        self.window_visible.set(false);
+        self.set_window_visible(false);
         self.reset_focus_session();
         self.set_ctrl_held(false);
         self.top_bar.reset_composing();
@@ -1838,7 +1880,7 @@ impl ShellController {
         // AppearanceSettings while the user is actively dragging the height slider.
         self.reapply_theme_and_metrics_inner(false);
         if !self.window.is_visible() {
-            self.window_visible.set(true);
+            self.set_window_visible(true);
             if self.lifecycle.active_host().is_some() && !self.store.borrow().is_attached() {
                 self.attach_history();
             }
@@ -2021,7 +2063,7 @@ impl ShellController {
             );
             return false;
         }
-        self.window_visible.set(false);
+        self.set_window_visible(false);
         self.shutdown_system_services();
         self.shutdown_floating_windows();
         self.detach_all_subscriptions();
@@ -2798,6 +2840,8 @@ impl ShellController {
         }
         self.apply_window_size();
         self.reposition_bubble_editor();
+        self.render_epoch
+            .set(self.render_epoch.get().wrapping_add(1));
         if !self.store.borrow().items().is_empty() {
             self.render_history();
         }
@@ -2805,6 +2849,8 @@ impl ShellController {
 
     fn handle_locale_snapshot(self: &Rc<Self>, snapshot: LocaleSnapshot) {
         *self.locale_code.borrow_mut() = snapshot.locale.clone();
+        self.render_epoch
+            .set(self.render_epoch.get().wrapping_add(1));
         let is_rtl = snapshot.layout_direction == LayoutDirection::RightToLeft;
         let dir = if is_rtl {
             gtk4::TextDirection::Rtl
@@ -2839,50 +2885,208 @@ impl ShellController {
     }
 
     fn handle_media_result(self: &Rc<Self>, media: MediaResult) {
-        let mut cache = self.media_cache.borrow_mut();
+        let palette = self.palette.get();
         match media {
             MediaResult::CardImage { path, decoded } => {
-                cache.insert_decoded_image(path, decoded);
+                {
+                    let mut cache = self.media_cache.borrow_mut();
+                    cache.insert_decoded_image(path.clone(), decoded);
+                }
+                if self.window_visible.get() {
+                    let cache_ref = self.media_cache.borrow();
+                    if let Some(cached) = cache_ref.get_image(&path) {
+                        self.card_strip
+                            .apply_card_image(&path, cached, &cache_ref, palette);
+                    }
+                }
             }
             MediaResult::SourceIcon {
                 path,
                 request_size_px,
                 decoded,
             } => {
-                cache.insert_decoded_source_icon(path, request_size_px, decoded);
+                {
+                    let mut cache = self.media_cache.borrow_mut();
+                    cache.insert_decoded_source_icon(path.clone(), request_size_px, decoded);
+                }
+                if self.window_visible.get() {
+                    let cache_ref = self.media_cache.borrow();
+                    if let Some(icon) = cache_ref.get_source_icon(&path, request_size_px) {
+                        self.card_strip.apply_source_icon(&path, &icon, palette);
+                    }
+                }
             }
             MediaResult::FileMeta { paste_id, meta } => {
                 let video_thumb = meta.video_thumb_path.clone();
-                cache.insert_file_meta(paste_id, meta);
-                if let Some(thumb_path) = video_thumb
-                    && cache.mark_image_in_flight(&thumb_path)
+                let needs_slow_video_thumb = meta.is_single_video && video_thumb.is_none();
                 {
-                    let metrics = self.metrics.get();
-                    self.media_worker.request(MediaRequest::CardImage {
-                        path: thumb_path,
-                        target_w: (metrics.card_size * 2) as u32,
-                        target_h: ((metrics.card_content_height - 60).max(64) * 2) as u32,
-                        allow_animation: false,
-                    });
+                    let mut cache = self.media_cache.borrow_mut();
+                    cache.insert_file_meta(paste_id, meta.clone());
+                    if let Some(thumb_path) = video_thumb.as_ref()
+                        && cache.mark_image_in_flight(thumb_path)
+                    {
+                        let metrics = self.metrics.get();
+                        self.media_worker.request(MediaRequest::CardImage {
+                            path: thumb_path.clone(),
+                            target_w: (metrics.card_size * 2) as u32,
+                            target_h: ((metrics.card_content_height - 60).max(64) * 2) as u32,
+                            allow_animation: false,
+                        });
+                    } else if needs_slow_video_thumb {
+                        let primary_path = self
+                            .store
+                            .borrow()
+                            .items()
+                            .iter()
+                            .find(|c| c.id == paste_id)
+                            .and_then(|c| c.primary_file_path.clone());
+                        if let Some(video_path) = primary_path
+                            && cache.mark_video_thumb_in_flight(paste_id)
+                        {
+                            self.media_worker.request(MediaRequest::VideoThumb {
+                                paste_id,
+                                video_path,
+                            });
+                        }
+                    }
+                }
+                if self.window_visible.get() {
+                    let cache_ref = self.media_cache.borrow();
+                    let cached_video_thumb =
+                        video_thumb.as_deref().and_then(|p| cache_ref.get_image(p));
+                    self.card_strip
+                        .apply_file_meta(paste_id, &meta, cached_video_thumb, palette);
+                }
+            }
+            MediaResult::VideoThumb {
+                paste_id,
+                video_thumb_path,
+            } => {
+                {
+                    let mut cache = self.media_cache.borrow_mut();
+                    cache.insert_video_thumb(paste_id, video_thumb_path.clone());
+                    if let Some(thumb_path) = video_thumb_path.as_ref()
+                        && cache.mark_image_in_flight(thumb_path)
+                    {
+                        let metrics = self.metrics.get();
+                        self.media_worker.request(MediaRequest::CardImage {
+                            path: thumb_path.clone(),
+                            target_w: (metrics.card_size * 2) as u32,
+                            target_h: ((metrics.card_content_height - 60).max(64) * 2) as u32,
+                            allow_animation: false,
+                        });
+                    }
+                }
+                if self.window_visible.get() {
+                    let cache_ref = self.media_cache.borrow();
+                    if let Some(meta) = cache_ref.get_file_meta(paste_id) {
+                        let cached_video_thumb = video_thumb_path
+                            .as_deref()
+                            .and_then(|p| cache_ref.get_image(p));
+                        self.card_strip.apply_file_meta(
+                            paste_id,
+                            meta,
+                            cached_video_thumb,
+                            palette,
+                        );
+                    }
                 }
             }
         }
-        drop(cache);
-        self.schedule_media_rerender();
     }
 
-    /// Coalesces rapid media decode completions into a single idle re-render pass.
-    fn schedule_media_rerender(self: &Rc<Self>) {
-        if self.media_rerender_scheduled.replace(true) {
+    fn source_icon_request_px(&self, metrics: SearchWindowMetrics) -> u32 {
+        let scale_factor = self.window.scale_factor().max(1) as u32;
+        side_card_request_size(
+            (metrics.card_title_height.max(1) as u32).saturating_mul(scale_factor),
+        )
+    }
+
+    /// Updates active media sets for cache retention across all loaded items, while queuing
+    /// off-thread decodes strictly for cards inside the expanded viewport window `[start, end)`.
+    fn prefetch_media_for_range(&self, start: usize, end: usize) {
+        let items = self.store.borrow().items().to_vec();
+        if items.is_empty() {
             return;
         }
-        let shell = self.clone();
-        glib::idle_add_local_once(move || {
-            shell.media_rerender_scheduled.set(false);
-            if shell.window_visible.get() {
-                shell.render_history();
+        let metrics = self.metrics.get();
+        let source_icon_request_px = self.source_icon_request_px(metrics);
+        let win_start = start.min(items.len());
+        let win_end = end.min(items.len());
+
+        let mut active_paths = HashSet::new();
+        let mut active_source_icon_keys = HashSet::new();
+        let mut active_source_icon_paths = HashSet::new();
+
+        let mut cache = self.media_cache.borrow_mut();
+        for (idx, item) in items.iter().enumerate() {
+            let in_window = idx >= win_start && idx < win_end;
+            if let Some(path) = item.thumbnail_path.as_deref() {
+                active_paths.insert(path.to_owned());
+                if in_window && cache.mark_image_in_flight(path) {
+                    let allow_anim = item.kind == PasteKind::Image;
+                    let dst_h = if item.kind == PasteKind::Url {
+                        (metrics.card_content_height - 60).max(64)
+                    } else {
+                        metrics.card_content_height
+                    };
+                    self.media_worker.request(MediaRequest::CardImage {
+                        path: path.to_owned(),
+                        target_w: (metrics.card_size * 2) as u32,
+                        target_h: (dst_h * 2) as u32,
+                        allow_animation: allow_anim,
+                    });
+                }
             }
-        });
+            if let Some(icon_path) = item.source_icon_path.as_deref() {
+                active_source_icon_keys.insert((icon_path.to_owned(), source_icon_request_px));
+                active_source_icon_paths.insert(icon_path.to_owned());
+                if in_window && cache.mark_source_icon_in_flight(icon_path, source_icon_request_px)
+                {
+                    self.media_worker.request(MediaRequest::SourceIcon {
+                        path: icon_path.to_owned(),
+                        request_size_px: source_icon_request_px,
+                    });
+                }
+            }
+            if item.kind == PasteKind::File {
+                if in_window
+                    && let Some(file_path) = item.primary_file_path.as_deref()
+                    && cache.mark_file_meta_in_flight(item.id)
+                {
+                    self.media_worker.request(MediaRequest::FileMeta {
+                        paste_id: item.id,
+                        primary_path: file_path.to_owned(),
+                        file_count: item.file_count.unwrap_or(1),
+                    });
+                }
+                if let Some(meta) = cache.get_file_meta(item.id) {
+                    if let Some(vthumb) = meta.video_thumb_path.as_deref() {
+                        let vthumb_owned = vthumb.to_owned();
+                        active_paths.insert(vthumb_owned.clone());
+                        if in_window && cache.mark_image_in_flight(&vthumb_owned) {
+                            self.media_worker.request(MediaRequest::CardImage {
+                                path: vthumb_owned,
+                                target_w: (metrics.card_size * 2) as u32,
+                                target_h: ((metrics.card_content_height - 60).max(64) * 2) as u32,
+                                allow_animation: false,
+                            });
+                        }
+                    } else if in_window
+                        && meta.is_single_video
+                        && let Some(file_path) = item.primary_file_path.as_deref()
+                        && cache.mark_video_thumb_in_flight(item.id)
+                    {
+                        self.media_worker.request(MediaRequest::VideoThumb {
+                            paste_id: item.id,
+                            video_path: file_path.to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        cache.set_active_image_paths(active_paths);
+        cache.set_active_source_icons(active_source_icon_keys, active_source_icon_paths);
     }
 
     // ========================================================================
@@ -2890,8 +3094,6 @@ impl ShellController {
     // ========================================================================
 
     fn render_history(self: &Rc<Self>) {
-        self.card_strip.capture_scroll_anchor_if_scrolled();
-
         let items = self.store.borrow().items().to_vec();
         let selected_ids = self.store.borrow().selected_ids().to_vec();
         let has_more = self.store.borrow().has_more();
@@ -2899,9 +3101,26 @@ impl ShellController {
         let palette = self.palette.get();
         let show_top9 = self.ctrl_held.get();
 
-        // Batch-format relative times via AppHost (or fallback local formatter).
-        let timestamps: Vec<i64> = items.iter().map(|c| c.created_at_ms).collect();
-        let relative_times: Vec<String> = if let Some(host) = self.lifecycle.active_host() {
+        let can_append =
+            self.render_epoch.get() == self.last_render_epoch.get() && !items.is_empty();
+        let append_from = if can_append {
+            self.card_strip.can_append_prefix(&items)
+        } else {
+            None
+        };
+
+        if append_from.is_none() {
+            self.card_strip.capture_scroll_anchor_if_scrolled();
+        }
+
+        let start_idx = append_from.unwrap_or(0);
+        let slice_items = &items[start_idx..];
+
+        // Batch-format relative times via AppHost (or fallback local formatter) for built cards.
+        let timestamps: Vec<i64> = slice_items.iter().map(|c| c.created_at_ms).collect();
+        let relative_times: Vec<String> = if timestamps.is_empty() {
+            Vec::new()
+        } else if let Some(host) = self.lifecycle.active_host() {
             host.format_relative_times(&timestamps)
                 .into_iter()
                 .map(|rt| rt.label)
@@ -2913,71 +3132,17 @@ impl ShellController {
                 .collect()
         };
 
-        let scale_factor = self.window.scale_factor().max(1) as u32;
-        let source_icon_request_px = side_card_request_size(
-            (metrics.card_title_height.max(1) as u32).saturating_mul(scale_factor),
-        );
-
-        // Update active image/source-icon sets for bounded eviction and queue missing media decodes.
-        let mut active_paths = HashSet::new();
-        let mut active_source_icon_keys = HashSet::new();
-        let mut active_source_icon_paths = HashSet::new();
-        {
-            let mut cache = self.media_cache.borrow_mut();
-            for item in &items {
-                if let Some(path) = item.thumbnail_path.as_deref() {
-                    active_paths.insert(path.to_owned());
-                    if cache.mark_image_in_flight(path) {
-                        let allow_anim = item.kind == PasteKind::Image;
-                        let dst_h = if item.kind == PasteKind::Url {
-                            (metrics.card_content_height - 60).max(64)
-                        } else {
-                            metrics.card_content_height
-                        };
-                        self.media_worker.request(MediaRequest::CardImage {
-                            path: path.to_owned(),
-                            target_w: (metrics.card_size * 2) as u32,
-                            target_h: (dst_h * 2) as u32,
-                            allow_animation: allow_anim,
-                        });
-                    }
-                }
-                if let Some(icon_path) = item.source_icon_path.as_deref() {
-                    active_source_icon_keys.insert((icon_path.to_owned(), source_icon_request_px));
-                    active_source_icon_paths.insert(icon_path.to_owned());
-                    if cache.mark_source_icon_in_flight(icon_path, source_icon_request_px) {
-                        self.media_worker.request(MediaRequest::SourceIcon {
-                            path: icon_path.to_owned(),
-                            request_size_px: source_icon_request_px,
-                        });
-                    }
-                }
-                if item.kind == PasteKind::File
-                    && let Some(file_path) = item.primary_file_path.as_deref()
-                    && cache.mark_file_meta_in_flight(item.id)
-                {
-                    self.media_worker.request(MediaRequest::FileMeta {
-                        paste_id: item.id,
-                        primary_path: file_path.to_owned(),
-                        file_count: item.file_count.unwrap_or(1),
-                    });
-                }
-                if let Some(meta) = cache.get_file_meta(item.id)
-                    && let Some(vthumb) = meta.video_thumb_path.as_deref()
-                {
-                    active_paths.insert(vthumb.to_owned());
-                }
-            }
-            cache.set_active_image_paths(active_paths);
-            cache.set_active_source_icons(active_source_icon_keys, active_source_icon_paths);
-        }
+        let source_icon_request_px = self.source_icon_request_px(metrics);
+        let (prefetch_start, prefetch_end) = self.card_strip.current_prefetch_range(items.len());
+        self.prefetch_media_for_range(prefetch_start, prefetch_end);
 
         let card_callbacks = self.build_card_callbacks();
         let cache_ref = self.media_cache.borrow();
         let progress_ref = self.sync_progress.borrow();
-        let mut handles = Vec::with_capacity(items.len());
+        let mut handles = Vec::with_capacity(slice_items.len());
 
-        for (index, card) in items.iter().enumerate() {
+        for (offset, card) in slice_items.iter().enumerate() {
+            let index = start_idx + offset;
             let cached_image = card
                 .thumbnail_path
                 .as_deref()
@@ -2998,7 +3163,7 @@ impl ShellController {
                 window_visible: self.window_visible.clone(),
                 metrics,
                 palette,
-                relative_time_text: relative_times.get(index).map(String::as_str),
+                relative_time_text: relative_times.get(offset).map(String::as_str),
                 sync_progress: progress_ref.get(&card.id).copied(),
                 cached_image,
                 cached_source_icon: cached_source_icon.as_ref(),
@@ -3013,7 +3178,14 @@ impl ShellController {
 
         self.card_strip
             .set_trailing_loading(has_more && !items.is_empty());
-        self.card_strip.set_cards(handles, card_callbacks);
+        if append_from.is_some() {
+            self.card_strip.append_cards(handles, card_callbacks);
+            self.card_strip.sync_selection(&selected_ids, None);
+            self.card_strip.set_top9_visible(show_top9);
+        } else {
+            self.last_render_epoch.set(self.render_epoch.get());
+            self.card_strip.set_cards(handles, card_callbacks);
+        }
         self.refresh_empty_state();
     }
 

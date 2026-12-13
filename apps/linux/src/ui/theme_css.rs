@@ -136,11 +136,6 @@ pub fn build_search_window_css(
     } else {
         "rgba(0, 0, 0, 0.10)"
     };
-    let card_shadow_hover = if palette.is_dark {
-        "rgba(0, 0, 0, 0.65)"
-    } else {
-        "rgba(0, 0, 0, 0.20)"
-    };
     let sidebar_bg = format_css_u32(palette.ui.sidebar_background);
     let content_bg = format_css_u32(palette.ui.content_background);
     let card_bg = format_css_u32(palette.ui.section_card_background);
@@ -635,9 +630,9 @@ scrollbar.horizontal.cp-strip-scrollbar > range > trough > slider:active {{
     box-shadow: 0 1px 3px {card_shadow};
 }}
 
-.cp-paste-card-outer:hover .cp-paste-card {{
-    box-shadow: 0 3px 9px {card_shadow_hover};
-}}
+/* Keep card shadow blur radius constant on hover so GSK does not re-rasterize
+   blur passes as cards glide beneath a stationary pointer; `.cp-card-selection-ring`
+   provides crisp hover feedback via border color alone. */
 
 .cp-paste-card-outer .cp-card-selection-ring {{
     border-radius: 10px;

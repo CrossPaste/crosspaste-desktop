@@ -51,6 +51,7 @@ pub struct DecodedCardImage {
     pub intrinsic_width: u32,
     pub intrinsic_height: u32,
     pub file_size_bytes: u64,
+    pub has_transparency: bool,
     pub frames: Vec<DecodedRgbaFrame>,
 }
 
@@ -60,6 +61,7 @@ pub struct CachedCardImage {
     pub intrinsic_width: u32,
     pub intrinsic_height: u32,
     pub file_size_bytes: u64,
+    pub has_transparency: bool,
     pub frames: Vec<(gdk::Texture, Duration)>,
 }
 
@@ -104,7 +106,7 @@ pub struct FileCardMeta {
     pub video_thumb_path: Option<String>,
 }
 
-/// Request sent to the background media worker thread.
+/// Request sent to the background media worker pool.
 pub enum MediaRequest {
     CardImage {
         path: String,
@@ -120,6 +122,10 @@ pub enum MediaRequest {
         paste_id: i64,
         primary_path: String,
         file_count: u32,
+    },
+    VideoThumb {
+        paste_id: i64,
+        video_path: String,
     },
 }
 
@@ -138,21 +144,42 @@ pub enum MediaResult {
         paste_id: i64,
         meta: FileCardMeta,
     },
+    VideoThumb {
+        paste_id: i64,
+        video_thumb_path: Option<String>,
+    },
 }
 
-/// Single background thread performing bounded image/icon/file decoding off the GTK thread.
+/// Two-lane background media worker:
+/// - `fast_tx` handles lightweight source icons, static thumbnails, and `stat`-only file metadata.
+/// - `slow_tx` handles animated GIF/WebP multi-frame decodes and `ffmpeg`/`ffmpegthumbnailer`
+///   video thumbnail extraction so slow media never head-of-line blocks fast icons/images.
 pub struct MediaWorker {
-    tx: mpsc::Sender<MediaRequest>,
+    fast_tx: mpsc::Sender<MediaRequest>,
+    slow_tx: mpsc::Sender<MediaRequest>,
 }
 
 impl MediaWorker {
     pub fn spawn<F>(on_result: F) -> Self
     where
-        F: Fn(MediaResult) + Send + 'static,
+        F: Fn(MediaResult) + Send + Sync + 'static,
     {
-        let (tx, rx) = mpsc::channel::<MediaRequest>();
+        let on_result = std::sync::Arc::new(on_result);
+        let (fast_tx, fast_rx) = mpsc::channel::<MediaRequest>();
+        let (slow_tx, slow_rx) = mpsc::channel::<MediaRequest>();
+
+        Self::spawn_lane("crosspaste-media-fast", fast_rx, on_result.clone());
+        Self::spawn_lane("crosspaste-media-slow", slow_rx, on_result);
+
+        Self { fast_tx, slow_tx }
+    }
+
+    fn spawn_lane<F>(name: &str, rx: mpsc::Receiver<MediaRequest>, on_result: std::sync::Arc<F>)
+    where
+        F: Fn(MediaResult) + Send + Sync + 'static,
+    {
         std::thread::Builder::new()
-            .name("crosspaste-media-worker".into())
+            .name(name.into())
             .spawn(move || {
                 while let Ok(req) = rx.recv() {
                     let result = match req {
@@ -186,19 +213,42 @@ impl MediaWorker {
                             primary_path,
                             file_count,
                         } => {
-                            let meta = probe_file_meta(Path::new(&primary_path), file_count);
+                            let meta = probe_file_meta_fast(Path::new(&primary_path), file_count);
                             MediaResult::FileMeta { paste_id, meta }
+                        }
+                        MediaRequest::VideoThumb {
+                            paste_id,
+                            video_path,
+                        } => {
+                            let video_thumb_path =
+                                generate_video_thumbnail_if_supported(Path::new(&video_path));
+                            MediaResult::VideoThumb {
+                                paste_id,
+                                video_thumb_path,
+                            }
                         }
                     };
                     on_result(result);
                 }
             })
             .expect("failed to spawn CrossPaste media worker thread");
-        Self { tx }
     }
 
     pub fn request(&self, req: MediaRequest) {
-        let _ = self.tx.send(req);
+        let is_slow = match &req {
+            MediaRequest::VideoThumb { .. } => true,
+            MediaRequest::CardImage {
+                path,
+                allow_animation,
+                ..
+            } => *allow_animation && is_animated_image_path(Path::new(path)),
+            MediaRequest::SourceIcon { .. } | MediaRequest::FileMeta { .. } => false,
+        };
+        if is_slow {
+            let _ = self.slow_tx.send(req);
+        } else {
+            let _ = self.fast_tx.send(req);
+        }
     }
 }
 
@@ -220,6 +270,8 @@ pub struct MediaCache {
 
     file_meta: HashMap<i64, FileCardMeta>,
     file_meta_in_flight: HashSet<i64>,
+    video_thumb_in_flight: HashSet<i64>,
+    video_thumb_resolved: HashSet<i64>,
 }
 
 impl MediaCache {
@@ -251,6 +303,7 @@ impl MediaCache {
                 intrinsic_width: img.intrinsic_width,
                 intrinsic_height: img.intrinsic_height,
                 file_size_bytes: img.file_size_bytes,
+                has_transparency: img.has_transparency,
                 frames,
             }
         });
@@ -376,7 +429,25 @@ impl MediaCache {
 
     pub fn insert_file_meta(&mut self, paste_id: i64, meta: FileCardMeta) {
         self.file_meta_in_flight.remove(&paste_id);
+        if meta.video_thumb_path.is_some() || !meta.is_single_video {
+            self.video_thumb_resolved.insert(paste_id);
+        }
         self.file_meta.insert(paste_id, meta);
+    }
+
+    pub fn mark_video_thumb_in_flight(&mut self, paste_id: i64) -> bool {
+        if self.video_thumb_resolved.contains(&paste_id) {
+            return false;
+        }
+        self.video_thumb_in_flight.insert(paste_id)
+    }
+
+    pub fn insert_video_thumb(&mut self, paste_id: i64, thumb_path: Option<String>) {
+        self.video_thumb_in_flight.remove(&paste_id);
+        self.video_thumb_resolved.insert(paste_id);
+        if let Some(meta) = self.file_meta.get_mut(&paste_id) {
+            meta.video_thumb_path = thumb_path;
+        }
     }
 
     fn evict_inactive_images(&mut self) {
@@ -536,15 +607,18 @@ pub(crate) fn decode_card_image(
             };
             let rgba = resized.to_rgba8();
             let (w, h) = rgba.dimensions();
+            let pixels = rgba.into_raw();
+            let has_transparency = rgba_has_transparency(&pixels);
             return Some(DecodedCardImage {
                 intrinsic_width,
                 intrinsic_height,
                 file_size_bytes,
+                has_transparency,
                 frames: vec![DecodedRgbaFrame {
                     width: w as i32,
                     height: h as i32,
                     rowstride: (w as usize) * 4,
-                    pixels: rgba.into_raw(),
+                    pixels,
                     delay: Duration::from_millis(100),
                 }],
             });
@@ -610,6 +684,7 @@ where
     let mut intrinsic_dims: Option<(u32, u32)> = None;
     let mut target_dims: Option<(u32, u32)> = None;
     let mut total_bytes = 0usize;
+    let mut has_transparency = false;
 
     for frame_res in iter.into_iter().take(MAX_ANIMATED_FRAMES) {
         let Ok(frame) = frame_res else {
@@ -642,6 +717,9 @@ where
         };
         let (w, h) = rgba.dimensions();
         let pixels = rgba.into_raw();
+        if !has_transparency && rgba_has_transparency(&pixels) {
+            has_transparency = true;
+        }
         total_bytes = total_bytes.saturating_add(pixels.len());
         if total_bytes > max_total_bytes {
             // Fall back to static first-frame decoding when animation exceeds memory budget.
@@ -665,6 +743,7 @@ where
         intrinsic_width,
         intrinsic_height,
         file_size_bytes,
+        has_transparency,
         frames,
     })
 }
@@ -692,10 +771,12 @@ fn decode_via_pixbuf(
     } else {
         rgb_to_rgba(&raw, width as usize, height as usize, rowstride)
     };
+    let has_transparency = has_alpha && rgba_has_transparency(&pixels);
     Some(DecodedCardImage {
         intrinsic_width: width as u32,
         intrinsic_height: height as u32,
         file_size_bytes,
+        has_transparency,
         frames: vec![DecodedRgbaFrame {
             width,
             height,
@@ -801,13 +882,24 @@ fn decode_source_icon_from_bytes(bytes: &[u8], request_size_px: u32) -> DecodedS
     }
 }
 
-fn probe_file_meta(path: &Path, file_count: u32) -> FileCardMeta {
+fn rgba_has_transparency(pixels: &[u8]) -> bool {
+    pixels.as_chunks::<4>().0.iter().any(|px| px[3] < 0xFF)
+}
+
+fn cached_video_thumbnail_path(video_path: &Path) -> Option<String> {
+    let dest = video_thumb_cache_dir().join(format!("{:016x}.png", simple_path_hash(video_path)));
+    dest.is_file().then(|| dest.to_string_lossy().into_owned())
+}
+
+/// Fast-lane file metadata probe (`stat` + cached disk thumbnail check only; never spawns
+/// `ffmpeg`/`ffmpegthumbnailer` so icons and thumbnails are never blocked behind video probes).
+fn probe_file_meta_fast(path: &Path, file_count: u32) -> FileCardMeta {
     let meta = fs::metadata(path).ok();
     let is_dir = meta.as_ref().is_some_and(fs::Metadata::is_dir);
     let file_size_bytes = meta.as_ref().map_or(0, fs::Metadata::len);
     let is_single_video = file_count == 1 && !is_dir && is_video_file_path(path);
     let video_thumb_path = if is_single_video {
-        generate_video_thumbnail_if_supported(path)
+        cached_video_thumbnail_path(path)
     } else {
         None
     };
@@ -1061,5 +1153,39 @@ mod tests {
         assert_eq!(cache.source_icon_colors.len(), MAX_SOURCE_ICON_CACHE);
         assert!(cache.get_source_icon(&paths[0], 93).is_none());
         assert!(cache.get_source_icon(&paths[total - 1], 93).is_some());
+    }
+
+    #[test]
+    fn transparency_detection_skips_checkerboard_for_opaque_images() {
+        let opaque = vec![10, 20, 30, 255, 40, 50, 60, 255];
+        assert!(!rgba_has_transparency(&opaque));
+
+        let translucent = vec![10, 20, 30, 255, 40, 50, 60, 128];
+        assert!(rgba_has_transparency(&translucent));
+    }
+
+    #[test]
+    fn video_thumb_in_flight_singleflight_tracks_resolution() {
+        let mut cache = MediaCache::default();
+        assert!(cache.mark_file_meta_in_flight(42));
+        cache.insert_file_meta(
+            42,
+            FileCardMeta {
+                is_dir: false,
+                is_single_video: true,
+                file_size_bytes: 1024,
+                video_thumb_path: None,
+            },
+        );
+        assert!(cache.mark_video_thumb_in_flight(42));
+        assert!(!cache.mark_video_thumb_in_flight(42));
+        cache.insert_video_thumb(42, Some("/tmp/thumb.png".into()));
+        assert!(!cache.mark_video_thumb_in_flight(42));
+        assert_eq!(
+            cache
+                .get_file_meta(42)
+                .and_then(|m| m.video_thumb_path.as_deref()),
+            Some("/tmp/thumb.png")
+        );
     }
 }
