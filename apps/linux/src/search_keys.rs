@@ -1,22 +1,14 @@
-//! 1:1 port of Kotlin `SearchWindowKeys.kt`: 5-zone Tab focus navigation and
-//! preview/bubble phase keyboard routing for the Search Window.
+//! Thin Linux adapter over `crosspaste_ui_core::search_navigation` for 5-zone Tab focus
+//! navigation and preview/bubble phase keyboard routing in the Search Window.
 
-/// Focus zone inside the Search Window (in `Tab` traversal order).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FocusZone {
-    SearchInput,
-    TypeFilter,
-    TagBar,
-    Settings,
-    PasteList,
-}
+pub use crosspaste_ui_core::{
+    SearchFocusZone as FocusZone, SearchKeyPhase as KeyPhase, SearchWindowKeyAction,
+};
 
-/// Dispatch phase: `Preview` runs before focused children (capture), `Bubble` runs after.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyPhase {
-    Preview,
-    Bubble,
-}
+use crosspaste_ui_core::{
+    SearchKeyCode as CoreKeyCode, SearchKeyState as CoreKeyState, SearchKeyStroke as CoreKeyStroke,
+    resolve_search_window_key as core_resolve_search_window_key,
+};
 
 /// Logical key pressed, decoupled from GDK so unit tests run without a display server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +24,24 @@ pub enum LogicalKey {
     Char(char),
     Digit(u8), // 1..=9
     Other,
+}
+
+impl LogicalKey {
+    const fn to_core(self) -> CoreKeyCode {
+        match self {
+            Self::Tab => CoreKeyCode::Tab,
+            Self::Up => CoreKeyCode::Up,
+            Self::Down => CoreKeyCode::Down,
+            Self::Left => CoreKeyCode::Left,
+            Self::Right => CoreKeyCode::Right,
+            Self::Enter => CoreKeyCode::Enter,
+            Self::Space => CoreKeyCode::Space,
+            Self::Escape => CoreKeyCode::Escape,
+            Self::Char('n' | 'N') => CoreKeyCode::LetterN,
+            Self::Char('p' | 'P') => CoreKeyCode::LetterP,
+            Self::Char(_) | Self::Digit(_) | Self::Other => CoreKeyCode::Other,
+        }
+    }
 }
 
 /// Keystroke modifiers + logical key.
@@ -65,161 +75,50 @@ impl SearchKeyStroke {
 pub struct SearchKeyState {
     pub zone: FocusZone,
     pub is_search_caret_at_end: bool,
+    pub is_search_empty: bool,
     pub is_type_menu_open: bool,
+    pub is_right_to_left: bool,
 }
 
-/// Resolved Search Window keyboard command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SearchWindowKeyAction {
-    Paste,
-    SelectPrev,
-    SelectNext,
-    OpenTypeMenu,
-    HighlightPrevType,
-    HighlightNextType,
-    ConfirmType,
-    HighlightPrevTag,
-    HighlightNextTag,
-    ActivateTag,
-    OpenSettings,
-    FocusSearchInput,
-    FocusTypeFilter,
-    FocusTagBar,
-    /// Enter the tag bar from its right end (on the `+` add chip).
-    FocusTagBarEnd,
-    FocusSettings,
-    FocusPasteList,
-    /// Swallow the key without taking another action.
-    Consume,
-}
-
-const TAB_ORDER: [(FocusZone, SearchWindowKeyAction); 5] = [
-    (
-        FocusZone::SearchInput,
-        SearchWindowKeyAction::FocusSearchInput,
-    ),
-    (
-        FocusZone::TypeFilter,
-        SearchWindowKeyAction::FocusTypeFilter,
-    ),
-    (FocusZone::TagBar, SearchWindowKeyAction::FocusTagBar),
-    (FocusZone::Settings, SearchWindowKeyAction::FocusSettings),
-    (FocusZone::PasteList, SearchWindowKeyAction::FocusPasteList),
-];
-
-/// Resolves every search window shortcut, matching Kotlin `resolveSearchWindowKey`.
+/// Resolves every search window shortcut via `crosspaste_ui_core::resolve_search_window_key`.
 pub fn resolve_search_window_key(
     phase: KeyPhase,
     state: SearchKeyState,
     stroke: SearchKeyStroke,
 ) -> Option<SearchWindowKeyAction> {
-    match phase {
-        KeyPhase::Preview => {
-            resolve_tab_key(state.zone, stroke).or_else(|| resolve_preview_key(state, stroke))
-        }
-        KeyPhase::Bubble => resolve_bubble_key(state.zone, stroke),
-    }
-}
-
-fn resolve_tab_key(zone: FocusZone, stroke: SearchKeyStroke) -> Option<SearchWindowKeyAction> {
-    if stroke.key != LogicalKey::Tab || stroke.ctrl || stroke.alt || stroke.meta {
-        return None;
-    }
-    let idx = TAB_ORDER.iter().position(|(z, _)| *z == zone)?;
-    let step = if stroke.shift { TAB_ORDER.len() - 1 } else { 1 };
-    let target = TAB_ORDER[(idx + step) % TAB_ORDER.len()].1;
-    if stroke.shift && target == SearchWindowKeyAction::FocusTagBar {
-        Some(SearchWindowKeyAction::FocusTagBarEnd)
-    } else {
-        Some(target)
-    }
-}
-
-fn resolve_preview_key(
-    state: SearchKeyState,
-    stroke: SearchKeyStroke,
-) -> Option<SearchWindowKeyAction> {
-    match state.zone {
-        FocusZone::SearchInput => {
-            if stroke.key == LogicalKey::Down {
-                Some(SearchWindowKeyAction::FocusPasteList)
-            } else if stroke.key == LogicalKey::Right
-                && stroke.has_no_modifier()
-                && state.is_search_caret_at_end
-            {
-                Some(SearchWindowKeyAction::FocusTypeFilter)
-            } else {
-                None
-            }
-        }
-        FocusZone::TypeFilter => {
-            if state.is_type_menu_open {
-                Some(resolve_type_menu_key(stroke))
-            } else {
-                Some(resolve_type_filter_key(stroke))
-            }
-        }
-        FocusZone::TagBar => match stroke.key {
-            LogicalKey::Left => Some(SearchWindowKeyAction::HighlightPrevTag),
-            LogicalKey::Right => Some(SearchWindowKeyAction::HighlightNextTag),
-            LogicalKey::Enter | LogicalKey::Space => Some(SearchWindowKeyAction::ActivateTag),
-            LogicalKey::Down => Some(SearchWindowKeyAction::FocusPasteList),
-            _ => None,
+    core_resolve_search_window_key(
+        phase,
+        CoreKeyState {
+            zone: state.zone,
+            is_search_caret_at_end: state.is_search_caret_at_end,
+            is_search_empty: state.is_search_empty,
+            is_type_menu_open: state.is_type_menu_open,
+            is_right_to_left: state.is_right_to_left,
+            is_composing: false,
         },
-        FocusZone::Settings => match stroke.key {
-            LogicalKey::Left => Some(SearchWindowKeyAction::FocusTagBarEnd),
-            LogicalKey::Enter | LogicalKey::Space => Some(SearchWindowKeyAction::OpenSettings),
-            LogicalKey::Down => Some(SearchWindowKeyAction::FocusPasteList),
-            _ => None,
+        CoreKeyStroke {
+            key: stroke.key.to_core(),
+            ctrl: stroke.ctrl,
+            shift: stroke.shift,
+            alt: stroke.alt,
+            meta: stroke.meta,
         },
-        FocusZone::PasteList => None,
-    }
-}
-
-fn resolve_type_filter_key(stroke: SearchKeyStroke) -> SearchWindowKeyAction {
-    match stroke.key {
-        LogicalKey::Enter | LogicalKey::Space => SearchWindowKeyAction::OpenTypeMenu,
-        LogicalKey::Left | LogicalKey::Up => SearchWindowKeyAction::FocusSearchInput,
-        LogicalKey::Right => SearchWindowKeyAction::FocusTagBar,
-        LogicalKey::Down => SearchWindowKeyAction::FocusPasteList,
-        _ => SearchWindowKeyAction::Consume,
-    }
-}
-
-fn resolve_type_menu_key(stroke: SearchKeyStroke) -> SearchWindowKeyAction {
-    match stroke.key {
-        LogicalKey::Up => SearchWindowKeyAction::HighlightPrevType,
-        LogicalKey::Down => SearchWindowKeyAction::HighlightNextType,
-        LogicalKey::Enter | LogicalKey::Space => SearchWindowKeyAction::ConfirmType,
-        _ => SearchWindowKeyAction::Consume,
-    }
-}
-
-fn is_self_contained_zone(zone: FocusZone) -> bool {
-    matches!(
-        zone,
-        FocusZone::TypeFilter | FocusZone::TagBar | FocusZone::Settings
     )
-}
-
-fn resolve_bubble_key(zone: FocusZone, stroke: SearchKeyStroke) -> Option<SearchWindowKeyAction> {
-    if is_self_contained_zone(zone) {
-        return None;
-    }
-    match stroke.key {
-        LogicalKey::Enter => Some(SearchWindowKeyAction::Paste),
-        LogicalKey::Up => Some(SearchWindowKeyAction::FocusSearchInput),
-        LogicalKey::Left => Some(SearchWindowKeyAction::SelectPrev),
-        LogicalKey::Right => Some(SearchWindowKeyAction::SelectNext),
-        LogicalKey::Char('n' | 'N') if stroke.ctrl => Some(SearchWindowKeyAction::SelectNext),
-        LogicalKey::Char('p' | 'P') if stroke.ctrl => Some(SearchWindowKeyAction::SelectPrev),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn state_for(zone: FocusZone) -> SearchKeyState {
+        SearchKeyState {
+            zone,
+            is_search_caret_at_end: true,
+            is_search_empty: true,
+            is_type_menu_open: false,
+            is_right_to_left: false,
+        }
+    }
 
     #[test]
     fn tab_cycles_all_five_zones_forward_and_backward() {
@@ -239,24 +138,15 @@ mod tests {
         for (zone, expected) in zones {
             let act = resolve_search_window_key(
                 KeyPhase::Preview,
-                SearchKeyState {
-                    zone,
-                    is_search_caret_at_end: true,
-                    is_type_menu_open: false,
-                },
+                state_for(zone),
                 SearchKeyStroke::plain(LogicalKey::Tab),
             );
             assert_eq!(act, Some(expected));
         }
 
-        // Shift+Tab from Settings lands on TagBarEnd (`+` add chip).
         let back_from_settings = resolve_search_window_key(
             KeyPhase::Preview,
-            SearchKeyState {
-                zone: FocusZone::Settings,
-                is_search_caret_at_end: true,
-                is_type_menu_open: false,
-            },
+            state_for(FocusZone::Settings),
             SearchKeyStroke {
                 key: LogicalKey::Tab,
                 ctrl: false,
@@ -275,11 +165,7 @@ mod tests {
     fn right_arrow_leaves_search_input_only_at_caret_end() {
         let at_end = resolve_search_window_key(
             KeyPhase::Preview,
-            SearchKeyState {
-                zone: FocusZone::SearchInput,
-                is_search_caret_at_end: true,
-                is_type_menu_open: false,
-            },
+            state_for(FocusZone::SearchInput),
             SearchKeyStroke::plain(LogicalKey::Right),
         );
         assert_eq!(at_end, Some(SearchWindowKeyAction::FocusTypeFilter));
@@ -287,9 +173,8 @@ mod tests {
         let mid_text = resolve_search_window_key(
             KeyPhase::Preview,
             SearchKeyState {
-                zone: FocusZone::SearchInput,
                 is_search_caret_at_end: false,
-                is_type_menu_open: false,
+                ..state_for(FocusZone::SearchInput)
             },
             SearchKeyStroke::plain(LogicalKey::Right),
         );
@@ -299,9 +184,8 @@ mod tests {
     #[test]
     fn type_menu_open_captures_arrows_and_enter() {
         let state = SearchKeyState {
-            zone: FocusZone::TypeFilter,
-            is_search_caret_at_end: true,
             is_type_menu_open: true,
+            ..state_for(FocusZone::TypeFilter)
         };
         assert_eq!(
             resolve_search_window_key(
@@ -339,11 +223,7 @@ mod tests {
 
     #[test]
     fn bubble_phase_handles_list_navigation_and_ctrl_n_p() {
-        let state = SearchKeyState {
-            zone: FocusZone::PasteList,
-            is_search_caret_at_end: true,
-            is_type_menu_open: false,
-        };
+        let state = state_for(FocusZone::PasteList);
         assert_eq!(
             resolve_search_window_key(
                 KeyPhase::Bubble,
@@ -396,15 +276,10 @@ mod tests {
             ),
             Some(SearchWindowKeyAction::Paste)
         );
-        // Self-contained zones never bubble Enter to Paste.
-        let tag_state = SearchKeyState {
-            zone: FocusZone::TagBar,
-            ..state
-        };
         assert_eq!(
             resolve_search_window_key(
                 KeyPhase::Bubble,
-                tag_state,
+                state_for(FocusZone::TagBar),
                 SearchKeyStroke::plain(LogicalKey::Enter)
             ),
             None

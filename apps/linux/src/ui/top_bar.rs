@@ -11,7 +11,7 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 
-use crate::card_helpers::TagDragReorderState;
+use crate::card_helpers::{TAG_DRAG_LONG_PRESS_TIMEOUT_MS, TagDragReorderState, TagDragSlot};
 use crate::color::ArgbColor;
 use crate::icons::CrossPasteIcon;
 use crate::layout_metrics::{
@@ -519,8 +519,8 @@ impl SearchTopBar {
                 let hit_id = bar
                     .measure_tag_slots()
                     .into_iter()
-                    .find(|&(_, left, w)| start_x >= left && start_x <= left + w)
-                    .map(|(id, _, _)| id);
+                    .find(|slot| start_x >= slot.min_x && start_x <= slot.max_x())
+                    .map(|slot| slot.tag_id);
                 cand_b.set(hit_id);
                 let Some(tag_id) = hit_id else {
                     return;
@@ -529,17 +529,20 @@ impl SearchTopBar {
                 let active_t = active_b.clone();
                 let timer_t = timer_b.clone();
                 let last_t = last_b.clone();
-                let src = glib::timeout_add_local_once(Duration::from_millis(200), move || {
-                    timer_t.borrow_mut().take();
-                    active_t.set(true);
-                    bar_t
-                        .drag_state
-                        .borrow_mut()
-                        .start_drag(tag_id, last_t.get());
-                    if let Some(chip) = bar_t.tag_chip_widgets.borrow().get(&tag_id) {
-                        chip.add_css_class("cp-dragging");
-                    }
-                });
+                let src = glib::timeout_add_local_once(
+                    Duration::from_millis(u64::from(TAG_DRAG_LONG_PRESS_TIMEOUT_MS)),
+                    move || {
+                        timer_t.borrow_mut().take();
+                        active_t.set(true);
+                        bar_t
+                            .drag_state
+                            .borrow_mut()
+                            .start_drag(tag_id, last_t.get());
+                        if let Some(chip) = bar_t.tag_chip_widgets.borrow().get(&tag_id) {
+                            chip.add_css_class("cp-dragging");
+                        }
+                    },
+                );
                 *timer_b.borrow_mut() = Some(src);
             });
         }
@@ -610,6 +613,10 @@ impl SearchTopBar {
         }
         let char_len = self.search_entry.text().chars().count() as i32;
         self.search_entry.position() >= char_len
+    }
+
+    pub fn is_search_empty(&self) -> bool {
+        !self.is_composing.get() && self.search_entry.text().is_empty()
     }
 
     pub fn is_composing(&self) -> bool {
@@ -1466,7 +1473,7 @@ impl SearchTopBar {
         chip
     }
 
-    fn measure_tag_slots(&self) -> Vec<(i64, f64, f64)> {
+    fn measure_tag_slots(&self) -> Vec<TagDragSlot> {
         let ids = self.drag_state.borrow().display_ids().to_vec();
         let widgets = self.tag_chip_widgets.borrow();
         let mut slots = Vec::with_capacity(ids.len());
@@ -1474,7 +1481,11 @@ impl SearchTopBar {
             if let Some(widget) = widgets.get(&id)
                 && let Some(bounds) = widget.compute_bounds(&self.tags_box)
             {
-                slots.push((id, f64::from(bounds.x()), f64::from(bounds.width())));
+                slots.push(TagDragSlot::new(
+                    id,
+                    f64::from(bounds.x()),
+                    f64::from(bounds.width()),
+                ));
             }
         }
         slots

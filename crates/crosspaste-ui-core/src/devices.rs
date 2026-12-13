@@ -429,6 +429,188 @@ impl StickyDeviceGroups {
     }
 }
 
+/// Default Pairing v3 PIN lifetime in seconds (Kotlin `PairingV3.DEFAULT_PIN_LIFETIME = 30.seconds`).
+pub const PAIRING_DEFAULT_PIN_LIFETIME_SECONDS: f64 = 30.0;
+
+/// Default Pairing v3 acceptance window renewal interval in seconds
+/// (Kotlin `PairingAcceptanceWindow.DEFAULT_WINDOW_DURATION / 2 = 2.5 minutes`).
+pub const PAIRING_ACCEPTANCE_WINDOW_RENEW_INTERVAL_SECS: u64 = 150;
+
+/// Fixed QR bitmap resolution matching Kotlin `val qrBitmapSize = 512`.
+pub const PAIRING_QR_BITMAP_SIZE: i32 = 512;
+
+/// ZXing `QRCodeWriter` default quiet zone (4 modules per side).
+pub const PAIRING_QR_QUIET_ZONE_MODULES: i32 = 4;
+
+/// QR display width ratio matching Kotlin `(maxWidth * 0.65f).coerceIn(120.dp, 320.dp)`.
+pub const PAIRING_QR_WIDTH_RATIO: f64 = 0.65;
+
+/// Minimum QR display size in logical pixels.
+pub const PAIRING_QR_MIN_DISPLAY_SIZE: f64 = 120.0;
+
+/// Maximum QR display size in logical pixels.
+pub const PAIRING_QR_MAX_DISPLAY_SIZE: f64 = 320.0;
+
+/// Default QR token lifetime in seconds matching Kotlin `AppTokenService` (`100 * 300ms = 30s`).
+pub const PAIRING_QR_LIFETIME_SECONDS: i64 = 30;
+
+/// Pairing v3 6-digit PIN length.
+pub const PAIRING_PIN_LENGTH: usize = 6;
+
+/// Default CrossPaste sync server port string.
+pub const DEFAULT_SYNC_PORT: &str = "13129";
+
+/// Returns `true` for acceptor states that auto-close their own token card
+/// (`Trusted` and `Cancelled`), matching Kotlin `PairingV3TokenCards.kt`.
+pub fn is_pairing_session_self_dismissing(state: PairingSessionState) -> bool {
+    matches!(
+        state,
+        PairingSessionState::Trusted | PairingSessionState::Cancelled
+    )
+}
+
+/// Filters Pairing v3 sessions down to those where the local device is the acceptor.
+pub fn acceptor_pairing_sessions(
+    sessions: &[PairingSessionViewModel],
+) -> Vec<PairingSessionViewModel> {
+    sessions
+        .iter()
+        .filter(|s| s.role == PairingRole::Acceptor)
+        .cloned()
+        .collect()
+}
+
+/// Sessions that need a visible floating token card on the acceptor side, matching Kotlin
+/// `PairingV3TokenCards.kt`.
+///
+/// Self-dismissing states (`Trusted`, `Cancelled`) auto-close; `Rejected` is hidden without being
+/// dismissed so the initiator's next request still receives `PAIRING_REJECTED`.
+pub fn visible_token_card_sessions(
+    sessions: &[PairingSessionViewModel],
+) -> Vec<PairingSessionViewModel> {
+    sessions
+        .iter()
+        .filter(|s| {
+            s.role == PairingRole::Acceptor
+                && !is_pairing_session_self_dismissing(s.state)
+                && s.state != PairingSessionState::Rejected
+        })
+        .cloned()
+        .collect()
+}
+
+/// Returns acceptor session IDs in self-dismissing states (`Trusted` / `Cancelled`).
+pub fn self_dismissing_session_ids(sessions: &[PairingSessionViewModel]) -> Vec<String> {
+    sessions
+        .iter()
+        .filter(|s| s.role == PairingRole::Acceptor && is_pairing_session_self_dismissing(s.state))
+        .map(|s| s.session_id.clone())
+        .collect()
+}
+
+/// Returns the most recent initiator session targeting `peer_app_instance_id`.
+pub fn latest_initiator_session(
+    sessions: &[PairingSessionViewModel],
+    peer_app_instance_id: &str,
+) -> Option<PairingSessionViewModel> {
+    sessions
+        .iter()
+        .filter(|s| {
+            s.role == PairingRole::Initiator && s.peer_app_instance_id == peer_app_instance_id
+        })
+        .max_by_key(|s| s.created_at)
+        .cloned()
+}
+
+/// Returns the most recent non-terminal initiator session targeting `peer_app_instance_id`.
+pub fn latest_active_initiator_session(
+    sessions: &[PairingSessionViewModel],
+    peer_app_instance_id: &str,
+) -> Option<PairingSessionViewModel> {
+    sessions
+        .iter()
+        .filter(|s| {
+            s.role == PairingRole::Initiator
+                && s.peer_app_instance_id == peer_app_instance_id
+                && !s.state.is_terminal()
+        })
+        .max_by_key(|s| s.created_at)
+        .cloned()
+}
+
+/// Rounded-up whole seconds remaining before `expires_at_ms` (epoch millis), clamped at `0`.
+pub fn pairing_seconds_until(expires_at_ms: i64, now_epoch_ms: i64) -> i64 {
+    let diff = expires_at_ms.saturating_sub(now_epoch_ms);
+    if diff <= 0 {
+        0
+    } else {
+        diff.saturating_add(999) / 1000
+    }
+}
+
+/// Draining progress bar fraction in `[0.0, 1.0]` for a Pairing v3 PIN countdown.
+pub fn pairing_pin_progress(seconds_remaining: i64, lifetime_seconds: f64) -> f64 {
+    if !lifetime_seconds.is_finite() || lifetime_seconds <= 0.0 {
+        return 0.0;
+    }
+    ((seconds_remaining as f64) / lifetime_seconds).clamp(0.0, 1.0)
+}
+
+/// Computes the clamped logical QR display size matching Kotlin
+/// `(availableWidth * 0.65f).coerceIn(120.dp, 320.dp)`.
+pub fn pairing_qr_display_size(available_width: f64) -> f64 {
+    if !available_width.is_finite() {
+        return PAIRING_QR_MIN_DISPLAY_SIZE;
+    }
+    (available_width * PAIRING_QR_WIDTH_RATIO)
+        .clamp(PAIRING_QR_MIN_DISPLAY_SIZE, PAIRING_QR_MAX_DISPLAY_SIZE)
+}
+
+/// Whole seconds remaining before the current QR payload expires, clamped to `0..=30`.
+/// Returns `30` while loading (`expires_at_ms <= 0`) so the countdown never flashes `0`.
+pub fn pairing_qr_seconds_remaining(expires_at_ms: i64, now_epoch_ms: i64) -> i64 {
+    if expires_at_ms <= 0 {
+        return PAIRING_QR_LIFETIME_SECONDS;
+    }
+    pairing_seconds_until(expires_at_ms, now_epoch_ms).min(PAIRING_QR_LIFETIME_SECONDS)
+}
+
+/// Sanitizes an IPv4 input field to ASCII digits and `.`, limited to 15 characters.
+pub fn format_ip_input(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.')
+        .take(15)
+        .collect()
+}
+
+/// Sanitizes a TCP port input field to ASCII digits, limited to 5 characters without rewriting
+/// out-of-range numbers into a different valid port; callers validate via [`parse_valid_port`].
+pub fn sanitize_port_input(raw: &str) -> String {
+    raw.chars().filter(char::is_ascii_digit).take(5).collect()
+}
+
+/// Sanitizes a 6-digit Pairing v3 PIN input field to ASCII digits, limited to 6 characters.
+pub fn sanitize_pin_input(raw: &str) -> String {
+    raw.chars()
+        .filter(char::is_ascii_digit)
+        .take(PAIRING_PIN_LENGTH)
+        .collect()
+}
+
+/// Parses a valid TCP port (`1..=65535`).
+pub fn parse_valid_port(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim();
+    if !is_valid_port(trimmed) {
+        return None;
+    }
+    trimmed.parse::<u16>().ok()
+}
+
+/// Returns `true` when both the IPv4 address and TCP port are valid for manual device addition.
+pub fn is_valid_add_device_input(ip: &str, port: &str) -> bool {
+    is_valid_ipv4(ip) && parse_valid_port(port).is_some()
+}
+
 /// Validates an IPv4 address string (matching Kotlin `NetUtils.isValidIp`).
 pub fn is_valid_ipv4(input: &str) -> bool {
     input.trim().parse::<Ipv4Addr>().is_ok()
@@ -1607,6 +1789,9 @@ mod tests {
     #[test]
     fn ip_and_port_validation_match_kotlin_rules() {
         assert!(is_valid_ipv4("192.168.0.10"));
+        assert!(is_valid_ipv4("0.0.0.0"));
+        assert!(!is_valid_ipv4("192.168.001.10"));
+        assert!(!is_valid_ipv4("01.2.3.4"));
         assert!(!is_valid_ipv4("999.168.0.10"));
         assert!(!is_valid_ipv4("not-an-ip"));
         assert!(is_valid_port("13129"));
@@ -1614,6 +1799,142 @@ mod tests {
         assert!(!is_valid_port("0"));
         assert!(!is_valid_port("65536"));
         assert!(!is_valid_port("abc"));
+
+        assert_eq!(format_ip_input("192.168.0.10abc"), "192.168.0.10");
+        assert_eq!(format_ip_input("123.456.789.012345"), "123.456.789.012");
+        assert_eq!(sanitize_port_input("99999x"), "99999");
+        assert_eq!(sanitize_pin_input("48-29 1099"), "482910");
+        assert_eq!(parse_valid_port("13129"), Some(13129));
+        assert_eq!(parse_valid_port("0"), None);
+        assert_eq!(parse_valid_port("99999"), None);
+        assert!(is_valid_add_device_input("192.168.1.25", "13129"));
+        assert!(!is_valid_add_device_input("192.168.1.25", "0"));
+        assert!(!is_valid_add_device_input("bad", "13129"));
+    }
+
+    fn make_pairing_session(
+        id: &str,
+        role: PairingRole,
+        peer_id: &str,
+        state: PairingSessionState,
+        created_at: i64,
+    ) -> PairingSessionViewModel {
+        PairingSessionViewModel {
+            session_id: id.into(),
+            role,
+            peer_display_name: "Peer".into(),
+            peer_app_instance_id: peer_id.into(),
+            peer_key_fingerprint_display: "AA11".into(),
+            pin: Some("123456".into()),
+            pin_expires_at: 35_000,
+            token_generation: 1,
+            state,
+            created_at,
+        }
+    }
+
+    #[test]
+    fn pairing_token_card_logic_filters_and_computes_countdown() {
+        let sessions = vec![
+            make_pairing_session(
+                "acc-pin",
+                PairingRole::Acceptor,
+                "m1",
+                PairingSessionState::PinAvailable,
+                100,
+            ),
+            make_pairing_session(
+                "acc-trusted",
+                PairingRole::Acceptor,
+                "m2",
+                PairingSessionState::Trusted,
+                101,
+            ),
+            make_pairing_session(
+                "acc-cancelled",
+                PairingRole::Acceptor,
+                "m3",
+                PairingSessionState::Cancelled,
+                102,
+            ),
+            make_pairing_session(
+                "acc-rejected",
+                PairingRole::Acceptor,
+                "m4",
+                PairingSessionState::Rejected,
+                103,
+            ),
+            make_pairing_session(
+                "acc-expired",
+                PairingRole::Acceptor,
+                "m5",
+                PairingSessionState::Expired,
+                104,
+            ),
+            make_pairing_session(
+                "init-old",
+                PairingRole::Initiator,
+                "peer-1",
+                PairingSessionState::PinAvailable,
+                105,
+            ),
+            make_pairing_session(
+                "init-terminal",
+                PairingRole::Initiator,
+                "peer-1",
+                PairingSessionState::Expired,
+                200,
+            ),
+        ];
+
+        assert_eq!(acceptor_pairing_sessions(&sessions).len(), 5);
+
+        let visible: Vec<String> = visible_token_card_sessions(&sessions)
+            .into_iter()
+            .map(|s| s.session_id)
+            .collect();
+        assert_eq!(visible, vec!["acc-pin", "acc-expired"]);
+
+        assert_eq!(
+            self_dismissing_session_ids(&sessions),
+            vec!["acc-trusted", "acc-cancelled"]
+        );
+
+        assert_eq!(
+            latest_initiator_session(&sessions, "peer-1").map(|s| s.session_id),
+            Some("init-terminal".into())
+        );
+        assert_eq!(
+            latest_active_initiator_session(&sessions, "peer-1").map(|s| s.session_id),
+            Some("init-old".into())
+        );
+
+        assert_eq!(pairing_seconds_until(10_000, 10_000), 0);
+        assert_eq!(pairing_seconds_until(9_500, 10_000), 0);
+        assert_eq!(pairing_seconds_until(10_001, 10_000), 1);
+        assert_eq!(pairing_seconds_until(40_000, 10_000), 30);
+
+        assert_eq!(
+            pairing_pin_progress(0, PAIRING_DEFAULT_PIN_LIFETIME_SECONDS),
+            0.0
+        );
+        assert!(
+            (pairing_pin_progress(15, PAIRING_DEFAULT_PIN_LIFETIME_SECONDS) - 0.5).abs() < 1e-6
+        );
+        assert_eq!(
+            pairing_pin_progress(45, PAIRING_DEFAULT_PIN_LIFETIME_SECONDS),
+            1.0
+        );
+        assert_eq!(pairing_pin_progress(15, 0.0), 0.0);
+
+        assert_eq!(pairing_qr_display_size(100.0), 120.0);
+        assert!((pairing_qr_display_size(408.0) - 265.2).abs() < 1e-6);
+        assert_eq!(pairing_qr_display_size(800.0), 320.0);
+        assert_eq!(pairing_qr_seconds_remaining(0, 1_000_000), 30);
+        assert_eq!(pairing_qr_seconds_remaining(-1, 1_000_000), 30);
+        assert_eq!(pairing_qr_seconds_remaining(1_011_200, 1_000_000), 12);
+        assert_eq!(pairing_qr_seconds_remaining(1_045_000, 1_000_000), 30);
+        assert_eq!(pairing_qr_seconds_remaining(999_000, 1_000_000), 0);
     }
 
     #[test]

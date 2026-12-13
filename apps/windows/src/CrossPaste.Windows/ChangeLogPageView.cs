@@ -332,62 +332,60 @@ internal sealed partial class ChangeLogPageView : Grid
 
     private UIElement BuildChangelogLine(string line, FontFamily fontFamily)
     {
-        var trimmed = line.Trim();
-        if (string.IsNullOrEmpty(trimmed))
+        switch (CrosspasteFfiMethods.ParseChangelogLine(line))
         {
-            return new Border { Height = 8 };
+            case UiChangelogLineKind.Blank:
+                return new Border { Height = 8 };
+
+            case UiChangelogLineKind.Heading heading:
+                return BuildInlineTextBlock(
+                    heading.Text,
+                    fontFamily,
+                    fontSize: 14,
+                    fontWeight: FontWeights.SemiBold,
+                    baseArgb: _palette.Scheme.OnSurface);
+
+            case UiChangelogLineKind.Bullet bullet:
+                var row = new Grid
+                {
+                    ColumnSpacing = 8,
+                };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                var bulletDot = new TextBlock
+                {
+                    Text = "•",
+                    FontFamily = fontFamily,
+                    FontSize = 13,
+                    Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
+                };
+                Grid.SetColumn(bulletDot, 0);
+                row.Children.Add(bulletDot);
+
+                var body = BuildInlineTextBlock(
+                    bullet.Text,
+                    fontFamily,
+                    fontSize: 13,
+                    fontWeight: FontWeights.Normal,
+                    baseArgb: _palette.Scheme.OnSurfaceVariant);
+                Grid.SetColumn(body, 1);
+                row.Children.Add(body);
+                return row;
+
+            case UiChangelogLineKind.Body bodyText:
+                var paragraph = BuildInlineTextBlock(
+                    bodyText.Text,
+                    fontFamily,
+                    fontSize: 13,
+                    fontWeight: FontWeights.Normal,
+                    baseArgb: _palette.Scheme.OnSurfaceVariant);
+                paragraph.Margin = new Thickness(10, 0, 0, 0);
+                return paragraph;
+
+            default:
+                return new Border { Height = 8 };
         }
-
-        if (trimmed.StartsWith("## ", StringComparison.Ordinal))
-        {
-            var heading = trimmed[3..].Trim();
-            return BuildInlineTextBlock(
-                heading,
-                fontFamily,
-                fontSize: 14,
-                fontWeight: FontWeights.SemiBold,
-                baseArgb: _palette.Scheme.OnSurface);
-        }
-
-        if (trimmed.StartsWith("- ", StringComparison.Ordinal))
-        {
-            var content = trimmed[2..].Trim();
-            var row = new Grid
-            {
-                ColumnSpacing = 8,
-            };
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            var bullet = new TextBlock
-            {
-                Text = "•",
-                FontFamily = fontFamily,
-                FontSize = 13,
-                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
-            };
-            Grid.SetColumn(bullet, 0);
-            row.Children.Add(bullet);
-
-            var body = BuildInlineTextBlock(
-                content,
-                fontFamily,
-                fontSize: 13,
-                fontWeight: FontWeights.Normal,
-                baseArgb: _palette.Scheme.OnSurfaceVariant);
-            Grid.SetColumn(body, 1);
-            row.Children.Add(body);
-            return row;
-        }
-
-        var paragraph = BuildInlineTextBlock(
-            trimmed,
-            fontFamily,
-            fontSize: 13,
-            fontWeight: FontWeights.Normal,
-            baseArgb: _palette.Scheme.OnSurfaceVariant);
-        paragraph.Margin = new Thickness(10, 0, 0, 0);
-        return paragraph;
     }
 
     private TextBlock BuildInlineTextBlock(

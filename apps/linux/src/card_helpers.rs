@@ -1,14 +1,16 @@
-//! Thin Linux shell adapters over `crosspaste_ui_core::card_display` plus GTK tag drag reorder
-//! state (`TagDragReorderState`, slated for Phase 1 / Step 1E `search_navigation.rs`).
+//! Thin Linux shell adapters over `crosspaste_ui_core::card_display` and
+//! `crosspaste_ui_core::search_navigation`.
 
 use std::path::Path;
 
 use crosspaste_ui_core::SmartImageContentScale;
 
 pub use crosspaste_ui_core::{
-    CARD_DRAG_PREVIEW_OPACITY, CARD_DRAG_PREVIEW_SCALE, TitleEditDecision, compose_file_subtitle,
-    decide_title_edit, format_count_badge, merge_rich_text_styles, parse_rtf_to_rich_text,
-    resolve_file_card_display_info, rich_text_from_styled_segments, url_char_budget,
+    CARD_DRAG_PREVIEW_OPACITY, CARD_DRAG_PREVIEW_SCALE, TAG_DRAG_LIFT_SCALE,
+    TAG_DRAG_LONG_PRESS_TIMEOUT_MS, TagDragReorderState, TagDragSlot, TitleEditDecision,
+    compose_file_subtitle, decide_title_edit, format_count_badge, merge_rich_text_styles,
+    parse_rtf_to_rich_text, resolve_file_card_display_info, rich_text_from_styled_segments,
+    url_char_budget,
 };
 
 /// How an image should be scaled and aligned inside a card content box.
@@ -159,112 +161,6 @@ pub fn compute_card_drag_hotspot(
     (hotspot.x, hotspot.y)
 }
 
-/// Pure-Rust state machine for horizontal tag drag reordering (`SearchTagsView.kt`).
-///
-/// Uses the center-crossed-center swap rule so swaps have hysteresis ≈ half a chip width
-/// and never oscillate on layout refresh.
-#[derive(Debug, Clone)]
-pub struct TagDragReorderState {
-    display_ids: Vec<i64>,
-    dragging_id: Option<i64>,
-    drag_offset_x: f64,
-}
-
-impl TagDragReorderState {
-    pub fn new(initial_ids: Vec<i64>) -> Self {
-        Self {
-            display_ids: initial_ids,
-            dragging_id: None,
-            drag_offset_x: 0.0,
-        }
-    }
-
-    pub fn display_ids(&self) -> &[i64] {
-        &self.display_ids
-    }
-
-    pub fn dragging_id(&self) -> Option<i64> {
-        self.dragging_id
-    }
-
-    pub fn drag_offset_x(&self) -> f64 {
-        self.drag_offset_x
-    }
-
-    pub fn sync_from_source(&mut self, source_ids: Vec<i64>) {
-        if self.dragging_id.is_none() {
-            self.display_ids = source_ids;
-        }
-    }
-
-    pub fn start_drag(&mut self, tag_id: i64, initial_drift_x: f64) {
-        self.dragging_id = Some(tag_id);
-        self.drag_offset_x = initial_drift_x;
-    }
-
-    /// Updates drag offset and performs a center-crossed-center swap if needed.
-    /// `slots` is a slice of `(tag_id, left_x, width)` in display order.
-    /// Returns `true` if `display_ids` order changed.
-    pub fn handle_drag_move(&mut self, delta_x: f64, slots: &[(i64, f64, f64)]) -> bool {
-        self.drag_offset_x += delta_x;
-        let Some(dragging_id) = self.dragging_id else {
-            return false;
-        };
-        let Some(&(_, dragged_left, dragged_w)) =
-            slots.iter().find(|(id, _, _)| *id == dragging_id)
-        else {
-            return false;
-        };
-        let dragged_center = dragged_left + dragged_w / 2.0 + self.drag_offset_x;
-
-        let target = slots.iter().find(|&&(other_id, other_left, other_w)| {
-            if other_id == dragging_id {
-                return false;
-            }
-            let other_center = other_left + other_w / 2.0;
-            if other_left > dragged_left {
-                dragged_center > other_center
-            } else if other_left < dragged_left {
-                dragged_center < other_center
-            } else {
-                false
-            }
-        });
-
-        let Some(&(target_id, target_left, _)) = target else {
-            return false;
-        };
-
-        let Some(from) = self.display_ids.iter().position(|&id| id == dragging_id) else {
-            return false;
-        };
-        let Some(to) = self.display_ids.iter().position(|&id| id == target_id) else {
-            return false;
-        };
-        if from == to {
-            return false;
-        }
-
-        self.drag_offset_x += dragged_left - target_left;
-        let moved = self.display_ids.remove(from);
-        self.display_ids.insert(to, moved);
-        true
-    }
-
-    /// Ends the drag and returns the new ID order if it differs from `persisted_ids`.
-    pub fn finalize_drag(&mut self, persisted_ids: &[i64]) -> Option<Vec<i64>> {
-        self.dragging_id = None;
-        self.drag_offset_x = 0.0;
-        (self.display_ids != persisted_ids).then(|| self.display_ids.clone())
-    }
-
-    pub fn cancel_drag(&mut self, persisted_ids: Vec<i64>) {
-        self.display_ids = persisted_ids;
-        self.dragging_id = None;
-        self.drag_offset_x = 0.0;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,7 +224,11 @@ mod tests {
     fn tag_drag_reorder_swaps_when_center_crosses_neighbor_center() {
         let mut state = TagDragReorderState::new(vec![10, 20, 30]);
         state.start_drag(10, 0.0);
-        let slots = [(10, 0.0, 80.0), (20, 88.0, 80.0), (30, 176.0, 80.0)];
+        let slots = [
+            TagDragSlot::new(10, 0.0, 80.0),
+            TagDragSlot::new(20, 88.0, 80.0),
+            TagDragSlot::new(30, 176.0, 80.0),
+        ];
 
         assert!(!state.handle_drag_move(50.0, &slots));
         assert_eq!(state.display_ids(), &[10, 20, 30]);

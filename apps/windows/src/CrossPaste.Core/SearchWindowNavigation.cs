@@ -74,163 +74,87 @@ public enum SearchWindowKeyAction
 }
 
 /// <summary>
-/// 1:1 port of Kotlin <c>resolveSearchWindowKey</c> (<c>SearchWindowKeys.kt</c>).
+/// Thin C# adapter over <c>crosspaste_ui_core::search_navigation::resolve_search_window_key</c>.
 /// </summary>
 public static class SearchWindowKeyRouter
 {
-    private static readonly (SearchFocusZone Zone, SearchWindowKeyAction Action)[] TabOrder =
-    [
-        (SearchFocusZone.SearchInput, SearchWindowKeyAction.FocusSearchInput),
-        (SearchFocusZone.TypeFilter, SearchWindowKeyAction.FocusTypeFilter),
-        (SearchFocusZone.TagBar, SearchWindowKeyAction.FocusTagBar),
-        (SearchFocusZone.Settings, SearchWindowKeyAction.FocusSettings),
-        (SearchFocusZone.PasteList, SearchWindowKeyAction.FocusPasteList),
-    ];
-
     public static SearchWindowKeyAction? Resolve(
         SearchKeyPhase phase,
         SearchKeyState state,
         SearchKeyStroke stroke)
     {
-        if (state.IsComposing)
-        {
-            return null;
-        }
-
-        return phase switch
-        {
-            SearchKeyPhase.Preview => ResolveTabKey(state.Zone, stroke) ?? ResolvePreviewKey(state, stroke),
-            SearchKeyPhase.Bubble => ResolveBubbleKey(state, stroke),
-            _ => null,
-        };
+        var resolved = CrosspasteFfiMethods.ResolveSearchWindowKey(
+            ToFfiPhase(phase),
+            new UiSearchKeyState(
+                Zone: ToFfiZone(state.Zone),
+                IsSearchCaretAtEnd: state.IsSearchCaretAtEnd,
+                IsSearchEmpty: state.IsSearchEmpty,
+                IsTypeMenuOpen: state.IsTypeMenuOpen,
+                IsRightToLeft: state.IsRightToLeft,
+                IsComposing: state.IsComposing),
+            new UiSearchKeyStroke(
+                Key: ToFfiKey(stroke.Key),
+                Ctrl: stroke.IsCtrlPressed,
+                Shift: stroke.IsShiftPressed,
+                Alt: stroke.IsAltPressed,
+                Meta: stroke.IsMetaPressed));
+        return resolved is UiSearchWindowKeyAction action ? FromFfiAction(action) : null;
     }
 
-    private static SearchKeyCode LogicalKey(SearchKeyCode key, bool isRightToLeft)
+    private static UiSearchKeyPhase ToFfiPhase(SearchKeyPhase phase) => phase switch
     {
-        if (!isRightToLeft)
-        {
-            return key;
-        }
-        return key switch
-        {
-            SearchKeyCode.Left => SearchKeyCode.Right,
-            SearchKeyCode.Right => SearchKeyCode.Left,
-            _ => key,
-        };
-    }
-
-    private static SearchWindowKeyAction? ResolveTabKey(SearchFocusZone zone, SearchKeyStroke stroke)
-    {
-        if (stroke.Key != SearchKeyCode.Tab || stroke.IsCtrlPressed || stroke.IsAltPressed || stroke.IsMetaPressed)
-        {
-            return null;
-        }
-
-        var index = Array.FindIndex(TabOrder, entry => entry.Zone == zone);
-        if (index < 0)
-        {
-            return null;
-        }
-
-        var step = stroke.IsShiftPressed ? TabOrder.Length - 1 : 1;
-        var target = TabOrder[(index + step) % TabOrder.Length].Action;
-        if (stroke.IsShiftPressed && target == SearchWindowKeyAction.FocusTagBar)
-        {
-            return SearchWindowKeyAction.FocusTagBarEnd;
-        }
-
-        return target;
-    }
-
-    private static SearchWindowKeyAction? ResolvePreviewKey(SearchKeyState state, SearchKeyStroke stroke)
-    {
-        var key = LogicalKey(stroke.Key, state.IsRightToLeft);
-        switch (state.Zone)
-        {
-            case SearchFocusZone.SearchInput:
-                if (key == SearchKeyCode.Down)
-                {
-                    return SearchWindowKeyAction.FocusPasteList;
-                }
-                var canLeaveSearchInput = state.IsRightToLeft ? state.IsSearchEmpty : state.IsSearchCaretAtEnd;
-                if (key == SearchKeyCode.Right && stroke.HasNoModifier && canLeaveSearchInput)
-                {
-                    return SearchWindowKeyAction.FocusTypeFilter;
-                }
-                return null;
-
-            case SearchFocusZone.TypeFilter:
-                return state.IsTypeMenuOpen
-                    ? ResolveTypeMenuKey(stroke)
-                    : ResolveTypeFilterKey(key);
-
-            case SearchFocusZone.TagBar:
-                return key switch
-                {
-                    SearchKeyCode.Left => SearchWindowKeyAction.HighlightPrevTag,
-                    SearchKeyCode.Right => SearchWindowKeyAction.HighlightNextTag,
-                    SearchKeyCode.Enter or SearchKeyCode.Space => SearchWindowKeyAction.ActivateTag,
-                    SearchKeyCode.Down => SearchWindowKeyAction.FocusPasteList,
-                    _ => null,
-                };
-
-            case SearchFocusZone.Settings:
-                return key switch
-                {
-                    SearchKeyCode.Left => SearchWindowKeyAction.FocusTagBarEnd,
-                    SearchKeyCode.Enter or SearchKeyCode.Space => SearchWindowKeyAction.OpenSettings,
-                    SearchKeyCode.Down => SearchWindowKeyAction.FocusPasteList,
-                    _ => null,
-                };
-
-            case SearchFocusZone.PasteList:
-            default:
-                return null;
-        }
-    }
-
-    private static SearchWindowKeyAction ResolveTypeFilterKey(SearchKeyCode key) => key switch
-    {
-        SearchKeyCode.Enter or SearchKeyCode.Space => SearchWindowKeyAction.OpenTypeMenu,
-        SearchKeyCode.Left or SearchKeyCode.Up => SearchWindowKeyAction.FocusSearchInput,
-        SearchKeyCode.Right => SearchWindowKeyAction.FocusTagBar,
-        SearchKeyCode.Down => SearchWindowKeyAction.FocusPasteList,
-        _ => SearchWindowKeyAction.Consume,
+        SearchKeyPhase.Preview => UiSearchKeyPhase.Preview,
+        SearchKeyPhase.Bubble => UiSearchKeyPhase.Bubble,
+        _ => UiSearchKeyPhase.Preview,
     };
 
-    private static SearchWindowKeyAction ResolveTypeMenuKey(SearchKeyStroke stroke) => stroke.Key switch
+    private static UiSearchFocusZone ToFfiZone(SearchFocusZone zone) => zone switch
     {
-        SearchKeyCode.Up => SearchWindowKeyAction.HighlightPrevType,
-        SearchKeyCode.Down => SearchWindowKeyAction.HighlightNextType,
-        SearchKeyCode.Enter or SearchKeyCode.Space => SearchWindowKeyAction.ConfirmType,
-        _ => SearchWindowKeyAction.Consume,
+        SearchFocusZone.SearchInput => UiSearchFocusZone.SearchInput,
+        SearchFocusZone.TypeFilter => UiSearchFocusZone.TypeFilter,
+        SearchFocusZone.TagBar => UiSearchFocusZone.TagBar,
+        SearchFocusZone.Settings => UiSearchFocusZone.Settings,
+        SearchFocusZone.PasteList => UiSearchFocusZone.PasteList,
+        _ => UiSearchFocusZone.PasteList,
     };
 
-    private static SearchWindowKeyAction? ResolveBubbleKey(SearchKeyState state, SearchKeyStroke stroke)
+    private static UiSearchKeyCode ToFfiKey(SearchKeyCode key) => key switch
     {
-        if (state.Zone is SearchFocusZone.TypeFilter or SearchFocusZone.TagBar or SearchFocusZone.Settings)
-        {
-            return null;
-        }
+        SearchKeyCode.Tab => UiSearchKeyCode.Tab,
+        SearchKeyCode.Enter => UiSearchKeyCode.Enter,
+        SearchKeyCode.Space => UiSearchKeyCode.Space,
+        SearchKeyCode.Left => UiSearchKeyCode.Left,
+        SearchKeyCode.Right => UiSearchKeyCode.Right,
+        SearchKeyCode.Up => UiSearchKeyCode.Up,
+        SearchKeyCode.Down => UiSearchKeyCode.Down,
+        SearchKeyCode.LetterN => UiSearchKeyCode.LetterN,
+        SearchKeyCode.LetterP => UiSearchKeyCode.LetterP,
+        SearchKeyCode.Escape => UiSearchKeyCode.Escape,
+        _ => UiSearchKeyCode.Other,
+    };
 
-        var key = LogicalKey(stroke.Key, state.IsRightToLeft);
-        return key switch
-        {
-            SearchKeyCode.Enter => !stroke.IsCtrlPressed && !stroke.IsAltPressed && !stroke.IsMetaPressed
-                ? SearchWindowKeyAction.Paste
-                : null,
-            SearchKeyCode.Up => stroke.HasNoModifier ? SearchWindowKeyAction.FocusSearchInput : null,
-            SearchKeyCode.Left => stroke.HasNoModifier ? SearchWindowKeyAction.SelectPrev : null,
-            SearchKeyCode.Right => stroke.HasNoModifier ? SearchWindowKeyAction.SelectNext : null,
-            SearchKeyCode.LetterN => stroke.IsCtrlPressed && !stroke.IsShiftPressed && !stroke.IsAltPressed && !stroke.IsMetaPressed
-                ? SearchWindowKeyAction.SelectNext
-                : null,
-            SearchKeyCode.LetterP => stroke.IsCtrlPressed && !stroke.IsShiftPressed && !stroke.IsAltPressed && !stroke.IsMetaPressed
-                ? SearchWindowKeyAction.SelectPrev
-                : null,
-            _ => null,
-        };
-    }
+    private static SearchWindowKeyAction FromFfiAction(UiSearchWindowKeyAction action) => action switch
+    {
+        UiSearchWindowKeyAction.Paste => SearchWindowKeyAction.Paste,
+        UiSearchWindowKeyAction.SelectPrev => SearchWindowKeyAction.SelectPrev,
+        UiSearchWindowKeyAction.SelectNext => SearchWindowKeyAction.SelectNext,
+        UiSearchWindowKeyAction.OpenTypeMenu => SearchWindowKeyAction.OpenTypeMenu,
+        UiSearchWindowKeyAction.HighlightPrevType => SearchWindowKeyAction.HighlightPrevType,
+        UiSearchWindowKeyAction.HighlightNextType => SearchWindowKeyAction.HighlightNextType,
+        UiSearchWindowKeyAction.ConfirmType => SearchWindowKeyAction.ConfirmType,
+        UiSearchWindowKeyAction.HighlightPrevTag => SearchWindowKeyAction.HighlightPrevTag,
+        UiSearchWindowKeyAction.HighlightNextTag => SearchWindowKeyAction.HighlightNextTag,
+        UiSearchWindowKeyAction.ActivateTag => SearchWindowKeyAction.ActivateTag,
+        UiSearchWindowKeyAction.OpenSettings => SearchWindowKeyAction.OpenSettings,
+        UiSearchWindowKeyAction.FocusSearchInput => SearchWindowKeyAction.FocusSearchInput,
+        UiSearchWindowKeyAction.FocusTypeFilter => SearchWindowKeyAction.FocusTypeFilter,
+        UiSearchWindowKeyAction.FocusTagBar => SearchWindowKeyAction.FocusTagBar,
+        UiSearchWindowKeyAction.FocusTagBarEnd => SearchWindowKeyAction.FocusTagBarEnd,
+        UiSearchWindowKeyAction.FocusSettings => SearchWindowKeyAction.FocusSettings,
+        UiSearchWindowKeyAction.FocusPasteList => SearchWindowKeyAction.FocusPasteList,
+        UiSearchWindowKeyAction.Consume => SearchWindowKeyAction.Consume,
+        _ => SearchWindowKeyAction.Consume,
+    };
 }
 
 /// <summary>
@@ -438,62 +362,49 @@ public sealed class TagDragReorderState
     {
         fromIndex = -1;
         toIndex = -1;
-        DragOffsetX += deltaX;
 
-        if (DraggingTagId is not long draggingId
-            || !framesById.TryGetValue(draggingId, out var draggedFrame))
+        if (DraggingTagId is not long draggingId)
         {
+            DragOffsetX += deltaX;
             return false;
         }
 
-        var draggedCenter = draggedFrame.MidX + DragOffsetX;
-
-        long? targetId = null;
-        TagChipFrame targetFrame = default;
-        foreach (var (otherId, otherFrame) in framesById)
+        var displayIds = new long[_displayList.Count];
+        var slots = new List<UiTagDragSlot>(_displayList.Count);
+        for (var i = 0; i < _displayList.Count; i++)
         {
-            if (otherId == draggingId)
+            var id = _displayList[i].Id;
+            displayIds[i] = id;
+            if (framesById.TryGetValue(id, out var frame))
             {
-                continue;
-            }
-            var otherCenter = otherFrame.MidX;
-            var crossed = otherFrame.MinX > draggedFrame.MinX
-                ? draggedCenter > otherCenter
-                : otherFrame.MinX < draggedFrame.MinX && draggedCenter < otherCenter;
-            if (crossed)
-            {
-                targetId = otherId;
-                targetFrame = otherFrame;
-                break;
+                slots.Add(new UiTagDragSlot(TagId: id, MinX: frame.MinX, Width: frame.Width));
             }
         }
 
-        if (targetId is not long swapTargetId)
+        var step = CrosspasteFfiMethods.ComputeTagDragMove(
+            displayIds,
+            draggingId,
+            DragOffsetX,
+            deltaX,
+            slots.ToArray());
+        DragOffsetX = step.NextOffsetX;
+
+        if (!step.Swapped
+            || step.FromIndex < 0
+            || step.FromIndex >= _displayList.Count
+            || step.ToIndex < 0
+            || step.ToIndex >= _displayList.Count
+            || step.FromIndex == step.ToIndex)
         {
             return false;
         }
 
-        var from = _displayList.FindIndex(t => t.Id == draggingId);
-        var to = _displayList.FindIndex(t => t.Id == swapTargetId);
-        if (from < 0 || to < 0 || from == to)
-        {
-            return false;
-        }
+        var moved = _displayList[step.FromIndex];
+        _displayList.RemoveAt(step.FromIndex);
+        _displayList.Insert(step.ToIndex, moved);
 
-        // Compensate using the dragged chip's post-swap layout origin (accounting for unequal widths):
-        // - Moving right: dragged chip lands at `target.MaxX - draggedFrame.Width`.
-        // - Moving left: dragged chip lands at `target.MinX`.
-        var newDraggedMinX = targetFrame.MinX > draggedFrame.MinX
-            ? targetFrame.MaxX - draggedFrame.Width
-            : targetFrame.MinX;
-        DragOffsetX += draggedFrame.MinX - newDraggedMinX;
-
-        var moved = _displayList[from];
-        _displayList.RemoveAt(from);
-        _displayList.Insert(to, moved);
-
-        fromIndex = from;
-        toIndex = to;
+        fromIndex = step.FromIndex;
+        toIndex = step.ToIndex;
         return true;
     }
 

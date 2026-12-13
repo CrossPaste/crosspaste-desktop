@@ -2058,7 +2058,9 @@ pub fn build_changelog_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
         .map(|s| s.app_version.clone())
         .unwrap_or_default();
 
-    let (primary, remaining) = select_changelog_entries(&entries, &current_ver);
+    let selection = select_changelog_entries(&entries, &current_ver);
+    let primary = selection.primary;
+    let remaining = selection.remaining;
     if let Some(entry) = primary {
         root.append(&build_changelog_entry_section(ctrl, &entry));
 
@@ -2129,11 +2131,11 @@ fn build_changelog_entry_section(
                 spacer.set_size_request(-1, 6);
                 section.append(&spacer);
             }
-            ChangelogLineKind::Heading(heading) => {
+            ChangelogLineKind::Heading { text: heading } => {
                 let lbl = build_changelog_inline_label(ctrl, &heading, "cp-changelog-heading");
                 section.append(&lbl);
             }
-            ChangelogLineKind::Bullet(content) => {
+            ChangelogLineKind::Bullet { text: content } => {
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                 let dot = gtk4::Label::new(Some("•"));
                 dot.add_css_class("cp-changelog-body");
@@ -2145,7 +2147,7 @@ fn build_changelog_entry_section(
                 row.append(&lbl);
                 section.append(&row);
             }
-            ChangelogLineKind::Body(text) => {
+            ChangelogLineKind::Body { text } => {
                 let lbl = build_changelog_inline_label(ctrl, &text, "cp-changelog-body");
                 lbl.set_margin_start(10);
                 section.append(&lbl);
@@ -2180,10 +2182,10 @@ fn build_changelog_pango_markup(line: &str) -> String {
     let mut out = String::new();
     for seg in parse_changelog_inline(line) {
         match seg {
-            ChangelogInlineSegment::Text(t) => {
+            ChangelogInlineSegment::Text { value: t } => {
                 out.push_str(&glib::markup_escape_text(&sanitize_for_gtk_label(&t)));
             }
-            ChangelogInlineSegment::Bold(b) => {
+            ChangelogInlineSegment::Bold { value: b } => {
                 out.push_str("<b>");
                 out.push_str(&glib::markup_escape_text(&sanitize_for_gtk_label(&b)));
                 out.push_str("</b>");

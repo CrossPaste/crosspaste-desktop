@@ -100,142 +100,89 @@ public enum SearchWindowKeyAction: Equatable, Sendable {
     case consume
 }
 
-/// 1:1 port of Kotlin `resolveSearchWindowKey` (`SearchWindowKeys.kt`).
+/// Thin Swift adapter over `crosspaste_ui_core::search_navigation::resolve_search_window_key`.
 public enum SearchWindowKeyRouter {
-    private static let tabOrder: [(SearchFocusZone, SearchWindowKeyAction)] = [
-        (.searchInput, .focusSearchInput),
-        (.typeFilter, .focusTypeFilter),
-        (.tagBar, .focusTagBar),
-        (.settings, .focusSettings),
-        (.pasteList, .focusPasteList),
-    ]
-
-    private static let selfContainedZones: Set<SearchFocusZone> = [
-        .typeFilter,
-        .tagBar,
-        .settings,
-    ]
-
     public static func resolve(
         phase: SearchKeyPhase,
         state: SearchKeyState,
         stroke: SearchKeyStroke
     ) -> SearchWindowKeyAction? {
+        guard let resolved = CrossPasteFFI.resolveSearchWindowKey(
+            phase: ffiPhase(phase),
+            state: UiSearchKeyState(
+                zone: ffiZone(state.zone),
+                isSearchCaretAtEnd: state.isSearchCaretAtEnd,
+                isSearchEmpty: state.isSearchEmpty,
+                isTypeMenuOpen: state.isTypeMenuOpen,
+                isRightToLeft: state.isRightToLeft,
+                isComposing: false
+            ),
+            stroke: UiSearchKeyStroke(
+                key: ffiKey(stroke.key),
+                ctrl: stroke.isCtrlPressed,
+                shift: stroke.isShiftPressed,
+                alt: stroke.isAltPressed,
+                meta: stroke.isMetaPressed
+            )
+        ) else {
+            return nil
+        }
+        return mapAction(resolved)
+    }
+
+    private static func ffiPhase(_ phase: SearchKeyPhase) -> UiSearchKeyPhase {
         switch phase {
-        case .preview:
-            return resolveTabKey(zone: state.zone, stroke: stroke)
-                ?? resolvePreviewKey(state: state, stroke: stroke)
-        case .bubble:
-            return resolveBubbleKey(state: state, stroke: stroke)
+        case .preview: return .preview
+        case .bubble: return .bubble
         }
     }
 
-    private static func logicalKey(_ key: SearchKeyCode, isRightToLeft: Bool) -> SearchKeyCode {
-        guard isRightToLeft else { return key }
+    private static func ffiZone(_ zone: SearchFocusZone) -> UiSearchFocusZone {
+        switch zone {
+        case .searchInput: return .searchInput
+        case .typeFilter: return .typeFilter
+        case .tagBar: return .tagBar
+        case .settings: return .settings
+        case .pasteList: return .pasteList
+        }
+    }
+
+    private static func ffiKey(_ key: SearchKeyCode) -> UiSearchKeyCode {
         switch key {
-        case .left: return .right
-        case .right: return .left
-        default: return key
+        case .tab: return .tab
+        case .enter: return .enter
+        case .space: return .space
+        case .left: return .left
+        case .right: return .right
+        case .up: return .up
+        case .down: return .down
+        case .letterN: return .letterN
+        case .letterP: return .letterP
+        case .escape: return .escape
+        case .other: return .other
         }
     }
 
-    private static func resolveTabKey(
-        zone: SearchFocusZone,
-        stroke: SearchKeyStroke
-    ) -> SearchWindowKeyAction? {
-        guard stroke.key == .tab, !stroke.isCtrlPressed, !stroke.isAltPressed, !stroke.isMetaPressed else {
-            return nil
-        }
-        guard let index = tabOrder.firstIndex(where: { $0.0 == zone }) else { return nil }
-        let step = stroke.isShiftPressed ? tabOrder.count - 1 : 1
-        let target = tabOrder[(index + step) % tabOrder.count].1
-        if stroke.isShiftPressed && target == .focusTagBar {
-            return .focusTagBarEnd
-        }
-        return target
-    }
-
-    private static func resolvePreviewKey(
-        state: SearchKeyState,
-        stroke: SearchKeyStroke
-    ) -> SearchWindowKeyAction? {
-        let key = logicalKey(stroke.key, isRightToLeft: state.isRightToLeft)
-        switch state.zone {
-        case .searchInput:
-            if key == .down {
-                return .focusPasteList
-            }
-            // In RTL layouts, logical string end is not guaranteed to be the visual left edge
-            // for LTR/bidirectional queries (e.g. "file.pdf"), so only transfer focus on physical
-            // left arrow when the search field is empty; otherwise let AppKit move the caret.
-            let canLeaveSearchInput = state.isRightToLeft ? state.isSearchEmpty : state.isSearchCaretAtEnd
-            if key == .right && stroke.hasNoModifier && canLeaveSearchInput {
-                return .focusTypeFilter
-            }
-            return nil
-
-        case .typeFilter:
-            return state.isTypeMenuOpen
-                ? resolveTypeMenuKey(stroke: stroke)
-                : resolveTypeFilterKey(key: key)
-
-        case .tagBar:
-            switch key {
-            case .left: return .highlightPrevTag
-            case .right: return .highlightNextTag
-            case .enter, .space: return .activateTag
-            case .down: return .focusPasteList
-            default: return nil
-            }
-
-        case .settings:
-            switch key {
-            case .left: return .focusTagBarEnd
-            case .enter, .space: return .openSettings
-            case .down: return .focusPasteList
-            default: return nil
-            }
-
-        case .pasteList:
-            return nil
-        }
-    }
-
-    private static func resolveTypeFilterKey(key: SearchKeyCode) -> SearchWindowKeyAction {
-        switch key {
-        case .enter, .space: return .openTypeMenu
-        case .left, .up: return .focusSearchInput
-        case .right: return .focusTagBar
-        case .down: return .focusPasteList
-        default: return .consume
-        }
-    }
-
-    private static func resolveTypeMenuKey(stroke: SearchKeyStroke) -> SearchWindowKeyAction {
-        switch stroke.key {
-        case .up: return .highlightPrevType
-        case .down: return .highlightNextType
-        case .enter, .space: return .confirmType
-        default: return .consume
-        }
-    }
-
-    private static func resolveBubbleKey(
-        state: SearchKeyState,
-        stroke: SearchKeyStroke
-    ) -> SearchWindowKeyAction? {
-        if selfContainedZones.contains(state.zone) {
-            return nil
-        }
-        let key = logicalKey(stroke.key, isRightToLeft: state.isRightToLeft)
-        switch key {
-        case .enter: return .paste
-        case .up: return .focusSearchInput
-        case .left: return .selectPrev
-        case .right: return .selectNext
-        case .letterN: return stroke.isCtrlPressed ? .selectNext : nil
-        case .letterP: return stroke.isCtrlPressed ? .selectPrev : nil
-        default: return nil
+    private static func mapAction(_ action: UiSearchWindowKeyAction) -> SearchWindowKeyAction {
+        switch action {
+        case .paste: return .paste
+        case .selectPrev: return .selectPrev
+        case .selectNext: return .selectNext
+        case .openTypeMenu: return .openTypeMenu
+        case .highlightPrevType: return .highlightPrevType
+        case .highlightNextType: return .highlightNextType
+        case .confirmType: return .confirmType
+        case .highlightPrevTag: return .highlightPrevTag
+        case .highlightNextTag: return .highlightNextTag
+        case .activateTag: return .activateTag
+        case .openSettings: return .openSettings
+        case .focusSearchInput: return .focusSearchInput
+        case .focusTypeFilter: return .focusTypeFilter
+        case .focusTagBar: return .focusTagBar
+        case .focusTagBarEnd: return .focusTagBarEnd
+        case .focusSettings: return .focusSettings
+        case .focusPasteList: return .focusPasteList
+        case .consume: return .consume
         }
     }
 }
@@ -321,41 +268,29 @@ public struct TagDragReorderState<Item: TagReorderable>: Equatable {
 
     /// Updates horizontal drag offset and swaps once the dragged chip's center crosses a neighbor's center.
     public mutating func handleDragMove(deltaX: CGFloat, framesById: [Int64: CGRect]) {
-        dragOffsetX += deltaX
-        guard let draggingId = draggingTagId,
-              let draggedFrame = framesById[draggingId]
-        else {
+        guard let draggingId = draggingTagId else {
+            dragOffsetX += deltaX
             return
         }
-        let draggedCenter = draggedFrame.midX + dragOffsetX
-
-        guard let target = framesById.first(where: { otherId, otherFrame in
-            guard otherId != draggingId else { return false }
-            let otherCenter = otherFrame.midX
-            if otherFrame.minX > draggedFrame.minX {
-                return draggedCenter > otherCenter
-            } else if otherFrame.minX < draggedFrame.minX {
-                return draggedCenter < otherCenter
-            }
-            return false
-        }) else {
+        let displayIds = displayList.map(\.id)
+        let slots: [UiTagDragSlot] = displayIds.compactMap { id in
+            guard let frame = framesById[id] else { return nil }
+            return UiTagDragSlot(tagId: id, minX: Double(frame.minX), width: Double(frame.width))
+        }
+        let step = CrossPasteFFI.computeTagDragMove(
+            displayIds: displayIds,
+            draggingTagId: draggingId,
+            currentOffsetX: Double(dragOffsetX),
+            deltaX: Double(deltaX),
+            slots: slots
+        )
+        dragOffsetX = CGFloat(step.nextOffsetX)
+        guard step.swapped else { return }
+        let from = Int(step.fromIndex)
+        let to = Int(step.toIndex)
+        guard from >= 0, from < displayList.count, to >= 0, to < displayList.count, from != to else {
             return
         }
-
-        guard let from = displayList.firstIndex(where: { $0.id == draggingId }),
-              let to = displayList.firstIndex(where: { $0.id == target.key }),
-              from != to
-        else {
-            return
-        }
-
-        // Compensate using the dragged chip's post-swap layout origin (accounting for unequal widths):
-        // - Moving right: dragged chip lands at `target.maxX - draggedFrame.width`.
-        // - Moving left: dragged chip lands at `target.minX`.
-        let newDraggedMinX: CGFloat = target.value.minX > draggedFrame.minX
-            ? (target.value.maxX - draggedFrame.width)
-            : target.value.minX
-        dragOffsetX += (draggedFrame.minX - newDraggedMinX)
         let moved = displayList.remove(at: from)
         displayList.insert(moved, at: to)
     }

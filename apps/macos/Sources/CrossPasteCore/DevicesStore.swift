@@ -10,7 +10,7 @@ public enum DevicesDialog: Equatable {
     case removeDevice(PairedDeviceViewModel)
 }
 
-/// Pure 1:1 helper logic ported from Kotlin `PairingV3TokenCards.kt`.
+/// Thin Swift adapter over `crosspaste_ui_core::devices` pairing token card logic.
 public enum PairingTokenCardLogic {
     /// Default PIN lifetime in seconds (Kotlin `PairingV3.DEFAULT_PIN_LIFETIME = 30.seconds`).
     public static let defaultPinLifetimeSeconds: Double = 30.0
@@ -22,12 +22,12 @@ public enum PairingTokenCardLogic {
     public static func acceptorSessions(
         from sessions: [PairingSessionViewModel]
     ) -> [PairingSessionViewModel] {
-        sessions.filter { $0.role == .acceptor }
+        CrossPasteFFI.acceptorPairingSessions(sessions: sessions)
     }
 
     /// `TRUSTED` (connected) and `CANCELLED` (peer abandoned the handshake) auto-close their own card.
     public static func isSelfDismissing(_ state: PairingSessionState) -> Bool {
-        state == .trusted || state == .cancelled
+        CrossPasteFFI.isPairingSessionSelfDismissing(state: state)
     }
 
     /// Sessions that need a visible token card on the acceptor side.
@@ -36,22 +36,18 @@ public enum PairingTokenCardLogic {
     public static func visibleTokenCardSessions(
         from sessions: [PairingSessionViewModel]
     ) -> [PairingSessionViewModel] {
-        acceptorSessions(from: sessions).filter {
-            !isSelfDismissing($0.state) && $0.state != .rejected
-        }
+        CrossPasteFFI.visibleTokenCardSessions(sessions: sessions)
     }
 
     public static func selfDismissingSessionIds(
         from sessions: [PairingSessionViewModel]
     ) -> [String] {
-        acceptorSessions(from: sessions)
-            .filter { isSelfDismissing($0.state) }
-            .map(\.sessionId)
+        CrossPasteFFI.selfDismissingSessionIds(sessions: sessions)
     }
 
     /// Rounded-up whole seconds remaining before `expiresAt` (epoch millis), clamped at `0`.
     public static func secondsUntil(expiresAt: Int64, nowEpochMillis: Int64) -> Int64 {
-        max(0, Int64(ceil(Double(expiresAt - nowEpochMillis) / 1000.0)))
+        CrossPasteFFI.pairingSecondsUntil(expiresAtMs: expiresAt, nowEpochMs: nowEpochMillis)
     }
 
     /// Draining progress bar fraction in `[0, 1]`.
@@ -59,8 +55,10 @@ public enum PairingTokenCardLogic {
         secondsRemaining: Int64,
         lifetimeSeconds: Double = defaultPinLifetimeSeconds
     ) -> Double {
-        guard lifetimeSeconds > 0 else { return 0 }
-        return min(1.0, max(0.0, Double(secondsRemaining) / lifetimeSeconds))
+        CrossPasteFFI.pairingPinProgress(
+            secondsRemaining: secondsRemaining,
+            lifetimeSeconds: lifetimeSeconds
+        )
     }
 }
 
@@ -240,19 +238,17 @@ public final class DevicesStore: ObservableObject {
     }
 
     public func latestInitiatorSession(for appInstanceId: String) -> PairingSessionViewModel? {
-        snapshot.pairingSessions
-            .filter { $0.role == .initiator && $0.peerAppInstanceId == appInstanceId }
-            .max(by: { $0.createdAt < $1.createdAt })
+        CrossPasteFFI.latestInitiatorSession(
+            sessions: snapshot.pairingSessions,
+            peerAppInstanceId: appInstanceId
+        )
     }
 
     public func latestActiveInitiatorSession(for appInstanceId: String) -> PairingSessionViewModel? {
-        snapshot.pairingSessions
-            .filter {
-                $0.role == .initiator
-                    && $0.peerAppInstanceId == appInstanceId
-                    && !$0.state.isTerminal
-            }
-            .max(by: { $0.createdAt < $1.createdAt })
+        CrossPasteFFI.latestActiveInitiatorSession(
+            sessions: snapshot.pairingSessions,
+            peerAppInstanceId: appInstanceId
+        )
     }
 
     // MARK: - Device Actions

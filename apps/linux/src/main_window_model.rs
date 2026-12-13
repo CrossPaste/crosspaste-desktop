@@ -5,11 +5,18 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crosspaste_ui_core::layout_metrics as core_metrics;
+pub use crosspaste_ui_core::{
+    ChangelogEntry, ChangelogEntrySelection, ChangelogInlineSegment, ChangelogLineKind,
+    parse_changelog_inline, parse_changelog_line, select_changelog_entries,
+};
 use crosspaste_ui_core::{
-    ChangelogEntry, CliSymlinkState, ExportRequest, ImportResult, NotificationCenterSnapshot,
-    NotificationMessageType, PairedDeviceViewModel, PairingRole, PairingSessionState,
-    PairingSessionViewModel, PasteKind, PluginItemViewModel, SettingsSnapshot, ShortcutAction,
-    ShortcutKeyViewModel, format_storage_bytes, is_valid_ipv4, is_valid_port,
+    CliSymlinkState, DEFAULT_SYNC_PORT, ExportRequest, ImportResult, NotificationCenterSnapshot,
+    NotificationMessageType, PAIRING_ACCEPTANCE_WINDOW_RENEW_INTERVAL_SECS,
+    PAIRING_DEFAULT_PIN_LIFETIME_SECONDS, PAIRING_PIN_LENGTH, PAIRING_QR_BITMAP_SIZE,
+    PAIRING_QR_LIFETIME_SECONDS, PAIRING_QR_MAX_DISPLAY_SIZE, PAIRING_QR_MIN_DISPLAY_SIZE,
+    PAIRING_QR_QUIET_ZONE_MODULES, PAIRING_QR_WIDTH_RATIO, PairedDeviceViewModel,
+    PairingSessionState, PairingSessionViewModel, PasteKind, PluginItemViewModel, SettingsSnapshot,
+    ShortcutAction, ShortcutKeyViewModel, format_storage_bytes,
 };
 use qrcodegen::{QrCode, QrCodeEcc};
 
@@ -258,153 +265,6 @@ impl CrossPasteWebUrl {
     pub fn support_mailto_url() -> String {
         format!("mailto:{}", Self::SUPPORT_EMAIL)
     }
-}
-
-/// Inline markdown segment parsed from a bundled changelog line (matching Kotlin `ChangeLogContentView.kt`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChangelogInlineSegment {
-    Text(String),
-    Bold(String),
-    Link { url: String, display: String },
-}
-
-const TRAILING_URL_PUNCTUATION: &[char] = &['.', ',', ';', ':', ')', ']', '。', '，', '）'];
-
-/// Parses `**bold**` spans and bare `http(s)://...` URLs from a changelog line.
-pub fn parse_changelog_inline(text: &str) -> Vec<ChangelogInlineSegment> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-
-    let mut result = Vec::new();
-    let mut cursor = 0;
-
-    while cursor < text.len() {
-        let Some(rel_start) = text[cursor..].find("**") else {
-            append_linkified(&text[cursor..], &mut result);
-            break;
-        };
-        let start = cursor + rel_start;
-        if start > cursor {
-            append_linkified(&text[cursor..start], &mut result);
-        }
-
-        let after_start = start + 2;
-        let Some(rel_end) = text[after_start..].find("**") else {
-            append_linkified(&text[start..], &mut result);
-            break;
-        };
-        let end = after_start + rel_end;
-        let bold_text = &text[after_start..end];
-        if !bold_text.is_empty() {
-            result.push(ChangelogInlineSegment::Bold(bold_text.to_owned()));
-        }
-        cursor = end + 2;
-    }
-
-    result
-}
-
-fn append_text(value: &str, out: &mut Vec<ChangelogInlineSegment>) {
-    if value.is_empty() {
-        return;
-    }
-    if let Some(ChangelogInlineSegment::Text(prev)) = out.last_mut() {
-        prev.push_str(value);
-    } else {
-        out.push(ChangelogInlineSegment::Text(value.to_owned()));
-    }
-}
-
-fn append_linkified(text: &str, out: &mut Vec<ChangelogInlineSegment>) {
-    let mut cursor = 0;
-    while cursor < text.len() {
-        let rest = &text[cursor..];
-        let next_http = rest.find("http://");
-        let next_https = rest.find("https://");
-        let rel_idx = match (next_http, next_https) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) | (None, Some(a)) => a,
-            (None, None) => {
-                append_text(rest, out);
-                return;
-            }
-        };
-
-        let start = cursor + rel_idx;
-        if start > cursor {
-            append_text(&text[cursor..start], out);
-        }
-
-        let url_tail = &text[start..];
-        let end_rel = url_tail.find(char::is_whitespace).unwrap_or(url_tail.len());
-        let raw_match = &url_tail[..end_rel];
-        let trimmed = raw_match.trim_end_matches(TRAILING_URL_PUNCTUATION);
-        let suffix = &raw_match[trimmed.len()..];
-
-        if !trimmed.is_empty() {
-            out.push(ChangelogInlineSegment::Link {
-                url: trimmed.to_owned(),
-                display: trimmed.to_owned(),
-            });
-        }
-        if !suffix.is_empty() {
-            append_text(suffix, out);
-        }
-
-        cursor = start + end_rel;
-    }
-}
-
-/// Structural line classification for changelog markdown bodies matching Kotlin
-/// `ChangeLogContentView.kt`, macOS `ChangeLogView.swift`, and Windows `ChangeLogPageView.cs`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChangelogLineKind {
-    Blank,
-    Heading(String),
-    Bullet(String),
-    Body(String),
-}
-
-pub fn parse_changelog_line(line: &str) -> ChangelogLineKind {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        ChangelogLineKind::Blank
-    } else if let Some(rest) = trimmed.strip_prefix("## ") {
-        ChangelogLineKind::Heading(rest.trim().to_owned())
-    } else if let Some(rest) = trimmed.strip_prefix("- ") {
-        ChangelogLineKind::Bullet(rest.trim().to_owned())
-    } else {
-        ChangelogLineKind::Body(trimmed.to_owned())
-    }
-}
-
-/// Selects the primary (current-version) changelog entry and remaining historical entries,
-/// matching Kotlin `ChangeLogContentView.kt`.
-pub fn select_changelog_entries(
-    entries: &[ChangelogEntry],
-    current_version: &str,
-) -> (Option<ChangelogEntry>, Vec<ChangelogEntry>) {
-    if entries.is_empty() {
-        return (None, Vec::new());
-    }
-    let primary_idx = entries
-        .iter()
-        .position(|e| e.version == current_version)
-        .unwrap_or(0);
-    let primary = entries[primary_idx].clone();
-    let remaining = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(i, e)| {
-            if i != primary_idx {
-                Some(e.clone())
-            } else {
-                None
-            }
-        })
-        .collect();
-    (Some(primary), remaining)
 }
 
 /// Built-in MCP Server endpoint & port validation helpers matching Kotlin `McpContentView.kt`.
@@ -1404,147 +1264,99 @@ impl TokenViewMetrics {
 }
 
 /// Exact sizing and countdown helpers matching Kotlin `PairingCodeContentView.kt` and
-/// `DesktopQRCodeImage.kt`.
+/// `DesktopQRCodeImage.kt`, backed by `crosspaste_ui_core::devices`.
 pub struct PairingCodeMetrics;
 
 impl PairingCodeMetrics {
-    pub const QR_BITMAP_SIZE: i32 = 512;
-    pub const QR_QUIET_ZONE_MODULES: i32 = 4;
-    pub const QR_WIDTH_RATIO: f64 = 0.65;
-    pub const QR_MIN_DISPLAY_SIZE: i32 = 120;
-    pub const QR_MAX_DISPLAY_SIZE: i32 = 320;
-    pub const QR_LIFETIME_SECONDS: i64 = 30;
+    pub const QR_BITMAP_SIZE: i32 = PAIRING_QR_BITMAP_SIZE;
+    pub const QR_QUIET_ZONE_MODULES: i32 = PAIRING_QR_QUIET_ZONE_MODULES;
+    pub const QR_WIDTH_RATIO: f64 = PAIRING_QR_WIDTH_RATIO;
+    pub const QR_MIN_DISPLAY_SIZE: i32 = PAIRING_QR_MIN_DISPLAY_SIZE as i32;
+    pub const QR_MAX_DISPLAY_SIZE: i32 = PAIRING_QR_MAX_DISPLAY_SIZE as i32;
+    pub const QR_LIFETIME_SECONDS: i64 = PAIRING_QR_LIFETIME_SECONDS;
 
     pub fn qr_display_size(available_width: i32) -> i32 {
-        let scaled = ((available_width as f64) * Self::QR_WIDTH_RATIO).round() as i32;
-        scaled.clamp(Self::QR_MIN_DISPLAY_SIZE, Self::QR_MAX_DISPLAY_SIZE)
+        crosspaste_ui_core::pairing_qr_display_size(f64::from(available_width)).round() as i32
     }
 
-    /// Whole seconds remaining before the current QR payload expires, clamped to `0..=30`.
-    /// Returns `30` while loading (`expires_at <= 0`) so the countdown never flashes `0`.
     pub fn qr_seconds_remaining(expires_at_ms: i64, now_epoch_ms: i64) -> i64 {
-        if expires_at_ms <= 0 {
-            return Self::QR_LIFETIME_SECONDS;
-        }
-        PairingTokenCardLogic::seconds_until(expires_at_ms, now_epoch_ms)
-            .min(Self::QR_LIFETIME_SECONDS)
+        crosspaste_ui_core::pairing_qr_seconds_remaining(expires_at_ms, now_epoch_ms)
     }
 }
 
-/// Pure 1:1 helper logic ported from Kotlin `PairingV3TokenCards.kt`.
+/// Thin adapter over `crosspaste_ui_core::devices` pairing token card logic.
 pub struct PairingTokenCardLogic;
 
 impl PairingTokenCardLogic {
-    pub const DEFAULT_PIN_LIFETIME_SECONDS: f64 = 30.0;
-    pub const ACCEPTANCE_WINDOW_RENEW_INTERVAL_SECS: u64 = 150;
+    pub const DEFAULT_PIN_LIFETIME_SECONDS: f64 = PAIRING_DEFAULT_PIN_LIFETIME_SECONDS;
+    pub const ACCEPTANCE_WINDOW_RENEW_INTERVAL_SECS: u64 =
+        PAIRING_ACCEPTANCE_WINDOW_RENEW_INTERVAL_SECS;
 
     pub fn is_self_dismissing(state: PairingSessionState) -> bool {
-        matches!(
-            state,
-            PairingSessionState::Trusted | PairingSessionState::Cancelled
-        )
+        crosspaste_ui_core::is_pairing_session_self_dismissing(state)
     }
 
-    /// Sessions that need a visible floating token card on the acceptor side.
-    /// `TRUSTED` and `CANCELLED` auto-dismiss; `REJECTED` stays hidden without dismissing
-    /// so the initiator's next request still receives `PAIRING_REJECTED`.
     pub fn visible_token_card_sessions(
         sessions: &[PairingSessionViewModel],
     ) -> Vec<PairingSessionViewModel> {
-        sessions
-            .iter()
-            .filter(|s| {
-                s.role == PairingRole::Acceptor
-                    && !Self::is_self_dismissing(s.state)
-                    && s.state != PairingSessionState::Rejected
-            })
-            .cloned()
-            .collect()
+        crosspaste_ui_core::visible_token_card_sessions(sessions)
     }
 
     pub fn self_dismissing_session_ids(sessions: &[PairingSessionViewModel]) -> Vec<String> {
-        sessions
-            .iter()
-            .filter(|s| s.role == PairingRole::Acceptor && Self::is_self_dismissing(s.state))
-            .map(|s| s.session_id.clone())
-            .collect()
+        crosspaste_ui_core::self_dismissing_session_ids(sessions)
     }
 
     pub fn latest_initiator_session(
         sessions: &[PairingSessionViewModel],
         peer_app_instance_id: &str,
     ) -> Option<PairingSessionViewModel> {
-        sessions
-            .iter()
-            .filter(|s| {
-                s.role == PairingRole::Initiator && s.peer_app_instance_id == peer_app_instance_id
-            })
-            .max_by_key(|s| s.created_at)
-            .cloned()
+        crosspaste_ui_core::latest_initiator_session(sessions, peer_app_instance_id)
     }
 
     pub fn latest_active_initiator_session(
         sessions: &[PairingSessionViewModel],
         peer_app_instance_id: &str,
     ) -> Option<PairingSessionViewModel> {
-        sessions
-            .iter()
-            .filter(|s| {
-                s.role == PairingRole::Initiator
-                    && s.peer_app_instance_id == peer_app_instance_id
-                    && !s.state.is_terminal()
-            })
-            .max_by_key(|s| s.created_at)
-            .cloned()
+        crosspaste_ui_core::latest_active_initiator_session(sessions, peer_app_instance_id)
     }
 
-    /// Rounded-up whole seconds remaining before `expires_at_ms`, clamped at `0`.
     pub fn seconds_until(expires_at_ms: i64, now_epoch_ms: i64) -> i64 {
-        let diff = expires_at_ms - now_epoch_ms;
-        if diff <= 0 { 0 } else { (diff + 999) / 1000 }
+        crosspaste_ui_core::pairing_seconds_until(expires_at_ms, now_epoch_ms)
     }
 
-    /// Draining progress bar fraction in `[0.0, 1.0]`.
     pub fn pin_progress(seconds_remaining: i64) -> f64 {
-        ((seconds_remaining as f64) / Self::DEFAULT_PIN_LIFETIME_SECONDS).clamp(0.0, 1.0)
+        crosspaste_ui_core::pairing_pin_progress(
+            seconds_remaining,
+            Self::DEFAULT_PIN_LIFETIME_SECONDS,
+        )
     }
 }
 
-/// Pure input sanitizers and validators for Devices modal forms (1:1 Kotlin/macOS/Windows).
+/// Thin adapter over `crosspaste_ui_core::devices` modal input sanitizers and validators.
 pub struct DevicesInputValidation;
 
 impl DevicesInputValidation {
-    pub const PIN_LENGTH: usize = 6;
-    pub const DEFAULT_PORT: &'static str = "13129";
+    pub const PIN_LENGTH: usize = PAIRING_PIN_LENGTH;
+    pub const DEFAULT_PORT: &'static str = DEFAULT_SYNC_PORT;
 
     pub fn format_ip_input(raw: &str) -> String {
-        raw.chars()
-            .filter(|c| c.is_ascii_digit() || *c == '.')
-            .take(15)
-            .collect()
+        crosspaste_ui_core::format_ip_input(raw)
     }
 
     pub fn format_port_input(raw: &str) -> String {
-        raw.chars().filter(char::is_ascii_digit).take(5).collect()
+        crosspaste_ui_core::sanitize_port_input(raw)
     }
 
     pub fn sanitize_pin_input(raw: &str) -> String {
-        raw.chars()
-            .filter(char::is_ascii_digit)
-            .take(Self::PIN_LENGTH)
-            .collect()
+        crosspaste_ui_core::sanitize_pin_input(raw)
     }
 
     pub fn parse_valid_port(raw: &str) -> Option<u16> {
-        let trimmed = raw.trim();
-        if !is_valid_port(trimmed) {
-            return None;
-        }
-        trimmed.parse::<u16>().ok()
+        crosspaste_ui_core::parse_valid_port(raw)
     }
 
     pub fn is_valid_add_device_input(ip: &str, port: &str) -> bool {
-        is_valid_ipv4(ip) && Self::parse_valid_port(port).is_some()
+        crosspaste_ui_core::is_valid_add_device_input(ip, port)
     }
 }
 
@@ -2044,14 +1856,20 @@ mod tests {
         assert_eq!(
             segs,
             vec![
-                ChangelogInlineSegment::Text("Added ".into()),
-                ChangelogInlineSegment::Bold("MCP server".into()),
-                ChangelogInlineSegment::Text(" (see ".into()),
+                ChangelogInlineSegment::Text {
+                    value: "Added ".into(),
+                },
+                ChangelogInlineSegment::Bold {
+                    value: "MCP server".into(),
+                },
+                ChangelogInlineSegment::Text {
+                    value: " (see ".into(),
+                },
                 ChangelogInlineSegment::Link {
                     url: "https://crosspaste.com/en/FAQ".into(),
                     display: "https://crosspaste.com/en/FAQ".into(),
                 },
-                ChangelogInlineSegment::Text(").".into()),
+                ChangelogInlineSegment::Text { value: ").".into() },
             ]
         );
     }
@@ -2151,15 +1969,21 @@ mod tests {
         assert_eq!(parse_changelog_line("   "), ChangelogLineKind::Blank);
         assert_eq!(
             parse_changelog_line("## New Features "),
-            ChangelogLineKind::Heading("New Features".into())
+            ChangelogLineKind::Heading {
+                text: "New Features".into(),
+            }
         );
         assert_eq!(
             parse_changelog_line("  - Added **MCP** support"),
-            ChangelogLineKind::Bullet("Added **MCP** support".into())
+            ChangelogLineKind::Bullet {
+                text: "Added **MCP** support".into(),
+            }
         );
         assert_eq!(
             parse_changelog_line("Additional details"),
-            ChangelogLineKind::Body("Additional details".into())
+            ChangelogLineKind::Body {
+                text: "Additional details".into(),
+            }
         );
     }
 
@@ -2602,6 +2426,7 @@ mod tests {
 
     #[test]
     fn pairing_code_metrics_and_token_card_logic_match_kotlin() {
+        use crosspaste_ui_core::PairingRole;
         assert_eq!(PairingCodeMetrics::qr_display_size(100), 120);
         assert_eq!(PairingCodeMetrics::qr_display_size(408), 265);
         assert_eq!(PairingCodeMetrics::qr_display_size(800), 320);

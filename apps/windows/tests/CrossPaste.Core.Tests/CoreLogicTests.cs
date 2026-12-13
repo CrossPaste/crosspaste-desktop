@@ -1115,6 +1115,7 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void SearchWindowKeyRouter_MatchesKotlin5ZoneNavigationAndRtl()
     {
         // Tab order: SearchInput -> TypeFilter -> TagBar -> Settings -> PasteList -> SearchInput
@@ -1910,6 +1911,7 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void PairingTokenCardLogic_FiltersVisibleSelfDismissingAndComputesProgress()
     {
         var sessions = new PairingSessionViewModel[]
@@ -1939,6 +1941,7 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void PairingCodeMetrics_ClampsDisplaySizeAndExpiryCountdown()
     {
         Assert.Equal(120.0, PairingCodeMetrics.QrDisplaySize(100.0));
@@ -1954,6 +1957,7 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void DevicesInputValidation_SanitizesAndValidatesIpPortAndPin()
     {
         Assert.Equal("192.168.0.10", DevicesInputValidation.FormatIpInput("192.168.0.10abc"));
@@ -1978,6 +1982,7 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public async Task DevicesStore_HandlesRemoteWakeupAutoDismissAndFifoLifecycleAcrossLateAttach()
     {
         var dispatcher = new ManualUiDispatcher();
@@ -2097,6 +2102,7 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public async Task DevicesStore_SerializesSyncPermissionUpdatesInFifoOrder()
     {
         var dispatcher = new ManualUiDispatcher();
@@ -2882,6 +2888,7 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void ChangelogInlineParser_ParsesBoldBareLinksAndTrailingPunctuation()
     {
         var segments = ChangelogInlineParser.Parse(
@@ -2902,6 +2909,7 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void ChangelogEntrySelector_PicksCurrentVersionOrFallsBackToFirst()
     {
         var v3 = new ChangelogEntry("3.0.0", "2026-11-26", ["## Highlights", "- Native rewrite"]);
@@ -3407,6 +3415,7 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void SearchImeCompositionGuard_BlocksNavigationShortcutsAndDefersQueryUntilCommit()
     {
         var guard = new SearchImeCompositionGuard();

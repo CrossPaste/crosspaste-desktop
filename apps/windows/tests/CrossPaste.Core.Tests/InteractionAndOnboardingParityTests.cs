@@ -523,6 +523,7 @@ public sealed class InteractionAndOnboardingParityTests
     // =========================================================================
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void TagDragReorderState_SwapsOnCenterCrossWithUnequalWidthCompensation()
     {
         var tagA = new PasteTagViewModel(1, "A", unchecked((long)0xFF4285F4), 1);
@@ -568,6 +569,7 @@ public sealed class InteractionAndOnboardingParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void TagDragReorderState_UnchangedOrderReturnsNullAndCancelReverts()
     {
         var tags = new List<PasteTagViewModel>

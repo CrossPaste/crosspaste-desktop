@@ -3458,7 +3458,9 @@ impl ShellController {
         let state = SearchKeyState {
             zone: self.focused_zone.get(),
             is_search_caret_at_end: self.top_bar.is_search_caret_at_end(),
+            is_search_empty: self.top_bar.is_search_empty(),
             is_type_menu_open: self.top_bar.is_type_menu_open(),
+            is_right_to_left: gtk4::Widget::default_direction() == gtk4::TextDirection::Rtl,
         };
 
         let Some(action) = resolve_search_window_key(phase, state, stroke) else {

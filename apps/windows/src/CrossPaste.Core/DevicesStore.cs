@@ -57,29 +57,19 @@ public static class PairingCodeMetrics
     public const double QrMaxDisplaySize = 320.0;
     public const long QrLifetimeSeconds = 30;
 
-    public static double QrDisplaySize(double availableWidth)
-    {
-        return Math.Clamp(availableWidth * QrWidthRatio, QrMinDisplaySize, QrMaxDisplaySize);
-    }
+    public static double QrDisplaySize(double availableWidth) =>
+        CrosspasteFfiMethods.PairingQrDisplaySize(availableWidth);
 
     /// <summary>
     /// Whole seconds remaining before the current QR payload expires, clamped to <c>0..30</c>.
     /// Returns <c>30</c> while loading (<c>expiresAt &lt;= 0</c>) so the countdown never flashes <c>0</c>.
     /// </summary>
-    public static long QrSecondsRemaining(long expiresAt, long nowEpochMillis)
-    {
-        if (expiresAt <= 0)
-        {
-            return QrLifetimeSeconds;
-        }
-
-        var remaining = PairingTokenCardLogic.SecondsUntil(expiresAt, nowEpochMillis);
-        return Math.Min(QrLifetimeSeconds, remaining);
-    }
+    public static long QrSecondsRemaining(long expiresAt, long nowEpochMillis) =>
+        CrosspasteFfiMethods.PairingQrSecondsRemaining(expiresAt, nowEpochMillis);
 }
 
 /// <summary>
-/// Pure 1:1 helper logic ported from Kotlin <c>PairingV3TokenCards.kt</c>.
+/// Thin C# adapter over <c>crosspaste_ui_core::devices</c> pairing token card logic.
 /// </summary>
 public static class PairingTokenCardLogic
 {
@@ -89,16 +79,19 @@ public static class PairingTokenCardLogic
     /// <summary>Default acceptance window renewal interval in seconds (2.5 minutes).</summary>
     public const int AcceptanceWindowRenewIntervalSeconds = 150;
 
+    private static PairingSessionViewModel[] ToArray(IEnumerable<PairingSessionViewModel> sessions) =>
+        sessions as PairingSessionViewModel[] ?? sessions.ToArray();
+
     public static IReadOnlyList<PairingSessionViewModel> AcceptorSessions(
         IEnumerable<PairingSessionViewModel> sessions) =>
-        sessions.Where(static s => s.Role == PairingRole.Acceptor).ToArray();
+        CrosspasteFfiMethods.AcceptorPairingSessions(ToArray(sessions));
 
     /// <summary>
     /// <see cref="PairingSessionState.Trusted"/> and <see cref="PairingSessionState.Cancelled"/>
     /// auto-close their own card.
     /// </summary>
     public static bool IsSelfDismissing(PairingSessionState state) =>
-        state is PairingSessionState.Trusted or PairingSessionState.Cancelled;
+        CrosspasteFfiMethods.IsPairingSessionSelfDismissing(state);
 
     /// <summary>
     /// Sessions that need a visible token card on the acceptor side.
@@ -107,46 +100,25 @@ public static class PairingTokenCardLogic
     /// </summary>
     public static IReadOnlyList<PairingSessionViewModel> VisibleTokenCardSessions(
         IEnumerable<PairingSessionViewModel> sessions) =>
-        AcceptorSessions(sessions)
-            .Where(static s => !IsSelfDismissing(s.State) && s.State != PairingSessionState.Rejected)
-            .ToArray();
+        CrosspasteFfiMethods.VisibleTokenCardSessions(ToArray(sessions));
 
     public static IReadOnlyList<string> SelfDismissingSessionIds(
         IEnumerable<PairingSessionViewModel> sessions) =>
-        AcceptorSessions(sessions)
-            .Where(static s => IsSelfDismissing(s.State))
-            .Select(static s => s.SessionId)
-            .ToArray();
+        CrosspasteFfiMethods.SelfDismissingSessionIds(ToArray(sessions));
 
     /// <summary>Rounded-up whole seconds remaining before <paramref name="expiresAt"/> (epoch millis), clamped at 0.</summary>
-    public static long SecondsUntil(long expiresAt, long nowEpochMillis)
-    {
-        var diff = expiresAt - nowEpochMillis;
-        if (diff <= 0)
-        {
-            return 0;
-        }
-
-        return (long)Math.Ceiling(diff / 1000.0);
-    }
+    public static long SecondsUntil(long expiresAt, long nowEpochMillis) =>
+        CrosspasteFfiMethods.PairingSecondsUntil(expiresAt, nowEpochMillis);
 
     /// <summary>Draining progress bar fraction in <c>[0, 1]</c>.</summary>
     public static double PinProgress(
         long secondsRemaining,
-        double lifetimeSeconds = DefaultPinLifetimeSeconds)
-    {
-        if (lifetimeSeconds <= 0)
-        {
-            return 0.0;
-        }
-
-        return Math.Clamp(secondsRemaining / lifetimeSeconds, 0.0, 1.0);
-    }
+        double lifetimeSeconds = DefaultPinLifetimeSeconds) =>
+        CrosspasteFfiMethods.PairingPinProgress(secondsRemaining, lifetimeSeconds);
 }
 
 /// <summary>
-/// Input sanitization and validation helpers matching Kotlin <c>AddDeviceDialog.kt</c>,
-/// <c>PortTextField.kt</c>, and <c>TokenInputRow.kt</c>.
+/// Thin C# adapter over <c>crosspaste_ui_core::devices</c> input sanitization and validation helpers.
 /// </summary>
 public static class DevicesInputValidation
 {
@@ -154,137 +126,24 @@ public static class DevicesInputValidation
     public const int MaxPort = 65535;
     public const int PinLength = 6;
 
-    public static string FormatIpInput(string? raw)
-    {
-        if (string.IsNullOrEmpty(raw))
-        {
-            return string.Empty;
-        }
+    public static string FormatIpInput(string? raw) =>
+        string.IsNullOrEmpty(raw) ? string.Empty : CrosspasteFfiMethods.FormatIpInput(raw);
 
-        var buffer = new char[Math.Min(15, raw.Length)];
-        var count = 0;
-        foreach (var ch in raw)
-        {
-            if (count >= 15)
-            {
-                break;
-            }
-
-            if ((ch >= '0' && ch <= '9') || ch == '.')
-            {
-                buffer[count++] = ch;
-            }
-        }
-
-        return new string(buffer, 0, count);
-    }
-
-    public static bool IsValidIpv4(string? raw)
-    {
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            return false;
-        }
-
-        var parts = raw.Trim().Split('.');
-        if (parts.Length != 4)
-        {
-            return false;
-        }
-
-        foreach (var part in parts)
-        {
-            if (part.Length == 0 || part.Length > 3)
-            {
-                return false;
-            }
-
-            // Match Rust std::net::Ipv4Addr::from_str which strictly rejects leading zeros.
-            if (part.Length > 1 && part[0] == '0')
-            {
-                return false;
-            }
-
-            foreach (var ch in part)
-            {
-                if (ch < '0' || ch > '9')
-                {
-                    return false;
-                }
-            }
-
-            if (!int.TryParse(part, out var value) || value < 0 || value > 255)
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
+    public static bool IsValidIpv4(string? raw) =>
+        !string.IsNullOrWhiteSpace(raw) && CrosspasteFfiMethods.IsValidIpv4(raw);
 
     /// <summary>
     /// Filters non-digit characters and limits length to 5 digits without rewriting out-of-range
     /// numbers into a different valid port; callers validate via <see cref="ParseValidPort"/>.
     /// </summary>
-    public static string SanitizePortInput(string? raw)
-    {
-        if (string.IsNullOrEmpty(raw))
-        {
-            return string.Empty;
-        }
+    public static string SanitizePortInput(string? raw) =>
+        string.IsNullOrEmpty(raw) ? string.Empty : CrosspasteFfiMethods.SanitizePortInput(raw);
 
-        var buffer = new char[Math.Min(5, raw.Length)];
-        var count = 0;
-        foreach (var ch in raw)
-        {
-            if (count >= 5)
-            {
-                break;
-            }
+    public static ushort? ParseValidPort(string? raw) =>
+        string.IsNullOrWhiteSpace(raw) ? null : CrosspasteFfiMethods.ParseValidPort(raw);
 
-            if (ch >= '0' && ch <= '9')
-            {
-                buffer[count++] = ch;
-            }
-        }
-
-        return new string(buffer, 0, count);
-    }
-
-    public static ushort? ParseValidPort(string? raw)
-    {
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            return null;
-        }
-
-        return ushort.TryParse(raw.Trim(), out var port) && port > 0 ? port : null;
-    }
-
-    public static string SanitizePinInput(string? raw)
-    {
-        if (string.IsNullOrEmpty(raw))
-        {
-            return string.Empty;
-        }
-
-        var buffer = new char[Math.Min(PinLength, raw.Length)];
-        var count = 0;
-        foreach (var ch in raw)
-        {
-            if (count >= PinLength)
-            {
-                break;
-            }
-
-            if (ch >= '0' && ch <= '9')
-            {
-                buffer[count++] = ch;
-            }
-        }
-
-        return new string(buffer, 0, count);
-    }
+    public static string SanitizePinInput(string? raw) =>
+        string.IsNullOrEmpty(raw) ? string.Empty : CrosspasteFfiMethods.SanitizePinInput(raw);
 }
 
 public static class PairingExtensions
@@ -609,38 +468,11 @@ public sealed class DevicesStore : IDisposable
         return null;
     }
 
-    public PairingSessionViewModel? LatestInitiatorSession(string appInstanceId)
-    {
-        PairingSessionViewModel? latest = null;
-        foreach (var s in _snapshot.PairingSessions)
-        {
-            if (s.Role == PairingRole.Initiator
-                && string.Equals(s.PeerAppInstanceId, appInstanceId, StringComparison.Ordinal)
-                && (latest is null || s.CreatedAt > latest.CreatedAt))
-            {
-                latest = s;
-            }
-        }
+    public PairingSessionViewModel? LatestInitiatorSession(string appInstanceId) =>
+        CrosspasteFfiMethods.LatestInitiatorSession(_snapshot.PairingSessions, appInstanceId);
 
-        return latest;
-    }
-
-    public PairingSessionViewModel? LatestActiveInitiatorSession(string appInstanceId)
-    {
-        PairingSessionViewModel? latest = null;
-        foreach (var s in _snapshot.PairingSessions)
-        {
-            if (s.Role == PairingRole.Initiator
-                && string.Equals(s.PeerAppInstanceId, appInstanceId, StringComparison.Ordinal)
-                && !s.State.IsTerminal()
-                && (latest is null || s.CreatedAt > latest.CreatedAt))
-            {
-                latest = s;
-            }
-        }
-
-        return latest;
-    }
+    public PairingSessionViewModel? LatestActiveInitiatorSession(string appInstanceId) =>
+        CrosspasteFfiMethods.LatestActiveInitiatorSession(_snapshot.PairingSessions, appInstanceId);
 
     // =========================================================================
     // Device Actions

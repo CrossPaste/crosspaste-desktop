@@ -29,6 +29,7 @@ pub mod notifications;
 pub mod plugins;
 mod relative_time;
 pub mod rich_text;
+pub mod search_navigation;
 pub mod settings;
 pub mod shortcuts;
 pub mod storage;
@@ -71,8 +72,9 @@ pub use card_display::{
     url_char_budget, url_middle_ellipsis_allocation,
 };
 pub use changelog::{
-    ChangelogEntry, is_newer_version, load_changelog_entries, parse_changelog,
-    should_show_changelog_badge,
+    ChangelogEntry, ChangelogEntrySelection, ChangelogInlineSegment, ChangelogLineKind,
+    is_newer_version, load_changelog_entries, parse_changelog, parse_changelog_inline,
+    parse_changelog_line, select_changelog_entries, should_show_changelog_badge,
 };
 pub use cli_tool::{
     CliInstallResult, CliSymlinkState, CliToolStatus, DEFAULT_MACOS_LINK_PATH, ShellAvailability,
@@ -100,12 +102,20 @@ pub use crosspaste_app::plugin::PluginEnableApproval;
 pub use crosspaste_app::{ServiceHostOptions, SingleInstanceBootstrap};
 pub use crosspaste_platform::pasteboard::FullscreenState;
 pub use devices::{
-    AddDeviceOutcome, DeviceConnectState, DevicePlatformKind, DeviceVersionRelation,
-    DevicesListener, DevicesService, DevicesSnapshot, DevicesSubscriptionHandle,
-    LocalDeviceViewModel, NearbyDeviceViewModel, PairedDeviceViewModel, PairingRole,
-    PairingSessionState, PairingSessionViewModel, PairingV3Recovery, PairingV3UiError,
-    PairingV3UiResult, StickyDeviceGroups, filter_nearby_devices, is_valid_ipv4, is_valid_port,
-    parse_blacklist,
+    AddDeviceOutcome, DEFAULT_SYNC_PORT, DeviceConnectState, DevicePlatformKind,
+    DeviceVersionRelation, DevicesListener, DevicesService, DevicesSnapshot,
+    DevicesSubscriptionHandle, LocalDeviceViewModel, NearbyDeviceViewModel,
+    PAIRING_ACCEPTANCE_WINDOW_RENEW_INTERVAL_SECS, PAIRING_DEFAULT_PIN_LIFETIME_SECONDS,
+    PAIRING_PIN_LENGTH, PAIRING_QR_BITMAP_SIZE, PAIRING_QR_LIFETIME_SECONDS,
+    PAIRING_QR_MAX_DISPLAY_SIZE, PAIRING_QR_MIN_DISPLAY_SIZE, PAIRING_QR_QUIET_ZONE_MODULES,
+    PAIRING_QR_WIDTH_RATIO, PairedDeviceViewModel, PairingRole, PairingSessionState,
+    PairingSessionViewModel, PairingV3Recovery, PairingV3UiError, PairingV3UiResult,
+    StickyDeviceGroups, acceptor_pairing_sessions, filter_nearby_devices, format_ip_input,
+    is_pairing_session_self_dismissing, is_valid_add_device_input, is_valid_ipv4, is_valid_port,
+    latest_active_initiator_session, latest_initiator_session, pairing_pin_progress,
+    pairing_qr_display_size, pairing_qr_seconds_remaining, pairing_seconds_until, parse_blacklist,
+    parse_valid_port, sanitize_pin_input, sanitize_port_input, self_dismissing_session_ids,
+    visible_token_card_sessions,
 };
 pub use editor::{PasteEditOutcome, PasteEditSession};
 pub use error::UiError;
@@ -189,6 +199,11 @@ pub use relative_time::{
 pub use rich_text::{
     RichTextDocument, RichTextParagraph, RichTextRun, RichTextStyle, parse_html_to_rich_text,
     rich_text_to_html, rich_text_to_plain_text,
+};
+pub use search_navigation::{
+    SearchFocusZone, SearchKeyCode, SearchKeyPhase, SearchKeyState, SearchKeyStroke,
+    SearchWindowKeyAction, TAG_DRAG_LIFT_SCALE, TAG_DRAG_LONG_PRESS_TIMEOUT_MS, TagDragMoveStep,
+    TagDragReorderState, TagDragSlot, compute_tag_drag_move, resolve_search_window_key,
 };
 pub use settings::{
     PastePanelButtonSize, SettingsListener, SettingsPatch, SettingsService, SettingsSnapshot,

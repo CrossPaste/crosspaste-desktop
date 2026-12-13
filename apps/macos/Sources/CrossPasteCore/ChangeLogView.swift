@@ -2,8 +2,7 @@ import AppKit
 import CrossPasteFFI
 import SwiftUI
 
-/// Inline markdown parser mirroring Kotlin `ChangeLogContentView.kt`:
-/// supports `**bold**` spans and bare `http(s)://...` clickable links.
+/// Thin Swift adapter over `crosspaste_ui_core::changelog::parse_changelog_inline`.
 public enum ChangelogInlineParser {
     public enum Segment: Equatable, Sendable {
         case text(String)
@@ -12,70 +11,14 @@ public enum ChangelogInlineParser {
     }
 
     public static func parse(_ text: String) -> [Segment] {
-        var result: [Segment] = []
-        var cursor = text.startIndex
-
-        while cursor < text.endIndex {
-            guard let startRange = text.range(of: "**", range: cursor ..< text.endIndex) else {
-                appendLinkified(String(text[cursor...]), to: &result)
-                break
-            }
-            if cursor < startRange.lowerBound {
-                appendLinkified(String(text[cursor ..< startRange.lowerBound]), to: &result)
-            }
-            let afterStart = startRange.upperBound
-            guard let endRange = text.range(of: "**", range: afterStart ..< text.endIndex) else {
-                appendLinkified(String(text[startRange.lowerBound...]), to: &result)
-                break
-            }
-            let boldText = String(text[afterStart ..< endRange.lowerBound])
-            if !boldText.isEmpty {
-                result.append(.bold(boldText))
-            }
-            cursor = endRange.upperBound
-        }
-        return result
-    }
-
-    private static let urlRegex = try! NSRegularExpression(pattern: #"https?://\S+"#)
-    private static let trailingPunctuation = CharacterSet(charactersIn: ".,;:)]。，）")
-
-    private static func appendLinkified(_ text: String, to output: inout [Segment]) {
-        guard !text.isEmpty else { return }
-        let nsText = text as NSString
-        let matches = urlRegex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
-        if matches.isEmpty {
-            output.append(.text(text))
-            return
-        }
-
-        var utf16Index = 0
-        for match in matches {
-            if match.range.location > utf16Index {
-                let prefix = nsText.substring(with: NSRange(location: utf16Index, length: match.range.location - utf16Index))
-                if !prefix.isEmpty {
-                    output.append(.text(prefix))
-                }
-            }
-            let rawMatch = nsText.substring(with: match.range)
-            var trimmedUrl = rawMatch
-            while let lastScalar = trimmedUrl.unicodeScalars.last, trailingPunctuation.contains(lastScalar) {
-                trimmedUrl.unicodeScalars.removeLast()
-            }
-            let suffix = String(rawMatch.dropFirst(trimmedUrl.count))
-            if !trimmedUrl.isEmpty {
-                output.append(.link(url: trimmedUrl, display: trimmedUrl))
-            }
-            if !suffix.isEmpty {
-                output.append(.text(suffix))
-            }
-            utf16Index = match.range.location + match.range.length
-        }
-
-        if utf16Index < nsText.length {
-            let tail = nsText.substring(from: utf16Index)
-            if !tail.isEmpty {
-                output.append(.text(tail))
+        CrossPasteFFI.parseChangelogInline(text: text).map { segment in
+            switch segment {
+            case let .text(value):
+                return .text(value)
+            case let .bold(value):
+                return .bold(value)
+            case let .link(url, display):
+                return .link(url: url, display: display)
             }
         }
     }
@@ -139,12 +82,12 @@ public struct ChangeLogView: View {
     }
 
     public var body: some View {
-        let allEntries = entries
-        let primaryEntry = allEntries.first { $0.version == currentVersion } ?? allEntries.first
-        let restEntries = allEntries.filter { entry in
-            guard let primaryEntry else { return true }
-            return entry != primaryEntry
-        }
+        let selection = CrossPasteFFI.selectChangelogEntries(
+            entries: entries,
+            currentVersion: currentVersion
+        )
+        let primaryEntry = selection.primary
+        let restEntries = selection.remaining
 
         MainWindowScrollView {
             VStack(alignment: .leading, spacing: CrossPasteUISize.medium) {
@@ -243,11 +186,10 @@ public struct ChangeLogView: View {
 
     @ViewBuilder
     private func changelogLineView(_ line: String) -> some View {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        if trimmed.isEmpty {
+        switch CrossPasteFFI.parseChangelogLine(line: line) {
+        case .blank:
             Spacer().frame(height: CrossPasteUISize.tiny)
-        } else if trimmed.hasPrefix("## ") {
-            let heading = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+        case let .heading(heading):
             Text(ChangelogInlineParser.attributedString(
                 for: heading,
                 baseColor: theme.onSurface,
@@ -255,8 +197,7 @@ public struct ChangeLogView: View {
             ))
             .font(theme.font(size: 14, weight: .semibold))
             .fixedSize(horizontal: false, vertical: true)
-        } else if trimmed.hasPrefix("- ") {
-            let content = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+        case let .bullet(content):
             HStack(alignment: .top, spacing: CrossPasteUISize.tiny) {
                 Text("•")
                     .font(theme.font(size: 13, weight: .regular))
@@ -269,9 +210,9 @@ public struct ChangeLogView: View {
                 .font(theme.font(size: 13, weight: .regular))
                 .fixedSize(horizontal: false, vertical: true)
             }
-        } else {
+        case let .body(text):
             Text(ChangelogInlineParser.attributedString(
-                for: trimmed,
+                for: text,
                 baseColor: theme.onSurfaceVariant,
                 linkColor: theme.primary
             ))

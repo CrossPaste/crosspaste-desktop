@@ -183,6 +183,188 @@ pub fn is_newer_version(candidate: &str, current: &str) -> bool {
     }
 }
 
+/// Inline markdown segment parsed from a bundled changelog line (matching Kotlin
+/// `ChangeLogContentView.kt`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangelogInlineSegment {
+    Text { value: String },
+    Bold { value: String },
+    Link { url: String, display: String },
+}
+
+const TRAILING_URL_PUNCTUATION: &[char] = &['.', ',', ';', ':', ')', ']', '。', '，', '）'];
+
+/// Parses `**bold**` spans and bare `http(s)://...` clickable URLs from a changelog line,
+/// stripping trailing sentence punctuation from URLs and coalescing adjacent text runs.
+pub fn parse_changelog_inline(text: &str) -> Vec<ChangelogInlineSegment> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    let mut result = Vec::new();
+    let mut cursor = 0;
+
+    while cursor < text.len() {
+        let Some(rel_start) = text[cursor..].find("**") else {
+            append_linkified(&text[cursor..], &mut result);
+            break;
+        };
+        let start = cursor + rel_start;
+        if start > cursor {
+            append_linkified(&text[cursor..start], &mut result);
+        }
+
+        let after_start = start + 2;
+        let Some(rel_end) = text[after_start..].find("**") else {
+            append_linkified(&text[start..], &mut result);
+            break;
+        };
+        let end = after_start + rel_end;
+        let bold_text = &text[after_start..end];
+        if !bold_text.is_empty() {
+            result.push(ChangelogInlineSegment::Bold {
+                value: bold_text.to_owned(),
+            });
+        }
+        cursor = end + 2;
+    }
+
+    result
+}
+
+fn append_text(value: &str, out: &mut Vec<ChangelogInlineSegment>) {
+    if value.is_empty() {
+        return;
+    }
+    if let Some(ChangelogInlineSegment::Text { value: prev }) = out.last_mut() {
+        prev.push_str(value);
+    } else {
+        out.push(ChangelogInlineSegment::Text {
+            value: value.to_owned(),
+        });
+    }
+}
+
+fn append_linkified(text: &str, out: &mut Vec<ChangelogInlineSegment>) {
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let next_http = rest.find("http://").map(|idx| (idx, "http://".len()));
+        let next_https = rest.find("https://").map(|idx| (idx, "https://".len()));
+        let (rel_idx, scheme_len) = match (next_http, next_https) {
+            (Some((a, la)), Some((b, lb))) => {
+                if a <= b {
+                    (a, la)
+                } else {
+                    (b, lb)
+                }
+            }
+            (Some(pair), None) | (None, Some(pair)) => pair,
+            (None, None) => {
+                append_text(rest, out);
+                return;
+            }
+        };
+
+        let start = cursor + rel_idx;
+        let url_tail = &text[start..];
+        let end_rel = url_tail.find(char::is_whitespace).unwrap_or(url_tail.len());
+        // Mirror `https?://\S+`: require at least one non-whitespace char after `://`.
+        if end_rel <= scheme_len {
+            append_text(&text[cursor..start + scheme_len], out);
+            cursor = start + scheme_len;
+            continue;
+        }
+
+        if start > cursor {
+            append_text(&text[cursor..start], out);
+        }
+
+        let raw_match = &url_tail[..end_rel];
+        let trimmed = raw_match.trim_end_matches(TRAILING_URL_PUNCTUATION);
+        let suffix = &raw_match[trimmed.len()..];
+
+        if !trimmed.is_empty() {
+            out.push(ChangelogInlineSegment::Link {
+                url: trimmed.to_owned(),
+                display: trimmed.to_owned(),
+            });
+        }
+        if !suffix.is_empty() {
+            append_text(suffix, out);
+        }
+
+        cursor = start + end_rel;
+    }
+}
+
+/// Structural line classification for changelog markdown bodies matching Kotlin
+/// `ChangeLogContentView.kt`, macOS `ChangeLogView.swift`, and Windows `ChangeLogPageView.cs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangelogLineKind {
+    Blank,
+    Heading { text: String },
+    Bullet { text: String },
+    Body { text: String },
+}
+
+/// Classifies a single changelog body line into blank, `## ` heading, `- ` bullet, or body text.
+pub fn parse_changelog_line(line: &str) -> ChangelogLineKind {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        ChangelogLineKind::Blank
+    } else if let Some(rest) = trimmed.strip_prefix("## ") {
+        ChangelogLineKind::Heading {
+            text: rest.trim().to_owned(),
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("- ") {
+        ChangelogLineKind::Bullet {
+            text: rest.trim().to_owned(),
+        }
+    } else {
+        ChangelogLineKind::Body {
+            text: trimmed.to_owned(),
+        }
+    }
+}
+
+/// Result of splitting bundled changelog entries into the primary (current-version) entry and
+/// remaining historical entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangelogEntrySelection {
+    pub primary: Option<ChangelogEntry>,
+    pub remaining: Vec<ChangelogEntry>,
+}
+
+/// Selects the primary (current-version) changelog entry and remaining historical entries,
+/// matching Kotlin `ChangeLogContentView.kt`.
+pub fn select_changelog_entries(
+    entries: &[ChangelogEntry],
+    current_version: &str,
+) -> ChangelogEntrySelection {
+    if entries.is_empty() {
+        return ChangelogEntrySelection {
+            primary: None,
+            remaining: Vec::new(),
+        };
+    }
+    let primary_idx = entries
+        .iter()
+        .position(|e| e.version == current_version)
+        .unwrap_or(0);
+    let primary = entries[primary_idx].clone();
+    let remaining = entries
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != primary_idx)
+        .map(|(_, e)| e.clone())
+        .collect();
+    ChangelogEntrySelection {
+        primary: Some(primary),
+        remaining,
+    }
+}
+
 /// Returns `true` when the unread changelog badge should be shown in the sidebar,
 /// matching Kotlin `MainMenuView.kt`: `lastSeenChangelogVersion` is non-blank and `< currentVersion`.
 pub fn should_show_changelog_badge(last_seen: &str, current_version: &str) -> bool {
@@ -245,5 +427,107 @@ Fixed issue.
         assert!(should_show_changelog_badge("2.3.1", "3.0.0"));
         assert!(is_newer_version("3.0.0", "3.0.0-beta.1"));
         assert!(is_newer_version("3.0.0-beta.2", "3.0.0-beta.1"));
+    }
+
+    #[test]
+    fn parse_changelog_inline_handles_bold_links_trailing_punctuation_and_edge_cases() {
+        let segments = parse_changelog_inline(
+            "See **Release Notes** at https://crosspaste.com/docs/changelog. Also (https://github.com/CrossPaste/crosspaste-desktop), and **unclosed",
+        );
+        assert_eq!(
+            segments,
+            vec![
+                ChangelogInlineSegment::Text {
+                    value: "See ".into(),
+                },
+                ChangelogInlineSegment::Bold {
+                    value: "Release Notes".into(),
+                },
+                ChangelogInlineSegment::Text {
+                    value: " at ".into(),
+                },
+                ChangelogInlineSegment::Link {
+                    url: "https://crosspaste.com/docs/changelog".into(),
+                    display: "https://crosspaste.com/docs/changelog".into(),
+                },
+                ChangelogInlineSegment::Text {
+                    value: ". Also (".into(),
+                },
+                ChangelogInlineSegment::Link {
+                    url: "https://github.com/CrossPaste/crosspaste-desktop".into(),
+                    display: "https://github.com/CrossPaste/crosspaste-desktop".into(),
+                },
+                ChangelogInlineSegment::Text {
+                    value: "), and **unclosed".into(),
+                },
+            ]
+        );
+
+        // CJK trailing punctuation and bare scheme without host.
+        let cjk =
+            parse_changelog_inline("详情见（https://crosspaste.com/zh）， 以及 http:// 空白。");
+        assert_eq!(
+            cjk,
+            vec![
+                ChangelogInlineSegment::Text {
+                    value: "详情见（".into(),
+                },
+                ChangelogInlineSegment::Link {
+                    url: "https://crosspaste.com/zh".into(),
+                    display: "https://crosspaste.com/zh".into(),
+                },
+                ChangelogInlineSegment::Text {
+                    value: "）， 以及 http:// 空白。".into(),
+                },
+            ]
+        );
+
+        assert!(parse_changelog_inline("").is_empty());
+        assert!(parse_changelog_inline("****").is_empty());
+    }
+
+    #[test]
+    fn parse_changelog_line_and_entry_selector_match_kotlin() {
+        assert_eq!(parse_changelog_line("   "), ChangelogLineKind::Blank);
+        assert_eq!(
+            parse_changelog_line("## New Features "),
+            ChangelogLineKind::Heading {
+                text: "New Features".into(),
+            }
+        );
+        assert_eq!(
+            parse_changelog_line("  - Added **MCP** support"),
+            ChangelogLineKind::Bullet {
+                text: "Added **MCP** support".into(),
+            }
+        );
+        assert_eq!(
+            parse_changelog_line("Additional details"),
+            ChangelogLineKind::Body {
+                text: "Additional details".into(),
+            }
+        );
+
+        let v3 = ChangelogEntry {
+            version: "3.0.0".into(),
+            date: "2026-11-26".into(),
+            body: vec!["## Highlights".into()],
+        };
+        let v2 = ChangelogEntry {
+            version: "2.3.1".into(),
+            date: "2026-09-01".into(),
+            body: vec!["- Previous".into()],
+        };
+        let matched = select_changelog_entries(&[v3.clone(), v2.clone()], "2.3.1");
+        assert_eq!(matched.primary, Some(v2.clone()));
+        assert_eq!(matched.remaining, vec![v3.clone()]);
+
+        let fallback = select_changelog_entries(&[v3.clone(), v2.clone()], "9.9.9");
+        assert_eq!(fallback.primary, Some(v3));
+        assert_eq!(fallback.remaining, vec![v2]);
+
+        let empty = select_changelog_entries(&[], "3.0.0");
+        assert_eq!(empty.primary, None);
+        assert!(empty.remaining.is_empty());
     }
 }

@@ -1353,6 +1353,15 @@ impl From<ui::PairingRole> for PairingRole {
     }
 }
 
+impl From<PairingRole> for ui::PairingRole {
+    fn from(role: PairingRole) -> Self {
+        match role {
+            PairingRole::Initiator => Self::Initiator,
+            PairingRole::Acceptor => Self::Acceptor,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum PairingSessionState {
     IntentReceived,
@@ -1380,6 +1389,23 @@ impl From<ui::PairingSessionState> for PairingSessionState {
             ui::PairingSessionState::Cancelled => Self::Cancelled,
             ui::PairingSessionState::Expired => Self::Expired,
             ui::PairingSessionState::Failed => Self::Failed,
+        }
+    }
+}
+
+impl From<PairingSessionState> for ui::PairingSessionState {
+    fn from(state: PairingSessionState) -> Self {
+        match state {
+            PairingSessionState::IntentReceived => Self::IntentReceived,
+            PairingSessionState::PinAvailable => Self::PinAvailable,
+            PairingSessionState::PakeNegotiating => Self::PakeNegotiating,
+            PairingSessionState::PeerConfirmed => Self::PeerConfirmed,
+            PairingSessionState::Committing => Self::Committing,
+            PairingSessionState::Trusted => Self::Trusted,
+            PairingSessionState::Rejected => Self::Rejected,
+            PairingSessionState::Cancelled => Self::Cancelled,
+            PairingSessionState::Expired => Self::Expired,
+            PairingSessionState::Failed => Self::Failed,
         }
     }
 }
@@ -1509,6 +1535,23 @@ pub struct PairingSessionViewModel {
 
 impl From<ui::PairingSessionViewModel> for PairingSessionViewModel {
     fn from(s: ui::PairingSessionViewModel) -> Self {
+        Self {
+            session_id: s.session_id,
+            role: s.role.into(),
+            peer_display_name: s.peer_display_name,
+            peer_app_instance_id: s.peer_app_instance_id,
+            peer_key_fingerprint_display: s.peer_key_fingerprint_display,
+            pin: s.pin,
+            pin_expires_at: s.pin_expires_at,
+            token_generation: s.token_generation,
+            state: s.state.into(),
+            created_at: s.created_at,
+        }
+    }
+}
+
+impl From<PairingSessionViewModel> for ui::PairingSessionViewModel {
+    fn from(s: PairingSessionViewModel) -> Self {
         Self {
             session_id: s.session_id,
             role: s.role.into(),
@@ -2667,6 +2710,16 @@ pub struct ChangelogEntry {
 
 impl From<ui::ChangelogEntry> for ChangelogEntry {
     fn from(e: ui::ChangelogEntry) -> Self {
+        Self {
+            version: e.version,
+            date: e.date,
+            body: e.body,
+        }
+    }
+}
+
+impl From<ChangelogEntry> for ui::ChangelogEntry {
+    fn from(e: ChangelogEntry) -> Self {
         Self {
             version: e.version,
             date: e.date,
@@ -4855,6 +4908,420 @@ pub fn truncate_rtf_for_preview(
     )
 }
 
+// MARK: - Search Navigation & Tag Drag Reorder
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum UiSearchFocusZone {
+    SearchInput,
+    TypeFilter,
+    TagBar,
+    Settings,
+    PasteList,
+}
+
+impl From<UiSearchFocusZone> for ui::SearchFocusZone {
+    fn from(zone: UiSearchFocusZone) -> Self {
+        match zone {
+            UiSearchFocusZone::SearchInput => Self::SearchInput,
+            UiSearchFocusZone::TypeFilter => Self::TypeFilter,
+            UiSearchFocusZone::TagBar => Self::TagBar,
+            UiSearchFocusZone::Settings => Self::Settings,
+            UiSearchFocusZone::PasteList => Self::PasteList,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum UiSearchKeyPhase {
+    Preview,
+    Bubble,
+}
+
+impl From<UiSearchKeyPhase> for ui::SearchKeyPhase {
+    fn from(phase: UiSearchKeyPhase) -> Self {
+        match phase {
+            UiSearchKeyPhase::Preview => Self::Preview,
+            UiSearchKeyPhase::Bubble => Self::Bubble,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum UiSearchKeyCode {
+    Tab,
+    Enter,
+    Space,
+    Left,
+    Right,
+    Up,
+    Down,
+    LetterN,
+    LetterP,
+    Escape,
+    Other,
+}
+
+impl From<UiSearchKeyCode> for ui::SearchKeyCode {
+    fn from(key: UiSearchKeyCode) -> Self {
+        match key {
+            UiSearchKeyCode::Tab => Self::Tab,
+            UiSearchKeyCode::Enter => Self::Enter,
+            UiSearchKeyCode::Space => Self::Space,
+            UiSearchKeyCode::Left => Self::Left,
+            UiSearchKeyCode::Right => Self::Right,
+            UiSearchKeyCode::Up => Self::Up,
+            UiSearchKeyCode::Down => Self::Down,
+            UiSearchKeyCode::LetterN => Self::LetterN,
+            UiSearchKeyCode::LetterP => Self::LetterP,
+            UiSearchKeyCode::Escape => Self::Escape,
+            UiSearchKeyCode::Other => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct UiSearchKeyStroke {
+    pub key: UiSearchKeyCode,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+impl From<UiSearchKeyStroke> for ui::SearchKeyStroke {
+    fn from(stroke: UiSearchKeyStroke) -> Self {
+        Self {
+            key: stroke.key.into(),
+            ctrl: stroke.ctrl,
+            shift: stroke.shift,
+            alt: stroke.alt,
+            meta: stroke.meta,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct UiSearchKeyState {
+    pub zone: UiSearchFocusZone,
+    pub is_search_caret_at_end: bool,
+    pub is_search_empty: bool,
+    pub is_type_menu_open: bool,
+    pub is_right_to_left: bool,
+    pub is_composing: bool,
+}
+
+impl From<UiSearchKeyState> for ui::SearchKeyState {
+    fn from(state: UiSearchKeyState) -> Self {
+        Self {
+            zone: state.zone.into(),
+            is_search_caret_at_end: state.is_search_caret_at_end,
+            is_search_empty: state.is_search_empty,
+            is_type_menu_open: state.is_type_menu_open,
+            is_right_to_left: state.is_right_to_left,
+            is_composing: state.is_composing,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum UiSearchWindowKeyAction {
+    Paste,
+    SelectPrev,
+    SelectNext,
+    OpenTypeMenu,
+    HighlightPrevType,
+    HighlightNextType,
+    ConfirmType,
+    HighlightPrevTag,
+    HighlightNextTag,
+    ActivateTag,
+    OpenSettings,
+    FocusSearchInput,
+    FocusTypeFilter,
+    FocusTagBar,
+    FocusTagBarEnd,
+    FocusSettings,
+    FocusPasteList,
+    Consume,
+}
+
+impl From<ui::SearchWindowKeyAction> for UiSearchWindowKeyAction {
+    fn from(action: ui::SearchWindowKeyAction) -> Self {
+        match action {
+            ui::SearchWindowKeyAction::Paste => Self::Paste,
+            ui::SearchWindowKeyAction::SelectPrev => Self::SelectPrev,
+            ui::SearchWindowKeyAction::SelectNext => Self::SelectNext,
+            ui::SearchWindowKeyAction::OpenTypeMenu => Self::OpenTypeMenu,
+            ui::SearchWindowKeyAction::HighlightPrevType => Self::HighlightPrevType,
+            ui::SearchWindowKeyAction::HighlightNextType => Self::HighlightNextType,
+            ui::SearchWindowKeyAction::ConfirmType => Self::ConfirmType,
+            ui::SearchWindowKeyAction::HighlightPrevTag => Self::HighlightPrevTag,
+            ui::SearchWindowKeyAction::HighlightNextTag => Self::HighlightNextTag,
+            ui::SearchWindowKeyAction::ActivateTag => Self::ActivateTag,
+            ui::SearchWindowKeyAction::OpenSettings => Self::OpenSettings,
+            ui::SearchWindowKeyAction::FocusSearchInput => Self::FocusSearchInput,
+            ui::SearchWindowKeyAction::FocusTypeFilter => Self::FocusTypeFilter,
+            ui::SearchWindowKeyAction::FocusTagBar => Self::FocusTagBar,
+            ui::SearchWindowKeyAction::FocusTagBarEnd => Self::FocusTagBarEnd,
+            ui::SearchWindowKeyAction::FocusSettings => Self::FocusSettings,
+            ui::SearchWindowKeyAction::FocusPasteList => Self::FocusPasteList,
+            ui::SearchWindowKeyAction::Consume => Self::Consume,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct UiTagDragSlot {
+    pub tag_id: i64,
+    pub min_x: f64,
+    pub width: f64,
+}
+
+impl From<UiTagDragSlot> for ui::TagDragSlot {
+    fn from(slot: UiTagDragSlot) -> Self {
+        Self {
+            tag_id: slot.tag_id,
+            min_x: slot.min_x,
+            width: slot.width,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct UiTagDragMoveStep {
+    pub swapped: bool,
+    pub from_index: i32,
+    pub to_index: i32,
+    pub next_offset_x: f64,
+}
+
+impl From<ui::TagDragMoveStep> for UiTagDragMoveStep {
+    fn from(step: ui::TagDragMoveStep) -> Self {
+        Self {
+            swapped: step.swapped,
+            from_index: step.from_index,
+            to_index: step.to_index,
+            next_offset_x: step.next_offset_x,
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn resolve_search_window_key(
+    phase: UiSearchKeyPhase,
+    state: UiSearchKeyState,
+    stroke: UiSearchKeyStroke,
+) -> Option<UiSearchWindowKeyAction> {
+    ui::resolve_search_window_key(phase.into(), state.into(), stroke.into()).map(Into::into)
+}
+
+#[uniffi::export]
+pub fn compute_tag_drag_move(
+    display_ids: Vec<i64>,
+    dragging_tag_id: i64,
+    current_offset_x: f64,
+    delta_x: f64,
+    slots: Vec<UiTagDragSlot>,
+) -> UiTagDragMoveStep {
+    let core_slots: Vec<ui::TagDragSlot> = slots.into_iter().map(Into::into).collect();
+    ui::compute_tag_drag_move(
+        &display_ids,
+        dragging_tag_id,
+        current_offset_x,
+        delta_x,
+        &core_slots,
+    )
+    .into()
+}
+
+// MARK: - Pairing Token Card Logic, QR Metrics & Device Input Validation
+
+#[uniffi::export]
+pub fn is_pairing_session_self_dismissing(state: PairingSessionState) -> bool {
+    ui::is_pairing_session_self_dismissing(state.into())
+}
+
+#[uniffi::export]
+pub fn acceptor_pairing_sessions(
+    sessions: Vec<PairingSessionViewModel>,
+) -> Vec<PairingSessionViewModel> {
+    let core_sessions: Vec<ui::PairingSessionViewModel> =
+        sessions.into_iter().map(Into::into).collect();
+    ui::acceptor_pairing_sessions(&core_sessions)
+        .into_iter()
+        .map(Into::into)
+        .collect()
+}
+
+#[uniffi::export]
+pub fn visible_token_card_sessions(
+    sessions: Vec<PairingSessionViewModel>,
+) -> Vec<PairingSessionViewModel> {
+    let core_sessions: Vec<ui::PairingSessionViewModel> =
+        sessions.into_iter().map(Into::into).collect();
+    ui::visible_token_card_sessions(&core_sessions)
+        .into_iter()
+        .map(Into::into)
+        .collect()
+}
+
+#[uniffi::export]
+pub fn self_dismissing_session_ids(sessions: Vec<PairingSessionViewModel>) -> Vec<String> {
+    let core_sessions: Vec<ui::PairingSessionViewModel> =
+        sessions.into_iter().map(Into::into).collect();
+    ui::self_dismissing_session_ids(&core_sessions)
+}
+
+#[uniffi::export]
+pub fn latest_initiator_session(
+    sessions: Vec<PairingSessionViewModel>,
+    peer_app_instance_id: String,
+) -> Option<PairingSessionViewModel> {
+    let core_sessions: Vec<ui::PairingSessionViewModel> =
+        sessions.into_iter().map(Into::into).collect();
+    ui::latest_initiator_session(&core_sessions, &peer_app_instance_id).map(Into::into)
+}
+
+#[uniffi::export]
+pub fn latest_active_initiator_session(
+    sessions: Vec<PairingSessionViewModel>,
+    peer_app_instance_id: String,
+) -> Option<PairingSessionViewModel> {
+    let core_sessions: Vec<ui::PairingSessionViewModel> =
+        sessions.into_iter().map(Into::into).collect();
+    ui::latest_active_initiator_session(&core_sessions, &peer_app_instance_id).map(Into::into)
+}
+
+#[uniffi::export]
+pub fn pairing_seconds_until(expires_at_ms: i64, now_epoch_ms: i64) -> i64 {
+    ui::pairing_seconds_until(expires_at_ms, now_epoch_ms)
+}
+
+#[uniffi::export]
+pub fn pairing_pin_progress(seconds_remaining: i64, lifetime_seconds: f64) -> f64 {
+    ui::pairing_pin_progress(seconds_remaining, lifetime_seconds)
+}
+
+#[uniffi::export]
+pub fn pairing_qr_display_size(available_width: f64) -> f64 {
+    ui::pairing_qr_display_size(available_width)
+}
+
+#[uniffi::export]
+pub fn pairing_qr_seconds_remaining(expires_at_ms: i64, now_epoch_ms: i64) -> i64 {
+    ui::pairing_qr_seconds_remaining(expires_at_ms, now_epoch_ms)
+}
+
+#[uniffi::export]
+pub fn format_ip_input(raw: String) -> String {
+    ui::format_ip_input(&raw)
+}
+
+#[uniffi::export]
+pub fn sanitize_port_input(raw: String) -> String {
+    ui::sanitize_port_input(&raw)
+}
+
+#[uniffi::export]
+pub fn sanitize_pin_input(raw: String) -> String {
+    ui::sanitize_pin_input(&raw)
+}
+
+#[uniffi::export]
+pub fn parse_valid_port(raw: String) -> Option<u16> {
+    ui::parse_valid_port(&raw)
+}
+
+#[uniffi::export]
+pub fn is_valid_ipv4(raw: String) -> bool {
+    ui::is_valid_ipv4(&raw)
+}
+
+#[uniffi::export]
+pub fn is_valid_port(raw: String) -> bool {
+    ui::is_valid_port(&raw)
+}
+
+#[uniffi::export]
+pub fn is_valid_add_device_input(ip: String, port: String) -> bool {
+    ui::is_valid_add_device_input(&ip, &port)
+}
+
+// MARK: - Changelog Inline & Structural Parsing
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum UiChangelogInlineSegment {
+    Text { value: String },
+    Bold { value: String },
+    Link { url: String, display: String },
+}
+
+impl From<ui::ChangelogInlineSegment> for UiChangelogInlineSegment {
+    fn from(segment: ui::ChangelogInlineSegment) -> Self {
+        match segment {
+            ui::ChangelogInlineSegment::Text { value } => Self::Text { value },
+            ui::ChangelogInlineSegment::Bold { value } => Self::Bold { value },
+            ui::ChangelogInlineSegment::Link { url, display } => Self::Link { url, display },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum UiChangelogLineKind {
+    Blank,
+    Heading { text: String },
+    Bullet { text: String },
+    Body { text: String },
+}
+
+impl From<ui::ChangelogLineKind> for UiChangelogLineKind {
+    fn from(kind: ui::ChangelogLineKind) -> Self {
+        match kind {
+            ui::ChangelogLineKind::Blank => Self::Blank,
+            ui::ChangelogLineKind::Heading { text } => Self::Heading { text },
+            ui::ChangelogLineKind::Bullet { text } => Self::Bullet { text },
+            ui::ChangelogLineKind::Body { text } => Self::Body { text },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct UiChangelogEntrySelection {
+    pub primary: Option<ChangelogEntry>,
+    pub remaining: Vec<ChangelogEntry>,
+}
+
+impl From<ui::ChangelogEntrySelection> for UiChangelogEntrySelection {
+    fn from(selection: ui::ChangelogEntrySelection) -> Self {
+        Self {
+            primary: selection.primary.map(Into::into),
+            remaining: selection.remaining.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn parse_changelog_inline(text: String) -> Vec<UiChangelogInlineSegment> {
+    ui::parse_changelog_inline(&text)
+        .into_iter()
+        .map(Into::into)
+        .collect()
+}
+
+#[uniffi::export]
+pub fn parse_changelog_line(line: String) -> UiChangelogLineKind {
+    ui::parse_changelog_line(&line).into()
+}
+
+#[uniffi::export]
+pub fn select_changelog_entries(
+    entries: Vec<ChangelogEntry>,
+    current_version: String,
+) -> UiChangelogEntrySelection {
+    let core_entries: Vec<ui::ChangelogEntry> = entries.into_iter().map(Into::into).collect();
+    ui::select_changelog_entries(&core_entries, &current_version).into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5223,5 +5690,142 @@ mod tests {
             truncate_rtf_for_preview(r#"{\rtf1\ansi \bin4 ABCDHello}"#.into(), 20, 1600, 49152)
                 .expect("rtf");
         assert!(truncated_rtf.contains("Hello"));
+    }
+
+    #[test]
+    fn search_navigation_pairing_and_changelog_ffi_helpers_match_ui_core() {
+        let action = resolve_search_window_key(
+            UiSearchKeyPhase::Preview,
+            UiSearchKeyState {
+                zone: UiSearchFocusZone::Settings,
+                is_search_caret_at_end: true,
+                is_search_empty: true,
+                is_type_menu_open: false,
+                is_right_to_left: false,
+                is_composing: false,
+            },
+            UiSearchKeyStroke {
+                key: UiSearchKeyCode::Tab,
+                ctrl: false,
+                shift: true,
+                alt: false,
+                meta: false,
+            },
+        );
+        assert_eq!(action, Some(UiSearchWindowKeyAction::FocusTagBarEnd));
+
+        let drag_step = compute_tag_drag_move(
+            vec![1, 2, 3],
+            1,
+            70.0,
+            10.0,
+            vec![
+                UiTagDragSlot {
+                    tag_id: 1,
+                    min_x: 0.0,
+                    width: 40.0,
+                },
+                UiTagDragSlot {
+                    tag_id: 2,
+                    min_x: 48.0,
+                    width: 100.0,
+                },
+            ],
+        );
+        assert!(drag_step.swapped);
+        assert_eq!(drag_step.from_index, 0);
+        assert_eq!(drag_step.to_index, 1);
+        assert!((drag_step.next_offset_x - (-28.0)).abs() < 1e-6);
+
+        let sessions = vec![
+            PairingSessionViewModel {
+                session_id: "s1".into(),
+                role: PairingRole::Acceptor,
+                peer_display_name: "Mac".into(),
+                peer_app_instance_id: "m1".into(),
+                peer_key_fingerprint_display: "AA".into(),
+                pin: Some("123456".into()),
+                pin_expires_at: 35_000,
+                token_generation: 1,
+                state: PairingSessionState::PinAvailable,
+                created_at: 10,
+            },
+            PairingSessionViewModel {
+                session_id: "s2".into(),
+                role: PairingRole::Acceptor,
+                peer_display_name: "Linux".into(),
+                peer_app_instance_id: "m2".into(),
+                peer_key_fingerprint_display: "BB".into(),
+                pin: None,
+                pin_expires_at: 0,
+                token_generation: 1,
+                state: PairingSessionState::Trusted,
+                created_at: 20,
+            },
+        ];
+        assert!(is_pairing_session_self_dismissing(
+            PairingSessionState::Trusted
+        ));
+        assert_eq!(visible_token_card_sessions(sessions.clone()).len(), 1);
+        assert_eq!(self_dismissing_session_ids(sessions), vec!["s2"]);
+        assert_eq!(pairing_seconds_until(10_001, 10_000), 1);
+        assert!((pairing_pin_progress(15, 30.0) - 0.5).abs() < 1e-6);
+        assert_eq!(pairing_qr_display_size(400.0), 260.0);
+        assert_eq!(pairing_qr_seconds_remaining(0, 10_000), 30);
+        assert_eq!(format_ip_input("192.168.0.10abc".into()), "192.168.0.10");
+        assert_eq!(sanitize_port_input("13a1299".into()), "13129");
+        assert_eq!(sanitize_pin_input("12-34 5678".into()), "123456");
+        assert_eq!(parse_valid_port("13129".into()), Some(13129));
+        assert!(is_valid_add_device_input(
+            "192.168.0.10".into(),
+            "13129".into()
+        ));
+
+        let inline = parse_changelog_inline("Added **MCP** at https://crosspaste.com/docs.".into());
+        assert_eq!(
+            inline,
+            vec![
+                UiChangelogInlineSegment::Text {
+                    value: "Added ".into(),
+                },
+                UiChangelogInlineSegment::Bold {
+                    value: "MCP".into(),
+                },
+                UiChangelogInlineSegment::Text {
+                    value: " at ".into(),
+                },
+                UiChangelogInlineSegment::Link {
+                    url: "https://crosspaste.com/docs".into(),
+                    display: "https://crosspaste.com/docs".into(),
+                },
+                UiChangelogInlineSegment::Text { value: ".".into() },
+            ]
+        );
+        assert_eq!(
+            parse_changelog_line("## Search".into()),
+            UiChangelogLineKind::Heading {
+                text: "Search".into(),
+            }
+        );
+        let selection = select_changelog_entries(
+            vec![
+                ChangelogEntry {
+                    version: "3.0.0".into(),
+                    date: "2026-12-01".into(),
+                    body: vec![],
+                },
+                ChangelogEntry {
+                    version: "2.3.1".into(),
+                    date: "2026-10-01".into(),
+                    body: vec![],
+                },
+            ],
+            "2.3.1".into(),
+        );
+        assert_eq!(
+            selection.primary.as_ref().map(|e| e.version.as_str()),
+            Some("2.3.1")
+        );
+        assert_eq!(selection.remaining.len(), 1);
     }
 }

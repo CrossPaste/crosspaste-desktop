@@ -429,18 +429,16 @@ public enum PairingCodeMetrics {
     public static let qrLifetimeSeconds: Int64 = 30
 
     public static func qrDisplaySize(forAvailableWidth availableWidth: CGFloat) -> CGFloat {
-        min(qrMaxDisplaySize, max(qrMinDisplaySize, availableWidth * qrWidthRatio))
+        CGFloat(CrossPasteFFI.pairingQrDisplaySize(availableWidth: Double(availableWidth)))
     }
 
     /// Whole seconds remaining before the current QR payload expires, clamped to `0...30`.
     /// Returns `30` while loading (`expiresAt <= 0`) so the countdown never flashes `0`.
     public static func qrSecondsRemaining(expiresAt: Int64, nowEpochMillis: Int64) -> Int64 {
-        guard expiresAt > 0 else { return qrLifetimeSeconds }
-        let remaining = PairingTokenCardLogic.secondsUntil(
-            expiresAt: expiresAt,
-            nowEpochMillis: nowEpochMillis
+        CrossPasteFFI.pairingQrSecondsRemaining(
+            expiresAtMs: expiresAt,
+            nowEpochMs: nowEpochMillis
         )
-        return min(qrLifetimeSeconds, remaining)
     }
 }
 

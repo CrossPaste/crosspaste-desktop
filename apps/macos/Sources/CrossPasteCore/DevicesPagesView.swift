@@ -1753,24 +1753,15 @@ private struct AddDeviceSheet: View {
     }
 
     private static func formatIpInput(_ raw: String) -> String {
-        let allowed = raw.filter { $0.isNumber || $0 == "." }
-        return String(allowed.prefix(15))
+        CrossPasteFFI.formatIpInput(raw: raw)
     }
 
     private static func isValidIpv4(_ raw: String) -> Bool {
-        let parts = raw.trimmingCharacters(in: .whitespaces).split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 4 else { return false }
-        return parts.allSatisfy { part in
-            guard !part.isEmpty, part.count <= 3, let value = Int(part) else { return false }
-            return value >= 0 && value <= 255
-        }
+        CrossPasteFFI.isValidIpv4(raw: raw)
     }
 
     private static func validPort(_ raw: String) -> UInt16? {
-        guard let value = UInt16(raw.trimmingCharacters(in: .whitespaces)), value > 0 else {
-            return nil
-        }
-        return value
+        CrossPasteFFI.parseValidPort(raw: raw)
     }
 }
 
