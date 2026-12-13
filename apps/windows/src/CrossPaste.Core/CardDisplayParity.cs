@@ -840,7 +840,8 @@ public sealed class UrlMiddleEllipsisFormatter
         double availableWidth,
         Func<string, int, double, TextLayoutMetrics> measure,
         string fontCacheKey = "default",
-        double ellipsisPosition = 0.6)
+        double ellipsisPosition = 0.6,
+        Func<string, double, bool>? fitsSingleLine = null)
     {
         var clampedLines = Math.Max(1, maxLines);
         var text = RemoveUrlScheme(url);
@@ -857,7 +858,13 @@ public sealed class UrlMiddleEllipsisFormatter
             return cached;
         }
 
-        var result = ComputeMiddleEllipsis(text, clampedLines, availableWidth, measure, ellipsisPosition);
+        var result = ComputeMiddleEllipsis(
+            text,
+            clampedLines,
+            availableWidth,
+            measure,
+            ellipsisPosition,
+            fitsSingleLine);
         if (_cache.Count >= _maxEntries)
         {
             _cache.Clear();
@@ -871,12 +878,23 @@ public sealed class UrlMiddleEllipsisFormatter
         int maxLines,
         double availableWidth,
         Func<string, int, double, TextLayoutMetrics> measure,
-        double ellipsisPosition)
+        double ellipsisPosition,
+        Func<string, double, bool>? fitsSingleLine)
     {
-        var full = measure(text, maxLines, availableWidth);
-        if (!full.HasVisualOverflow && full.LineCount <= maxLines)
+        if (maxLines == 1 && fitsSingleLine is not null)
         {
-            return text;
+            if (fitsSingleLine(text, availableWidth))
+            {
+                return text;
+            }
+        }
+        else
+        {
+            var full = measure(text, maxLines, availableWidth);
+            if (!full.HasVisualOverflow && full.LineCount <= maxLines)
+            {
+                return text;
+            }
         }
 
         var elements = SplitTextElements(text);
@@ -886,15 +904,16 @@ public sealed class UrlMiddleEllipsisFormatter
         }
 
         return maxLines == 1
-            ? SingleLineEllipsis(elements, availableWidth, measure, ellipsisPosition)
-            : MultiLineEllipsis(text, elements, maxLines, availableWidth, measure, ellipsisPosition);
+            ? SingleLineEllipsis(elements, availableWidth, measure, ellipsisPosition, fitsSingleLine)
+            : MultiLineEllipsis(text, elements, maxLines, availableWidth, measure, ellipsisPosition, fitsSingleLine);
     }
 
     private static string SingleLineEllipsis(
         string[] elements,
         double availableWidth,
         Func<string, int, double, TextLayoutMetrics> measure,
-        double ellipsisPosition)
+        double ellipsisPosition,
+        Func<string, double, bool>? fitsSingleLine)
     {
         var left = 1;
         var right = elements.Length;
@@ -914,8 +933,18 @@ public sealed class UrlMiddleEllipsisFormatter
             var suffixLength = Math.Max(0, availableForText - prefixLength);
 
             var candidate = ConcatPrefixEllipsisSuffix(elements, prefixLength, suffixLength);
-            var metrics = measure(candidate, 1, availableWidth);
-            if (!metrics.HasVisualOverflow && metrics.LineCount <= 1)
+            bool fits;
+            if (fitsSingleLine is not null)
+            {
+                fits = fitsSingleLine(candidate, availableWidth);
+            }
+            else
+            {
+                var metrics = measure(candidate, 1, availableWidth);
+                fits = !metrics.HasVisualOverflow && metrics.LineCount <= 1;
+            }
+
+            if (fits)
             {
                 bestFit = candidate;
                 left = totalLength + 1;
@@ -935,12 +964,13 @@ public sealed class UrlMiddleEllipsisFormatter
         int maxLines,
         double availableWidth,
         Func<string, int, double, TextLayoutMetrics> measure,
-        double ellipsisPosition)
+        double ellipsisPosition,
+        Func<string, double, bool>? fitsSingleLine)
     {
         var prior = measure(text, maxLines - 1, availableWidth);
         if (prior.LineEndUtf16Offsets.Length == 0 || prior.LineEndUtf16Offsets[^1] <= 0)
         {
-            return SingleLineEllipsis(elements, availableWidth, measure, ellipsisPosition);
+            return SingleLineEllipsis(elements, availableWidth, measure, ellipsisPosition, fitsSingleLine);
         }
 
         var safeSplit = Math.Min(prior.LineEndUtf16Offsets[^1], text.Length);

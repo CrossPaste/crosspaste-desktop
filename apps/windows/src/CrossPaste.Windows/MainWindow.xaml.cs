@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Numerics;
 using System.Text;
 using CrossPaste.Core;
@@ -62,6 +63,16 @@ public sealed partial class MainWindow : Window
 
     private readonly Dictionary<long, PasteCardControl> _cardControlsById = new();
     private readonly List<long> _renderedCardIds = new();
+    private readonly Stack<PasteCardControl> _recycledCardPool = new();
+    private const int MaxRecycledCards = 24;
+    private CardStripVirtualWindow _renderedVirtualWindow;
+    private double _renderedVirtualCardSize;
+
+    private readonly HorizontalWheelScrollTranslator _wheelScrollTranslator = new();
+    private bool _isSmoothWheelAnimating;
+    private double _smoothWheelTargetOffset;
+    private double _smoothWheelLastAppliedOffset;
+    private long _smoothWheelLastFrameTicks;
 
     private readonly nint _hwnd;
     private readonly uint _taskbarCreatedMsg;
@@ -293,6 +304,24 @@ public sealed partial class MainWindow : Window
             UIElement.PointerWheelChangedEvent,
             new PointerEventHandler(CardStripScrollViewer_PointerWheelChanged),
             handledEventsToo: true);
+        CardStripScrollViewer.SizeChanged += (_, _) =>
+        {
+            if (_historyStore.Items.Count == 0)
+            {
+                return;
+            }
+            var metrics = new SearchWindowMetrics(EffectiveSearchWindowHeight);
+            var nextWindow = CardStripVirtualWindow.Calculate(
+                itemCount: _historyStore.Items.Count,
+                horizontalOffset: CardStripScrollViewer.HorizontalOffset,
+                viewportWidth: CardStripScrollViewer.ViewportWidth,
+                cardSize: metrics.CardSize,
+                spacing: SearchWindowMetrics.Padding);
+            if (nextWindow != _renderedVirtualWindow || Math.Abs(_renderedVirtualCardSize - metrics.CardSize) > 0.5)
+            {
+                SyncVirtualizedCardStrip(metrics, CardStripScrollViewer.HorizontalOffset, forceRebind: false);
+            }
+        };
         CardStripScrollbar.Attach(CardStripScrollViewer, CardStripPanel);
 
         var toStartShadow = new ThemeShadow();
@@ -381,6 +410,8 @@ public sealed partial class MainWindow : Window
         }
 
         StopCardRemovalSlideAnimation();
+        StopSmoothWheelAnimation();
+        _wheelScrollTranslator.Reset();
         _lastScrolledSelectionToken = _historyStore.SelectionScrollToken;
         _isToStartHovered = false;
         UpdateToStartVisuals();
@@ -434,6 +465,8 @@ public sealed partial class MainWindow : Window
         _bubbleWindow?.HideBubble(restoreSearchFocus: false);
         CloseTypeFilterPopup(updateStore: false);
         _isPanelVisible = false;
+        StopSmoothWheelAnimation();
+        _wheelScrollTranslator.Reset();
         UpdateCardControlsPanelVisibility(false);
         _historyStore.ShowTop9Badges = false;
         _historyStore.Detach();
@@ -445,6 +478,7 @@ public sealed partial class MainWindow : Window
         {
             card.SetPanelVisibility(isVisible);
         }
+        UpdateLoadingMoreRingActivity(new SearchWindowMetrics(EffectiveSearchWindowHeight));
     }
 
     private void OnSyncProgressChanged()
@@ -1520,8 +1554,6 @@ public sealed partial class MainWindow : Window
     {
         var metrics = new SearchWindowMetrics(EffectiveSearchWindowHeight);
         var items = _historyStore.Items;
-        var showTop9 = _historyStore.ShowTop9Badges;
-        var fontUri = _settingsStore.Snapshot.Font;
         var showHasMoreSlot = items.Count > 0
             && _historyStore.HasMore
             && !_historyStore.IsAutoLoadMorePaused;
@@ -1552,161 +1584,45 @@ public sealed partial class MainWindow : Window
                 cardSize: metrics.CardSize,
                 spacing: SearchWindowMetrics.Padding);
 
-        var sameOrder = !forceRebind
-            && items.Count == _renderedCardIds.Count
-            && showHasMoreSlot == _renderedHasMoreSlot;
-        if (sameOrder)
+        // Update virtualized Canvas extent without instantiating off-screen cards.
+        var totalWidth = CardStripVirtualWindow.ComputeContentWidth(
+            items.Count,
+            showHasMoreSlot,
+            metrics.CardSize,
+            SearchWindowMetrics.Padding);
+        var totalHeight = metrics.CardSize + SearchWindowMetrics.Padding;
+        if (CardStripVirtualWindow.ShouldUpdateDimension(CardStripPanel.Width, totalWidth))
         {
-            for (var i = 0; i < items.Count; i++)
-            {
-                if (items[i].Id != _renderedCardIds[i])
-                {
-                    sameOrder = false;
-                    break;
-                }
-            }
+            CardStripPanel.Width = totalWidth;
+        }
+        if (CardStripVirtualWindow.ShouldUpdateDimension(CardStripPanel.Height, totalHeight))
+        {
+            CardStripPanel.Height = totalHeight;
         }
 
-        if (sameOrder)
-        {
-            for (var i = 0; i < items.Count; i++)
-            {
-                var item = items[i];
-                if (_cardControlsById.TryGetValue(item.Id, out var existing))
-                {
-                    existing.BindData(
-                        item,
-                        i,
-                        metrics,
-                        _palette,
-                        _localeStore,
-                        _historyStore.Tags,
-                        _historyStore.ConnectedDevices,
-                        isSelected: _historyStore.IsCardSelected(item.Id),
-                        showTop9: showTop9,
-                        relativeTime: _historyStore.GetRelativeTimeLabel(item.Id),
-                        syncProgress: _historyStore.GetSyncProgress(item.Id),
-                        isPanelVisible: _isPanelVisible,
-                        fontUri: fontUri,
-                        forceRebind: forceRebind);
-                }
-            }
-        }
-        else
-        {
-            // Detach and remove the trailing loading slot temporarily so indices 0..items.Count-1
-            // map 1:1 to PasteCardControl elements during in-place diffing.
-            if (_loadingMoreSlot is not null)
-            {
-                CardStripPanel.Children.Remove(_loadingMoreSlot);
-            }
-
-            var newIds = new HashSet<long>(nextIds);
-
-            // Remove stale cards that left the list without clearing live cards that remain.
-            for (var i = CardStripPanel.Children.Count - 1; i >= 0; i--)
-            {
-                if (CardStripPanel.Children[i] is PasteCardControl existingCard
-                    && !newIds.Contains(existingCard.PasteId))
-                {
-                    CardStripPanel.Children.RemoveAt(i);
-                }
-            }
-
-            foreach (var staleId in _cardControlsById.Keys.Where(id => !newIds.Contains(id)).ToList())
-            {
-                if (_cardControlsById.Remove(staleId, out var staleControl))
-                {
-                    staleControl.DetachFromStrip();
-                }
-            }
-
-            for (var i = 0; i < items.Count; i++)
-            {
-                var item = items[i];
-                if (!_cardControlsById.TryGetValue(item.Id, out var control))
-                {
-                    control = new PasteCardControl(
-                        item,
-                        i,
-                        metrics,
-                        _palette,
-                        _localeStore,
-                        _historyStore.Tags,
-                        _historyStore.ConnectedDevices,
-                        _cardCallbacks,
-                        fontUri: fontUri,
-                        shadowReceiver: CardStripShadowReceiver);
-                    _cardControlsById[item.Id] = control;
-                }
-
-                control.BindData(
-                    item,
-                    i,
-                    metrics,
-                    _palette,
-                    _localeStore,
-                    _historyStore.Tags,
-                    _historyStore.ConnectedDevices,
-                    isSelected: _historyStore.IsCardSelected(item.Id),
-                    showTop9: showTop9,
-                    relativeTime: _historyStore.GetRelativeTimeLabel(item.Id),
-                    syncProgress: _historyStore.GetSyncProgress(item.Id),
-                    isPanelVisible: _isPanelVisible,
-                    fontUri: fontUri,
-                    forceRebind: forceRebind);
-
-                if (i < CardStripPanel.Children.Count && ReferenceEquals(CardStripPanel.Children[i], control))
-                {
-                    continue;
-                }
-
-                var existingIdx = CardStripPanel.Children.IndexOf(control);
-                if (existingIdx >= 0)
-                {
-                    CardStripPanel.Children.Move((uint)existingIdx, (uint)i);
-                }
-                else
-                {
-                    CardStripPanel.Children.Insert(i, control);
-                }
-            }
-
-            // Remove any unexpected trailing elements beyond items.Count.
-            while (CardStripPanel.Children.Count > items.Count)
-            {
-                CardStripPanel.Children.RemoveAt(CardStripPanel.Children.Count - 1);
-            }
-
-            // 1:1 with Kotlin SidePasteboardContentView.kt: trailing cardSize-wide spinner slot
-            // shown whenever items.isNotEmpty() && !loadAll (i.e. HasMore).
-            if (showHasMoreSlot)
-            {
-                EnsureLoadingMoreSlot(metrics);
-                CardStripPanel.Children.Add(_loadingMoreSlot!);
-            }
-
-            _renderedCardIds.Clear();
-            _renderedCardIds.AddRange(nextIds);
-            _renderedHasMoreSlot = showHasMoreSlot;
-        }
-
+        _renderedCardIds.Clear();
+        _renderedCardIds.AddRange(nextIds);
+        _renderedHasMoreSlot = showHasMoreSlot;
         _renderedGeneration = currentGeneration;
 
         if (adjustedScrollOffset is double targetOffset)
         {
+            StopSmoothWheelAnimation();
             if (targetOffset > CardStripScrollViewer.ScrollableWidth)
             {
                 // Flush layout first when prepending while scrolled near the end so ScrollableWidth
-                // includes the newly inserted cards before anchoring HorizontalOffset.
+                // includes the newly inserted extent before anchoring HorizontalOffset.
                 CardStripScrollViewer.UpdateLayout();
             }
             CardStripScrollViewer.ChangeView(targetOffset, null, null, disableAnimation: true);
-            if (targetOffset <= 0.5)
+            if (targetOffset <= 0.5 && ToStartButton.Visibility != Visibility.Collapsed)
             {
                 ToStartButton.Visibility = Visibility.Collapsed;
             }
         }
+
+        var effectiveOffset = adjustedScrollOffset ?? CardStripScrollViewer.HorizontalOffset;
+        SyncVirtualizedCardStrip(metrics, effectiveOffset, forceRebind);
 
         var viewportAnchored = adjustedScrollOffset.HasValue;
         var selectionScrollToken = _historyStore.SelectionScrollToken;
@@ -1736,6 +1652,180 @@ public sealed partial class MainWindow : Window
 
         CardStripScrollbar.SyncFromScrollViewer(revealIfOffsetChanged: false);
         CheckAutoPagination(metrics);
+    }
+
+    private void SyncVirtualizedCardStrip(
+        SearchWindowMetrics metrics,
+        double horizontalOffset,
+        bool forceRebind)
+    {
+        var items = _historyStore.Items;
+        var showTop9 = _historyStore.ShowTop9Badges;
+        var fontUri = _settingsStore.Snapshot.Font;
+        var window = CardStripVirtualWindow.Calculate(
+            itemCount: items.Count,
+            horizontalOffset: horizontalOffset,
+            viewportWidth: CardStripScrollViewer.ViewportWidth,
+            cardSize: metrics.CardSize,
+            spacing: SearchWindowMetrics.Padding);
+
+        var neededIds = new HashSet<long>(window.Count);
+        for (var i = window.StartIndex; i < window.EndIndexExclusive; i++)
+        {
+            neededIds.Add(items[i].Id);
+        }
+
+        // Preserve any card currently being inline-edited if it still exists in the list.
+        long? preservedEditId = null;
+        if (_historyStore.EditingCardTitlePasteId is long editId
+            && _cardControlsById.TryGetValue(editId, out var editCard)
+            && editCard.IsEditingTitle
+            && _renderedCardIds.Contains(editId))
+        {
+            neededIds.Add(editId);
+            preservedEditId = editId;
+        }
+
+        // Evict off-screen or deleted cards back into the bounded recycle pool so off-screen
+        // ThemeShadow casters, GIFs, WebP timers, and Shimmer animations stay stopped.
+        List<long>? evictIds = null;
+        foreach (var existingId in _cardControlsById.Keys)
+        {
+            if (!neededIds.Contains(existingId))
+            {
+                evictIds ??= new List<long>();
+                evictIds.Add(existingId);
+            }
+        }
+
+        if (evictIds is not null)
+        {
+            foreach (var evictId in evictIds)
+            {
+                if (_cardControlsById.Remove(evictId, out var staleControl))
+                {
+                    var canRecycle = !staleControl.HasActiveTitleEditSession;
+                    CardStripPanel.Children.Remove(staleControl);
+                    staleControl.DetachFromStrip();
+                    if (canRecycle && _recycledCardPool.Count < MaxRecycledCards)
+                    {
+                        _recycledCardPool.Push(staleControl);
+                    }
+                }
+            }
+        }
+
+        // Materialize and position only cards inside the viewport window.
+        for (var i = window.StartIndex; i < window.EndIndexExclusive; i++)
+        {
+            var item = items[i];
+            var newlyMounted = false;
+            if (!_cardControlsById.TryGetValue(item.Id, out var control))
+            {
+                if (_recycledCardPool.Count > 0)
+                {
+                    control = _recycledCardPool.Pop();
+                }
+                else
+                {
+                    control = new PasteCardControl(
+                        item,
+                        i,
+                        metrics,
+                        _palette,
+                        _localeStore,
+                        _historyStore.Tags,
+                        _historyStore.ConnectedDevices,
+                        _cardCallbacks,
+                        fontUri: fontUri,
+                        shadowReceiver: CardStripShadowReceiver);
+                }
+                _cardControlsById[item.Id] = control;
+                CardStripPanel.Children.Add(control);
+                newlyMounted = true;
+            }
+
+            Canvas.SetLeft(control, CardStripVirtualWindow.ComputeCardLeft(i, metrics.CardSize, SearchWindowMetrics.Padding));
+            Canvas.SetTop(control, 0.0);
+
+            control.BindData(
+                item,
+                i,
+                metrics,
+                _palette,
+                _localeStore,
+                _historyStore.Tags,
+                _historyStore.ConnectedDevices,
+                isSelected: _historyStore.IsCardSelected(item.Id),
+                showTop9: showTop9,
+                relativeTime: _historyStore.GetRelativeTimeLabel(item.Id),
+                syncProgress: _historyStore.GetSyncProgress(item.Id),
+                isPanelVisible: _isPanelVisible,
+                fontUri: fontUri,
+                forceRebind: forceRebind || newlyMounted);
+        }
+
+        if (preservedEditId is long activeEditId
+            && !window.Contains(_renderedCardIds.IndexOf(activeEditId))
+            && _cardControlsById.TryGetValue(activeEditId, out var preservedCard))
+        {
+            var editIdx = _renderedCardIds.IndexOf(activeEditId);
+            if (editIdx >= 0)
+            {
+                Canvas.SetLeft(preservedCard, CardStripVirtualWindow.ComputeCardLeft(editIdx, metrics.CardSize, SearchWindowMetrics.Padding));
+                Canvas.SetTop(preservedCard, 0.0);
+            }
+        }
+
+        // Position trailing pagination spinner slot and keep ProgressRing idle while off-screen.
+        if (_renderedHasMoreSlot)
+        {
+            EnsureLoadingMoreSlot(metrics);
+            if (!CardStripPanel.Children.Contains(_loadingMoreSlot!))
+            {
+                CardStripPanel.Children.Add(_loadingMoreSlot!);
+            }
+            Canvas.SetLeft(
+                _loadingMoreSlot!,
+                CardStripVirtualWindow.ComputeCardLeft(items.Count, metrics.CardSize, SearchWindowMetrics.Padding));
+            Canvas.SetTop(_loadingMoreSlot!, 0.0);
+        }
+        else if (_loadingMoreSlot is not null)
+        {
+            if (_loadingMoreRing is not null)
+            {
+                _loadingMoreRing.IsActive = false;
+            }
+            CardStripPanel.Children.Remove(_loadingMoreSlot);
+        }
+
+        _renderedVirtualWindow = window;
+        _renderedVirtualCardSize = metrics.CardSize;
+        UpdateLoadingMoreRingActivity(metrics);
+    }
+
+    private void UpdateLoadingMoreRingActivity(SearchWindowMetrics metrics)
+    {
+        if (_loadingMoreRing is null)
+        {
+            return;
+        }
+        if (!_isPanelVisible || !_renderedHasMoreSlot)
+        {
+            if (_loadingMoreRing.IsActive)
+            {
+                _loadingMoreRing.IsActive = false;
+            }
+            return;
+        }
+        var viewportWidth = CardStripScrollViewer.ViewportWidth;
+        var stride = metrics.CardSize + SearchWindowMetrics.Padding;
+        var remainingPx = CardStripScrollViewer.ScrollableWidth - CardStripScrollViewer.HorizontalOffset;
+        var nearEnd = viewportWidth > 0 && remainingPx <= viewportWidth + stride;
+        if (_loadingMoreRing.IsActive != nearEnd)
+        {
+            _loadingMoreRing.IsActive = nearEnd;
+        }
     }
 
     private void StopCardRemovalSlideAnimation()
@@ -1834,7 +1924,7 @@ public sealed partial class MainWindow : Window
         {
             _loadingMoreRing = new ProgressRing
             {
-                IsActive = true,
+                IsActive = false,
                 Width = 32,
                 Height = 32,
                 Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnBackground, 0.50),
@@ -1899,11 +1989,13 @@ public sealed partial class MainWindow : Window
 
         if (cardLeft < viewportLeft)
         {
+            StopSmoothWheelAnimation();
             CardStripScrollViewer.ChangeView(Math.Max(0, cardLeft - SearchWindowMetrics.Padding), null, null);
             CardStripScrollbar.NotifyUserScrolled();
         }
         else if (cardRight > viewportLeft + viewportWidth)
         {
+            StopSmoothWheelAnimation();
             CardStripScrollViewer.ChangeView(cardRight - viewportWidth + SearchWindowMetrics.Padding, null, null);
             CardStripScrollbar.NotifyUserScrolled();
         }
@@ -3147,16 +3239,135 @@ public sealed partial class MainWindow : Window
         }
 
         var props = e.GetCurrentPoint(CardStripScrollViewer).Properties;
-        if (!props.IsHorizontalMouseWheel && props.MouseWheelDelta != 0)
+        var action = _wheelScrollTranslator.Translate(
+            props.IsHorizontalMouseWheel,
+            props.MouseWheelDelta,
+            Environment.TickCount64);
+
+        switch (action.Kind)
         {
-            var step = props.MouseWheelDelta * 0.75;
-            var targetOffset = Math.Clamp(
-                CardStripScrollViewer.HorizontalOffset - step,
-                0.0,
-                CardStripScrollViewer.ScrollableWidth);
-            CardStripScrollViewer.ChangeView(targetOffset, null, null, disableAnimation: false);
-            CardStripScrollbar.NotifyUserScrolled();
-            e.Handled = true;
+            case HorizontalWheelScrollActionKind.PassThrough:
+                StopSmoothWheelAnimation();
+                return;
+
+            case HorizontalWheelScrollActionKind.ApplyImmediate:
+                StopSmoothWheelAnimation();
+                if (Math.Abs(action.DeltaX) > 0.0)
+                {
+                    var targetOffset = Math.Clamp(
+                        CardStripScrollViewer.HorizontalOffset + action.DeltaX,
+                        0.0,
+                        CardStripScrollViewer.ScrollableWidth);
+                    CardStripScrollViewer.ChangeView(targetOffset, null, null, disableAnimation: true);
+                    CardStripScrollbar.NotifyUserScrolled();
+                }
+                e.Handled = true;
+                break;
+
+            case HorizontalWheelScrollActionKind.SmoothDelta:
+                EnqueueSmoothWheelDelta(action.DeltaX);
+                CardStripScrollbar.NotifyUserScrolled();
+                e.Handled = true;
+                break;
+        }
+    }
+
+    private void EnqueueSmoothWheelDelta(double deltaX)
+    {
+        var maxOffset = CardStripScrollViewer.ScrollableWidth;
+        if (maxOffset <= 0.0 || Math.Abs(deltaX) <= 0.0)
+        {
+            return;
+        }
+
+        var animationsEnabled = true;
+        try
+        {
+            animationsEnabled = new UISettings().AnimationsEnabled;
+        }
+        catch
+        {
+            animationsEnabled = true;
+        }
+
+        var current = CardStripScrollViewer.HorizontalOffset;
+        if (!animationsEnabled || !_isPanelVisible)
+        {
+            StopSmoothWheelAnimation();
+            var direct = Math.Clamp(current + deltaX, 0.0, maxOffset);
+            CardStripScrollViewer.ChangeView(direct, null, null, disableAnimation: true);
+            return;
+        }
+
+        var baseOffset = _isSmoothWheelAnimating
+            && Math.Abs(current - _smoothWheelLastAppliedOffset) <= HorizontalWheelScrollTranslator.ExternalYieldEpsilonPx
+            ? _smoothWheelTargetOffset
+            : current;
+
+        _smoothWheelTargetOffset = Math.Clamp(baseOffset + deltaX, 0.0, maxOffset);
+        _smoothWheelLastAppliedOffset = current;
+
+        if (Math.Abs(_smoothWheelTargetOffset - current) <= HorizontalWheelScrollTranslator.SnapEpsilonPx)
+        {
+            CardStripScrollViewer.ChangeView(_smoothWheelTargetOffset, null, null, disableAnimation: true);
+            StopSmoothWheelAnimation();
+            return;
+        }
+
+        if (!_isSmoothWheelAnimating)
+        {
+            _isSmoothWheelAnimating = true;
+            _smoothWheelLastFrameTicks = Stopwatch.GetTimestamp();
+            CompositionTarget.Rendering += OnSmoothWheelRendering;
+        }
+    }
+
+    private void OnSmoothWheelRendering(object? sender, object e)
+    {
+        if (!_isSmoothWheelAnimating || !_isPanelVisible || _isQuitting)
+        {
+            StopSmoothWheelAnimation();
+            return;
+        }
+
+        var current = CardStripScrollViewer.HorizontalOffset;
+        if (Math.Abs(current - _smoothWheelLastAppliedOffset) > HorizontalWheelScrollTranslator.ExternalYieldEpsilonPx)
+        {
+            // User scrolled externally via touchpad, scrollbar drag, keyboard, or programmatic jump.
+            StopSmoothWheelAnimation();
+            return;
+        }
+
+        var nowTicks = Stopwatch.GetTimestamp();
+        var dtSeconds = _smoothWheelLastFrameTicks > 0
+            ? (double)(nowTicks - _smoothWheelLastFrameTicks) / Stopwatch.Frequency
+            : 1.0 / 60.0;
+        _smoothWheelLastFrameTicks = nowTicks;
+
+        var maxOffset = CardStripScrollViewer.ScrollableWidth;
+        _smoothWheelTargetOffset = Math.Clamp(_smoothWheelTargetOffset, 0.0, maxOffset);
+
+        var (next, reached) = HorizontalWheelScrollTranslator.StepSmoothScroll(
+            current,
+            _smoothWheelTargetOffset,
+            dtSeconds);
+
+        _smoothWheelLastAppliedOffset = next;
+        CardStripScrollViewer.ChangeView(next, null, null, disableAnimation: true);
+
+        if (reached)
+        {
+            StopSmoothWheelAnimation();
+        }
+    }
+
+    private void StopSmoothWheelAnimation()
+    {
+        if (_isSmoothWheelAnimating)
+        {
+            _isSmoothWheelAnimating = false;
+            _smoothWheelLastFrameTicks = 0;
+            CompositionTarget.Rendering -= OnSmoothWheelRendering;
         }
     }
 
@@ -3169,11 +3380,31 @@ public sealed partial class MainWindow : Window
                 CardStripScrollViewer.ViewportWidth,
                 metrics.CardSize,
                 SearchWindowMetrics.Padding);
-        ToStartButton.Visibility = showToStart ? Visibility.Visible : Visibility.Collapsed;
+        var nextVisibility = showToStart ? Visibility.Visible : Visibility.Collapsed;
+        if (ToStartButton.Visibility != nextVisibility)
+        {
+            ToStartButton.Visibility = nextVisibility;
+        }
         if (!showToStart && _isToStartHovered)
         {
             _isToStartHovered = false;
             UpdateToStartVisuals();
+        }
+
+        // Materialize / recycle virtualized cards only when the visible card window shifts.
+        var nextWindow = CardStripVirtualWindow.Calculate(
+            itemCount: _historyStore.Items.Count,
+            horizontalOffset: CardStripScrollViewer.HorizontalOffset,
+            viewportWidth: CardStripScrollViewer.ViewportWidth,
+            cardSize: metrics.CardSize,
+            spacing: SearchWindowMetrics.Padding);
+        if (nextWindow != _renderedVirtualWindow || Math.Abs(_renderedVirtualCardSize - metrics.CardSize) > 0.5)
+        {
+            SyncVirtualizedCardStrip(metrics, CardStripScrollViewer.HorizontalOffset, forceRebind: false);
+        }
+        else
+        {
+            UpdateLoadingMoreRingActivity(metrics);
         }
 
         CheckAutoPagination(metrics);
@@ -4726,6 +4957,7 @@ public sealed partial class MainWindow : Window
 
     private void ToStartButton_Click(object sender, RoutedEventArgs e)
     {
+        StopSmoothWheelAnimation();
         CardStripScrollViewer.ChangeView(0.0, null, null, disableAnimation: false);
     }
 

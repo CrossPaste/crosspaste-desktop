@@ -717,15 +717,22 @@ internal static class CardMediaServices
         int width,
         int height)
     {
+        // Upload animated WebP WriteableBitmap frames in small chunks across Low-priority UI turns
+        // so a 120-frame (~32 MB) animation never stalls scrolling in a single synchronous callback.
+        const int FramesPerChunk = 6;
         var tcs = new TaskCompletionSource<List<AnimatedImageFrame>?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!dispatcherQueue.TryEnqueue(() =>
+        var list = new List<AnimatedImageFrame>(rawFrames.Count);
+        var expectedBytes = width * height * 4;
+        var nextIndex = 0;
+
+        void UploadChunk()
         {
             try
             {
-                var list = new List<AnimatedImageFrame>(rawFrames.Count);
-                var expectedBytes = width * height * 4;
-                foreach (var (pixels, delay) in rawFrames)
+                var end = Math.Min(rawFrames.Count, nextIndex + FramesPerChunk);
+                for (; nextIndex < end; nextIndex++)
                 {
+                    var (pixels, delay) = rawFrames[nextIndex];
                     var wb = new WriteableBitmap(width, height);
                     using (var s = wb.PixelBuffer.AsStream())
                     {
@@ -734,13 +741,23 @@ internal static class CardMediaServices
                     wb.Invalidate();
                     list.Add(new AnimatedImageFrame(wb, delay));
                 }
-                tcs.TrySetResult(list);
+
+                if (nextIndex >= rawFrames.Count)
+                {
+                    tcs.TrySetResult(list);
+                }
+                else if (!dispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, UploadChunk))
+                {
+                    tcs.TrySetResult(null);
+                }
             }
             catch
             {
                 tcs.TrySetResult(null);
             }
-        }))
+        }
+
+        if (!dispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, UploadChunk))
         {
             tcs.TrySetResult(null);
         }

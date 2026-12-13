@@ -347,11 +347,11 @@
                 VerticalScrollMode="Disabled"
                 VerticalScrollBarVisibility="Disabled"
                 ViewChanged="CardStripScrollViewer_ViewChanged">
-                <StackPanel
+                <Canvas
                     x:Name="CardStripPanel"
-                    Orientation="Horizontal"
-                    Spacing="16"
-                    Padding="16,0,16,16"
+                    Width="0"
+                    Height="0"
+                    HorizontalAlignment="Left"
                     VerticalAlignment="Top" />
             </ScrollViewer>
 

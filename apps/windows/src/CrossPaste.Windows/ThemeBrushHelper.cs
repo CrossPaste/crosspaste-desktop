@@ -12,6 +12,17 @@ namespace CrossPaste.Windows;
 /// </summary>
 internal static class ThemeBrushHelper
 {
+    private const int MaxBrushCacheEntries = 512;
+    private const int MaxFontFamilyCacheEntries = 64;
+
+    // UI-thread-local caches eliminate per-scroll-frame / per-hover SolidColorBrush allocations.
+    // Callers never mutate SolidColorBrush.Color on returned instances.
+    [ThreadStatic]
+    private static Dictionary<uint, SolidColorBrush>? _brushCache;
+
+    [ThreadStatic]
+    private static Dictionary<string, FontFamily>? _fontFamilyCache;
+
     public static Color ColorFromArgb(uint argb) => Color.FromArgb(
         (byte)((argb >> 24) & 0xFF),
         (byte)((argb >> 16) & 0xFF),
@@ -31,17 +42,53 @@ internal static class ThemeBrushHelper
             (byte)(argb & 0xFF));
     }
 
-    public static SolidColorBrush BrushFromArgb(uint argb) => new(ColorFromArgb(argb));
+    public static SolidColorBrush BrushFromArgb(uint argb)
+    {
+        var cache = _brushCache ??= new Dictionary<uint, SolidColorBrush>(64);
+        if (cache.TryGetValue(argb, out var existing))
+        {
+            return existing;
+        }
 
-    public static SolidColorBrush BrushFromArgb(int argb) => new(ColorFromArgb(argb));
+        if (cache.Count >= MaxBrushCacheEntries)
+        {
+            cache.Clear();
+        }
+        var created = new SolidColorBrush(ColorFromArgb(argb));
+        cache[argb] = created;
+        return created;
+    }
 
-    public static SolidColorBrush BrushFromArgb(uint argb, double alphaMultiplier) =>
-        new(ColorFromArgb(argb, alphaMultiplier));
+    public static SolidColorBrush BrushFromArgb(int argb) => BrushFromArgb(unchecked((uint)argb));
+
+    public static SolidColorBrush BrushFromArgb(uint argb, double alphaMultiplier)
+    {
+        var c = ColorFromArgb(argb, alphaMultiplier);
+        var packed = ((uint)c.A << 24) | ((uint)c.R << 16) | ((uint)c.G << 8) | c.B;
+        return BrushFromArgb(packed);
+    }
 
     public static FontFamily ResolveFontFamily(string? fontUri)
     {
         var family = FontUriHelper.FamilyNameFromUri(fontUri);
-        return string.IsNullOrEmpty(family) ? FontFamily.XamlAutoFontFamily : new FontFamily(family);
+        if (string.IsNullOrEmpty(family))
+        {
+            return FontFamily.XamlAutoFontFamily;
+        }
+
+        var cache = _fontFamilyCache ??= new Dictionary<string, FontFamily>(StringComparer.Ordinal);
+        if (cache.TryGetValue(family, out var existing))
+        {
+            return existing;
+        }
+
+        if (cache.Count >= MaxFontFamilyCacheEntries)
+        {
+            cache.Clear();
+        }
+        var created = new FontFamily(family);
+        cache[family] = created;
+        return created;
     }
 
     public static void ApplyFontFamily(Microsoft.UI.Xaml.Controls.Control control, string? fontUri)

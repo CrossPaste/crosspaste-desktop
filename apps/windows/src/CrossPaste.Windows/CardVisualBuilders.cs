@@ -481,6 +481,12 @@ internal static class CardVisualBuilders
         return rtb;
     }
 
+    // Reusable UI-thread TextBlock probes & cached line heights eliminate per-iteration
+    // TextBlock allocations and redundant `"Ag"` height measurements during URL formatting.
+    private static TextBlock? _singleLineProbe;
+    private static TextBlock? _wrapProbe;
+    private static readonly Dictionary<string, double> _singleLineHeightCache = new(StringComparer.Ordinal);
+
     /// <summary>
     /// Formats a URL for <see cref="BuildUrlBottomSolid"/> using WinUI <see cref="TextBlock"/>
     /// layout measurement and Kotlin's 60% middle-ellipsis algorithm.
@@ -497,9 +503,49 @@ internal static class CardVisualBuilders
             url,
             maxLines,
             availableWidth,
-            measure: (text, lines, width) => MeasureWinUiText(text, lines, width, fontFamily, fontSize),
+            measure: (text, lines, width) => MeasureWinUiText(text, lines, width, fontFamily, fontSize, fontKey),
             fontCacheKey: fontKey,
-            ellipsisPosition: 0.6);
+            ellipsisPosition: 0.6,
+            fitsSingleLine: (text, width) => FitsSingleLineWinUiText(text, width, fontFamily, fontSize));
+    }
+
+    private static TextBlock GetSingleLineProbe(FontFamily? fontFamily, double fontSize)
+    {
+        var probe = _singleLineProbe ??= new TextBlock { TextWrapping = TextWrapping.NoWrap };
+        probe.FontSize = fontSize;
+        probe.FontFamily = fontFamily ?? FontFamily.XamlAutoFontFamily;
+        return probe;
+    }
+
+    private static bool FitsSingleLineWinUiText(
+        string text,
+        double availableWidth,
+        FontFamily? fontFamily,
+        double fontSize)
+    {
+        var probe = GetSingleLineProbe(fontFamily, fontSize);
+        probe.Text = text;
+        probe.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        return probe.DesiredSize.Width <= availableWidth + 0.5;
+    }
+
+    private static double GetSingleLineHeight(FontFamily? fontFamily, double fontSize, string fontKey)
+    {
+        if (_singleLineHeightCache.TryGetValue(fontKey, out var cached))
+        {
+            return cached;
+        }
+
+        var probe = GetSingleLineProbe(fontFamily, fontSize);
+        probe.Text = "Ag";
+        probe.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        var h = Math.Max(1.0, probe.DesiredSize.Height);
+        if (_singleLineHeightCache.Count >= 64)
+        {
+            _singleLineHeightCache.Clear();
+        }
+        _singleLineHeightCache[fontKey] = h;
+        return h;
     }
 
     private static TextLayoutMetrics MeasureWinUiText(
@@ -507,32 +553,20 @@ internal static class CardVisualBuilders
         int maxLines,
         double availableWidth,
         FontFamily? fontFamily,
-        double fontSize)
+        double fontSize,
+        string fontKey)
     {
-        var probe = new TextBlock
-        {
-            FontSize = fontSize,
-            TextWrapping = TextWrapping.NoWrap,
-            Text = "Ag",
-        };
-        if (fontFamily is not null)
-        {
-            probe.FontFamily = fontFamily;
-        }
-        probe.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-        var singleLineHeight = Math.Max(1.0, probe.DesiredSize.Height);
-
         if (maxLines == 1)
         {
+            var probe = GetSingleLineProbe(fontFamily, fontSize);
             probe.Text = text;
             probe.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-            var fits = probe.DesiredSize.Width <= availableWidth + 0.5;
-            if (fits)
+            if (probe.DesiredSize.Width <= availableWidth + 0.5)
             {
                 return new TextLayoutMetrics(1, false, [text.Length]);
             }
 
-            // Binary search UTF-16 offset that fits on line 1 for multi-line split callers.
+            // Binary search UTF-16 offset that fits on line 1 (only reached for multi-line split callers).
             var lo = 1;
             var hi = text.Length;
             var best = 1;
@@ -560,16 +594,11 @@ internal static class CardVisualBuilders
             return new TextLayoutMetrics(1, true, [best]);
         }
 
-        var wrapProbe = new TextBlock
-        {
-            FontSize = fontSize,
-            TextWrapping = TextWrapping.Wrap,
-            Text = text,
-        };
-        if (fontFamily is not null)
-        {
-            wrapProbe.FontFamily = fontFamily;
-        }
+        var singleLineHeight = GetSingleLineHeight(fontFamily, fontSize, fontKey);
+        var wrapProbe = _wrapProbe ??= new TextBlock { TextWrapping = TextWrapping.Wrap };
+        wrapProbe.FontSize = fontSize;
+        wrapProbe.FontFamily = fontFamily ?? FontFamily.XamlAutoFontFamily;
+        wrapProbe.Text = text;
         wrapProbe.Measure(new Size(availableWidth, double.PositiveInfinity));
         var estimatedLines = Math.Max(1, (int)Math.Round(wrapProbe.DesiredSize.Height / singleLineHeight));
         var overflow = wrapProbe.DesiredSize.Height > singleLineHeight * (maxLines + 0.35);
