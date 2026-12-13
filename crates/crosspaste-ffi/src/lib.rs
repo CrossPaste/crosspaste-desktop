@@ -3528,6 +3528,224 @@ pub fn resolve_theme_palette(theme_mode: ThemeMode, is_system_dark: bool) -> The
     ui::resolve_theme_palette(theme_mode.into(), is_system_dark).into()
 }
 
+// MARK: - Color Formatting, Accessibility, Icon Extraction & Source Icon Cropping
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct ColorCheckerboardTextStyle {
+    pub text_argb: u32,
+    pub badge_background_argb: Option<u32>,
+}
+
+impl From<ui::ColorCheckerboardTextStyle> for ColorCheckerboardTextStyle {
+    fn from(value: ui::ColorCheckerboardTextStyle) -> Self {
+        Self {
+            text_argb: value.text_argb,
+            badge_background_argb: value.badge_background_argb,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct ResolvedRichTextColors {
+    pub background_argb: u32,
+    pub text_argb: u32,
+}
+
+impl From<ui::ResolvedRichTextColors> for ResolvedRichTextColors {
+    fn from(value: ui::ResolvedRichTextColors) -> Self {
+        Self {
+            background_argb: value.background_argb,
+            text_argb: value.text_argb,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct IconCropRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl From<ui::IconCropRect> for IconCropRect {
+    fn from(value: ui::IconCropRect) -> Self {
+        Self {
+            x: value.x,
+            y: value.y,
+            width: value.width,
+            height: value.height,
+        }
+    }
+}
+
+impl From<IconCropRect> for ui::IconCropRect {
+    fn from(value: IconCropRect) -> Self {
+        Self {
+            x: value.x,
+            y: value.y,
+            width: value.width,
+            height: value.height,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct IconDisplaySize {
+    pub width: f64,
+    pub height: f64,
+}
+
+impl From<ui::IconDisplaySize> for IconDisplaySize {
+    fn from(value: ui::IconDisplaySize) -> Self {
+        Self {
+            width: value.width,
+            height: value.height,
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn format_argb_hex(argb: i32) -> String {
+    ui::format_argb_hex(argb)
+}
+
+#[uniffi::export]
+pub fn format_rgba_hex(argb: i32) -> String {
+    ui::format_rgba_hex(argb)
+}
+
+#[uniffi::export]
+pub fn format_kotlin_rgba_hex(argb: i32) -> String {
+    ui::format_kotlin_rgba_hex(argb)
+}
+
+#[uniffi::export]
+pub fn parse_hex_color(raw: String) -> Option<i32> {
+    ui::parse_hex_color(&raw)
+}
+
+#[uniffi::export]
+pub fn composite_over_argb(foreground_argb: u32, background_argb: u32) -> u32 {
+    ui::composite_over(foreground_argb, background_argb)
+}
+
+#[uniffi::export]
+pub fn lerp_oklab_argb(start_argb: u32, stop_argb: u32, fraction: f64) -> u32 {
+    ui::lerp_oklab(start_argb, stop_argb, fraction)
+}
+
+#[uniffi::export]
+pub fn color_relative_luminance(argb: u32) -> f64 {
+    ui::relative_luminance(argb)
+}
+
+#[uniffi::export]
+pub fn color_is_dark(argb: u32) -> bool {
+    ui::is_dark_color(argb)
+}
+
+#[uniffi::export]
+pub fn color_contrast_ratio(argb1: u32, argb2: u32) -> f64 {
+    ui::contrast_ratio(argb1, argb2)
+}
+
+#[uniffi::export]
+pub fn color_best_text_argb(background_argb: u32) -> u32 {
+    ui::best_text_color_argb(background_argb)
+}
+
+#[uniffi::export]
+pub fn resolve_color_card_text_argb(color_argb: i32, backdrop_argb: u32) -> u32 {
+    ui::resolve_color_card_text_argb(color_argb, backdrop_argb)
+}
+
+#[uniffi::export]
+pub fn resolve_checkerboard_text_style(
+    color_argb: i32,
+    surface_argb: u32,
+) -> ColorCheckerboardTextStyle {
+    ui::resolve_checkerboard_text_style(color_argb, surface_argb).into()
+}
+
+#[uniffi::export]
+pub fn resolve_rich_text_colors(
+    rich_background_argb: Option<i32>,
+    theme_background_argb: u32,
+    theme_on_background_argb: u32,
+    theme_is_dark: bool,
+) -> ResolvedRichTextColors {
+    ui::resolve_rich_text_colors(
+        rich_background_argb,
+        theme_background_argb,
+        theme_on_background_argb,
+        theme_is_dark,
+    )
+    .into()
+}
+
+#[uniffi::export]
+pub fn resolve_bottom_gradient_text_argb(background_argb: u32) -> u32 {
+    ui::resolve_bottom_gradient_text_argb(background_argb)
+}
+
+#[uniffi::export]
+pub fn extract_dominant_icon_color_from_pixels(
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    is_bgra: bool,
+    is_premultiplied: bool,
+) -> Option<u32> {
+    ui::extract_dominant_icon_color_from_pixels(&pixels, width, height, is_bgra, is_premultiplied)
+}
+
+#[uniffi::export]
+pub fn source_icon_side_card_request_size(size_px: u32) -> u32 {
+    ui::source_icon_side_card_request_size(size_px)
+}
+
+#[uniffi::export]
+pub fn source_icon_trim_request_size(size_px: u32) -> u32 {
+    ui::source_icon_trim_request_size(size_px)
+}
+
+#[uniffi::export]
+pub fn source_icon_side_card_display_size(
+    image_width: f64,
+    image_height: f64,
+    title_height: f64,
+    max_width: f64,
+) -> IconDisplaySize {
+    ui::source_icon_side_card_display_size(image_width, image_height, title_height, max_width)
+        .into()
+}
+
+#[uniffi::export]
+pub fn source_icon_detect_symmetric_trim(pixels: Vec<u8>, width: u32, height: u32) -> u32 {
+    ui::source_icon_detect_symmetric_trim(&pixels, width, height)
+}
+
+#[uniffi::export]
+pub fn source_icon_trim_crop_rect(width: u32, height: u32, trim: u32) -> Option<IconCropRect> {
+    ui::source_icon_trim_crop_rect(width, height, trim).map(Into::into)
+}
+
+#[uniffi::export]
+pub fn source_icon_side_card_crop_rect(width: u32, height: u32, trim: u32) -> Option<IconCropRect> {
+    ui::source_icon_side_card_crop_rect(width, height, trim).map(Into::into)
+}
+
+#[uniffi::export]
+pub fn source_icon_crop_pixels(
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    crop_rect: IconCropRect,
+) -> Vec<u8> {
+    ui::source_icon_crop_pixels(&pixels, width, height, crop_rect.into())
+}
+
 // MARK: - RichTextDocument & Paste Content Editing
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, uniffi::Record)]
@@ -3893,6 +4111,32 @@ mod tests {
             converted,
             ShortcutUpdateResult::AlreadyAssigned {
                 conflicting_action: ShortcutAction::ShowMain,
+            }
+        );
+    }
+
+    #[test]
+    fn color_and_source_icon_ffi_helpers_match_ui_core() {
+        let orange = 0xFFFF_8000u32 as i32;
+        assert_eq!(format_argb_hex(orange), "#FF8000");
+        assert_eq!(format_rgba_hex(orange), "#FF8000");
+        assert_eq!(format_kotlin_rgba_hex(orange), "#FF8000FF");
+        assert_eq!(parse_hex_color("#FF8000".into()), Some(orange));
+        assert_eq!(parse_hex_color("#1234".into()), None);
+
+        assert_eq!(color_best_text_argb(0xFFFF_FFFF), 0xFF00_0000);
+        assert_eq!(color_best_text_argb(0xFF00_0000), 0xFFFF_FFFF);
+        assert_eq!(source_icon_side_card_request_size(60), 93);
+        assert_eq!(source_icon_trim_request_size(28), 66);
+
+        let rect = source_icon_side_card_crop_rect(100, 100, 7).expect("side rect");
+        assert_eq!(
+            rect,
+            IconCropRect {
+                x: 7,
+                y: 17,
+                width: 76,
+                height: 66
             }
         );
     }

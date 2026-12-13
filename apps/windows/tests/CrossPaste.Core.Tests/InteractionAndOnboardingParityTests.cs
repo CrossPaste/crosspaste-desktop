@@ -102,6 +102,7 @@ public sealed class InteractionAndOnboardingParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void CardDragPayload_ColorCardBuildsHexWithoutDetailFetch()
     {
         var opaqueColor = MakeCard(2, PasteKind.Color, "#336699") with { ColorArgb = unchecked((int)0xFF336699) };
@@ -671,6 +672,7 @@ public sealed class InteractionAndOnboardingParityTests
     // =========================================================================
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void ColorFormatting_ParsesAndFormatsRgbaHexColors()
     {
         Assert.True(ColorFormatting.TryParseHexColor("#336699", out var opaque));
@@ -690,6 +692,7 @@ public sealed class InteractionAndOnboardingParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void OpenTargetResolver_HandlesColorRtfMultiImageAndMissingFiles()
     {
         var colorCard = MakeCard(1, PasteKind.Color, "#112233FF") with { ColorArgb = unchecked((int)0xFF112233) };

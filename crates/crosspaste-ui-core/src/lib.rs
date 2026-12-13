@@ -10,6 +10,7 @@
 
 pub mod changelog;
 pub mod cli_tool;
+pub mod color;
 pub mod devices;
 pub mod editor;
 mod error;
@@ -40,6 +41,23 @@ pub use changelog::{
 pub use cli_tool::{
     CliInstallResult, CliSymlinkState, CliToolStatus, DEFAULT_MACOS_LINK_PATH, ShellAvailability,
     inspect_cli_tool, install_cli_tool, probe_shell_availability,
+};
+pub use color::{
+    BLACK_ARGB, BOTTOM_GRADIENT_DEFAULT_TEXT_ARGB, ColorCheckerboardTextStyle,
+    ENHANCED_DARK_TEXT_ARGB, ENHANCED_LIGHT_TEXT_ARGB, IconCropRect, IconDisplaySize,
+    ResolvedRichTextColors, SOURCE_ICON_ALPHA_THRESHOLD_BYTE, SOURCE_ICON_CROP_BOTTOM,
+    SOURCE_ICON_CROP_LEFT, SOURCE_ICON_CROP_RIGHT, SOURCE_ICON_CROP_TOP, SOURCE_ICON_MARGIN_RATIO,
+    SOURCE_ICON_MIN_TRIM_RATIO, SOURCE_ICON_TRIM_OVERSAMPLE_FACTOR,
+    SOURCE_ICON_TYPICAL_PADDING_RATIO, WHITE_ARGB, best_text_color_argb, composite_over,
+    contrast_ratio, extract_dominant_icon_color_from_pixels, format_argb_hex,
+    format_kotlin_rgba_hex, format_rgba_hex, hsv_to_rgb, is_dark_color, lerp_oklab,
+    parse_hex_color, parse_hex_color_flexible, relative_luminance,
+    resolve_bottom_gradient_text_argb, resolve_checkerboard_text_style,
+    resolve_checkerboard_text_style_for_tiles, resolve_color_card_text_argb,
+    resolve_rich_text_colors, rgb_to_hsv, source_icon_crop_pixels,
+    source_icon_detect_symmetric_trim, source_icon_side_card_crop_rect,
+    source_icon_side_card_display_size, source_icon_side_card_request_size,
+    source_icon_trim_crop_rect, source_icon_trim_request_size,
 };
 pub use crosspaste_app::paste::DroppedPastePayload;
 pub use crosspaste_app::plugin::PluginEnableApproval;

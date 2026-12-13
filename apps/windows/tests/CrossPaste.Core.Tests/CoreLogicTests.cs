@@ -1029,6 +1029,7 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void ColorFormatting_HandlesOpaqueAndTranslucentArgb()
     {
         Assert.Equal("#FF8000", ColorFormatting.ToHexString(unchecked((int)0xFFFF8000)));
@@ -1096,6 +1097,7 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void TagChipPalette_FlattensPastelContainersOpaqueOverSurface()
     {
         var light = TagChipPalette.Resolve(0xFF00_7AFF, isDark: false, surfaceArgb: 0xFFFD_FCFFu);

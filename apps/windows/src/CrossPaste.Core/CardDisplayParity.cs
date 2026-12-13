@@ -22,67 +22,26 @@ public static class CardColorAccessibility
     /// <summary>
     /// WCAG 2.0 relative luminance matching Jetpack Compose <c>Color.luminance()</c>.
     /// </summary>
-    public static double RelativeLuminance(uint argb)
-    {
-        var r = ((argb >> 16) & 0xFF) / 255.0;
-        var g = ((argb >> 8) & 0xFF) / 255.0;
-        var b = (argb & 0xFF) / 255.0;
-
-        static double Linearize(double channel) =>
-            channel <= 0.04045 ? (channel / 12.92) : Math.Pow((channel + 0.055) / 1.055, 2.4);
-
-        return 0.2126 * Linearize(r) + 0.7152 * Linearize(g) + 0.0722 * Linearize(b);
-    }
+    public static double RelativeLuminance(uint argb) =>
+        CrosspasteFfiMethods.ColorRelativeLuminance(argb);
 
     /// <summary>
     /// Exact port of Kotlin <c>ColorAccessibility.isDarkColor(color)</c>: <c>luminance &lt; 0.5</c>.
     /// </summary>
-    public static bool IsDarkColor(uint argb) => RelativeLuminance(argb) < 0.5;
+    public static bool IsDarkColor(uint argb) =>
+        CrosspasteFfiMethods.ColorIsDark(argb);
 
     /// <summary>
     /// WCAG 2.0 contrast ratio between two opaque ARGB colors.
     /// </summary>
-    public static double ContrastRatio(uint argb1, uint argb2)
-    {
-        var lum1 = RelativeLuminance(argb1);
-        var lum2 = RelativeLuminance(argb2);
-        var brightest = Math.Max(lum1, lum2);
-        var darkest = Math.Min(lum1, lum2);
-        return (brightest + 0.05) / (darkest + 0.05);
-    }
+    public static double ContrastRatio(uint argb1, uint argb2) =>
+        CrosspasteFfiMethods.ColorContrastRatio(argb1, argb2);
 
     /// <summary>
     /// Exact 1:1 port of Kotlin <c>ColorAccessibility.getBestTextColor()</c>.
     /// </summary>
-    public static uint BestTextColorArgb(uint backgroundArgb)
-    {
-        var bgLuminance = RelativeLuminance(backgroundArgb);
-        var baseTextColor = bgLuminance > 0.5 ? BlackArgb : WhiteArgb;
-
-        if (bgLuminance is >= 0.4 and <= 0.6)
-        {
-            var contrastWithBlack = ContrastRatio(backgroundArgb, BlackArgb);
-            var contrastWithWhite = ContrastRatio(backgroundArgb, WhiteArgb);
-            const double minContrast = 4.5;
-
-            if (contrastWithBlack >= minContrast && contrastWithWhite >= minContrast)
-            {
-                return contrastWithBlack > contrastWithWhite ? BlackArgb : WhiteArgb;
-            }
-            if (contrastWithBlack >= minContrast)
-            {
-                return BlackArgb;
-            }
-            if (contrastWithWhite >= minContrast)
-            {
-                return WhiteArgb;
-            }
-
-            return bgLuminance > 0.5 ? EnhancedDarkTextArgb : EnhancedLightTextArgb;
-        }
-
-        return baseTextColor;
-    }
+    public static uint BestTextColorArgb(uint backgroundArgb) =>
+        CrosspasteFfiMethods.ColorBestTextArgb(backgroundArgb);
 
     /// <summary>
     /// Exact 1:1 port of Kotlin <c>RichTextSidePreviewView.kt</c> lines 52-66:
@@ -93,49 +52,20 @@ public static class CardColorAccessibility
         int? richBackgroundArgb,
         ThemePalette palette)
     {
-        var themeBg = palette.Scheme.Background;
-        uint itemBg;
-        if (richBackgroundArgb is int rawBg)
-        {
-            var rawBits = unchecked((uint)rawBg);
-            var alpha = (rawBits >> 24) & 0xFF;
-            if (alpha == 0)
-            {
-                itemBg = themeBg;
-            }
-            else if (alpha == 0xFF)
-            {
-                itemBg = rawBits;
-            }
-            else
-            {
-                itemBg = TagChipPalette.CompositeOver(rawBits, themeBg);
-            }
-        }
-        else
-        {
-            itemBg = themeBg;
-        }
-
-        var isBgDark = IsDarkColor(itemBg);
-        var textArgb = isBgDark == palette.IsDark
-            ? palette.Scheme.OnBackground
-            : palette.Scheme.Background;
-        return (itemBg, textArgb);
+        var resolved = CrosspasteFfiMethods.ResolveRichTextColors(
+            richBackgroundArgb,
+            palette.Scheme.Background,
+            palette.Scheme.OnBackground,
+            palette.IsDark);
+        return (resolved.BackgroundArgb, resolved.TextArgb);
     }
 
     /// <summary>
     /// Composites translucent swatch colors over <paramref name="backdropArgb"/> before computing
     /// WCAG contrast text color for Color paste cards.
     /// </summary>
-    public static uint ResolveColorCardTextArgb(int colorArgb, uint backdropArgb)
-    {
-        var rawBits = unchecked((uint)colorArgb);
-        var composited = ((rawBits >> 24) & 0xFF) == 0xFF
-            ? rawBits
-            : TagChipPalette.CompositeOver(rawBits, backdropArgb);
-        return BestTextColorArgb(composited);
-    }
+    public static uint ResolveColorCardTextArgb(int colorArgb, uint backdropArgb) =>
+        CrosspasteFfiMethods.ResolveColorCardTextArgb(colorArgb, backdropArgb);
 
     /// <summary>
     /// Text foreground and optional opaque pill backdrop for a hex label rendered over a
@@ -147,57 +77,20 @@ public static class CardColorAccessibility
 
     /// <summary>
     /// Evaluates WCAG contrast independently against both the composited light and dark
-    /// checkerboard tiles over <paramref name="surfaceArgb"/>. When neither black nor white text
-    /// achieves at least 4.5:1 contrast across both tiles (e.g. a transparent color over a dark
-    /// theme checkerboard), returns an opaque pill backdrop matching <paramref name="surfaceArgb"/>
-    /// with guaranteed high-contrast text.
+    /// checkerboard tiles over <paramref name="surfaceArgb"/>.
     /// </summary>
     public static CheckerboardTextStyle ResolveCheckerboardTextStyle(int colorArgb, uint surfaceArgb)
     {
-        const double minContrast = 4.5;
-        var opaqueSurface = surfaceArgb | 0xFF00_0000u;
-        var lightTile = TagChipPalette.CompositeOver(0xE6FF_FFFFu, opaqueSurface);
-        var darkTile = TagChipPalette.CompositeOver(0x4780_8080u, opaqueSurface);
-
-        var rawBits = unchecked((uint)colorArgb);
-        var isOpaque = ((rawBits >> 24) & 0xFF) == 0xFF;
-        var overLight = isOpaque ? rawBits : TagChipPalette.CompositeOver(rawBits, lightTile);
-        var overDark = isOpaque ? rawBits : TagChipPalette.CompositeOver(rawBits, darkTile);
-
-        var blackMinContrast = Math.Min(
-            ContrastRatio(overLight, BlackArgb),
-            ContrastRatio(overDark, BlackArgb));
-        var whiteMinContrast = Math.Min(
-            ContrastRatio(overLight, WhiteArgb),
-            ContrastRatio(overDark, WhiteArgb));
-
-        if (Math.Max(blackMinContrast, whiteMinContrast) >= minContrast)
-        {
-            var textArgb = blackMinContrast >= whiteMinContrast ? BlackArgb : WhiteArgb;
-            return new CheckerboardTextStyle(textArgb, BadgeBackgroundArgb: null);
-        }
-
-        if (isOpaque)
-        {
-            return new CheckerboardTextStyle(BestTextColorArgb(rawBits), BadgeBackgroundArgb: null);
-        }
-
-        return new CheckerboardTextStyle(BestTextColorArgb(opaqueSurface), BadgeBackgroundArgb: opaqueSurface);
+        var style = CrosspasteFfiMethods.ResolveCheckerboardTextStyle(colorArgb, surfaceArgb);
+        return new CheckerboardTextStyle(style.TextArgb, style.BadgeBackgroundArgb);
     }
 
     /// <summary>
     /// Preserves Kotlin's exact <c>0x8A8A8A8A</c> character-count ink on standard light/dark cards
     /// while boosting legibility on mid-gray extracted HTML backgrounds (~0.18..0.45 luminance).
     /// </summary>
-    public static uint ResolveBottomGradientTextArgb(uint backgroundArgb)
-    {
-        var lum = RelativeLuminance(backgroundArgb);
-        if (lum is >= 0.18 and <= 0.45)
-        {
-            return TagChipPalette.WithAlpha(BestTextColorArgb(backgroundArgb), 0.72);
-        }
-        return BottomGradientDefaultTextArgb;
-    }
+    public static uint ResolveBottomGradientTextArgb(uint backgroundArgb) =>
+        CrosspasteFfiMethods.ResolveBottomGradientTextArgb(backgroundArgb);
 }
 
 /// <summary>

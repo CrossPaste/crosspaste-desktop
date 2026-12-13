@@ -7,6 +7,7 @@ namespace CrossPaste.Core.Tests;
 public sealed class CardDisplayParityTests
 {
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void KotlinColorHexString_AlwaysOutputsEightDigitUppercaseRgba()
     {
         Assert.Equal("#FF8000FF", ColorFormatting.ToKotlinRgbaHexString(unchecked((int)0xFFFF_8000)));
@@ -16,6 +17,7 @@ public sealed class CardDisplayParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void CardColorAccessibility_MatchesKotlinWcagLuminanceAndThemePolarity()
     {
         Assert.Equal(0.0, CardColorAccessibility.RelativeLuminance(0xFF00_0000u), precision: 4);

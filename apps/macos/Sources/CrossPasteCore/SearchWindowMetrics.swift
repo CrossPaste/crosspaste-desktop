@@ -314,100 +314,10 @@ public struct TagChipPalette: Equatable, Sendable {
     /// Interpolates two sRGB ARGB colors in the Oklab color space, matching Jetpack Compose's
     /// `androidx.compose.ui.graphics.lerp(start, stop, fraction)`.
     public static func lerpArgb(_ start: UInt32, _ stop: UInt32, fraction: Double) -> UInt32 {
-        let t = min(max(fraction, 0), 1)
-        let sa = Double((start >> 24) & 0xFF) / 255.0
-        let sr = Double((start >> 16) & 0xFF) / 255.0
-        let sg = Double((start >> 8) & 0xFF) / 255.0
-        let sb = Double(start & 0xFF) / 255.0
-
-        let ea = Double((stop >> 24) & 0xFF) / 255.0
-        let er = Double((stop >> 16) & 0xFF) / 255.0
-        let eg = Double((stop >> 8) & 0xFF) / 255.0
-        let eb = Double(stop & 0xFF) / 255.0
-
-        let startLab = srgbToOklab(r: sr, g: sg, b: sb)
-        let stopLab = srgbToOklab(r: er, g: eg, b: eb)
-
-        let l = startLab.l + (stopLab.l - startLab.l) * t
-        let a = startLab.a + (stopLab.a - startLab.a) * t
-        let b = startLab.b + (stopLab.b - startLab.b) * t
-        let alpha = sa + (ea - sa) * t
-
-        let rgb = oklabToSrgb(l: l, a: a, b: b)
-
-        let outA = UInt32((min(max(alpha, 0), 1) * 255.0).rounded())
-        let outR = UInt32((min(max(rgb.r, 0), 1) * 255.0).rounded())
-        let outG = UInt32((min(max(rgb.g, 0), 1) * 255.0).rounded())
-        let outB = UInt32((min(max(rgb.b, 0), 1) * 255.0).rounded())
-        return (outA << 24) | (outR << 16) | (outG << 8) | outB
-    }
-
-    private static func srgbToLinear(_ channel: Double) -> Double {
-        channel <= 0.04045 ? (channel / 12.92) : pow((channel + 0.055) / 1.055, 2.4)
-    }
-
-    private static func linearToSrgb(_ channel: Double) -> Double {
-        let clamped = min(max(channel, 0), 1)
-        return clamped <= 0.0031308
-            ? (12.92 * clamped)
-            : (1.055 * pow(clamped, 1.0 / 2.4) - 0.055)
-    }
-
-    private static func srgbToOklab(r: Double, g: Double, b: Double) -> (l: Double, a: Double, b: Double) {
-        let lr = srgbToLinear(r)
-        let lg = srgbToLinear(g)
-        let lb = srgbToLinear(b)
-
-        let l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb
-        let m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb
-        let s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb
-
-        let lCube = cbrt(l)
-        let mCube = cbrt(m)
-        let sCube = cbrt(s)
-
-        let okL = 0.2104542553 * lCube + 0.7936177850 * mCube - 0.0040720468 * sCube
-        let okA = 1.9779984951 * lCube - 2.4285922050 * mCube + 0.4505937099 * sCube
-        let okB = 0.0259040371 * lCube + 0.7827717662 * mCube - 0.8086757660 * sCube
-        return (okL, okA, okB)
-    }
-
-    private static func oklabToSrgb(l: Double, a: Double, b: Double) -> (r: Double, g: Double, b: Double) {
-        let lCube = l + 0.3963377774 * a + 0.2158037573 * b
-        let mCube = l - 0.1055613458 * a - 0.0638541728 * b
-        let sCube = l - 0.0894841775 * a - 1.2914855480 * b
-
-        let lLin = lCube * lCube * lCube
-        let mLin = mCube * mCube * mCube
-        let sLin = sCube * sCube * sCube
-
-        let lr = +4.0767416621 * lLin - 3.3077115913 * mLin + 0.2309699292 * sLin
-        let lg = -1.2684380046 * lLin + 2.6097574011 * mLin - 0.3413193965 * sLin
-        let lb = -0.0041960863 * lLin - 0.7034186147 * mLin + 1.7076147010 * sLin
-        return (linearToSrgb(lr), linearToSrgb(lg), linearToSrgb(lb))
+        CrossPasteFFI.lerpOklabArgb(startArgb: start, stopArgb: stop, fraction: fraction)
     }
 
     public static func compositeOver(foregroundArgb: UInt32, backgroundArgb: UInt32) -> UInt32 {
-        let fa = Double((foregroundArgb >> 24) & 0xFF) / 255.0
-        let fr = Double((foregroundArgb >> 16) & 0xFF) / 255.0
-        let fg = Double((foregroundArgb >> 8) & 0xFF) / 255.0
-        let fb = Double(foregroundArgb & 0xFF) / 255.0
-
-        let ba = Double((backgroundArgb >> 24) & 0xFF) / 255.0
-        let br = Double((backgroundArgb >> 16) & 0xFF) / 255.0
-        let bg = Double((backgroundArgb >> 8) & 0xFF) / 255.0
-        let bb = Double(backgroundArgb & 0xFF) / 255.0
-
-        let outA = fa + ba * (1.0 - fa)
-        guard outA > 0 else { return 0 }
-        let outR = (fr * fa + br * ba * (1.0 - fa)) / outA
-        let outG = (fg * fa + bg * ba * (1.0 - fa)) / outA
-        let outB = (fb * fa + bb * ba * (1.0 - fa)) / outA
-
-        let a = UInt32((min(max(outA, 0), 1) * 255.0).rounded())
-        let r = UInt32((min(max(outR, 0), 1) * 255.0).rounded())
-        let g = UInt32((min(max(outG, 0), 1) * 255.0).rounded())
-        let b = UInt32((min(max(outB, 0), 1) * 255.0).rounded())
-        return (a << 24) | (r << 16) | (g << 8) | b
+        CrossPasteFFI.compositeOverArgb(foregroundArgb: foregroundArgb, backgroundArgb: backgroundArgb)
     }
 }

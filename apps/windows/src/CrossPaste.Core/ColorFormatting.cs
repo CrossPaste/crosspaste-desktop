@@ -1,7 +1,12 @@
+using CrossPaste.FFI;
+
 namespace CrossPaste.Core;
 
 public readonly record struct ArgbColor(byte A, byte R, byte G, byte B);
 
+/// <summary>
+/// Color formatting and parsing helpers backed by shared Rust <c>crosspaste-ui-core::color</c>.
+/// </summary>
 public static class ColorFormatting
 {
     public static ArgbColor FromArgbInt32(int argb)
@@ -14,35 +19,22 @@ public static class ColorFormatting
             B: (byte)(value & 0xFF));
     }
 
-    public static string ToHexString(int argb)
-    {
-        var c = FromArgbInt32(argb);
-        return c.A == 0xFF
-            ? $"#{c.R:X2}{c.G:X2}{c.B:X2}"
-            : $"#{c.A:X2}{c.R:X2}{c.G:X2}{c.B:X2}";
-    }
+    public static string ToHexString(int argb) =>
+        CrosspasteFfiMethods.FormatArgbHex(argb);
 
     /// <summary>
     /// Formats a signed 32-bit ARGB integer (<c>0xAARRGGBB</c>) identically to Kotlin
     /// <c>PasteColor.toHexString()</c>: always 8 uppercase hex digits <c>#RRGGBBAA</c> (alpha last).
     /// </summary>
-    public static string ToKotlinRgbaHexString(int argb)
-    {
-        var c = FromArgbInt32(argb);
-        return $"#{c.R:X2}{c.G:X2}{c.B:X2}{c.A:X2}";
-    }
+    public static string ToKotlinRgbaHexString(int argb) =>
+        CrosspasteFfiMethods.FormatKotlinRgbaHex(argb);
 
     /// <summary>
     /// Formats a signed 32-bit ARGB integer in CSS/Kotlin CLI <c>#RRGGBB</c> (opaque) or
     /// <c>#RRGGBBAA</c> (alpha last) notation, matching macOS <c>ColorFormatting.rgbaHexString</c>.
     /// </summary>
-    public static string ToRgbaHexString(int argb)
-    {
-        var c = FromArgbInt32(argb);
-        return c.A == 0xFF
-            ? $"#{c.R:X2}{c.G:X2}{c.B:X2}"
-            : $"#{c.R:X2}{c.G:X2}{c.B:X2}{c.A:X2}";
-    }
+    public static string ToRgbaHexString(int argb) =>
+        CrosspasteFfiMethods.FormatRgbaHex(argb);
 
     /// <summary>
     /// Parses <c>#RRGGBB</c> (alpha = <c>0xFF</c>) or <c>#RRGGBBAA</c> (alpha last, matching
@@ -56,33 +48,13 @@ public static class ColorFormatting
             return false;
         }
 
-        var span = raw.AsSpan().Trim();
-        if (span.Length > 0 && span[0] == '#')
-        {
-            span = span[1..];
-        }
-
-        if (span.Length is not (6 or 8))
+        var parsed = CrosspasteFfiMethods.ParseHexColor(raw);
+        if (!parsed.HasValue)
         {
             return false;
         }
 
-        if (!byte.TryParse(span[0..2], System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out var r)
-            || !byte.TryParse(span[2..4], System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out var g)
-            || !byte.TryParse(span[4..6], System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out var b))
-        {
-            return false;
-        }
-
-        byte a = 0xFF;
-        if (span.Length == 8
-            && !byte.TryParse(span[6..8], System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out a))
-        {
-            return false;
-        }
-
-        var packed = ((uint)a << 24) | ((uint)r << 16) | ((uint)g << 8) | b;
-        argb = unchecked((int)packed);
+        argb = parsed.Value;
         return true;
     }
 

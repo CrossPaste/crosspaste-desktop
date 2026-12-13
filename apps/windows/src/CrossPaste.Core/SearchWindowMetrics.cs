@@ -395,111 +395,11 @@ public readonly record struct TagChipPalette(
     /// Interpolates two sRGB ARGB colors in the Oklab color space, matching Jetpack Compose's
     /// <c>androidx.compose.ui.graphics.lerp</c>.
     /// </summary>
-    public static uint LerpArgb(uint start, uint stop, double fraction)
-    {
-        var t = Math.Clamp(fraction, 0.0, 1.0);
-        var sa = ((start >> 24) & 0xFF) / 255.0;
-        var sr = ((start >> 16) & 0xFF) / 255.0;
-        var sg = ((start >> 8) & 0xFF) / 255.0;
-        var sb = (start & 0xFF) / 255.0;
+    public static uint LerpArgb(uint start, uint stop, double fraction) =>
+        CrosspasteFfiMethods.LerpOklabArgb(start, stop, fraction);
 
-        var ea = ((stop >> 24) & 0xFF) / 255.0;
-        var er = ((stop >> 16) & 0xFF) / 255.0;
-        var eg = ((stop >> 8) & 0xFF) / 255.0;
-        var eb = (stop & 0xFF) / 255.0;
-
-        var startLab = SrgbToOklab(sr, sg, sb);
-        var stopLab = SrgbToOklab(er, eg, eb);
-
-        var l = startLab.L + (stopLab.L - startLab.L) * t;
-        var a = startLab.A + (stopLab.A - startLab.A) * t;
-        var b = startLab.B + (stopLab.B - startLab.B) * t;
-        var alpha = sa + (ea - sa) * t;
-
-        var rgb = OklabToSrgb(l, a, b);
-
-        var outA = (uint)Math.Round(Math.Clamp(alpha, 0.0, 1.0) * 255.0);
-        var outR = (uint)Math.Round(Math.Clamp(rgb.R, 0.0, 1.0) * 255.0);
-        var outG = (uint)Math.Round(Math.Clamp(rgb.G, 0.0, 1.0) * 255.0);
-        var outB = (uint)Math.Round(Math.Clamp(rgb.B, 0.0, 1.0) * 255.0);
-        return (outA << 24) | (outR << 16) | (outG << 8) | outB;
-    }
-
-    public static uint CompositeOver(uint foregroundArgb, uint backgroundArgb)
-    {
-        var fa = ((foregroundArgb >> 24) & 0xFF) / 255.0;
-        var fr = ((foregroundArgb >> 16) & 0xFF) / 255.0;
-        var fg = ((foregroundArgb >> 8) & 0xFF) / 255.0;
-        var fb = (foregroundArgb & 0xFF) / 255.0;
-
-        var ba = ((backgroundArgb >> 24) & 0xFF) / 255.0;
-        var br = ((backgroundArgb >> 16) & 0xFF) / 255.0;
-        var bg = ((backgroundArgb >> 8) & 0xFF) / 255.0;
-        var bb = (backgroundArgb & 0xFF) / 255.0;
-
-        var outA = fa + ba * (1.0 - fa);
-        if (outA <= 0.0)
-        {
-            return 0;
-        }
-
-        var outR = (fr * fa + br * ba * (1.0 - fa)) / outA;
-        var outG = (fg * fa + bg * ba * (1.0 - fa)) / outA;
-        var outB = (fb * fa + bb * ba * (1.0 - fa)) / outA;
-
-        var a = (uint)Math.Round(Math.Clamp(outA, 0.0, 1.0) * 255.0);
-        var r = (uint)Math.Round(Math.Clamp(outR, 0.0, 1.0) * 255.0);
-        var g = (uint)Math.Round(Math.Clamp(outG, 0.0, 1.0) * 255.0);
-        var b = (uint)Math.Round(Math.Clamp(outB, 0.0, 1.0) * 255.0);
-        return (a << 24) | (r << 16) | (g << 8) | b;
-    }
-
-    private static double SrgbToLinear(double channel) =>
-        channel <= 0.04045 ? (channel / 12.92) : Math.Pow((channel + 0.055) / 1.055, 2.4);
-
-    private static double LinearToSrgb(double channel)
-    {
-        var clamped = Math.Clamp(channel, 0.0, 1.0);
-        return clamped <= 0.0031308
-            ? (12.92 * clamped)
-            : (1.055 * Math.Pow(clamped, 1.0 / 2.4) - 0.055);
-    }
-
-    private static (double L, double A, double B) SrgbToOklab(double r, double g, double b)
-    {
-        var lr = SrgbToLinear(r);
-        var lg = SrgbToLinear(g);
-        var lb = SrgbToLinear(b);
-
-        var l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
-        var m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
-        var s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
-
-        var lCube = Math.Cbrt(l);
-        var mCube = Math.Cbrt(m);
-        var sCube = Math.Cbrt(s);
-
-        var okL = 0.2104542553 * lCube + 0.7936177850 * mCube - 0.0040720468 * sCube;
-        var okA = 1.9779984951 * lCube - 2.4285922050 * mCube + 0.4505937099 * sCube;
-        var okB = 0.0259040371 * lCube + 0.7827717662 * mCube - 0.8086757660 * sCube;
-        return (okL, okA, okB);
-    }
-
-    private static (double R, double G, double B) OklabToSrgb(double l, double a, double b)
-    {
-        var lCube = l + 0.3963377774 * a + 0.2158037573 * b;
-        var mCube = l - 0.1055613458 * a - 0.0638541728 * b;
-        var sCube = l - 0.0894841775 * a - 1.2914855480 * b;
-
-        var lLin = lCube * lCube * lCube;
-        var mLin = mCube * mCube * mCube;
-        var sLin = sCube * sCube * sCube;
-
-        var lr = +4.0767416621 * lLin - 3.3077115913 * mLin + 0.2309699292 * sLin;
-        var lg = -1.2684380046 * lLin + 2.6097574011 * mLin - 0.3413193965 * sLin;
-        var lb = -0.0041960863 * lLin - 0.7034186147 * mLin + 1.7076147010 * sLin;
-        return (LinearToSrgb(lr), LinearToSrgb(lg), LinearToSrgb(lb));
-    }
+    public static uint CompositeOver(uint foregroundArgb, uint backgroundArgb) =>
+        CrosspasteFfiMethods.CompositeOverArgb(foregroundArgb, backgroundArgb);
 }
 
 /// <summary>

@@ -13,52 +13,22 @@ public enum CardColorAccessibility {
 
     /// Relative luminance matching Jetpack Compose `Color.luminance()` (WCAG 2.0 sRGB linearization).
     public static func relativeLuminance(argb: UInt32) -> Double {
-        let r = Double((argb >> 16) & 0xFF) / 255.0
-        let g = Double((argb >> 8) & 0xFF) / 255.0
-        let b = Double(argb & 0xFF) / 255.0
-        func linearize(_ channel: Double) -> Double {
-            channel <= 0.04045 ? (channel / 12.92) : pow((channel + 0.055) / 1.055, 2.4)
-        }
-        return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
+        CrossPasteFFI.colorRelativeLuminance(argb: argb)
     }
 
     /// Exact port of Kotlin `ColorAccessibility.isDarkColor(color)`: `luminance < 0.5`.
     public static func isDarkColor(argb: UInt32) -> Bool {
-        relativeLuminance(argb: argb) < 0.5
+        CrossPasteFFI.colorIsDark(argb: argb)
     }
 
     /// WCAG 2.0 contrast ratio between two opaque ARGB colors.
     public static func contrastRatio(_ argb1: UInt32, _ argb2: UInt32) -> Double {
-        let lum1 = relativeLuminance(argb: argb1)
-        let lum2 = relativeLuminance(argb: argb2)
-        let brightest = max(lum1, lum2)
-        let darkest = min(lum1, lum2)
-        return (brightest + 0.05) / (darkest + 0.05)
+        CrossPasteFFI.colorContrastRatio(argb1: argb1, argb2: argb2)
     }
 
     /// Exact 1:1 port of Kotlin `ColorAccessibility.getBestTextColor()`.
     public static func bestTextColorArgb(forBackgroundArgb argb: UInt32) -> UInt32 {
-        let bgLuminance = relativeLuminance(argb: argb)
-        let baseTextColor: UInt32 = bgLuminance > 0.5 ? blackArgb : whiteArgb
-
-        if bgLuminance >= 0.4 && bgLuminance <= 0.6 {
-            let contrastWithBlack = contrastRatio(argb, blackArgb)
-            let contrastWithWhite = contrastRatio(argb, whiteArgb)
-            let minContrast = 4.5
-
-            if contrastWithBlack >= minContrast && contrastWithWhite >= minContrast {
-                return contrastWithBlack > contrastWithWhite ? blackArgb : whiteArgb
-            }
-            if contrastWithBlack >= minContrast {
-                return blackArgb
-            }
-            if contrastWithWhite >= minContrast {
-                return whiteArgb
-            }
-            return bgLuminance > 0.5 ? enhancedDarkTextArgb : enhancedLightTextArgb
-        }
-
-        return baseTextColor
+        CrossPasteFFI.colorBestTextArgb(backgroundArgb: argb)
     }
 
     public static func bestTextColor(forBackgroundArgb argb: UInt32) -> Color {
@@ -76,11 +46,7 @@ public enum CardColorAccessibility {
     /// Composites translucent swatch colors over `backdropArgb` before computing
     /// WCAG contrast text color (matching Windows `CardColorAccessibility.ResolveColorCardTextArgb`).
     public static func resolveColorCardTextArgb(colorArgb: Int32, backdropArgb: UInt32) -> UInt32 {
-        let rawBits = UInt32(bitPattern: colorArgb)
-        let composited = ((rawBits >> 24) & 0xFF) == 0xFF
-            ? rawBits
-            : TagChipPalette.compositeOver(foregroundArgb: rawBits, backgroundArgb: backdropArgb)
-        return bestTextColorArgb(forBackgroundArgb: composited)
+        CrossPasteFFI.resolveColorCardTextArgb(colorArgb: colorArgb, backdropArgb: backdropArgb)
     }
 
     public static func resolveColorCardTextColor(colorArgb: Int32, backdropArgb: UInt32) -> Color {
@@ -108,48 +74,18 @@ public enum CardColorAccessibility {
     }
 
     /// Evaluates WCAG contrast independently against both the composited light (`white @ 0.90`)
-    /// and dark (`gray @ 0.28`) checkerboard tiles over `surfaceArgb`. When neither black nor
-    /// white text achieves at least 4.5:1 contrast across both tiles (e.g. a transparent color
-    /// over a dark-theme checkerboard), returns an opaque pill backdrop matching `surfaceArgb`
-    /// with guaranteed high-contrast text.
+    /// and dark (`gray @ 0.28`) checkerboard tiles over `surfaceArgb`.
     public static func resolveCheckerboardTextStyle(
         colorArgb: Int32,
         surfaceArgb: UInt32
     ) -> CheckerboardTextStyle {
-        let minContrast = 4.5
-        let opaqueSurface = surfaceArgb | 0xFF00_0000
-        let lightTile = TagChipPalette.compositeOver(foregroundArgb: 0xE6FF_FFFF, backgroundArgb: opaqueSurface)
-        let darkTile = TagChipPalette.compositeOver(foregroundArgb: 0x4780_8080, backgroundArgb: opaqueSurface)
-
-        let rawBits = UInt32(bitPattern: colorArgb)
-        let isOpaque = ((rawBits >> 24) & 0xFF) == 0xFF
-        let overLight = isOpaque ? rawBits : TagChipPalette.compositeOver(foregroundArgb: rawBits, backgroundArgb: lightTile)
-        let overDark = isOpaque ? rawBits : TagChipPalette.compositeOver(foregroundArgb: rawBits, backgroundArgb: darkTile)
-
-        let blackMinContrast = min(
-            contrastRatio(overLight, blackArgb),
-            contrastRatio(overDark, blackArgb)
+        let style = CrossPasteFFI.resolveCheckerboardTextStyle(
+            colorArgb: colorArgb,
+            surfaceArgb: surfaceArgb
         )
-        let whiteMinContrast = min(
-            contrastRatio(overLight, whiteArgb),
-            contrastRatio(overDark, whiteArgb)
-        )
-
-        if max(blackMinContrast, whiteMinContrast) >= minContrast {
-            let textArgb = blackMinContrast >= whiteMinContrast ? blackArgb : whiteArgb
-            return CheckerboardTextStyle(textArgb: textArgb, badgeBackgroundArgb: nil)
-        }
-
-        if isOpaque {
-            return CheckerboardTextStyle(
-                textArgb: bestTextColorArgb(forBackgroundArgb: rawBits),
-                badgeBackgroundArgb: nil
-            )
-        }
-
         return CheckerboardTextStyle(
-            textArgb: bestTextColorArgb(forBackgroundArgb: opaqueSurface),
-            badgeBackgroundArgb: opaqueSurface
+            textArgb: style.textArgb,
+            badgeBackgroundArgb: style.badgeBackgroundArgb
         )
     }
 
@@ -160,27 +96,13 @@ public enum CardColorAccessibility {
         richBackgroundArgb: Int32?,
         theme: CrossPasteTheme
     ) -> (backgroundArgb: UInt32, textArgb: UInt32) {
-        let themeBg = theme.palette.scheme.background
-        let itemBg: UInt32
-        if let rawBg = richBackgroundArgb {
-            let rawBits = UInt32(bitPattern: rawBg)
-            let alpha = (rawBits >> 24) & 0xFF
-            if alpha == 0 {
-                itemBg = themeBg
-            } else if alpha == 0xFF {
-                itemBg = rawBits
-            } else {
-                itemBg = TagChipPalette.compositeOver(foregroundArgb: rawBits, backgroundArgb: themeBg)
-            }
-        } else {
-            itemBg = themeBg
-        }
-
-        let isBgDark = isDarkColor(argb: itemBg)
-        let textArgb = (isBgDark == theme.isDark)
-            ? theme.palette.scheme.onBackground
-            : theme.palette.scheme.background
-        return (itemBg, textArgb)
+        let resolved = CrossPasteFFI.resolveRichTextColors(
+            richBackgroundArgb: richBackgroundArgb,
+            themeBackgroundArgb: theme.palette.scheme.background,
+            themeOnBackgroundArgb: theme.palette.scheme.onBackground,
+            themeIsDark: theme.isDark
+        )
+        return (resolved.backgroundArgb, resolved.textArgb)
     }
 }
 
@@ -669,14 +591,7 @@ public struct BottomGradientView: View {
     }
 
     public static func resolvedTextColor(forBackgroundArgb backgroundArgb: UInt32) -> Color {
-        let lum = CardColorAccessibility.relativeLuminance(argb: backgroundArgb)
-        // Kotlin `Color(0x8A8A8A8A)` blends into mid-gray HTML backgrounds (~0.22..0.44 luminance).
-        // Preserve the exact Kotlin color on standard light/dark surfaces while guaranteeing legibility
-        // on mid-gray extracted HTML backgrounds.
-        if lum >= 0.18 && lum <= 0.45 {
-            return Color(argb: CardColorAccessibility.bestTextColorArgb(forBackgroundArgb: backgroundArgb)).opacity(0.72)
-        }
-        return Color(argb: Self.defaultTextArgb)
+        Color(argb: CrossPasteFFI.resolveBottomGradientTextArgb(backgroundArgb: backgroundArgb))
     }
 
     public var body: some View {

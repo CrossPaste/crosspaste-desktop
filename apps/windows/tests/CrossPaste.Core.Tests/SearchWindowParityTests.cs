@@ -6,6 +6,7 @@ namespace CrossPaste.Core.Tests;
 public sealed class SearchWindowParityTests
 {
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void SourceIconCropper_SideCardRequestSize_MatchesKotlinFormula()
     {
         // trimFactor = 0.85, cropFactor = 0.76 -> product = 0.646
@@ -16,6 +17,7 @@ public sealed class SearchWindowParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void SourceIconCropper_DetectSymmetricTrim_TrimsUniformTransparentPadding()
     {
         const int size = 100;
@@ -38,6 +40,7 @@ public sealed class SearchWindowParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void SourceIconCropper_SideCardCropRect_CropsTop12Bottom12Right12Left0()
     {
         // 100x100 with trim = 0 => left=0, top=12, right=88, bottom=88 => 88x76
@@ -52,6 +55,7 @@ public sealed class SearchWindowParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void SourceIconCropper_SideCardDisplaySize_FillsTitleHeightAndCapsWideIcons()
     {
         // Standard cropped icon (88x76, aspect ~1.158) fills titleHeight=60 -> width ~69.47 <= maxWidth 113.4
@@ -66,6 +70,7 @@ public sealed class SearchWindowParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void SourceIconCropper_CropPixels_CopiesExpectedSubRegion()
     {
         const int w = 4;
@@ -87,6 +92,7 @@ public sealed class SearchWindowParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void IconColorExtractor_ExtractsBlueDominantColorFromBgraIcon()
     {
         const int size = 32;
