@@ -23,6 +23,7 @@ class DesktopAppConfigTest {
         assertTrue(config.isFollowSystemTheme)
         assertFalse(config.isDarkTheme)
         assertEquals(332, config.searchWindowHeight)
+        assertTrue(config.enableSearchWindowAnimation)
         assertTrue(config.showDockIcon)
         assertTrue(config.showInstallCliPrompt)
         assertFalse(config.showPastePanelButton)
@@ -80,6 +81,13 @@ class DesktopAppConfigTest {
         val config = createDefaultConfig()
         val updated = config.copy("searchWindowHeight", 400)
         assertEquals(400, updated.searchWindowHeight)
+    }
+
+    @Test
+    fun `copy with boolean key updates enableSearchWindowAnimation`() {
+        val config = createDefaultConfig()
+        val updated = config.copy("enableSearchWindowAnimation", false)
+        assertFalse(updated.enableSearchWindowAnimation)
     }
 
     @Test
@@ -143,6 +151,17 @@ class DesktopAppConfigTest {
             )
 
         assertEquals(332, config.searchWindowHeight)
+    }
+
+    @Test
+    fun `legacy config without enableSearchWindowAnimation uses default`() {
+        val config =
+            getJsonUtils().JSON.decodeFromString(
+                DesktopAppConfig.serializer(),
+                """{"language":"zh"}""",
+            )
+
+        assertTrue(config.enableSearchWindowAnimation)
     }
 
     @Test

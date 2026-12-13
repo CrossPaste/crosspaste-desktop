@@ -1,6 +1,7 @@
 package com.crosspaste.ui
 
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
@@ -23,12 +24,15 @@ import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowDecoration
 import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.WindowState
 import com.crosspaste.app.DesktopAppWindowManager
 import com.crosspaste.app.WinAppWindowManager
 import com.crosspaste.app.WindowTrigger
+import com.crosspaste.config.DesktopConfigManager
 import com.crosspaste.platform.Platform
 import com.crosspaste.platform.macos.MacAppUtils
 import com.crosspaste.platform.windows.WindowsFocusUtils
@@ -71,12 +75,14 @@ import kotlin.time.Duration.Companion.milliseconds
 @OptIn(ExperimentalComposeUiApi::class)
 fun SearchWindow(windowIcon: Painter?) {
     val appWindowManager = koinInject<DesktopAppWindowManager>()
+    val configManager = koinInject<DesktopConfigManager>()
     val pasteSelectionViewModel = koinInject<PasteSelectionViewModel>()
     val platform = koinInject<Platform>()
     val themeDetector = koinInject<ThemeDetector>()
 
     val appSizeValue = LocalDesktopAppSizeValueState.current
 
+    val config by configManager.config.collectAsState()
     val searchWindowInfo by appWindowManager.searchWindowInfo.collectAsState()
     val bubbleWindowInfo by appWindowManager.bubbleWindowInfo.collectAsState()
 
@@ -94,10 +100,17 @@ fun SearchWindow(windowIcon: Painter?) {
                 System.getProperty("crosspaste.windows.blur", "true").toBoolean()
         }
 
-    val animationProgress by animateFloatAsState(
+    val enableSearchWindowAnimation = config.enableSearchWindowAnimation
+    val animatedProgress by animateFloatAsState(
         targetValue = if (searchWindowInfo.show) 0f else 1f,
-        animationSpec = tween(durationMillis = 150, delayMillis = 0),
+        animationSpec =
+            if (enableSearchWindowAnimation) {
+                tween(durationMillis = 150, delayMillis = 0)
+            } else {
+                snap()
+            },
     )
+    val effectiveAnimationProgress = if (enableSearchWindowAnimation) animatedProgress else 0f
 
     val windowState =
         remember {
@@ -154,19 +167,21 @@ fun SearchWindow(windowIcon: Painter?) {
     }
 
     // Compute and apply the effective window position synchronously during composition.
-    // This ensures the Window composable always sees the correct off-screen position on the
-    // same frame where visible becomes true, preventing the flash when macOS recreates the
-    // native window after reclaiming it during long background periods.
+    // When animation is enabled, this ensures the Window composable always sees the correct
+    // off-screen position on the same frame where visible becomes true, preventing the flash
+    // when macOS recreates the native window after reclaiming it during long background periods.
+    // When animation is disabled, the offset is zeroed synchronously on the first frame so the
+    // window appears immediately at its final position without waiting for animateFloatAsState.
     // Similar to the theme flash fix (9086f28): compute effective state before rendering.
-    remember(searchWindowInfo, animationProgress, appSizeValue) {
+    remember(searchWindowInfo, enableSearchWindowAnimation, effectiveAnimationProgress, appSizeValue) {
         windowState.placement = searchWindowInfo.state.placement
         windowState.size = searchWindowInfo.state.size
         windowState.position =
-            WindowPosition(
-                x = searchWindowInfo.state.position.x,
-                y =
-                    searchWindowInfo.state.position.y +
-                        (appSizeValue.sideSearchWindowHeight.toWindowUnits() * animationProgress),
+            computeSearchWindowPosition(
+                basePosition = searchWindowInfo.state.position,
+                windowHeight = appSizeValue.sideSearchWindowHeight.toWindowUnits(),
+                enableAnimation = enableSearchWindowAnimation,
+                animatedProgress = effectiveAnimationProgress,
             )
     }
 
@@ -661,4 +676,17 @@ fun WindowsBlurEffect(
             4,
         )
     }
+}
+
+internal fun computeSearchWindowPosition(
+    basePosition: WindowPosition,
+    windowHeight: Dp,
+    enableAnimation: Boolean,
+    animatedProgress: Float,
+): WindowPosition {
+    val offset = if (enableAnimation) windowHeight * animatedProgress else 0.dp
+    return WindowPosition(
+        x = basePosition.x,
+        y = basePosition.y + offset,
+    )
 }

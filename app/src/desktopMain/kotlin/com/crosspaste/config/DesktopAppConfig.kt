@@ -17,6 +17,8 @@ data class DesktopAppConfig(
     override val isDarkTheme: Boolean = false,
     // Side search window height in dp, clamped by DesktopAppSize at apply time
     val searchWindowHeight: Int = 332,
+    // Slide-in animation when showing the clipboard search window
+    val enableSearchWindowAnimation: Boolean = true,
     // macOS only: show the app icon in the Dock while the main window is open
     val showDockIcon: Boolean = true,
     override val port: Int = 13129,
@@ -104,6 +106,12 @@ data class DesktopAppConfig(
             isFollowSystemTheme = if (key == "isFollowSystemTheme") toBoolean(value) else isFollowSystemTheme,
             isDarkTheme = if (key == "isDarkTheme") toBoolean(value) else isDarkTheme,
             searchWindowHeight = if (key == "searchWindowHeight") toInt(value) else searchWindowHeight,
+            enableSearchWindowAnimation =
+                if (key == "enableSearchWindowAnimation") {
+                    toBoolean(value)
+                } else {
+                    enableSearchWindowAnimation
+                },
             showDockIcon = if (key == "showDockIcon") toBoolean(value) else showDockIcon,
             port = if (key == "port") toInt(value) else port,
             enableEncryptSync = if (key == "enableEncryptSync") toBoolean(value) else enableEncryptSync,
