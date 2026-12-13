@@ -1,3 +1,5 @@
+using CrossPaste.FFI;
+
 namespace CrossPaste.Core;
 
 /// <summary>
@@ -85,23 +87,15 @@ public static class CrossPasteWebUrlBuilder
     /// Simplified Chinese (<c>zh</c>) maps to <c>/</c>, Japanese (<c>ja</c>) to <c>/ja/</c>,
     /// Spanish (<c>es</c>) to <c>/es/</c>, and all other locales fall back to <c>/en/</c>.
     /// </summary>
-    public static string WebUrl(string? localeCode, string path = "")
-    {
-        var normalized = (localeCode ?? string.Empty).Trim().ToLowerInvariant();
-        var localePath = normalized switch
-        {
-            "zh" => "/",
-            "ja" => "/ja/",
-            "es" => "/es/",
-            _ => "/en/",
-        };
-        var trimmedPath = (path ?? string.Empty).TrimStart('/');
-        return $"{HomeUrl}{localePath}{trimmedPath}";
-    }
+    public static string WebUrl(string? localeCode, string path = "") =>
+        CrosspasteFfiMethods.CrosspasteWebUrl(localeCode ?? string.Empty, path ?? string.Empty);
 
-    public static string TutorialUrl(string? localeCode) => WebUrl(localeCode, TutorialPath);
+    public static string TutorialUrl(string? localeCode) =>
+        CrosspasteFfiMethods.CrosspasteTutorialUrl(localeCode ?? string.Empty);
 
-    public static string FaqUrl(string? localeCode) => WebUrl(localeCode, FaqPath);
+    public static string FaqUrl(string? localeCode) =>
+        CrosspasteFfiMethods.CrosspasteFaqUrl(localeCode ?? string.Empty);
 
-    public static string DownloadUrl(string? localeCode) => WebUrl(localeCode, DownloadPath);
+    public static string DownloadUrl(string? localeCode) =>
+        CrosspasteFfiMethods.CrosspasteDownloadUrl(localeCode ?? string.Empty);
 }

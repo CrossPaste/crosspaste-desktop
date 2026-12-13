@@ -70,13 +70,8 @@ public static class BubbleWindowMetrics
         double searchX,
         double searchWidth,
         double bubbleWidth = BodyWidth,
-        double? itemCenterX = null)
-    {
-        var idealX = searchX + (itemCenterX ?? (searchWidth / 2.0)) - bubbleWidth / 2.0;
-        // An oversized bubble is left-aligned instead of producing an empty clamp range.
-        var maxX = Math.Max(searchX, searchX + searchWidth - bubbleWidth);
-        return Math.Clamp(idealX, searchX, maxX);
-    }
+        double? itemCenterX = null) =>
+        CrosspasteFfiMethods.BubblePositionX(searchX, searchWidth, bubbleWidth, itemCenterX);
 
     /// <summary>
     /// Computes horizontal fraction (<c>0.1..0.9</c>) of the tail tip within the bubble width so
@@ -86,17 +81,8 @@ public static class BubbleWindowMetrics
         double searchX,
         double bubbleX,
         double bubbleWidth = BodyWidth,
-        double? itemCenterX = null)
-    {
-        if (itemCenterX is not double centerX || bubbleWidth <= 0)
-        {
-            return 0.5;
-        }
-
-        var itemScreenX = searchX + centerX;
-        var fraction = (itemScreenX - bubbleX) / bubbleWidth;
-        return Math.Clamp(fraction, MinTailFraction, MaxTailFraction);
-    }
+        double? itemCenterX = null) =>
+        CrosspasteFfiMethods.BubbleTailCenterFraction(searchX, bubbleX, bubbleWidth, itemCenterX);
 
     /// <summary>
     /// Computes the horizontal center X of the triangular tail inside a bubble of <paramref name="width"/>,
@@ -106,13 +92,8 @@ public static class BubbleWindowMetrics
         double width,
         double cornerRadius,
         double tailWidth,
-        double tailCenterFraction)
-    {
-        var halfTail = tailWidth / 2.0;
-        var minCx = cornerRadius + halfTail;
-        var maxCx = Math.Max(minCx, width - cornerRadius - halfTail);
-        return Math.Clamp(width * tailCenterFraction, minCx, maxCx);
-    }
+        double tailCenterFraction) =>
+        CrosspasteFfiMethods.BubbleTailClampedCenterX(width, cornerRadius, tailWidth, tailCenterFraction);
 
     /// <summary>
     /// Converts a horizontal coordinate from a container's logical coordinate space into a
@@ -150,34 +131,27 @@ public static class BubbleWindowMetrics
         var gapPx = (int)Math.Round(GapAboveCards * scale);
 
         double? itemCenterXPx = itemCenterXDip is double centerDip ? centerDip * scale : null;
-        var xDouble = BubblePositionX(
-            searchX: searchWindowPixelRect.X,
-            searchWidth: searchWindowPixelRect.Width,
-            bubbleWidth: bubbleWidthPx,
-            itemCenterX: itemCenterXPx);
-        var x = (int)Math.Round(xDouble);
+        UiLayoutRect? workAreaRect = workAreaPixelRect is PixelRect work
+            ? new UiLayoutRect(work.X, work.Y, work.Width, work.Height)
+            : null;
+        var placed = CrosspasteFfiMethods.BubblePlacementYDown(
+            new UiLayoutRect(
+                searchWindowPixelRect.X,
+                searchWindowPixelRect.Y,
+                searchWindowPixelRect.Width,
+                searchWindowPixelRect.Height),
+            bubbleWidthPx,
+            bubbleHeightPx,
+            topBarHeightPx,
+            gapPx,
+            itemCenterXPx,
+            workAreaRect);
 
-        var tailFraction = TailCenterFraction(
-            searchX: searchWindowPixelRect.X,
-            bubbleX: x,
-            bubbleWidth: bubbleWidthPx,
-            itemCenterX: itemCenterXPx);
-
-        var idealY = searchWindowPixelRect.Y - bubbleHeightPx - gapPx + topBarHeightPx;
-        int y;
-        if (workAreaPixelRect is PixelRect work && work.Height >= bubbleHeightPx)
-        {
-            var maxY = work.Y + work.Height - bubbleHeightPx;
-            y = Math.Clamp(idealY, work.Y, maxY);
-        }
-        else
-        {
-            y = idealY;
-        }
-
+        var x = (int)Math.Round(placed.Rect.X);
+        var y = (int)Math.Round(placed.Rect.Y);
         return new BubblePlacement(
             WindowRect: new PixelRect(x, y, bubbleWidthPx, bubbleHeightPx),
-            TailCenterFraction: tailFraction);
+            TailCenterFraction: placed.TailCenterFraction);
     }
 }
 
@@ -518,14 +492,8 @@ public sealed class TextDeltaHistory
 /// </summary>
 public static class BubbleColorAccessibility
 {
-    public static bool IsDarkColor(uint argb)
-    {
-        var r = ((argb >> 16) & 0xFF) / 255.0;
-        var g = ((argb >> 8) & 0xFF) / 255.0;
-        var b = (argb & 0xFF) / 255.0;
-        var luminance = 0.299 * r + 0.587 * g + 0.114 * b;
-        return luminance < 0.5;
-    }
+    public static bool IsDarkColor(uint argb) =>
+        CrosspasteFfiMethods.IsDarkSrgbLuma(argb);
 
     /// <summary>
     /// Resolves the HTML editor's effective background and default ink color.
@@ -537,21 +505,15 @@ public static class BubbleColorAccessibility
         int? htmlBackgroundArgb,
         ThemePalette palette)
     {
-        uint finalBg;
-        if (htmlBackgroundArgb is int raw && ((unchecked((uint)raw) >> 24) & 0xFF) > 0)
-        {
-            finalBg = unchecked((uint)raw);
-        }
-        else
-        {
-            finalBg = palette.Ui.SectionCardBackground;
-        }
-
-        var isBgDark = IsDarkColor(finalBg);
-        var finalText = isBgDark == palette.IsDark
-            ? palette.Scheme.OnBackground
-            : palette.Scheme.Background;
-        return (finalBg, finalText);
+        var resolved = CrosspasteFfiMethods.ResolveHtmlEditorColors(
+            htmlBackgroundArgb,
+            palette.Ui.SectionCardBackground,
+            palette.Scheme.Background,
+            palette.Scheme.OnBackground,
+            palette.IsDark,
+            compositeTranslucent: false,
+            useWcagLuminance: false);
+        return (resolved.BackgroundArgb, resolved.DefaultTextArgb);
     }
 
     /// <summary>

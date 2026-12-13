@@ -19,6 +19,7 @@ mod history;
 mod host;
 pub mod i18n;
 mod image_size;
+pub mod layout_metrics;
 mod model;
 pub mod network_interfaces;
 pub mod network_profile;
@@ -82,6 +83,43 @@ pub use i18n::{
     DEFAULT_LOCALE, I18nCatalog, LayoutDirection, LocaleInfo, LocaleListener, LocaleSnapshot,
     LocaleSubscriptionHandle, LocalizationService, TextArg, resolve_supported_locale,
     supported_locales, translate_for_locale,
+};
+pub use layout_metrics::{
+    BUBBLE_ATTENTION_FLASH_MS, BUBBLE_ATTENTION_FLASH_STROKE_WIDTH, BUBBLE_BODY_CONTENT_PADDING,
+    BUBBLE_BODY_HEIGHT, BUBBLE_BODY_WIDTH, BUBBLE_CORNER_RADIUS, BUBBLE_EDITOR_BOTTOM_PADDING,
+    BUBBLE_EDITOR_CORNER_RADIUS, BUBBLE_EDITOR_HORIZONTAL_PADDING, BUBBLE_EDITOR_TOP_PADDING,
+    BUBBLE_GAP_ABOVE_CARDS, BUBBLE_MAX_EDIT_HISTORY_SIZE, BUBBLE_MAX_TAIL_FRACTION,
+    BUBBLE_MIN_TAIL_FRACTION, BUBBLE_TAIL_HEIGHT, BUBBLE_TAIL_WIDTH, BUBBLE_WINDOW_HEIGHT,
+    BUBBLE_WINDOW_TITLE, BubblePlacementResult, CROSSPASTE_HOME_URL, CROSSPASTE_RELEASES_URL,
+    DEFAULT_TAG_COLORS, LayoutRect, LogicalSize, MAIN_WINDOW_CLAMP_MARGIN,
+    MAIN_WINDOW_CONTENT_WIDTH, MAIN_WINDOW_DECORATION_HEIGHT, MAIN_WINDOW_DEFAULT_HEIGHT,
+    MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_DIVIDER_WIDTH, MAIN_WINDOW_MIN_USABLE_HEIGHT_FOR_CLAMP,
+    MAIN_WINDOW_SIDEBAR_WIDTH, PASTE_PANEL_BUTTON_DRAG_THRESHOLD,
+    PASTE_PANEL_BUTTON_GLYPH_FRACTION, PASTE_PANEL_BUTTON_IDLE_ALPHA,
+    PASTE_PANEL_BUTTON_WINDOW_TITLE, PASTE_PANEL_CORNER_RADIUS, PASTE_PANEL_EDGE_INSET,
+    PASTE_PANEL_FULLSCREEN_POLL_INTERVAL_MS, PASTE_PANEL_GAP, PASTE_PANEL_HEIGHT,
+    PASTE_PANEL_LOAD_MORE_THRESHOLD, PASTE_PANEL_NORMAL_BUTTON_SIZE, PASTE_PANEL_PAGE_SIZE,
+    PASTE_PANEL_REPEAT_PRESS_GUARD_MS, PASTE_PANEL_ROW_HEIGHT, PASTE_PANEL_SCROLLBAR_LINGER_MS,
+    PASTE_PANEL_SMALL_BUTTON_SIZE, PASTE_PANEL_WIDTH, PASTE_PANEL_WINDOW_TITLE,
+    ResolvedHtmlEditorColors, SEARCH_WINDOW_BOTTOM_BAR_HEIGHT, SEARCH_WINDOW_CARD_CORNER_RADIUS,
+    SEARCH_WINDOW_DEFAULT_CARD_SIZE, SEARCH_WINDOW_DEFAULT_CARD_TIME_FONT_SIZE,
+    SEARCH_WINDOW_DEFAULT_CARD_TITLE_FONT_SIZE, SEARCH_WINDOW_DEFAULT_CARD_TITLE_HEIGHT,
+    SEARCH_WINDOW_DEFAULT_CARD_TITLE_SPACING, SEARCH_WINDOW_DEFAULT_SIDE_ICON_CORNER_RADIUS,
+    SEARCH_WINDOW_DEFAULT_SIDE_ICON_HORIZONTAL_PADDING, SEARCH_WINDOW_DEFAULT_SIDE_ICON_SIZE,
+    SEARCH_WINDOW_MAX_SIDE_ICON_WIDTH_RATIO, SEARCH_WINDOW_PADDING,
+    SEARCH_WINDOW_SELECTION_BORDER_WIDTH, SEARCH_WINDOW_SIDE_TITLE_HEIGHT_RATIO,
+    SEARCH_WINDOW_TOP_BAR_HEIGHT, SearchWindowLayoutMetrics, StackedWindowEntry,
+    TAG_ADD_CHIP_MIN_WIDTH, TAG_CHIP_HEIGHT, TYPE_FILTER_CHOICES, TagChipPaletteColors,
+    TopBarColumnWidths, bubble_placement_y_down, bubble_placement_y_up, bubble_position_x,
+    bubble_tail_center_fraction, bubble_tail_clamped_center_x, clamp_search_window_height,
+    collapse_whitespace, compute_search_window_metrics, crosspaste_download_url,
+    crosspaste_faq_url, crosspaste_tutorial_url, crosspaste_web_url, default_paste_kind_title,
+    default_tag_color_for_next_sort_order, format_paste_panel_row_title, is_dark_srgb_luma,
+    is_fullscreen_window_on_top, is_rect_center_on_any_display, main_window_centered_rect,
+    main_window_clamped_logical_size, main_window_reclamped_rect, paste_kind_i18n_key,
+    paste_panel_button_size, paste_panel_default_button_rect, paste_panel_rect_beside,
+    paste_panel_resized_button_rect, resolve_html_editor_colors, resolve_tag_chip_palette,
+    search_window_top_bar_column_widths,
 };
 pub use model::{
     ConnectedDeviceViewModel, DEFAULT_HISTORY_LIMIT, DEFAULT_SEARCH_WINDOW_HEIGHT, HistoryCursor,

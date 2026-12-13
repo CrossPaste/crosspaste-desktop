@@ -1,48 +1,39 @@
-//! Search window geometry, dynamic card metrics, and tag palette matching Kotlin `DesktopAppSize.kt`.
+//! Search window geometry, dynamic card metrics, and tag palette backed by shared
+//! `crosspaste_ui_core::layout_metrics` utilities matching Kotlin `DesktopAppSize.kt`.
 
-use crosspaste_ui_core::{
-    DEFAULT_SEARCH_WINDOW_HEIGHT, MAX_SEARCH_WINDOW_HEIGHT, MIN_SEARCH_WINDOW_HEIGHT, PasteKind,
-};
+use crosspaste_ui_core::layout_metrics as core_metrics;
+use crosspaste_ui_core::{DEFAULT_SEARCH_WINDOW_HEIGHT, PasteKind};
 
 use crate::color::ArgbColor;
 
 /// Top bar height (`AppUISize.enormous` = 64 dp).
-pub const TOP_BAR_HEIGHT: i32 = 64;
+pub const TOP_BAR_HEIGHT: i32 = core_metrics::SEARCH_WINDOW_TOP_BAR_HEIGHT as i32;
 /// Unified pill height for tag chips, inline editable tag chips, and the trailing `+` button,
 /// matching Kotlin `AppUISize.xxLarge` (`32 dp`), macOS `SearchWindowMetrics.tagChipHeight`, and
 /// Windows `SearchWindowMetrics.TagChipHeight`.
-pub const TAG_CHIP_HEIGHT: i32 = 32;
+pub const TAG_CHIP_HEIGHT: i32 = core_metrics::TAG_CHIP_HEIGHT as i32;
 /// Minimum width for the pill-shaped `+` add-tag button (`44 dp`), matching Kotlin `AddTagChip`,
 /// macOS `SearchWindowMetrics.tagAddChipMinWidth`, and Windows `SearchWindowMetrics.TagAddChipMinWidth`.
-pub const TAG_ADD_CHIP_MIN_WIDTH: i32 = 44;
+pub const TAG_ADD_CHIP_MIN_WIDTH: i32 = core_metrics::TAG_ADD_CHIP_MIN_WIDTH as i32;
 /// Standard outer/inter-card spacing (`AppUISize.medium` = 16 dp).
-pub const SEARCH_WINDOW_PADDING: i32 = 16;
+pub const SEARCH_WINDOW_PADDING: i32 = core_metrics::SEARCH_WINDOW_PADDING as i32;
 /// Default square card size at `DEFAULT_SEARCH_WINDOW_HEIGHT` (`332 - 64 - 16 = 252`).
-pub const DEFAULT_CARD_SIZE: f32 =
-    (DEFAULT_SEARCH_WINDOW_HEIGHT as i32 - TOP_BAR_HEIGHT - SEARCH_WINDOW_PADDING) as f32;
+pub const DEFAULT_CARD_SIZE: f32 = core_metrics::SEARCH_WINDOW_DEFAULT_CARD_SIZE as f32;
 /// Default card header title font size at `DEFAULT_SEARCH_WINDOW_HEIGHT` (`15 px`).
-pub const DEFAULT_CARD_TITLE_FONT_SIZE: f32 = 15.0;
+pub const DEFAULT_CARD_TITLE_FONT_SIZE: f32 =
+    core_metrics::SEARCH_WINDOW_DEFAULT_CARD_TITLE_FONT_SIZE as f32;
 /// Default card header relative-time font size at `DEFAULT_SEARCH_WINDOW_HEIGHT` (`12 px`).
-pub const DEFAULT_CARD_TIME_FONT_SIZE: f32 = 12.0;
+pub const DEFAULT_CARD_TIME_FONT_SIZE: f32 =
+    core_metrics::SEARCH_WINDOW_DEFAULT_CARD_TIME_FONT_SIZE as f32;
 /// Default vertical spacing between card title and relative time (`2 px`).
-pub const DEFAULT_CARD_TITLE_SPACING: f32 = 2.0;
-/// Kotlin `DesktopAppSize.SIDE_TITLE_HEIGHT_RATIO` (60 / 252).
-const SIDE_TITLE_HEIGHT_RATIO: f32 = 60.0 / 252.0;
+pub const DEFAULT_CARD_TITLE_SPACING: f32 =
+    core_metrics::SEARCH_WINDOW_DEFAULT_CARD_TITLE_SPACING as f32;
 /// Maximum fraction of `card_size` a top-right source icon may occupy so wide/panoramic icons
 /// still leave room for the card title and relative time (matching macOS/Windows `0.45`).
-pub const MAX_SIDE_ICON_WIDTH_RATIO: f64 = 0.45;
+pub const MAX_SIDE_ICON_WIDTH_RATIO: f64 = core_metrics::SEARCH_WINDOW_MAX_SIDE_ICON_WIDTH_RATIO;
 
 /// Default pastel/accent tag colors matching macOS/Windows/Kotlin tag chips.
-pub const DEFAULT_TAG_COLORS: [i64; 8] = [
-    0xFFFF_3B30,
-    0xFFFF_9500,
-    0xFFFF_CC00,
-    0xFF4C_D964,
-    0xFF00_7AFF,
-    0xFFAF_52DE,
-    0xFFFF_2D55,
-    0xFF8E_8E93,
-];
+pub const DEFAULT_TAG_COLORS: [i64; 8] = core_metrics::DEFAULT_TAG_COLORS;
 
 /// Derived square card and search window dimensions in logical pixels (1 dp == 1 GTK logical px).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,14 +55,14 @@ impl Default for SearchWindowMetrics {
 impl SearchWindowMetrics {
     /// Computes all derived card sizes from `search_window_height` clamped to `250..=420`.
     pub fn from_height(height: u32) -> Self {
-        let clamped = height.clamp(MIN_SEARCH_WINDOW_HEIGHT, MAX_SEARCH_WINDOW_HEIGHT) as i32;
-        let card_size = clamped - TOP_BAR_HEIGHT - SEARCH_WINDOW_PADDING;
-        let card_title_height = ((card_size as f32) * SIDE_TITLE_HEIGHT_RATIO).round() as i32;
+        let m = core_metrics::compute_search_window_metrics(f64::from(height));
+        let card_size = m.card_size.round() as i32;
+        let card_title_height = m.card_title_height.round() as i32;
         let card_content_height = card_size - card_title_height;
         Self {
-            window_height: clamped,
-            top_bar_height: TOP_BAR_HEIGHT,
-            padding: SEARCH_WINDOW_PADDING,
+            window_height: m.window_height.round() as i32,
+            top_bar_height: m.top_bar_height.round() as i32,
+            padding: m.padding.round() as i32,
             card_size,
             card_title_height,
             card_content_height,
@@ -280,10 +271,7 @@ pub fn select_active_monitor(
 /// `PasteTag.createDefaultPasteTag`, macOS `SearchWindowMetrics.defaultTagColor(forNextSortOrder:)`,
 /// and Windows `SearchWindowMetrics.DefaultTagColorForNextSortOrder`.
 pub fn default_tag_color_for_next_sort_order(max_sort_order: i64) -> i64 {
-    let next_order = max_sort_order.saturating_add(1);
-    let count = DEFAULT_TAG_COLORS.len() as i64;
-    let idx = next_order.rem_euclid(count) as usize;
-    DEFAULT_TAG_COLORS[idx]
+    core_metrics::default_tag_color_for_next_sort_order(max_sort_order)
 }
 
 /// Visual interaction edge state for a tag chip, matching Kotlin `TagChipEdge` (`EditableTagChip.kt`).
@@ -330,29 +318,14 @@ pub struct TagChipPalette {
 
 impl TagChipPalette {
     pub fn resolve(tag_color: i64, is_dark: bool, surface_argb: u32) -> Self {
-        let accent = ArgbColor::from_argb_i64(tag_color);
-        let surface = ArgbColor::from_u32(surface_argb);
-        let content = if is_dark {
-            accent.lerp_oklab(ArgbColor::WHITE, 0.35)
-        } else {
-            accent.lerp_oklab(ArgbColor::BLACK, 0.50)
-        };
-        let container = accent
-            .with_alpha(if is_dark { 0.22 } else { 0.16 })
-            .composite_over(surface);
-        let selected_container = accent
-            .with_alpha(if is_dark { 0.36 } else { 0.28 })
-            .composite_over(surface);
-        let rest_border = accent.with_alpha(if is_dark { 0.45 } else { 0.40 });
-        let close_icon = content.with_alpha(0.75);
-
+        let p = core_metrics::resolve_tag_chip_palette(tag_color, is_dark, surface_argb);
         Self {
-            accent,
-            content,
-            container,
-            selected_container,
-            rest_border,
-            close_icon,
+            accent: ArgbColor::from_u32(p.accent_argb),
+            content: ArgbColor::from_u32(p.content_argb),
+            container: ArgbColor::from_u32(p.container_argb),
+            selected_container: ArgbColor::from_u32(p.selected_container_argb),
+            rest_border: ArgbColor::from_u32(p.rest_border_argb),
+            close_icon: ArgbColor::from_u32(p.close_icon_argb),
         }
     }
 
@@ -365,34 +338,17 @@ impl TagChipPalette {
 }
 
 /// Returns the Fluent i18n key for a [`PasteKind`] (used in type filter menu and card default title).
-pub fn paste_kind_i18n_key(kind: Option<PasteKind>) -> &'static str {
-    match kind {
-        None => "all_types",
-        Some(PasteKind::Text) => "text",
-        Some(PasteKind::Html) => "html",
-        Some(PasteKind::Rtf) => "rtf",
-        Some(PasteKind::Url) => "link",
-        Some(PasteKind::Image) => "image",
-        Some(PasteKind::File) => "file",
-        Some(PasteKind::Color) => "color",
-        Some(PasteKind::Unknown) => "text",
-    }
+pub const fn paste_kind_i18n_key(kind: Option<PasteKind>) -> &'static str {
+    core_metrics::paste_kind_i18n_key(kind)
 }
 
 /// Canonical order of type filter choices matching Kotlin `PasteSelectionViewModel.pasteTypeChoices`.
-pub const TYPE_FILTER_CHOICES: [Option<PasteKind>; 8] = [
-    None,
-    Some(PasteKind::Text),
-    Some(PasteKind::Html),
-    Some(PasteKind::Rtf),
-    Some(PasteKind::Url),
-    Some(PasteKind::Image),
-    Some(PasteKind::File),
-    Some(PasteKind::Color),
-];
+pub const TYPE_FILTER_CHOICES: [Option<PasteKind>; 8] = core_metrics::TYPE_FILTER_CHOICES;
 
 #[cfg(test)]
 mod tests {
+    use crosspaste_ui_core::{MAX_SEARCH_WINDOW_HEIGHT, MIN_SEARCH_WINDOW_HEIGHT};
+
     use super::*;
 
     #[test]

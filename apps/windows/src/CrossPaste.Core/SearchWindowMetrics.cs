@@ -90,15 +90,14 @@ public readonly record struct SearchWindowMetrics
 
     public SearchWindowMetrics(double searchWindowHeight)
     {
-        var clamped = ClampHeight(searchWindowHeight);
-        WindowHeight = clamped;
-        CardSize = clamped - TopBarHeight - Padding;
-        CardTitleHeight = CardSize * SideTitleHeightRatio;
-        CardContentHeight = CardSize - CardTitleHeight;
-        var titleScale = CardTitleHeight / DefaultCardTitleHeight;
-        CardTitleFontSize = DefaultCardTitleFontSize * titleScale;
-        CardTimeFontSize = DefaultCardTimeFontSize * titleScale;
-        CardTitleSpacing = DefaultCardTitleSpacing * titleScale;
+        var metrics = CrosspasteFfiMethods.ComputeSearchWindowMetrics(searchWindowHeight);
+        WindowHeight = metrics.WindowHeight;
+        CardSize = metrics.CardSize;
+        CardTitleHeight = metrics.CardTitleHeight;
+        CardContentHeight = metrics.CardContentHeight;
+        CardTitleFontSize = metrics.CardTitleFontSize;
+        CardTimeFontSize = metrics.CardTimeFontSize;
+        CardTitleSpacing = metrics.CardTitleSpacing;
     }
 
     public double WindowHeight { get; }
@@ -110,7 +109,7 @@ public readonly record struct SearchWindowMetrics
     public double CardTitleSpacing { get; }
 
     public static double ClampHeight(double height) =>
-        Math.Clamp(height, MinHeight, MaxHeight);
+        double.IsNaN(height) ? DefaultHeight : Math.Clamp(height, MinHeight, MaxHeight);
 
     /// <summary>
     /// Computes the bottom-docked, full-width window rectangle in physical screen pixels
@@ -200,25 +199,8 @@ public readonly record struct SearchWindowMetrics
     /// </summary>
     public static (double SideWidth, double SearchWidth) TopBarColumnWidths(double totalWidth)
     {
-        var width = Math.Max(0.0, totalWidth);
-        double searchWidth;
-        if (width >= 1800.0)
-        {
-            searchWidth = Math.Min(800.0, width - 1200.0);
-        }
-        else if (width >= 1200.0)
-        {
-            searchWidth = 600.0;
-        }
-        else
-        {
-            var targetSide = Math.Max(160.0, Math.Min(300.0, width * 0.275));
-            searchWidth = Math.Max(240.0, Math.Min(600.0, width - targetSide * 2.0));
-        }
-
-        var clampedSearch = Math.Min(width, searchWidth);
-        var sideWidth = Math.Max(0.0, (width - clampedSearch) / 2.0);
-        return (sideWidth, clampedSearch);
+        var cols = CrosspasteFfiMethods.SearchWindowTopBarColumnWidths(totalWidth);
+        return (cols.SideWidth, cols.SearchWidth);
     }
 
     /// <summary>
@@ -274,13 +256,8 @@ public readonly record struct SearchWindowMetrics
     /// Computes the next default tag color from <paramref name="maxSortOrder"/>, matching Kotlin
     /// <c>PasteTag.createDefaultPasteTag</c>.
     /// </summary>
-    public static long DefaultTagColorForNextSortOrder(long maxSortOrder)
-    {
-        var nextOrder = maxSortOrder + 1;
-        var count = (long)DefaultTagColors.Length;
-        var index = (int)(((nextOrder % count) + count) % count);
-        return DefaultTagColors[index];
-    }
+    public static long DefaultTagColorForNextSortOrder(long maxSortOrder) =>
+        CrosspasteFfiMethods.DefaultTagColorForNextSortOrder(maxSortOrder);
 
     /// <summary>
     /// Returns high-contrast dark or white foreground ARGB for a given background ARGB, matching
@@ -289,17 +266,8 @@ public readonly record struct SearchWindowMetrics
     public static uint BestTextColorArgb(uint backgroundArgb) =>
         CardColorAccessibility.BestTextColorArgb(backgroundArgb);
 
-    public static string DefaultTypeTitle(PasteKind kind) => kind switch
-    {
-        PasteKind.Text => "Text",
-        PasteKind.Html => "HTML",
-        PasteKind.Url => "URL",
-        PasteKind.Rtf => "RTF",
-        PasteKind.Image => "Image",
-        PasteKind.File => "Files",
-        PasteKind.Color => "Color",
-        _ => "Item",
-    };
+    public static string DefaultTypeTitle(PasteKind kind) =>
+        CrosspasteFfiMethods.DefaultPasteKindTitle(kind);
 
     public static string FormatFileSize(long sizeBytes)
     {
@@ -362,26 +330,14 @@ public readonly record struct TagChipPalette(
 
     public static TagChipPalette Resolve(long tagColor, bool isDark, uint surfaceArgb)
     {
-        var accentBits = unchecked((uint)tagColor);
-        var contentBits = isDark
-            ? LerpArgb(accentBits, 0xFFFF_FFFFu, 0.35)
-            : LerpArgb(accentBits, 0xFF00_0000u, 0.50);
-        var containerBits = CompositeOver(
-            WithAlpha(accentBits, isDark ? 0.22 : 0.16),
-            surfaceArgb);
-        var selectedContainerBits = CompositeOver(
-            WithAlpha(accentBits, isDark ? 0.36 : 0.28),
-            surfaceArgb);
-        var restBorderBits = WithAlpha(accentBits, isDark ? 0.45 : 0.40);
-        var closeIconBits = WithAlpha(contentBits, 0.75);
-
+        var resolved = CrosspasteFfiMethods.ResolveTagChipPalette(tagColor, isDark, surfaceArgb);
         return new TagChipPalette(
-            AccentArgb: accentBits,
-            ContentArgb: contentBits,
-            ContainerArgb: containerBits,
-            SelectedContainerArgb: selectedContainerBits,
-            RestBorderArgb: restBorderBits,
-            CloseIconArgb: closeIconBits);
+            AccentArgb: resolved.AccentArgb,
+            ContentArgb: resolved.ContentArgb,
+            ContainerArgb: resolved.ContainerArgb,
+            SelectedContainerArgb: resolved.SelectedContainerArgb,
+            RestBorderArgb: resolved.RestBorderArgb,
+            CloseIconArgb: resolved.CloseIconArgb);
     }
 
     public static uint WithAlpha(uint argb, double alpha)

@@ -251,6 +251,7 @@ public sealed class SyncShareDndSoundParityTests
     // -------------------------------------------------------------------------
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void ShareService_CatalogAndRows_MatchKotlinOrderAndDimensions()
     {
         Assert.Equal(8, ShareService.AllPlatforms.Count);
@@ -274,6 +275,7 @@ public sealed class SyncShareDndSoundParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void ShareService_EncodeQueryValueAndUrls_FollowRfc3986AndKotlinSpecs()
     {
         Assert.Equal("hello%20world%26a%3Db%2Bc%3Fd%23e-._~", ShareService.EncodeQueryValue("hello world&a=b+c?d#e-._~"));
@@ -321,6 +323,7 @@ public sealed class SyncShareDndSoundParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public async Task ShareActionCoordinator_CancelsPendingDelayedOpenOnRouteLeaveOrReclick()
     {
         using var coordinator = new ShareActionCoordinator(new ImmediateDispatcher());
@@ -369,6 +372,7 @@ public sealed class SyncShareDndSoundParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public async Task ShareService_PerformAction_ReportsDistinctErrorForMailVsLinkFailure()
     {
         var payload = ShareService.BuildPayload("en", "Title", "Body");

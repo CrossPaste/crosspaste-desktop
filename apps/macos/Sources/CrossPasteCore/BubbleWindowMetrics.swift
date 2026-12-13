@@ -35,10 +35,14 @@ public enum BubbleWindowMetrics {
         bubbleWidth: CGFloat = bodyWidth,
         itemCenterX: CGFloat?
     ) -> CGFloat {
-        let idealX = searchX + (itemCenterX ?? (searchWidth / 2.0)) - bubbleWidth / 2.0
-        // An oversized bubble is left-aligned instead of producing an empty clamp range.
-        let maxX = max(searchX, searchX + searchWidth - bubbleWidth)
-        return min(max(idealX, searchX), maxX)
+        CGFloat(
+            CrossPasteFFI.bubblePositionX(
+                searchX: Double(searchX),
+                searchWidth: Double(searchWidth),
+                bubbleWidth: Double(bubbleWidth),
+                itemCenterX: itemCenterX.map(Double.init)
+            )
+        )
     }
 
     /// Computes horizontal fraction (`0.1...0.9`) of the tail tip within the bubble width so the
@@ -49,10 +53,14 @@ public enum BubbleWindowMetrics {
         bubbleWidth: CGFloat = bodyWidth,
         itemCenterX: CGFloat?
     ) -> CGFloat {
-        guard let itemCenterX, bubbleWidth > 0 else { return 0.5 }
-        let itemScreenX = searchX + itemCenterX
-        let fraction = (itemScreenX - bubbleX) / bubbleWidth
-        return min(max(fraction, 0.1), 0.9)
+        CGFloat(
+            CrossPasteFFI.bubbleTailCenterFraction(
+                searchX: Double(searchX),
+                bubbleX: Double(bubbleX),
+                bubbleWidth: Double(bubbleWidth),
+                itemCenterX: itemCenterX.map(Double.init)
+            )
+        )
     }
 
     /// Computes the bubble window's AppKit screen frame (bottom-left origin, Y pointing up) and
@@ -67,30 +75,30 @@ public enum BubbleWindowMetrics {
         itemCenterX: CGFloat?,
         visibleScreenFrame: NSRect? = nil
     ) -> (frame: NSRect, tailCenterFraction: CGFloat) {
-        let x = bubblePositionX(
-            searchX: searchFrame.minX,
-            searchWidth: searchFrame.width,
-            bubbleWidth: windowSize.width,
-            itemCenterX: itemCenterX
+        let placed = CrossPasteFFI.bubblePlacementYUp(
+            search: UiLayoutRect(
+                x: Double(searchFrame.minX),
+                y: Double(searchFrame.minY),
+                width: Double(searchFrame.width),
+                height: Double(searchFrame.height)
+            ),
+            itemCenterX: itemCenterX.map(Double.init),
+            visibleScreen: visibleScreenFrame.map {
+                UiLayoutRect(
+                    x: Double($0.minX),
+                    y: Double($0.minY),
+                    width: Double($0.width),
+                    height: Double($0.height)
+                )
+            }
         )
-        let tailFraction = tailCenterFraction(
-            searchX: searchFrame.minX,
-            bubbleX: x,
-            bubbleWidth: windowSize.width,
-            itemCenterX: itemCenterX
+        let frame = NSRect(
+            x: placed.rect.x,
+            y: placed.rect.y,
+            width: placed.rect.width,
+            height: placed.rect.height
         )
-
-        let idealY = searchFrame.maxY - SearchWindowMetrics.topBarHeight + gapAboveCards
-        let y: CGFloat
-        if let visible = visibleScreenFrame, visible.height >= windowSize.height {
-            let maxY = visible.maxY - windowSize.height
-            y = min(max(idealY, visible.minY), maxY)
-        } else {
-            y = idealY
-        }
-
-        let frame = NSRect(origin: CGPoint(x: x, y: y), size: windowSize)
-        return (frame, tailFraction)
+        return (frame, CGFloat(placed.tailCenterFraction))
     }
 }
 
@@ -125,9 +133,14 @@ public struct BubbleShape: Shape {
         let cr = min(cornerRadius, w / 2, max(0, (h - tailHeight) / 2))
         let bodyBottom = max(cr * 2, h - tailHeight)
         let halfTail = tailWidth / 2
-        let minCx = cr + halfTail
-        let maxCx = max(minCx, w - cr - halfTail)
-        let cx = min(max(w * tailCenterFraction, minCx), maxCx)
+        let cx = CGFloat(
+            CrossPasteFFI.bubbleTailClampedCenterX(
+                width: Double(w),
+                cornerRadius: Double(cr),
+                tailWidth: Double(tailWidth),
+                tailCenterFraction: Double(tailCenterFraction)
+            )
+        )
 
         var path = Path()
         // Top-left to top-right
@@ -233,11 +246,7 @@ public struct EditHistoryStack<State: Equatable>: Equatable {
 /// Contrast helper matching Kotlin `PasteHtmlEditContentView.kt` (`ColorAccessibility.isDarkColor`).
 public enum BubbleColorAccessibility {
     public static func isDarkColor(argb: UInt32) -> Bool {
-        let r = Double((argb >> 16) & 0xFF) / 255.0
-        let g = Double((argb >> 8) & 0xFF) / 255.0
-        let b = Double(argb & 0xFF) / 255.0
-        let luminance = 0.299 * r + 0.587 * g + 0.114 * b
-        return luminance < 0.5
+        CrossPasteFFI.isDarkSrgbLuma(argb: argb)
     }
 
     /// Resolves the HTML editor's effective background and default ink color.
@@ -249,17 +258,15 @@ public enum BubbleColorAccessibility {
         htmlBackgroundArgb: Int32?,
         theme: CrossPasteTheme
     ) -> (backgroundArgb: UInt32, defaultTextArgb: UInt32) {
-        let finalBg: UInt32
-        if let raw = htmlBackgroundArgb, ((UInt32(bitPattern: raw) >> 24) & 0xFF) > 0 {
-            finalBg = UInt32(bitPattern: raw)
-        } else {
-            finalBg = theme.palette.ui.sectionCardBackground
-        }
-
-        let isBgDark = isDarkColor(argb: finalBg)
-        let finalText = (isBgDark == theme.isDark)
-            ? theme.palette.scheme.onBackground
-            : theme.palette.scheme.background
-        return (finalBg, finalText)
+        let resolved = CrossPasteFFI.resolveHtmlEditorColors(
+            htmlBackgroundArgb: htmlBackgroundArgb,
+            fallbackBackgroundArgb: theme.palette.ui.sectionCardBackground,
+            schemeBackgroundArgb: theme.palette.scheme.background,
+            schemeOnBackgroundArgb: theme.palette.scheme.onBackground,
+            isThemeDark: theme.isDark,
+            compositeTranslucent: false,
+            useWcagLuminance: false
+        )
+        return (resolved.backgroundArgb, resolved.defaultTextArgb)
     }
 }

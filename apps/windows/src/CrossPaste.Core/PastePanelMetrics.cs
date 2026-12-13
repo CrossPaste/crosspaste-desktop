@@ -1,4 +1,3 @@
-using System.Text;
 using CrossPaste.FFI;
 
 namespace CrossPaste.Core;
@@ -92,11 +91,18 @@ public static class PastePanelMetrics
         _ => null,
     };
 
-    public static double ButtonSizeDip(PastePanelButtonSize size) => size switch
-    {
-        PastePanelButtonSize.Small => SmallButtonSize,
-        _ => NormalButtonSize,
-    };
+    private static UiLayoutRect ToUiRect(PixelRect rect) =>
+        new(rect.X, rect.Y, rect.Width, rect.Height);
+
+    private static PixelRect FromUiRect(UiLayoutRect rect) =>
+        new(
+            X: (int)Math.Round(rect.X),
+            Y: (int)Math.Round(rect.Y),
+            Width: (int)Math.Round(rect.Width),
+            Height: (int)Math.Round(rect.Height));
+
+    public static double ButtonSizeDip(PastePanelButtonSize size) =>
+        CrosspasteFfiMethods.PastePanelButtonSize(size);
 
     public static int ButtonSizePixels(PastePanelButtonSize size, double dpiScale)
     {
@@ -123,17 +129,11 @@ public static class PastePanelMetrics
         var safeScale = dpiScale > 0 ? dpiScale : 1.0;
         var buttonPx = ButtonSizePixels(size, safeScale);
         var insetPx = (int)Math.Round(EdgeInset * safeScale);
-
-        var x = workArea.X + workArea.Width - buttonPx - insetPx;
-        var y = workArea.Y + (workArea.Height - buttonPx) / 2;
-
-        var maxX = Math.Max(workArea.X, workArea.X + workArea.Width - buttonPx);
-        var maxY = Math.Max(workArea.Y, workArea.Y + workArea.Height - buttonPx);
-        return new PixelRect(
-            X: Math.Clamp(x, workArea.X, maxX),
-            Y: Math.Clamp(y, workArea.Y, maxY),
-            Width: buttonPx,
-            Height: buttonPx);
+        return FromUiRect(CrosspasteFfiMethods.PastePanelDefaultButtonRect(
+            ToUiRect(workArea),
+            buttonPx,
+            insetPx,
+            clampToUsable: true));
     }
 
     /// <summary>
@@ -146,11 +146,10 @@ public static class PastePanelMetrics
         PastePanelButtonSize newSize)
     {
         var buttonPx = ButtonSizePixels(newSize, dpiScale);
-        return new PixelRect(
-            X: currentRect.X,
-            Y: currentRect.Y,
-            Width: buttonPx,
-            Height: buttonPx);
+        return FromUiRect(CrosspasteFfiMethods.PastePanelResizedButtonRect(
+            ToUiRect(currentRect),
+            buttonPx,
+            yAxisUp: false));
     }
 
     /// <summary>
@@ -168,20 +167,13 @@ public static class PastePanelMetrics
         var panelW = ScaleDipToPixels(PanelWidth, safeScale);
         var panelH = ScaleDipToPixels(PanelHeight, safeScale);
         var gapPx = (int)Math.Round(PanelGap * safeScale);
-
-        var leftOfButton = buttonRect.X - gapPx - panelW;
-        var rawX = leftOfButton >= workArea.X
-            ? leftOfButton
-            : buttonRect.X + buttonRect.Width + gapPx;
-
-        var maxX = Math.Max(workArea.X, workArea.X + workArea.Width - panelW);
-        var maxY = Math.Max(workArea.Y, workArea.Y + workArea.Height - panelH);
-
-        return new PixelRect(
-            X: Math.Clamp(rawX, workArea.X, maxX),
-            Y: Math.Clamp(buttonRect.Y, workArea.Y, maxY),
-            Width: panelW,
-            Height: panelH);
+        return FromUiRect(CrosspasteFfiMethods.PastePanelRectBeside(
+            ToUiRect(buttonRect),
+            ToUiRect(workArea),
+            panelW,
+            panelH,
+            gapPx,
+            yAxisUp: false));
     }
 
     /// <summary>
@@ -274,21 +266,11 @@ public static class PastePanelMetrics
     /// looking past overlays and owned popups (<c>IsOrdinary == false</c>), returning <c>true</c>
     /// if a full-screen window is reached before any ordinary window in front of it.
     /// </summary>
-    public static bool IsFullscreenOnTop(IEnumerable<StackedWindowInfo> windowsFrontToBack)
-    {
-        foreach (var window in windowsFrontToBack)
-        {
-            if (window.IsFullscreen)
-            {
-                return true;
-            }
-            if (window.IsOrdinary)
-            {
-                return false;
-            }
-        }
-        return false;
-    }
+    public static bool IsFullscreenOnTop(IEnumerable<StackedWindowInfo> windowsFrontToBack) =>
+        CrosspasteFfiMethods.IsFullscreenWindowOnTop(
+            windowsFrontToBack
+                .Select(static w => new StackedWindowEntry(w.IsFullscreen, w.IsOrdinary))
+                .ToArray());
 }
 
 /// <summary>
@@ -297,50 +279,13 @@ public static class PastePanelMetrics
 /// </summary>
 public static class PastePanelRowFormatter
 {
-    public static string FormatRowTitle(PasteCardViewModel card, string localizedTypeName)
-    {
-        if (!string.IsNullOrWhiteSpace(card.Title))
-        {
-            return card.Title.Trim();
-        }
+    public static string FormatRowTitle(PasteCardViewModel card, string localizedTypeName) =>
+        CrosspasteFfiMethods.FormatPastePanelRowTitle(
+            card.Title,
+            card.Preview,
+            card.IsLoading,
+            localizedTypeName);
 
-        if (card.IsLoading)
-        {
-            return localizedTypeName;
-        }
-
-        var collapsed = CollapseWhitespace(card.Preview);
-        return string.IsNullOrEmpty(collapsed) ? localizedTypeName : collapsed;
-    }
-
-    public static string CollapseWhitespace(string? text)
-    {
-        if (string.IsNullOrWhiteSpace(text))
-        {
-            return string.Empty;
-        }
-
-        var sb = new StringBuilder(text.Length);
-        var inWhitespace = false;
-        foreach (var ch in text)
-        {
-            if (char.IsWhiteSpace(ch))
-            {
-                if (sb.Length > 0)
-                {
-                    inWhitespace = true;
-                }
-            }
-            else
-            {
-                if (inWhitespace)
-                {
-                    sb.Append(' ');
-                    inWhitespace = false;
-                }
-                sb.Append(ch);
-            }
-        }
-        return sb.ToString();
-    }
+    public static string CollapseWhitespace(string? text) =>
+        CrosspasteFfiMethods.CollapseWhitespace(text ?? string.Empty);
 }

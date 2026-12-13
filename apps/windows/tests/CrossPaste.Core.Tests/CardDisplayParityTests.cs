@@ -498,6 +498,7 @@ public sealed class CardDisplayParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void ImageCardDisplayHelper_MetadataChipsSvgDimensionsAndInfoLabelTokensMatchKotlinAndMac()
     {
         // Metadata chips stay separated from externalFolderLabel so folder renders on its own top row.

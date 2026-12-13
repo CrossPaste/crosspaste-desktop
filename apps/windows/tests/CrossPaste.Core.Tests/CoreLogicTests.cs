@@ -1037,6 +1037,7 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void SearchWindowMetrics_ComputesKotlinParityDimensionsAndBottomDockedRect()
     {
         var defaultMetrics = new SearchWindowMetrics();
@@ -1073,6 +1074,7 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void SearchWindowMetrics_ScalesCardTitleAndTimeTypographyProportionally()
     {
         var defaultMetrics = new SearchWindowMetrics();
@@ -1227,6 +1229,7 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public async Task HistoryStore_SupportsTypeFilterTagFilterAndCutUndo()
     {
         var host = new FakeHost();
@@ -1258,6 +1261,7 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public async Task HistoryStore_RenameTagWithUnchangedNameNotifiesToExitEditMode()
     {
         var host = new FakeHost();
@@ -1283,6 +1287,7 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public async Task HistoryStore_InlineEditsCommittedImmediatelyBeforeDetachStillPersist()
     {
         var host = new FakeHost();
@@ -1697,6 +1702,7 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void MainWindowMetrics_ClampsHeightAndCentersOrReclampsInsideWorkArea()
     {
         // Standard 1080p usable height keeps exact 600x700 design size.

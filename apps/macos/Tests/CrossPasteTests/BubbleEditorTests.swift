@@ -128,6 +128,23 @@ final class BubbleEditorTests: XCTestCase {
         XCTAssertEqual(darkBgInLight.backgroundArgb, 0xFF1E_1E1E)
         XCTAssertEqual(darkBgInLight.defaultTextArgb, lightTheme.palette.scheme.background)
 
+        // Mid-tone gray (#A0A0A0) stays treated as a light background (BT.601 sRGB luma ~0.627),
+        // preserving high-contrast dark ink in Light theme and dark ink in Dark theme.
+        XCTAssertFalse(BubbleColorAccessibility.isDarkColor(argb: 0xFFA0_A0A0))
+        let midGrayInLight = BubbleColorAccessibility.resolveHtmlEditorColors(
+            htmlBackgroundArgb: Int32(bitPattern: 0xFFA0_A0A0),
+            theme: lightTheme
+        )
+        XCTAssertEqual(midGrayInLight.backgroundArgb, 0xFFA0_A0A0)
+        XCTAssertEqual(midGrayInLight.defaultTextArgb, lightTheme.palette.scheme.onBackground)
+
+        let midGrayInDark = BubbleColorAccessibility.resolveHtmlEditorColors(
+            htmlBackgroundArgb: Int32(bitPattern: 0xFFA0_A0A0),
+            theme: darkTheme
+        )
+        XCTAssertEqual(midGrayInDark.backgroundArgb, 0xFFA0_A0A0)
+        XCTAssertEqual(midGrayInDark.defaultTextArgb, darkTheme.palette.scheme.background)
+
         // Transparent / nil background falls back to sectionCardBackground so the editor area
         // contrasts clearly with the bubble window shell (`contentBackground`).
         let transparentInDark = BubbleColorAccessibility.resolveHtmlEditorColors(

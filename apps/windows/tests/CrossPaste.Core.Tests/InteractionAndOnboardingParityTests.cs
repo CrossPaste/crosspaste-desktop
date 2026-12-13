@@ -652,6 +652,7 @@ public sealed class InteractionAndOnboardingParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void CrossPasteWebUrlBuilder_RoutesLocalizedPathsMatchingKotlinAndMacOS()
     {
         Assert.Equal("https://crosspaste.com/tutorial/pasteboard", CrossPasteWebUrlBuilder.TutorialUrl("zh"));

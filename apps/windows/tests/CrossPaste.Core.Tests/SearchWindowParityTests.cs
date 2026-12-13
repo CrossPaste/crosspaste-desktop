@@ -193,6 +193,7 @@ public sealed class SearchWindowParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void BottomDockedPixelRect_AvoidsBottomLeftRightAndTopTaskbarsWhenCoverTaskbarIsFalse()
     {
         var monitor = new PixelRect(0, 0, 1920, 1080);
@@ -230,6 +231,7 @@ public sealed class SearchWindowParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void BottomDockedPixelRect_CoversTaskbarWhenCoverTaskbarIsTrue()
     {
         var monitor = new PixelRect(0, 0, 1920, 1080);

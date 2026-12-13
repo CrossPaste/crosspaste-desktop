@@ -6,28 +6,29 @@
 
 use std::time::{Duration, Instant};
 
+use crosspaste_ui_core::layout_metrics as core_metrics;
 use crosspaste_ui_core::{PasteCardViewModel, PastePanelButtonSize};
 
 use crate::layout_metrics::WindowBounds;
 
 /// Exact window titles matching Kotlin `DesktopAppWindowManager.kt`.
-pub const BUTTON_WINDOW_TITLE: &str = "CrossPaste Paste Panel Button";
-pub const PANEL_WINDOW_TITLE: &str = "CrossPaste Paste Panel";
+pub const BUTTON_WINDOW_TITLE: &str = core_metrics::PASTE_PANEL_BUTTON_WINDOW_TITLE;
+pub const PANEL_WINDOW_TITLE: &str = core_metrics::PASTE_PANEL_WINDOW_TITLE;
 pub const MENU_WINDOW_TITLE: &str = "CrossPaste Paste Panel Menu";
 
 /// Quick Paste Panel geometry (`DesktopAppSize.kt`).
-pub const PANEL_WIDTH: i32 = 300;
-pub const PANEL_HEIGHT: i32 = 420;
-pub const PANEL_ROW_HEIGHT: i32 = 44;
-pub const PANEL_GAP: i32 = 16;
-pub const EDGE_INSET: i32 = 16;
+pub const PANEL_WIDTH: i32 = core_metrics::PASTE_PANEL_WIDTH as i32;
+pub const PANEL_HEIGHT: i32 = core_metrics::PASTE_PANEL_HEIGHT as i32;
+pub const PANEL_ROW_HEIGHT: i32 = core_metrics::PASTE_PANEL_ROW_HEIGHT as i32;
+pub const PANEL_GAP: i32 = core_metrics::PASTE_PANEL_GAP as i32;
+pub const EDGE_INSET: i32 = core_metrics::PASTE_PANEL_EDGE_INSET as i32;
 
 /// Floating edge button dimensions and visuals (`PastePanelButtonContent.kt`).
-pub const BUTTON_SIZE_NORMAL: i32 = 48;
-pub const BUTTON_SIZE_SMALL: i32 = 36;
-pub const BUTTON_IDLE_ALPHA: f64 = 0.6;
-pub const BUTTON_GLYPH_FRACTION: f64 = 0.55;
-pub const BUTTON_DRAG_SLOP_PX: f64 = 4.0;
+pub const BUTTON_SIZE_NORMAL: i32 = core_metrics::PASTE_PANEL_NORMAL_BUTTON_SIZE as i32;
+pub const BUTTON_SIZE_SMALL: i32 = core_metrics::PASTE_PANEL_SMALL_BUTTON_SIZE as i32;
+pub const BUTTON_IDLE_ALPHA: f64 = core_metrics::PASTE_PANEL_BUTTON_IDLE_ALPHA;
+pub const BUTTON_GLYPH_FRACTION: f64 = core_metrics::PASTE_PANEL_BUTTON_GLYPH_FRACTION;
+pub const BUTTON_DRAG_SLOP_PX: f64 = core_metrics::PASTE_PANEL_BUTTON_DRAG_THRESHOLD;
 pub const LINUX_HOVER_HOLD_MS: u64 = 800;
 
 /// Context menu window gap (`PastePanelMenuWindow.kt`).
@@ -51,42 +52,55 @@ pub const BRAND_GRADIENT_BOTTOM_RGB: (f64, f64, f64) = (
 );
 
 /// Pagination and timing constants (`PastePanelViewModel.kt`, `PastePanelContent.kt`).
-pub const PASTE_PANEL_PAGE_SIZE: u32 = 50;
-pub const PASTE_PANEL_LOAD_MORE_THRESHOLD: usize = 5;
-pub const REPEAT_PRESS_GUARD_MS: u64 = 500;
-pub const FULLSCREEN_POLL_INTERVAL_MS: u64 = 500;
-pub const SCROLLBAR_LINGER_MS: u64 = 1000;
+pub const PASTE_PANEL_PAGE_SIZE: u32 = core_metrics::PASTE_PANEL_PAGE_SIZE;
+pub const PASTE_PANEL_LOAD_MORE_THRESHOLD: usize =
+    core_metrics::PASTE_PANEL_LOAD_MORE_THRESHOLD as usize;
+pub const REPEAT_PRESS_GUARD_MS: u64 = core_metrics::PASTE_PANEL_REPEAT_PRESS_GUARD_MS;
+pub const FULLSCREEN_POLL_INTERVAL_MS: u64 = core_metrics::PASTE_PANEL_FULLSCREEN_POLL_INTERVAL_MS;
+pub const SCROLLBAR_LINGER_MS: u64 = core_metrics::PASTE_PANEL_SCROLLBAR_LINGER_MS;
+
+fn to_layout_rect(bounds: WindowBounds) -> core_metrics::LayoutRect {
+    core_metrics::LayoutRect::new(
+        f64::from(bounds.x),
+        f64::from(bounds.y),
+        f64::from(bounds.width),
+        f64::from(bounds.height),
+    )
+}
+
+fn from_layout_rect(rect: core_metrics::LayoutRect) -> WindowBounds {
+    WindowBounds {
+        x: rect.x.round() as i32,
+        y: rect.y.round() as i32,
+        width: rect.width.round() as i32,
+        height: rect.height.round() as i32,
+    }
+}
 
 /// Maps [`PastePanelButtonSize`] to logical pixels (`48` or `36`).
 pub const fn button_size_px(size: PastePanelButtonSize) -> i32 {
-    match size {
-        PastePanelButtonSize::Normal => BUTTON_SIZE_NORMAL,
-        PastePanelButtonSize::Small => BUTTON_SIZE_SMALL,
-    }
+    core_metrics::paste_panel_button_size(size) as i32
 }
 
 /// Computes the initial button bounds docked to the right edge of `usable`, vertically centered
 /// (`DesktopAppSize.getPastePanelButtonWindowState`).
 pub fn default_button_bounds(usable: WindowBounds, size: i32) -> WindowBounds {
-    let x = usable.x + usable.width - size - EDGE_INSET;
-    let y = usable.y + (usable.height - size) / 2;
-    WindowBounds {
-        x: x.max(usable.x),
-        y: y.max(usable.y),
-        width: size,
-        height: size,
-    }
+    from_layout_rect(core_metrics::paste_panel_default_button_rect(
+        to_layout_rect(usable),
+        f64::from(size),
+        f64::from(EDGE_INSET),
+        true,
+    ))
 }
 
 /// Resizes the floating button while keeping its top-left corner anchored
 /// (`DesktopAppWindowManager.resizePastePanelButton`).
 pub fn resized_button_bounds(current: WindowBounds, new_size: i32) -> WindowBounds {
-    WindowBounds {
-        x: current.x,
-        y: current.y,
-        width: new_size,
-        height: new_size,
-    }
+    from_layout_rect(core_metrics::paste_panel_resized_button_rect(
+        to_layout_rect(current),
+        f64::from(new_size),
+        false,
+    ))
 }
 
 /// Computes the Quick Paste Panel bounds beside `button`, placing it to the left when it fits
@@ -94,27 +108,14 @@ pub fn resized_button_bounds(current: WindowBounds, new_size: i32) -> WindowBoun
 ///
 /// 1:1 port of Kotlin `pastePanelPositionBeside`.
 pub fn panel_bounds_beside(button: WindowBounds, usable: WindowBounds) -> WindowBounds {
-    let usable_right = usable.x + usable.width;
-    let usable_bottom = usable.y + usable.height;
-
-    let left_of_button = button.x - PANEL_GAP - PANEL_WIDTH;
-    let raw_x = if left_of_button >= usable.x {
-        left_of_button
-    } else {
-        button.x + button.width + PANEL_GAP
-    };
-    let max_x = usable.x.max(usable_right - PANEL_WIDTH);
-    let x = raw_x.clamp(usable.x, max_x);
-
-    let max_y = usable.y.max(usable_bottom - PANEL_HEIGHT);
-    let y = button.y.clamp(usable.y, max_y);
-
-    WindowBounds {
-        x,
-        y,
-        width: PANEL_WIDTH,
-        height: PANEL_HEIGHT,
-    }
+    from_layout_rect(core_metrics::paste_panel_rect_beside(
+        to_layout_rect(button),
+        to_layout_rect(usable),
+        f64::from(PANEL_WIDTH),
+        f64::from(PANEL_HEIGHT),
+        f64::from(PANEL_GAP),
+        false,
+    ))
 }
 
 /// Computes the Linux context menu window position beside `anchor`, placing it to the right
@@ -151,11 +152,9 @@ pub fn menu_position_beside(
 /// Returns `true` when the center of `bounds` falls inside any monitor in `displays`,
 /// matching Kotlin `DesktopAppSize.isOnAnyDisplay`.
 pub fn is_bounds_on_any_display(bounds: WindowBounds, displays: &[WindowBounds]) -> bool {
-    let cx = bounds.x + bounds.width / 2;
-    let cy = bounds.y + bounds.height / 2;
-    displays
-        .iter()
-        .any(|d| cx >= d.x && cx < d.x + d.width && cy >= d.y && cy < d.y + d.height)
+    let rects: Vec<core_metrics::LayoutRect> =
+        displays.iter().copied().map(to_layout_rect).collect();
+    core_metrics::is_rect_center_on_any_display(to_layout_rect(bounds), &rects)
 }
 
 /// A window overlapping the floating button's display, walked from front to back
@@ -170,15 +169,14 @@ pub struct StackedWindow {
 /// always-on-top overlays and transient popups while stopping at any ordinary window in front
 /// (`FullscreenStack.kt:isFullscreenOnTop`).
 pub fn is_fullscreen_on_top(windows: &[StackedWindow]) -> bool {
-    for w in windows {
-        if w.fullscreen {
-            return true;
-        }
-        if w.ordinary {
-            return false;
-        }
-    }
-    false
+    let entries: Vec<core_metrics::StackedWindowEntry> = windows
+        .iter()
+        .map(|w| core_metrics::StackedWindowEntry {
+            is_fullscreen: w.fullscreen,
+            is_ordinary: w.ordinary,
+        })
+        .collect();
+    core_metrics::is_fullscreen_window_on_top(&entries)
 }
 
 /// Formats the single-line row title in the Quick Paste Panel (`PastePanelContent.kt`).
@@ -186,35 +184,17 @@ pub fn format_paste_panel_row_title(
     card: &PasteCardViewModel,
     localized_type_name: &str,
 ) -> String {
-    if let Some(title) = card
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return collapse_whitespace(title);
-    }
-    if card.is_loading {
-        return localized_type_name.to_owned();
-    }
-    let collapsed = collapse_whitespace(&card.preview);
-    if collapsed.is_empty() {
-        localized_type_name.to_owned()
-    } else {
-        collapsed
-    }
+    core_metrics::format_paste_panel_row_title(
+        card.title.as_deref(),
+        &card.preview,
+        card.is_loading,
+        localized_type_name,
+    )
 }
 
 /// Collapses runs of ASCII/Unicode whitespace into single spaces and trims both ends.
 pub fn collapse_whitespace(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for part in input.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(part);
-    }
-    out
+    core_metrics::collapse_whitespace(input)
 }
 
 /// Ordered items in the floating button's right-click context menu (`PastePanelButtonWindow.kt`).

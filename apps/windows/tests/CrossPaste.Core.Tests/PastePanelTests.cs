@@ -58,6 +58,7 @@ public sealed class PastePanelTests
             IsLoading: isLoading);
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void ButtonSize_NormalAndSmallMatchKotlinSpec()
     {
         Assert.Equal(48.0, PastePanelMetrics.ButtonSizeDip(PastePanelButtonSize.Normal));
@@ -67,6 +68,7 @@ public sealed class PastePanelTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void DefaultButtonPixelRect_DocksRightEdgeVerticallyCentered()
     {
         var workArea = new PixelRect(0, 0, 1920, 1040);
@@ -81,6 +83,7 @@ public sealed class PastePanelTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void ResizedButtonPixelRect_PreservesTopLeftCorner()
     {
         var current = new PixelRect(1800, 400, 48, 48);
@@ -89,6 +92,7 @@ public sealed class PastePanelTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void PanelPixelRectBeside_PlacesLeftWhenRoomOtherwiseRightAndClamps()
     {
         var workArea = new PixelRect(0, 0, 1920, 1040);
@@ -129,6 +133,7 @@ public sealed class PastePanelTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void FullscreenStackAndMonitorFill_MatchesKotlinWindowsProbe()
     {
         var monitor = new PixelRect(0, 0, 1920, 1080);
@@ -160,6 +165,7 @@ public sealed class PastePanelTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
     public void RowFormatter_PrefersUserTitleCollapsesWhitespaceAndHandlesLoading()
     {
         Assert.Equal(

@@ -31,32 +31,45 @@ public enum PastePanelMetrics {
     public static let fullscreenPollIntervalNanoseconds: UInt64 = 500_000_000 // 500 ms
     public static let scrollbarLingerNanoseconds: UInt64 = 1_000_000_000 // 1000 ms
 
+    private static func toUiRect(_ rect: NSRect) -> UiLayoutRect {
+        UiLayoutRect(
+            x: Double(rect.minX),
+            y: Double(rect.minY),
+            width: Double(rect.width),
+            height: Double(rect.height)
+        )
+    }
+
+    private static func fromUiRect(_ rect: UiLayoutRect) -> NSRect {
+        NSRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
+    }
+
     public static func buttonSize(for setting: PastePanelButtonSize) -> CGFloat {
-        switch setting {
-        case .small:
-            return smallButtonSize
-        case .normal:
-            return normalButtonSize
-        }
+        CGFloat(CrossPasteFFI.pastePanelButtonSize(setting: setting))
     }
 
     /// Initial button frame docked to the right edge of `usableFrame`, vertically centered,
     /// matching Kotlin `DesktopAppSize.getPastePanelButtonWindowState`.
     public static func defaultButtonFrame(in usableFrame: NSRect, size: CGFloat) -> NSRect {
-        let x = usableFrame.maxX - size - edgeInset
-        let y = usableFrame.minY + (usableFrame.height - size) / 2.0
-        return NSRect(x: floor(x), y: floor(y), width: size, height: size)
+        fromUiRect(
+            CrossPasteFFI.pastePanelDefaultButtonRect(
+                usable: toUiRect(usableFrame),
+                buttonSize: Double(size),
+                edgeInset: Double(edgeInset),
+                clampToUsable: false
+            )
+        )
     }
 
     /// Resizes the button while keeping its top-left corner anchored in AppKit coordinates
     /// (matching Kotlin `DesktopAppWindowManager.resizePastePanelButton`).
     public static func resizedButtonFrame(from currentFrame: NSRect, newSize: CGFloat) -> NSRect {
-        let topY = currentFrame.maxY
-        return NSRect(
-            x: currentFrame.minX,
-            y: topY - newSize,
-            width: newSize,
-            height: newSize
+        fromUiRect(
+            CrossPasteFFI.pastePanelResizedButtonRect(
+                current: toUiRect(currentFrame),
+                newSize: Double(newSize),
+                yAxisUp: true
+            )
         )
     }
 
@@ -71,26 +84,25 @@ public enum PastePanelMetrics {
         panelSize: NSSize = PastePanelMetrics.panelSize,
         gap: CGFloat = PastePanelMetrics.panelGap
     ) -> NSRect {
-        let leftOfButton = buttonFrame.minX - gap - panelSize.width
-        let rawX = leftOfButton >= usableFrame.minX
-            ? leftOfButton
-            : buttonFrame.maxX + gap
-        let maxX = max(usableFrame.minX, usableFrame.maxX - panelSize.width)
-        let x = min(max(rawX, usableFrame.minX), maxX)
-
-        // Top-aligned with the button: panel.maxY == button.maxY => panel.minY == button.maxY - panel.height.
-        let rawY = buttonFrame.maxY - panelSize.height
-        let maxY = max(usableFrame.minY, usableFrame.maxY - panelSize.height)
-        let y = min(max(rawY, usableFrame.minY), maxY)
-
-        return NSRect(origin: NSPoint(x: x, y: y), size: panelSize)
+        fromUiRect(
+            CrossPasteFFI.pastePanelRectBeside(
+                button: toUiRect(buttonFrame),
+                usable: toUiRect(usableFrame),
+                panelWidth: Double(panelSize.width),
+                panelHeight: Double(panelSize.height),
+                gap: Double(gap),
+                yAxisUp: true
+            )
+        )
     }
 
     /// Returns `true` when the center of `frame` lies inside any display frame, matching Kotlin
     /// `DesktopAppSize.isOnAnyDisplay`.
     public static func isFrameOnAnyDisplay(_ frame: NSRect, displayFrames: [NSRect]) -> Bool {
-        let center = NSPoint(x: frame.midX, y: frame.midY)
-        return displayFrames.contains { $0.contains(center) }
+        CrossPasteFFI.isRectCenterOnAnyDisplay(
+            rect: toUiRect(frame),
+            displays: displayFrames.map(toUiRect)
+        )
     }
 
     /// Finds the screen frame whose bounds contain `frame`'s center, if any.
@@ -181,21 +193,16 @@ public enum PastePanelRowFormatter {
         for card: PasteCardViewModel,
         localizedTypeName: String
     ) -> String {
-        if let userEditName = card.title?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !userEditName.isEmpty
-        {
-            return userEditName
-        }
-        if card.isLoading {
-            return localizedTypeName
-        }
-        let collapsed = collapseWhitespace(card.preview)
-        return collapsed.isEmpty ? localizedTypeName : collapsed
+        CrossPasteFFI.formatPastePanelRowTitle(
+            title: card.title,
+            preview: card.preview,
+            isLoading: card.isLoading,
+            localizedTypeName: localizedTypeName
+        )
     }
 
     public static func collapseWhitespace(_ text: String) -> String {
-        let parts = text.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
-        return parts.joined(separator: " ")
+        CrossPasteFFI.collapseWhitespace(input: text)
     }
 }
 
@@ -291,30 +298,18 @@ public enum CrossPasteWebURLBuilder {
     /// Simplified Chinese (`zh`) maps to `/`, Japanese (`ja`) to `/ja/`, Spanish (`es`) to `/es/`,
     /// and all other locales fall back to `/en/`.
     public static func webURL(localeCode: String, path: String = "") -> URL? {
-        let normalized = localeCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let localePath: String
-        switch normalized {
-        case "zh":
-            localePath = "/"
-        case "ja":
-            localePath = "/ja/"
-        case "es":
-            localePath = "/es/"
-        default:
-            localePath = "/en/"
-        }
-        return URL(string: "\(homeURL)\(localePath)\(path)")
+        URL(string: CrossPasteFFI.crosspasteWebUrl(localeCode: localeCode, path: path))
     }
 
     public static func faqURL(localeCode: String) -> URL? {
-        webURL(localeCode: localeCode, path: "FAQ")
+        URL(string: CrossPasteFFI.crosspasteFaqUrl(localeCode: localeCode))
     }
 
     public static func downloadURL(localeCode: String) -> URL? {
-        webURL(localeCode: localeCode, path: "download")
+        URL(string: CrossPasteFFI.crosspasteDownloadUrl(localeCode: localeCode))
     }
 
     public static func tutorialURL(localeCode: String) -> URL? {
-        webURL(localeCode: localeCode, path: "tutorial/pasteboard")
+        URL(string: CrossPasteFFI.crosspasteTutorialUrl(localeCode: localeCode))
     }
 }

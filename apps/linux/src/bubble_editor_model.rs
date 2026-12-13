@@ -2,29 +2,31 @@
 //! Bubble Editor (`BubbleWindow.kt`, `PasteTextEditContentView.kt`, `PasteHtmlEditContentView.kt`,
 //! `TextEditHistory.kt`).
 
+use crosspaste_ui_core::layout_metrics as core_metrics;
+
 use crate::color::ArgbColor;
 use crate::layout_metrics::WindowBounds;
 
 /// Exact window title matching Kotlin `DesktopAppWindowManager.bubbleWindowTitle`.
-pub const BUBBLE_WINDOW_TITLE: &str = "CrossPaste Editor";
+pub const BUBBLE_WINDOW_TITLE: &str = core_metrics::BUBBLE_WINDOW_TITLE;
 
 /// Bubble body dimensions (`DesktopAppSize.kt`: `480 × 360 dp`).
-pub const BUBBLE_BODY_WIDTH: i32 = 480;
-pub const BUBBLE_BODY_HEIGHT: i32 = 360;
+pub const BUBBLE_BODY_WIDTH: i32 = core_metrics::BUBBLE_BODY_WIDTH as i32;
+pub const BUBBLE_BODY_HEIGHT: i32 = core_metrics::BUBBLE_BODY_HEIGHT as i32;
 
 /// Corner radius (`12 dp`) and bottom triangular tail (`24 × 12 dp`).
-pub const BUBBLE_CORNER_RADIUS: f64 = 12.0;
-pub const BUBBLE_TAIL_WIDTH: f64 = 24.0;
-pub const BUBBLE_TAIL_HEIGHT: i32 = 12;
+pub const BUBBLE_CORNER_RADIUS: f64 = core_metrics::BUBBLE_CORNER_RADIUS;
+pub const BUBBLE_TAIL_WIDTH: f64 = core_metrics::BUBBLE_TAIL_WIDTH;
+pub const BUBBLE_TAIL_HEIGHT: i32 = core_metrics::BUBBLE_TAIL_HEIGHT as i32;
 
 /// Total bubble window height including the bottom tail (`360 + 12 = 372 px`).
-pub const BUBBLE_WINDOW_HEIGHT: i32 = BUBBLE_BODY_HEIGHT + BUBBLE_TAIL_HEIGHT;
+pub const BUBBLE_WINDOW_HEIGHT: i32 = core_metrics::BUBBLE_WINDOW_HEIGHT as i32;
 
 /// Gap above the Search Window cards (`4 dp`, matching `BubbleWindow.kt`).
-pub const BUBBLE_GAP: i32 = 4;
+pub const BUBBLE_GAP: i32 = core_metrics::BUBBLE_GAP_ABOVE_CARDS as i32;
 
 /// Half-cycle duration of the attention outline flash (`90 ms`, repeated twice).
-pub const ATTENTION_FLASH_MS: u64 = 90;
+pub const ATTENTION_FLASH_MS: u64 = core_metrics::BUBBLE_ATTENTION_FLASH_MS;
 
 /// Rich-text undo snapshot debounce (`300 ms`, matching `PasteHtmlEditContentView.kt`).
 pub const HTML_UNDO_DEBOUNCE_MS: u64 = 300;
@@ -33,7 +35,7 @@ pub const HTML_UNDO_DEBOUNCE_MS: u64 = 300;
 pub const SCROLL_OUT_HIDE_DELAY_MS: u64 = 100;
 
 /// Maximum undo/redo snapshots retained (`MAX_HISTORY_SIZE = 50`).
-pub const MAX_EDIT_HISTORY_SIZE: usize = 50;
+pub const MAX_EDIT_HISTORY_SIZE: usize = core_metrics::BUBBLE_MAX_EDIT_HISTORY_SIZE;
 
 /// Computes the bubble window's X coordinate in screen coordinates, matching Kotlin
 /// `bubblePositionX(searchX, searchWidth, bubbleWidth, itemCenterX)`.
@@ -43,10 +45,13 @@ pub fn bubble_position_x(
     bubble_width: i32,
     item_center_x: Option<i32>,
 ) -> i32 {
-    let center = item_center_x.unwrap_or(search_width / 2);
-    let ideal_x = search_x + center - bubble_width / 2;
-    let max_x = search_x.max(search_x + search_width - bubble_width);
-    ideal_x.clamp(search_x, max_x)
+    core_metrics::bubble_position_x(
+        f64::from(search_x),
+        f64::from(search_width),
+        f64::from(bubble_width),
+        item_center_x.map(f64::from),
+    )
+    .round() as i32
 }
 
 /// Computes the normalized tail center fraction (`0.1..=0.9`, default `0.5`) so the tail continues
@@ -57,14 +62,12 @@ pub fn bubble_tail_center_fraction(
     bubble_x: i32,
     bubble_width: i32,
 ) -> f64 {
-    let Some(center_x) = item_center_x else {
-        return 0.5;
-    };
-    if bubble_width <= 0 {
-        return 0.5;
-    }
-    let item_screen_x = search_x + center_x;
-    ((f64::from(item_screen_x - bubble_x)) / f64::from(bubble_width)).clamp(0.1, 0.9)
+    core_metrics::bubble_tail_center_fraction(
+        f64::from(search_x),
+        f64::from(bubble_x),
+        f64::from(bubble_width),
+        item_center_x.map(f64::from),
+    )
 }
 
 /// Computes the exact pixel center X of the bubble tail inside `[0, width]`, clamped so the tail
@@ -75,10 +78,12 @@ pub fn bubble_tail_clamped_center_x(
     tail_width: f64,
     tail_center_fraction: f64,
 ) -> f64 {
-    let half_tail = tail_width / 2.0;
-    let min_cx = corner_radius + half_tail;
-    let max_cx = (width - corner_radius - half_tail).max(min_cx);
-    (width * tail_center_fraction).clamp(min_cx, max_cx)
+    core_metrics::bubble_tail_clamped_center_x(
+        width,
+        corner_radius,
+        tail_width,
+        tail_center_fraction,
+    )
 }
 
 /// Computes the bubble window bounds above `search_bounds` and the corresponding tail fraction,
@@ -92,27 +97,33 @@ pub fn bubble_window_bounds(
     item_center_x: Option<i32>,
     usable_top: Option<i32>,
 ) -> (WindowBounds, f64) {
-    let x = bubble_position_x(
-        search_bounds.x,
-        search_bounds.width,
-        BUBBLE_BODY_WIDTH,
-        item_center_x,
+    let placed = core_metrics::bubble_placement_y_down(
+        core_metrics::LayoutRect::new(
+            f64::from(search_bounds.x),
+            f64::from(search_bounds.y),
+            f64::from(search_bounds.width),
+            f64::from(search_bounds.height),
+        ),
+        f64::from(BUBBLE_BODY_WIDTH),
+        f64::from(BUBBLE_WINDOW_HEIGHT),
+        f64::from(top_bar_height),
+        f64::from(BUBBLE_GAP),
+        item_center_x.map(f64::from),
+        None,
     );
-    let tail_fraction =
-        bubble_tail_center_fraction(search_bounds.x, item_center_x, x, BUBBLE_BODY_WIDTH);
-    let raw_y = search_bounds.y - BUBBLE_WINDOW_HEIGHT - BUBBLE_GAP + top_bar_height;
+    let raw_y = placed.rect.y.round() as i32;
     let y = match usable_top {
         Some(min_y) => raw_y.max(min_y),
         None => raw_y,
     };
     (
         WindowBounds {
-            x,
+            x: placed.rect.x.round() as i32,
             y,
             width: BUBBLE_BODY_WIDTH,
             height: BUBBLE_WINDOW_HEIGHT,
         },
-        tail_fraction,
+        placed.tail_center_fraction,
     )
 }
 
@@ -168,20 +179,19 @@ pub fn resolve_html_editor_colors(
     scheme_on_bg: ArgbColor,
     is_theme_dark: bool,
 ) -> (ArgbColor, ArgbColor) {
-    let raw_bg = html_bg_argb
-        .map(ArgbColor::from_argb_i32)
-        .filter(|c| c.a > 0);
-    let effective_bg = match raw_bg {
-        Some(bg) if bg.a == 0xFF => bg,
-        Some(bg) => bg.composite_over(scheme_bg),
-        None => scheme_bg,
-    };
-    let text_color = if effective_bg.is_dark() == is_theme_dark {
-        scheme_on_bg
-    } else {
-        scheme_bg
-    };
-    (effective_bg, text_color)
+    let resolved = core_metrics::resolve_html_editor_colors(
+        html_bg_argb,
+        scheme_bg.to_u32(),
+        scheme_bg.to_u32(),
+        scheme_on_bg.to_u32(),
+        is_theme_dark,
+        true,
+        true,
+    );
+    (
+        ArgbColor::from_u32(resolved.background_argb),
+        ArgbColor::from_u32(resolved.default_text_argb),
+    )
 }
 
 /// Bounded undo/redo history stack (`MAX_EDIT_HISTORY_SIZE = 50`), matching Kotlin

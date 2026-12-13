@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crosspaste_ui_core::layout_metrics as core_metrics;
 use crosspaste_ui_core::{
     ChangelogEntry, CliSymlinkState, ExportRequest, ImportResult, NotificationCenterSnapshot,
     NotificationMessageType, PairedDeviceViewModel, PairingRole, PairingSessionState,
@@ -20,25 +21,21 @@ use crate::layout_metrics::MonitorGeometry;
 pub struct MainWindowMetrics;
 
 impl MainWindowMetrics {
-    pub const DEFAULT_WIDTH: i32 = 600;
-    pub const DEFAULT_HEIGHT: i32 = 700;
-    pub const SIDEBAR_WIDTH: i32 = 160;
-    pub const DIVIDER_WIDTH: i32 = 1;
-    pub const CONTENT_WIDTH: i32 = Self::DEFAULT_WIDTH - Self::SIDEBAR_WIDTH - Self::DIVIDER_WIDTH;
-    pub const WINDOW_DECORATION_HEIGHT: i32 = 64;
-    pub const CLAMP_MARGIN: i32 = 32;
-    pub const MIN_USABLE_HEIGHT_FOR_CLAMP: i32 = 200;
+    pub const DEFAULT_WIDTH: i32 = core_metrics::MAIN_WINDOW_DEFAULT_WIDTH as i32;
+    pub const DEFAULT_HEIGHT: i32 = core_metrics::MAIN_WINDOW_DEFAULT_HEIGHT as i32;
+    pub const SIDEBAR_WIDTH: i32 = core_metrics::MAIN_WINDOW_SIDEBAR_WIDTH as i32;
+    pub const DIVIDER_WIDTH: i32 = core_metrics::MAIN_WINDOW_DIVIDER_WIDTH as i32;
+    pub const CONTENT_WIDTH: i32 = core_metrics::MAIN_WINDOW_CONTENT_WIDTH as i32;
+    pub const WINDOW_DECORATION_HEIGHT: i32 = core_metrics::MAIN_WINDOW_DECORATION_HEIGHT as i32;
+    pub const CLAMP_MARGIN: i32 = core_metrics::MAIN_WINDOW_CLAMP_MARGIN as i32;
+    pub const MIN_USABLE_HEIGHT_FOR_CLAMP: i32 =
+        core_metrics::MAIN_WINDOW_MIN_USABLE_HEIGHT_FOR_CLAMP as i32;
 
     /// Clamps window height to `min(700, usable_height - 32)` when `usable_height >= 200`.
     /// Width stays fixed at `600` (the two-column layout does not reflow).
     pub fn clamped_logical_size(usable_height: i32) -> (i32, i32) {
-        let height = if usable_height >= Self::MIN_USABLE_HEIGHT_FOR_CLAMP {
-            (usable_height - Self::CLAMP_MARGIN)
-                .clamp(Self::MIN_USABLE_HEIGHT_FOR_CLAMP, Self::DEFAULT_HEIGHT)
-        } else {
-            Self::DEFAULT_HEIGHT
-        };
-        (Self::DEFAULT_WIDTH, height)
+        let size = core_metrics::main_window_clamped_logical_size(f64::from(usable_height));
+        (size.width.round() as i32, size.height.round() as i32)
     }
 }
 
@@ -234,7 +231,7 @@ impl MainWindowRouter {
 pub struct CrossPasteWebUrl;
 
 impl CrossPasteWebUrl {
-    pub const HOME_URL: &'static str = "https://crosspaste.com";
+    pub const HOME_URL: &'static str = core_metrics::CROSSPASTE_HOME_URL;
     pub const GITHUB_URL: &'static str = "https://github.com/CrossPaste";
     pub const TWITTER_URL: &'static str = "https://x.com/CrossPaste";
     pub const ISSUE_TRACKER_URL: &'static str =
@@ -243,27 +240,19 @@ impl CrossPasteWebUrl {
 
     /// Maps `zh` -> `/`, `ja` -> `/ja/`, `es` -> `/es/`, and all other locales to `/en/`.
     pub fn web_url(locale_code: &str, path: &str) -> String {
-        let normalized = locale_code.trim().to_ascii_lowercase();
-        let locale_prefix = match normalized.as_str() {
-            "zh" => "/",
-            "ja" => "/ja/",
-            "es" => "/es/",
-            _ => "/en/",
-        };
-        let trimmed = path.trim_start_matches('/');
-        format!("{}{locale_prefix}{trimmed}", Self::HOME_URL)
+        core_metrics::crosspaste_web_url(locale_code, path)
     }
 
     pub fn tutorial_url(locale_code: &str) -> String {
-        Self::web_url(locale_code, "tutorial/pasteboard")
+        core_metrics::crosspaste_tutorial_url(locale_code)
     }
 
     pub fn faq_url(locale_code: &str) -> String {
-        Self::web_url(locale_code, "FAQ")
+        core_metrics::crosspaste_faq_url(locale_code)
     }
 
     pub fn download_url(locale_code: &str) -> String {
-        Self::web_url(locale_code, "download")
+        core_metrics::crosspaste_download_url(locale_code)
     }
 
     pub fn support_mailto_url() -> String {

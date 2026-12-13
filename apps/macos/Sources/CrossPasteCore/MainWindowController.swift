@@ -17,38 +17,41 @@ public enum MainWindowMetrics {
     /// Clamps window height to `min(700, usableHeight - 32)` when `usableHeight >= 200`.
     /// Width stays fixed at `600` (the two-column layout does not reflow).
     public static func clampedSize(forUsableScreenHeight usableHeight: CGFloat) -> NSSize {
-        let height: CGFloat
-        if usableHeight >= minUsableHeightForClamp {
-            height = min(defaultHeight, max(minUsableHeightForClamp, usableHeight - clampMargin))
-        } else {
-            height = defaultHeight
-        }
-        return NSSize(width: defaultWidth, height: height)
+        let size = CrossPasteFFI.mainWindowClampedLogicalSize(usableHeight: Double(usableHeight))
+        return NSSize(width: size.width, height: size.height)
     }
 
     /// Computes a centered frame on `usableFrame` with the clamped `600 × H` dimensions.
     public static func centeredFrame(in usableFrame: NSRect) -> NSRect {
-        let size = clampedSize(forUsableScreenHeight: usableFrame.height)
-        let origin = NSPoint(
-            x: floor(usableFrame.minX + (usableFrame.width - size.width) / 2.0),
-            y: floor(usableFrame.minY + (usableFrame.height - size.height) / 2.0)
+        let rect = CrossPasteFFI.mainWindowCenteredRect(
+            usable: UiLayoutRect(
+                x: Double(usableFrame.minX),
+                y: Double(usableFrame.minY),
+                width: Double(usableFrame.width),
+                height: Double(usableFrame.height)
+            )
         )
-        return NSRect(origin: origin, size: size)
+        return NSRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
     }
 
     /// Re-clamps height on re-show while preserving the user's last dragged top-left origin.
     public static func reclampedFrame(preservingTopLeftOf previousFrame: NSRect, in usableFrame: NSRect) -> NSRect {
-        let size = clampedSize(forUsableScreenHeight: usableFrame.height)
-        var x = previousFrame.origin.x
-        let previousTop = previousFrame.maxY
-        var y = previousTop - size.height
-
-        if x < usableFrame.minX { x = usableFrame.minX }
-        if x + size.width > usableFrame.maxX { x = usableFrame.maxX - size.width }
-        if y < usableFrame.minY { y = usableFrame.minY }
-        if y + size.height > usableFrame.maxY { y = usableFrame.maxY - size.height }
-
-        return NSRect(origin: NSPoint(x: floor(x), y: floor(y)), size: size)
+        let rect = CrossPasteFFI.mainWindowReclampedRect(
+            previous: UiLayoutRect(
+                x: Double(previousFrame.minX),
+                y: Double(previousFrame.minY),
+                width: Double(previousFrame.width),
+                height: Double(previousFrame.height)
+            ),
+            usable: UiLayoutRect(
+                x: Double(usableFrame.minX),
+                y: Double(usableFrame.minY),
+                width: Double(usableFrame.width),
+                height: Double(usableFrame.height)
+            ),
+            yAxisUp: true
+        )
+        return NSRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
     }
 
     /// Matches Kotlin `MacAppWindowManager`: Dock icon is visible iff the main window is open and

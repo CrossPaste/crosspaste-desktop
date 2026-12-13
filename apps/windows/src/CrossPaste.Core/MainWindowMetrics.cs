@@ -1,3 +1,5 @@
+using CrossPaste.FFI;
+
 namespace CrossPaste.Core;
 
 public readonly record struct LogicalSize(double Width, double Height);
@@ -26,10 +28,8 @@ public static class MainWindowMetrics
     /// </summary>
     public static LogicalSize ClampedLogicalSize(double usableHeight)
     {
-        var height = usableHeight >= MinUsableHeightForClamp
-            ? Math.Min(DefaultHeight, Math.Max(MinUsableHeightForClamp, usableHeight - ClampMargin))
-            : DefaultHeight;
-        return new LogicalSize(DefaultWidth, height);
+        var size = CrosspasteFfiMethods.MainWindowClampedLogicalSize(usableHeight);
+        return new LogicalSize(size.Width, size.Height);
     }
 
     /// <summary>

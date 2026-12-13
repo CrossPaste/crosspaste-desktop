@@ -41,20 +41,21 @@ public struct SearchWindowMetrics: Equatable, Sendable {
     public let cardTitleEditorHeight: CGFloat
 
     public static func clampHeight(_ height: CGFloat) -> CGFloat {
-        min(max(height, Self.minHeight), Self.maxHeight)
+        CGFloat(CrossPasteFFI.clampSearchWindowHeight(height: Double(height)))
     }
 
     public init(searchWindowHeight: CGFloat = SearchWindowMetrics.defaultHeight) {
-        let clamped = Self.clampHeight(searchWindowHeight)
-        self.windowHeight = clamped
-        self.cardSize = clamped - Self.topBarHeight - Self.padding
-        self.cardTitleHeight = self.cardSize * Self.sideTitleHeightRatio
-        self.cardContentHeight = self.cardSize - self.cardTitleHeight
-        let titleScale = self.cardTitleHeight / Self.defaultCardTitleHeight
-        self.cardTitleFontSize = Self.defaultCardTitleFontSize * titleScale
-        self.cardTimeFontSize = Self.defaultCardTimeFontSize * titleScale
-        self.cardTitleSpacing = Self.defaultCardTitleSpacing * titleScale
-        self.cardTitleEditorHeight = (self.cardTitleFontSize * 1.4).rounded(.up)
+        let m = CrossPasteFFI.computeSearchWindowMetrics(
+            searchWindowHeight: Double(searchWindowHeight)
+        )
+        self.windowHeight = CGFloat(m.windowHeight)
+        self.cardSize = CGFloat(m.cardSize)
+        self.cardTitleHeight = CGFloat(m.cardTitleHeight)
+        self.cardContentHeight = CGFloat(m.cardContentHeight)
+        self.cardTitleFontSize = CGFloat(m.cardTitleFontSize)
+        self.cardTimeFontSize = CGFloat(m.cardTimeFontSize)
+        self.cardTitleSpacing = CGFloat(m.cardTitleSpacing)
+        self.cardTitleEditorHeight = CGFloat(m.cardTitleEditorHeight)
     }
 
     /// Computes the bottom-docked, full-width frame on the active screen in AppKit coordinates
@@ -122,16 +123,7 @@ public struct SearchWindowMetrics: Equatable, Sendable {
     }
 
     public static func defaultTypeTitle(for kind: PasteKind) -> String {
-        switch kind {
-        case .text: return "Text"
-        case .html: return "HTML"
-        case .url: return "URL"
-        case .rtf: return "RTF"
-        case .image: return "Image"
-        case .file: return "Files"
-        case .color: return "Color"
-        case .unknown: return "Item"
-        }
+        CrossPasteFFI.defaultPasteKindTitle(kind: kind)
     }
 
     public static func symbolName(for kind: PasteKind?) -> String {
@@ -180,19 +172,8 @@ public struct SearchWindowMetrics: Equatable, Sendable {
     /// narrow displays shrink the search field first so the left quick-paste hints and right tag
     /// bar (including existing tags and the `+` button) never collapse to zero width.
     public static func topBarColumnWidths(forWindowWidth totalWidth: CGFloat) -> (sideWidth: CGFloat, searchWidth: CGFloat) {
-        let width = max(0, totalWidth)
-        let searchWidth: CGFloat
-        if width >= 1800 {
-            searchWidth = min(800, width - 1200)
-        } else if width >= 1200 {
-            searchWidth = 600
-        } else {
-            let targetSide = max(160, min(300, width * 0.275))
-            searchWidth = max(240, min(600, width - targetSide * 2))
-        }
-        let clampedSearch = min(width, searchWidth)
-        let sideWidth = max(0, (width - clampedSearch) / 2.0)
-        return (sideWidth, clampedSearch)
+        let cols = CrossPasteFFI.searchWindowTopBarColumnWidths(totalWidth: Double(totalWidth))
+        return (CGFloat(cols.sideWidth), CGFloat(cols.searchWidth))
     }
 
     /// Default name prefilled for an inline new tag chip, matching Kotlin `copywriter.getText("unnamed")`.
@@ -212,10 +193,7 @@ public struct SearchWindowMetrics: Equatable, Sendable {
 
     /// Computes the next default tag color from `maxSortOrder`, matching Kotlin `PasteTag.createDefaultPasteTag`.
     public static func defaultTagColor(forNextSortOrder maxSortOrder: Int64) -> Int64 {
-        let nextOrder = maxSortOrder + 1
-        let count = Int64(defaultTagColors.count)
-        let index = Int(((nextOrder % count) + count) % count)
-        return defaultTagColors[index]
+        CrossPasteFFI.defaultTagColorForNextSortOrder(maxSortOrder: maxSortOrder)
     }
 }
 
@@ -280,28 +258,18 @@ public struct TagChipPalette: Equatable, Sendable {
         isDark: Bool,
         surfaceArgb: UInt32
     ) -> TagChipPalette {
-        let accentBits = UInt32(bitPattern: Int32(truncatingIfNeeded: tagColor))
-        let contentBits = isDark
-            ? lerpArgb(accentBits, 0xFFFF_FFFF, fraction: 0.35)
-            : lerpArgb(accentBits, 0xFF00_0000, fraction: 0.50)
-        let containerBits = compositeOver(
-            foregroundArgb: withAlpha(accentBits, alpha: isDark ? 0.22 : 0.16),
-            backgroundArgb: surfaceArgb
+        let resolved = CrossPasteFFI.resolveTagChipPalette(
+            tagColor: tagColor,
+            isDark: isDark,
+            surfaceArgb: surfaceArgb
         )
-        let selectedContainerBits = compositeOver(
-            foregroundArgb: withAlpha(accentBits, alpha: isDark ? 0.36 : 0.28),
-            backgroundArgb: surfaceArgb
-        )
-        let restBorderBits = withAlpha(accentBits, alpha: isDark ? 0.45 : 0.40)
-        let closeIconBits = withAlpha(contentBits, alpha: 0.75)
-
         return TagChipPalette(
-            accentArgb: accentBits,
-            contentArgb: contentBits,
-            containerArgb: containerBits,
-            selectedContainerArgb: selectedContainerBits,
-            restBorderArgb: restBorderBits,
-            closeIconArgb: closeIconBits
+            accentArgb: resolved.accentArgb,
+            contentArgb: resolved.contentArgb,
+            containerArgb: resolved.containerArgb,
+            selectedContainerArgb: resolved.selectedContainerArgb,
+            restBorderArgb: resolved.restBorderArgb,
+            closeIconArgb: resolved.closeIconArgb
         )
     }
 
