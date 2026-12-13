@@ -4,10 +4,7 @@ import Foundation
 
 private struct TailRefreshRequest: Sendable {
     let firstPageItems: [PasteCardViewModel]
-    let initialCursor: HistoryCursor
-    let targetExtraCount: Int
-    let generation: UInt64
-    let revision: UInt64
+    let spec: HistoryTailRefreshSpec
     let searchText: String
     let kindFilter: [PasteKind]
     let tagId: Int64?
@@ -79,18 +76,19 @@ private final class TailRefreshExecutor: @unchecked Sendable {
             if work.token.isCancelled { continue }
 
             var collected: [PasteCardViewModel] = []
-            var cursor: HistoryCursor? = work.request.initialCursor
+            var cursor: HistoryCursor? = work.request.spec.initialCursor
             var more = true
             var succeeded = true
+            let targetExtraCount = Int(work.request.spec.targetExtraCount)
 
-            while collected.count < work.request.targetExtraCount, let currentCursor = cursor {
+            while collected.count < targetExtraCount, let currentCursor = cursor {
                 if work.token.isCancelled {
                     break
                 }
-                let remaining = work.request.targetExtraCount - collected.count
+                let remaining = targetExtraCount - collected.count
                 let limit = min(work.pageLimit, UInt32(remaining))
                 let query = HistoryQuery(
-                    generation: work.request.generation,
+                    generation: work.request.spec.generation,
                     searchText: work.request.searchText,
                     kindFilter: work.request.kindFilter,
                     localOnly: nil,
@@ -263,6 +261,7 @@ public final class HistoryStore: ObservableObject {
     }
 
     private let pageSize: UInt32
+    private let windowReducer: HistoryWindowReducer
     /// Dedicated fast control queue for `subscribeHistory` and `setQuery` so search/reopen never
     /// blocks behind multi-page tail refreshes, detail reads, or tag/paste mutations.
     private let controlQueue = DispatchQueue(label: "com.crosspaste.macos.history-control", qos: .userInitiated)
@@ -291,11 +290,7 @@ public final class HistoryStore: ObservableObject {
     private var syncProgressListenerBridge: SyncProgressListenerBridge?
     private var lastAppliedSyncProgressRevision: UInt64 = 0
     private var subscriptionEpoch: UInt64 = 0
-    private var extraPagesItems: [PasteCardViewModel] = []
-    private var nextCursor: HistoryCursor?
-    private var isRefreshingTail: Bool = false
-    private var pendingLoadMore: Bool = false
-    private var tailRefreshRetryRequest: TailRefreshRequest?
+    private var tailRefreshRetryContext: TailRefreshRequest?
     private var relativeTimeTimer: Timer?
     private var connectedDevicesTimer: Timer?
     private var pendingCutTimer: Timer?
@@ -316,6 +311,7 @@ public final class HistoryStore: ObservableObject {
     ) {
         self.localeStore = localeStore ?? LocaleStore()
         self.pageSize = pageSize
+        self.windowReducer = HistoryWindowReducer(pageSize: pageSize)
         self.clipboardWriteQueue = clipboardWriteQueue
     }
 
@@ -374,12 +370,7 @@ public final class HistoryStore: ObservableObject {
         isSubscribed = true
         showTop9Badges = false
         bannerMessage = nil
-        extraPagesItems = []
-        nextCursor = nil
-        isLoadingMore = false
-        isRefreshingTail = false
-        pendingLoadMore = false
-        tailRefreshRetryRequest = nil
+        tailRefreshRetryContext = nil
         lastAppliedTagVersion = 0
         lastAppliedSyncProgressRevision = 0
         syncProgressByPasteId = [:]
@@ -388,10 +379,10 @@ public final class HistoryStore: ObservableObject {
         refreshTags()
         refreshConnectedDevices()
 
-        currentGeneration &+= 1
+        let subState = windowReducer.beginSubscription()
+        syncReducerState(subState)
         let generation = currentGeneration
         let epoch = subscriptionEpoch
-        lastAppliedRevision = 0
         let initialQuery = makeQuery(generation: generation, after: nil)
 
         let bridge = HistoryListenerBridge { [weak self] snapshot in
@@ -467,10 +458,8 @@ public final class HistoryStore: ObservableObject {
         editingTagId = nil
         closeColorPicker()
         closeDetail()
-        isLoadingMore = false
-        isRefreshingTail = false
-        pendingLoadMore = false
-        tailRefreshRetryRequest = nil
+        tailRefreshRetryContext = nil
+        syncReducerState(windowReducer.deactivate())
         lastAppliedTagVersion = 0
         lastAppliedSyncProgressRevision = 0
         syncProgressByPasteId = [:]
@@ -553,18 +542,18 @@ public final class HistoryStore: ObservableObject {
         if hadFilters || !isSubscribed {
             // Clear selection so the first snapshot of the unfiltered query selects index 0
             // instead of preserving an item ID left over from the previous filtered snapshot.
-            applySelectedIds([])
+            syncReducerState(windowReducer.setSelectedIds(ids: []).state)
             if hadFilters && isSubscribed {
                 submitCurrentQuery()
             }
         } else {
-            applySelectedIds(items.first.map { [$0.id] } ?? [])
+            syncReducerState(windowReducer.resetSelectionToFirst().state)
         }
     }
 
     public func scrollToStart() {
-        if let first = items.first {
-            applySelectedIds([first.id])
+        if !items.isEmpty {
+            syncReducerState(windowReducer.resetSelectionToFirst().state)
         }
         scrollToTopToken &+= 1
     }
@@ -1550,16 +1539,9 @@ public final class HistoryStore: ObservableObject {
     }
 
     public func submitCurrentQuery() {
-        currentGeneration &+= 1
-        lastAppliedRevision = 0
-        extraPagesItems = []
-        nextCursor = nil
-        isLoadingMore = false
-        isRefreshingTail = false
-        pendingLoadMore = false
-        tailRefreshRetryRequest = nil
+        tailRefreshRetryContext = nil
         tailRefreshExecutor.cancelAll()
-        applySelectedIds([])
+        syncReducerState(windowReducer.beginNewQuery())
 
         guard isSubscribed, let handle = subscriptionHandle else { return }
         let query = makeQuery(generation: currentGeneration, after: nil)
@@ -1570,169 +1552,122 @@ public final class HistoryStore: ObservableObject {
 
     /// Applies a live snapshot from the Rust subscription, discarding stale generations and older
     /// revisions, preserving selection by stable `id`, and keeping any loaded extra pages
-    /// contiguous with the refreshed first page.
+    /// contiguous with the refreshed first page via `crosspaste-ui-core::HistoryWindowReducer`.
     public func applySnapshot(_ snapshot: HistorySnapshot) {
-        guard snapshot.queryGeneration == currentGeneration else {
-            return
-        }
-        if snapshot.revision < lastAppliedRevision {
-            return
-        }
-        let generationChanged = snapshot.queryGeneration != displayedGeneration
-        let previousItems = items
-        let previousPrimaryIndex: Int? = generationChanged ? nil : selectedIndex
-        lastAppliedRevision = snapshot.revision
-        displayedGeneration = snapshot.queryGeneration
-        tailRefreshRetryRequest = nil
+        let headKeys = snapshot.items.map { HistoryItemKey(id: $0.id, createdAtMs: $0.createdAtMs) }
+        let effect = windowReducer.applySnapshot(
+            queryGeneration: snapshot.queryGeneration,
+            revision: snapshot.revision,
+            headItems: headKeys,
+            nextCursor: snapshot.nextCursor,
+            hasMore: snapshot.hasMore,
+            hasHost: host != nil,
+            resetSelectionOnGenerationChange: false
+        )
+        guard effect.applied else { return }
 
-        if isLoadingMore {
-            // An in-flight load-more was issued against an older revision/cursor. Mark it pending
-            // so it will retry against the reconciled cursor once this refresh settles.
-            pendingLoadMore = true
-            isLoadingMore = false
-        }
-
-        if extraPagesItems.isEmpty || !snapshot.hasMore || snapshot.items.isEmpty {
+        tailRefreshRetryContext = nil
+        if effect.cancelTailRefresh {
             tailRefreshExecutor.cancelAll()
-            isRefreshingTail = false
-            extraPagesItems = []
-            items = snapshot.items
-            nextCursor = snapshot.nextCursor
-            hasMore = snapshot.hasMore
-            if !generationChanged && Self.isInPlaceRemoval(previousItems: previousItems, nextItems: items) {
-                itemRemovalRevision &+= 1
-            }
-            reconcileSelection(previousPrimaryIndex: previousPrimaryIndex)
-            if generationChanged && !items.isEmpty {
-                scrollToTopToken &+= 1
-            }
-            if pendingLoadMore {
-                pendingLoadMore = false
-                if hasMore {
-                    loadMoreIfNeeded()
-                }
-            }
-            return
-        } else if let boundary = snapshot.items.last {
-            // Preserve all previously loaded rows strictly older than the refreshed first page's
-            // tail in `(createdAtMs, id)` keyset order so items pushed off page 1 (e.g. when a new
-            // capture arrives) never leave a gap or break selection.
-            var seenIds = Set(snapshot.items.map(\.id))
-            let contiguousTail = items.filter { candidate in
-                Self.isStrictlyOlder(candidate, than: boundary)
-                    && seenIds.insert(candidate.id).inserted
-            }
-            extraPagesItems = contiguousTail
-            items = snapshot.items + contiguousTail
-            if !generationChanged && Self.isInPlaceRemoval(previousItems: previousItems, nextItems: items) {
-                itemRemovalRevision &+= 1
-            }
-            if contiguousTail.isEmpty {
-                tailRefreshExecutor.cancelAll()
-                isRefreshingTail = false
-                nextCursor = snapshot.nextCursor
-                hasMore = snapshot.hasMore
-                reconcileSelection(previousPrimaryIndex: previousPrimaryIndex)
-                if generationChanged && !items.isEmpty {
-                    scrollToTopToken &+= 1
-                }
-                if pendingLoadMore {
-                    pendingLoadMore = false
-                    if hasMore {
-                        loadMoreIfNeeded()
-                    }
-                }
-                return
-            } else if let firstPageCursor = snapshot.nextCursor, let host {
-                let request = TailRefreshRequest(
-                    firstPageItems: snapshot.items,
-                    initialCursor: firstPageCursor,
-                    targetExtraCount: contiguousTail.count,
-                    generation: currentGeneration,
-                    revision: snapshot.revision,
-                    searchText: searchText,
-                    kindFilter: selectedKind.map { [$0] } ?? [],
-                    tagId: selectedTagId,
-                    subscriptionEpoch: subscriptionEpoch
-                )
-                startTailRefresh(request: request, host: host)
-            } else {
-                tailRefreshExecutor.cancelAll()
-                isRefreshingTail = false
-            }
         }
 
-        reconcileSelection(previousPrimaryIndex: previousPrimaryIndex)
-        if generationChanged && !items.isEmpty {
+        if effect.survivingExistingTailIndices.isEmpty {
+            items = snapshot.items
+        } else {
+            let survivingTail = effect.survivingExistingTailIndices.map { items[Int($0)] }
+            items = snapshot.items + survivingTail
+        }
+
+        syncReducerState(effect.state)
+        if effect.isInPlaceRemoval {
+            itemRemovalRevision &+= 1
+        }
+        refreshRelativeTimes()
+
+        if let spec = effect.startTailRefresh, let host {
+            let request = TailRefreshRequest(
+                firstPageItems: snapshot.items,
+                spec: spec,
+                searchText: searchText,
+                kindFilter: selectedKind.map { [$0] } ?? [],
+                tagId: selectedTagId,
+                subscriptionEpoch: subscriptionEpoch
+            )
+            startTailRefresh(request: request, host: host)
+        }
+
+        if effect.shouldScrollToTop {
             scrollToTopToken &+= 1
+        }
+        if effect.shouldTriggerLoadMore {
+            loadMoreIfNeeded()
         }
     }
 
     /// Requests the next page using `nextCursor` when scrolling to the bottom of the list.
     public func loadMoreIfNeeded() {
-        guard isSubscribed, isSnapshotCurrent, !isLoadingMore, let host else {
-            return
-        }
-        if isRefreshingTail {
-            // Defer until the in-flight tail refresh reconciles `nextCursor` and `hasMore`.
-            pendingLoadMore = true
-            return
-        }
-        if let retryRequest = tailRefreshRetryRequest {
-            // A previous tail refresh failed, so `nextCursor` is still from before the refresh.
-            // Reconcile the tail first, then automatically append the next page once reconciled.
-            tailRefreshRetryRequest = nil
-            pendingLoadMore = true
-            startTailRefresh(request: retryRequest, host: host)
-            return
-        }
-        guard hasMore, let cursor = nextCursor else {
-            return
-        }
+        guard let host else { return }
+        let result = windowReducer.beginLoadMore(
+            isSubscribed: isSubscribed,
+            allowRetryFailedCursor: true
+        )
+        syncReducerState(result.state)
 
-        isLoadingMore = true
-        let generation = currentGeneration
-        let revision = lastAppliedRevision
-        let epoch = subscriptionEpoch
-        let query = makeQuery(generation: generation, after: cursor)
+        switch result.decision {
+        case .noop, .deferredUntilTailRefresh:
+            return
+        case let .retryTailRefresh(spec):
+            guard let retryContext = tailRefreshRetryContext,
+                  retryContext.spec == spec
+            else {
+                return
+            }
+            tailRefreshRetryContext = nil
+            startTailRefresh(request: retryContext, host: host)
+        case let .fetchPage(generation, revision, cursor):
+            let epoch = subscriptionEpoch
+            let query = makeQuery(generation: generation, after: cursor)
 
-        loadMoreQueue.async { [weak self] in
-            do {
-                let page = try host.queryHistoryPage(query: query)
-                Task { @MainActor [weak self] in
-                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
-                    self.applyNextPage(
-                        page,
-                        expectedGeneration: generation,
-                        expectedRevision: revision,
-                        expectedCursor: cursor
-                    )
-                }
-            } catch let error as CrossPasteError {
-                Task { @MainActor [weak self] in
-                    guard let self,
-                          self.isSubscribed,
-                          self.subscriptionEpoch == epoch,
-                          self.currentGeneration == generation,
-                          self.lastAppliedRevision == revision
-                    else {
-                        return
+            loadMoreQueue.async { [weak self] in
+                do {
+                    let page = try host.queryHistoryPage(query: query)
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                        self.applyNextPage(
+                            page,
+                            expectedGeneration: generation,
+                            expectedRevision: revision,
+                            expectedCursor: cursor
+                        )
                     }
-                    self.isLoadingMore = false
-                    self.bannerMessage = AppLifecycleController.describe(error)
-                }
-            } catch {
-                Task { @MainActor [weak self] in
-                    guard let self,
-                          self.isSubscribed,
-                          self.subscriptionEpoch == epoch,
-                          self.currentGeneration == generation,
-                          self.lastAppliedRevision == revision
-                    else {
-                        return
+                } catch let error as CrossPasteError {
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                        let before = self.windowReducer.state()
+                        let after = self.windowReducer.applyLoadMoreError(
+                            expectedGeneration: generation,
+                            expectedRevision: revision,
+                            failedCursor: nil
+                        )
+                        self.syncReducerState(after)
+                        if before.currentGeneration == generation && before.lastAppliedRevision == revision {
+                            self.bannerMessage = AppLifecycleController.describe(error)
+                        }
                     }
-                    self.isLoadingMore = false
-                    self.bannerMessage = error.localizedDescription
+                } catch {
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                        let before = self.windowReducer.state()
+                        let after = self.windowReducer.applyLoadMoreError(
+                            expectedGeneration: generation,
+                            expectedRevision: revision,
+                            failedCursor: nil
+                        )
+                        self.syncReducerState(after)
+                        if before.currentGeneration == generation && before.lastAppliedRevision == revision {
+                            self.bannerMessage = error.localizedDescription
+                        }
+                    }
                 }
             }
         }
@@ -1744,33 +1679,24 @@ public final class HistoryStore: ObservableObject {
         expectedRevision: UInt64? = nil,
         expectedCursor: HistoryCursor? = nil
     ) {
-        let revisionMatches = expectedRevision.map { $0 == lastAppliedRevision } ?? true
-        let cursorMatches = expectedCursor.map { $0 == nextCursor } ?? true
+        let pageKeys = page.items.map { HistoryItemKey(id: $0.id, createdAtMs: $0.createdAtMs) }
+        let effect = windowReducer.applyNextPage(
+            pageGeneration: page.queryGeneration,
+            expectedGeneration: expectedGeneration,
+            expectedRevision: expectedRevision,
+            expectedCursor: expectedCursor,
+            pageItems: pageKeys,
+            nextCursor: page.nextCursor,
+            hasMore: page.hasMore
+        )
+        syncReducerState(effect.state)
+        guard effect.applied else { return }
 
-        guard expectedGeneration == currentGeneration,
-              page.queryGeneration == currentGeneration,
-              revisionMatches,
-              cursorMatches,
-              !isRefreshingTail,
-              tailRefreshRetryRequest == nil
-        else {
-            // Discard stale page from an older generation, revision, or unreconciled cursor.
-            if expectedGeneration == currentGeneration && isRefreshingTail {
-                pendingLoadMore = true
-            }
-            return
-        }
-
-        isLoadingMore = false
-        var seenIds = Set(items.map(\.id))
-        let newItems = page.items.filter { seenIds.insert($0.id).inserted }
-        if !newItems.isEmpty {
-            extraPagesItems.append(contentsOf: newItems)
+        if !effect.appendedPageIndices.isEmpty {
+            let newItems = effect.appendedPageIndices.map { page.items[Int($0)] }
             items.append(contentsOf: newItems)
         }
-        nextCursor = page.nextCursor
-        hasMore = page.hasMore && page.nextCursor != nil
-        reconcileSelection()
+        refreshRelativeTimes()
     }
 
     /// Selects a card matching Kotlin `PasteSelectionViewModel.clickSelectedIndex`:
@@ -1779,21 +1705,9 @@ public final class HistoryStore: ObservableObject {
     ///   removing the last remaining selected card.
     public func select(pasteId: Int64, isShiftPressed: Bool = false) {
         guard items.contains(where: { $0.id == pasteId }) else { return }
-        if !isShiftPressed {
-            applySelectedIds([pasteId])
-            requestScrollToSelection(pasteId)
-            return
-        }
-
-        let current = effectiveSelectedIds()
-        if current.contains(pasteId) {
-            if current.count > 1 {
-                applySelectedIds(current.filter { $0 != pasteId })
-            } else {
-                applySelectedIds(current)
-            }
-        } else {
-            applySelectedIds(current + [pasteId])
+        let effect = windowReducer.clickSelect(pasteId: pasteId, isShiftPressed: isShiftPressed)
+        syncReducerState(effect.state)
+        if effect.shouldScrollIntoView {
             requestScrollToSelection(pasteId)
         }
     }
@@ -1801,32 +1715,22 @@ public final class HistoryStore: ObservableObject {
     /// Resets multi-selection back to the first item after pasting (matching Kotlin
     /// `PasteSelectionViewModel.toPaste()`).
     public func clearSelectionAfterPaste() {
-        applySelectedIds(items.first.map { [$0.id] } ?? [])
+        syncReducerState(windowReducer.resetSelectionToFirst().state)
     }
 
     /// Moves selection by `delta` matching Kotlin `selectPrev` / `selectNext`:
     /// when multiple items are selected, stepping backward starts from `minIndex - 1` and stepping
     /// forward starts from `maxIndex + 1`, collapsing to a single selection.
     public func moveSelection(delta: Int) {
-        guard !items.isEmpty else {
-            applySelectedIds([])
-            return
+        let clampedDelta = Int32(clamping: delta)
+        let effect = windowReducer.moveSelection(delta: clampedDelta)
+        syncReducerState(effect.state)
+        if effect.shouldScrollIntoView, let target = effect.state.selectedId {
+            requestScrollToSelection(target)
         }
-        let indices = selectedIndices
-        let next: Int
-        if delta < 0 {
-            next = max((indices.min() ?? 0) + delta, 0)
-        } else if delta > 0 {
-            next = min((indices.max() ?? 0) + delta, items.count - 1)
-        } else {
-            next = indices.first ?? 0
-        }
-        applySelectedIds([items[next].id])
-        requestScrollToSelection(items[next].id)
     }
 
     private func startTailRefresh(request: TailRefreshRequest, host: AppHostProtocol) {
-        isRefreshingTail = true
         tailRefreshExecutor.enqueue(
             request: request,
             host: host,
@@ -1835,40 +1739,40 @@ public final class HistoryStore: ObservableObject {
             guard let self,
                   !token.isCancelled,
                   self.isSubscribed,
-                  self.subscriptionEpoch == req.subscriptionEpoch,
-                  self.currentGeneration == req.generation,
-                  self.lastAppliedRevision == req.revision
+                  self.subscriptionEpoch == req.subscriptionEpoch
             else {
                 return
             }
 
-            self.isRefreshingTail = false
-            if succeeded {
-                self.tailRefreshRetryRequest = nil
-                let previousItems = self.items
-                let previousPrimaryIndex = self.selectedIndex
-                var seenIds = Set(req.firstPageItems.map(\.id))
-                let dedupedTail = collected.filter { seenIds.insert($0.id).inserted }
-                self.extraPagesItems = dedupedTail
+            let firstKeys = req.firstPageItems.map { HistoryItemKey(id: $0.id, createdAtMs: $0.createdAtMs) }
+            let collectedKeys = collected.map { HistoryItemKey(id: $0.id, createdAtMs: $0.createdAtMs) }
+            let effect = self.windowReducer.applyTailRefreshResult(
+                request: req.spec,
+                succeeded: succeeded,
+                firstPageItems: firstKeys,
+                collectedItems: collectedKeys,
+                nextCursor: cursor,
+                hasMore: more
+            )
+            guard effect.applied else { return }
+
+            self.syncReducerState(effect.state)
+            if effect.succeeded {
+                self.tailRefreshRetryContext = nil
+                let dedupedTail = effect.dedupedCollectedIndices.map { collected[Int($0)] }
                 self.items = req.firstPageItems + dedupedTail
-                self.nextCursor = cursor
-                self.hasMore = more
-                if Self.isInPlaceRemoval(previousItems: previousItems, nextItems: self.items) {
+                if effect.isInPlaceRemoval {
                     self.itemRemovalRevision &+= 1
                 }
-                self.reconcileSelection(previousPrimaryIndex: previousPrimaryIndex)
+                self.refreshRelativeTimes()
 
-                if self.pendingLoadMore {
-                    self.pendingLoadMore = false
-                    if self.hasMore {
-                        self.loadMoreIfNeeded()
-                    }
+                if effect.shouldTriggerLoadMore {
+                    self.loadMoreIfNeeded()
                 }
             } else {
-                // Keep the unreconciled refresh request so the next load-more reconciles the tail
+                // Keep the unreconciled refresh context so the next load-more reconciles the tail
                 // first instead of appending from the stale pre-refresh cursor.
-                self.tailRefreshRetryRequest = req
-                self.pendingLoadMore = false
+                self.tailRefreshRetryContext = req
             }
         }
     }
@@ -1879,16 +1783,10 @@ public final class HistoryStore: ObservableObject {
         previousItems: [PasteCardViewModel],
         nextItems: [PasteCardViewModel]
     ) -> Bool {
-        guard !previousItems.isEmpty, !nextItems.isEmpty else { return false }
-        let previousIds = Set(previousItems.map(\.id))
-        let nextIds = Set(nextItems.map(\.id))
-        guard previousIds.contains(where: { !nextIds.contains($0) }) else {
-            return false
-        }
-        if let nextFirst = nextItems.first, !previousIds.contains(nextFirst.id) {
-            return false
-        }
-        return true
+        isHistoryInPlaceRemoval(
+            previousIds: previousItems.map(\.id),
+            nextIds: nextItems.map(\.id)
+        )
     }
 
     private func requestScrollToSelection(_ pasteId: Int64) {
@@ -1899,50 +1797,21 @@ public final class HistoryStore: ObservableObject {
         )
     }
 
-    private static func isStrictlyOlder(_ lhs: PasteCardViewModel, than rhs: PasteCardViewModel) -> Bool {
-        if lhs.createdAtMs != rhs.createdAtMs {
-            return lhs.createdAtMs < rhs.createdAtMs
+    private func syncReducerState(_ state: HistoryWindowStateSnapshot) {
+        currentGeneration = state.currentGeneration
+        displayedGeneration = state.displayedGeneration
+        lastAppliedRevision = state.lastAppliedRevision
+        if hasMore != state.hasMore {
+            hasMore = state.hasMore
         }
-        return lhs.id < rhs.id
-    }
-
-    private func effectiveSelectedIds() -> [Int64] {
-        guard !items.isEmpty else { return [] }
-        let validIds = Set(items.map(\.id))
-        let existing = selectedPasteIds.filter { validIds.contains($0) }
-        if !existing.isEmpty {
-            return existing
+        if isLoadingMore != state.isLoadingMore {
+            isLoadingMore = state.isLoadingMore
         }
-        return [items[0].id]
-    }
-
-    private func applySelectedIds(_ ids: [Int64]) {
-        var seen = Set<Int64>()
-        let deduped = ids.filter { seen.insert($0).inserted }
-        if selectedPasteIds != deduped {
-            selectedPasteIds = deduped
+        if selectedPasteIds != state.selectedIds {
+            selectedPasteIds = state.selectedIds
         }
-        let primary = deduped.first
-        if selectedPasteId != primary {
-            selectedPasteId = primary
-        }
-    }
-
-    private func reconcileSelection(previousPrimaryIndex: Int? = nil) {
-        refreshRelativeTimes()
-        guard !items.isEmpty else {
-            applySelectedIds([])
-            return
-        }
-        let validIds = Set(items.map(\.id))
-        let preserved = selectedPasteIds.filter { validIds.contains($0) }
-        if !preserved.isEmpty {
-            applySelectedIds(preserved)
-        } else if let previousPrimaryIndex {
-            let fallbackIndex = min(max(previousPrimaryIndex, 0), items.count - 1)
-            applySelectedIds([items[fallbackIndex].id])
-        } else {
-            applySelectedIds([items[0].id])
+        if selectedPasteId != state.selectedId {
+            selectedPasteId = state.selectedId
         }
     }
 

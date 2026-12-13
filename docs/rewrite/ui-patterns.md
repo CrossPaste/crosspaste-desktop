@@ -128,18 +128,18 @@ Every desktop domain maps to one canonical Store across all three shells. Names 
 
 | Canonical Store | Responsibility | macOS (`apps/macos`) | Windows (`apps/windows`) | Linux (`apps/linux`) |
 |---|---|---|---|---|
-| `HistoryStore` | Search window query, kind/tag filters, pagination cursor, selection, multi-select, sync progress overlay | `HistoryStore.swift` | `CrossPaste.Core/HistoryStore.cs` | `stores/history_store.rs` |
-| `PastePanelStore` | Quick paste panel live list, repeat-press guard, lingering selection, tail pagination | `PastePanelStore.swift` | `CrossPaste.Core/PastePanelStore.cs` | `stores/paste_panel_store.rs` |
-| `BubbleEditorStore` | Edit session lifecycle, dirty detection, optimistic-concurrency save, conflict recovery | `BubbleEditorStore.swift` | `CrossPaste.Core/BubbleEditorStore.cs` | `stores/bubble_editor_store.rs` |
-| `DevicesStore` | Local/paired/nearby devices, Pairing v3 sessions & token-card countdown, blacklist/note actions | `DevicesStore.swift` | `CrossPaste.Core/DevicesStore.cs` | `stores/devices_store.rs` |
-| `SettingsStore` | Persisted settings snapshot, patch commands, network interfaces list, source filter list | `SettingsStore.swift` | `CrossPaste.Core/SettingsStore.cs` | `stores/settings_store.rs` |
-| `NetworkProfileStore` *(Windows-specific)* | Windows Public/Private network-profile diagnosis banner/modal state & profile refresh | *(N/A — Windows firewall profile warning)* | `CrossPaste.Core/NetworkProfileStore.cs` | *(N/A — Windows firewall profile warning)* |
-| `ShortcutsStore` | Shortcut bindings snapshot, key capture, conflict/update commands | `ShortcutsStore.swift` | `CrossPaste.Core/ShortcutsStore.cs` | `stores/shortcuts_store.rs` |
-| `StorageStore` | Storage statistics, clean policy, import/export with transfer progress | `StorageStore.swift` | `CrossPaste.Core/StorageStore.cs` | `stores/storage_store.rs` |
-| `PluginsStore` | Plugin catalog snapshot, enable/disable approval flow, plugin action execution | `PluginsStore.swift` | `CrossPaste.Core/PluginsStore.cs` | `stores/plugins_store.rs` |
-| `NotificationStore` | Live toast notifications + persisted notification center history & read state | `NotificationStore.swift` | `CrossPaste.Core/NotificationStore.cs` | `stores/notification_store.rs` |
-| `LocaleStore` | Active locale, RTL layout direction, `translate(key, args)` helper, menu/UI refresh signal | `LocaleStore.swift` | `CrossPaste.Core/LocaleStore.cs` | `stores/locale_store.rs` |
-| `UpdateCheckStore` | Release metadata check, proxy validation, changelog badge state | `UpdateCheckStore.swift` | `CrossPaste.Core/UpdateCheckStore.cs` | `stores/update_check_store.rs` |
+| `HistoryStore` | Search window query, kind/tag filters, pagination cursor, selection, multi-select, sync progress overlay | `Stores/HistoryStore.swift` | `CrossPaste.Core/Stores/HistoryStore.cs` | `stores/history_store.rs` |
+| `PastePanelStore` | Quick paste panel live list, repeat-press guard, lingering selection, tail pagination | `Stores/PastePanelStore.swift` | `CrossPaste.Core/Stores/PastePanelStore.cs` | `stores/paste_panel_store.rs` |
+| `BubbleEditorStore` | Edit session lifecycle, dirty detection, optimistic-concurrency save, conflict recovery | `Stores/BubbleEditorStore.swift` | `CrossPaste.Core/Stores/BubbleEditorStore.cs` | `stores/bubble_editor_store.rs` |
+| `DevicesStore` | Local/paired/nearby devices, Pairing v3 sessions & token-card countdown, blacklist/note actions | `Stores/DevicesStore.swift` | `CrossPaste.Core/Stores/DevicesStore.cs` | `stores/devices_store.rs` |
+| `SettingsStore` | Persisted settings snapshot, patch commands, network interfaces list, source filter list | `Stores/SettingsStore.swift` | `CrossPaste.Core/Stores/SettingsStore.cs` | `stores/settings_store.rs` |
+| `NetworkProfileStore` *(Windows-specific)* | Windows Public/Private network-profile diagnosis banner/modal state & profile refresh | *(N/A — Windows firewall profile warning)* | `CrossPaste.Core/Stores/NetworkProfileStore.cs` | *(N/A — Windows firewall profile warning)* |
+| `ShortcutsStore` | Shortcut bindings snapshot, key capture, conflict/update commands | `Stores/ShortcutsStore.swift` | `CrossPaste.Core/Stores/ShortcutsStore.cs` | `stores/shortcuts_store.rs` |
+| `StorageStore` | Storage statistics, clean policy, import/export with transfer progress | `Stores/StorageStore.swift` | `CrossPaste.Core/Stores/StorageStore.cs` | `stores/storage_store.rs` |
+| `PluginsStore` | Plugin catalog snapshot, enable/disable approval flow, plugin action execution | `Stores/PluginsStore.swift` | `CrossPaste.Core/Stores/PluginsStore.cs` | `stores/plugins_store.rs` |
+| `NotificationStore` | Live toast notifications + persisted notification center history & read state | `Stores/NotificationStore.swift` | `CrossPaste.Core/Stores/NotificationStore.cs` | `stores/notification_store.rs` |
+| `LocaleStore` | Active locale, RTL layout direction, `translate(key, args)` helper, menu/UI refresh signal | `Stores/LocaleStore.swift` | `CrossPaste.Core/Stores/LocaleStore.cs` | `stores/locale_store.rs` |
+| `UpdateCheckStore` | Release metadata check, proxy validation, changelog badge state | `Stores/UpdateCheckStore.swift` | `CrossPaste.Core/Stores/UpdateCheckStore.cs` | `stores/update_check_store.rs` |
 
 ### Standard Store Lifecycle Contract
 
@@ -158,16 +158,16 @@ Window orchestration and OS integrations live in L3, separated cleanly from both
 
 | Canonical Role | Responsibility | macOS (`apps/macos`) | Windows (`apps/windows`) | Linux (`apps/linux`) |
 |---|---|---|---|---|
-| `AppLifecycleController` | Single-instance boot, `AppHost` start/partial-startup/shutdown, launch options | `AppLifecycleController.swift`, `LaunchOptions.swift` | `CrossPaste.Core/AppLifecycleController.cs`, `LaunchOptions.cs` | `controllers/lifecycle.rs`, `controllers/launch.rs` |
-| `SearchWindowController` | Bottom full-width non-activating search panel, active-screen placement, focus restore | `FloatingPanelController.swift` | `MainWindow.xaml.cs` | `ui/search/mod.rs`, `ui/search/actions.rs`, `platform/wayland_layer_shell.rs`, `platform/x11_window.rs` |
-| `MainWindowController` | Centered `600×700` Main Window, sidebar routing, Pairing v3 user-vs-system trigger | `MainWindowController.swift` | `CrossPasteMainWindow.xaml.cs` | `ui/main_window/mod.rs`, `ui/main_window/commands.rs`, `main_window_model.rs` |
-| `BubbleWindowController` | Card-anchored `480×360` modal editor window & attention flash | `BubbleWindowController.swift` | `BubbleEditorWindow.cs` | `ui/bubble_editor.rs` |
-| `PastePanelWindowController` | Edge-docked floating button + `300×420` quick paste panel, fullscreen suppression | `PastePanelWindowController.swift` | `PastePanelWindowController.cs`, `FloatingPasteButtonWindow.cs`, `FloatingPastePanelWindow.cs` | `ui/paste_panel.rs` |
-| `PasteActionController` | Copy/paste/cut execution, permission fallback HUD, auto-paste keystroke injection | `PasteActionController.swift` | `CrossPaste.Core/PasteActionController.cs` | `controllers/paste_action.rs` |
-| `TrayController` | System tray icon, localized context menu, first-launch guide bubble | `AppDelegate.swift` + `MainMenuBuilder.swift` | `App.xaml.cs` + `TrayGuideBubbleWindow.cs` | `ui/tray.rs` |
-| `GlobalHotKeyManager` | Global shortcut registration & dispatch | `GlobalHotKeyManager.swift` | `WindowsGlobalHotKeyManager.cs` | `platform/x11_hotkeys.rs`, `platform/wayland_shortcuts.rs`, `platform/kde_shortcuts.rs` |
-| `NetworkStateMonitor` | OS network-change & wake notifications into `AppHost` | `MacOSNetworkStateMonitor.swift` | `WindowsNetworkStateMonitor.cs` + `NetworkStateMonitorCoordinator.cs` | `platform/network_monitor.rs` |
-| `OcrService` | Platform-native image text extraction | `CardMediaHelpers.swift` *(Vision)* | `WindowsOcrService.cs` + `WindowsOcrCore.cs` | `platform/ocr.rs` |
+| `AppLifecycleController` | Single-instance boot, `AppHost` start/partial-startup/shutdown, launch options | `Controllers/AppLifecycleController.swift`, `LaunchOptions.swift` | `CrossPaste.Core/Controllers/AppLifecycleController.cs`, `LaunchOptions.cs` | `controllers/lifecycle.rs`, `controllers/launch.rs` |
+| `SearchWindowController` | Bottom full-width non-activating search panel, active-screen placement, focus restore | `Controllers/FloatingPanelController.swift` | `Views/Search/MainWindow.xaml.cs` | `ui/search/mod.rs`, `ui/search/actions.rs`, `platform/wayland_layer_shell.rs`, `platform/x11_window.rs` |
+| `MainWindowController` | Centered `600×700` Main Window, sidebar routing, Pairing v3 user-vs-system trigger | `Controllers/MainWindowController.swift` | `Views/MainWindow/CrossPasteMainWindow.xaml.cs` | `ui/main_window/mod.rs`, `ui/main_window/commands.rs`, `main_window_model.rs` |
+| `BubbleWindowController` | Card-anchored `480×360` modal editor window & attention flash | `Controllers/BubbleWindowController.swift` | `Views/BubbleEditor/BubbleEditorWindow.cs` | `ui/bubble_editor.rs` |
+| `PastePanelWindowController` | Edge-docked floating button + `300×420` quick paste panel, fullscreen suppression | `Controllers/PastePanelWindowController.swift` | `Views/PastePanel/PastePanelWindowController.cs`, `FloatingPasteButtonWindow.cs`, `FloatingPastePanelWindow.cs` | `ui/paste_panel.rs` |
+| `PasteActionController` | Copy/paste/cut execution, permission fallback HUD, auto-paste keystroke injection | `Controllers/PasteActionController.swift` | `CrossPaste.Core/Controllers/PasteActionController.cs` | `controllers/paste_action.rs` |
+| `TrayController` | System tray icon, localized context menu, first-launch guide bubble | `Controllers/AppDelegate.swift` + `MainMenuBuilder.swift` | `App.xaml.cs` + `Views/Overlays/TrayGuideBubbleWindow.cs` | `ui/tray.rs` |
+| `GlobalHotKeyManager` | Global shortcut registration & dispatch | `Platform/GlobalHotKeyManager.swift` | `Platform/WindowsGlobalHotKeyManager.cs` | `platform/x11_hotkeys.rs`, `platform/wayland_shortcuts.rs`, `platform/kde_shortcuts.rs` |
+| `NetworkStateMonitor` | OS network-change & wake notifications into `AppHost` | `Platform/MacOSNetworkStateMonitor.swift` | `Platform/WindowsNetworkStateMonitor.cs` + `CrossPaste.Core/Controllers/NetworkStateMonitorCoordinator.cs` | `platform/network_monitor.rs` |
+| `OcrService` | Platform-native image text extraction | `Platform/CardMediaHelpers.swift` *(Vision)* | `Platform/WindowsOcrService.cs` + `CrossPaste.Core/Helpers/WindowsOcrCore.cs` | `platform/ocr.rs` |
 
 ---
 
@@ -195,8 +195,9 @@ apps/windows/src/
     Stores/                                 # Canonical *Store.cs files (including Windows-only NetworkProfileStore)
     Controllers/                            # AppLifecycleController, PasteActionController, NetworkStateMonitorCoordinator
     Helpers/                                # Minimal Windows-only pure helpers (RTF codec, QR renderer, etc.)
-  CrossPaste.Windows/                       # L3/L4 WinUI 3 + Win32 shell
-    Platform/                               # Win32Interop.*, HotKey, NetworkMonitor, SystemThemeMonitor, Ocr, RichEditAdapter
+  CrossPaste.Windows/                       # L3/L4 WinUI 3 + Win32 shell (App.xaml, App.xaml.cs, app.manifest at root)
+    Icons/                                  # CrossPasteIcons.g.cs, CrossPasteIconView.cs
+    Platform/                               # Win32Interop.*, DispatcherQueueUiDispatcher, HotKey, NetworkMonitor, SystemThemeMonitor, Ocr, RichEditAdapter, ThemeBrushHelper, CardImageCache, CardMediaServices
     Views/                                  # Search, MainWindow, BubbleEditor, PastePanel, Overlays, Components
 
 apps/linux/src/
@@ -235,7 +236,7 @@ The audit of `main` identified **~18,600 lines** of duplicated pure or semi-pure
 
 | Target Module | Duplicated Shell Files (LOC on `main`) | Total LOC | Strategy |
 |---|---|---|---|
-| `history_window.rs` *(or `HistoryStoreCore`)* | macOS `HistoryStore.swift` (2,108)<br>Windows `HistoryStore.cs` (2,240)<br>Linux `history_store.rs` (2,090) | **~6,438** | First unify the three shells around the same coalescing mailbox and state-machine invariants; then evaluate extracting the pure page-merge / cursor / generation / selection-preservation reducer into `crosspaste-ui-core` so each shell's `HistoryStore` shrinks to a ~300-line thin adapter |
+| `history_window.rs` (`HistoryWindowReducer`) | macOS `Stores/HistoryStore.swift`<br>Windows `CrossPaste.Core/Stores/HistoryStore.cs`<br>Linux `stores/history_store.rs` | **~6,438** | Consolidated keyset ordering, contiguous live-snapshot merging, deduplication, in-place removal detection, ordered multi-selection transitions/reconciliation, and stateful `HistoryWindowReducer` pagination/tail-refresh/retry state machine in `crosspaste-ui-core` (+ `crosspaste-ffi`) |
 
 ---
 

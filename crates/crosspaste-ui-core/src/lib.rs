@@ -17,6 +17,7 @@ pub mod editor;
 mod error;
 pub mod guide;
 mod history;
+pub mod history_window;
 mod host;
 pub mod i18n;
 mod image_size;
@@ -123,6 +124,15 @@ pub use guide::{
     CROSSPASTE_GUIDE, DESKTOP_GUIDE_KEY_PREFIX, DesktopGuidePasteDataService, GUIDE_GITHUB_URL,
 };
 pub use history::{HistoryListener, SubscriptionHandle};
+pub use history_window::{
+    DeduplicatedWindowIndices, HistoryItemKey, HistoryLoadMoreDecision, HistoryLoadMoreResult,
+    HistoryNextPageApplyEffect, HistorySelectionApplyEffect, HistorySelectionChange,
+    HistorySnapshotApplyEffect, HistoryTailRefreshApplyEffect, HistoryTailRefreshSpec,
+    HistoryWindowReducer, HistoryWindowStateSnapshot, click_select_history_item,
+    dedupe_head_and_tail_indices, dedupe_tail_indices, effective_selected_history_ids,
+    filter_contiguous_tail_indices, is_history_in_place_removal, is_history_item_strictly_older,
+    move_history_selection, reconcile_history_selection, resolve_primary_selected_index,
+};
 pub use host::{AppHost, parse_linux_desktop_source_name};
 pub use i18n::{
     DEFAULT_LOCALE, I18nCatalog, LayoutDirection, LocaleInfo, LocaleListener, LocaleSnapshot,
