@@ -1013,11 +1013,10 @@ public struct HistoryPanelView: View {
             }
             onSearchFieldFrameChange(frame)
         }
-        .overlay(alignment: .topTrailing) {
+        .overlay(alignment: .top) {
             if let banner = store.bannerMessage, !banner.isEmpty {
                 toastBanner(banner, theme: theme)
                     .padding(.top, 8)
-                    .padding(.trailing, 32)
             }
         }
         .onAppear {

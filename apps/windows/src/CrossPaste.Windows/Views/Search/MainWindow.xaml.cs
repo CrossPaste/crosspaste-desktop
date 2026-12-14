@@ -4092,7 +4092,16 @@ public sealed partial class MainWindow : Window
         var error = await _historyStore.CopyPasteAsync(pasteId);
         if (error is not null)
         {
-            ShowNotice(error, InfoBarSeverity.Error);
+            _notificationStore.PushLocal(
+                title: _localeStore.T("copy_failed"),
+                message: error,
+                messageType: NotificationMessageType.Error);
+        }
+        else
+        {
+            _notificationStore.PushLocal(
+                title: _localeStore.T("copy_successful"),
+                messageType: NotificationMessageType.Success);
         }
     }
 
@@ -4101,7 +4110,16 @@ public sealed partial class MainWindow : Window
         var error = await _historyStore.CutPasteAsync(pasteId);
         if (error is not null)
         {
-            ShowNotice(error, InfoBarSeverity.Error);
+            _notificationStore.PushLocal(
+                title: _localeStore.T("copy_failed"),
+                message: error,
+                messageType: NotificationMessageType.Error);
+        }
+        else
+        {
+            _notificationStore.PushLocal(
+                title: _localeStore.T("copy_successful"),
+                messageType: NotificationMessageType.Success);
         }
     }
 

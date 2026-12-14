@@ -1053,15 +1053,13 @@ public final class HistoryStore: ObservableObject {
             do {
                 _ = try host.copyPaste(pasteId: pasteId, mode: mode, updateCreateTime: false)
                 Task { @MainActor [weak self] in
-                    self?.bannerMessage = "Copied to clipboard"
-                }
-            } catch let error as CrossPasteError {
-                Task { @MainActor [weak self] in
-                    self?.bannerMessage = AppLifecycleController.describe(error)
+                    guard let self else { return }
+                    self.pushFeedback(self.localeStore.t("copy_successful"), type: .success)
                 }
             } catch {
                 Task { @MainActor [weak self] in
-                    self?.bannerMessage = error.localizedDescription
+                    guard let self else { return }
+                    self.pushFeedback(self.localeStore.t("copy_failed"), type: .error)
                 }
             }
         }
@@ -1109,7 +1107,7 @@ public final class HistoryStore: ObservableObject {
                     guard let self else { return }
                     self.pendingCutTimer?.invalidate()
                     self.pendingCutPasteId = pasteId
-                    self.bannerMessage = "Cut to clipboard"
+                    self.pushFeedback(self.localeStore.t("copy_successful"), type: .success)
                     self.pendingCutTimer = Timer.scheduledTimer(
                         withTimeInterval: Double(delayMs) / 1000.0,
                         repeats: false
@@ -1122,13 +1120,10 @@ public final class HistoryStore: ObservableObject {
                         }
                     }
                 }
-            } catch let error as CrossPasteError {
-                Task { @MainActor [weak self] in
-                    self?.bannerMessage = AppLifecycleController.describe(error)
-                }
             } catch {
                 Task { @MainActor [weak self] in
-                    self?.bannerMessage = error.localizedDescription
+                    guard let self else { return }
+                    self.pushFeedback(self.localeStore.t("copy_failed"), type: .error)
                 }
             }
         }
@@ -1145,16 +1140,13 @@ public final class HistoryStore: ObservableObject {
         actionQueue.async { [weak self] in
             do {
                 try host.cancelCut(pasteId: pasteId)
-                Task { @MainActor [weak self] in
-                    self?.bannerMessage = "Cut cancelled"
-                }
             } catch let error as CrossPasteError {
                 Task { @MainActor [weak self] in
-                    self?.bannerMessage = AppLifecycleController.describe(error)
+                    self?.pushFeedback(AppLifecycleController.describe(error), type: .error)
                 }
             } catch {
                 Task { @MainActor [weak self] in
-                    self?.bannerMessage = error.localizedDescription
+                    self?.pushFeedback(error.localizedDescription, type: .error)
                 }
             }
         }
@@ -1211,15 +1203,15 @@ public final class HistoryStore: ObservableObject {
             do {
                 try host.syncPasteToDevice(pasteId: pasteId, targetAppInstanceId: device.appInstanceId)
                 Task { @MainActor [weak self] in
-                    self?.bannerMessage = "Sent to \(device.displayName)"
+                    self?.pushFeedback("Sent to \(device.displayName)", type: .info)
                 }
             } catch let error as CrossPasteError {
                 Task { @MainActor [weak self] in
-                    self?.bannerMessage = AppLifecycleController.describe(error)
+                    self?.pushFeedback(AppLifecycleController.describe(error), type: .error)
                 }
             } catch {
                 Task { @MainActor [weak self] in
-                    self?.bannerMessage = error.localizedDescription
+                    self?.pushFeedback(error.localizedDescription, type: .error)
                 }
             }
         }

@@ -676,10 +676,9 @@ impl ShellController {
         content_col.set_vexpand(true);
 
         let toast_stack = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        toast_stack.set_halign(gtk4::Align::End);
+        toast_stack.set_halign(gtk4::Align::Center);
         toast_stack.set_valign(gtk4::Align::Start);
         toast_stack.set_margin_top(12);
-        toast_stack.set_margin_end(24);
         toast_stack.set_can_target(false);
 
         let events = EventBridge::new();
@@ -2260,13 +2259,23 @@ impl ShellController {
                     self.top_bar.set_tags(tags, active);
                 }
                 UiEvent::CutScheduled { paste_id, result } => match result {
-                    Ok(()) => self.activate_pending_cut(paste_id),
-                    Err(err) => self.show_toast(
-                        &format!("Cut failed: {err}"),
-                        None,
-                        NotificationMessageType::Error,
-                        4_000,
-                    ),
+                    Ok(()) => {
+                        self.activate_pending_cut(paste_id);
+                        self.deliver_live_notification(UiNotification {
+                            id: 0,
+                            title: self.translate("copy_successful"),
+                            message: None,
+                            message_type: NotificationMessageType::Success,
+                            duration_ms: Some(3_000),
+                        });
+                    }
+                    Err(err) => self.deliver_live_notification(UiNotification {
+                        id: 0,
+                        title: self.translate("copy_failed"),
+                        message: Some(err.to_string()),
+                        message_type: NotificationMessageType::Error,
+                        duration_ms: Some(3_500),
+                    }),
                 },
                 UiEvent::CutCancelled { result } => {
                     self.clear_pending_cut();

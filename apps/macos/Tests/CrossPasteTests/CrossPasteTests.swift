@@ -3171,20 +3171,40 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(host.updatedTitles.first?.0, 10)
         XCTAssertEqual(host.updatedTitles.first?.1, "My Snippet")
 
+        var notifications: [(String, NotificationMessageType)] = []
+        store.onPushNotification = { title, type in
+            notifications.append((title, type))
+        }
+
+        store.copyPaste(pasteId: 10)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertNil(store.bannerMessage)
+        XCTAssertEqual(notifications.last?.0, store.localeStore.t("copy_successful"))
+        XCTAssertEqual(notifications.last?.1, .success)
+
         store.cutPaste(pasteId: 10)
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(host.cutPasteIds, [10])
         XCTAssertEqual(store.pendingCutPasteId, 10)
+        XCTAssertNil(store.bannerMessage)
+        XCTAssertEqual(notifications.count, 2)
+        XCTAssertEqual(notifications.last?.0, store.localeStore.t("copy_successful"))
+        XCTAssertEqual(notifications.last?.1, .success)
 
         store.cancelCut()
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(host.cancelledCutIds, [10])
         XCTAssertNil(store.pendingCutPasteId)
+        XCTAssertNil(store.bannerMessage)
+        XCTAssertEqual(notifications.count, 2)
 
         store.syncPasteToDevice(pasteId: 10, device: host.connectedDevicesValue[0])
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(host.syncedTargets.first?.0, 10)
         XCTAssertEqual(host.syncedTargets.first?.1, "peer-1")
+        XCTAssertNil(store.bannerMessage)
+        XCTAssertEqual(notifications.last?.0, "Sent to MacBook Pro")
+        XCTAssertEqual(notifications.last?.1, .info)
     }
 
     func testTagDragReorderStateUnequalWidthsDoesNotSkipUnreachedTag() {
