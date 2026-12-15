@@ -2,7 +2,9 @@ package com.crosspaste.utils
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class NetUtilsTest {
 
@@ -26,5 +28,43 @@ class NetUtilsTest {
         assertNull(NetUtils.normalizeRoutableIpv4("fd7a:115c:a1e0::1"))
         assertNull(NetUtils.normalizeRoutableIpv4("localhost"))
         assertNull(NetUtils.normalizeRoutableIpv4("999.1.2.3"))
+    }
+
+    @Test
+    fun isValidHost_acceptsIpv4AndHostnames() {
+        assertTrue(NetUtils.isValidHost("192.168.0.10"))
+        assertTrue(NetUtils.isValidHost("0.0.0.0"))
+        assertTrue(NetUtils.isValidHost("255.255.255.255"))
+        assertTrue(NetUtils.isValidHost("localhost"))
+        assertTrue(NetUtils.isValidHost("myhost"))
+        assertTrue(NetUtils.isValidHost("myhost.local"))
+        assertTrue(NetUtils.isValidHost("MacBook-Pro.local"))
+        assertTrue(NetUtils.isValidHost("device-1.lan"))
+        assertTrue(NetUtils.isValidHost("a.b.c.d"))
+    }
+
+    @Test
+    fun isValidHost_rejectsMalformedInput() {
+        assertFalse(NetUtils.isValidHost(""))
+        assertFalse(NetUtils.isValidHost("999.1.2.3"))
+        assertFalse(NetUtils.isValidHost("1.2.3"))
+        assertFalse(NetUtils.isValidHost("123"))
+        assertFalse(NetUtils.isValidHost("-bad"))
+        assertFalse(NetUtils.isValidHost("bad-"))
+        assertFalse(NetUtils.isValidHost("bad..name"))
+        assertFalse(NetUtils.isValidHost(".leading"))
+        assertFalse(NetUtils.isValidHost("trailing."))
+        assertFalse(NetUtils.isValidHost("host name"))
+        assertFalse(NetUtils.isValidHost("host_name"))
+        assertFalse(NetUtils.isValidHost("a".repeat(64)))
+        assertFalse(NetUtils.isValidHost(("a".repeat(63) + ".").repeat(4) + "a".repeat(60)))
+    }
+
+    @Test
+    fun isValidHostname_distinguishesNamesFromIpLiterals() {
+        assertTrue(NetUtils.isValidHostname("localhost"))
+        assertTrue(NetUtils.isValidHostname("myhost.local"))
+        assertFalse(NetUtils.isValidHostname("192.168.0.1"))
+        assertFalse(NetUtils.isValidHostname("999.1.2.3"))
     }
 }

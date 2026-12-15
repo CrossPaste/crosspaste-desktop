@@ -35,6 +35,27 @@ object NetUtils {
         return ip.matches(ipv4Regex)
     }
 
+    // RFC 1123 hostname: dot-separated labels of 1-63 ASCII letters/digits/hyphens,
+    // no leading/trailing hyphen per label, total length <= 253. Single-label names
+    // ("localhost", "myhost") and mDNS names ("myhost.local") are both accepted.
+    private val hostnameRegex =
+        """^(?=.{1,253}$)([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$"""
+            .toRegex()
+
+    /**
+     * Check if [host] is a valid DNS hostname (not an IP literal). Requires at least one
+     * letter so a malformed all-numeric string like "999.1.2.3" is not mistaken for a name.
+     */
+    fun isValidHostname(host: String): Boolean =
+        host.isNotEmpty() && host.length <= 253 && hostnameRegex.matches(host) && host.any { it.isLetter() }
+
+    /**
+     * Accept either a complete IPv4 literal or a DNS hostname for manual device entry.
+     * The network layer (Ktor URLBuilder) resolves hostnames transparently, so the only
+     * historical blocker was the IPv4-only UI validation.
+     */
+    fun isValidHost(host: String): Boolean = isValidIp(host) || isValidHostname(host)
+
     /**
      * Normalizes an observed peer IP string into a non-loopback, non-unspecified IPv4 literal
      * suitable as a return-connection candidate, or returns null if not usable.

@@ -27,6 +27,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.window.DialogProperties
 import com.composables.icons.materialsymbols.MaterialSymbols
 import com.composables.icons.materialsymbols.rounded.Add
+import com.crosspaste.db.sync.HostInfo
 import com.crosspaste.dto.sync.SyncInfo
 import com.crosspaste.i18n.GlobalCopywriter
 import com.crosspaste.net.clientapi.SuccessResult
@@ -59,7 +60,7 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
 
     val coroutineScope = rememberCoroutineScope()
 
-    var ip by remember { mutableStateOf("") }
+    var host by remember { mutableStateOf("") }
 
     var port by remember { mutableStateOf("13129") }
 
@@ -69,8 +70,8 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
 
     // Determine if the confirm button should be enabled
     val isInputValid =
-        remember(ip, port) {
-            NetUtils.isValidIp(ip) && NetUtils.isValidPort(port)
+        remember(host, port) {
+            NetUtils.isValidHost(host) && NetUtils.isValidPort(port)
         }
 
     AlertDialog(
@@ -117,16 +118,27 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
 
                 Column(verticalArrangement = Arrangement.spacedBy(medium)) {
                     OutlinedTextField(
-                        value = ip,
+                        value = host,
                         onValueChange = { newValue ->
-                            // Only update if it matches basic IP character patterns
-                            val formatted = NetUtils.formatIpInput(newValue)
-                            if (formatted.length <= 15) {
-                                ip = formatted
+                            // Hostnames (letters/hyphens) use a permissive filter; pure-IP
+                            // input keeps the original octet-clamping formatting.
+                            if (newValue.any { it.isLetter() || it == '-' }) {
+                                val filtered =
+                                    newValue.filter {
+                                        it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '.' || it == '-'
+                                    }
+                                if (filtered.length <= 253) {
+                                    host = filtered
+                                }
+                            } else {
+                                val formatted = NetUtils.formatIpInput(newValue)
+                                if (formatted.length <= 15) {
+                                    host = formatted
+                                }
                             }
                         },
-                        label = { Text("IP") },
-                        placeholder = { Text("192.168.0.10") },
+                        label = { Text(copywriter.getText("ip_or_host")) },
+                        placeholder = { Text("192.168.0.10 / myhost.local") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
@@ -151,14 +163,37 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
             ) {
                 isLoading = true
                 coroutineScope.launch {
-                    val hostAndPort = HostAndPort(ip, port.toInt())
+                    val hostAndPort = HostAndPort(host, port.toInt())
                     val result = syncClientApi.syncInfo { buildUrl(hostAndPort) }
 
                     val syncInfo = (result as? SuccessResult)?.getResult<SyncInfo>()
 
+                    // When the user dialed a hostname, keep it as a connect candidate: the
+                    // remote advertises only its interface IPs, which may be unreachable or
+                    // change (DHCP), while the typed name is what actually reached it. Inject
+                    // it so reconnect tries the stable name first. IP entry is left untouched
+                    // to preserve the #4996 empty-address guard.
+                    val effectiveSyncInfo =
+                        syncInfo?.let { info ->
+                            if (!NetUtils.isValidIp(host) &&
+                                info.endpointInfo.hostInfoList.none { it.hostAddress == host }
+                            ) {
+                                info.copy(
+                                    endpointInfo =
+                                        info.endpointInfo.copy(
+                                            hostInfoList =
+                                                info.endpointInfo.hostInfoList +
+                                                    HostInfo(networkPrefixLength = 32, hostAddress = host),
+                                        ),
+                                )
+                            } else {
+                                info
+                            }
+                        }
+
                     when {
-                        syncInfo != null && syncInfo.endpointInfo.hostInfoList.isNotEmpty() -> {
-                            syncManager.updateSyncInfoAndReconnect(syncInfo)
+                        effectiveSyncInfo != null && effectiveSyncInfo.endpointInfo.hostInfoList.isNotEmpty() -> {
+                            syncManager.updateSyncInfoAndReconnect(effectiveSyncInfo)
                             onDismiss() // Close dialog after success
                         }
                         // Reached the device, but it named no address we could reach it at.
@@ -167,7 +202,7 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
                         // the far side (discovery switched off, or an older build reporting
                         // only the interface its own auto-select bound), so the address and
                         // firewall hints below would send the user hunting in the wrong place.
-                        syncInfo != null -> {
+                        effectiveSyncInfo != null -> {
                             isLoading = false
                             notificationManager.sendNotification(
                                 title = { it.getText("add_device_failed") },
