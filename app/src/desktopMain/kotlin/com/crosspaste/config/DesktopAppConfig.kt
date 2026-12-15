@@ -46,6 +46,8 @@ data class DesktopAppConfig(
     override val maxSyncFileSize: Long = 512,
     // MB
     override val maxNonFilePasteSize: Long = 8,
+    // MB; shared Coil decoded-image cache cap, applied at startup (restart to change)
+    override val imageMemoryCacheSize: Long = 64,
     override val useDefaultStoragePath: Boolean = true,
     override val storagePath: String = "",
     override val enableSoundEffect: Boolean = true,
@@ -180,6 +182,7 @@ data class DesktopAppConfig(
                 },
             maxSyncFileSize = if (key == "maxSyncFileSize") toLong(value) else maxSyncFileSize,
             maxNonFilePasteSize = if (key == "maxNonFilePasteSize") toLong(value) else maxNonFilePasteSize,
+            imageMemoryCacheSize = if (key == "imageMemoryCacheSize") toLong(value) else imageMemoryCacheSize,
             useDefaultStoragePath = if (key == "useDefaultStoragePath") toBoolean(value) else useDefaultStoragePath,
             storagePath = if (key == "storagePath") toString(value) else storagePath,
             enableSoundEffect = if (key == "enableSoundEffect") toBoolean(value) else enableSoundEffect,

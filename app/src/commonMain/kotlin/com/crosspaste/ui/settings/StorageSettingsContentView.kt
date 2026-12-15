@@ -225,6 +225,19 @@ private fun SizeLimitsCard(canChooseLargeFileDestination: Boolean) {
         )
         HorizontalDivider(modifier = Modifier.padding(start = xxxxLarge))
         SettingListItem(
+            title = "image_memory_cache_size",
+            subtitle = "image_memory_cache_size_desc",
+            icon = IconData(MaterialSymbols.Rounded.Image, themeExt.blueIconColor),
+            trailingContent = {
+                Counter(defaultValue = config.imageMemoryCacheSize, unit = "MB", rule = {
+                    it in 16..256
+                }) { currentImageMemoryCacheSize ->
+                    configManager.updateConfig("imageMemoryCacheSize", currentImageMemoryCacheSize)
+                }
+            },
+        )
+        HorizontalDivider(modifier = Modifier.padding(start = xxxxLarge))
+        SettingListItem(
             title = "file_storage_limit",
             subtitle = if (canChooseLargeFileDestination) "file_storage_limit_desc" else null,
             icon = IconData(MaterialSymbols.Rounded.Archive, themeExt.greenIconColor),
