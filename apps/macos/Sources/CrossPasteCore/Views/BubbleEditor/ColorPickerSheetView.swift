@@ -141,26 +141,40 @@ public struct ColorPickerSheetView: View {
     }
 }
 
+private struct CheckerboardTilesShape: Shape {
+    let tileSize: CGFloat
+    let drawEvenTiles: Bool
+
+    func path(in rect: CGRect) -> Path {
+        guard tileSize > 0, rect.width > 0, rect.height > 0 else { return Path() }
+        var path = Path()
+        var row = 0
+        var y: CGFloat = 0
+        while y < rect.height {
+            var col = 0
+            var x: CGFloat = 0
+            while x < rect.width {
+                if (row + col).isMultiple(of: 2) == drawEvenTiles {
+                    path.addRect(CGRect(x: x, y: y, width: tileSize, height: tileSize))
+                }
+                x += tileSize
+                col += 1
+            }
+            y += tileSize
+            row += 1
+        }
+        return path
+    }
+}
+
 struct CheckerboardPatternView: View {
     var body: some View {
-        Canvas { context, size in
-            let tile: CGFloat = 8
-            let light = Color.white.opacity(0.9)
-            let dark = Color.gray.opacity(0.28)
-            var row = 0
-            var y: CGFloat = 0
-            while y < size.height {
-                var col = 0
-                var x: CGFloat = 0
-                while x < size.width {
-                    let rect = CGRect(x: x, y: y, width: tile, height: tile)
-                    context.fill(Path(rect), with: .color((row + col).isMultiple(of: 2) ? light : dark))
-                    x += tile
-                    col += 1
-                }
-                y += tile
-                row += 1
-            }
+        ZStack {
+            CheckerboardTilesShape(tileSize: 8, drawEvenTiles: true)
+                .fill(Color.white.opacity(0.9))
+            CheckerboardTilesShape(tileSize: 8, drawEvenTiles: false)
+                .fill(Color.gray.opacity(0.28))
         }
+        .clipped()
     }
 }

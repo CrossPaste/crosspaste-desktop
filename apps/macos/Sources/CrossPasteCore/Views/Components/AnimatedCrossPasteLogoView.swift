@@ -25,6 +25,7 @@ public enum CrossPasteGlyphMetrics {
 
     public struct Geometry: Sendable {
         public let strokes: [StrokeSpec]
+        public let strokeStartOffsets: [CGFloat]
         public let shoulder: Path
         public let shoulderAt: CGFloat
         public let totalLength: CGFloat
@@ -76,11 +77,19 @@ public enum CrossPasteGlyphMetrics {
         ]
 
         let strokes = [leftSide, rightSide, clip] + textLines
-        let totalLength = strokes.reduce(0) { $0 + $1.length }
+        var strokeStartOffsets: [CGFloat] = []
+        strokeStartOffsets.reserveCapacity(strokes.count)
+        var runningLength: CGFloat = 0
+        for stroke in strokes {
+            strokeStartOffsets.append(runningLength)
+            runningLength += stroke.length
+        }
+        let totalLength = runningLength
         let shoulderAt = leftSide.length + rightSide.length - shoulderFadeLength
 
         return Geometry(
             strokes: strokes,
+            strokeStartOffsets: strokeStartOffsets,
             shoulder: Path(shoulderCG),
             shoulderAt: shoulderAt,
             totalLength: totalLength
@@ -192,6 +201,38 @@ public enum CrossPasteGlyphMetrics {
     }
 }
 
+/// Pure-vector `Shape` transform for `CrossPasteGlyphMetrics` paths.
+///
+/// Using SwiftUI `Shape`/`Path` instead of `Canvas` avoids spinning up Metal/RenderBox (`RBLayer`)
+/// and ColorSync LUT caches on macOS 26+, which otherwise allocate a ~256 MB transient graphics
+/// heap pool (`32 × 8 MB` `owned unmapped (graphics)`) and ~6 MB persistent ColorSync tables even
+/// for a tiny floating button icon.
+struct CrossPasteGlyphPathShape: Shape {
+    let sourcePath: Path
+    let fraction: CGFloat
+
+    static func viewportTransform(in rect: CGRect) -> CGAffineTransform {
+        let side = min(rect.width, rect.height)
+        guard side > 0 else { return .identity }
+        let scale = side / CrossPasteGlyphMetrics.viewport
+        let offsetX = (rect.width - side) / 2
+        let offsetY = (rect.height - side) / 2
+        return CGAffineTransform(translationX: offsetX, y: offsetY)
+            .scaledBy(x: scale, y: scale)
+            .translatedBy(
+                x: CrossPasteGlyphMetrics.glyphOffsetX,
+                y: CrossPasteGlyphMetrics.glyphOffsetY
+            )
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let side = min(rect.width, rect.height)
+        guard side > 0, fraction > 0 else { return Path() }
+        let trimmed = fraction >= 1 ? sourcePath : sourcePath.trimmedPath(from: 0, to: fraction)
+        return trimmed.applying(Self.viewportTransform(in: rect))
+    }
+}
+
 /// Animatable renderer for the self-tracing CrossPaste clipboard glyph (`progress` in `0...1`).
 public struct CrossPasteGlyphCanvas: View, Animatable {
     public var progress: CGFloat
@@ -208,57 +249,39 @@ public struct CrossPasteGlyphCanvas: View, Animatable {
     }
 
     public var body: some View {
-        Canvas { context, size in
+        GeometryReader { proxy in
+            let side = min(proxy.size.width, proxy.size.height)
+            let scale = side > 0 ? side / CrossPasteGlyphMetrics.viewport : 0
             let geometry = CrossPasteGlyphMetrics.geometry
-            let side = min(size.width, size.height)
-            guard side > 0 else { return }
-
-            let scale = side / CrossPasteGlyphMetrics.viewport
-            let offsetX = (size.width - side) / 2
-            let offsetY = (size.height - side) / 2
             let clampedProgress = min(max(progress, 0), 1)
             let penAt = clampedProgress * geometry.totalLength
-
-            var glyphContext = context
-            glyphContext.translateBy(x: offsetX, y: offsetY)
-            glyphContext.scaleBy(x: scale, y: scale)
-            glyphContext.translateBy(
-                x: CrossPasteGlyphMetrics.glyphOffsetX,
-                y: CrossPasteGlyphMetrics.glyphOffsetY
-            )
-
-            var travelled: CGFloat = 0
-            for stroke in geometry.strokes {
-                let drawn = min(max(penAt - travelled, 0), stroke.length)
-                travelled += stroke.length
-                if drawn <= 0 { break }
-
-                if drawn >= stroke.length {
-                    glyphContext.stroke(
-                        stroke.path,
-                        with: .color(color),
-                        style: StrokeStyle(lineWidth: stroke.lineWidth, lineCap: stroke.lineCap)
-                    )
-                } else {
-                    let fraction = drawn / stroke.length
-                    let segment = stroke.path.trimmedPath(from: 0, to: fraction)
-                    glyphContext.stroke(
-                        segment,
-                        with: .color(color),
-                        style: StrokeStyle(lineWidth: stroke.lineWidth, lineCap: stroke.partialLineCap)
-                    )
-                }
-            }
-
             let shoulderAlpha = min(
                 max((penAt - geometry.shoulderAt) / CrossPasteGlyphMetrics.shoulderFadeLength, 0),
                 1
             )
-            if shoulderAlpha > 0 {
-                glyphContext.fill(
-                    geometry.shoulder,
-                    with: .color(color.opacity(shoulderAlpha))
-                )
+
+            ZStack {
+                ForEach(Array(geometry.strokes.enumerated()), id: \.offset) { index, stroke in
+                    let travelled = geometry.strokeStartOffsets[index]
+                    let drawn = min(max(penAt - travelled, 0), stroke.length)
+                    if drawn > 0, scale > 0 {
+                        let fraction = stroke.length > 0 ? min(drawn / stroke.length, 1) : 1
+                        let lineCap = drawn >= stroke.length ? stroke.lineCap : stroke.partialLineCap
+                        CrossPasteGlyphPathShape(sourcePath: stroke.path, fraction: fraction)
+                            .stroke(
+                                color,
+                                style: StrokeStyle(
+                                    lineWidth: stroke.lineWidth * scale,
+                                    lineCap: lineCap
+                                )
+                            )
+                    }
+                }
+
+                if shoulderAlpha > 0, scale > 0 {
+                    CrossPasteGlyphPathShape(sourcePath: geometry.shoulder, fraction: 1)
+                        .fill(color.opacity(shoulderAlpha))
+                }
             }
         }
         .accessibilityHidden(true)

@@ -804,17 +804,21 @@ public struct SmartUrlPreviewView: View {
                         state = .loading
                         let expectedPath = path
                         let expectedPx = maxPx
-                        ImageCache.shared.loadImage(
+                        let image = await ImageCache.shared.loadImage(
                             path: expectedPath,
                             maxPixelSize: expectedPx
-                        ) { image in
-                            guard openGraphPath == expectedPath && decodeMaxPixelSize == expectedPx else { return }
-                            if let image {
-                                onImageResolved?(image)
-                                state = .loaded(image)
-                            } else {
-                                state = .failed
-                            }
+                        )
+                        guard !Task.isCancelled,
+                              openGraphPath == expectedPath,
+                              decodeMaxPixelSize == expectedPx
+                        else {
+                            return
+                        }
+                        if let image {
+                            onImageResolved?(image)
+                            state = .loaded(image)
+                        } else {
+                            state = .failed
                         }
                     }
                 }

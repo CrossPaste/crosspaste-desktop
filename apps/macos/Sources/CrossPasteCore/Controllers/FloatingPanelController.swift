@@ -514,6 +514,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         RichTextPreviewCache.shared.trim()
         FileIconCache.shared.trim()
         VideoThumbnailCache.shared.trim()
+        MemoryPressureReleaser.relieveIdleMemory()
     }
 
     private func scheduleIdleTeardown() {

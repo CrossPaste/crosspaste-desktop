@@ -313,8 +313,9 @@ public final class ImageMetadataCache: @unchecked Sendable {
 
         let ext = (path as NSString).pathExtension.lowercased()
         let url = URL(fileURLWithPath: path)
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
 
-        if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+        if let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) {
             let frameCount = CGImageSourceGetCount(source)
             var width: Int?
             var height: Int?
@@ -423,7 +424,8 @@ public final class AnimatedImageFrameDecoder: @unchecked Sendable {
 
     public init?(path: String, maxPixelSize: Int) {
         let url = URL(fileURLWithPath: path)
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
             return nil
         }
         let count = CGImageSourceGetCount(source)
@@ -686,17 +688,21 @@ public struct StaticImageSidePreviewView: View {
                 state = .loading
                 let expectedPath = path
                 let expectedSize = requestedPixels
-                ImageCache.shared.loadImage(
+                let image = await ImageCache.shared.loadImage(
                     path: expectedPath,
                     maxPixelSize: expectedSize
-                ) { image in
-                    guard path == expectedPath && maxPixelSize == expectedSize else { return }
-                    if let image {
-                        onImageResolved?(image)
-                        state = .loaded(image)
-                    } else {
-                        state = .failed
-                    }
+                )
+                guard !Task.isCancelled,
+                      path == expectedPath,
+                      maxPixelSize == expectedSize
+                else {
+                    return
+                }
+                if let image {
+                    onImageResolved?(image)
+                    state = .loaded(image)
+                } else {
+                    state = .failed
                 }
             }
         }

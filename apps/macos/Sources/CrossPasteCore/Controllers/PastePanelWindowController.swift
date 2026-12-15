@@ -512,6 +512,7 @@ public final class PastePanelWindowController: NSObject, NSMenuItemValidation {
         listPanel.orderOut(nil)
         listPanel.close()
         _listPanel = nil
+        MemoryPressureReleaser.relieveIdleMemory()
     }
 
     // MARK: - Window Setup

@@ -357,6 +357,7 @@ impl CleanScheduler {
                                     return Err(err);
                                 }
                             }
+                            pdao.shrink_memory();
                             Ok::<(), crosspaste_storage::Error>(())
                         }).await;
 

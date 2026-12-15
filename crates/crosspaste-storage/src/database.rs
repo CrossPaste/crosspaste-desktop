@@ -69,6 +69,11 @@ impl Database {
         self.paste_changes
             .send_modify(|rev| *rev = rev.wrapping_add(1));
     }
+
+    /// Releases unused SQLite page-cache memory back to the OS allocator (`PRAGMA shrink_memory`).
+    pub fn shrink_memory(&self) {
+        let _ = self.connection().execute_batch("PRAGMA shrink_memory;");
+    }
 }
 
 fn install_paste_change_hooks(
@@ -100,6 +105,9 @@ fn apply_pragmas(conn: &Connection) -> Result<()> {
     conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "busy_timeout", 10_000)?;
+    // Cap SQLite's page cache at 1 MiB (down from the 2 MiB default) so background cleanup scans
+    // do not retain multi-megabyte idle heap buffers in the desktop resident footprint.
+    conn.pragma_update(None, "cache_size", -1024)?;
     // The bundled SQLite turns foreign keys on by default; sqlite-jdbc leaves them off, and
     // the DAOs rely on that: they delete tag links themselves, and the schema's
     // `ON DELETE CASCADE` has never fired on a Kotlin database.
@@ -340,5 +348,16 @@ mod tests {
         assert_eq!(db.paste_change_revision(), 1);
         assert!(rx.has_changed().unwrap());
         assert_eq!(*rx.borrow_and_update(), 1);
+    }
+
+    #[test]
+    fn database_caps_cache_size_and_supports_shrink_memory() {
+        let db = Database::open_in_memory().unwrap();
+        let cache_size: i64 = db
+            .connection()
+            .pragma_query_value(None, "cache_size", |row| row.get(0))
+            .unwrap();
+        assert_eq!(cache_size, -1024);
+        db.shrink_memory();
     }
 }

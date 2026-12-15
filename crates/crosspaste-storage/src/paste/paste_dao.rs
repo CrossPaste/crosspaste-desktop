@@ -357,6 +357,11 @@ impl SqlPasteDao {
         &self.user_data_path_provider
     }
 
+    /// Releases unused SQLite page-cache memory after bulk maintenance scans.
+    pub fn shrink_memory(&self) {
+        self.database.shrink_memory();
+    }
+
     /// Subscribes to committed paste history mutations on the underlying database.
     pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.database.subscribe_paste_changes()

@@ -437,6 +437,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         window.orderOut(nil)
         window.close()
         self.window = nil
+        MemoryPressureReleaser.relieveIdleMemory()
     }
 
     private func scheduleIdleTeardown() {
