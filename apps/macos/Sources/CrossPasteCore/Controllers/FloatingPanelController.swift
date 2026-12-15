@@ -87,7 +87,7 @@ public final class CrossPastePanel: NSPanel {
             contentRect: contentRect,
             styleMask: [.nonactivatingPanel, .borderless],
             backing: .buffered,
-            defer: false
+            defer: true
         )
         isFloatingPanel = true
         // Match Kotlin MacosApi.swift (`CGWindowLevelForKey(.popUpMenuWindow)`), keeping the
@@ -151,6 +151,13 @@ public final class CrossPastePanel: NSPanel {
         }
     }
 
+    public func removeBackdrop() {
+        appliedBackdropIsDark = nil
+        backdropContainer.subviews
+            .filter { $0.identifier == Self.backdropLayerIdentifier }
+            .forEach { $0.removeFromSuperview() }
+    }
+
     private func makeBackdropView(bounds: NSRect) -> NSView {
         #if arch(arm64)
         if #available(macOS 26.0, *),
@@ -192,16 +199,21 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     public var onOpenTutorial: (() -> Void)?
     public private(set) var showTutorialButton: Bool = false
 
+    public nonisolated static let defaultIdleTeardownDelaySeconds: TimeInterval = 15
+
     private let lifecycle: AppLifecycleController
     private let notificationStore: NotificationStore?
     private let pluginsStore: PluginsStore?
     private let pasteController: PasteActionController
     private let permissionChecker: AccessibilityPermissionChecking
     private let fallbackHUD: FallbackHUD
-    private let panel: CrossPastePanel
+    private let idleTeardownDelaySeconds: TimeInterval
+    private var panel: CrossPastePanel?
+    private var lastPanelFrame: NSRect
     private let bubbleController: BubbleWindowController
 
     private var hostingView: NSHostingView<HistoryPanelView>?
+    private var idleTeardownTask: Task<Void, Never>?
     private var isShowingHeightPreview = false
     private var previousApp: NSRunningApplication?
     private var outsideClickMonitor: Any?
@@ -231,7 +243,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     public var onBeforeSendPasteKeystroke: (() -> Void)?
 
     public var isVisible: Bool {
-        panel.isVisible
+        panel?.isVisible ?? false
     }
 
     public var isBubbleVisible: Bool {
@@ -243,11 +255,19 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     public var panelFrame: NSRect {
-        panel.frame
+        panel?.frame ?? lastPanelFrame
     }
 
     public var panelAppearanceName: NSAppearance.Name? {
-        panel.appearance?.name
+        if let panel {
+            return panel.appearance?.name
+        }
+        return Self.resolveIsDark(themeMode: store.themeMode) ? .vibrantDark : .vibrantLight
+    }
+
+    /// True while the underlying `CrossPastePanel` or SwiftUI `NSHostingView` is resident.
+    public var hasResidentPanel: Bool {
+        panel != nil || hostingView != nil
     }
 
     public var typeFilterMenuAppearanceName: NSAppearance.Name? {
@@ -282,7 +302,8 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         pluginsStore: PluginsStore? = nil,
         pasteController: PasteActionController? = nil,
         permissionChecker: AccessibilityPermissionChecking = SystemAccessibilityChecker(),
-        fallbackHUD: FallbackHUD? = nil
+        fallbackHUD: FallbackHUD? = nil,
+        idleTeardownDelaySeconds: TimeInterval = FloatingPanelController.defaultIdleTeardownDelaySeconds
     ) {
         self.store = store
         self.lifecycle = lifecycle
@@ -291,19 +312,19 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         self.pasteController = pasteController ?? PasteActionController()
         self.permissionChecker = permissionChecker
         self.fallbackHUD = fallbackHUD ?? FallbackHUD()
-        self.panel = CrossPastePanel(
-            contentRect: NSRect(x: 0, y: 0, width: 1200, height: SearchWindowMetrics.defaultHeight)
-        )
+        self.idleTeardownDelaySeconds = max(idleTeardownDelaySeconds, 0)
+        self.lastPanelFrame = NSRect(x: 0, y: 0, width: 1200, height: SearchWindowMetrics.defaultHeight)
         self.bubbleController = BubbleWindowController(localeStore: store.localeStore)
         super.init()
-        self.panel.delegate = self
         self.bubbleController.onClosed = { [weak self] restoreSearchFocus in
             guard let self else { return }
             self.activeBubblePasteId = nil
-            self.rebuildContentView()
-            if restoreSearchFocus && self.panel.isVisible {
-                self.panel.orderFrontRegardless()
-                self.panel.makeKey()
+            if self.panel != nil {
+                self.rebuildContentView()
+            }
+            if restoreSearchFocus, let panel = self.panel, panel.isVisible {
+                panel.orderFrontRegardless()
+                panel.makeKey()
             }
         }
         self.bubbleController.onFocusLostToExternalApp = { [weak self] in
@@ -333,8 +354,6 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
                 self.store.bannerMessage = title
             }
         }
-        rebuildContentView()
-        applyPanelBackdrop()
         self.systemThemeObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
             object: nil,
@@ -356,20 +375,21 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     deinit {
+        idleTeardownTask?.cancel()
         if let observer = systemThemeObserver {
             DistributedNotificationCenter.default().removeObserver(observer)
         }
     }
 
     public var isKeyWindow: Bool {
-        panel.isKeyWindow
+        panel?.isKeyWindow ?? false
     }
 
     /// Closes an open type-filter popup while keeping the search window open (matching Kotlin
     /// `DesktopShortKeysAction.hideWindow`: one Esc, one layer).
     @discardableResult
     public func dismissTypeMenuIfOpen() -> Bool {
-        guard panel.isVisible, store.isTypeMenuOpen else {
+        guard isVisible, store.isTypeMenuOpen else {
             return false
         }
         dismissTypeFilterMenu(restoreZone: true)
@@ -380,7 +400,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     /// keeping the search window open.
     @discardableResult
     public func dismissActiveOverlayIfOpen() -> Bool {
-        guard panel.isVisible else { return false }
+        guard isVisible else { return false }
         if bubbleController.isVisible {
             closeBubbleEditor(restoreSearchFocus: true)
             return true
@@ -405,7 +425,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     public func togglePanel() {
-        if panel.isVisible {
+        if isVisible {
             hidePanel(restoreFocus: true)
         } else {
             showPanel()
@@ -418,7 +438,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             return
         }
 
+        cancelIdleTeardown()
         isShowingHeightPreview = false
+        let panel = ensurePanel()
         if !panel.isVisible {
             // Reopening the Search Window interrupts any still-pending items from an earlier
             // sequential multi-paste batch so background pastes cannot overwrite the clipboard
@@ -451,7 +473,11 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         removeOutsideClickMonitor()
         removeLocalKeyMonitors()
         store.deactivateSubscription()
-        panel.orderOut(nil)
+        if let panel {
+            lastPanelFrame = panel.frame
+            panel.orderOut(nil)
+        }
+        scheduleIdleTeardown()
 
         let targetApp = previousApp
         previousApp = nil
@@ -460,8 +486,66 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         }
     }
 
+    /// Immediately tears down the hidden search panel, its SwiftUI hosting tree, liquid-glass
+    /// backdrop, rendered card models, and transient media caches when idle.
+    public func teardownIdleResourcesIfHidden() {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+        guard !isShowingHeightPreview, !bubbleController.isVisible else { return }
+        if let panel {
+            guard !panel.isVisible, panel.attachedSheet == nil else { return }
+            lastPanelFrame = panel.frame
+            hostingView?.removeFromSuperview()
+            hostingView = nil
+            panel.removeBackdrop()
+            panel.delegate = nil
+            panel.contentView = nil
+            panel.orderOut(nil)
+            panel.close()
+            self.panel = nil
+        } else {
+            hostingView?.removeFromSuperview()
+            hostingView = nil
+        }
+        cardCenterXResolver = nil
+        bubbleController.teardownIdleWindow()
+        store.releaseIdleItems()
+        ImageCache.shared.trimTransientCaches()
+        RichTextPreviewCache.shared.trim()
+        FileIconCache.shared.trim()
+        VideoThumbnailCache.shared.trim()
+    }
+
+    private func scheduleIdleTeardown() {
+        idleTeardownTask?.cancel()
+        let delay = idleTeardownDelaySeconds
+        idleTeardownTask = Task { @MainActor [weak self] in
+            if delay > 0 {
+                let ns = UInt64((delay * 1_000_000_000.0).rounded())
+                try? await Task.sleep(nanoseconds: ns)
+            }
+            guard !Task.isCancelled else { return }
+            self?.teardownIdleResourcesIfHidden()
+        }
+    }
+
+    private func cancelIdleTeardown() {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+    }
+
+    private func ensurePanel() -> CrossPastePanel {
+        if let existing = panel {
+            return existing
+        }
+        let created = CrossPastePanel(contentRect: lastPanelFrame)
+        created.delegate = self
+        panel = created
+        return created
+    }
+
     public func openBubbleEditor(pasteId: Int64, itemCenterX: CGFloat? = nil) {
-        guard let host = lifecycle.activeHost, panel.isVisible else { return }
+        guard let host = lifecycle.activeHost, let panel, panel.isVisible else { return }
         dismissTypeFilterMenu(restoreZone: false)
         store.showTop9Badges = false
         activeBubblePasteId = pasteId
@@ -489,8 +573,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     /// Shows the bottom search window non-activating at `height` while the user drags the
     /// Appearance -> Search Window Height slider (1:1 with Kotlin `showSearchWindowPreview`).
     public func showHeightPreview(height: CGFloat) {
+        cancelIdleTeardown()
         let clamped = SearchWindowMetrics.clampHeight(height)
         isShowingHeightPreview = true
+        let panel = ensurePanel()
         if let host = lifecycle.activeHost, !panel.isVisible {
             store.activateSubscription(host: host)
         }
@@ -510,14 +596,18 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         guard isShowingHeightPreview else { return }
         isShowingHeightPreview = false
         store.deactivateSubscription()
-        panel.orderOut(nil)
+        if let panel {
+            lastPanelFrame = panel.frame
+            panel.orderOut(nil)
+        }
+        scheduleIdleTeardown()
     }
 
     public func updateConfiguredHeight(_ height: CGFloat) {
         guard !isShowingHeightPreview else { return }
         let clamped = SearchWindowMetrics.clampHeight(height)
         store.updateSearchWindowHeight(clamped)
-        if panel.isVisible {
+        if isVisible {
             positionPanelAtBottomOfActiveScreen(height: clamped)
         }
     }
@@ -530,17 +620,20 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     public func updateShowTutorialButton(_ visible: Bool) {
         guard showTutorialButton != visible else { return }
         showTutorialButton = visible
-        rebuildContentView()
+        if panel != nil {
+            rebuildContentView()
+        }
     }
 
     private func applyPanelBackdrop() {
         let isDark = Self.resolveIsDark(themeMode: store.themeMode)
-        panel.applyAcrylicBackdrop(isDark: isDark)
+        panel?.applyAcrylicBackdrop(isDark: isDark)
         typeFilterMenuPresenter.updateAppearance(isDark: isDark)
         bubbleController.updateAppearance(themeMode: store.themeMode, fontFamily: store.uiFontFamily)
     }
 
     public func windowDidResignKey(_ notification: Notification) {
+        guard let panel else { return }
         // Don't dismiss the panel when its own sheet (detail preview) or modal bubble editor is active.
         if panel.attachedSheet != nil || bubbleController.isVisible {
             return
@@ -571,6 +664,8 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             screenFrame: screenFrame,
             searchWindowHeight: height
         )
+        lastPanelFrame = targetFrame
+        let panel = ensurePanel()
         panel.setFrame(targetFrame, display: true)
         if let contentView = panel.contentView {
             contentView.frame = NSRect(origin: .zero, size: targetFrame.size)
@@ -636,7 +731,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
                 }
                 if let updatedCenterX = self.cardCenterXResolver?(pasteId) {
                     self.bubbleController.updateAnchor(
-                        searchFrame: self.panel.frame,
+                        searchFrame: self.panelFrame,
                         itemCenterX: updatedCenterX
                     )
                 } else if !self.store.items.contains(where: { $0.id == pasteId }) {
@@ -651,6 +746,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         if let hostingView {
             hostingView.rootView = rootView
         } else {
+            let panel = ensurePanel()
             let hosting = NSHostingView(rootView: rootView)
             // Keep the controller in sole command of the window frame so SwiftUI intrinsic sizing
             // never shifts or resizes the bottom-docked panel.
@@ -666,6 +762,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     private func presentTypeFilterMenu(searchFieldFrame: CGRect?) {
+        guard let panel else { return }
         if typeFilterMenuPresenter.isPresented {
             dismissTypeFilterMenu(restoreZone: true)
             return
@@ -758,12 +855,12 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
 
         localFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             Task { @MainActor [weak self] in
-                guard let self, self.panel.isVisible else { return }
+                guard let self, let panel = self.panel, panel.isVisible else { return }
                 let showBadges = PanelKeyShortcutRouter.shouldShowTop9Badges(modifierFlags: event.modifierFlags)
                     && !self.store.isTypeMenuOpen
                     && !self.bubbleController.isVisible
-                    && self.panel.attachedSheet == nil
-                    && self.panel.isKeyWindow
+                    && panel.attachedSheet == nil
+                    && panel.isKeyWindow
                 if self.store.showTop9Badges != showBadges {
                     self.store.showTop9Badges = showBadges
                 }
@@ -772,9 +869,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         }
 
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.panel.isVisible else { return event }
+            guard let self, let panel = self.panel, panel.isVisible else { return event }
             if self.bubbleController.isVisible {
-                if event.window === self.panel {
+                if event.window === panel {
                     if event.keyCode == 53 {
                         self.closeBubbleEditor(restoreSearchFocus: true)
                     } else {
@@ -784,10 +881,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
                 }
                 return event
             }
-            guard event.window === self.panel else { return event }
-            guard self.panel.attachedSheet == nil, self.panel.isKeyWindow else { return event }
+            guard event.window === panel else { return event }
+            guard panel.attachedSheet == nil, panel.isKeyWindow else { return event }
 
-            let activeTextView = self.panel.firstResponder as? NSTextView
+            let activeTextView = panel.firstResponder as? NSTextView
             let isEditingText = activeTextView != nil
             let hasMarkedText = activeTextView?.hasMarkedText() ?? false
 
@@ -913,11 +1010,12 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         // AppKit's native `NSScrollView`.
         localScrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
             guard let self,
-                  self.panel.isVisible,
+                  let panel = self.panel,
+                  panel.isVisible,
                   !self.bubbleController.isVisible,
-                  self.panel.attachedSheet == nil,
-                  event.window === self.panel,
-                  let contentView = self.panel.contentView,
+                  panel.attachedSheet == nil,
+                  event.window === panel,
+                  let contentView = panel.contentView,
                   let hitView = contentView.hitTest(event.locationInWindow),
                   let scrollView = Self.enclosingHorizontalScrollView(for: hitView),
                   let documentView = scrollView.documentView
@@ -1076,9 +1174,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         removeOutsideClickMonitor()
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.panel.isVisible, self.panel.attachedSheet == nil else { return }
+                guard let self, let panel = self.panel, panel.isVisible, panel.attachedSheet == nil else { return }
                 let clickLocation = NSEvent.mouseLocation
-                let insidePanel = self.panel.frame.contains(clickLocation)
+                let insidePanel = panel.frame.contains(clickLocation)
                 let insideBubble = self.bubbleController.isVisible && self.bubbleController.panelFrame.contains(clickLocation)
                 let insideTypeMenu = self.typeFilterMenuPresenter.presentedFrame?.contains(clickLocation) ?? false
                 let insideStatusItem = self.statusItemScreenFrameProvider?()?.contains(clickLocation) ?? false

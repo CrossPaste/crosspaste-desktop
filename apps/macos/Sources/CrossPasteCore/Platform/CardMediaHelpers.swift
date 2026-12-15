@@ -124,9 +124,18 @@ public final class RichTextPreviewCache: @unchecked Sendable {
     )
 
     public init() {
-        attributedCache.countLimit = 128
-        swiftUIAttributedCache.countLimit = 128
-        htmlDocumentCache.countLimit = 128
+        attributedCache.countLimit = 64
+        attributedCache.totalCostLimit = 4 * 1024 * 1024
+        swiftUIAttributedCache.countLimit = 64
+        swiftUIAttributedCache.totalCostLimit = 4 * 1024 * 1024
+        htmlDocumentCache.countLimit = 64
+        htmlDocumentCache.totalCostLimit = 2 * 1024 * 1024
+    }
+
+    public func trim() {
+        attributedCache.removeAllObjects()
+        swiftUIAttributedCache.removeAllObjects()
+        htmlDocumentCache.removeAllObjects()
     }
 
     public func cached(key: String) -> NSAttributedString? {
@@ -151,9 +160,14 @@ public final class RichTextPreviewCache: @unchecked Sendable {
 
     private func storeRendered(_ rendered: NSAttributedString, forKey cacheKey: String) {
         let nsKey = cacheKey as NSString
-        attributedCache.setObject(rendered, forKey: nsKey)
+        let estimatedCost = max(rendered.length * 16, 1)
+        attributedCache.setObject(rendered, forKey: nsKey, cost: estimatedCost)
         if let converted = try? AttributedString(rendered, including: \.appKit) {
-            swiftUIAttributedCache.setObject(CachedSwiftUIAttributedStringBox(converted), forKey: nsKey)
+            swiftUIAttributedCache.setObject(
+                CachedSwiftUIAttributedStringBox(converted),
+                forKey: nsKey,
+                cost: estimatedCost
+            )
         }
     }
 
@@ -194,7 +208,11 @@ public final class RichTextPreviewCache: @unchecked Sendable {
 
             queue.async { [weak self] in
                 let document = CrossPasteFFI.parseHtmlToRichText(html: html)
-                self?.htmlDocumentCache.setObject(CachedRichTextDocumentBox(document), forKey: docCacheKey)
+                self?.htmlDocumentCache.setObject(
+                    CachedRichTextDocumentBox(document),
+                    forKey: docCacheKey,
+                    cost: max(html.utf8.count, 1)
+                )
                 Task { @MainActor [weak self] in
                     let baseFont = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: fontSize, weight: .regular)
                     let defaultTextColor = defaultTextColorArgb.map { NSColor(argb: UInt32(bitPattern: $0)) } ?? .labelColor
@@ -403,8 +421,50 @@ public final class FileIconCache: @unchecked Sendable {
     )
 
     public init() {
-        cache.countLimit = 256
-        extensionCache.countLimit = 128
+        cache.countLimit = 96
+        cache.totalCostLimit = 8 * 1024 * 1024
+        extensionCache.countLimit = 64
+        extensionCache.totalCostLimit = 4 * 1024 * 1024
+    }
+
+    public func trim() {
+        cache.removeAllObjects()
+        extensionCache.removeAllObjects()
+    }
+
+    private static func rasterizeIcon(_ icon: NSImage, pointSize: CGFloat) -> (image: NSImage, cost: Int) {
+        let clampedPointSize = max(pointSize, 1)
+        let targetSize = NSSize(width: clampedPointSize, height: clampedPointSize)
+        let pixelEdge = max(Int((clampedPointSize * 2.0).rounded()), 1)
+        var proposedRect = NSRect(origin: .zero, size: targetSize)
+
+        if let cgImage = icon.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil) {
+            if cgImage.width <= pixelEdge && cgImage.height <= pixelEdge {
+                let singleRep = NSImage(cgImage: cgImage, size: targetSize)
+                return (singleRep, max(cgImage.bytesPerRow * cgImage.height, 1))
+            }
+            let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            if let ctx = CGContext(
+                data: nil,
+                width: pixelEdge,
+                height: pixelEdge,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) {
+                ctx.interpolationQuality = .high
+                ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: pixelEdge, height: pixelEdge))
+                if let downsampled = ctx.makeImage() {
+                    let singleRep = NSImage(cgImage: downsampled, size: targetSize)
+                    return (singleRep, max(downsampled.bytesPerRow * downsampled.height, 1))
+                }
+            }
+        }
+
+        let fallback = (icon.copy() as? NSImage) ?? icon
+        fallback.size = targetSize
+        return (fallback, max(pixelEdge * pixelEdge * 4, 1))
     }
 
     private static func cacheKey(forPath path: String?, pointSize: CGFloat) -> String {
@@ -433,9 +493,8 @@ public final class FileIconCache: @unchecked Sendable {
         } else {
             icon = NSWorkspace.shared.icon(for: .data)
         }
-        let sized = (icon.copy() as? NSImage) ?? icon
-        sized.size = NSSize(width: pointSize, height: pointSize)
-        extensionCache.setObject(sized, forKey: key)
+        let (sized, cost) = Self.rasterizeIcon(icon, pointSize: pointSize)
+        extensionCache.setObject(sized, forKey: key, cost: cost)
         return sized
     }
 
@@ -464,8 +523,8 @@ public final class FileIconCache: @unchecked Sendable {
 
         queue.async { [weak self] in
             guard let self else { return }
-            let resolved = self.resolveSync(forPath: path, pointSize: pointSize)
-            self.cache.setObject(resolved, forKey: key as NSString)
+            let (resolved, cost) = self.resolveSyncWithCost(forPath: path, pointSize: pointSize)
+            self.cache.setObject(resolved, forKey: key as NSString, cost: cost)
 
             self.lock.lock()
             let callbacks = self.inFlight.removeValue(forKey: key) ?? []
@@ -484,12 +543,12 @@ public final class FileIconCache: @unchecked Sendable {
         if let cached = cache.object(forKey: key as NSString) {
             return cached
         }
-        let sized = resolveSync(forPath: path, pointSize: pointSize)
-        cache.setObject(sized, forKey: key as NSString)
+        let (sized, cost) = resolveSyncWithCost(forPath: path, pointSize: pointSize)
+        cache.setObject(sized, forKey: key as NSString, cost: cost)
         return sized
     }
 
-    private func resolveSync(forPath path: String?, pointSize: CGFloat) -> NSImage {
+    private func resolveSyncWithCost(forPath path: String?, pointSize: CGFloat) -> (NSImage, Int) {
         let icon: NSImage
         if let path, !path.isEmpty, FileManager.default.fileExists(atPath: path) {
             icon = NSWorkspace.shared.icon(forFile: path)
@@ -504,9 +563,7 @@ public final class FileIconCache: @unchecked Sendable {
             icon = NSWorkspace.shared.icon(for: .data)
         }
 
-        let sized = (icon.copy() as? NSImage) ?? icon
-        sized.size = NSSize(width: pointSize, height: pointSize)
-        return sized
+        return Self.rasterizeIcon(icon, pointSize: pointSize)
     }
 }
 
@@ -577,7 +634,12 @@ public final class VideoThumbnailCache: @unchecked Sendable {
     )
 
     public init() {
-        cache.countLimit = 128
+        cache.countLimit = 48
+        cache.totalCostLimit = 12 * 1024 * 1024
+    }
+
+    public func trim() {
+        cache.removeAllObjects()
     }
 
     public static func isVideoFile(path: String) -> Bool {
@@ -619,7 +681,11 @@ public final class VideoThumbnailCache: @unchecked Sendable {
             let image = Self.generateViaQuickLook(url: url, maxPixelSize: maxPixelSize)
                 ?? Self.generateViaAVFoundation(url: url, maxPixelSize: maxPixelSize)
             if let image {
-                self.cache.setObject(image, forKey: path as NSString)
+                self.cache.setObject(
+                    image,
+                    forKey: path as NSString,
+                    cost: ImageCache.estimatedBitmapCost(for: image)
+                )
             }
 
             self.lock.lock()

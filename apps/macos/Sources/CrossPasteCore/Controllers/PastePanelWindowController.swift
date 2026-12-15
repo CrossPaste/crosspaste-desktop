@@ -34,7 +34,7 @@ public final class PastePanelListPanel: NSPanel {
             contentRect: contentRect,
             styleMask: [.nonactivatingPanel, .borderless],
             backing: .buffered,
-            defer: false
+            defer: true
         )
         title = PastePanelMetrics.panelWindowTitle
         isFloatingPanel = true
@@ -90,6 +90,13 @@ public final class PastePanelListPanel: NSPanel {
         }
     }
 
+    public func removeBackdrop() {
+        appliedBackdropIsDark = nil
+        backdropContainer.subviews
+            .filter { $0.identifier == Self.backdropLayerIdentifier }
+            .forEach { $0.removeFromSuperview() }
+    }
+
     private func makeBackdropView(bounds: NSRect) -> NSView {
         #if arch(arm64)
         if #available(macOS 26.0, *),
@@ -133,7 +140,7 @@ public final class PastePanelButtonPanel: NSPanel {
             contentRect: contentRect,
             styleMask: [.nonactivatingPanel, .borderless],
             backing: .buffered,
-            defer: false
+            defer: true
         )
         title = PastePanelMetrics.buttonWindowTitle
         isFloatingPanel = true
@@ -281,15 +288,21 @@ public final class PastePanelWindowController: NSObject, NSMenuItemValidation {
     public var onQuitApplication: (() -> Void)?
     public var isQuitEnabled: (() -> Bool)?
 
+    public nonisolated static let defaultListIdleTeardownDelaySeconds: TimeInterval = 15
+
     private let lifecycle: AppLifecycleController
     private let localeStore: LocaleStore
     private let notificationStore: NotificationStore
     private let fullscreenProbe: @Sendable (NSRect, CGFloat) -> Bool
     private let fullscreenPollIntervalNanoseconds: UInt64
+    private let listIdleTeardownDelaySeconds: TimeInterval
 
-    private let buttonPanel: PastePanelButtonPanel
-    private let listPanel: PastePanelListPanel
-    private let buttonInteractionView: PastePanelButtonInteractionView
+    private var _buttonPanel: PastePanelButtonPanel?
+    private var _listPanel: PastePanelListPanel?
+    private var buttonInteractionView: PastePanelButtonInteractionView?
+    private var listHostingView: NonActivatingHostingView<PastePanelContentView>?
+    private var listIdleTeardownTask: Task<Void, Never>?
+    private var lastListPanelFrame: NSRect = NSRect(origin: .zero, size: PastePanelMetrics.panelSize)
 
     private var buttonEnabled: Bool = false
     private var buttonSuppressedForFullscreen: Bool = false
@@ -303,19 +316,30 @@ public final class PastePanelWindowController: NSObject, NSMenuItemValidation {
     private var systemAppearanceCancellable: AnyCancellable?
 
     public var isButtonVisible: Bool {
-        buttonPanel.isVisible
+        _buttonPanel?.isVisible ?? false
     }
 
     public var isPanelVisible: Bool {
-        listPanel.isVisible
+        _listPanel?.isVisible ?? false
     }
 
     public var buttonFrame: NSRect {
-        buttonPanel.frame
+        _buttonPanel?.frame ?? rememberedButtonFrame ?? NSRect(
+            origin: .zero,
+            size: NSSize(width: currentButtonSize, height: currentButtonSize)
+        )
     }
 
     public var panelFrame: NSRect {
-        listPanel.frame
+        _listPanel?.frame ?? lastListPanelFrame
+    }
+
+    public var hasResidentButtonWindow: Bool {
+        _buttonPanel != nil
+    }
+
+    public var hasResidentListWindow: Bool {
+        _listPanel != nil || listHostingView != nil
     }
 
     public var isSuppressedForFullscreen: Bool {
@@ -329,12 +353,14 @@ public final class PastePanelWindowController: NSObject, NSMenuItemValidation {
         permissionChecker: AccessibilityPermissionChecking = SystemAccessibilityChecker(),
         keystrokeDispatcher: PasteKeystrokeDispatching = SystemPasteKeystrokeDispatcher(),
         fullscreenPollIntervalNanoseconds: UInt64 = PastePanelMetrics.fullscreenPollIntervalNanoseconds,
-        fullscreenProbe: (@Sendable (NSRect, CGFloat) -> Bool)? = nil
+        fullscreenProbe: (@Sendable (NSRect, CGFloat) -> Bool)? = nil,
+        listIdleTeardownDelaySeconds: TimeInterval = PastePanelWindowController.defaultListIdleTeardownDelaySeconds
     ) {
         self.lifecycle = lifecycle
         self.localeStore = localeStore
         self.notificationStore = notificationStore
         self.fullscreenPollIntervalNanoseconds = fullscreenPollIntervalNanoseconds
+        self.listIdleTeardownDelaySeconds = max(listIdleTeardownDelaySeconds, 0)
         self.fullscreenProbe = fullscreenProbe ?? { frame, primaryHeight in
             PastePanelMetrics.isFullScreenAppOnDisplay(
                 appKitFrame: frame,
@@ -351,27 +377,14 @@ public final class PastePanelWindowController: NSObject, NSMenuItemValidation {
             keystrokeDispatcher: keystrokeDispatcher
         )
 
-        let initialButtonFrame = NSRect(
-            origin: .zero,
-            size: NSSize(width: PastePanelMetrics.normalButtonSize, height: PastePanelMetrics.normalButtonSize)
-        )
-        self.buttonPanel = PastePanelButtonPanel(contentRect: initialButtonFrame)
-        self.listPanel = PastePanelListPanel(
-            contentRect: NSRect(origin: .zero, size: PastePanelMetrics.panelSize)
-        )
-        self.buttonInteractionView = PastePanelButtonInteractionView(
-            frame: NSRect(origin: .zero, size: initialButtonFrame.size)
-        )
-
         super.init()
 
-        setupButtonContent()
-        setupListContent()
         setupObservers()
     }
 
     deinit {
         fullscreenPollTask?.cancel()
+        listIdleTeardownTask?.cancel()
         if let screenChangeObserver {
             NotificationCenter.default.removeObserver(screenChangeObserver)
         }
@@ -419,9 +432,10 @@ public final class PastePanelWindowController: NSObject, NSMenuItemValidation {
         guard buttonSuppressedForFullscreen != suppressed else { return }
         buttonSuppressedForFullscreen = suppressed
         if suppressed {
-            buttonPanel.orderOut(nil)
+            _buttonPanel?.orderOut(nil)
             buttonState.isHovered = false
         } else {
+            let buttonPanel = ensureButtonPanel()
             buttonPanel.ensurePopUpMenuLevel()
             buttonPanel.orderFrontRegardless()
         }
@@ -435,6 +449,7 @@ public final class PastePanelWindowController: NSObject, NSMenuItemValidation {
             return false
         }
         buttonSuppressedForFullscreen = false
+        let buttonPanel = ensureButtonPanel()
         buttonPanel.ensurePopUpMenuLevel()
         buttonPanel.orderFrontRegardless()
         return true
@@ -450,9 +465,11 @@ public final class PastePanelWindowController: NSObject, NSMenuItemValidation {
 
     public func showPanel() {
         guard let host = lifecycle.activeHost else { return }
+        cancelListIdleTeardown()
         panelRequestedOpen = true
         buttonState.isPanelOpen = true
 
+        let listPanel = ensureListPanel()
         positionPanelBesideButton()
         applyPanelBackdrop()
         store.onShown(host: host)
@@ -464,8 +481,12 @@ public final class PastePanelWindowController: NSObject, NSMenuItemValidation {
         panelRequestedOpen = false
         buttonState.isPanelOpen = false
         store.onHidden()
-        if listPanel.isVisible {
-            listPanel.orderOut(nil)
+        if let listPanel = _listPanel {
+            lastListPanelFrame = listPanel.frame
+            if listPanel.isVisible {
+                listPanel.orderOut(nil)
+            }
+            scheduleListIdleTeardown()
         }
     }
 
@@ -477,9 +498,59 @@ public final class PastePanelWindowController: NSObject, NSMenuItemValidation {
         hideButtonAndPanel()
     }
 
+    /// Immediately releases the hidden Quick Paste Panel and its SwiftUI hosting tree.
+    public func teardownIdleListPanelIfHidden() {
+        listIdleTeardownTask?.cancel()
+        listIdleTeardownTask = nil
+        guard !panelRequestedOpen else { return }
+        guard let listPanel = _listPanel, !listPanel.isVisible else { return }
+        lastListPanelFrame = listPanel.frame
+        listHostingView?.removeFromSuperview()
+        listHostingView = nil
+        listPanel.removeBackdrop()
+        listPanel.contentView = nil
+        listPanel.orderOut(nil)
+        listPanel.close()
+        _listPanel = nil
+    }
+
     // MARK: - Window Setup
 
-    private func setupButtonContent() {
+    private func ensureButtonPanel() -> PastePanelButtonPanel {
+        if let existing = _buttonPanel {
+            return existing
+        }
+        let initialFrame = rememberedButtonFrame ?? NSRect(
+            origin: .zero,
+            size: NSSize(width: currentButtonSize, height: currentButtonSize)
+        )
+        let panel = PastePanelButtonPanel(contentRect: initialFrame)
+        let interactionView = PastePanelButtonInteractionView(
+            frame: NSRect(origin: .zero, size: initialFrame.size)
+        )
+        setupButtonContent(in: panel, interactionView: interactionView)
+        _buttonPanel = panel
+        buttonInteractionView = interactionView
+        return panel
+    }
+
+    private func ensureListPanel() -> PastePanelListPanel {
+        if let existing = _listPanel {
+            if listHostingView == nil {
+                setupListContent(in: existing)
+            }
+            return existing
+        }
+        let panel = PastePanelListPanel(contentRect: lastListPanelFrame)
+        setupListContent(in: panel)
+        _listPanel = panel
+        return panel
+    }
+
+    private func setupButtonContent(
+        in buttonPanel: PastePanelButtonPanel,
+        interactionView: PastePanelButtonInteractionView
+    ) {
         let container = NSView(frame: NSRect(origin: .zero, size: buttonPanel.frame.size))
         container.autoresizingMask = [.width, .height]
         container.wantsLayer = true
@@ -495,26 +566,26 @@ public final class PastePanelWindowController: NSObject, NSMenuItemValidation {
         buttonHosting.layer?.backgroundColor = NSColor.clear.cgColor
         container.addSubview(buttonHosting)
 
-        buttonInteractionView.autoresizingMask = [.width, .height]
-        buttonInteractionView.frame = container.bounds
-        buttonInteractionView.onHoverChanged = { [weak self] hovering in
+        interactionView.autoresizingMask = [.width, .height]
+        interactionView.frame = container.bounds
+        interactionView.onHoverChanged = { [weak self] hovering in
             self?.buttonState.isHovered = hovering
         }
-        buttonInteractionView.onPrimaryClick = { [weak self] in
+        interactionView.onPrimaryClick = { [weak self] in
             self?.togglePanel()
         }
-        buttonInteractionView.onSecondaryClick = { [weak self] localPoint, view in
+        interactionView.onSecondaryClick = { [weak self] localPoint, view in
             self?.presentButtonContextMenu(at: localPoint, in: view)
         }
-        buttonInteractionView.onMoved = { [weak self] newFrame in
+        interactionView.onMoved = { [weak self] newFrame in
             self?.handleButtonMoved(to: newFrame)
         }
-        container.addSubview(buttonInteractionView)
+        container.addSubview(interactionView)
 
         buttonPanel.contentView = container
     }
 
-    private func setupListContent() {
+    private func setupListContent(in listPanel: PastePanelListPanel) {
         let hosting = NonActivatingHostingView(
             rootView: PastePanelContentView(
                 store: store,
@@ -524,6 +595,25 @@ public final class PastePanelWindowController: NSObject, NSMenuItemValidation {
         )
         hosting.sizingOptions = []
         listPanel.installHostedView(hosting)
+        listHostingView = hosting
+    }
+
+    private func scheduleListIdleTeardown() {
+        listIdleTeardownTask?.cancel()
+        let delay = listIdleTeardownDelaySeconds
+        listIdleTeardownTask = Task { @MainActor [weak self] in
+            if delay > 0 {
+                let ns = UInt64((delay * 1_000_000_000.0).rounded())
+                try? await Task.sleep(nanoseconds: ns)
+            }
+            guard !Task.isCancelled else { return }
+            self?.teardownIdleListPanelIfHidden()
+        }
+    }
+
+    private func cancelListIdleTeardown() {
+        listIdleTeardownTask?.cancel()
+        listIdleTeardownTask = nil
     }
 
     private func setupObservers() {
@@ -560,6 +650,7 @@ public final class PastePanelWindowController: NSObject, NSMenuItemValidation {
     // MARK: - Positioning & Resizing
 
     private func showButtonWindow() {
+        let buttonPanel = ensureButtonPanel()
         let targetFrame = resolveButtonFrameForShow()
         rememberedButtonFrame = targetFrame
         buttonPanel.setFrame(targetFrame, display: true)
@@ -572,9 +663,16 @@ public final class PastePanelWindowController: NSObject, NSMenuItemValidation {
 
     private func hideButtonAndPanel() {
         hidePanel()
+        teardownIdleListPanelIfHidden()
         buttonState.isHovered = false
-        if buttonPanel.isVisible {
-            buttonPanel.orderOut(nil)
+        if let buttonPanel = _buttonPanel {
+            if buttonPanel.isVisible {
+                buttonPanel.orderOut(nil)
+            }
+            buttonPanel.contentView = nil
+            buttonPanel.close()
+            _buttonPanel = nil
+            buttonInteractionView = nil
         }
     }
 
@@ -596,12 +694,12 @@ public final class PastePanelWindowController: NSObject, NSMenuItemValidation {
         currentButtonSize = newSize
         buttonState.buttonSize = newSize
 
-        let baseFrame = rememberedButtonFrame ?? buttonPanel.frame
+        let baseFrame = rememberedButtonFrame ?? buttonFrame
         let resized = PastePanelMetrics.resizedButtonFrame(from: baseFrame, newSize: newSize)
         if rememberedButtonFrame != nil {
             rememberedButtonFrame = resized
         }
-        buttonPanel.setFrame(resized, display: true)
+        _buttonPanel?.setFrame(resized, display: true)
 
         if panelRequestedOpen {
             positionPanelBesideButton()
@@ -626,7 +724,7 @@ public final class PastePanelWindowController: NSObject, NSMenuItemValidation {
                 size: currentButtonSize
             )
             rememberedButtonFrame = reset
-            buttonPanel.setFrame(reset, display: true)
+            _buttonPanel?.setFrame(reset, display: true)
             if panelRequestedOpen {
                 positionPanelBesideButton()
             }
@@ -654,7 +752,8 @@ public final class PastePanelWindowController: NSObject, NSMenuItemValidation {
             buttonFrame: effectiveButton,
             usableFrame: usable
         )
-        listPanel.setFrame(targetFrame, display: true)
+        lastListPanelFrame = targetFrame
+        _listPanel?.setFrame(targetFrame, display: true)
     }
 
     private func activeUsableScreenFrame() -> NSRect {
@@ -666,6 +765,7 @@ public final class PastePanelWindowController: NSObject, NSMenuItemValidation {
     }
 
     private func applyPanelBackdrop() {
+        guard let listPanel = _listPanel else { return }
         let isDark = FloatingPanelController.resolveIsDark(themeMode: store.themeMode)
         listPanel.applyAcrylicBackdrop(isDark: isDark)
     }
@@ -681,7 +781,7 @@ public final class PastePanelWindowController: NSObject, NSMenuItemValidation {
             while !Task.isCancelled {
                 guard let self else { return }
                 let (frame, primaryHeight) = await MainActor.run {
-                    let frame = self.rememberedButtonFrame ?? self.buttonPanel.frame
+                    let frame = self.rememberedButtonFrame ?? self.buttonFrame
                     let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
                     return (frame, primaryHeight)
                 }

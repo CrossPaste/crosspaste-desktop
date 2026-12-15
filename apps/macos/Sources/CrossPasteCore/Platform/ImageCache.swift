@@ -27,9 +27,38 @@ public final class ImageCache: @unchecked Sendable {
         attributes: .concurrent
     )
 
-    public init(thumbnailCountLimit: Int = 256, maxSourceIconEntries: Int = 256) {
+    public static let defaultThumbnailTotalCostLimitBytes: Int = 24 * 1024 * 1024
+
+    public init(
+        thumbnailCountLimit: Int = 128,
+        maxSourceIconEntries: Int = 128,
+        thumbnailTotalCostLimit: Int = ImageCache.defaultThumbnailTotalCostLimitBytes
+    ) {
         self.thumbnailCache.countLimit = thumbnailCountLimit
+        self.thumbnailCache.totalCostLimit = max(thumbnailTotalCostLimit, 1)
         self.maxSourceIconEntries = max(maxSourceIconEntries, 1)
+    }
+
+    /// Releases transient clipboard image thumbnails while keeping a bounded set of lightweight
+    /// cropped source app icons so reopening the search panel stays snappy with minimal idle RAM.
+    public func trimTransientCaches(maxRetainedSourceIcons: Int = 48) {
+        thumbnailCache.removeAllObjects()
+        lock.lock()
+        let keepLimit = max(maxRetainedSourceIcons, 0)
+        while sourceIconOrder.count > keepLimit {
+            let evicted = sourceIconOrder.removeFirst()
+            sourceIconCache.removeValue(forKey: evicted)
+        }
+        lock.unlock()
+    }
+
+    static func estimatedBitmapCost(for image: NSImage) -> Int {
+        if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            return max(cgImage.bytesPerRow * cgImage.height, 1)
+        }
+        let width = max(Int(image.size.width.rounded()), 1)
+        let height = max(Int(image.size.height.rounded()), 1)
+        return max(width * height * 4, 1)
     }
 
     /// Number of actual decode/transform operations performed by this cache instance (for testing).
@@ -93,7 +122,11 @@ public final class ImageCache: @unchecked Sendable {
             self._decodeCount += 1
             if let decoded {
                 if transform == .none {
-                    self.thumbnailCache.setObject(decoded, forKey: key as NSString)
+                    self.thumbnailCache.setObject(
+                        decoded,
+                        forKey: key as NSString,
+                        cost: Self.estimatedBitmapCost(for: decoded)
+                    )
                 } else {
                     if self.sourceIconCache[key] == nil {
                         self.sourceIconOrder.append(key)

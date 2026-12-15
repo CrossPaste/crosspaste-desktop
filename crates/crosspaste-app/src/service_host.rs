@@ -32,6 +32,30 @@ use crate::bootstrap::{self, BootstrapError, SingleInstanceBootstrap};
 /// [`AppModule::shutdown`] has already stopped every managed service.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Lower and upper bounds for the background Tokio worker pool.
+///
+/// Desktop clipboard sync, LAN HTTP/WS, mDNS, and UI history subscriptions are I/O-light; capping
+/// worker threads avoids spawning 16+ idle OS threads (and their per-thread stacks/queues) on
+/// high-core-count machines while keeping concurrent requests responsive.
+const MIN_SERVICE_WORKER_THREADS: usize = 2;
+const MAX_SERVICE_WORKER_THREADS: usize = 4;
+
+fn service_worker_thread_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| {
+            n.get()
+                .clamp(MIN_SERVICE_WORKER_THREADS, MAX_SERVICE_WORKER_THREADS)
+        })
+        .unwrap_or(MIN_SERVICE_WORKER_THREADS)
+}
+
+fn build_service_runtime() -> io::Result<Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(service_worker_thread_count())
+        .enable_all()
+        .build()
+}
+
 /// How the service host is launched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchMode {
@@ -226,7 +250,7 @@ impl ServiceHost {
             "CrossPaste service host starting"
         );
 
-        let runtime = match Runtime::new() {
+        let runtime = match build_service_runtime() {
             Ok(runtime) => runtime,
             Err(error) => {
                 app_lock.release_lock();

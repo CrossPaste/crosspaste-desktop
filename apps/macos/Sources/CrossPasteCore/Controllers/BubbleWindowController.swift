@@ -65,30 +65,24 @@ public final class BubbleWindowController: NSObject, NSWindowDelegate {
     }
 
     private let localeStore: LocaleStore
-    private let panel: CrossPasteBubblePanel
+    private var _panel: CrossPasteBubblePanel?
     private var hostingView: NSHostingView<BubbleEditorRootView>?
     private weak var searchPanel: NSPanel?
     private var attentionTask: Task<Void, Never>?
     private var gracePeriodTask: Task<Void, Never>?
     private var ignoreFocusLoss = false
     private var isClosing = false
+    private var lastPanelFrame: NSRect = NSRect(origin: .zero, size: BubbleWindowMetrics.windowSize)
 
-    public var isVisible: Bool { panel.isVisible }
-    public var panelFrame: NSRect { panel.frame }
-    public var window: NSPanel { panel }
+    public var isVisible: Bool { _panel?.isVisible ?? false }
+    public var panelFrame: NSRect { _panel?.frame ?? lastPanelFrame }
+    public var window: NSPanel { ensurePanel() }
+    public var hasResidentWindow: Bool { _panel != nil || hostingView != nil }
 
     public init(localeStore: LocaleStore, store: BubbleEditorStore? = nil) {
         self.localeStore = localeStore
         self.store = store ?? BubbleEditorStore()
-        self.panel = CrossPasteBubblePanel(
-            contentRect: NSRect(origin: .zero, size: BubbleWindowMetrics.windowSize)
-        )
         super.init()
-        self.panel.delegate = self
-        self.panel.onEscape = { [weak self] in
-            self?.hide(restoreSearchFocus: true)
-        }
-        installContentView()
     }
 
     deinit {
@@ -98,6 +92,7 @@ public final class BubbleWindowController: NSObject, NSWindowDelegate {
 
     public func updateAppearance(themeMode: ThemeMode, fontFamily: String?) {
         store.updateAppearance(themeMode: themeMode, fontFamily: fontFamily)
+        guard let panel = _panel else { return }
         let isDark = FloatingPanelController.resolveIsDark(themeMode: themeMode)
         panel.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
     }
@@ -111,6 +106,7 @@ public final class BubbleWindowController: NSObject, NSWindowDelegate {
         themeMode: ThemeMode,
         fontFamily: String?
     ) {
+        let panel = ensurePanel()
         self.searchPanel = searchPanel
         isClosing = false
         attentionTask?.cancel()
@@ -146,7 +142,8 @@ public final class BubbleWindowController: NSObject, NSWindowDelegate {
             visibleScreenFrame: screen?.visibleFrame
         )
         store.tailCenterFraction = Double(placement.tailCenterFraction)
-        if panel.frame != placement.frame {
+        lastPanelFrame = placement.frame
+        if let panel = _panel, panel.frame != placement.frame {
             panel.setFrame(placement.frame, display: true)
             panel.invalidateShadow()
         }
@@ -155,21 +152,40 @@ public final class BubbleWindowController: NSObject, NSWindowDelegate {
     /// Closes the bubble window. When `restoreSearchFocus` is true, notifies the caller to hand
     /// keyboard focus back to the Search Window.
     public func hide(restoreSearchFocus: Bool) {
-        guard panel.isVisible || store.isOpen || store.isLoading || store.session != nil else { return }
+        guard (_panel?.isVisible ?? false) || store.isOpen || store.isLoading || store.session != nil else { return }
         isClosing = true
         attentionTask?.cancel()
         gracePeriodTask?.cancel()
         ignoreFocusLoss = false
+        if let panel = _panel {
+            lastPanelFrame = panel.frame
+        }
         store.close()
-        panel.orderOut(nil)
+        _panel?.orderOut(nil)
+        teardownIdleWindow()
         isClosing = false
         onClosed?(restoreSearchFocus)
+    }
+
+    /// Releases the hidden bubble panel and its SwiftUI hosting tree so closed editor instances
+    /// retain zero AppKit / CoreAnimation backing memory.
+    public func teardownIdleWindow() {
+        guard let panel = _panel, !panel.isVisible else { return }
+        lastPanelFrame = panel.frame
+        hostingView?.removeFromSuperview()
+        hostingView = nil
+        panel.delegate = nil
+        panel.onEscape = nil
+        panel.contentView = nil
+        panel.orderOut(nil)
+        panel.close()
+        _panel = nil
     }
 
     /// Modal attention cue when the user clicks the blocked Search Window while the bubble is open:
     /// beeps, raises the bubble with focus, and pulses its outline twice (1:1 with Kotlin).
     public func requestAttention() {
-        guard panel.isVisible else { return }
+        guard let panel = _panel, panel.isVisible else { return }
         NSSound.beep()
         panel.orderFrontRegardless()
         panel.makeKey()
@@ -180,12 +196,12 @@ public final class BubbleWindowController: NSObject, NSWindowDelegate {
             let durationSec = Double(BubbleWindowMetrics.attentionFlashMs) / 1000.0
             let sleepNs = BubbleWindowMetrics.attentionFlashMs * 1_000_000
             for _ in 0..<2 {
-                guard !Task.isCancelled, self.panel.isVisible else { break }
+                guard !Task.isCancelled, self.isVisible else { break }
                 withAnimation(.linear(duration: durationSec)) {
                     self.store.attentionFlashAlpha = 1.0
                 }
                 try? await Task.sleep(nanoseconds: sleepNs)
-                guard !Task.isCancelled, self.panel.isVisible else { break }
+                guard !Task.isCancelled, self.isVisible else { break }
                 withAnimation(.linear(duration: durationSec)) {
                     self.store.attentionFlashAlpha = 0.0
                 }
@@ -198,12 +214,12 @@ public final class BubbleWindowController: NSObject, NSWindowDelegate {
     // MARK: - NSWindowDelegate
 
     public func windowDidResignKey(_ notification: Notification) {
-        guard panel.isVisible, !isClosing, !ignoreFocusLoss else { return }
+        guard let panel = _panel, panel.isVisible, !isClosing, !ignoreFocusLoss else { return }
 
         // Defer one run-loop tick so AppKit finishes transferring `keyWindow` to the destination.
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.panel.isVisible, !self.isClosing, !self.ignoreFocusLoss else { return }
-            if self.panel.isKeyWindow {
+            guard let self, let panel = self._panel, panel.isVisible, !self.isClosing, !self.ignoreFocusLoss else { return }
+            if panel.isKeyWindow {
                 return
             }
             if let keyWin = NSApp.keyWindow,
@@ -217,7 +233,26 @@ public final class BubbleWindowController: NSObject, NSWindowDelegate {
 
     // MARK: - Content View
 
-    private func installContentView() {
+    private func ensurePanel() -> CrossPasteBubblePanel {
+        if let existing = _panel {
+            if hostingView == nil {
+                installContentView(into: existing)
+            }
+            return existing
+        }
+        let panel = CrossPasteBubblePanel(contentRect: lastPanelFrame)
+        panel.delegate = self
+        panel.onEscape = { [weak self] in
+            self?.hide(restoreSearchFocus: true)
+        }
+        let isDark = FloatingPanelController.resolveIsDark(themeMode: store.themeMode)
+        panel.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        installContentView(into: panel)
+        _panel = panel
+        return panel
+    }
+
+    private func installContentView(into panel: CrossPasteBubblePanel) {
         let rootView = BubbleEditorRootView(
             store: store,
             localeStore: localeStore,
@@ -227,7 +262,7 @@ public final class BubbleWindowController: NSObject, NSWindowDelegate {
         )
         let hosting = NSHostingView(rootView: rootView)
         hosting.sizingOptions = []
-        hosting.frame = NSRect(origin: .zero, size: BubbleWindowMetrics.windowSize)
+        hosting.frame = NSRect(origin: .zero, size: panel.frame.size)
         hosting.autoresizingMask = [.width, .height]
         panel.contentView = hosting
         hostingView = hosting

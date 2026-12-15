@@ -480,6 +480,28 @@ public final class HistoryStore: ObservableObject {
         syncProgressSubscriptionHandle = nil
     }
 
+    /// Releases rendered clipboard card view models and per-card caches after the search panel has
+    /// stayed hidden past its idle grace period. No-op if a subscription is currently active.
+    public func releaseIdleItems() {
+        guard !isSubscribed else { return }
+        if !items.isEmpty {
+            items = []
+        }
+        if !relativeTimeLabels.isEmpty {
+            relativeTimeLabels = [:]
+        }
+        latestCommittedPasteTags.removeAll()
+        if !selectedPasteIds.isEmpty {
+            selectedPasteIds = []
+        }
+        if selectedPasteId != nil {
+            selectedPasteId = nil
+        }
+        if hasMore {
+            hasMore = false
+        }
+    }
+
     func applySyncProgressSnapshot(_ snapshot: SyncProgressSnapshot) {
         guard isSubscribed else { return }
         guard snapshot.revision > lastAppliedSyncProgressRevision else { return }

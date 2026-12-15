@@ -5,7 +5,6 @@
 //! `de`, `en`, `es`, `fa`, `fr`, `ko`, `ja`, `pt`, `zh`, and `zh-Hant` (mapped from Kotlin's
 //! legacy `zh_hant` config code).
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -79,6 +78,7 @@ pub trait LocaleListener: Send + Sync + 'static {
 struct LocaleSpec {
     code: &'static str,
     legacy_code: &'static str,
+    display_name: &'static str,
     layout_direction: LayoutDirection,
     common_ftl: &'static str,
     desktop_ftl: &'static str,
@@ -89,6 +89,7 @@ const SUPPORTED_LOCALE_SPECS: &[LocaleSpec] = &[
     LocaleSpec {
         code: "de",
         legacy_code: "de",
+        display_name: "Deutsch",
         layout_direction: LayoutDirection::LeftToRight,
         common_ftl: include_str!("../i18n/de/common.ftl"),
         desktop_ftl: include_str!("../i18n/de/desktop.ftl"),
@@ -96,6 +97,7 @@ const SUPPORTED_LOCALE_SPECS: &[LocaleSpec] = &[
     LocaleSpec {
         code: "en",
         legacy_code: "en",
+        display_name: "English",
         layout_direction: LayoutDirection::LeftToRight,
         common_ftl: include_str!("../i18n/en/common.ftl"),
         desktop_ftl: include_str!("../i18n/en/desktop.ftl"),
@@ -103,6 +105,7 @@ const SUPPORTED_LOCALE_SPECS: &[LocaleSpec] = &[
     LocaleSpec {
         code: "es",
         legacy_code: "es",
+        display_name: "Español",
         layout_direction: LayoutDirection::LeftToRight,
         common_ftl: include_str!("../i18n/es/common.ftl"),
         desktop_ftl: include_str!("../i18n/es/desktop.ftl"),
@@ -110,6 +113,7 @@ const SUPPORTED_LOCALE_SPECS: &[LocaleSpec] = &[
     LocaleSpec {
         code: "fa",
         legacy_code: "fa",
+        display_name: "فارسی",
         layout_direction: LayoutDirection::RightToLeft,
         common_ftl: include_str!("../i18n/fa/common.ftl"),
         desktop_ftl: include_str!("../i18n/fa/desktop.ftl"),
@@ -117,6 +121,7 @@ const SUPPORTED_LOCALE_SPECS: &[LocaleSpec] = &[
     LocaleSpec {
         code: "fr",
         legacy_code: "fr",
+        display_name: "Français",
         layout_direction: LayoutDirection::LeftToRight,
         common_ftl: include_str!("../i18n/fr/common.ftl"),
         desktop_ftl: include_str!("../i18n/fr/desktop.ftl"),
@@ -124,6 +129,7 @@ const SUPPORTED_LOCALE_SPECS: &[LocaleSpec] = &[
     LocaleSpec {
         code: "ko",
         legacy_code: "ko",
+        display_name: "한국어",
         layout_direction: LayoutDirection::LeftToRight,
         common_ftl: include_str!("../i18n/ko/common.ftl"),
         desktop_ftl: include_str!("../i18n/ko/desktop.ftl"),
@@ -131,6 +137,7 @@ const SUPPORTED_LOCALE_SPECS: &[LocaleSpec] = &[
     LocaleSpec {
         code: "ja",
         legacy_code: "ja",
+        display_name: "日本語",
         layout_direction: LayoutDirection::LeftToRight,
         common_ftl: include_str!("../i18n/ja/common.ftl"),
         desktop_ftl: include_str!("../i18n/ja/desktop.ftl"),
@@ -138,6 +145,7 @@ const SUPPORTED_LOCALE_SPECS: &[LocaleSpec] = &[
     LocaleSpec {
         code: "pt",
         legacy_code: "pt",
+        display_name: "Português",
         layout_direction: LayoutDirection::LeftToRight,
         common_ftl: include_str!("../i18n/pt/common.ftl"),
         desktop_ftl: include_str!("../i18n/pt/desktop.ftl"),
@@ -145,6 +153,7 @@ const SUPPORTED_LOCALE_SPECS: &[LocaleSpec] = &[
     LocaleSpec {
         code: "zh",
         legacy_code: "zh",
+        display_name: "简体中文",
         layout_direction: LayoutDirection::LeftToRight,
         common_ftl: include_str!("../i18n/zh/common.ftl"),
         desktop_ftl: include_str!("../i18n/zh/desktop.ftl"),
@@ -152,6 +161,7 @@ const SUPPORTED_LOCALE_SPECS: &[LocaleSpec] = &[
     LocaleSpec {
         code: "zh-Hant",
         legacy_code: "zh_hant",
+        display_name: "繁體中文",
         layout_direction: LayoutDirection::LeftToRight,
         common_ftl: include_str!("../i18n/zh-Hant/common.ftl"),
         desktop_ftl: include_str!("../i18n/zh-Hant/desktop.ftl"),
@@ -160,9 +170,11 @@ const SUPPORTED_LOCALE_SPECS: &[LocaleSpec] = &[
 
 pub const DEFAULT_LOCALE: &str = "en";
 
-/// Immutable, thread-safe Fluent catalog holding all 10 compiled locale bundles.
+/// Immutable, thread-safe Fluent catalog that compiles each locale's Fluent resources lazily on
+/// first use so startup only retains the active language (and `en` fallback) in memory instead of
+/// parsing all 10 language ASTs upfront.
 pub struct I18nCatalog {
-    bundles: HashMap<&'static str, FluentBundle<FluentResource>>,
+    bundles: Vec<OnceLock<FluentBundle<FluentResource>>>,
     locales: Vec<LocaleInfo>,
 }
 
@@ -175,48 +187,63 @@ impl I18nCatalog {
     }
 
     fn load_embedded() -> Self {
-        let mut bundles = HashMap::with_capacity(SUPPORTED_LOCALE_SPECS.len());
+        let mut bundles = Vec::with_capacity(SUPPORTED_LOCALE_SPECS.len());
         let mut locales = Vec::with_capacity(SUPPORTED_LOCALE_SPECS.len());
 
         for spec in SUPPORTED_LOCALE_SPECS {
-            let langid: LanguageIdentifier = spec
-                .code
-                .parse()
-                .expect("built-in locale code must be a valid BCP-47 identifier");
-            let mut bundle = FluentBundle::new_concurrent(vec![langid]);
-            // Disable invisible bidi isolation markers (U+2068/U+2069) so native menus,
-            // labels, and plain-text formatting match Kotlin output cleanly.
-            bundle.set_use_isolating(false);
-
-            let common =
-                FluentResource::try_new(spec.common_ftl.to_owned()).unwrap_or_else(|(_, errs)| {
-                    panic!("invalid common.ftl for {}: {errs:?}", spec.code)
-                });
-            bundle.add_resource(common).unwrap_or_else(|errs| {
-                panic!("failed to add common.ftl for {}: {errs:?}", spec.code)
-            });
-
-            let desktop =
-                FluentResource::try_new(spec.desktop_ftl.to_owned()).unwrap_or_else(|(_, errs)| {
-                    panic!("invalid desktop.ftl for {}: {errs:?}", spec.code)
-                });
-            bundle.add_resource(desktop).unwrap_or_else(|errs| {
-                panic!("failed to add desktop.ftl for {}: {errs:?}", spec.code)
-            });
-
-            let display_name = format_in_bundle(&bundle, "current_language", &[])
-                .unwrap_or_else(|| spec.code.to_owned());
-
+            bundles.push(OnceLock::new());
             locales.push(LocaleInfo {
                 code: spec.code.to_owned(),
                 legacy_code: spec.legacy_code.to_owned(),
-                display_name,
+                display_name: spec.display_name.to_owned(),
                 layout_direction: spec.layout_direction,
             });
-            bundles.insert(spec.code, bundle);
         }
 
         Self { bundles, locales }
+    }
+
+    fn compile_bundle(spec: &LocaleSpec) -> FluentBundle<FluentResource> {
+        let langid: LanguageIdentifier = spec
+            .code
+            .parse()
+            .expect("built-in locale code must be a valid BCP-47 identifier");
+        let mut bundle = FluentBundle::new_concurrent(vec![langid]);
+        // Disable invisible bidi isolation markers (U+2068/U+2069) so native menus,
+        // labels, and plain-text formatting match Kotlin output cleanly.
+        bundle.set_use_isolating(false);
+
+        let common = FluentResource::try_new(spec.common_ftl.to_owned())
+            .unwrap_or_else(|(_, errs)| panic!("invalid common.ftl for {}: {errs:?}", spec.code));
+        bundle
+            .add_resource(common)
+            .unwrap_or_else(|errs| panic!("failed to add common.ftl for {}: {errs:?}", spec.code));
+
+        let desktop = FluentResource::try_new(spec.desktop_ftl.to_owned())
+            .unwrap_or_else(|(_, errs)| panic!("invalid desktop.ftl for {}: {errs:?}", spec.code));
+        bundle
+            .add_resource(desktop)
+            .unwrap_or_else(|errs| panic!("failed to add desktop.ftl for {}: {errs:?}", spec.code));
+
+        bundle
+    }
+
+    fn bundle_for(&self, canonical_locale: &str) -> Option<&FluentBundle<FluentResource>> {
+        let index = SUPPORTED_LOCALE_SPECS
+            .iter()
+            .position(|spec| spec.code == canonical_locale)?;
+        Some(
+            self.bundles[index]
+                .get_or_init(|| Self::compile_bundle(&SUPPORTED_LOCALE_SPECS[index])),
+        )
+    }
+
+    #[cfg(test)]
+    fn loaded_bundle_count(&self) -> usize {
+        self.bundles
+            .iter()
+            .filter(|slot| slot.get().is_some())
+            .count()
     }
 
     /// Lists all 10 supported locales in Kotlin's `SupportedLanguages.LANGUAGE_LIST` order.
@@ -237,13 +264,13 @@ impl I18nCatalog {
     /// (matching Kotlin `DesktopGlobalCopywriter.getText`).
     pub fn translate(&self, locale: &str, key: &str, args: &[TextArg]) -> String {
         let canonical = resolve_supported_locale(locale).unwrap_or(DEFAULT_LOCALE);
-        if let Some(bundle) = self.bundles.get(canonical)
+        if let Some(bundle) = self.bundle_for(canonical)
             && let Some(text) = format_in_bundle(bundle, key, args)
         {
             return text;
         }
         if canonical != DEFAULT_LOCALE
-            && let Some(en_bundle) = self.bundles.get(DEFAULT_LOCALE)
+            && let Some(en_bundle) = self.bundle_for(DEFAULT_LOCALE)
             && let Some(text) = format_in_bundle(en_bundle, key, args)
         {
             return text;
@@ -263,13 +290,13 @@ impl I18nCatalog {
             return self.translate(locale, key, &[]);
         }
         let canonical = resolve_supported_locale(locale).unwrap_or(DEFAULT_LOCALE);
-        if let Some(bundle) = self.bundles.get(canonical)
+        if let Some(bundle) = self.bundle_for(canonical)
             && let Some(text) = format_positional_in_bundle(bundle, key, positional_args)
         {
             return text;
         }
         if canonical != DEFAULT_LOCALE
-            && let Some(en_bundle) = self.bundles.get(DEFAULT_LOCALE)
+            && let Some(en_bundle) = self.bundle_for(DEFAULT_LOCALE)
             && let Some(text) = format_positional_in_bundle(en_bundle, key, positional_args)
         {
             return text;
@@ -936,5 +963,40 @@ mod tests {
         );
         assert_eq!(detect_supported_locale_from_iter(["fr-CA", "en-US"]), "fr");
         assert_eq!(detect_supported_locale_from_iter(["xx-YY"]), "en");
+    }
+
+    #[test]
+    fn catalog_compiles_bundles_lazily_and_matches_static_display_names() {
+        let catalog = I18nCatalog::load_embedded();
+        assert_eq!(catalog.loaded_bundle_count(), 0);
+        assert_eq!(
+            catalog.supported_locales().len(),
+            SUPPORTED_LOCALE_SPECS.len()
+        );
+        assert_eq!(
+            catalog.loaded_bundle_count(),
+            0,
+            "listing supported locales must not parse Fluent ASTs"
+        );
+
+        assert_eq!(catalog.translate("zh", "current_language", &[]), "简体中文");
+        assert_eq!(
+            catalog.loaded_bundle_count(),
+            1,
+            "translating a key present in zh must only load zh"
+        );
+
+        for spec in SUPPORTED_LOCALE_SPECS {
+            let bundle = catalog
+                .bundle_for(spec.code)
+                .expect("every spec must compile");
+            let from_ftl = format_in_bundle(bundle, "current_language", &[])
+                .expect("every locale must define current_language");
+            assert_eq!(
+                spec.display_name, from_ftl,
+                "static display_name for {} drifted from current_language in FTL",
+                spec.code
+            );
+        }
     }
 }

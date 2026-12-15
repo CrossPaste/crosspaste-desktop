@@ -54,6 +54,31 @@ public enum MainWindowMetrics {
         return NSRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
     }
 
+    /// Picks the display whose frame has the largest overlap area with `previousFrame`, falling
+    /// back to `fallbackVisibleFrame` when `previousFrame` is absent or no longer intersects any
+    /// connected display.
+    public static func targetUsableFrame(
+        forPreviousFrame previousFrame: NSRect?,
+        displays: [(frame: NSRect, visibleFrame: NSRect)],
+        fallbackVisibleFrame: NSRect
+    ) -> NSRect {
+        guard let previousFrame else {
+            return fallbackVisibleFrame
+        }
+        var bestVisibleFrame: NSRect?
+        var bestArea: CGFloat = 0
+        for display in displays {
+            let overlap = previousFrame.intersection(display.frame)
+            guard !overlap.isNull, overlap.width > 0, overlap.height > 0 else { continue }
+            let area = overlap.width * overlap.height
+            if area > bestArea {
+                bestArea = area
+                bestVisibleFrame = display.visibleFrame
+            }
+        }
+        return bestVisibleFrame ?? fallbackVisibleFrame
+    }
+
     /// Matches Kotlin `MacAppWindowManager`: Dock icon is visible iff the main window is open and
     /// `config.showDockIcon` is enabled.
     public static func shouldShowDockIcon(mainWindowVisible: Bool, showDockIconConfig: Bool) -> Bool {
@@ -202,8 +227,12 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     public let router: MainWindowRouter
     public let shareActionCoordinator: ShareActionCoordinator
 
+    public nonisolated static let defaultIdleTeardownDelaySeconds: TimeInterval = 15
+
     private var window: NSWindow?
     private var hostingView: NSHostingView<MainWindowView>?
+    private var idleTeardownTask: Task<Void, Never>?
+    private let idleTeardownDelaySeconds: TimeInterval
     private var hasShownOnce = false
     private var lastFrame: NSRect?
     private var alwaysOnTop = false
@@ -228,7 +257,8 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         updateStore: UpdateCheckStore? = nil,
         pluginsStore: PluginsStore? = nil,
         router: MainWindowRouter? = nil,
-        shareActionCoordinator: ShareActionCoordinator? = nil
+        shareActionCoordinator: ShareActionCoordinator? = nil,
+        idleTeardownDelaySeconds: TimeInterval = MainWindowController.defaultIdleTeardownDelaySeconds
     ) {
         self.localeStore = localeStore
         self.settingsStore = settingsStore
@@ -240,7 +270,17 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         self.pluginsStore = pluginsStore ?? PluginsStore()
         self.router = router ?? MainWindowRouter(initialRoute: .devices)
         self.shareActionCoordinator = shareActionCoordinator ?? ShareActionCoordinator()
+        self.idleTeardownDelaySeconds = max(idleTeardownDelaySeconds, 0)
         super.init()
+    }
+
+    deinit {
+        idleTeardownTask?.cancel()
+    }
+
+    /// True while the underlying AppKit `NSWindow` and SwiftUI `NSHostingView` are resident.
+    public var hasResidentWindow: Bool {
+        window != nil || hostingView != nil
     }
 
     public var isVisible: Bool {
@@ -256,6 +296,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     }
 
     public func show(route: MainWindowRoute? = nil, trigger: MainWindowTrigger = .user) {
+        cancelIdleTeardown()
         if let route {
             router.navigateAndClearStack(to: route)
         }
@@ -271,9 +312,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
             // remote wake must not revoke local authorization and close the shared acceptance window.
             break
         }
-        let win = ensureWindow()
-        let usableFrame = (win.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
-            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let usableFrame = resolveUsableFrame(forExistingWindow: window)
 
         let targetFrame: NSRect
         if hasShownOnce, let previous = lastFrame {
@@ -282,6 +321,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
             targetFrame = MainWindowMetrics.centeredFrame(in: usableFrame)
             hasShownOnce = true
         }
+        let win = ensureWindow(initialFrame: targetFrame)
         win.setFrame(targetFrame, display: true)
         lastFrame = targetFrame
 
@@ -312,6 +352,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         window.orderOut(nil)
         rebuildRootView()
         applyDockPolicy(mainWindowVisible: false)
+        scheduleIdleTeardown()
     }
 
     public func toggle(route: MainWindowRoute? = nil) {
@@ -363,6 +404,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         devicesStore.setPairingQrActive(false)
         rebuildRootView()
         applyDockPolicy(mainWindowVisible: false)
+        scheduleIdleTeardown()
     }
 
     public func windowDidMiniaturize(_ notification: Notification) {
@@ -372,9 +414,47 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     }
 
     public func windowDidDeminiaturize(_ notification: Notification) {
+        cancelIdleTeardown()
         isWindowMiniaturized = false
         devicesStore.setPairingQrActive(isWindowVisible && router.currentRoute == .pairingCode)
         rebuildRootView()
+    }
+
+    /// Immediately releases the hidden main window, its SwiftUI hosting tree, and CoreAnimation
+    /// backing store when hidden and not miniaturized. Reopening rebuilds at `lastFrame`.
+    public func teardownIdleWindowIfHidden() {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+        guard !isWindowVisible, !isWindowMiniaturized else { return }
+        guard devicesStore.activeDialog == nil else { return }
+        guard let window, !window.isVisible, !window.isMiniaturized, window.attachedSheet == nil else {
+            return
+        }
+        hostingView?.removeFromSuperview()
+        hostingView = nil
+        window.delegate = nil
+        window.contentView = nil
+        window.orderOut(nil)
+        window.close()
+        self.window = nil
+    }
+
+    private func scheduleIdleTeardown() {
+        idleTeardownTask?.cancel()
+        let delay = idleTeardownDelaySeconds
+        idleTeardownTask = Task { @MainActor [weak self] in
+            if delay > 0 {
+                let ns = UInt64((delay * 1_000_000_000.0).rounded())
+                try? await Task.sleep(nanoseconds: ns)
+            }
+            guard !Task.isCancelled else { return }
+            self?.teardownIdleWindowIfHidden()
+        }
+    }
+
+    private func cancelIdleTeardown() {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
     }
 
     public func windowDidMove(_ notification: Notification) {
@@ -385,15 +465,22 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
 
     // MARK: - Private
 
-    private func ensureWindow() -> NSWindow {
+    private func resolveUsableFrame(forExistingWindow existingWindow: NSWindow? = nil) -> NSRect {
+        let fallback = (existingWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let displays = NSScreen.screens.map { (frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        return MainWindowMetrics.targetUsableFrame(
+            forPreviousFrame: hasShownOnce ? lastFrame : nil,
+            displays: displays,
+            fallbackVisibleFrame: fallback
+        )
+    }
+
+    private func ensureWindow(initialFrame: NSRect) -> NSWindow {
         if let window {
             rebuildRootView()
             return window
         }
-
-        let usableFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
-            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let initialFrame = MainWindowMetrics.centeredFrame(in: usableFrame)
 
         let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
         let win = NSWindow(

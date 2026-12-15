@@ -2,6 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 import CrossPasteFFI
 import Foundation
+import ImageIO
 
 /// Action triggered by clicking the macOS menu bar status item.
 public enum StatusBarClickAction: Equatable, Sendable {
@@ -32,6 +33,17 @@ public enum StatusBarClickRouter {
 /// or `crosspaste_mac.png` from the app / SwiftPM resource bundle) for the Dock, app switcher,
 /// and system dialogs.
 public enum AppIconLoader {
+    /// Maximum pixel edge when decoding the runtime application icon for unbundled dev binaries.
+    /// Keeps the Dock / switcher icon crisp at 2× Retina (`128 pt` = `256 px`) without triggering
+    /// multi-megabyte full-size (`1024 px`) backing snapshots.
+    public static let maxPixelSize: Int = 256
+
+    /// True when executing from a packaged `.app` bundle where macOS already resolves the Dock
+    /// and switcher icon from `Info.plist` (`CFBundleIconFile`).
+    public static var isBundledApp: Bool {
+        Bundle.main.bundleURL.pathExtension.caseInsensitiveCompare("app") == .orderedSame
+    }
+
     public static func loadAppIcon() -> NSImage? {
         if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
            let image = makeAppIconImage(from: url)
@@ -51,13 +63,38 @@ public enum AppIconLoader {
         return nil
     }
 
+    /// Applies the full-color application icon for unbundled SwiftPM executables.
+    ///
+    /// Bundled `.app` runs skip assigning `NSApp.applicationIconImage` because macOS already loads
+    /// `AppIcon.icns` from `Info.plist`; overriding `applicationIconImage` on macOS 26+ forces
+    /// `NSApplication._updateIconImageFromOriginal` to allocate a persistent 32 MB `CG Image`
+    /// backing store and a ~340 MB transient graphics peak.
     @MainActor
     public static func applyApplicationIcon(to app: NSApplication? = nil) {
+        guard !isBundledApp else { return }
         guard let targetApp = app ?? NSApp, let icon = loadAppIcon() else { return }
         targetApp.applicationIconImage = icon
     }
 
     private static func makeAppIconImage(from url: URL) -> NSImage? {
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: false,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                let pointEdge = CGFloat(max(cgImage.width, cgImage.height)) / 2.0
+                let image = NSImage(
+                    cgImage: cgImage,
+                    size: NSSize(width: max(pointEdge, 1), height: max(pointEdge, 1))
+                )
+                image.isTemplate = false
+                image.accessibilityDescription = "CrossPaste"
+                return image
+            }
+        }
         guard let image = NSImage(contentsOf: url), image.isValid else {
             return nil
         }
@@ -70,6 +107,9 @@ public enum AppIconLoader {
 /// Loads the CrossPaste monochrome menu bar template icon from the app or SwiftPM resource bundle.
 public enum TrayIconLoader {
     public static let iconPointSize = NSSize(width: 18, height: 18)
+    /// Maximum decoded pixel edge (`4×` of `18 pt`) so a high-resolution source asset (e.g.
+    /// `1602×1602` PNG) decodes to ~20 KB instead of ~10 MB in ImageIO.
+    public static let maxPixelSize: Int = 72
 
     public static func loadMenuBarIcon() -> NSImage? {
         if let url = Bundle.main.url(forResource: "crosspaste_mac_tray", withExtension: "png"),
@@ -88,6 +128,20 @@ public enum TrayIconLoader {
     }
 
     private static func makeTemplateImage(from url: URL) -> NSImage? {
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                let image = NSImage(cgImage: cgImage, size: iconPointSize)
+                image.isTemplate = true
+                image.accessibilityDescription = "CrossPaste"
+                return image
+            }
+        }
         guard let image = NSImage(contentsOf: url) else {
             return nil
         }

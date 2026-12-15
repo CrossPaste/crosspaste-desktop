@@ -61,11 +61,26 @@ public final class IconColorExtractor: @unchecked Sendable {
         }
     }
 
+    /// Maximum pixel edge decoded when sampling dominant colors from source app icons.
+    /// `64×64` (`16 KiB` RGBA) preserves dominant color accuracy while avoiding `4+ MiB` full-size
+    /// (`1024×1024`) decodes on every icon.
+    public static let sampleMaxPixelSize: Int = 64
+
     public static func extractFromFile(atPath path: String) -> Int32? {
         let url = URL(fileURLWithPath: path)
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        else {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: false,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: sampleMaxPixelSize,
+        ]
+        if let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+            return extractDominantColorArgb(from: thumbnail)
+        }
+        guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             return nil
         }
         return extractDominantColorArgb(from: cgImage)
