@@ -356,6 +356,7 @@ class SyncResolverTest {
 
             deps.stubDbRead(syncRuntimeInfo)
             every { deps.networkInterfaceService.getCurrentUseNetworkInterfaces() } returns emptyList()
+            every { deps.networkInterfaceService.getAllNetworkInterfaceInfo() } returns emptyList()
 
             resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
 
@@ -380,6 +381,7 @@ class SyncResolverTest {
             // Heartbeat on the current address fails → falls through to discoverAndConnect.
             coEvery { deps.syncClientApi.heartbeat(any(), any(), any()) } returns ConnectionRefused
             every { deps.networkInterfaceService.getCurrentUseNetworkInterfaces() } returns emptyList()
+            every { deps.networkInterfaceService.getAllNetworkInterfaceInfo() } returns emptyList()
 
             val capturedInfo = slot<SyncRuntimeInfo>()
             coEvery { deps.syncRuntimeInfoDao.updateConnectInfo(capture(capturedInfo)) } returns "test-app-1"
@@ -388,6 +390,41 @@ class SyncResolverTest {
 
             assertEquals(SyncState.DISCONNECTED, capturedInfo.captured.connectState)
             coVerify(exactly = 0) { deps.telnetHelper.switchHost(any(), any(), any(), any()) }
+        }
+
+    @Test
+    fun discoverAndConnect_discoveryOffButOnline_stillProbesAndConnects() =
+        runTest {
+            // Discovery switched off empties the bound selection, but the machine is online.
+            // The gate must NOT mistake discovery-off for offline: a paired peer must still be
+            // probed and reconnected, otherwise one-sided pairing syncs only initiator→responder
+            // (the responder never dials the initiator back).
+            val deps = TestDeps()
+            val resolver = deps.createResolver()
+            val syncRuntimeInfo =
+                createSyncRuntimeInfo(
+                    connectState = SyncState.DISCONNECTED,
+                    hostInfoList = listOf(HostInfo(24, "192.168.1.100")),
+                )
+            val hostInfo = HostInfo(24, "192.168.1.100")
+
+            deps.stubDbRead(syncRuntimeInfo)
+            every { deps.networkInterfaceService.getCurrentUseNetworkInterfaces() } returns emptyList()
+            every { deps.networkInterfaceService.getAllNetworkInterfaceInfo() } returns
+                listOf(NetworkInterfaceInfo("en0", 24, "192.168.1.2"))
+            coEvery { deps.telnetHelper.switchHost(any(), any(), any(), any()) } returns
+                Pair(hostInfo, TelnetResult(VersionRelation.EQUAL_TO, null))
+            coEvery { deps.secureStore.existCryptPublicKey(any()) } returns true
+            coEvery { deps.syncClientApi.heartbeat(any(), any(), any()) } returns
+                SuccessResult(VersionRelation.EQUAL_TO)
+
+            val capturedInfos = mutableListOf<SyncRuntimeInfo>()
+            coEvery { deps.syncRuntimeInfoDao.updateConnectInfo(capture(capturedInfos)) } returns "test-app-1"
+
+            resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+
+            coVerify(atLeast = 1) { deps.telnetHelper.switchHost(any(), any(), any(), any()) }
+            assertTrue(capturedInfos.any { it.connectState == SyncState.CONNECTED })
         }
 
     // ========== A2. Phase E: recency-first probing + active switch ==========

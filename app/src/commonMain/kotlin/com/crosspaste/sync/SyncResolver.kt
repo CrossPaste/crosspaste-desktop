@@ -297,13 +297,23 @@ class SyncResolver(
      * to probing the full address list with a longer timeout.
      */
     private suspend fun SyncRuntimeInfo.discoverAndConnect(callback: ResolveCallback): Int {
-        // Gate discovery when the machine has no usable local interface (cold-start
-        // before the network is up, sleep/wake, cable pulled). Every telnet would fail
-        // with UnresolvedAddressException, and the per-poll "no reachable host" line
-        // turns into a log storm (#4509 / #4499: 700+ lines in one offline session).
+        // Gate discovery only when the machine is truly offline (no usable interface at
+        // all: cold-start before the network is up, sleep/wake, cable pulled). Every telnet
+        // would fail with UnresolvedAddressException, and the per-poll "no reachable host"
+        // line turns into a log storm (#4509 / #4499: 700+ lines in one offline session).
         // Skip probing entirely and stay DISCONNECTED; the NetworkStateMonitor re-emits
         // interfaces the moment connectivity returns, and the next poll resolves cleanly.
-        if (networkInterfaceService.getCurrentUseNetworkInterfaces().isEmpty()) {
+        //
+        // The bound discovery selection is empty both when offline AND when the user merely
+        // switched discovery off. Gating on the selection alone permanently blocks a
+        // discovery-off machine from reconnecting a paired peer back, so one-sided pairing
+        // syncs only initiator→responder. Fall back to the real interface snapshot so a
+        // discovery-off but online machine still probes known peers; the selection fast path
+        // keeps the common discovery-on case free of the blocking enumeration.
+        val hasUsableInterface =
+            networkInterfaceService.getCurrentUseNetworkInterfaces().isNotEmpty() ||
+                networkInterfaceService.getAllNetworkInterfaceInfo().isNotEmpty()
+        if (!hasUsableInterface) {
             logger.debug { "$appInstanceId offline (no local interface), skipping discovery" }
             if (connectState != SyncState.DISCONNECTED) {
                 updateConnectState(SyncState.DISCONNECTED)
