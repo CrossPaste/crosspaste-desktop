@@ -1509,7 +1509,29 @@ public final class HistoryStore: ObservableObject {
             relativeTimeLabels = [:]
             return
         }
-        let timestamps = items.map(\.createdAtMs)
+        let map = formattedRelativeTimeMap(for: items)
+        if relativeTimeLabels != map {
+            relativeTimeLabels = map
+        }
+    }
+
+    /// Incrementally formats relative time labels for newly appended pagination items so scrolling
+    /// through large histories never re-formats all previously loaded items on every page load.
+    private func appendRelativeTimes(for newItems: [PasteCardViewModel]) {
+        guard !newItems.isEmpty else { return }
+        let additions = formattedRelativeTimeMap(for: newItems)
+        var updated = relativeTimeLabels
+        updated.reserveCapacity(updated.count + additions.count)
+        for (id, label) in additions {
+            updated[id] = label
+        }
+        if relativeTimeLabels != updated {
+            relativeTimeLabels = updated
+        }
+    }
+
+    private func formattedRelativeTimeMap(for targetItems: [PasteCardViewModel]) -> [Int64: String] {
+        let timestamps = targetItems.map(\.createdAtMs)
         let labels: [RelativeTime]
         if let host {
             labels = host.formatRelativeTimes(timestampsMs: timestamps)
@@ -1524,13 +1546,11 @@ public final class HistoryStore: ObservableObject {
             }
         }
         var map: [Int64: String] = [:]
-        map.reserveCapacity(items.count)
-        for (item, rt) in zip(items, labels) {
+        map.reserveCapacity(targetItems.count)
+        for (item, rt) in zip(targetItems, labels) {
             map[item.id] = rt.label
         }
-        if relativeTimeLabels != map {
-            relativeTimeLabels = map
-        }
+        return map
     }
 
     public func relativeTimeLabel(for pasteId: Int64) -> String {
@@ -1709,8 +1729,8 @@ public final class HistoryStore: ObservableObject {
         if !effect.appendedPageIndices.isEmpty {
             let newItems = effect.appendedPageIndices.map { page.items[Int($0)] }
             items.append(contentsOf: newItems)
+            appendRelativeTimes(for: newItems)
         }
-        refreshRelativeTimes()
     }
 
     /// Selects a card matching Kotlin `PasteSelectionViewModel.clickSelectedIndex`:

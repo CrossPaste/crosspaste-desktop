@@ -9,56 +9,151 @@ import ImageIO
 public final class IconColorExtractor: @unchecked Sendable {
     public static let shared = IconColorExtractor()
 
+    private final class InFlightColorRequest {
+        let operation: BlockOperation
+        var hasStarted = false
+        var waiters: [UUID: @MainActor (Int32?) -> Void]
+
+        init(operation: BlockOperation, waiters: [UUID: @MainActor (Int32?) -> Void]) {
+            self.operation = operation
+            self.waiters = waiters
+        }
+    }
+
     private let lock = NSLock()
     private var cache: [String: Int32?] = [:]
-    private var inFlight: [String: [@MainActor (Int32?) -> Void]] = [:]
-    private let workQueue = DispatchQueue(
-        label: "com.crosspaste.macos.icon-color-extractor",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
+    private var cacheOrder: [String] = []
+    private let maxEntries: Int
+    private var inFlight: [String: InFlightColorRequest] = [:]
+    private let workQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.crosspaste.macos.icon-color-extractor"
+        q.qualityOfService = .userInitiated
+        q.maxConcurrentOperationCount = 2
+        return q
+    }()
 
-    public init() {}
+    public init(maxEntries: Int = 64) {
+        self.maxEntries = max(maxEntries, 1)
+    }
+
+    public func trim(maxRetained: Int = 24) {
+        lock.lock()
+        let keep = max(maxRetained, 0)
+        while cacheOrder.count > keep {
+            let evicted = cacheOrder.removeFirst()
+            cache.removeValue(forKey: evicted)
+        }
+        lock.unlock()
+    }
 
     public func cachedColorArgb(forPath path: String) -> Int32?? {
         lock.lock()
         defer { lock.unlock() }
-        return cache[path]
+        guard let value = cache[path] else { return nil }
+        touchOrderLocked(path)
+        return value
     }
 
+    @discardableResult
     public func extractColorArgb(
         forPath path: String,
         completion: @escaping @MainActor (Int32?) -> Void
-    ) {
+    ) -> ImageLoadToken? {
         lock.lock()
         if let existing = cache[path] {
+            touchOrderLocked(path)
             lock.unlock()
             Task { @MainActor in
                 completion(existing)
             }
-            return
+            return nil
         }
-        if inFlight[path] != nil {
-            inFlight[path]?.append(completion)
+        let waiterId = UUID()
+        if let existingRequest = inFlight[path] {
+            existingRequest.waiters[waiterId] = completion
             lock.unlock()
-            return
+            return ImageLoadToken { [weak self] in
+                self?.cancelWaiter(path: path, waiterId: waiterId)
+            }
         }
-        inFlight[path] = [completion]
-        lock.unlock()
 
-        workQueue.async { [weak self] in
-            guard let self else { return }
-            let argb = Self.extractFromFile(atPath: path)
+        let operation = BlockOperation()
+        operation.addExecutionBlock { [weak self, weak operation] in
+            guard let self, let operation else { return }
+            self.lock.lock()
+            guard let request = self.inFlight[path],
+                  request.operation === operation,
+                  !operation.isCancelled,
+                  !request.waiters.isEmpty
+            else {
+                if self.inFlight[path]?.operation === operation {
+                    self.inFlight.removeValue(forKey: path)
+                }
+                self.lock.unlock()
+                return
+            }
+            request.hasStarted = true
+            self.lock.unlock()
+
+            let argb = autoreleasepool { Self.extractFromFile(atPath: path) }
             self.lock.lock()
             self.cache[path] = argb
-            let callbacks = self.inFlight.removeValue(forKey: path) ?? []
+            self.touchOrderLocked(path)
+            while self.cacheOrder.count > self.maxEntries {
+                let evicted = self.cacheOrder.removeFirst()
+                self.cache.removeValue(forKey: evicted)
+            }
+            let callbacks: [@MainActor (Int32?) -> Void]
+            if self.inFlight[path]?.operation === operation,
+               let finished = self.inFlight.removeValue(forKey: path)
+            {
+                callbacks = Array(finished.waiters.values)
+            } else {
+                callbacks = []
+            }
             self.lock.unlock()
+
+            guard !callbacks.isEmpty else { return }
             Task { @MainActor in
                 for callback in callbacks {
                     callback(argb)
                 }
             }
         }
+        inFlight[path] = InFlightColorRequest(operation: operation, waiters: [waiterId: completion])
+        lock.unlock()
+
+        workQueue.addOperation(operation)
+        return ImageLoadToken { [weak self] in
+            self?.cancelWaiter(path: path, waiterId: waiterId)
+        }
+    }
+
+    private func touchOrderLocked(_ key: String) {
+        if cacheOrder.last == key { return }
+        if let idx = cacheOrder.firstIndex(of: key) {
+            cacheOrder.remove(at: idx)
+        }
+        cacheOrder.append(key)
+    }
+
+    private func cancelWaiter(path: String, waiterId: UUID) {
+        lock.lock()
+        guard let request = inFlight[path] else {
+            lock.unlock()
+            return
+        }
+        request.waiters.removeValue(forKey: waiterId)
+        let toCancel: BlockOperation?
+        if request.waiters.isEmpty && !request.hasStarted {
+            inFlight.removeValue(forKey: path)
+            toCancel = request.operation
+        } else {
+            toCancel = nil
+        }
+        lock.unlock()
+        toCancel?.cancel()
     }
 
     /// Maximum pixel edge decoded when sampling dominant colors from source app icons.
@@ -68,7 +163,8 @@ public final class IconColorExtractor: @unchecked Sendable {
 
     public static func extractFromFile(atPath path: String) -> Int32? {
         let url = URL(fileURLWithPath: path)
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
             return nil
         }
         let options: [CFString: Any] = [

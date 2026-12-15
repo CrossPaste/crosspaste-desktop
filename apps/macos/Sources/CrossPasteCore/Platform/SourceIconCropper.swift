@@ -80,7 +80,7 @@ public enum SourceIconCropper {
         guard let rect = trimCropRect(width: width, height: height, trim: trim) else {
             return image
         }
-        return image.cropping(to: rect) ?? image
+        return materializeCroppedImage(image, rect: rect) ?? image
     }
 
     public static func cropForSideCard(_ image: CGImage) -> CGImage {
@@ -102,7 +102,7 @@ public enum SourceIconCropper {
         guard let rect = sideCardCropRect(width: width, height: height, trim: trim) else {
             return image
         }
-        return image.cropping(to: rect) ?? image
+        return materializeCroppedImage(image, rect: rect) ?? image
     }
 
     // MARK: - Core Geometry & Alpha Detection
@@ -155,6 +155,53 @@ public enum SourceIconCropper {
     }
 
     // MARK: - Private Helpers
+
+    /// Copies only `rect` out of `image` into a tight standalone `CGImage` so the caller does not
+    /// retain the larger uncropped backing bitmap (unlike `CGImage.cropping(to:)`), while
+    /// preserving supported wide-gamut RGB color spaces (such as Display P3) to prevent gamut
+    /// clipping on macOS screenshots and icons.
+    public static func materializeCroppedImage(_ image: CGImage, rect: CGRect) -> CGImage? {
+        guard let sub = image.cropping(to: rect) else { return nil }
+        let w = sub.width
+        let h = sub.height
+        guard w > 0, h > 0 else { return nil }
+
+        let fallbackSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let preferredSpace: CGColorSpace = {
+            if let sourceSpace = sub.colorSpace,
+               sourceSpace.model == .rgb,
+               sourceSpace.supportsOutput
+            {
+                return sourceSpace
+            }
+            return fallbackSpace
+        }()
+
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: preferredSpace,
+            bitmapInfo: bitmapInfo
+        ) ?? CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: fallbackSpace,
+            bitmapInfo: bitmapInfo
+        )
+        guard let ctx else {
+            return sub
+        }
+        ctx.interpolationQuality = .none
+        ctx.draw(sub, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage() ?? sub
+    }
 
     private static func readRGBA8888Pixels(from image: CGImage) -> Data? {
         let width = image.width

@@ -113,8 +113,12 @@ public final class UrlMiddleEllipsisFormatter: @unchecked Sendable {
 
     private let cache = NSCache<NSString, NSString>()
 
-    public init(countLimit: Int = 512) {
+    public init(countLimit: Int = 128) {
         cache.countLimit = countLimit
+    }
+
+    public func trim() {
+        cache.removeAllObjects()
     }
 
     /// Exact port of Kotlin `UrlUtils.removeUrlScheme(url)`.
@@ -439,17 +443,34 @@ private final class CachedFileCardMetadataBox: NSObject {
 public final class FileCardMetadataCache: @unchecked Sendable {
     public static let shared = FileCardMetadataCache()
 
+    private final class InFlightFileMetadataRequest {
+        let operation: BlockOperation
+        var hasStarted = false
+        var waiters: [UUID: @MainActor (FileCardMetadata?) -> Void]
+
+        init(operation: BlockOperation, waiters: [UUID: @MainActor (FileCardMetadata?) -> Void]) {
+            self.operation = operation
+            self.waiters = waiters
+        }
+    }
+
     private let cache = NSCache<NSString, CachedFileCardMetadataBox>()
     private let lock = NSLock()
-    private var inFlight: [String: [@MainActor (FileCardMetadata?) -> Void]] = [:]
-    private let queue = DispatchQueue(
-        label: "com.crosspaste.macos.file-card-metadata",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
+    private var inFlight: [String: InFlightFileMetadataRequest] = [:]
+    private let queue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.crosspaste.macos.file-card-metadata"
+        q.qualityOfService = .userInitiated
+        q.maxConcurrentOperationCount = 2
+        return q
+    }()
 
-    public init(countLimit: Int = 512) {
+    public init(countLimit: Int = 128) {
         cache.countLimit = countLimit
+    }
+
+    public func trim() {
+        cache.removeAllObjects()
     }
 
     public static func cacheKey(cardId: Int64, path: String) -> String {
@@ -460,45 +481,96 @@ public final class FileCardMetadataCache: @unchecked Sendable {
         cache.object(forKey: Self.cacheKey(cardId: cardId, path: path) as NSString)?.metadata
     }
 
+    @discardableResult
     public func loadMetadata(
         forCardId cardId: Int64,
         path: String,
         completion: @escaping @MainActor (FileCardMetadata?) -> Void
-    ) {
+    ) -> ImageLoadToken? {
         let key = Self.cacheKey(cardId: cardId, path: path)
         if let cached = cache.object(forKey: key as NSString)?.metadata {
             Task { @MainActor in
                 completion(cached)
             }
-            return
+            return nil
         }
 
+        let waiterId = UUID()
         lock.lock()
-        if inFlight[key] != nil {
-            inFlight[key]?.append(completion)
+        if let existing = inFlight[key] {
+            existing.waiters[waiterId] = completion
             lock.unlock()
-            return
+            return ImageLoadToken { [weak self] in
+                self?.cancelWaiter(key: key, waiterId: waiterId)
+            }
         }
-        inFlight[key] = [completion]
-        lock.unlock()
 
-        queue.async { [weak self] in
-            guard let self else { return }
-            let metadata = Self.readMetadata(atPath: path)
+        let operation = BlockOperation()
+        operation.addExecutionBlock { [weak self, weak operation] in
+            guard let self, let operation else { return }
+            self.lock.lock()
+            guard let request = self.inFlight[key],
+                  request.operation === operation,
+                  !operation.isCancelled,
+                  !request.waiters.isEmpty
+            else {
+                if self.inFlight[key]?.operation === operation {
+                    self.inFlight.removeValue(forKey: key)
+                }
+                self.lock.unlock()
+                return
+            }
+            request.hasStarted = true
+            self.lock.unlock()
+
+            let metadata = autoreleasepool { Self.readMetadata(atPath: path) }
             if let metadata {
                 self.cache.setObject(CachedFileCardMetadataBox(metadata), forKey: key as NSString)
             }
 
             self.lock.lock()
-            let callbacks = self.inFlight.removeValue(forKey: key) ?? []
+            let callbacks: [@MainActor (FileCardMetadata?) -> Void]
+            if self.inFlight[key]?.operation === operation,
+               let finished = self.inFlight.removeValue(forKey: key)
+            {
+                callbacks = Array(finished.waiters.values)
+            } else {
+                callbacks = []
+            }
             self.lock.unlock()
 
+            guard !callbacks.isEmpty else { return }
             Task { @MainActor in
                 for callback in callbacks {
                     callback(metadata)
                 }
             }
         }
+        inFlight[key] = InFlightFileMetadataRequest(operation: operation, waiters: [waiterId: completion])
+        lock.unlock()
+
+        queue.addOperation(operation)
+        return ImageLoadToken { [weak self] in
+            self?.cancelWaiter(key: key, waiterId: waiterId)
+        }
+    }
+
+    private func cancelWaiter(key: String, waiterId: UUID) {
+        lock.lock()
+        guard let request = inFlight[key] else {
+            lock.unlock()
+            return
+        }
+        request.waiters.removeValue(forKey: waiterId)
+        let toCancel: BlockOperation?
+        if request.waiters.isEmpty && !request.hasStarted {
+            inFlight.removeValue(forKey: key)
+            toCancel = request.operation
+        } else {
+            toCancel = nil
+        }
+        lock.unlock()
+        toCancel?.cancel()
     }
 
     public static func readMetadata(atPath path: String) -> FileCardMetadata? {
@@ -734,6 +806,7 @@ public struct SmartUrlPreviewView: View {
     public let preloadedSnapshotImage: NSImage?
     public let onImageResolved: ((NSImage) -> Void)?
 
+    @Environment(\.cardScrollActivity) private var scrollActivity
     @State private var state: LoadState = .loading
 
     public init(
@@ -757,7 +830,14 @@ public struct SmartUrlPreviewView: View {
     private var decodeMaxPixelSize: Int {
         let scale = max(displayScale, 1.0)
         let targetPx = CGSize(width: containerSize.width * scale, height: containerSize.height * scale)
-        return strategy.computeDecodeMaxPixelSize(srcSize: nil, targetSizePx: targetPx)
+        // OpenGraph thumbnails match the wide ~1.9:1 preview container; decode at exact 1.0×
+        // Retina container pixels instead of 1.5× (which allocates 2.25× pixels + CA texture).
+        return strategy.computeDecodeMaxPixelSize(
+            srcSize: nil,
+            targetSizePx: targetPx,
+            unknownSourceScale: 1.0,
+            unknownSourceMinPx: 256.0
+        )
     }
 
     @ViewBuilder
@@ -802,6 +882,14 @@ public struct SmartUrlPreviewView: View {
                             return
                         }
                         state = .loading
+                        guard await (scrollActivity?.waitUntilReadyToLoad() ?? true) else {
+                            return
+                        }
+                        if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx) {
+                            onImageResolved?(cached)
+                            state = .loaded(cached)
+                            return
+                        }
                         let expectedPath = path
                         let expectedPx = maxPx
                         let image = await ImageCache.shared.loadImage(
@@ -820,6 +908,9 @@ public struct SmartUrlPreviewView: View {
                         } else {
                             state = .failed
                         }
+                    }
+                    .onDisappear {
+                        state = .loading
                     }
                 }
             } else {

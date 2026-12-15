@@ -90,7 +90,9 @@ public struct SmartImageDisplayStrategy: Equatable, Sendable {
     public func computeDecodeMaxPixelSize(
         srcSize: CGSize?,
         targetSizePx: CGSize,
-        maxCap: Int = 4096
+        maxCap: Int = 4096,
+        unknownSourceScale: CGFloat = 1.5,
+        unknownSourceMinPx: CGFloat = 512.0
     ) -> Int {
         Int(
             CrossPasteFFI.smartImageComputeDecodeMaxPixelSize(
@@ -100,8 +102,8 @@ public struct SmartImageDisplayStrategy: Equatable, Sendable {
                 targetWidthPx: Double(targetSizePx.width),
                 targetHeightPx: Double(targetSizePx.height),
                 maxCap: UInt32(max(maxCap, 1)),
-                unknownSourceScale: 1.5,
-                unknownSourceMinPx: 512.0
+                unknownSourceScale: Double(unknownSourceScale),
+                unknownSourceMinPx: Double(unknownSourceMinPx)
             )
         )
     }
@@ -240,59 +242,127 @@ public final class ImageMetadataCache: @unchecked Sendable {
         "gif", "webp", "apng", "png", "heic", "heif", "heics",
     ]
 
+    private final class InFlightMetadataRequest {
+        let operation: BlockOperation
+        var hasStarted = false
+        var waiters: [UUID: @MainActor (ImageFileMetadata?) -> Void]
+
+        init(operation: BlockOperation, waiters: [UUID: @MainActor (ImageFileMetadata?) -> Void]) {
+            self.operation = operation
+            self.waiters = waiters
+        }
+    }
+
     private let cache = NSCache<NSString, CachedImageMetadataBox>()
     private let lock = NSLock()
-    private var inFlight: [String: [@MainActor (ImageFileMetadata?) -> Void]] = [:]
-    private let queue = DispatchQueue(
-        label: "com.crosspaste.macos.image-metadata",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
+    private var inFlight: [String: InFlightMetadataRequest] = [:]
+    private let queue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.crosspaste.macos.image-metadata"
+        q.qualityOfService = .userInitiated
+        q.maxConcurrentOperationCount = 2
+        return q
+    }()
 
-    public init(countLimit: Int = 512) {
+    public init(countLimit: Int = 128) {
         cache.countLimit = countLimit
+    }
+
+    public func trim() {
+        cache.removeAllObjects()
     }
 
     public func cachedMetadata(forPath path: String) -> ImageFileMetadata? {
         cache.object(forKey: path as NSString)?.metadata
     }
 
+    @discardableResult
     public func loadMetadata(
         forPath path: String,
         completion: @escaping @MainActor (ImageFileMetadata?) -> Void
-    ) {
+    ) -> ImageLoadToken? {
         if let cached = cachedMetadata(forPath: path) {
             Task { @MainActor in
                 completion(cached)
             }
-            return
+            return nil
         }
 
+        let waiterId = UUID()
         lock.lock()
-        if inFlight[path] != nil {
-            inFlight[path]?.append(completion)
+        if let existing = inFlight[path] {
+            existing.waiters[waiterId] = completion
             lock.unlock()
-            return
+            return ImageLoadToken { [weak self] in
+                self?.cancelWaiter(path: path, waiterId: waiterId)
+            }
         }
-        inFlight[path] = [completion]
-        lock.unlock()
 
-        queue.async { [weak self] in
-            guard let self else { return }
-            let metadata = Self.readSync(atPath: path)
+        let operation = BlockOperation()
+        operation.addExecutionBlock { [weak self, weak operation] in
+            guard let self, let operation else { return }
+            self.lock.lock()
+            guard let request = self.inFlight[path],
+                  request.operation === operation,
+                  !operation.isCancelled,
+                  !request.waiters.isEmpty
+            else {
+                if self.inFlight[path]?.operation === operation {
+                    self.inFlight.removeValue(forKey: path)
+                }
+                self.lock.unlock()
+                return
+            }
+            request.hasStarted = true
+            self.lock.unlock()
+
+            let metadata = autoreleasepool { Self.readSync(atPath: path) }
             if let metadata {
                 self.cache.setObject(CachedImageMetadataBox(metadata), forKey: path as NSString)
             }
             self.lock.lock()
-            let callbacks = self.inFlight.removeValue(forKey: path) ?? []
+            let callbacks: [@MainActor (ImageFileMetadata?) -> Void]
+            if self.inFlight[path]?.operation === operation,
+               let finished = self.inFlight.removeValue(forKey: path)
+            {
+                callbacks = Array(finished.waiters.values)
+            } else {
+                callbacks = []
+            }
             self.lock.unlock()
 
+            guard !callbacks.isEmpty else { return }
             Task { @MainActor in
                 for callback in callbacks {
                     callback(metadata)
                 }
             }
         }
+        inFlight[path] = InFlightMetadataRequest(operation: operation, waiters: [waiterId: completion])
+        lock.unlock()
+
+        queue.addOperation(operation)
+        return ImageLoadToken { [weak self] in
+            self?.cancelWaiter(path: path, waiterId: waiterId)
+        }
+    }
+
+    private func cancelWaiter(path: String, waiterId: UUID) {
+        lock.lock()
+        guard let request = inFlight[path] else {
+            lock.unlock()
+            return
+        }
+        request.waiters.removeValue(forKey: waiterId)
+        let toCancel: BlockOperation?
+        if request.waiters.isEmpty && !request.hasStarted {
+            inFlight.removeValue(forKey: path)
+            toCancel = request.operation
+        } else {
+            toCancel = nil
+        }
+        lock.unlock()
+        toCancel?.cancel()
     }
 
     /// Reads image header dimensions (with EXIF orientation swap for orientations 5..8, matching
@@ -620,6 +690,7 @@ public struct StaticImageSidePreviewView: View {
     public let strategy: SmartImageDisplayStrategy
     public let onImageResolved: ((NSImage) -> Void)?
 
+    @Environment(\.cardScrollActivity) private var scrollActivity
     @State private var state: LoadState = .loading
 
     public init(
@@ -644,6 +715,19 @@ public struct StaticImageSidePreviewView: View {
         return strategy.computeDecodeMaxPixelSize(srcSize: sourcePixelSize, targetSizePx: targetPx)
     }
 
+    /// For long screenshots rendered in `.fillWidth` + `.top`, crop the decoded bitmap to the
+    /// visible top slice (`containerSize.height * scale`) so we never retain an 8–16 MB full-length
+    /// vertical bitmap whose bottom 90% is clipped away.
+    private var maxCropHeightPx: Int? {
+        guard let src = sourcePixelSize, src.width > 0, src.height > 0 else { return nil }
+        let displayResult = strategy.compute(srcSize: src, dstSize: containerSize)
+        guard displayResult.contentScale == .fillWidth && displayResult.alignment == .top else {
+            return nil
+        }
+        let scale = max(displayScale, 1.0)
+        return max(1, Int(ceil(containerSize.height * scale)))
+    }
+
     @ViewBuilder
     private func loadedContent(_ image: NSImage) -> some View {
         ZStack {
@@ -661,7 +745,12 @@ public struct StaticImageSidePreviewView: View {
 
     public var body: some View {
         let requestedPixels = maxPixelSize
-        if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: requestedPixels) {
+        let requestedCropHeight = maxCropHeightPx
+        if let cached = ImageCache.shared.cachedImage(
+            forPath: path,
+            maxPixelSize: requestedPixels,
+            maxCropHeightPx: requestedCropHeight
+        ) {
             let _ = onImageResolved?(cached)
             loadedContent(cached)
         } else {
@@ -679,22 +768,41 @@ public struct StaticImageSidePreviewView: View {
                         .frame(width: containerSize.width, height: containerSize.height)
                 }
             }
-            .task(id: "\(path)#\(requestedPixels)") {
-                if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: requestedPixels) {
+            .task(id: "\(path)#\(requestedPixels)#\(requestedCropHeight ?? 0)") {
+                if let cached = ImageCache.shared.cachedImage(
+                    forPath: path,
+                    maxPixelSize: requestedPixels,
+                    maxCropHeightPx: requestedCropHeight
+                ) {
                     onImageResolved?(cached)
                     state = .loaded(cached)
                     return
                 }
                 state = .loading
+                guard await (scrollActivity?.waitUntilReadyToLoad() ?? true) else {
+                    return
+                }
+                if let cached = ImageCache.shared.cachedImage(
+                    forPath: path,
+                    maxPixelSize: requestedPixels,
+                    maxCropHeightPx: requestedCropHeight
+                ) {
+                    onImageResolved?(cached)
+                    state = .loaded(cached)
+                    return
+                }
                 let expectedPath = path
                 let expectedSize = requestedPixels
+                let expectedCropHeight = requestedCropHeight
                 let image = await ImageCache.shared.loadImage(
                     path: expectedPath,
-                    maxPixelSize: expectedSize
+                    maxPixelSize: expectedSize,
+                    maxCropHeightPx: expectedCropHeight
                 )
                 guard !Task.isCancelled,
                       path == expectedPath,
-                      maxPixelSize == expectedSize
+                      maxPixelSize == expectedSize,
+                      maxCropHeightPx == expectedCropHeight
                 else {
                     return
                 }
@@ -704,6 +812,9 @@ public struct StaticImageSidePreviewView: View {
                 } else {
                     state = .failed
                 }
+            }
+            .onDisappear {
+                state = .loading
             }
         }
     }
@@ -736,6 +847,7 @@ public struct AnimatedImageSidePreviewView: View {
     public let onFrameResolved: ((NSImage) -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.cardScrollActivity) private var scrollActivity
     @State private var frameState: FrameState = .loading
     @State private var decoder: AnimatedImageFrameDecoder?
     @State private var decoderGeneration: UInt64 = 0
@@ -796,16 +908,21 @@ public struct AnimatedImageSidePreviewView: View {
             frameState = .loading
             decoder = nil
             currentFrameIndex = 0
+            guard await (scrollActivity?.waitUntilReadyToLoad() ?? true) else {
+                return
+            }
             let targetPath = path
             let targetPixels = requestedPixels
 
             let loaded: (AnimatedImageFrameDecoder, NSImage)? = await Task.detached(priority: .userInitiated) {
-                guard let decoded = AnimatedImageFrameDecoder(path: targetPath, maxPixelSize: targetPixels),
-                      let firstFrame = decoded.decodeFrame(at: 0)
-                else {
-                    return nil
+                autoreleasepool {
+                    guard let decoded = AnimatedImageFrameDecoder(path: targetPath, maxPixelSize: targetPixels),
+                          let firstFrame = decoded.decodeFrame(at: 0)
+                    else {
+                        return nil
+                    }
+                    return (decoded, firstFrame)
                 }
-                return (decoded, firstFrame)
             }.value
 
             guard !Task.isCancelled else { return }
@@ -854,6 +971,10 @@ public struct AnimatedImageSidePreviewView: View {
                     frameState = .ready(nextFrame)
                 }
             }
+        }
+        .onDisappear {
+            frameState = .loading
+            decoder = nil
         }
     }
 }

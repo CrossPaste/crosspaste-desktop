@@ -117,19 +117,21 @@ public final class RichTextPreviewCache: @unchecked Sendable {
     private let attributedCache = NSCache<NSString, NSAttributedString>()
     private let swiftUIAttributedCache = NSCache<NSString, CachedSwiftUIAttributedStringBox>()
     private let htmlDocumentCache = NSCache<NSString, CachedRichTextDocumentBox>()
-    private let queue = DispatchQueue(
-        label: "com.crosspaste.macos.richtext-preview",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
+    private let queue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.crosspaste.macos.richtext-preview"
+        q.qualityOfService = .userInitiated
+        q.maxConcurrentOperationCount = 2
+        return q
+    }()
 
     public init() {
-        attributedCache.countLimit = 64
-        attributedCache.totalCostLimit = 4 * 1024 * 1024
-        swiftUIAttributedCache.countLimit = 64
-        swiftUIAttributedCache.totalCostLimit = 4 * 1024 * 1024
-        htmlDocumentCache.countLimit = 64
-        htmlDocumentCache.totalCostLimit = 2 * 1024 * 1024
+        attributedCache.countLimit = 32
+        attributedCache.totalCostLimit = 2 * 1024 * 1024
+        swiftUIAttributedCache.countLimit = 32
+        swiftUIAttributedCache.totalCostLimit = 2 * 1024 * 1024
+        htmlDocumentCache.countLimit = 16
+        htmlDocumentCache.totalCostLimit = 512 * 1024
     }
 
     public func trim() {
@@ -152,7 +154,11 @@ public final class RichTextPreviewCache: @unchecked Sendable {
         if let nsAttr = attributedCache.object(forKey: nsKey),
            let converted = try? AttributedString(nsAttr, including: \.appKit)
         {
-            swiftUIAttributedCache.setObject(CachedSwiftUIAttributedStringBox(converted), forKey: nsKey)
+            swiftUIAttributedCache.setObject(
+                CachedSwiftUIAttributedStringBox(converted),
+                forKey: nsKey,
+                cost: max(nsAttr.length * 16, 1)
+            )
             return converted
         }
         return nil
@@ -171,6 +177,7 @@ public final class RichTextPreviewCache: @unchecked Sendable {
         }
     }
 
+    @discardableResult
     public func loadAttributedString(
         cacheKey: String,
         html: String?,
@@ -179,19 +186,21 @@ public final class RichTextPreviewCache: @unchecked Sendable {
         fontFamily: String? = nil,
         defaultTextColorArgb: Int32? = nil,
         completion: @escaping @MainActor (NSAttributedString?) -> Void
-    ) {
+    ) -> ImageLoadToken? {
         if let existing = attributedCache.object(forKey: cacheKey as NSString) {
             Task { @MainActor in
                 completion(existing)
             }
-            return
+            return nil
         }
 
         if let html {
             let docCacheKey = "doc-\(html.hashValue)-\(html.utf8.count)" as NSString
             if let cachedBox = htmlDocumentCache.object(forKey: docCacheKey) {
                 let document = cachedBox.document
+                let cancelled = CancellationToken()
                 Task { @MainActor [weak self] in
+                    guard !cancelled.isCancelled else { return }
                     let baseFont = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: fontSize, weight: .regular)
                     let defaultTextColor = defaultTextColorArgb.map { NSColor(argb: UInt32(bitPattern: $0)) } ?? .labelColor
                     let rendered = RichTextAttributedAdapter.toAttributedString(
@@ -203,17 +212,28 @@ public final class RichTextPreviewCache: @unchecked Sendable {
                     self?.storeRendered(rendered, forKey: cacheKey)
                     completion(rendered)
                 }
-                return
+                return ImageLoadToken {
+                    cancelled.cancel()
+                }
             }
 
-            queue.async { [weak self] in
-                let document = CrossPasteFFI.parseHtmlToRichText(html: html)
-                self?.htmlDocumentCache.setObject(
+            let cancelled = CancellationToken()
+            let operation = BlockOperation()
+            operation.addExecutionBlock { [weak self, weak operation] in
+                guard let self, let operation, !operation.isCancelled, !cancelled.isCancelled else {
+                    return
+                }
+                let document = autoreleasepool { CrossPasteFFI.parseHtmlToRichText(html: html) }
+                guard !operation.isCancelled, !cancelled.isCancelled else {
+                    return
+                }
+                self.htmlDocumentCache.setObject(
                     CachedRichTextDocumentBox(document),
                     forKey: docCacheKey,
                     cost: max(html.utf8.count, 1)
                 )
                 Task { @MainActor [weak self] in
+                    guard !cancelled.isCancelled else { return }
                     let baseFont = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: fontSize, weight: .regular)
                     let defaultTextColor = defaultTextColorArgb.map { NSColor(argb: UInt32(bitPattern: $0)) } ?? .labelColor
                     let rendered = RichTextAttributedAdapter.toAttributedString(
@@ -226,21 +246,37 @@ public final class RichTextPreviewCache: @unchecked Sendable {
                     completion(rendered)
                 }
             }
-            return
+            queue.addOperation(operation)
+            return ImageLoadToken { [weak operation] in
+                cancelled.cancel()
+                operation?.cancel()
+            }
         }
 
         if let rtf {
-            queue.async { [weak self] in
-                guard let truncatedRtf = RtfPreviewTruncator.truncateForPreview(rtf) else {
-                    Task { @MainActor in
-                        completion(nil)
-                    }
+            let cancelled = CancellationToken()
+            let operation = BlockOperation()
+            operation.addExecutionBlock { [weak self, weak operation] in
+                guard let operation, !operation.isCancelled, !cancelled.isCancelled else {
                     return
                 }
-                let hasExplicitFontTable = RtfPreviewTruncator.hasExplicitFontTable(truncatedRtf)
-                let previewRtf = RtfPreviewTruncator.injectDefaultFontSize(truncatedRtf, fontSize: fontSize)
-                guard let data = previewRtf.data(using: .utf8) else {
+                let prepared: (data: Data, hasExplicitFontTable: Bool)? = autoreleasepool {
+                    guard let truncatedRtf = RtfPreviewTruncator.truncateForPreview(rtf) else {
+                        return nil
+                    }
+                    let hasExplicitFontTable = RtfPreviewTruncator.hasExplicitFontTable(truncatedRtf)
+                    let previewRtf = RtfPreviewTruncator.injectDefaultFontSize(truncatedRtf, fontSize: fontSize)
+                    guard let data = previewRtf.data(using: .utf8) else {
+                        return nil
+                    }
+                    return (data, hasExplicitFontTable)
+                }
+                guard !operation.isCancelled, !cancelled.isCancelled else {
+                    return
+                }
+                guard let prepared else {
                     Task { @MainActor in
+                        guard !cancelled.isCancelled else { return }
                         completion(nil)
                     }
                     return
@@ -248,8 +284,9 @@ public final class RichTextPreviewCache: @unchecked Sendable {
 
                 // AppKit's RTF importer runs on @MainActor on the already-bounded preview snippet.
                 Task { @MainActor [weak self] in
+                    guard !cancelled.isCancelled else { return }
                     let parsed = try? NSAttributedString(
-                        data: data,
+                        data: prepared.data,
                         options: [.documentType: NSAttributedString.DocumentType.rtf],
                         documentAttributes: nil
                     )
@@ -263,7 +300,7 @@ public final class RichTextPreviewCache: @unchecked Sendable {
                                 mutable.addAttribute(.font, value: baseFont, range: range)
                                 return
                             }
-                            if !hasExplicitFontTable {
+                            if !prepared.hasExplicitFontTable {
                                 let traits = runFont.fontDescriptor.symbolicTraits
                                 let isBold = traits.contains(.bold)
                                 let isItalic = traits.contains(.italic)
@@ -302,12 +339,17 @@ public final class RichTextPreviewCache: @unchecked Sendable {
                     completion(finalResult)
                 }
             }
-            return
+            queue.addOperation(operation)
+            return ImageLoadToken { [weak operation] in
+                cancelled.cancel()
+                operation?.cancel()
+            }
         }
 
         Task { @MainActor in
             completion(nil)
         }
+        return nil
     }
 }
 
@@ -410,21 +452,34 @@ public enum PasteFileKindHelper {
 public final class FileIconCache: @unchecked Sendable {
     public static let shared = FileIconCache()
 
+    private final class InFlightIconRequest {
+        let operation: BlockOperation
+        var hasStarted = false
+        var waiters: [UUID: @MainActor (NSImage) -> Void]
+
+        init(operation: BlockOperation, waiters: [UUID: @MainActor (NSImage) -> Void]) {
+            self.operation = operation
+            self.waiters = waiters
+        }
+    }
+
     private let cache = NSCache<NSString, NSImage>()
     private let extensionCache = NSCache<NSString, NSImage>()
     private let lock = NSLock()
-    private var inFlight: [String: [@MainActor (NSImage) -> Void]] = [:]
-    private let queue = DispatchQueue(
-        label: "com.crosspaste.macos.file-icon",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
+    private var inFlight: [String: InFlightIconRequest] = [:]
+    private let queue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.crosspaste.macos.file-icon"
+        q.qualityOfService = .userInitiated
+        q.maxConcurrentOperationCount = 2
+        return q
+    }()
 
     public init() {
-        cache.countLimit = 96
-        cache.totalCostLimit = 8 * 1024 * 1024
-        extensionCache.countLimit = 64
-        extensionCache.totalCostLimit = 4 * 1024 * 1024
+        cache.countLimit = 32
+        cache.totalCostLimit = 2 * 1024 * 1024
+        extensionCache.countLimit = 32
+        extensionCache.totalCostLimit = 1 * 1024 * 1024
     }
 
     public func trim() {
@@ -498,44 +553,176 @@ public final class FileIconCache: @unchecked Sendable {
         return sized
     }
 
-    /// Resolves the exact file/folder icon off the main thread with singleflight coalescing.
+    /// Resolves the exact file/folder icon asynchronously, automatically cancelling this waiter
+    /// when the enclosing Swift `Task` is cancelled.
+    public func loadIcon(
+        forPath path: String?,
+        pointSize: CGFloat = 76
+    ) async -> NSImage? {
+        if let cached = cachedIcon(forPath: path, pointSize: pointSize) {
+            return cached
+        }
+        if Task.isCancelled {
+            return nil
+        }
+        final class State: @unchecked Sendable {
+            private let lock = NSLock()
+            private var isCancelled = false
+            private var token: ImageLoadToken?
+            private var continuation: CheckedContinuation<NSImage?, Never>?
+
+            func attach(_ cont: CheckedContinuation<NSImage?, Never>) -> Bool {
+                lock.lock()
+                if isCancelled {
+                    lock.unlock()
+                    cont.resume(returning: nil)
+                    return false
+                }
+                continuation = cont
+                lock.unlock()
+                return true
+            }
+
+            func setToken(_ tok: ImageLoadToken) {
+                lock.lock()
+                if isCancelled {
+                    lock.unlock()
+                    tok.cancel()
+                    return
+                }
+                token = tok
+                lock.unlock()
+            }
+
+            func resume(_ image: NSImage?) {
+                lock.lock()
+                let cont = continuation
+                continuation = nil
+                token = nil
+                lock.unlock()
+                cont?.resume(returning: image)
+            }
+
+            func cancel() {
+                lock.lock()
+                isCancelled = true
+                let tok = token
+                token = nil
+                let cont = continuation
+                continuation = nil
+                lock.unlock()
+                tok?.cancel()
+                cont?.resume(returning: nil)
+            }
+        }
+        let state = State()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard state.attach(continuation) else { return }
+                let token = loadIcon(forPath: path, pointSize: pointSize) { resolved in
+                    state.resume(resolved)
+                }
+                if let token {
+                    state.setToken(token)
+                }
+            }
+        } onCancel: {
+            state.cancel()
+        }
+    }
+
+    /// Resolves the exact file/folder icon off the main thread with singleflight coalescing and
+    /// per-waiter cancellation.
+    @discardableResult
     public func loadIcon(
         forPath path: String?,
         pointSize: CGFloat = 76,
         completion: @escaping @MainActor (NSImage) -> Void
-    ) {
+    ) -> ImageLoadToken? {
         let key = Self.cacheKey(forPath: path, pointSize: pointSize)
         if let cached = cache.object(forKey: key as NSString) {
             Task { @MainActor in
                 completion(cached)
             }
-            return
+            return nil
         }
 
+        let waiterId = UUID()
         lock.lock()
-        if inFlight[key] != nil {
-            inFlight[key]?.append(completion)
+        if let existing = inFlight[key] {
+            existing.waiters[waiterId] = completion
             lock.unlock()
-            return
+            return ImageLoadToken { [weak self] in
+                self?.cancelWaiter(key: key, waiterId: waiterId)
+            }
         }
-        inFlight[key] = [completion]
-        lock.unlock()
 
-        queue.async { [weak self] in
-            guard let self else { return }
-            let (resolved, cost) = self.resolveSyncWithCost(forPath: path, pointSize: pointSize)
+        let operation = BlockOperation()
+        operation.addExecutionBlock { [weak self, weak operation] in
+            guard let self, let operation else { return }
+            self.lock.lock()
+            guard let request = self.inFlight[key],
+                  request.operation === operation,
+                  !operation.isCancelled,
+                  !request.waiters.isEmpty
+            else {
+                if self.inFlight[key]?.operation === operation {
+                    self.inFlight.removeValue(forKey: key)
+                }
+                self.lock.unlock()
+                return
+            }
+            request.hasStarted = true
+            self.lock.unlock()
+
+            let (resolved, cost) = autoreleasepool {
+                self.resolveSyncWithCost(forPath: path, pointSize: pointSize)
+            }
             self.cache.setObject(resolved, forKey: key as NSString, cost: cost)
 
             self.lock.lock()
-            let callbacks = self.inFlight.removeValue(forKey: key) ?? []
+            let callbacks: [@MainActor (NSImage) -> Void]
+            if self.inFlight[key]?.operation === operation,
+               let finished = self.inFlight.removeValue(forKey: key)
+            {
+                callbacks = Array(finished.waiters.values)
+            } else {
+                callbacks = []
+            }
             self.lock.unlock()
 
+            guard !callbacks.isEmpty else { return }
             Task { @MainActor in
                 for callback in callbacks {
                     callback(resolved)
                 }
             }
         }
+        inFlight[key] = InFlightIconRequest(operation: operation, waiters: [waiterId: completion])
+        lock.unlock()
+
+        queue.addOperation(operation)
+        return ImageLoadToken { [weak self] in
+            self?.cancelWaiter(key: key, waiterId: waiterId)
+        }
+    }
+
+    private func cancelWaiter(key: String, waiterId: UUID) {
+        lock.lock()
+        guard let request = inFlight[key] else {
+            lock.unlock()
+            return
+        }
+        request.waiters.removeValue(forKey: waiterId)
+        let toCancel: BlockOperation?
+        if request.waiters.isEmpty && !request.hasStarted {
+            inFlight.removeValue(forKey: key)
+            toCancel = request.operation
+        } else {
+            toCancel = nil
+        }
+        lock.unlock()
+        toCancel?.cancel()
     }
 
     public func icon(forPath path: String?, pointSize: CGFloat = 76) -> NSImage {
@@ -624,18 +811,31 @@ public struct AnimatedImageView: NSViewRepresentable {
 public final class VideoThumbnailCache: @unchecked Sendable {
     public static let shared = VideoThumbnailCache()
 
+    private final class InFlightVideoRequest {
+        let operation: BlockOperation
+        var hasStarted = false
+        var waiters: [UUID: @MainActor (NSImage?) -> Void]
+
+        init(operation: BlockOperation, waiters: [UUID: @MainActor (NSImage?) -> Void]) {
+            self.operation = operation
+            self.waiters = waiters
+        }
+    }
+
     private let cache = NSCache<NSString, NSImage>()
     private let lock = NSLock()
-    private var inFlight: [String: [@MainActor (NSImage?) -> Void]] = [:]
-    private let queue = DispatchQueue(
-        label: "com.crosspaste.macos.video-thumb",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
+    private var inFlight: [String: InFlightVideoRequest] = [:]
+    private let queue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.crosspaste.macos.video-thumb"
+        q.qualityOfService = .userInitiated
+        q.maxConcurrentOperationCount = 2
+        return q
+    }()
 
     public init() {
-        cache.countLimit = 48
-        cache.totalCostLimit = 12 * 1024 * 1024
+        cache.countLimit = 12
+        cache.totalCostLimit = 4 * 1024 * 1024
     }
 
     public func trim() {
@@ -653,33 +853,53 @@ public final class VideoThumbnailCache: @unchecked Sendable {
     /// Generates a video thumbnail off the main thread using `QLThumbnailGenerator` first
     /// (1:1 with Kotlin `MacosApi.swift:createVideoThumbnail`, supporting MKV/AVI/WebM/FLV/etc.
     /// when QuickLook plugins exist) with `AVAssetImageGenerator` fallback, coalescing concurrent
-    /// requests for the same path.
+    /// requests for the same path and supporting per-waiter cancellation.
+    @discardableResult
     public func loadThumbnail(
         path: String,
         maxPixelSize: CGFloat = 512,
         completion: @escaping @MainActor (NSImage?) -> Void
-    ) {
+    ) -> ImageLoadToken? {
         if let existing = cache.object(forKey: path as NSString) {
             Task { @MainActor in
                 completion(existing)
             }
-            return
+            return nil
         }
 
+        let waiterId = UUID()
         lock.lock()
-        if inFlight[path] != nil {
-            inFlight[path]?.append(completion)
+        if let existing = inFlight[path] {
+            existing.waiters[waiterId] = completion
             lock.unlock()
-            return
+            return ImageLoadToken { [weak self] in
+                self?.cancelWaiter(path: path, waiterId: waiterId)
+            }
         }
-        inFlight[path] = [completion]
-        lock.unlock()
 
-        queue.async { [weak self] in
-            guard let self else { return }
-            let url = URL(fileURLWithPath: path)
-            let image = Self.generateViaQuickLook(url: url, maxPixelSize: maxPixelSize)
-                ?? Self.generateViaAVFoundation(url: url, maxPixelSize: maxPixelSize)
+        let operation = BlockOperation()
+        operation.addExecutionBlock { [weak self, weak operation] in
+            guard let self, let operation else { return }
+            self.lock.lock()
+            guard let request = self.inFlight[path],
+                  request.operation === operation,
+                  !operation.isCancelled,
+                  !request.waiters.isEmpty
+            else {
+                if self.inFlight[path]?.operation === operation {
+                    self.inFlight.removeValue(forKey: path)
+                }
+                self.lock.unlock()
+                return
+            }
+            request.hasStarted = true
+            self.lock.unlock()
+
+            let image: NSImage? = autoreleasepool {
+                let url = URL(fileURLWithPath: path)
+                return Self.generateViaQuickLook(url: url, maxPixelSize: maxPixelSize)
+                    ?? Self.generateViaAVFoundation(url: url, maxPixelSize: maxPixelSize)
+            }
             if let image {
                 self.cache.setObject(
                     image,
@@ -689,15 +909,48 @@ public final class VideoThumbnailCache: @unchecked Sendable {
             }
 
             self.lock.lock()
-            let callbacks = self.inFlight.removeValue(forKey: path) ?? []
+            let callbacks: [@MainActor (NSImage?) -> Void]
+            if self.inFlight[path]?.operation === operation,
+               let finished = self.inFlight.removeValue(forKey: path)
+            {
+                callbacks = Array(finished.waiters.values)
+            } else {
+                callbacks = []
+            }
             self.lock.unlock()
 
+            guard !callbacks.isEmpty else { return }
             Task { @MainActor in
                 for callback in callbacks {
                     callback(image)
                 }
             }
         }
+        inFlight[path] = InFlightVideoRequest(operation: operation, waiters: [waiterId: completion])
+        lock.unlock()
+
+        queue.addOperation(operation)
+        return ImageLoadToken { [weak self] in
+            self?.cancelWaiter(path: path, waiterId: waiterId)
+        }
+    }
+
+    private func cancelWaiter(path: String, waiterId: UUID) {
+        lock.lock()
+        guard let request = inFlight[path] else {
+            lock.unlock()
+            return
+        }
+        request.waiters.removeValue(forKey: waiterId)
+        let toCancel: BlockOperation?
+        if request.waiters.isEmpty && !request.hasStarted {
+            inFlight.removeValue(forKey: path)
+            toCancel = request.operation
+        } else {
+            toCancel = nil
+        }
+        lock.unlock()
+        toCancel?.cancel()
     }
 
     private static func generateViaQuickLook(url: URL, maxPixelSize: CGFloat) -> NSImage? {

@@ -983,6 +983,349 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testImageCacheDeterministicLRUEvictsOldestThumbnailsByByteCostAndCount() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-lru-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Each 128x128 RGBA image is ~64 KiB; budget 140 KiB fits at most 2 entries.
+        let pngData = try makeSolidPNGData(width: 128, height: 128)
+        let urls = try (0 ..< 3).map { idx -> URL in
+            let url = tempDir.appendingPathComponent("tile_\(idx).png")
+            try pngData.write(to: url)
+            return url
+        }
+
+        let cache = ImageCache(thumbnailCountLimit: 8, maxSourceIconEntries: 4, thumbnailTotalCostLimit: 140 * 1024)
+        let img0 = await cache.loadImage(path: urls[0].path, maxPixelSize: 128)
+        let img1 = await cache.loadImage(path: urls[1].path, maxPixelSize: 128)
+        XCTAssertNotNil(img0)
+        XCTAssertNotNil(img1)
+        XCTAssertEqual(cache.currentThumbnailEntryCount, 2)
+
+        // Touch img0 so img1 becomes least-recently used.
+        XCTAssertNotNil(cache.cachedImage(forPath: urls[0].path, maxPixelSize: 128))
+
+        // Loading img2 must evict img1 while retaining img0 and staying under the byte budget.
+        let img2 = await cache.loadImage(path: urls[2].path, maxPixelSize: 128)
+        XCTAssertNotNil(img2)
+        XCTAssertEqual(cache.currentThumbnailEntryCount, 2)
+        XCTAssertLessThanOrEqual(cache.currentThumbnailTotalCostBytes, 140 * 1024)
+        XCTAssertNotNil(cache.cachedImage(forPath: urls[0].path, maxPixelSize: 128))
+        XCTAssertNil(cache.cachedImage(forPath: urls[1].path, maxPixelSize: 128))
+        XCTAssertNotNil(cache.cachedImage(forPath: urls[2].path, maxPixelSize: 128))
+    }
+
+    @MainActor
+    func testImageCacheCropsLongScreenshotTopSliceToVisibleHeight() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-longcrop-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let longURL = tempDir.appendingPathComponent("long_screenshot.png")
+        try makeSolidPNGData(width: 200, height: 1200).write(to: longURL)
+
+        let cache = ImageCache()
+        let cropped = await cache.loadImage(
+            path: longURL.path,
+            maxPixelSize: 1200,
+            transform: .none,
+            maxCropHeightPx: 180
+        )
+        let image = try XCTUnwrap(cropped)
+        let cg = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        XCTAssertEqual(cg.width, 200)
+        XCTAssertEqual(cg.height, 180, "Long screenshot decode must materialize only the visible top slice")
+    }
+
+    func testSourceIconCropperMaterializeCroppedImageProducesStandaloneTightBitmap() throws {
+        let pngData = try makeSolidPNGData(width: 256, height: 256)
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(pngData as CFData, nil))
+        let original = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        let cropped = try XCTUnwrap(
+            SourceIconCropper.materializeCroppedImage(original, rect: CGRect(x: 32, y: 32, width: 128, height: 128))
+        )
+        XCTAssertEqual(cropped.width, 128)
+        XCTAssertEqual(cropped.height, 128)
+        // Compact standalone bitmap should allocate bytesPerRow for ~128px width, not the 256px parent.
+        XCTAssertLessThan(cropped.bytesPerRow * cropped.height, original.bytesPerRow * original.height / 2)
+    }
+
+    @MainActor
+    func testCardScrollActivityTrackerDefersDuringFastFlingAndSkipsCancelledCards() async throws {
+        let tracker = CardScrollActivityTracker(
+            fastVelocityThresholdPtPerSec: 1000,
+            idleSettleWindowNs: 120_000_000,
+            pollSliceNs: 30_000_000
+        )
+
+        // Idle tracker returns immediately without suspending.
+        let idleReady = await tracker.waitUntilReadyToLoad()
+        XCTAssertTrue(idleReady)
+
+        // Simulate rapid scroll (> 5000 pt/s).
+        let now = DispatchTime.now().uptimeNanoseconds
+        tracker.recordScrollOffset(0, nowNs: now)
+        tracker.recordScrollOffset(400, nowNs: now + 20_000_000)
+        XCTAssertTrue(tracker.isFastScrolling(nowNs: now + 30_000_000))
+
+        // Task cancelled mid-fling returns false without proceeding to decode.
+        let cancelledTask = Task { @MainActor in
+            await tracker.waitUntilReadyToLoad()
+        }
+        cancelledTask.cancel()
+        let result = await cancelledTask.value
+        XCTAssertFalse(result)
+
+        // Once the idle settle window passes, scrolling is no longer fast and loads proceed.
+        XCTAssertFalse(tracker.isFastScrolling(nowNs: now + 200_000_000))
+    }
+
+    @MainActor
+    func testIconColorExtractorCapsCacheEntriesAndSupportsTrim() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-colorcap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pngData = try makeSolidPNGData(width: 64, height: 64)
+        let urls = try (0 ..< 4).map { idx -> URL in
+            let url = tempDir.appendingPathComponent("icon_\(idx).png")
+            try pngData.write(to: url)
+            return url
+        }
+
+        let extractor = IconColorExtractor(maxEntries: 2)
+        for url in urls {
+            let exp = expectation(description: "extract \(url.lastPathComponent)")
+            extractor.extractColorArgb(forPath: url.path) { _ in exp.fulfill() }
+            await fulfillment(of: [exp], timeout: 5.0)
+        }
+        // Only the 2 most recently used icons should remain cached.
+        XCTAssertTrue(extractor.cachedColorArgb(forPath: urls[0].path) == nil)
+        XCTAssertTrue(extractor.cachedColorArgb(forPath: urls[1].path) == nil)
+        XCTAssertTrue(extractor.cachedColorArgb(forPath: urls[2].path) != nil)
+        XCTAssertTrue(extractor.cachedColorArgb(forPath: urls[3].path) != nil)
+
+        extractor.trim(maxRetained: 1)
+        XCTAssertTrue(extractor.cachedColorArgb(forPath: urls[2].path) == nil)
+        XCTAssertTrue(extractor.cachedColorArgb(forPath: urls[3].path) != nil)
+    }
+
+    @MainActor
+    func testHistoryStoreApplyNextPageFormatsOnlyAppendedRelativeTimes() {
+        let store = HistoryStore(pageSize: 2)
+        let baseMs: Int64 = 1_750_000_000_000
+        func makeCard(id: Int64, offsetSec: Int64) -> PasteCardViewModel {
+            PasteCardViewModel(
+                id: id,
+                createdAtMs: baseMs - offsetSec * 1_000,
+                kind: .text,
+                preview: "Item \(id)",
+                title: "Item \(id)",
+                sourceApp: nil,
+                sourceIconPath: nil,
+                thumbnailPath: nil,
+                colorArgb: nil,
+                fileCount: nil,
+                charCount: 6,
+                urlTitle: nil,
+                urlRaw: nil,
+                primaryFileName: nil,
+                primaryFilePath: nil,
+                externalFolderName: nil,
+                isRefFiles: false,
+                imageWidth: nil,
+                imageHeight: nil,
+                richBackgroundArgb: nil,
+                richPreviewHtml: nil,
+                richPreviewRtf: nil,
+                sizeBytes: 6,
+                favorite: false,
+                isRemote: false,
+                isLoading: false
+            )
+        }
+
+        let page1 = [makeCard(id: 100, offsetSec: 10), makeCard(id: 99, offsetSec: 20)]
+        store.applySnapshot(
+            HistorySnapshot(
+                revision: 1,
+                queryGeneration: store.currentGeneration,
+                items: page1,
+                nextCursor: HistoryCursor(createdAtMs: page1[1].createdAtMs, id: page1[1].id),
+                hasMore: true
+            )
+        )
+        XCTAssertEqual(store.relativeTimeLabels.count, 2)
+        XCTAssertFalse(store.relativeTimeLabel(for: 100).isEmpty)
+
+        let page2 = [makeCard(id: 98, offsetSec: 30), makeCard(id: 97, offsetSec: 40)]
+        store.applyNextPage(
+            HistorySnapshot(
+                revision: 1,
+                queryGeneration: store.currentGeneration,
+                items: page2,
+                nextCursor: nil,
+                hasMore: false
+            ),
+            expectedGeneration: store.currentGeneration,
+            expectedRevision: 1,
+            expectedCursor: HistoryCursor(createdAtMs: page1[1].createdAtMs, id: page1[1].id)
+        )
+        XCTAssertEqual(store.items.count, 4)
+        XCTAssertEqual(store.relativeTimeLabels.count, 4)
+        XCTAssertFalse(store.relativeTimeLabel(for: 98).isEmpty)
+        XCTAssertFalse(store.relativeTimeLabel(for: 97).isEmpty)
+    }
+
+    @MainActor
+    func testMultiFileDragURLPreloadStartsImmediatelyDuringFastScrollWithoutDeferral() throws {
+        _ = NSApplication.shared
+        let tracker = CardScrollActivityTracker(
+            fastVelocityThresholdPtPerSec: 1000,
+            idleSettleWindowNs: 2_000_000_000,
+            pollSliceNs: 500_000_000
+        )
+        let now = DispatchTime.now().uptimeNanoseconds
+        tracker.recordScrollOffset(0, nowNs: now)
+        tracker.recordScrollOffset(800, nowNs: now + 10_000_000)
+        XCTAssertTrue(tracker.isFastScrolling(nowNs: now + 20_000_000))
+
+        let card = PasteCardViewModel(
+            id: 4201,
+            createdAtMs: 1_750_000_000_000,
+            kind: .file,
+            preview: "a.txt, b.txt",
+            title: "Files",
+            sourceApp: "Finder",
+            sourceIconPath: nil,
+            thumbnailPath: nil,
+            colorArgb: nil,
+            fileCount: 2,
+            charCount: nil,
+            urlTitle: nil,
+            urlRaw: nil,
+            primaryFileName: "a.txt",
+            primaryFilePath: "/tmp/a.txt",
+            externalFolderName: nil,
+            isRefFiles: false,
+            imageWidth: nil,
+            imageHeight: nil,
+            richBackgroundArgb: nil,
+            richPreviewHtml: nil,
+            richPreviewRtf: nil,
+            sizeBytes: 128,
+            favorite: false,
+            isRemote: false,
+            isLoading: false
+        )
+
+        var detailLoadCalls = 0
+        let rootView = PasteCardRowView(
+            card: card,
+            index: 0,
+            metrics: SearchWindowMetrics(),
+            isSelected: false,
+            showTop9: false,
+            relativeTime: "now",
+            onDoubleTap: {},
+            onCopy: {},
+            onPaste: { _ in },
+            onOpenDetail: {},
+            onToggleTag: { _ in },
+            onLoadDetailForDragAsync: { done in
+                detailLoadCalls += 1
+                done(nil)
+            },
+            onDelete: {}
+        )
+        .environment(\.cardScrollActivity, tracker)
+
+        let host = NSHostingView(rootView: rootView)
+        host.frame = NSRect(x: 0, y: 0, width: 300, height: 300)
+        let window = NSWindow(
+            contentRect: host.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        // Only wait 80 ms — far shorter than the 2s fast-scroll idleSettleWindowNs — to prove
+        // multi-file drag URL preload started immediately without waiting for scroll settle.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        XCTAssertEqual(
+            detailLoadCalls,
+            1,
+            "Multi-file drag URL preload must start immediately even while fast scrolling is active"
+        )
+    }
+
+    @MainActor
+    func testLongScreenshotTopSliceCropPreservesDisplayP3WideGamutColors() async throws {
+        let p3 = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
+        let width = 120
+        let height = 480
+        // Saturated Display P3 red [255, 0, 0] lies outside sRGB gamut; clipping to sRGB shifts it
+        // to ~[234, 51, 35] when resampled in Display P3.
+        let p3Ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: p3,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        p3Ctx.setFillColor(CGColor(colorSpace: p3, components: [1.0, 0.0, 0.0, 1.0])!)
+        p3Ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let sourceImage = try XCTUnwrap(p3Ctx.makeImage())
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-p3crop-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let p3URL = tempDir.appendingPathComponent("p3_long.png")
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithURL(p3URL as CFURL, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, sourceImage, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+
+        let cache = ImageCache()
+        let loaded = await cache.loadImage(
+            path: p3URL.path,
+            maxPixelSize: 480,
+            transform: .none,
+            maxCropHeightPx: 120
+        )
+        let croppedNS = try XCTUnwrap(loaded)
+        let croppedCG = try XCTUnwrap(croppedNS.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        XCTAssertEqual(croppedCG.width, 120)
+        XCTAssertEqual(croppedCG.height, 120)
+
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let sampleCtx = try XCTUnwrap(CGContext(
+            data: &pixel,
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 4,
+            space: p3,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        sampleCtx.draw(croppedCG, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+
+        XCTAssertGreaterThanOrEqual(pixel[0], 252, "Display P3 red channel must remain near 255 (got \(pixel))")
+        XCTAssertLessThanOrEqual(pixel[1], 3, "Display P3 green channel must remain near 0 without sRGB gamut clipping (got \(pixel))")
+        XCTAssertLessThanOrEqual(pixel[2], 3, "Display P3 blue channel must remain near 0 without sRGB gamut clipping (got \(pixel))")
+    }
+
     private func makeSolidPNGData(width: Int, height: Int) throws -> Data {
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,

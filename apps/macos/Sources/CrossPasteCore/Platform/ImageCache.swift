@@ -5,6 +5,147 @@ import ImageIO
 import QuickLookThumbnailing
 import SwiftUI
 
+/// Non-publishing scroll velocity tracker shared across the horizontal card strip via SwiftUI
+/// `@Environment(\.cardScrollActivity)`.
+///
+/// Updates never publish to `ObservableObject` so high-frequency 120 Hz scroll events never
+/// invalidate views. When stationary or slow-scrolling, `waitUntilReadyToLoad()` returns
+/// immediately with 0 ms delay; during fast flings (`>= fastScrollVelocityThresholdPtPerSec`),
+/// uncached heavy decodes/parses wait in short slices so cards flashed past are cancelled by
+/// SwiftUI before doing any I/O, image decompression, or Rust FFI rich-text parsing.
+@MainActor
+public final class CardScrollActivityTracker {
+    public nonisolated static let defaultFastVelocityThresholdPtPerSec: CGFloat = 1200
+    public nonisolated static let defaultIdleSettleWindowNs: UInt64 = 110_000_000 // 110 ms
+    public nonisolated static let defaultPollSliceNs: UInt64 = 65_000_000 // 65 ms
+    public nonisolated static let defaultReliefDistanceThresholdPt: CGFloat = 2400
+    public nonisolated static let defaultReliefCooldownNs: UInt64 = 3_000_000_000 // 3 s
+
+    public let fastVelocityThresholdPtPerSec: CGFloat
+    public let idleSettleWindowNs: UInt64
+    public let pollSliceNs: UInt64
+    public var onSettledAfterLargeScroll: (@MainActor () -> Void)?
+
+    private var lastOffsetX: CGFloat?
+    private var lastScrollTimeNs: UInt64 = 0
+    private var smoothedVelocityPtPerSec: CGFloat = 0
+    private var accumulatedDistanceSinceReliefPt: CGFloat = 0
+    private var lastReliefTimeNs: UInt64 = 0
+    private var settleTask: Task<Void, Never>?
+
+    public init(
+        fastVelocityThresholdPtPerSec: CGFloat = CardScrollActivityTracker.defaultFastVelocityThresholdPtPerSec,
+        idleSettleWindowNs: UInt64 = CardScrollActivityTracker.defaultIdleSettleWindowNs,
+        pollSliceNs: UInt64 = CardScrollActivityTracker.defaultPollSliceNs,
+        onSettledAfterLargeScroll: (@MainActor () -> Void)? = nil
+    ) {
+        self.fastVelocityThresholdPtPerSec = fastVelocityThresholdPtPerSec
+        self.idleSettleWindowNs = idleSettleWindowNs
+        self.pollSliceNs = pollSliceNs
+        self.onSettledAfterLargeScroll = onSettledAfterLargeScroll
+    }
+
+    deinit {
+        settleTask?.cancel()
+    }
+
+    public func reset() {
+        lastOffsetX = nil
+        lastScrollTimeNs = 0
+        smoothedVelocityPtPerSec = 0
+        accumulatedDistanceSinceReliefPt = 0
+        settleTask?.cancel()
+        settleTask = nil
+    }
+
+    public func recordScrollOffset(
+        _ offsetX: CGFloat,
+        nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) {
+        if let prevOffset = lastOffsetX {
+            let delta = abs(offsetX - prevOffset)
+            guard delta > 0.5 else { return }
+            accumulatedDistanceSinceReliefPt += delta
+            if nowNs > lastScrollTimeNs {
+                let dtNs = nowNs - lastScrollTimeNs
+                if dtNs > 0 && dtNs < 250_000_000 {
+                    let instantVelocity = delta / (CGFloat(dtNs) / 1_000_000_000.0)
+                    smoothedVelocityPtPerSec = max(instantVelocity, smoothedVelocityPtPerSec * 0.65)
+                } else {
+                    smoothedVelocityPtPerSec = 0
+                }
+            }
+            lastOffsetX = offsetX
+            lastScrollTimeNs = nowNs
+            scheduleSettleReliefIfNeeded()
+        } else {
+            lastOffsetX = offsetX
+            lastScrollTimeNs = nowNs
+            smoothedVelocityPtPerSec = 0
+        }
+    }
+
+    public func isFastScrolling(nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Bool {
+        guard lastScrollTimeNs > 0, nowNs >= lastScrollTimeNs else { return false }
+        let elapsedNs = nowNs - lastScrollTimeNs
+        guard elapsedNs <= idleSettleWindowNs else { return false }
+        return smoothedVelocityPtPerSec >= fastVelocityThresholdPtPerSec
+    }
+
+    /// Suspends while the horizontal card strip is actively fast-scrolling, returning `true` once
+    /// scrolling slows or pauses (or immediately if already slow/stationary), and `false` if the
+    /// enclosing Swift `Task` is cancelled while waiting.
+    public func waitUntilReadyToLoad(maxWaitSlices: Int = 40) async -> Bool {
+        if Task.isCancelled { return false }
+        if !isFastScrolling() { return true }
+        for _ in 0 ..< maxWaitSlices {
+            do {
+                try await Task.sleep(nanoseconds: pollSliceNs)
+            } catch {
+                return false
+            }
+            if Task.isCancelled { return false }
+            if !isFastScrolling() { return true }
+        }
+        return !Task.isCancelled
+    }
+
+    private func scheduleSettleReliefIfNeeded() {
+        guard onSettledAfterLargeScroll != nil,
+              accumulatedDistanceSinceReliefPt >= Self.defaultReliefDistanceThresholdPt
+        else {
+            return
+        }
+        settleTask?.cancel()
+        settleTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 700_000_000)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard !self.isFastScrolling(nowNs: now) else { return }
+            if self.lastReliefTimeNs == 0 || now &- self.lastReliefTimeNs >= Self.defaultReliefCooldownNs {
+                self.lastReliefTimeNs = now
+                self.accumulatedDistanceSinceReliefPt = 0
+                self.onSettledAfterLargeScroll?()
+            }
+        }
+    }
+}
+
+private struct CardScrollActivityEnvironmentKey: EnvironmentKey {
+    static let defaultValue: CardScrollActivityTracker? = nil
+}
+
+public extension EnvironmentValues {
+    var cardScrollActivity: CardScrollActivityTracker? {
+        get { self[CardScrollActivityEnvironmentKey.self] }
+        set { self[CardScrollActivityEnvironmentKey.self] = newValue }
+    }
+}
+
 /// Reclaims freed/fragmented dirty pages across Darwin malloc zones after idle UI teardown.
 public enum MemoryPressureReleaser {
     /// Requests every registered Darwin malloc zone to return unused dirty pages to the kernel.
@@ -111,8 +252,17 @@ public final class ImageCache: @unchecked Sendable {
         }
     }
 
-    private let thumbnailCache = NSCache<NSString, NSImage>()
+    private struct CachedEntry {
+        let image: NSImage
+        let cost: Int
+    }
+
     private let lock = NSLock()
+    private var thumbnailEntries: [String: CachedEntry] = [:]
+    private var thumbnailOrder: [String] = []
+    private var thumbnailTotalCost: Int = 0
+    private let thumbnailCountLimit: Int
+    private let thumbnailTotalCostLimit: Int
     private var sourceIconCache: [String: NSImage] = [:]
     private var sourceIconOrder: [String] = []
     private let maxSourceIconEntries: Int
@@ -120,7 +270,7 @@ public final class ImageCache: @unchecked Sendable {
     private var _decodeCount: Int = 0
     private let onDecodeStartForTesting: (@Sendable (String) -> Void)?
 
-    public static let maxConcurrentImageDecodes: Int = 4
+    public static let maxConcurrentImageDecodes: Int = 2
 
     private let decodeQueue: OperationQueue = {
         let queue = OperationQueue()
@@ -130,36 +280,56 @@ public final class ImageCache: @unchecked Sendable {
         return queue
     }()
 
-    public static let defaultThumbnailTotalCostLimitBytes: Int = 24 * 1024 * 1024
+    /// Active thumbnail cache byte budget (`8 MB` CPU bitmap ≈ `16 MB` total including paired
+    /// CoreAnimation texture backing, sized for ~10 visible cards plus overscan).
+    public static let defaultThumbnailTotalCostLimitBytes: Int = 8 * 1024 * 1024
+    public static let defaultThumbnailCountLimit: Int = 24
+    public static let defaultMaxSourceIconEntries: Int = 32
 
     public init(
-        thumbnailCountLimit: Int = 128,
-        maxSourceIconEntries: Int = 128,
+        thumbnailCountLimit: Int = ImageCache.defaultThumbnailCountLimit,
+        maxSourceIconEntries: Int = ImageCache.defaultMaxSourceIconEntries,
         thumbnailTotalCostLimit: Int = ImageCache.defaultThumbnailTotalCostLimitBytes
     ) {
-        self.thumbnailCache.countLimit = thumbnailCountLimit
-        self.thumbnailCache.totalCostLimit = max(thumbnailTotalCostLimit, 1)
+        self.thumbnailCountLimit = max(thumbnailCountLimit, 1)
+        self.thumbnailTotalCostLimit = max(thumbnailTotalCostLimit, 1)
         self.maxSourceIconEntries = max(maxSourceIconEntries, 1)
         self.onDecodeStartForTesting = nil
     }
 
     init(
-        thumbnailCountLimit: Int = 128,
-        maxSourceIconEntries: Int = 128,
+        thumbnailCountLimit: Int = ImageCache.defaultThumbnailCountLimit,
+        maxSourceIconEntries: Int = ImageCache.defaultMaxSourceIconEntries,
         thumbnailTotalCostLimit: Int = ImageCache.defaultThumbnailTotalCostLimitBytes,
         onDecodeStartForTesting: (@Sendable (String) -> Void)?
     ) {
-        self.thumbnailCache.countLimit = thumbnailCountLimit
-        self.thumbnailCache.totalCostLimit = max(thumbnailTotalCostLimit, 1)
+        self.thumbnailCountLimit = max(thumbnailCountLimit, 1)
+        self.thumbnailTotalCostLimit = max(thumbnailTotalCostLimit, 1)
         self.maxSourceIconEntries = max(maxSourceIconEntries, 1)
         self.onDecodeStartForTesting = onDecodeStartForTesting
     }
 
+    /// Current thumbnail entry count (for tests and diagnostics).
+    var currentThumbnailEntryCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return thumbnailEntries.count
+    }
+
+    /// Current total estimated bitmap cost in bytes retained in the thumbnail LRU (for tests).
+    var currentThumbnailTotalCostBytes: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return thumbnailTotalCost
+    }
+
     /// Releases transient clipboard image thumbnails while keeping a bounded set of lightweight
     /// cropped source app icons so reopening the search panel stays snappy with minimal idle RAM.
-    public func trimTransientCaches(maxRetainedSourceIcons: Int = 48) {
-        thumbnailCache.removeAllObjects()
+    public func trimTransientCaches(maxRetainedSourceIcons: Int = 24) {
         lock.lock()
+        thumbnailEntries.removeAll(keepingCapacity: false)
+        thumbnailOrder.removeAll(keepingCapacity: false)
+        thumbnailTotalCost = 0
         let keepLimit = max(maxRetainedSourceIcons, 0)
         while sourceIconOrder.count > keepLimit {
             let evicted = sourceIconOrder.removeFirst()
@@ -187,15 +357,25 @@ public final class ImageCache: @unchecked Sendable {
     public func cachedImage(
         forPath path: String,
         maxPixelSize: Int,
-        transform: SourceIconTransform = .none
+        transform: SourceIconTransform = .none,
+        maxCropHeightPx: Int? = nil
     ) -> NSImage? {
-        let key = cacheKey(path: path, maxPixelSize: maxPixelSize, transform: transform)
-        if transform == .none {
-            return thumbnailCache.object(forKey: key as NSString)
-        }
+        let key = cacheKey(
+            path: path,
+            maxPixelSize: maxPixelSize,
+            transform: transform,
+            maxCropHeightPx: maxCropHeightPx
+        )
         lock.lock()
         defer { lock.unlock() }
-        return sourceIconCache[key]
+        if transform == .none {
+            guard let entry = thumbnailEntries[key] else { return nil }
+            touchKeyLocked(key, in: &thumbnailOrder)
+            return entry.image
+        }
+        guard let icon = sourceIconCache[key] else { return nil }
+        touchKeyLocked(key, in: &sourceIconOrder)
+        return icon
     }
 
     /// Loads and caches an image asynchronously, automatically revoking this waiter if the
@@ -204,9 +384,15 @@ public final class ImageCache: @unchecked Sendable {
     public func loadImage(
         path: String,
         maxPixelSize: Int,
-        transform: SourceIconTransform = .none
+        transform: SourceIconTransform = .none,
+        maxCropHeightPx: Int? = nil
     ) async -> NSImage? {
-        if let existing = cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
+        if let existing = cachedImage(
+            forPath: path,
+            maxPixelSize: maxPixelSize,
+            transform: transform,
+            maxCropHeightPx: maxCropHeightPx
+        ) {
             return existing
         }
         if Task.isCancelled {
@@ -222,7 +408,8 @@ public final class ImageCache: @unchecked Sendable {
                 let token = loadImage(
                     path: path,
                     maxPixelSize: maxPixelSize,
-                    transform: transform
+                    transform: transform,
+                    maxCropHeightPx: maxCropHeightPx
                 ) { image in
                     cancellationState.resume(with: image)
                 }
@@ -240,10 +427,21 @@ public final class ImageCache: @unchecked Sendable {
         path: String,
         maxPixelSize: Int,
         transform: SourceIconTransform = .none,
+        maxCropHeightPx: Int? = nil,
         completion: @escaping @MainActor (NSImage?) -> Void
     ) -> ImageLoadToken? {
-        let key = cacheKey(path: path, maxPixelSize: maxPixelSize, transform: transform)
-        if let existing = cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
+        let key = cacheKey(
+            path: path,
+            maxPixelSize: maxPixelSize,
+            transform: transform,
+            maxCropHeightPx: maxCropHeightPx
+        )
+        if let existing = cachedImage(
+            forPath: path,
+            maxPixelSize: maxPixelSize,
+            transform: transform,
+            maxCropHeightPx: maxCropHeightPx
+        ) {
             Task { @MainActor in
                 completion(existing)
             }
@@ -253,7 +451,16 @@ public final class ImageCache: @unchecked Sendable {
         // Coalesce concurrent requests for the same key so identical icons are never decoded or
         // cropped more than once simultaneously (singleflight).
         lock.lock()
+        if transform == .none, let existing = thumbnailEntries[key]?.image {
+            touchKeyLocked(key, in: &thumbnailOrder)
+            lock.unlock()
+            Task { @MainActor in
+                completion(existing)
+            }
+            return nil
+        }
         if transform != .none, let existing = sourceIconCache[key] {
+            touchKeyLocked(key, in: &sourceIconOrder)
             lock.unlock()
             Task { @MainActor in
                 completion(existing)
@@ -288,24 +495,27 @@ public final class ImageCache: @unchecked Sendable {
             self.lock.unlock()
 
             self.onDecodeStartForTesting?(key)
-            let decoded = Self.decodeThumbnail(atPath: path, maxPixelSize: maxPixelSize, transform: transform)
+            let decoded = Self.decodeThumbnail(
+                atPath: path,
+                maxPixelSize: maxPixelSize,
+                transform: transform,
+                maxCropHeightPx: maxCropHeightPx
+            )
 
             self.lock.lock()
             self._decodeCount += 1
             if let decoded {
                 if transform == .none {
-                    self.thumbnailCache.setObject(
-                        decoded,
-                        forKey: key as NSString,
-                        cost: Self.estimatedBitmapCost(for: decoded)
-                    )
+                    self.insertThumbnailLocked(decoded, forKey: key)
                 } else {
                     if self.sourceIconCache[key] == nil {
                         self.sourceIconOrder.append(key)
-                        if self.sourceIconOrder.count > self.maxSourceIconEntries {
+                        while self.sourceIconOrder.count > self.maxSourceIconEntries {
                             let evicted = self.sourceIconOrder.removeFirst()
                             self.sourceIconCache.removeValue(forKey: evicted)
                         }
+                    } else {
+                        self.touchKeyLocked(key, in: &self.sourceIconOrder)
                     }
                     self.sourceIconCache[key] = decoded
                 }
@@ -337,6 +547,33 @@ public final class ImageCache: @unchecked Sendable {
         }
     }
 
+    private func touchKeyLocked(_ key: String, in order: inout [String]) {
+        if order.last == key { return }
+        if let idx = order.firstIndex(of: key) {
+            order.remove(at: idx)
+        }
+        order.append(key)
+    }
+
+    private func insertThumbnailLocked(_ image: NSImage, forKey key: String) {
+        let cost = Self.estimatedBitmapCost(for: image)
+        if let previous = thumbnailEntries[key] {
+            thumbnailTotalCost = max(0, thumbnailTotalCost - previous.cost)
+        }
+        thumbnailEntries[key] = CachedEntry(image: image, cost: cost)
+        thumbnailTotalCost += cost
+        touchKeyLocked(key, in: &thumbnailOrder)
+
+        while thumbnailOrder.count > thumbnailCountLimit
+            || (thumbnailTotalCost > thumbnailTotalCostLimit && thumbnailOrder.count > 1)
+        {
+            let evictedKey = thumbnailOrder.removeFirst()
+            if let evicted = thumbnailEntries.removeValue(forKey: evictedKey) {
+                thumbnailTotalCost = max(0, thumbnailTotalCost - evicted.cost)
+            }
+        }
+    }
+
     private func cancelWaiter(key: String, waiterId: UUID) {
         lock.lock()
         guard let request = inFlight[key] else {
@@ -356,53 +593,114 @@ public final class ImageCache: @unchecked Sendable {
         operationToCancel?.cancel()
     }
 
-    private func cacheKey(path: String, maxPixelSize: Int, transform: SourceIconTransform) -> String {
+    private func cacheKey(
+        path: String,
+        maxPixelSize: Int,
+        transform: SourceIconTransform,
+        maxCropHeightPx: Int?
+    ) -> String {
+        let cropSuffix = maxCropHeightPx.map { "#h\($0)" } ?? ""
         if transform == .none {
-            return "\(path)#\(maxPixelSize)"
+            return "\(path)#\(maxPixelSize)\(cropSuffix)"
         }
-        return "\(path)#\(maxPixelSize)#\(transform.rawValue)"
+        return "\(path)#\(maxPixelSize)#\(transform.rawValue)\(cropSuffix)"
+    }
+
+    private static func cropTopSliceIfNeeded(_ cgImage: CGImage, maxCropHeightPx: Int?) -> CGImage {
+        guard let maxHeight = maxCropHeightPx, maxHeight > 0, cgImage.height > maxHeight else {
+            return cgImage
+        }
+        let cropRect = CGRect(x: 0, y: 0, width: cgImage.width, height: maxHeight)
+        return SourceIconCropper.materializeCroppedImage(cgImage, rect: cropRect) ?? cgImage
+    }
+
+    private static func downsampleCGImageIfNeeded(_ cgImage: CGImage, maxPixelSize: Int) -> CGImage {
+        let maxEdge = max(cgImage.width, cgImage.height)
+        guard maxPixelSize > 0, maxEdge > maxPixelSize else {
+            return cgImage
+        }
+        let scale = CGFloat(maxPixelSize) / CGFloat(maxEdge)
+        let targetW = max(1, Int((CGFloat(cgImage.width) * scale).rounded()))
+        let targetH = max(1, Int((CGFloat(cgImage.height) * scale).rounded()))
+        let fallbackSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let preferredSpace: CGColorSpace = {
+            if let sourceSpace = cgImage.colorSpace,
+               sourceSpace.model == .rgb,
+               sourceSpace.supportsOutput
+            {
+                return sourceSpace
+            }
+            return fallbackSpace
+        }()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        let ctx = CGContext(
+            data: nil,
+            width: targetW,
+            height: targetH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: preferredSpace,
+            bitmapInfo: bitmapInfo
+        ) ?? CGContext(
+            data: nil,
+            width: targetW,
+            height: targetH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: fallbackSpace,
+            bitmapInfo: bitmapInfo
+        )
+        guard let ctx else {
+            return cgImage
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        return ctx.makeImage() ?? cgImage
     }
 
     private static func decodeThumbnail(
         atPath path: String,
         maxPixelSize: Int,
-        transform: SourceIconTransform
+        transform: SourceIconTransform,
+        maxCropHeightPx: Int?
     ) -> NSImage? {
-        let url = URL(fileURLWithPath: path)
-        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        if let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) {
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-            ]
-            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
-                let output = SourceIconCropper.apply(transform, to: cgImage)
-                return NSImage(cgImage: output, size: NSSize(width: output.width, height: output.height))
+        autoreleasepool {
+            let url = URL(fileURLWithPath: path)
+            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            if let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) {
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                ]
+                if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                    let transformed = SourceIconCropper.apply(transform, to: cgImage)
+                    let output = cropTopSliceIfNeeded(transformed, maxCropHeightPx: maxCropHeightPx)
+                    return NSImage(cgImage: output, size: NSSize(width: output.width, height: output.height))
+                }
             }
-        }
-        if let fallback = NSImage(contentsOfFile: path) {
-            if transform != .none,
-               let cgImage = fallback.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            if let fallback = NSImage(contentsOfFile: path) {
+                if let cgImage = fallback.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                    let bounded = downsampleCGImageIfNeeded(cgImage, maxPixelSize: maxPixelSize)
+                    let transformed = SourceIconCropper.apply(transform, to: bounded)
+                    let output = cropTopSliceIfNeeded(transformed, maxCropHeightPx: maxCropHeightPx)
+                    return NSImage(cgImage: output, size: NSSize(width: output.width, height: output.height))
+                }
+                return fallback
+            }
+            if (path as NSString).pathExtension.lowercased() == "svg",
+               let svgImage = decodeSVGViaQuickLook(url: url, maxPixelSize: maxPixelSize)
             {
-                let output = SourceIconCropper.apply(transform, to: cgImage)
-                return NSImage(cgImage: output, size: NSSize(width: output.width, height: output.height))
+                if let cgImage = svgImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                    let transformed = SourceIconCropper.apply(transform, to: cgImage)
+                    let output = cropTopSliceIfNeeded(transformed, maxCropHeightPx: maxCropHeightPx)
+                    return NSImage(cgImage: output, size: NSSize(width: output.width, height: output.height))
+                }
+                return svgImage
             }
-            return fallback
+            return nil
         }
-        if (path as NSString).pathExtension.lowercased() == "svg",
-           let svgImage = decodeSVGViaQuickLook(url: url, maxPixelSize: maxPixelSize)
-        {
-            if transform != .none,
-               let cgImage = svgImage.cgImage(forProposedRect: nil, context: nil, hints: nil)
-            {
-                let output = SourceIconCropper.apply(transform, to: cgImage)
-                return NSImage(cgImage: output, size: NSSize(width: output.width, height: output.height))
-            }
-            return svgImage
-        }
-        return nil
     }
 
     /// Renders `.svg` files via macOS's built-in QuickLookThumbnailing service (no WebKit in-process)
@@ -468,6 +766,7 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
     @ViewBuilder public let placeholder: () -> Placeholder
     @ViewBuilder public let failure: () -> Failure
 
+    @Environment(\.cardScrollActivity) private var scrollActivity
     @State private var state: LoadState = .loading
 
     public init(
@@ -537,6 +836,14 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
                     return
                 }
                 state = .loading
+                guard await (scrollActivity?.waitUntilReadyToLoad() ?? true) else {
+                    return
+                }
+                if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
+                    onImageResolved?(cached)
+                    state = .loaded(cached)
+                    return
+                }
                 let expectedPath = path
                 let expectedSize = maxPixelSize
                 let expectedTransform = transform
@@ -558,6 +865,9 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
                 } else {
                     state = .failed
                 }
+            }
+            .onDisappear {
+                state = .loading
             }
         }
     }

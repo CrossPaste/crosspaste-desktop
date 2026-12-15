@@ -1004,6 +1004,7 @@ public struct HistoryPanelView: View {
         .coordinateSpace(name: "SearchWindowSpace")
         .environment(\.crossPasteTheme, theme)
         .environment(\.crossPasteFontFamily, store.uiFontFamily)
+        .environment(\.cardScrollActivity, scrollBox.scrollActivity)
         .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
         .environment(\.colorScheme, theme.colorScheme)
         .preferredColorScheme(theme.colorScheme)
@@ -1068,11 +1069,13 @@ public struct HistoryPanelView: View {
         .onChange(of: focusToken) { _, _ in
             cardStripScrollController.resetVisibility()
             scrollBox.toStartState.reset()
+            scrollBox.scrollActivity.reset()
         }
         .onChange(of: store.items.isEmpty) { _, isEmpty in
             if isEmpty {
                 cardStripScrollController.resetVisibility()
                 scrollBox.toStartState.reset()
+                scrollBox.scrollActivity.reset()
             }
         }
         .sheet(
@@ -1534,11 +1537,17 @@ public struct HistoryPanelView: View {
                 } else {
                     ScrollViewReader { proxy in
                         ScrollView(.horizontal, showsIndicators: false) {
+                            let top9IndexById = Dictionary(
+                                uniqueKeysWithValues: store.items.prefix(9).enumerated().map { ($0.element.id, $0.offset) }
+                            )
+                            let lastCardId = store.items.last?.id
+                            let loadMoreTriggerIds = Set(store.items.suffix(10).map(\.id))
+
                             LazyHStack(alignment: .top, spacing: 0) {
-                                ForEach(Array(store.items.enumerated()), id: \.element.id) { index, card in
+                                ForEach(store.items, id: \.id) { card in
                                     PasteCardRowView(
                                         card: card,
-                                        index: index,
+                                        index: top9IndexById[card.id] ?? Int.max,
                                         metrics: metrics,
                                         isSelected: store.isCardSelected(card.id),
                                         showTop9: store.showTop9Badges,
@@ -1585,12 +1594,15 @@ public struct HistoryPanelView: View {
                                             store.openPasteItem(card)
                                         },
                                         onEdit: {
-                                            let centerX = cardStripScrollController.cardCenterX(
-                                                at: index,
-                                                cardSize: metrics.cardSize,
-                                                spacing: SearchWindowMetrics.padding,
-                                                isRightToLeft: localeStore.swiftUILayoutDirection == .rightToLeft
-                                            )
+                                            let resolvedIndex = store.items.firstIndex(where: { $0.id == card.id })
+                                            let centerX = resolvedIndex.flatMap { idx in
+                                                cardStripScrollController.cardCenterX(
+                                                    at: idx,
+                                                    cardSize: metrics.cardSize,
+                                                    spacing: SearchWindowMetrics.padding,
+                                                    isRightToLeft: localeStore.swiftUILayoutDirection == .rightToLeft
+                                                )
+                                            }
                                             onEditPaste(card.id, centerX)
                                         },
                                         onOpenDetail: {
@@ -1644,12 +1656,12 @@ public struct HistoryPanelView: View {
                                     .padding(.leading, SearchWindowMetrics.padding)
                                     .padding(
                                         .trailing,
-                                        index == store.items.count - 1 ? SearchWindowMetrics.padding : 0
+                                        card.id == lastCardId ? SearchWindowMetrics.padding : 0
                                     )
                                     .id(card.id)
                                     .transition(.asymmetric(insertion: .identity, removal: .opacity))
                                     .onAppear {
-                                        if index >= max(0, store.items.count - 10) {
+                                        if loadMoreTriggerIds.contains(card.id) {
                                             store.loadMoreIfNeeded()
                                         }
                                     }
