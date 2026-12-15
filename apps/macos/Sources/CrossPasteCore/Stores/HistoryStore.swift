@@ -239,6 +239,7 @@ public final class HistoryStore: ObservableObject {
     @Published public private(set) var pendingCutPasteId: Int64?
     @Published public private(set) var connectedDevices: [ConnectedDeviceViewModel] = []
     @Published public private(set) var scrollToTopToken: Int = 0
+    @Published public private(set) var scrollToTopAnimated: Bool = false
     @Published public private(set) var scrollToSelectionRequest: SelectionScrollRequest?
     @Published public private(set) var itemRemovalRevision: Int = 0
     @Published public var editingCardTitlePasteId: Int64?
@@ -560,6 +561,7 @@ public final class HistoryStore: ObservableObject {
         editingCardTitlePasteId = nil
         draftNewTag = nil
         editingTagId = nil
+        scrollToTopAnimated = false
         scrollToTopToken &+= 1
         if hadFilters || !isSubscribed {
             // Clear selection so the first snapshot of the unfiltered query selects index 0
@@ -577,6 +579,7 @@ public final class HistoryStore: ObservableObject {
         if !items.isEmpty {
             syncReducerState(windowReducer.resetSelectionToFirst().state)
         }
+        scrollToTopAnimated = true
         scrollToTopToken &+= 1
     }
 
@@ -1631,6 +1634,7 @@ public final class HistoryStore: ObservableObject {
         }
 
         if effect.shouldScrollToTop {
+            scrollToTopAnimated = false
             scrollToTopToken &+= 1
         }
         if effect.shouldTriggerLoadMore {

@@ -204,7 +204,11 @@ public final class HorizontalScrollController: ObservableObject {
         }
     }
 
-    public func scrollTo(offsetX: CGFloat, animated: Bool = false) {
+    public func scrollTo(
+        offsetX: CGFloat,
+        animated: Bool = false,
+        duration: TimeInterval = 0.12
+    ) {
         guard let scrollView, let documentView = scrollView.documentView else { return }
         let clipView = scrollView.contentView
         let maxOffset = max(0, documentView.bounds.width - clipView.bounds.width)
@@ -212,7 +216,7 @@ public final class HorizontalScrollController: ObservableObject {
         let targetPoint = NSPoint(x: targetX, y: clipView.bounds.origin.y)
         if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.12
+                context.duration = duration
                 context.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 clipView.animator().setBoundsOrigin(targetPoint)
             } completionHandler: { [weak self, weak scrollView] in
@@ -230,6 +234,21 @@ public final class HorizontalScrollController: ObservableObject {
         }
     }
 
+    public func scrollToLeading(
+        isRightToLeft: Bool = false,
+        animated: Bool = false,
+        duration: TimeInterval = 0.18
+    ) {
+        guard let scrollView, let documentView = scrollView.documentView else { return }
+        let targetX: CGFloat
+        if isRightToLeft {
+            targetX = max(0, documentView.bounds.width - scrollView.contentView.bounds.width)
+        } else {
+            targetX = 0
+        }
+        scrollTo(offsetX: targetX, animated: animated, duration: duration)
+    }
+
     /// Ensures the card at `index` is fully visible inside the horizontal scroll viewport,
     /// scrolling minimally only when clipped or off-screen so already-visible cards do not jump.
     /// Returns `true` when an attached `NSScrollView` handled (or confirmed no-op for) the request.
@@ -238,9 +257,10 @@ public final class HorizontalScrollController: ObservableObject {
         at index: Int,
         cardSize: CGFloat,
         spacing: CGFloat,
-        animated: Bool = true
+        animated: Bool = true,
+        isRightToLeft: Bool = false
     ) -> Bool {
-        guard index >= 0, let scrollView, scrollView.documentView != nil else {
+        guard index >= 0, let scrollView, let documentView = scrollView.documentView else {
             return false
         }
         let clipView = scrollView.contentView
@@ -248,8 +268,16 @@ public final class HorizontalScrollController: ObservableObject {
         guard viewportWidth > 0 else { return false }
 
         let stride = max(1, cardSize + spacing)
-        let cardLeft = spacing + CGFloat(index) * stride
-        let cardRight = cardLeft + cardSize
+        let cardLeft: CGFloat
+        let cardRight: CGFloat
+        if isRightToLeft {
+            let rightEdge = max(documentView.bounds.width, viewportWidth)
+            cardRight = rightEdge - spacing - CGFloat(index) * stride
+            cardLeft = cardRight - cardSize
+        } else {
+            cardLeft = spacing + CGFloat(index) * stride
+            cardRight = cardLeft + cardSize
+        }
         let viewportLeft = max(0, clipView.bounds.origin.x)
         let viewportRight = viewportLeft + viewportWidth
 
