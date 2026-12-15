@@ -170,7 +170,7 @@ jobs:
 
       - name: Set up Java for Jsign
         if: steps.cert.outputs.jsign_jar_path != ''
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           java-version: "21"
           distribution: "temurin"
