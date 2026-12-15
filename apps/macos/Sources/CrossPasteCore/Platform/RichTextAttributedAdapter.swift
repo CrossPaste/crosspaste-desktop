@@ -41,33 +41,50 @@ public enum RichTextAttributedAdapter {
     private static let explicitBackgroundKey = NSAttributedString.Key("com.crosspaste.explicitBackgroundArgb")
 
     /// Converts a shared `RichTextDocument` into an `NSMutableAttributedString` for `NSTextView`.
+    ///
+    /// Pass `alreadyNormalized: true` when `document` was produced by `parseHtmlToRichText` (or an
+    /// already-normalized preview clamp) to avoid a redundant FFI round-trip on `@MainActor`.
     public static func toAttributedString(
         document: RichTextDocument,
         baseFont: NSFont,
         defaultTextColor: NSColor,
-        lineHeightMultiple: CGFloat = 1.25
+        lineHeightMultiple: CGFloat = 1.25,
+        alreadyNormalized: Bool = false
     ) -> NSMutableAttributedString {
-        let normalized = CrossPasteFFI.normalizeRichTextDocument(document: document)
+        let normalized = alreadyNormalized
+            ? document
+            : CrossPasteFFI.normalizeRichTextDocument(document: document)
         let result = NSMutableAttributedString()
         let paragraphStyle = makeParagraphStyle(lineHeightMultiple: lineHeightMultiple)
+        let newlineAttrs: [NSAttributedString.Key: Any] = [
+            .font: baseFont,
+            .foregroundColor: defaultTextColor,
+            .paragraphStyle: paragraphStyle,
+        ]
+        var styleAttrsCache: [RichTextStyle: [NSAttributedString.Key: Any]] = [:]
+
+        result.beginEditing()
+        defer { result.endEditing() }
 
         for (index, paragraph) in normalized.paragraphs.enumerated() {
             if index > 0 {
-                let newlineAttrs: [NSAttributedString.Key: Any] = [
-                    .font: baseFont,
-                    .foregroundColor: defaultTextColor,
-                    .paragraphStyle: paragraphStyle,
-                ]
                 result.append(NSAttributedString(string: "\n", attributes: newlineAttrs))
             }
 
             for run in paragraph.runs where !run.text.isEmpty {
-                let attrs = attributes(
-                    for: run.style,
-                    baseFont: baseFont,
-                    defaultTextColor: defaultTextColor,
-                    paragraphStyle: paragraphStyle
-                )
+                let attrs: [NSAttributedString.Key: Any]
+                if let cached = styleAttrsCache[run.style] {
+                    attrs = cached
+                } else {
+                    let built = attributes(
+                        for: run.style,
+                        baseFont: baseFont,
+                        defaultTextColor: defaultTextColor,
+                        paragraphStyle: paragraphStyle
+                    )
+                    styleAttrsCache[run.style] = built
+                    attrs = built
+                }
                 result.append(NSAttributedString(string: run.text, attributes: attrs))
             }
         }

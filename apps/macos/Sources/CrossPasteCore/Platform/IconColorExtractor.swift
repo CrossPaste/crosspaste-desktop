@@ -33,11 +33,11 @@ public final class IconColorExtractor: @unchecked Sendable {
         return q
     }()
 
-    public init(maxEntries: Int = 64) {
+    public init(maxEntries: Int = 128) {
         self.maxEntries = max(maxEntries, 1)
     }
 
-    public func trim(maxRetained: Int = 24) {
+    public func trim(maxRetained: Int = 48) {
         lock.lock()
         let keep = max(maxRetained, 0)
         while cacheOrder.count > keep {

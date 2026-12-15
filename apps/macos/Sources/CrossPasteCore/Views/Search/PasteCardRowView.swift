@@ -548,11 +548,14 @@ public struct PasteCardRowView: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.crossPasteTheme) private var theme
-    @Environment(\.cardScrollActivity) private var scrollActivity
     @State private var extractedHeaderArgb: Int32?
     @State private var editedTitleText: String = ""
     @State private var titleCommitter = TitleEditCommitter()
-    @State private var richAttributedPreviewEntry: (key: String, value: AttributedString)?
+    /// Lightweight cache-refresh token for rich-text previews so off-screen `LazyHStack` cards
+    /// never pin evicted `AttributedString` payloads. Video file cards retain their resolved
+    /// thumbnail while visible (releasing it on disappear) so `NSCache` eviction across multiple
+    /// visible video cards never causes placeholder flicker or repeated regeneration.
+    @State private var richPreviewRevision: UInt64 = 0
     @State private var videoThumbnailEntry: (path: String, value: NSImage)?
     @State private var imageMetadataEntry: (path: String, value: ImageFileMetadata)?
     @State private var fileMetadataEntry: (key: String, value: FileCardMetadata)?
@@ -661,11 +664,9 @@ public struct PasteCardRowView: View {
     }
 
     private var resolvedRichPreview: AttributedString? {
+        let _ = richPreviewRevision
         guard let key = richPreviewCacheKey else { return nil }
-        if let cached = RichTextPreviewCache.shared.cachedAttributedString(key: key) {
-            return cached
-        }
-        return richAttributedPreviewEntry?.key == key ? richAttributedPreviewEntry?.value : nil
+        return RichTextPreviewCache.shared.cachedAttributedString(key: key)
     }
 
     private var resolvedImageMetadata: ImageFileMetadata? {
@@ -854,9 +855,9 @@ public struct PasteCardRowView: View {
                             guard detailRequestTracker.isOnScreen,
                                   card.id == expectedCardId,
                                   richPreviewCacheKey == key,
-                                  let converted = RichTextPreviewCache.shared.cachedAttributedString(key: key)
+                                  RichTextPreviewCache.shared.cachedAttributedString(key: key) != nil
                             else { return }
-                            richAttributedPreviewEntry = (key, converted)
+                            richPreviewRevision &+= 1
                         }
                     )
                 } else if card.kind == .rtf {
@@ -890,9 +891,9 @@ public struct PasteCardRowView: View {
                                         guard detailRequestTracker.isOnScreen,
                                               card.id == expectedCardId,
                                               richPreviewCacheKey == key,
-                                              let converted = RichTextPreviewCache.shared.cachedAttributedString(key: key)
+                                              RichTextPreviewCache.shared.cachedAttributedString(key: key) != nil
                                         else { return }
-                                        richAttributedPreviewEntry = (key, converted)
+                                        richPreviewRevision &+= 1
                                     }
                                 )
                             }
@@ -900,16 +901,12 @@ public struct PasteCardRowView: View {
                     }
                 } else {
                     detailRequestTracker.lastLargeRtfKey = nil
-                    if richAttributedPreviewEntry != nil {
-                        richAttributedPreviewEntry = nil
-                    }
                 }
             } else {
                 detailRequestTracker.lastLargeRtfKey = nil
             }
 
         case .image:
-            if richAttributedPreviewEntry != nil { richAttributedPreviewEntry = nil }
             if fileMetadataEntry != nil { fileMetadataEntry = nil }
             if videoThumbnailEntry != nil { videoThumbnailEntry = nil }
 
@@ -931,7 +928,6 @@ public struct PasteCardRowView: View {
             }
 
         case .file:
-            if richAttributedPreviewEntry != nil { richAttributedPreviewEntry = nil }
             if imageMetadataEntry != nil { imageMetadataEntry = nil }
 
             if (card.fileCount ?? 1) <= 1, let path = card.primaryFilePath, !path.isEmpty {
@@ -956,26 +952,39 @@ public struct PasteCardRowView: View {
             }
 
             if let videoPath = singleVideoFilePath {
-                if VideoThumbnailCache.shared.cachedThumbnail(forPath: videoPath) == nil {
-                    let expectedPath = videoPath
-                    let maxPx = max(metrics.cardSize * max(displayScale, 1.0), 400)
-                    detailRequestTracker.track(
-                        VideoThumbnailCache.shared.loadThumbnail(path: expectedPath, maxPixelSize: maxPx) { image in
-                            guard detailRequestTracker.isOnScreen, singleVideoFilePath == expectedPath else { return }
-                            videoThumbnailEntry = image.map { (expectedPath, $0) }
-                        }
-                    )
-                }
+                loadVideoThumbnailIfNeeded(forPath: videoPath)
             } else if videoThumbnailEntry != nil {
                 videoThumbnailEntry = nil
             }
 
         case .text, .color, .url, .unknown:
-            if richAttributedPreviewEntry != nil { richAttributedPreviewEntry = nil }
             if imageMetadataEntry != nil { imageMetadataEntry = nil }
             if fileMetadataEntry != nil { fileMetadataEntry = nil }
             if videoThumbnailEntry != nil { videoThumbnailEntry = nil }
         }
+    }
+
+    @MainActor
+    private func loadVideoThumbnailIfNeeded(forPath videoPath: String) {
+        if let cached = VideoThumbnailCache.shared.cachedThumbnail(forPath: videoPath) {
+            if videoThumbnailEntry?.path != videoPath {
+                videoThumbnailEntry = (videoPath, cached)
+            }
+            return
+        }
+        if videoThumbnailEntry?.path == videoPath {
+            return
+        }
+        let expectedPath = videoPath
+        let maxPx = max(metrics.cardSize * max(displayScale, 1.0), 400)
+        detailRequestTracker.track(
+            VideoThumbnailCache.shared.loadThumbnail(path: expectedPath, maxPixelSize: maxPx) { image in
+                guard detailRequestTracker.isOnScreen,
+                      singleVideoFilePath == expectedPath
+                else { return }
+                videoThumbnailEntry = image.map { (expectedPath, $0) }
+            }
+        )
     }
 
     public var body: some View {
@@ -1023,12 +1032,12 @@ public struct PasteCardRowView: View {
                             displayScale: displayScale,
                             fontFamily: theme.fontFamily,
                             extractedHeaderArgb: extractedHeaderArgb,
-                            richAttributedPreview: currentRichPreview,
-                            videoThumbnail: currentVideoThumb,
+                            richAttributedPreview: resolvedRichPreview,
+                            videoThumbnail: resolvedVideoThumbnail,
                             loadedThumbnail: thumbnailSnapshotBox.image(forPath: card.thumbnailPath),
                             isAnimatedImage: resolvedImageIsAnimated,
-                            imageMetadata: currentImageMeta,
-                            fileMetadata: currentFileMeta,
+                            imageMetadata: resolvedImageMetadata,
+                            fileMetadata: resolvedFileMetadata,
                             fileIconPaths: resolvedFileIconPaths
                         )
                         return CardDragProvider.makeDraggingItems(
@@ -1098,20 +1107,18 @@ public struct PasteCardRowView: View {
                 detailRequestTracker.reappearedDuringInFlight = true
             }
             preloadMultiFileDragURLsIfNeeded()
-            guard await (scrollActivity?.waitUntilReadyToLoad() ?? true), !Task.isCancelled else {
-                return
-            }
             coordinateCardAsyncLoads()
         }
         .onDisappear {
+            // Mutate plain reference trackers for all cards (and release video thumbnail state
+            // only on video file cards) so regular scrolling triggers zero AttributeGraph churn.
             detailRequestTracker.isOnScreen = false
             detailRequestTracker.cancelActiveLoadTokens()
             detailRequestTracker.lastLargeRtfKey = nil
             thumbnailSnapshotBox.clear()
-            if richAttributedPreviewEntry != nil { richAttributedPreviewEntry = nil }
-            if videoThumbnailEntry != nil { videoThumbnailEntry = nil }
-            if imageMetadataEntry != nil { imageMetadataEntry = nil }
-            if fileMetadataEntry != nil { fileMetadataEntry = nil }
+            if videoThumbnailEntry != nil {
+                videoThumbnailEntry = nil
+            }
             if !detailRequestTracker.isMultiFileDragComplete
                 && detailRequestTracker.inFlightMultiFileDragKey == nil
             {
@@ -2065,40 +2072,51 @@ private struct AsyncNativeFileIconImage: View {
     let size: CGFloat
     let forDragSnapshot: Bool
 
-    @Environment(\.cardScrollActivity) private var scrollActivity
-    @State private var loadedIcon: NSImage?
+    @State private var loadRevision: UInt64 = 0
+    @State private var visibleIconBox = VisibleImageBox()
 
     var body: some View {
-        if forDragSnapshot {
-            render(FileIconCache.shared.icon(forPath: path, pointSize: size))
-        } else if let cached = FileIconCache.shared.cachedIcon(forPath: path, pointSize: size) {
-            render(cached)
-        } else {
-            render(loadedIcon ?? FileIconCache.shared.placeholderIcon(forPath: path, pointSize: size))
-                .task(id: "\(path ?? "")#\(Int(size.rounded()))") {
-                    if FileIconCache.shared.cachedIcon(forPath: path, pointSize: size) != nil {
-                        return
+        let _ = loadRevision
+        let taskKey = "\(path ?? "")#\(Int(size.rounded()))"
+        ZStack {
+            if forDragSnapshot {
+                render(FileIconCache.shared.icon(forPath: path, pointSize: size))
+            } else if let resolved = FileIconCache.shared.cachedIcon(forPath: path, pointSize: size)
+                ?? visibleIconBox.image(forKey: taskKey)
+            {
+                let _ = visibleIconBox.storeIfVisible(resolved, forKey: taskKey)
+                render(resolved)
+            } else {
+                let _ = visibleIconBox.clearImage()
+                render(FileIconCache.shared.placeholderIcon(forPath: path, pointSize: size))
+                    .task(id: taskKey) {
+                        guard !visibleIconBox.isDisappeared else { return }
+                        if let cached = FileIconCache.shared.cachedIcon(forPath: path, pointSize: size) {
+                            visibleIconBox.storeIfVisible(cached, forKey: taskKey)
+                            loadRevision &+= 1
+                            return
+                        }
+                        let expectedPath = path
+                        let expectedSize = size
+                        if let icon = await FileIconCache.shared.loadIcon(forPath: expectedPath, pointSize: expectedSize),
+                           !Task.isCancelled,
+                           !visibleIconBox.isDisappeared,
+                           path == expectedPath,
+                           Int(size.rounded()) == Int(expectedSize.rounded())
+                        {
+                            visibleIconBox.storeIfVisible(icon, forKey: taskKey)
+                            loadRevision &+= 1
+                        }
                     }
-                    guard await (scrollActivity?.waitUntilReadyToLoad() ?? true), !Task.isCancelled else {
-                        return
-                    }
-                    if let cached = FileIconCache.shared.cachedIcon(forPath: path, pointSize: size) {
-                        loadedIcon = cached
-                        return
-                    }
-                    let expectedPath = path
-                    let expectedSize = size
-                    if let resolved = await FileIconCache.shared.loadIcon(forPath: expectedPath, pointSize: expectedSize),
-                       !Task.isCancelled,
-                       path == expectedPath,
-                       Int(size.rounded()) == Int(expectedSize.rounded())
-                    {
-                        loadedIcon = resolved
-                    }
-                }
-                .onDisappear {
-                    loadedIcon = nil
-                }
+            }
+        }
+        .onAppear {
+            guard !forDragSnapshot else { return }
+            let cached = FileIconCache.shared.cachedIcon(forPath: path, pointSize: size)
+            visibleIconBox.markVisible(image: cached, forKey: taskKey)
+        }
+        .onDisappear {
+            visibleIconBox.markDisappeared()
         }
     }
 

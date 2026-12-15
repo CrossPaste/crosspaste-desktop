@@ -1055,33 +1055,569 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
     }
 
     @MainActor
-    func testCardScrollActivityTrackerDefersDuringFastFlingAndSkipsCancelledCards() async throws {
-        let tracker = CardScrollActivityTracker(
-            fastVelocityThresholdPtPerSec: 1000,
-            idleSettleWindowNs: 120_000_000,
-            pollSliceNs: 30_000_000
+    func testRichTextPreviewCacheClampsLargeHtmlAndIgnoresPostTrimCompletions() async throws {
+        // 60 lines of multi-span syntax-highlighted HTML (~15 KiB) should be clamped to card
+        // preview bounds off the main thread instead of materializing hundreds of AttributedString runs.
+        var html = "<div>"
+        for line in 0 ..< 60 {
+            html += "<p><span style=\"color:#569cd6;\">func</span> line_\(line)_payload_text()</p>"
+        }
+        html += "</div>"
+
+        let cache = RichTextPreviewCache()
+        let loaded = expectation(description: "Clamped HTML preview loaded")
+        cache.loadAttributedString(
+            cacheKey: "clamped-html",
+            html: html,
+            rtf: nil,
+            fontSize: 14,
+            defaultTextColorArgb: Int32(bitPattern: 0xFF11_1111)
+        ) { attributed in
+            guard let attributed else {
+                XCTFail("Expected non-nil clamped HTML preview")
+                loaded.fulfill()
+                return
+            }
+            let lines = attributed.string.components(separatedBy: "\n")
+            XCTAssertLessThanOrEqual(lines.count, RichTextPreviewCache.maxHtmlPreviewParagraphs)
+            XCTAssertLessThanOrEqual(attributed.string.count, RichTextPreviewCache.maxHtmlPreviewChars)
+            XCTAssertTrue(attributed.string.contains("line_0_payload_text"))
+            XCTAssertFalse(attributed.string.contains("line_59_payload_text"))
+            XCTAssertNotNil(cache.cachedAttributedString(key: "clamped-html"))
+            loaded.fulfill()
+        }
+        await fulfillment(of: [loaded], timeout: 5.0)
+
+        // Calling trim() while a load is in flight must prevent stale results from re-populating.
+        cache.loadAttributedString(
+            cacheKey: "post-trim-html",
+            html: html,
+            rtf: nil,
+            fontSize: 14,
+            defaultTextColorArgb: Int32(bitPattern: 0xFF11_1111)
+        ) { _ in }
+        cache.trim()
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertNil(cache.cachedAttributedString(key: "clamped-html"))
+        XCTAssertNil(cache.cachedAttributedString(key: "post-trim-html"))
+        XCTAssertNil(cache.cached(key: "post-trim-html"))
+    }
+
+    func testImageCacheDefaultBudgetsPreventSourceIconThrashing() {
+        XCTAssertGreaterThanOrEqual(
+            ImageCache.defaultMaxSourceIconEntries,
+            96,
+            "Source icon LRU must comfortably hold typical multi-app histories without eviction thrashing"
+        )
+        XCTAssertGreaterThanOrEqual(ImageCache.maxConcurrentImageDecodes, 4)
+        XCTAssertGreaterThanOrEqual(ImageCache.defaultThumbnailCountLimit, 48)
+    }
+
+    @MainActor
+    func testVisibleVideoCardRetainsThumbnailAcrossCacheEvictionAndReleasesOnDisappear() {
+        _ = NSApplication.shared
+        let videoPath = "/tmp/crosspaste-video-pin-\(UUID().uuidString).mp4"
+        let thumb = NSImage(size: NSSize(width: 64, height: 64))
+        VideoThumbnailCache.shared.storeForTesting(thumb, forPath: videoPath)
+        defer { VideoThumbnailCache.shared.trim() }
+
+        let card = PasteCardViewModel(
+            id: 9901,
+            createdAtMs: 1_750_000_000_000,
+            kind: .file,
+            preview: "clip.mp4",
+            title: "clip.mp4",
+            sourceApp: "Finder",
+            sourceIconPath: nil,
+            thumbnailPath: nil,
+            colorArgb: nil,
+            fileCount: 1,
+            charCount: nil,
+            urlTitle: nil,
+            urlRaw: nil,
+            primaryFileName: "clip.mp4",
+            primaryFilePath: videoPath,
+            externalFolderName: nil,
+            isRefFiles: false,
+            imageWidth: nil,
+            imageHeight: nil,
+            richBackgroundArgb: nil,
+            richPreviewHtml: nil,
+            richPreviewRtf: nil,
+            sizeBytes: 1024,
+            favorite: false,
+            isRemote: false,
+            isLoading: false
         )
 
-        // Idle tracker returns immediately without suspending.
-        let idleReady = await tracker.waitUntilReadyToLoad()
-        XCTAssertTrue(idleReady)
-
-        // Simulate rapid scroll (> 5000 pt/s).
-        let now = DispatchTime.now().uptimeNanoseconds
-        tracker.recordScrollOffset(0, nowNs: now)
-        tracker.recordScrollOffset(400, nowNs: now + 20_000_000)
-        XCTAssertTrue(tracker.isFastScrolling(nowNs: now + 30_000_000))
-
-        // Task cancelled mid-fling returns false without proceeding to decode.
-        let cancelledTask = Task { @MainActor in
-            await tracker.waitUntilReadyToLoad()
+        final class ToggleModel: ObservableObject {
+            @Published var isVisible = true
+            @Published var isSelected = false
         }
-        cancelledTask.cancel()
-        let result = await cancelledTask.value
-        XCTAssertFalse(result)
+        struct HostWrapper: View {
+            @ObservedObject var model: ToggleModel
+            let card: PasteCardViewModel
+            var body: some View {
+                Group {
+                    if model.isVisible {
+                        PasteCardRowView(
+                            card: card,
+                            index: 0,
+                            metrics: SearchWindowMetrics(),
+                            isSelected: model.isSelected,
+                            showTop9: false,
+                            relativeTime: "now",
+                            onDoubleTap: {},
+                            onCopy: {},
+                            onPaste: { _ in },
+                            onOpenDetail: {},
+                            onToggleTag: { _ in },
+                            onDelete: {}
+                        )
+                    } else {
+                        Color.clear
+                    }
+                }
+            }
+        }
 
-        // Once the idle settle window passes, scrolling is no longer fast and loads proceed.
-        XCTAssertFalse(tracker.isFastScrolling(nowNs: now + 200_000_000))
+        let initialLoads = VideoThumbnailCache.shared.loadRequestCountForTesting
+        let model = ToggleModel()
+        let host = NSHostingView(rootView: HostWrapper(model: model, card: card))
+        host.frame = NSRect(x: 0, y: 0, width: 300, height: 300)
+        let window = NSWindow(
+            contentRect: host.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        XCTAssertEqual(
+            VideoThumbnailCache.shared.loadRequestCountForTesting,
+            initialLoads,
+            "Cached video thumbnail should resolve without triggering a new background generation"
+        )
+
+        // Evict shared cache while card remains visible and force redraws: the visible card retains
+        // its thumbnail and never enters a regeneration/eviction loop.
+        VideoThumbnailCache.shared.trim()
+        for toggle in [true, false, true] {
+            model.isSelected = toggle
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        XCTAssertEqual(
+            VideoThumbnailCache.shared.loadRequestCountForTesting,
+            initialLoads,
+            "Visible video card must not repeatedly regenerate thumbnails after shared cache eviction"
+        )
+
+        // Disappear clears the per-card thumbnail reference, so reappearing with an empty cache
+        // triggers a fresh thumbnail load.
+        model.isVisible = false
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        model.isVisible = true
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        XCTAssertGreaterThan(
+            VideoThumbnailCache.shared.loadRequestCountForTesting,
+            initialLoads,
+            "Reappearing after disappear with an evicted cache must trigger a fresh thumbnail load"
+        )
+    }
+
+    @MainActor
+    func testVisibleStaticImageRetainsBitmapAcrossCacheEvictionAndClearsOnDisappear() throws {
+        _ = NSApplication.shared
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-visible-img-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let imageURL = tempDir.appendingPathComponent("sample.png")
+        try makeSolidPNGData(width: 128, height: 128).write(to: imageURL)
+        ImageCache.shared.trimTransientCaches()
+        defer { ImageCache.shared.trimTransientCaches() }
+
+        final class ToggleModel: ObservableObject {
+            @Published var isVisible = true
+            @Published var selectionTick = 0
+        }
+        struct HostWrapper: View {
+            @ObservedObject var model: ToggleModel
+            let path: String
+            var body: some View {
+                Group {
+                    if model.isVisible {
+                        StaticImageSidePreviewView(
+                            path: path,
+                            sourcePixelSize: CGSize(width: 128, height: 128),
+                            containerSize: CGSize(width: 200, height: 200),
+                            displayScale: 2.0
+                        )
+                        .overlay(
+                            Rectangle()
+                                .strokeBorder(model.selectionTick.isMultiple(of: 2) ? Color.blue : Color.clear)
+                        )
+                    } else {
+                        Color.clear
+                    }
+                }
+            }
+        }
+
+        let startDecodes = ImageCache.shared.decodeCount
+        let model = ToggleModel()
+        let host = NSHostingView(rootView: HostWrapper(model: model, path: imageURL.path))
+        host.frame = NSRect(x: 0, y: 0, width: 220, height: 220)
+        let window = NSWindow(
+            contentRect: host.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        let waitDeadline = Date().addingTimeInterval(3.0)
+        while ImageCache.shared.decodeCount == startDecodes && Date() < waitDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let afterInitialDecode = ImageCache.shared.decodeCount
+        XCTAssertEqual(afterInitialDecode, startDecodes + 1)
+
+        // Evict shared ImageCache while the preview stays visible and trigger selection redraws:
+        // VisibleImageBox keeps displaying the resolved bitmap with 0 redundant decodes.
+        ImageCache.shared.trimTransientCaches()
+        for tick in 1 ... 5 {
+            model.selectionTick = tick
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        XCTAssertEqual(
+            ImageCache.shared.decodeCount,
+            afterInitialDecode,
+            "Visible static image must not re-decode on redraws after shared cache eviction"
+        )
+
+        // Hiding clears VisibleImageBox without mutating @State; reappearing with an evicted cache
+        // decodes fresh cleanly.
+        model.isVisible = false
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        model.isVisible = true
+        let reloadDeadline = Date().addingTimeInterval(3.0)
+        while ImageCache.shared.decodeCount == afterInitialDecode && Date() < reloadDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertEqual(
+            ImageCache.shared.decodeCount,
+            afterInitialDecode + 1,
+            "Reappearing after disappear with an evicted cache must decode fresh"
+        )
+    }
+
+    @MainActor
+    func testVisibleMultiFileIconsSurviveCacheEvictionAndReleaseOnDisappear() throws {
+        _ = NSApplication.shared
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-visible-fileicons-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Build a bright red custom file icon so it is unmistakably distinguishable from the
+        // generic neutral UTType.data placeholder icon.
+        let customIcon = NSImage(size: NSSize(width: 128, height: 128))
+        customIcon.lockFocus()
+        NSColor(srgbRed: 0.95, green: 0.12, blue: 0.12, alpha: 1.0).setFill()
+        NSRect(x: 0, y: 0, width: 128, height: 128).fill()
+        customIcon.unlockFocus()
+
+        let groupCount = 8
+        let filesPerGroup = 3
+        let iconSize: CGFloat = 120 // 240x240x4 ~= 230 KiB each; 24 icons ~= 5.5 MiB > 2 MiB cache budget
+        var groups: [[String]] = []
+        for g in 0 ..< groupCount {
+            var paths: [String] = []
+            for f in 0 ..< filesPerGroup {
+                let url = tempDir.appendingPathComponent("group\(g)_file\(f).bin")
+                try Data("payload-\(g)-\(f)".utf8).write(to: url)
+                XCTAssertTrue(NSWorkspace.shared.setIcon(customIcon, forFile: url.path, options: []))
+                paths.append(url.path)
+            }
+            groups.append(paths)
+        }
+
+        FileIconCache.shared.trim()
+        defer { FileIconCache.shared.trim() }
+
+        final class ToggleModel: ObservableObject {
+            @Published var isVisible = true
+            @Published var selectionTick = 0
+        }
+        struct HostWrapper: View {
+            @ObservedObject var model: ToggleModel
+            let groups: [[String]]
+            let iconSize: CGFloat
+
+            var body: some View {
+                Group {
+                    if model.isVisible {
+                        HStack(spacing: 12) {
+                            ForEach(Array(groups.enumerated()), id: \.offset) { _, paths in
+                                NativeMultiFileIconView(
+                                    filePaths: paths,
+                                    fileCount: paths.count,
+                                    size: iconSize
+                                )
+                                .frame(width: 140, height: 140)
+                                .background(Color.white)
+                                .overlay(
+                                    Rectangle()
+                                        .strokeBorder(model.selectionTick.isMultiple(of: 2) ? Color.blue : Color.clear)
+                                )
+                            }
+                        }
+                        .padding(8)
+                        .background(Color.white)
+                    } else {
+                        Color.white
+                    }
+                }
+            }
+        }
+
+        let startLoads = FileIconCache.shared.loadRequestCountForTesting
+        let model = ToggleModel()
+        let host = NSHostingView(rootView: HostWrapper(model: model, groups: groups, iconSize: iconSize))
+        let totalWidth = CGFloat(groupCount) * 152 + 16
+        host.frame = NSRect(x: 0, y: 0, width: totalWidth, height: 160)
+        let window = NSWindow(
+            contentRect: host.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        let expectedTotalIcons = groupCount * filesPerGroup
+        let loadDeadline = Date().addingTimeInterval(5.0)
+        while FileIconCache.shared.loadRequestCountForTesting < startLoads + expectedTotalIcons && Date() < loadDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        // Allow async main-actor callbacks and SwiftUI display pass to complete.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+
+        let afterInitialLoads = FileIconCache.shared.loadRequestCountForTesting
+        XCTAssertEqual(afterInitialLoads, startLoads + expectedTotalIcons)
+
+        func assertAllGroupsRenderCustomRedIcon(context: String) throws {
+            host.layoutSubtreeIfNeeded()
+            let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: rep)
+            let scaleX = CGFloat(rep.pixelsWide) / max(host.bounds.width, 1)
+            let scaleY = CGFloat(rep.pixelsHigh) / max(host.bounds.height, 1)
+
+            for g in 0 ..< groupCount {
+                let slotCenterX = Int((8.0 + CGFloat(g) * 152.0 + 70.0) * scaleX)
+                let slotCenterY = Int((80.0) * scaleY)
+                var foundRed = false
+                for dy in stride(from: -24, through: 24, by: 4) {
+                    for dx in stride(from: -24, through: 24, by: 4) {
+                        let px = min(max(slotCenterX + dx, 0), rep.pixelsWide - 1)
+                        let py = min(max(slotCenterY + dy, 0), rep.pixelsHigh - 1)
+                        if let color = rep.colorAt(x: px, y: py)?.usingColorSpace(.sRGB),
+                           color.redComponent > 0.75,
+                           color.greenComponent < 0.35,
+                           color.blueComponent < 0.35
+                        {
+                            foundRed = true
+                            break
+                        }
+                    }
+                    if foundRed { break }
+                }
+                XCTAssertTrue(
+                    foundRed,
+                    "Group \(g) fell back to generic placeholder instead of custom native icon (\(context))"
+                )
+            }
+        }
+
+        try assertAllGroupsRenderCustomRedIcon(context: "after initial load exceeding 2 MiB cache budget")
+
+        // Evict shared FileIconCache completely while visible and trigger redraws:
+        // VisibleImageBox must keep all 8 groups showing their custom native icons with 0 reloads.
+        FileIconCache.shared.trim()
+        for tick in 1 ... 5 {
+            model.selectionTick = tick
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        XCTAssertEqual(
+            FileIconCache.shared.loadRequestCountForTesting,
+            afterInitialLoads,
+            "Visible multi-file icons must not re-request FileIconCache on redraws after cache eviction"
+        )
+        try assertAllGroupsRenderCustomRedIcon(context: "after explicit cache trim and selection redraws")
+
+        // Hiding releases VisibleImageBox pins; reappearing with an evicted cache reloads fresh.
+        model.isVisible = false
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        FileIconCache.shared.trim()
+        model.isVisible = true
+        let reloadDeadline = Date().addingTimeInterval(5.0)
+        while FileIconCache.shared.loadRequestCountForTesting < afterInitialLoads + expectedTotalIcons && Date() < reloadDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertEqual(
+            FileIconCache.shared.loadRequestCountForTesting,
+            afterInitialLoads + expectedTotalIcons,
+            "Reappearing after disappear with an evicted cache must reload all file icons fresh"
+        )
+    }
+
+    @MainActor
+    func testOffscreenLazyHStackStaticImagesReleaseEvictedBitmapsAcrossParentUpdates() throws {
+        _ = NSApplication.shared
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-offscreen-lazy-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let cardCount = 18
+        var imagePaths: [String] = []
+        for idx in 0 ..< cardCount {
+            let url = tempDir.appendingPathComponent("card_\(idx).png")
+            try makeSolidPNGData(width: 160, height: 160).write(to: url)
+            imagePaths.append(url.path)
+        }
+
+        ImageCache.shared.trimTransientCaches()
+        defer { ImageCache.shared.trimTransientCaches() }
+
+        final class WeakBox {
+            weak var image: NSImage?
+            init(_ image: NSImage) { self.image = image }
+        }
+        final class Tracker {
+            var weakRefs: [Int: WeakBox] = [:]
+        }
+        final class ScrollModel: ObservableObject {
+            @Published var parentTick = 0
+        }
+        struct StripView: View {
+            @ObservedObject var model: ScrollModel
+            let paths: [String]
+            let tracker: Tracker
+
+            var body: some View {
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 12) {
+                        ForEach(Array(paths.enumerated()), id: \.offset) { idx, path in
+                            StaticImageSidePreviewView(
+                                path: path,
+                                sourcePixelSize: CGSize(width: 160, height: 160),
+                                containerSize: CGSize(width: 200, height: 180),
+                                displayScale: 2.0,
+                                onImageResolved: { image in
+                                    tracker.weakRefs[idx] = WeakBox(image)
+                                }
+                            )
+                            .overlay(
+                                Rectangle()
+                                    .strokeBorder(model.parentTick.isMultiple(of: 2) ? Color.blue : Color.clear)
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                }
+            }
+        }
+
+        func findScrollView(in view: NSView) -> NSScrollView? {
+            if let sv = view as? NSScrollView, let doc = sv.documentView, doc.bounds.width > sv.contentView.bounds.width + 1 {
+                return sv
+            }
+            for child in view.subviews {
+                if let found = findScrollView(in: child) { return found }
+            }
+            return nil
+        }
+
+        let tracker = Tracker()
+        let model = ScrollModel()
+        let host = NSHostingView(rootView: StripView(model: model, paths: imagePaths, tracker: tracker))
+        host.frame = NSRect(x: 0, y: 0, width: 460, height: 200)
+        let window = NSWindow(
+            contentRect: host.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+
+        let scrollView = try XCTUnwrap(findScrollView(in: host))
+        let clipView = scrollView.contentView
+
+        // Scroll 6 times across the LazyHStack, triggering parent state updates after every step
+        // while earlier cards are off-screen yet still present in ImageCache.
+        for step in 1 ... 6 {
+            let targetX = CGFloat(step) * 420.0
+            clipView.scroll(to: NSPoint(x: targetX, y: 0))
+            scrollView.reflectScrolledClipView(clipView)
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+
+            model.parentTick += 1
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        }
+
+        // Verify early cards were loaded when they were on-screen.
+        let earlyLoadedIndices = (0 ..< 6).filter { tracker.weakRefs[$0] != nil }
+        XCTAssertGreaterThanOrEqual(
+            earlyLoadedIndices.count,
+            4,
+            "Expected early cards to have decoded before scrolling away"
+        )
+
+        // Now evict shared ImageCache and trigger parent updates while scrolled far past early cards.
+        let decodesBeforeEvictionRedraws = ImageCache.shared.decodeCount
+        ImageCache.shared.trimTransientCaches()
+        for _ in 0 ..< 4 {
+            autoreleasepool {
+                model.parentTick += 1
+                host.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+        }
+
+        // Visible cards at the current scroll position must not re-decode after eviction, and
+        // off-screen cards must not trigger spurious decodes when parent state updates.
+        XCTAssertEqual(
+            ImageCache.shared.decodeCount,
+            decodesBeforeEvictionRedraws,
+            "Neither visible cards nor off-screen cards should trigger decodes on parent updates after eviction"
+        )
+
+        // Early off-screen cards must have released their evicted bitmaps instead of re-pinning
+        // them in VisibleImageBox during off-screen LazyHStack re-evaluations.
+        let retainedEarlyCount = earlyLoadedIndices.filter { tracker.weakRefs[$0]?.image != nil }.count
+        XCTAssertEqual(
+            retainedEarlyCount,
+            0,
+            "Off-screen LazyHStack cards must release evicted bitmaps instead of re-pinning them on parent updates"
+        )
     }
 
     @MainActor
@@ -1183,17 +1719,8 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
     }
 
     @MainActor
-    func testMultiFileDragURLPreloadStartsImmediatelyDuringFastScrollWithoutDeferral() throws {
+    func testMultiFileDragURLPreloadStartsImmediatelyOnCardAppear() throws {
         _ = NSApplication.shared
-        let tracker = CardScrollActivityTracker(
-            fastVelocityThresholdPtPerSec: 1000,
-            idleSettleWindowNs: 2_000_000_000,
-            pollSliceNs: 500_000_000
-        )
-        let now = DispatchTime.now().uptimeNanoseconds
-        tracker.recordScrollOffset(0, nowNs: now)
-        tracker.recordScrollOffset(800, nowNs: now + 10_000_000)
-        XCTAssertTrue(tracker.isFastScrolling(nowNs: now + 20_000_000))
 
         let card = PasteCardViewModel(
             id: 4201,
@@ -1243,7 +1770,6 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
             },
             onDelete: {}
         )
-        .environment(\.cardScrollActivity, tracker)
 
         let host = NSHostingView(rootView: rootView)
         host.frame = NSRect(x: 0, y: 0, width: 300, height: 300)
@@ -1257,13 +1783,11 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
         window.orderFrontRegardless()
         defer { window.orderOut(nil) }
 
-        // Only wait 80 ms — far shorter than the 2s fast-scroll idleSettleWindowNs — to prove
-        // multi-file drag URL preload started immediately without waiting for scroll settle.
         RunLoop.main.run(until: Date().addingTimeInterval(0.08))
         XCTAssertEqual(
             detailLoadCalls,
             1,
-            "Multi-file drag URL preload must start immediately even while fast scrolling is active"
+            "Multi-file drag URL preload must start immediately on card appearance"
         )
     }
 

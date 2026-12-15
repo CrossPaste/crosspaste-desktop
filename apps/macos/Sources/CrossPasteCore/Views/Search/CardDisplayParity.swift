@@ -792,12 +792,6 @@ public struct UrlPreviewFallbackIconView: View {
 
 /// 1:1 port of Kotlin `UrlSidePreviewView.kt` OpenGraph preview box using `SmartImageDisplayStrategy`.
 public struct SmartUrlPreviewView: View {
-    private enum LoadState {
-        case loading
-        case loaded(NSImage)
-        case failed
-    }
-
     public let openGraphPath: String?
     public let containerSize: CGSize
     public let displayScale: CGFloat
@@ -806,8 +800,11 @@ public struct SmartUrlPreviewView: View {
     public let preloadedSnapshotImage: NSImage?
     public let onImageResolved: ((NSImage) -> Void)?
 
-    @Environment(\.cardScrollActivity) private var scrollActivity
-    @State private var state: LoadState = .loading
+    /// Cache-backed refresh token paired with a non-observable `VisibleImageBox` so visible cards
+    /// survive shared-cache eviction without re-decoding and off-screen cards release bitmaps in
+    /// `.onDisappear` with zero SwiftUI `@State` mutations.
+    @State private var loadRevision: UInt64 = 0
+    @State private var visibleImageBox = VisibleImageBox()
 
     public init(
         openGraphPath: String?,
@@ -853,72 +850,85 @@ public struct SmartUrlPreviewView: View {
     }
 
     public var body: some View {
+        let _ = loadRevision
         ZStack {
             if let path = openGraphPath {
                 let maxPx = decodeMaxPixelSize
+                let taskKey = "\(path)#\(maxPx)"
                 if forDragSnapshot {
                     if let resolved = preloadedSnapshotImage ?? ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx) {
                         renderSmartImage(resolved)
                     } else {
                         UrlPreviewFallbackIconView()
                     }
-                } else if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx) {
-                    let _ = onImageResolved?(cached)
-                    renderSmartImage(cached)
+                } else if let resolved = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx)
+                    ?? visibleImageBox.image(forKey: taskKey)
+                {
+                    let _ = {
+                        if visibleImageBox.isVisible {
+                            visibleImageBox.storeIfVisible(resolved, forKey: taskKey)
+                            onImageResolved?(resolved)
+                        }
+                    }()
+                    renderSmartImage(resolved)
                 } else {
-                    Group {
-                        switch state {
-                        case .loading, .failed:
-                            UrlPreviewFallbackIconView()
-                        case let .loaded(image):
-                            let _ = onImageResolved?(image)
-                            renderSmartImage(image)
+                    let _ = visibleImageBox.clearImage()
+                    UrlPreviewFallbackIconView()
+                        .task(id: taskKey) {
+                            guard !visibleImageBox.isDisappeared else { return }
+                            if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx) {
+                                visibleImageBox.storeIfVisible(cached, forKey: taskKey)
+                                if visibleImageBox.isVisible {
+                                    onImageResolved?(cached)
+                                }
+                                loadRevision &+= 1
+                                return
+                            }
+                            let expectedPath = path
+                            let expectedPx = maxPx
+                            let image = await ImageCache.shared.loadImage(
+                                path: expectedPath,
+                                maxPixelSize: expectedPx
+                            )
+                            guard !Task.isCancelled,
+                                  !visibleImageBox.isDisappeared,
+                                  openGraphPath == expectedPath,
+                                  decodeMaxPixelSize == expectedPx
+                            else {
+                                return
+                            }
+                            if let image {
+                                visibleImageBox.storeIfVisible(image, forKey: taskKey)
+                                if visibleImageBox.isVisible {
+                                    onImageResolved?(image)
+                                }
+                                loadRevision &+= 1
+                            }
                         }
-                    }
-                    .task(id: "\(path)#\(maxPx)") {
-                        if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx) {
-                            onImageResolved?(cached)
-                            state = .loaded(cached)
-                            return
-                        }
-                        state = .loading
-                        guard await (scrollActivity?.waitUntilReadyToLoad() ?? true) else {
-                            return
-                        }
-                        if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx) {
-                            onImageResolved?(cached)
-                            state = .loaded(cached)
-                            return
-                        }
-                        let expectedPath = path
-                        let expectedPx = maxPx
-                        let image = await ImageCache.shared.loadImage(
-                            path: expectedPath,
-                            maxPixelSize: expectedPx
-                        )
-                        guard !Task.isCancelled,
-                              openGraphPath == expectedPath,
-                              decodeMaxPixelSize == expectedPx
-                        else {
-                            return
-                        }
-                        if let image {
-                            onImageResolved?(image)
-                            state = .loaded(image)
-                        } else {
-                            state = .failed
-                        }
-                    }
-                    .onDisappear {
-                        state = .loading
-                    }
                 }
             } else {
+                let _ = visibleImageBox.clearImage()
                 UrlPreviewFallbackIconView()
             }
         }
         .frame(width: containerSize.width, height: containerSize.height)
         .clipped()
+        .onAppear {
+            if !forDragSnapshot, let path = openGraphPath {
+                let maxPx = decodeMaxPixelSize
+                let taskKey = "\(path)#\(maxPx)"
+                let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx)
+                visibleImageBox.markVisible(image: cached, forKey: taskKey)
+                if let cached {
+                    onImageResolved?(cached)
+                }
+            } else {
+                visibleImageBox.markVisible(image: nil, forKey: nil)
+            }
+        }
+        .onDisappear {
+            visibleImageBox.markDisappeared()
+        }
     }
 }
 

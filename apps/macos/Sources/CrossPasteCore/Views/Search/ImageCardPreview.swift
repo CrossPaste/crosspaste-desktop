@@ -677,12 +677,6 @@ public struct BrokenImagePlaceholderView: View {
 /// - Shows centered `ProgressView` while loading, `BrokenImagePlaceholderView` on failure
 /// - Renders `TransparentBackgroundView` behind the smart-scaled image when loaded
 public struct StaticImageSidePreviewView: View {
-    private enum LoadState {
-        case loading
-        case loaded(NSImage)
-        case failed
-    }
-
     public let path: String
     public let sourcePixelSize: CGSize?
     public let containerSize: CGSize
@@ -690,8 +684,12 @@ public struct StaticImageSidePreviewView: View {
     public let strategy: SmartImageDisplayStrategy
     public let onImageResolved: ((NSImage) -> Void)?
 
-    @Environment(\.cardScrollActivity) private var scrollActivity
-    @State private var state: LoadState = .loading
+    /// Cache-backed refresh token paired with a non-observable `VisibleImageBox` so visible cards
+    /// survive shared-cache eviction without re-decoding and off-screen cards release bitmaps in
+    /// `.onDisappear` with zero SwiftUI `@State` mutations.
+    @State private var loadRevision: UInt64 = 0
+    @State private var failedTaskKey: String?
+    @State private var visibleImageBox = VisibleImageBox()
 
     public init(
         path: String,
@@ -744,78 +742,95 @@ public struct StaticImageSidePreviewView: View {
     }
 
     public var body: some View {
+        let _ = loadRevision
         let requestedPixels = maxPixelSize
         let requestedCropHeight = maxCropHeightPx
-        if let cached = ImageCache.shared.cachedImage(
+        let taskKey = "\(path)#\(requestedPixels)#\(requestedCropHeight ?? 0)"
+        let resolved = ImageCache.shared.cachedImage(
             forPath: path,
             maxPixelSize: requestedPixels,
             maxCropHeightPx: requestedCropHeight
-        ) {
-            let _ = onImageResolved?(cached)
-            loadedContent(cached)
-        } else {
-            Group {
-                switch state {
-                case .loading:
-                    ProgressView()
-                        .controlSize(.regular)
-                        .frame(width: containerSize.width, height: containerSize.height)
-                case let .loaded(image):
-                    let _ = onImageResolved?(image)
-                    loadedContent(image)
-                case .failed:
-                    BrokenImagePlaceholderView(contentHeight: containerSize.height)
-                        .frame(width: containerSize.width, height: containerSize.height)
+        ) ?? visibleImageBox.image(forKey: taskKey)
+
+        ZStack {
+            if let resolved {
+                let _ = {
+                    if visibleImageBox.isVisible {
+                        visibleImageBox.storeIfVisible(resolved, forKey: taskKey)
+                        onImageResolved?(resolved)
+                    }
+                }()
+                loadedContent(resolved)
+            } else {
+                let _ = visibleImageBox.clearImage()
+                Group {
+                    if failedTaskKey == taskKey {
+                        BrokenImagePlaceholderView(contentHeight: containerSize.height)
+                            .frame(width: containerSize.width, height: containerSize.height)
+                    } else {
+                        ProgressView()
+                            .controlSize(.regular)
+                            .frame(width: containerSize.width, height: containerSize.height)
+                    }
+                }
+                .task(id: taskKey) {
+                    guard !visibleImageBox.isDisappeared else { return }
+                    if let cached = ImageCache.shared.cachedImage(
+                        forPath: path,
+                        maxPixelSize: requestedPixels,
+                        maxCropHeightPx: requestedCropHeight
+                    ) {
+                        visibleImageBox.storeIfVisible(cached, forKey: taskKey)
+                        if visibleImageBox.isVisible {
+                            onImageResolved?(cached)
+                        }
+                        loadRevision &+= 1
+                        return
+                    }
+                    let expectedPath = path
+                    let expectedSize = requestedPixels
+                    let expectedCropHeight = requestedCropHeight
+                    let image = await ImageCache.shared.loadImage(
+                        path: expectedPath,
+                        maxPixelSize: expectedSize,
+                        maxCropHeightPx: expectedCropHeight
+                    )
+                    guard !Task.isCancelled,
+                          !visibleImageBox.isDisappeared,
+                          path == expectedPath,
+                          maxPixelSize == expectedSize,
+                          maxCropHeightPx == expectedCropHeight
+                    else {
+                        return
+                    }
+                    if let image {
+                        visibleImageBox.storeIfVisible(image, forKey: taskKey)
+                        if visibleImageBox.isVisible {
+                            onImageResolved?(image)
+                        }
+                        if failedTaskKey == taskKey {
+                            failedTaskKey = nil
+                        }
+                        loadRevision &+= 1
+                    } else {
+                        failedTaskKey = taskKey
+                    }
                 }
             }
-            .task(id: "\(path)#\(requestedPixels)#\(requestedCropHeight ?? 0)") {
-                if let cached = ImageCache.shared.cachedImage(
-                    forPath: path,
-                    maxPixelSize: requestedPixels,
-                    maxCropHeightPx: requestedCropHeight
-                ) {
-                    onImageResolved?(cached)
-                    state = .loaded(cached)
-                    return
-                }
-                state = .loading
-                guard await (scrollActivity?.waitUntilReadyToLoad() ?? true) else {
-                    return
-                }
-                if let cached = ImageCache.shared.cachedImage(
-                    forPath: path,
-                    maxPixelSize: requestedPixels,
-                    maxCropHeightPx: requestedCropHeight
-                ) {
-                    onImageResolved?(cached)
-                    state = .loaded(cached)
-                    return
-                }
-                let expectedPath = path
-                let expectedSize = requestedPixels
-                let expectedCropHeight = requestedCropHeight
-                let image = await ImageCache.shared.loadImage(
-                    path: expectedPath,
-                    maxPixelSize: expectedSize,
-                    maxCropHeightPx: expectedCropHeight
-                )
-                guard !Task.isCancelled,
-                      path == expectedPath,
-                      maxPixelSize == expectedSize,
-                      maxCropHeightPx == expectedCropHeight
-                else {
-                    return
-                }
-                if let image {
-                    onImageResolved?(image)
-                    state = .loaded(image)
-                } else {
-                    state = .failed
-                }
+        }
+        .onAppear {
+            let cached = ImageCache.shared.cachedImage(
+                forPath: path,
+                maxPixelSize: requestedPixels,
+                maxCropHeightPx: requestedCropHeight
+            )
+            visibleImageBox.markVisible(image: cached, forKey: taskKey)
+            if let cached {
+                onImageResolved?(cached)
             }
-            .onDisappear {
-                state = .loading
-            }
+        }
+        .onDisappear {
+            visibleImageBox.markDisappeared()
         }
     }
 }
@@ -847,7 +862,6 @@ public struct AnimatedImageSidePreviewView: View {
     public let onFrameResolved: ((NSImage) -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.cardScrollActivity) private var scrollActivity
     @State private var frameState: FrameState = .loading
     @State private var decoder: AnimatedImageFrameDecoder?
     @State private var decoderGeneration: UInt64 = 0
@@ -908,9 +922,6 @@ public struct AnimatedImageSidePreviewView: View {
             frameState = .loading
             decoder = nil
             currentFrameIndex = 0
-            guard await (scrollActivity?.waitUntilReadyToLoad() ?? true) else {
-                return
-            }
             let targetPath = path
             let targetPixels = requestedPixels
 

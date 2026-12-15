@@ -427,37 +427,28 @@ public final class ToStartVisibilityState: ObservableObject {
     }
 }
 
-/// Non-publishing lifetime box owning `HorizontalScrollController`, `ToStartVisibilityState`, and
-/// `CardScrollActivityTracker` so `HistoryPanelView` retains them via `@StateObject` without
-/// subscribing its own `body` to per-frame scroll offset publications.
+/// Non-publishing lifetime box owning `HorizontalScrollController` and `ToStartVisibilityState`
+/// so `HistoryPanelView` retains them via `@StateObject` without subscribing its own `body` to
+/// per-frame scroll offset publications.
 @MainActor
 public final class CardStripScrollStateBox: ObservableObject {
     public let controller: HorizontalScrollController
     public let toStartState: ToStartVisibilityState
-    public let scrollActivity: CardScrollActivityTracker
 
     public init(
         controller: HorizontalScrollController? = nil,
-        toStartState: ToStartVisibilityState? = nil,
-        scrollActivity: CardScrollActivityTracker? = nil
+        toStartState: ToStartVisibilityState? = nil
     ) {
         let resolvedController = controller ?? HorizontalScrollController()
         let resolvedToStartState = toStartState ?? ToStartVisibilityState()
-        let resolvedScrollActivity = scrollActivity ?? CardScrollActivityTracker(
-            onSettledAfterLargeScroll: {
-                MemoryPressureReleaser.relieveIdleMemory(deferAfterFlush: false)
-            }
-        )
         self.controller = resolvedController
         self.toStartState = resolvedToStartState
-        self.scrollActivity = resolvedScrollActivity
-        resolvedController.onMetricsChanged = { [weak resolvedToStartState, weak resolvedScrollActivity] offsetX, viewportWidth, contentWidth in
+        resolvedController.onMetricsChanged = { [weak resolvedToStartState] offsetX, viewportWidth, contentWidth in
             resolvedToStartState?.updateScrollMetrics(
                 contentOffsetX: offsetX,
                 viewportWidth: viewportWidth,
                 contentWidth: contentWidth
             )
-            resolvedScrollActivity?.recordScrollOffset(offsetX)
         }
     }
 }

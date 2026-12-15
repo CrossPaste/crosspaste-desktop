@@ -5,147 +5,6 @@ import ImageIO
 import QuickLookThumbnailing
 import SwiftUI
 
-/// Non-publishing scroll velocity tracker shared across the horizontal card strip via SwiftUI
-/// `@Environment(\.cardScrollActivity)`.
-///
-/// Updates never publish to `ObservableObject` so high-frequency 120 Hz scroll events never
-/// invalidate views. When stationary or slow-scrolling, `waitUntilReadyToLoad()` returns
-/// immediately with 0 ms delay; during fast flings (`>= fastScrollVelocityThresholdPtPerSec`),
-/// uncached heavy decodes/parses wait in short slices so cards flashed past are cancelled by
-/// SwiftUI before doing any I/O, image decompression, or Rust FFI rich-text parsing.
-@MainActor
-public final class CardScrollActivityTracker {
-    public nonisolated static let defaultFastVelocityThresholdPtPerSec: CGFloat = 1200
-    public nonisolated static let defaultIdleSettleWindowNs: UInt64 = 110_000_000 // 110 ms
-    public nonisolated static let defaultPollSliceNs: UInt64 = 65_000_000 // 65 ms
-    public nonisolated static let defaultReliefDistanceThresholdPt: CGFloat = 2400
-    public nonisolated static let defaultReliefCooldownNs: UInt64 = 3_000_000_000 // 3 s
-
-    public let fastVelocityThresholdPtPerSec: CGFloat
-    public let idleSettleWindowNs: UInt64
-    public let pollSliceNs: UInt64
-    public var onSettledAfterLargeScroll: (@MainActor () -> Void)?
-
-    private var lastOffsetX: CGFloat?
-    private var lastScrollTimeNs: UInt64 = 0
-    private var smoothedVelocityPtPerSec: CGFloat = 0
-    private var accumulatedDistanceSinceReliefPt: CGFloat = 0
-    private var lastReliefTimeNs: UInt64 = 0
-    private var settleTask: Task<Void, Never>?
-
-    public init(
-        fastVelocityThresholdPtPerSec: CGFloat = CardScrollActivityTracker.defaultFastVelocityThresholdPtPerSec,
-        idleSettleWindowNs: UInt64 = CardScrollActivityTracker.defaultIdleSettleWindowNs,
-        pollSliceNs: UInt64 = CardScrollActivityTracker.defaultPollSliceNs,
-        onSettledAfterLargeScroll: (@MainActor () -> Void)? = nil
-    ) {
-        self.fastVelocityThresholdPtPerSec = fastVelocityThresholdPtPerSec
-        self.idleSettleWindowNs = idleSettleWindowNs
-        self.pollSliceNs = pollSliceNs
-        self.onSettledAfterLargeScroll = onSettledAfterLargeScroll
-    }
-
-    deinit {
-        settleTask?.cancel()
-    }
-
-    public func reset() {
-        lastOffsetX = nil
-        lastScrollTimeNs = 0
-        smoothedVelocityPtPerSec = 0
-        accumulatedDistanceSinceReliefPt = 0
-        settleTask?.cancel()
-        settleTask = nil
-    }
-
-    public func recordScrollOffset(
-        _ offsetX: CGFloat,
-        nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
-    ) {
-        if let prevOffset = lastOffsetX {
-            let delta = abs(offsetX - prevOffset)
-            guard delta > 0.5 else { return }
-            accumulatedDistanceSinceReliefPt += delta
-            if nowNs > lastScrollTimeNs {
-                let dtNs = nowNs - lastScrollTimeNs
-                if dtNs > 0 && dtNs < 250_000_000 {
-                    let instantVelocity = delta / (CGFloat(dtNs) / 1_000_000_000.0)
-                    smoothedVelocityPtPerSec = max(instantVelocity, smoothedVelocityPtPerSec * 0.65)
-                } else {
-                    smoothedVelocityPtPerSec = 0
-                }
-            }
-            lastOffsetX = offsetX
-            lastScrollTimeNs = nowNs
-            scheduleSettleReliefIfNeeded()
-        } else {
-            lastOffsetX = offsetX
-            lastScrollTimeNs = nowNs
-            smoothedVelocityPtPerSec = 0
-        }
-    }
-
-    public func isFastScrolling(nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Bool {
-        guard lastScrollTimeNs > 0, nowNs >= lastScrollTimeNs else { return false }
-        let elapsedNs = nowNs - lastScrollTimeNs
-        guard elapsedNs <= idleSettleWindowNs else { return false }
-        return smoothedVelocityPtPerSec >= fastVelocityThresholdPtPerSec
-    }
-
-    /// Suspends while the horizontal card strip is actively fast-scrolling, returning `true` once
-    /// scrolling slows or pauses (or immediately if already slow/stationary), and `false` if the
-    /// enclosing Swift `Task` is cancelled while waiting.
-    public func waitUntilReadyToLoad(maxWaitSlices: Int = 40) async -> Bool {
-        if Task.isCancelled { return false }
-        if !isFastScrolling() { return true }
-        for _ in 0 ..< maxWaitSlices {
-            do {
-                try await Task.sleep(nanoseconds: pollSliceNs)
-            } catch {
-                return false
-            }
-            if Task.isCancelled { return false }
-            if !isFastScrolling() { return true }
-        }
-        return !Task.isCancelled
-    }
-
-    private func scheduleSettleReliefIfNeeded() {
-        guard onSettledAfterLargeScroll != nil,
-              accumulatedDistanceSinceReliefPt >= Self.defaultReliefDistanceThresholdPt
-        else {
-            return
-        }
-        settleTask?.cancel()
-        settleTask = Task { @MainActor [weak self] in
-            do {
-                try await Task.sleep(nanoseconds: 700_000_000)
-            } catch {
-                return
-            }
-            guard let self, !Task.isCancelled else { return }
-            let now = DispatchTime.now().uptimeNanoseconds
-            guard !self.isFastScrolling(nowNs: now) else { return }
-            if self.lastReliefTimeNs == 0 || now &- self.lastReliefTimeNs >= Self.defaultReliefCooldownNs {
-                self.lastReliefTimeNs = now
-                self.accumulatedDistanceSinceReliefPt = 0
-                self.onSettledAfterLargeScroll?()
-            }
-        }
-    }
-}
-
-private struct CardScrollActivityEnvironmentKey: EnvironmentKey {
-    static let defaultValue: CardScrollActivityTracker? = nil
-}
-
-public extension EnvironmentValues {
-    var cardScrollActivity: CardScrollActivityTracker? {
-        get { self[CardScrollActivityEnvironmentKey.self] }
-        set { self[CardScrollActivityEnvironmentKey.self] = newValue }
-    }
-}
-
 /// Reclaims freed/fragmented dirty pages across Darwin malloc zones after idle UI teardown.
 public enum MemoryPressureReleaser {
     /// Requests every registered Darwin malloc zone to return unused dirty pages to the kernel.
@@ -270,7 +129,7 @@ public final class ImageCache: @unchecked Sendable {
     private var _decodeCount: Int = 0
     private let onDecodeStartForTesting: (@Sendable (String) -> Void)?
 
-    public static let maxConcurrentImageDecodes: Int = 2
+    public static let maxConcurrentImageDecodes: Int = 4
 
     private let decodeQueue: OperationQueue = {
         let queue = OperationQueue()
@@ -280,11 +139,11 @@ public final class ImageCache: @unchecked Sendable {
         return queue
     }()
 
-    /// Active thumbnail cache byte budget (`8 MB` CPU bitmap ≈ `16 MB` total including paired
-    /// CoreAnimation texture backing, sized for ~10 visible cards plus overscan).
-    public static let defaultThumbnailTotalCostLimitBytes: Int = 8 * 1024 * 1024
-    public static let defaultThumbnailCountLimit: Int = 24
-    public static let defaultMaxSourceIconEntries: Int = 32
+    /// Active thumbnail cache byte budget (`16 MB` CPU bitmap, sized to eliminate thrashing during
+    /// smooth back-and-forth scrolling while capping decoded thumbnail memory strictly).
+    public static let defaultThumbnailTotalCostLimitBytes: Int = 16 * 1024 * 1024
+    public static let defaultThumbnailCountLimit: Int = 48
+    public static let defaultMaxSourceIconEntries: Int = 96
 
     public init(
         thumbnailCountLimit: Int = ImageCache.defaultThumbnailCountLimit,
@@ -748,15 +607,74 @@ public final class ImageCache: @unchecked Sendable {
     }
 }
 
+/// Non-observable reference box pinning the resolved `NSImage` for a single visible image view
+/// keyed by its exact decode/transform/crop key.
+///
+/// Visibility is tracked through explicit `.onAppear` / `.onDisappear` hooks on an outer concrete
+/// container without mutating SwiftUI `@State`:
+/// - While visible, the resolved bitmap stays pinned so shared-cache evictions never cause visible
+///   cards to flicker or re-decode.
+/// - Once off-screen, `markDisappeared()` clears the bitmap and prevents off-screen `LazyHStack`
+///   re-evaluations from re-populating the box when the shared cache still happens to hold an entry.
+final class VisibleImageBox {
+    private enum Visibility {
+        case initial
+        case visible
+        case disappeared
+    }
+
+    private var visibility: Visibility = .initial
+    private var key: String?
+    private var image: NSImage?
+
+    var isVisible: Bool {
+        visibility == .visible
+    }
+
+    var isDisappeared: Bool {
+        visibility == .disappeared
+    }
+
+    func markVisible(image: NSImage?, forKey key: String?) {
+        visibility = .visible
+        if let image, let key {
+            self.key = key
+            self.image = image
+        } else if self.key != key {
+            self.key = nil
+            self.image = nil
+        }
+    }
+
+    func storeIfVisible(_ image: NSImage, forKey key: String) {
+        guard visibility == .visible else { return }
+        self.key = key
+        self.image = image
+    }
+
+    func image(forKey key: String) -> NSImage? {
+        guard visibility == .visible, self.key == key else { return nil }
+        return image
+    }
+
+    /// Clears the retained bitmap while keeping the current visibility state intact (for example,
+    /// when a visible view switches decode keys on panel resize).
+    func clearImage() {
+        key = nil
+        image = nil
+    }
+
+    /// Marks the view off-screen and releases any retained bitmap immediately.
+    func markDisappeared() {
+        visibility = .disappeared
+        key = nil
+        image = nil
+    }
+}
+
 /// SwiftUI view that renders a cached image or decodes it off the main thread via `ImageCache`,
 /// distinguishing loading, loaded, and failed states so corrupt/missing images never spin forever.
 public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
-    private enum LoadState {
-        case loading
-        case loaded(NSImage)
-        case failed
-    }
-
     public let path: String
     public let maxPixelSize: Int
     public let transform: SourceIconTransform
@@ -766,8 +684,12 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
     @ViewBuilder public let placeholder: () -> Placeholder
     @ViewBuilder public let failure: () -> Failure
 
-    @Environment(\.cardScrollActivity) private var scrollActivity
-    @State private var state: LoadState = .loading
+    /// Cache-backed refresh token paired with a non-observable `VisibleImageBox` so visible cards
+    /// survive shared-cache eviction without re-decoding and off-screen cards release bitmaps in
+    /// `.onDisappear` with zero SwiftUI `@State` mutations.
+    @State private var loadRevision: UInt64 = 0
+    @State private var failedTaskKey: String?
+    @State private var visibleImageBox = VisibleImageBox()
 
     public init(
         path: String,
@@ -812,63 +734,86 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
     }
 
     public var body: some View {
-        // Fast path: when already cached (the common case during scrolling), render directly
-        // without spawning a SwiftUI `.task` or mutating `@State`.
-        if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
-            let _ = onImageResolved?(cached)
-            renderedImage(cached)
-        } else {
-            Group {
-                switch state {
-                case .loading:
-                    placeholder()
-                case let .loaded(image):
-                    let _ = onImageResolved?(image)
-                    renderedImage(image)
-                case .failed:
-                    failure()
+        let _ = loadRevision
+        let taskKey = "\(path)#\(maxPixelSize)#\(transform.rawValue)"
+        let resolved = ImageCache.shared.cachedImage(
+            forPath: path,
+            maxPixelSize: maxPixelSize,
+            transform: transform
+        ) ?? visibleImageBox.image(forKey: taskKey)
+
+        ZStack {
+            if let resolved {
+                let _ = {
+                    if visibleImageBox.isVisible {
+                        visibleImageBox.storeIfVisible(resolved, forKey: taskKey)
+                        onImageResolved?(resolved)
+                    }
+                }()
+                renderedImage(resolved)
+            } else {
+                let _ = visibleImageBox.clearImage()
+                Group {
+                    if failedTaskKey == taskKey {
+                        failure()
+                    } else {
+                        placeholder()
+                    }
+                }
+                .task(id: taskKey) {
+                    guard !visibleImageBox.isDisappeared else { return }
+                    if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
+                        visibleImageBox.storeIfVisible(cached, forKey: taskKey)
+                        if visibleImageBox.isVisible {
+                            onImageResolved?(cached)
+                        }
+                        loadRevision &+= 1
+                        return
+                    }
+                    let expectedPath = path
+                    let expectedSize = maxPixelSize
+                    let expectedTransform = transform
+                    let image = await ImageCache.shared.loadImage(
+                        path: expectedPath,
+                        maxPixelSize: expectedSize,
+                        transform: expectedTransform
+                    )
+                    guard !Task.isCancelled,
+                          !visibleImageBox.isDisappeared,
+                          path == expectedPath,
+                          maxPixelSize == expectedSize,
+                          transform == expectedTransform
+                    else {
+                        return
+                    }
+                    if let image {
+                        visibleImageBox.storeIfVisible(image, forKey: taskKey)
+                        if visibleImageBox.isVisible {
+                            onImageResolved?(image)
+                        }
+                        if failedTaskKey == taskKey {
+                            failedTaskKey = nil
+                        }
+                        loadRevision &+= 1
+                    } else {
+                        failedTaskKey = taskKey
+                    }
                 }
             }
-            .task(id: "\(path)#\(maxPixelSize)#\(transform.rawValue)") {
-                if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
-                    onImageResolved?(cached)
-                    state = .loaded(cached)
-                    return
-                }
-                state = .loading
-                guard await (scrollActivity?.waitUntilReadyToLoad() ?? true) else {
-                    return
-                }
-                if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
-                    onImageResolved?(cached)
-                    state = .loaded(cached)
-                    return
-                }
-                let expectedPath = path
-                let expectedSize = maxPixelSize
-                let expectedTransform = transform
-                let image = await ImageCache.shared.loadImage(
-                    path: expectedPath,
-                    maxPixelSize: expectedSize,
-                    transform: expectedTransform
-                )
-                guard !Task.isCancelled,
-                      path == expectedPath,
-                      maxPixelSize == expectedSize,
-                      transform == expectedTransform
-                else {
-                    return
-                }
-                if let image {
-                    onImageResolved?(image)
-                    state = .loaded(image)
-                } else {
-                    state = .failed
-                }
+        }
+        .onAppear {
+            let cached = ImageCache.shared.cachedImage(
+                forPath: path,
+                maxPixelSize: maxPixelSize,
+                transform: transform
+            )
+            visibleImageBox.markVisible(image: cached, forKey: taskKey)
+            if let cached {
+                onImageResolved?(cached)
             }
-            .onDisappear {
-                state = .loading
-            }
+        }
+        .onDisappear {
+            visibleImageBox.markDisappeared()
         }
     }
 }

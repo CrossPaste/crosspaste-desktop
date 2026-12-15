@@ -10,14 +10,6 @@ import Vision
 
 // MARK: - Rich Text (HTML / RTF) Preview Cache (WebKit-Free)
 
-private final class CachedRichTextDocumentBox: NSObject {
-    let document: RichTextDocument
-
-    init(_ document: RichTextDocument) {
-        self.document = document
-    }
-}
-
 // MARK: - Bounded RTF Preview Truncator (off-main-thread, prevents MainActor stalls on large RTF)
 
 public enum RtfPreviewTruncator {
@@ -114,9 +106,17 @@ private final class CachedSwiftUIAttributedStringBox: NSObject {
 public final class RichTextPreviewCache: @unchecked Sendable {
     public static let shared = RichTextPreviewCache()
 
+    /// Preview bounds for card rendering (cards render with `.lineLimit(9)`, so clamping parsed
+    /// HTML documents to 12 paragraphs / 600 characters off the main thread preserves visual
+    /// fidelity at all window heights while slashing per-card `AttributedString` dictionary
+    /// allocations and main-thread conversion cost by ~8–10×).
+    public static let maxHtmlPreviewParagraphs = 12
+    public static let maxHtmlPreviewChars = 600
+
+    private let lock = NSLock()
+    private var trimGeneration: UInt64 = 0
     private let attributedCache = NSCache<NSString, NSAttributedString>()
     private let swiftUIAttributedCache = NSCache<NSString, CachedSwiftUIAttributedStringBox>()
-    private let htmlDocumentCache = NSCache<NSString, CachedRichTextDocumentBox>()
     private let queue: OperationQueue = {
         let q = OperationQueue()
         q.name = "com.crosspaste.macos.richtext-preview"
@@ -128,16 +128,80 @@ public final class RichTextPreviewCache: @unchecked Sendable {
     public init() {
         attributedCache.countLimit = 32
         attributedCache.totalCostLimit = 2 * 1024 * 1024
-        swiftUIAttributedCache.countLimit = 32
-        swiftUIAttributedCache.totalCostLimit = 2 * 1024 * 1024
-        htmlDocumentCache.countLimit = 16
-        htmlDocumentCache.totalCostLimit = 512 * 1024
+        swiftUIAttributedCache.countLimit = 64
+        swiftUIAttributedCache.totalCostLimit = 4 * 1024 * 1024
+    }
+
+    private func currentTrimGeneration() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return trimGeneration
     }
 
     public func trim() {
+        lock.lock()
+        trimGeneration &+= 1
+        lock.unlock()
         attributedCache.removeAllObjects()
         swiftUIAttributedCache.removeAllObjects()
-        htmlDocumentCache.removeAllObjects()
+    }
+
+    /// Clamps a normalized `RichTextDocument` to card preview bounds (`maxParagraphs` paragraphs
+    /// and `maxChars` characters total) off the main thread before AppKit/SwiftUI attribute runs
+    /// are materialized.
+    public static func clampDocumentForPreview(
+        _ document: RichTextDocument,
+        maxParagraphs: Int = maxHtmlPreviewParagraphs,
+        maxChars: Int = maxHtmlPreviewChars
+    ) -> RichTextDocument {
+        guard maxParagraphs > 0, maxChars > 0, !document.paragraphs.isEmpty else {
+            return RichTextDocument(paragraphs: [RichTextParagraph(runs: [])])
+        }
+        var outParagraphs: [RichTextParagraph] = []
+        outParagraphs.reserveCapacity(min(document.paragraphs.count, maxParagraphs))
+        var remainingChars = maxChars
+
+        for (index, paragraph) in document.paragraphs.enumerated() {
+            if outParagraphs.count >= maxParagraphs || remainingChars <= 0 {
+                break
+            }
+            if index > 0 {
+                remainingChars -= 1 // account for '\n' separator
+                if remainingChars <= 0 {
+                    break
+                }
+            }
+            if paragraph.runs.isEmpty {
+                outParagraphs.append(RichTextParagraph(runs: []))
+                continue
+            }
+            var clampedRuns: [RichTextRun] = []
+            clampedRuns.reserveCapacity(paragraph.runs.count)
+            for run in paragraph.runs {
+                guard !run.text.isEmpty else { continue }
+                if remainingChars <= 0 {
+                    break
+                }
+                let runCount = run.text.count
+                if runCount <= remainingChars {
+                    clampedRuns.append(run)
+                    remainingChars -= runCount
+                } else {
+                    let prefixText = String(run.text.prefix(remainingChars))
+                    if !prefixText.isEmpty {
+                        clampedRuns.append(RichTextRun(text: prefixText, style: run.style))
+                    }
+                    remainingChars = 0
+                    break
+                }
+            }
+            outParagraphs.append(RichTextParagraph(runs: clampedRuns))
+        }
+
+        if outParagraphs.isEmpty {
+            outParagraphs.append(RichTextParagraph(runs: []))
+        }
+        return RichTextDocument(paragraphs: outParagraphs)
     }
 
     public func cached(key: String) -> NSAttributedString? {
@@ -164,7 +228,12 @@ public final class RichTextPreviewCache: @unchecked Sendable {
         return nil
     }
 
-    private func storeRendered(_ rendered: NSAttributedString, forKey cacheKey: String) {
+    private func storeRendered(
+        _ rendered: NSAttributedString,
+        forKey cacheKey: String,
+        expectedGeneration: UInt64
+    ) {
+        guard currentTrimGeneration() == expectedGeneration else { return }
         let nsKey = cacheKey as NSString
         let estimatedCost = max(rendered.length * 16, 1)
         attributedCache.setObject(rendered, forKey: nsKey, cost: estimatedCost)
@@ -194,55 +263,39 @@ public final class RichTextPreviewCache: @unchecked Sendable {
             return nil
         }
 
-        if let html {
-            let docCacheKey = "doc-\(html.hashValue)-\(html.utf8.count)" as NSString
-            if let cachedBox = htmlDocumentCache.object(forKey: docCacheKey) {
-                let document = cachedBox.document
-                let cancelled = CancellationToken()
-                Task { @MainActor [weak self] in
-                    guard !cancelled.isCancelled else { return }
-                    let baseFont = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: fontSize, weight: .regular)
-                    let defaultTextColor = defaultTextColorArgb.map { NSColor(argb: UInt32(bitPattern: $0)) } ?? .labelColor
-                    let rendered = RichTextAttributedAdapter.toAttributedString(
-                        document: document,
-                        baseFont: baseFont,
-                        defaultTextColor: defaultTextColor,
-                        lineHeightMultiple: 1.25
-                    )
-                    self?.storeRendered(rendered, forKey: cacheKey)
-                    completion(rendered)
-                }
-                return ImageLoadToken {
-                    cancelled.cancel()
-                }
-            }
+        let startGeneration = currentTrimGeneration()
 
+        if let html {
             let cancelled = CancellationToken()
             let operation = BlockOperation()
             operation.addExecutionBlock { [weak self, weak operation] in
                 guard let self, let operation, !operation.isCancelled, !cancelled.isCancelled else {
                     return
                 }
-                let document = autoreleasepool { CrossPasteFFI.parseHtmlToRichText(html: html) }
-                guard !operation.isCancelled, !cancelled.isCancelled else {
+                let document = autoreleasepool {
+                    Self.clampDocumentForPreview(CrossPasteFFI.parseHtmlToRichText(html: html))
+                }
+                guard !operation.isCancelled,
+                      !cancelled.isCancelled,
+                      self.currentTrimGeneration() == startGeneration
+                else {
                     return
                 }
-                self.htmlDocumentCache.setObject(
-                    CachedRichTextDocumentBox(document),
-                    forKey: docCacheKey,
-                    cost: max(html.utf8.count, 1)
-                )
                 Task { @MainActor [weak self] in
-                    guard !cancelled.isCancelled else { return }
+                    guard let self,
+                          !cancelled.isCancelled,
+                          self.currentTrimGeneration() == startGeneration
+                    else { return }
                     let baseFont = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: fontSize, weight: .regular)
                     let defaultTextColor = defaultTextColorArgb.map { NSColor(argb: UInt32(bitPattern: $0)) } ?? .labelColor
                     let rendered = RichTextAttributedAdapter.toAttributedString(
                         document: document,
                         baseFont: baseFont,
                         defaultTextColor: defaultTextColor,
-                        lineHeightMultiple: 1.25
+                        lineHeightMultiple: 1.25,
+                        alreadyNormalized: true
                     )
-                    self?.storeRendered(rendered, forKey: cacheKey)
+                    self.storeRendered(rendered, forKey: cacheKey, expectedGeneration: startGeneration)
                     completion(rendered)
                 }
             }
@@ -257,7 +310,7 @@ public final class RichTextPreviewCache: @unchecked Sendable {
             let cancelled = CancellationToken()
             let operation = BlockOperation()
             operation.addExecutionBlock { [weak self, weak operation] in
-                guard let operation, !operation.isCancelled, !cancelled.isCancelled else {
+                guard let self, let operation, !operation.isCancelled, !cancelled.isCancelled else {
                     return
                 }
                 let prepared: (data: Data, hasExplicitFontTable: Bool)? = autoreleasepool {
@@ -271,7 +324,10 @@ public final class RichTextPreviewCache: @unchecked Sendable {
                     }
                     return (data, hasExplicitFontTable)
                 }
-                guard !operation.isCancelled, !cancelled.isCancelled else {
+                guard !operation.isCancelled,
+                      !cancelled.isCancelled,
+                      self.currentTrimGeneration() == startGeneration
+                else {
                     return
                 }
                 guard let prepared else {
@@ -284,7 +340,10 @@ public final class RichTextPreviewCache: @unchecked Sendable {
 
                 // AppKit's RTF importer runs on @MainActor on the already-bounded preview snippet.
                 Task { @MainActor [weak self] in
-                    guard !cancelled.isCancelled else { return }
+                    guard let self,
+                          !cancelled.isCancelled,
+                          self.currentTrimGeneration() == startGeneration
+                    else { return }
                     let parsed = try? NSAttributedString(
                         data: prepared.data,
                         options: [.documentType: NSAttributedString.DocumentType.rtf],
@@ -334,7 +393,7 @@ public final class RichTextPreviewCache: @unchecked Sendable {
                         return mutable
                     }
                     if let finalResult {
-                        self?.storeRendered(finalResult, forKey: cacheKey)
+                        self.storeRendered(finalResult, forKey: cacheKey, expectedGeneration: startGeneration)
                     }
                     completion(finalResult)
                 }
@@ -467,6 +526,7 @@ public final class FileIconCache: @unchecked Sendable {
     private let extensionCache = NSCache<NSString, NSImage>()
     private let lock = NSLock()
     private var inFlight: [String: InFlightIconRequest] = [:]
+    private var _loadRequestCount: Int = 0
     private let queue: OperationQueue = {
         let q = OperationQueue()
         q.name = "com.crosspaste.macos.file-icon"
@@ -485,6 +545,12 @@ public final class FileIconCache: @unchecked Sendable {
     public func trim() {
         cache.removeAllObjects()
         extensionCache.removeAllObjects()
+    }
+
+    var loadRequestCountForTesting: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _loadRequestCount
     }
 
     private static func rasterizeIcon(_ icon: NSImage, pointSize: CGFloat) -> (image: NSImage, cost: Int) {
@@ -649,6 +715,7 @@ public final class FileIconCache: @unchecked Sendable {
 
         let waiterId = UUID()
         lock.lock()
+        _loadRequestCount += 1
         if let existing = inFlight[key] {
             existing.waiters[waiterId] = completion
             lock.unlock()
@@ -825,6 +892,7 @@ public final class VideoThumbnailCache: @unchecked Sendable {
     private let cache = NSCache<NSString, NSImage>()
     private let lock = NSLock()
     private var inFlight: [String: InFlightVideoRequest] = [:]
+    private var _loadRequestCount: Int = 0
     private let queue: OperationQueue = {
         let q = OperationQueue()
         q.name = "com.crosspaste.macos.video-thumb"
@@ -833,9 +901,9 @@ public final class VideoThumbnailCache: @unchecked Sendable {
         return q
     }()
 
-    public init() {
-        cache.countLimit = 12
-        cache.totalCostLimit = 4 * 1024 * 1024
+    public init(countLimit: Int = 24, totalCostLimit: Int = 12 * 1024 * 1024) {
+        cache.countLimit = max(countLimit, 1)
+        cache.totalCostLimit = max(totalCostLimit, 1)
     }
 
     public func trim() {
@@ -848,6 +916,20 @@ public final class VideoThumbnailCache: @unchecked Sendable {
 
     public func cachedThumbnail(forPath path: String) -> NSImage? {
         cache.object(forKey: path as NSString)
+    }
+
+    var loadRequestCountForTesting: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _loadRequestCount
+    }
+
+    func storeForTesting(_ image: NSImage, forPath path: String) {
+        cache.setObject(
+            image,
+            forKey: path as NSString,
+            cost: ImageCache.estimatedBitmapCost(for: image)
+        )
     }
 
     /// Generates a video thumbnail off the main thread using `QLThumbnailGenerator` first
@@ -869,6 +951,7 @@ public final class VideoThumbnailCache: @unchecked Sendable {
 
         let waiterId = UUID()
         lock.lock()
+        _loadRequestCount += 1
         if let existing = inFlight[path] {
             existing.waiters[waiterId] = completion
             lock.unlock()
@@ -2092,6 +2175,16 @@ public struct CardInteractionOverlay: NSViewRepresentable {
         nsView.onTitleTap = onTitleTap
         nsView.makeDraggingItems = makeDraggingItems
         nsView.makeContextMenu = makeContextMenu
+    }
+
+    public static func dismantleNSView(_ nsView: CardInteractionNSView, coordinator: ()) {
+        nsView.onSelect = nil
+        nsView.onSelectWithShift = nil
+        nsView.onDoubleTap = nil
+        nsView.onTitleTap = nil
+        nsView.makeDraggingItems = nil
+        nsView.makeContextMenu = nil
+        nsView.titleFrameBox = nil
     }
 }
 

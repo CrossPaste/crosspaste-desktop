@@ -1004,7 +1004,6 @@ public struct HistoryPanelView: View {
         .coordinateSpace(name: "SearchWindowSpace")
         .environment(\.crossPasteTheme, theme)
         .environment(\.crossPasteFontFamily, store.uiFontFamily)
-        .environment(\.cardScrollActivity, scrollBox.scrollActivity)
         .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
         .environment(\.colorScheme, theme.colorScheme)
         .preferredColorScheme(theme.colorScheme)
@@ -1069,13 +1068,11 @@ public struct HistoryPanelView: View {
         .onChange(of: focusToken) { _, _ in
             cardStripScrollController.resetVisibility()
             scrollBox.toStartState.reset()
-            scrollBox.scrollActivity.reset()
         }
         .onChange(of: store.items.isEmpty) { _, isEmpty in
             if isEmpty {
                 cardStripScrollController.resetVisibility()
                 scrollBox.toStartState.reset()
-                scrollBox.scrollActivity.reset()
             }
         }
         .sheet(
