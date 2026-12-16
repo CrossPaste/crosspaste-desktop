@@ -4,6 +4,7 @@ import com.crosspaste.app.AppControl
 import com.crosspaste.app.AppInfo
 import com.crosspaste.config.CommonConfigManager
 import com.crosspaste.db.paste.PasteDao
+import com.crosspaste.db.sync.HostInfo
 import com.crosspaste.db.sync.SyncState
 import com.crosspaste.db.task.PasteTask
 import com.crosspaste.db.task.SyncExtraInfo
@@ -133,8 +134,8 @@ class SyncPasteTaskExecutor(
         } else {
             syncManager.getSyncHandler(syncExtraInfo.appInstanceId)?.let { handler ->
                 val sourceIsExtension = handler.currentSyncRuntimeInfo.platform.isExtension()
-                val connectHostInfo = handler.getConnectHostInfo()
-                if (sourceIsExtension || connectHostInfo != null) {
+                val sourceHostInfos = handler.resolveRelayHostInfos()
+                if (sourceIsExtension || sourceHostInfos.isNotEmpty()) {
                     syncManager.getSyncHandlers().filter { (key, targetHandler) ->
                         if (key != syncExtraInfo.appInstanceId && key !in syncExtraInfo.seenAppInstanceIds) {
                             val isEligible =
@@ -150,8 +151,12 @@ class SyncPasteTaskExecutor(
                                 // Extension devices use WebSocket — no host address to filter
                                 true
                             } else {
-                                val address = targetHandler.getConnectHostAddress()
-                                address != null && connectHostInfo != null && !connectHostInfo.filter(address)
+                                val targetHostInfos = targetHandler.resolveRelayHostInfos()
+                                targetHostInfos.isNotEmpty() &&
+                                    sourceHostInfos.isNotEmpty() &&
+                                    sourceHostInfos.none { src ->
+                                        targetHostInfos.any { dst -> src.filter(dst.hostAddress) }
+                                    }
                             }
                         } else {
                             false
@@ -162,6 +167,35 @@ class SyncPasteTaskExecutor(
                 }
             } ?: mapOf()
         }
+
+    /**
+     * Resolves numeric [HostInfo] candidates for same-subnet relay filtering.
+     * When a peer is connected via a manually-entered hostname (which carries a synthetic /32
+     * and cannot be subnet-masked by [HostInfo.filter]), fall back to its freshest advertised
+     * numeric IP(s) so same-subnet relay suppression still works for both source and target.
+     */
+    private suspend fun SyncHandler.resolveRelayHostInfos(): List<HostInfo> {
+        val active = getConnectHostInfo()?.takeIf { it.hostAddress.isNotBlank() }
+        if (active != null && !active.isHostname()) {
+            return listOf(active)
+        }
+        val activeAddress = getConnectHostAddress()?.takeIf { it.isNotBlank() }
+        if (activeAddress != null && !HostInfo(32, activeAddress).isHostname()) {
+            return listOf(
+                HostInfo(
+                    networkPrefixLength = currentSyncRuntimeInfo.connectNetworkPrefixLength ?: 32,
+                    hostAddress = activeAddress,
+                ),
+            )
+        }
+        val numericHosts =
+            currentSyncRuntimeInfo.hostInfoList.filter { it.hostAddress.isNotBlank() && !it.isHostname() }
+        val freshestLastSeen = numericHosts.maxOfOrNull { it.lastSeen }
+        if (freshestLastSeen != null) {
+            return numericHosts.filter { it.lastSeen == freshestLastSeen }
+        }
+        return listOfNotNull(active)
+    }
 
     private fun createSyncTask(
         handlerKey: String,

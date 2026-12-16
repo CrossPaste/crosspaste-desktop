@@ -47,7 +47,10 @@ import com.crosspaste.ui.theme.AppUISize.xLarge
 import com.crosspaste.utils.HostAndPort
 import com.crosspaste.utils.NetUtils
 import com.crosspaste.utils.buildUrl
+import com.crosspaste.utils.ioDispatcher
+import io.ktor.network.sockets.InetSocketAddress
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.koin.compose.koinInject
 
 @Composable
@@ -157,10 +160,16 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
                 val dialedPort = port.toInt()
                 isLoading = true
                 coroutineScope.launch {
-                    val hostAndPort = HostAndPort(dialedHost, dialedPort)
-                    val result = syncClientApi.syncInfo { buildUrl(hostAndPort) }
-
-                    val syncInfo = (result as? SuccessResult)?.getResult<SyncInfo>()
+                    val syncInfo =
+                        fetchManualAddSyncInfo(
+                            dialedHost = dialedHost,
+                            dialedPort = dialedPort,
+                            localAppInstanceId = appInfo.appInstanceId,
+                            fetchSyncInfo = { target ->
+                                (syncClientApi.syncInfo { buildUrl(target) } as? SuccessResult)
+                                    ?.getResult<SyncInfo>()
+                            },
+                        )
 
                     when {
                         syncInfo != null && syncInfo.appInfo.appInstanceId == appInfo.appInstanceId -> {
@@ -218,6 +227,52 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
             }
         },
     )
+}
+
+/**
+ * Resolves [host] to a routable IPv4 literal via Ktor's socket address resolver.
+ * Runs on [ioDispatcher] because DNS/mDNS lookups may block.
+ */
+internal suspend fun resolveHostnameToIpv4(host: String): String? =
+    withContext(ioDispatcher) {
+        runCatching {
+            val bytes = InetSocketAddress(host, 0).resolveAddress() ?: return@runCatching null
+            if (bytes.size != 4) return@runCatching null
+            val ip = bytes.joinToString(".") { (it.toInt() and 0xFF).toString() }
+            NetUtils.normalizeRoutableIpv4(ip)
+        }.getOrNull()
+    }
+
+/**
+ * Fetches `/sync/syncInfo` for manual device add, with a resolved-IPv4 fallback for older
+ * peers (e.g. 2.3.2.2845) whose server only matches literal IPv4 `Host` headers and thus
+ * returns an empty `hostInfoList` for hostname requests even when discovery is enabled.
+ * Discovery-off peers still return an empty list on the IPv4 query, preserving the #5000 guard.
+ */
+internal suspend fun fetchManualAddSyncInfo(
+    dialedHost: String,
+    dialedPort: Int,
+    localAppInstanceId: String,
+    fetchSyncInfo: suspend (HostAndPort) -> SyncInfo?,
+    resolveIpv4: suspend (String) -> String? = ::resolveHostnameToIpv4,
+): SyncInfo? {
+    val initial = fetchSyncInfo(HostAndPort(dialedHost, dialedPort)) ?: return null
+    if (initial.appInfo.appInstanceId == localAppInstanceId) {
+        return initial
+    }
+    if (initial.endpointInfo.hostInfoList.isNotEmpty() || NetUtils.isValidIp(dialedHost)) {
+        return initial
+    }
+    val resolvedIp = resolveIpv4(dialedHost) ?: return initial
+    val fallback = fetchSyncInfo(HostAndPort(resolvedIp, dialedPort)) ?: return initial
+    return if (
+        fallback.appInfo.appInstanceId == initial.appInfo.appInstanceId &&
+        fallback.endpointInfo.hostInfoList.isNotEmpty()
+    ) {
+        fallback
+    } else {
+        initial
+    }
 }
 
 /**
