@@ -1,12 +1,19 @@
 package com.crosspaste.utils
 
 import io.ktor.network.sockets.InetSocketAddress
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlin.coroutines.resume
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 
 object NetUtils {
-    private val dnsScope = namedScope(ioDispatcher, "NetUtilsDns")
+    private const val MAX_CONCURRENT_DNS_LOOKUPS = 4
+
+    private val dnsDispatcher = ioDispatcher.limitedParallelism(MAX_CONCURRENT_DNS_LOOKUPS)
+    private val dnsScope = namedScope(dnsDispatcher, "NetUtilsDns")
+    private val dnsLock = SynchronizedObject()
+    private val inFlightDnsLookups = HashMap<String, Deferred<String?>>()
 
     /**
      * Filter and format IP input while typing
@@ -50,16 +57,6 @@ object NetUtils {
     private val hostnameRegex =
         """^(?=.{1,253}$)([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$"""
             .toRegex()
-
-    /**
-     * Filter host input while typing without rewriting numeric prefixes.
-     * Both IPv4 literals and RFC 1123 hostnames share this character set; full validity
-     * is enforced by [isValidHost].
-     */
-    fun filterHostInput(input: String): String =
-        input.filter {
-            it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '.' || it == '-'
-        }
 
     /**
      * Check if [host] is a valid DNS hostname (not an IP literal). Requires at least one
@@ -111,27 +108,45 @@ object NetUtils {
 
     /**
      * Resolves [host] to a routable IPv4 literal via Ktor's socket address resolver.
-     * Dispatches the blocking lookup onto [dnsScope] behind a cancellable continuation so
-     * callers wrapping this in `withTimeoutOrNull` or cancelling a dialog unwind immediately
-     * even if the underlying OS DNS/mDNS syscall is stalled.
+     * Coalesces in-flight lookups for the same hostname and caps concurrent blocking calls on
+     * [dnsDispatcher] so stalled lookups cannot saturate shared [ioDispatcher] threads, while
+     * awaiting callers still unwind immediately on `withTimeoutOrNull` or cancellation.
      */
     suspend fun resolveHostnameToIpv4(host: String): String? =
-        suspendCancellableCoroutine { cont ->
-            val job =
-                dnsScope.launch {
-                    val resolved =
-                        runCatching {
-                            val bytes = InetSocketAddress(host, 0).resolveAddress() ?: return@runCatching null
-                            if (bytes.size != 4) return@runCatching null
-                            val ip = bytes.joinToString(".") { (it.toInt() and 0xFF).toString() }
-                            normalizeRoutableIpv4(ip)
-                        }.getOrNull()
-                    if (cont.isActive) {
-                        cont.resume(resolved)
-                    }
-                }
-            cont.invokeOnCancellation { job.cancel() }
+        resolveHostnameToIpv4(host) { target ->
+            runCatching {
+                val bytes = InetSocketAddress(target, 0).resolveAddress() ?: return@runCatching null
+                if (bytes.size != 4) return@runCatching null
+                val ip = bytes.joinToString(".") { (it.toInt() and 0xFF).toString() }
+                normalizeRoutableIpv4(ip)
+            }.getOrNull()
         }
+
+    internal suspend fun resolveHostnameToIpv4(
+        host: String,
+        lookupBlocking: (String) -> String?,
+    ): String? {
+        val key = host.lowercase()
+        val deferred =
+            synchronized(dnsLock) {
+                inFlightDnsLookups[key]
+                    ?: dnsScope
+                        .async(start = CoroutineStart.LAZY) {
+                            lookupBlocking(host)
+                        }.also { created ->
+                            inFlightDnsLookups[key] = created
+                            created.invokeOnCompletion {
+                                synchronized(dnsLock) {
+                                    if (inFlightDnsLookups[key] === created) {
+                                        inFlightDnsLookups.remove(key)
+                                    }
+                                }
+                            }
+                        }
+            }
+        deferred.start()
+        return deferred.await()
+    }
 
     /**
      * Check if the port is within valid range (1-65535)

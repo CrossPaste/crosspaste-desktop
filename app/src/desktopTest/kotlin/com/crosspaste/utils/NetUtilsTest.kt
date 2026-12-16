@@ -1,5 +1,12 @@
 package com.crosspaste.utils
 
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -41,6 +48,9 @@ class NetUtilsTest {
         assertTrue(NetUtils.isValidHost("MacBook-Pro.local"))
         assertTrue(NetUtils.isValidHost("device-1.lan"))
         assertTrue(NetUtils.isValidHost("a.b.c.d"))
+        assertTrue(NetUtils.isValidHost("300box.local"))
+        assertTrue(NetUtils.isValidHost("001nas.local"))
+        assertTrue(NetUtils.isValidHost("192.168.1.10.lan"))
     }
 
     @Test
@@ -56,6 +66,8 @@ class NetUtilsTest {
         assertFalse(NetUtils.isValidHost("trailing."))
         assertFalse(NetUtils.isValidHost("host name"))
         assertFalse(NetUtils.isValidHost("host_name"))
+        assertFalse(NetUtils.isValidHost("nas.local:13129"))
+        assertFalse(NetUtils.isValidHost("http://nas.local"))
         assertFalse(NetUtils.isValidHost("a".repeat(64)))
         assertFalse(NetUtils.isValidHost(("a".repeat(63) + ".").repeat(4) + "a".repeat(60)))
     }
@@ -69,25 +81,39 @@ class NetUtilsTest {
     }
 
     @Test
-    fun filterHostInput_preservesNumericPrefixesWhenTypedCharacterByCharacter() {
-        fun typeSequentially(target: String): String {
-            var current = ""
-            for (ch in target) {
-                val filtered = NetUtils.filterHostInput(current + ch)
-                if (filtered.length <= NetUtils.MAX_HOSTNAME_LENGTH) {
-                    current = filtered
-                }
-            }
-            return current
-        }
+    fun resolveHostnameToIpv4_coalescesInFlightLookupsAndUnwindsOnTimeout() =
+        runBlocking {
+            val started = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val invocations = AtomicInteger(0)
 
-        assertEquals("300box.local", typeSequentially("300box.local"))
-        assertEquals("001nas.local", typeSequentially("001nas.local"))
-        assertEquals("192.168.1.10.lan", typeSequentially("192.168.1.10.lan"))
-        assertEquals("192.168.0.10", typeSequentially("192.168.0.10"))
-        assertEquals("myhost.local", NetUtils.filterHostInput(" myhost.local "))
-        assertEquals("hostname", NetUtils.filterHostInput("host_name!"))
-    }
+            val timedOutResults =
+                (1..20)
+                    .map {
+                        async {
+                            withTimeoutOrNull(40L) {
+                                NetUtils.resolveHostnameToIpv4("coalesce-test.local") {
+                                    invocations.incrementAndGet()
+                                    started.countDown()
+                                    release.await(5, TimeUnit.SECONDS)
+                                    "10.20.0.20"
+                                }
+                            }
+                        }
+                    }.awaitAll()
+
+            assertTrue(started.await(2, TimeUnit.SECONDS))
+            assertTrue(timedOutResults.all { it == null })
+            assertEquals(1, invocations.get())
+
+            release.countDown()
+            val afterRelease =
+                NetUtils.resolveHostnameToIpv4("coalesce-test.local") {
+                    invocations.incrementAndGet()
+                    "10.20.0.21"
+                }
+            assertTrue(afterRelease == "10.20.0.20" || afterRelease == "10.20.0.21")
+        }
 
     @Test
     fun normalizeHost_stripsLeadingZerosFromIpv4AndPreservesHostnames() {

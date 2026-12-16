@@ -73,7 +73,7 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
     // Determine if the confirm button should be enabled
     val isInputValid =
         remember(host, port) {
-            NetUtils.isValidHost(host) && NetUtils.isValidPort(port)
+            NetUtils.isValidHost(host.trim()) && NetUtils.isValidPort(port)
         }
 
     AlertDialog(
@@ -122,9 +122,12 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
                     OutlinedTextField(
                         value = host,
                         onValueChange = { newValue ->
-                            val filtered = NetUtils.filterHostInput(newValue)
-                            if (filtered.length <= NetUtils.MAX_HOSTNAME_LENGTH) {
-                                host = filtered
+                            // Preserve raw characters (excluding line breaks) so pasting
+                            // "nas.local:13129" or "http://nas.local" stays visibly invalid
+                            // rather than being silently rewritten into a different hostname.
+                            val sanitized = newValue.replace("\r", "").replace("\n", "")
+                            if (sanitized.trim().length <= NetUtils.MAX_HOSTNAME_LENGTH) {
+                                host = sanitized
                             }
                         },
                         label = { Text(copywriter.getText("ip_or_host")) },
@@ -153,7 +156,7 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
                 enabled = isInputValid,
                 isLoading = isLoading,
             ) {
-                val dialedHost = NetUtils.normalizeHost(host)
+                val dialedHost = NetUtils.normalizeHost(host.trim())
                 val dialedPort = port.toInt()
                 isLoading = true
                 coroutineScope.launch {

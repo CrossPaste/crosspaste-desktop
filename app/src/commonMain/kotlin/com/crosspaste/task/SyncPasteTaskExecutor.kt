@@ -207,10 +207,19 @@ class SyncPasteTaskExecutor(
                     ?: HostInfo(networkPrefixLength = 32, hostAddress = resolvedIp)
             }
         }
-        return currentSyncRuntimeInfo.hostInfoList
-            .filter { it.hostAddress.isNotBlank() && !it.isHostname() }
-            .maxByOrNull { it.lastSeen }
-            ?: active
+        val numericHosts =
+            currentSyncRuntimeInfo.hostInfoList.filter { it.hostAddress.isNotBlank() && !it.isHostname() }
+        val freshestLastSeen = numericHosts.maxOfOrNull { it.lastSeen }
+        val freshestNumeric =
+            if (freshestLastSeen != null) {
+                numericHosts.filter { it.lastSeen == freshestLastSeen }
+            } else {
+                emptyList()
+            }
+        // Only fall back to an advertised IP when it is unambiguous (single freshest address).
+        // On a multi-homed peer where DNS timed out, avoid suppressing relay based on a guess
+        // that might pick an unused interface.
+        return freshestNumeric.singleOrNull() ?: active
     }
 
     private suspend fun resolveHostnameBounded(hostname: String): String? =
