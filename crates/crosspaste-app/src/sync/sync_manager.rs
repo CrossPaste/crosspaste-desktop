@@ -210,7 +210,9 @@ impl SyncManager {
 
                 while let Some(notice) = notices.recv().await {
                     match notice {
-                        PeerNotice::Exit(peer) => manager.mark_exit(&peer),
+                        PeerNotice::Exit { peer, session_id } => {
+                            manager.mark_exit_for_session(&peer, Some(session_id));
+                        }
                         PeerNotice::Remove(peer) => manager.remove_sync_handler(&peer),
                     }
                 }
@@ -293,6 +295,7 @@ impl SyncManager {
 
     /// Stops the event loop, the device-list watcher, and every handler.
     pub fn stop(&self) {
+        self.sync_resolver.cancel_all_ws_fallbacks();
         let mut tasks = lock(&self.tasks);
         if !self.started.swap(false, Ordering::SeqCst) {
             return;
@@ -570,10 +573,20 @@ impl SyncManager {
             .cloned()
     }
 
-    /// The peer said it is going offline.
+    /// The peer said it is going offline (e.g. via HTTP `/sync/notifyExit`). Captures any
+    /// currently active WS session ID at arrival time so a queued notice cannot poison a newer
+    /// reconnect session.
     pub fn mark_exit(&self, app_instance_id: &str) {
+        let session_id = self
+            .sync_resolver
+            .ws_sessions()
+            .current_session_id(app_instance_id);
+        self.mark_exit_for_session(app_instance_id, session_id);
+    }
+
+    fn mark_exit_for_session(&self, app_instance_id: &str, ws_session_id: Option<u64>) {
         if let Some(handler) = self.get_sync_handler(app_instance_id) {
-            handler.mark_exit();
+            handler.mark_exit(ws_session_id);
         }
     }
 

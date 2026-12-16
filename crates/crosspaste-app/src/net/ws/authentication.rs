@@ -70,6 +70,10 @@ impl WsAuthenticationContext {
         }
     }
 
+    pub(super) fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
     pub(super) fn shared_processor(&self) -> Arc<SecureMessageProcessor> {
         self.processor.clone()
     }

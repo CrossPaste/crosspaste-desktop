@@ -8,6 +8,7 @@
 //! events go to the [`SyncDeviceManager`].
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -34,8 +35,56 @@ use crate::sync::sync_event::{DiscoveryHint, ResolveCallback, SyncEvent};
 const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 const DISCOVERY_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_DISCOVERY_ATTEMPTS: usize = 1024;
+/// Grace period a non-preferred WebSocket initiator waits for an inbound connection before
+/// dialing outbound over its own path (Kotlin `SyncResolver.WS_FALLBACK_GRACE_MS`, `#5388`).
+pub(crate) const WS_FALLBACK_GRACE: Duration = Duration::from_secs(5);
 
 type Result<T> = std::result::Result<T, crosspaste_storage::Error>;
+
+struct PendingWsFallback {
+    token: u64,
+    address: HostAndPort,
+    abort_handle: tokio::task::AbortHandle,
+}
+
+type PendingWsFallbackMap = Arc<Mutex<HashMap<String, PendingWsFallback>>>;
+
+fn cancel_ws_fallback_in(pending: &PendingWsFallbackMap, peer: &str) {
+    let abort = crate::pairing::lock(pending)
+        .remove(peer)
+        .map(|entry| entry.abort_handle);
+    if let Some(abort) = abort {
+        abort.abort();
+    }
+}
+
+fn cancel_all_ws_fallbacks_in(pending: &PendingWsFallbackMap) {
+    let aborts: Vec<_> = {
+        let mut map = crate::pairing::lock(pending);
+        map.drain().map(|(_, entry)| entry.abort_handle).collect()
+    };
+    for abort in aborts {
+        abort.abort();
+    }
+}
+
+struct FallbackEntryGuard {
+    pending: PendingWsFallbackMap,
+    peer: String,
+    token: u64,
+}
+
+impl Drop for FallbackEntryGuard {
+    fn drop(&mut self) {
+        let mut map = crate::pairing::lock(&self.pending);
+        if map
+            .get(&self.peer)
+            .is_some_and(|entry| entry.token == self.token)
+        {
+            map.remove(&self.peer);
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HeartbeatAdvertiseKey {
@@ -67,6 +116,14 @@ pub struct SyncResolver {
     /// healthy WebSocket paths (Kotlin `#5353`).
     pending_heartbeat_advertise: Mutex<HashSet<String>>,
     discovery_attempts: Mutex<HashMap<(String, HostAndPort), tokio::time::Instant>>,
+    /// Tracks the local WS session ID that already announced `NOTIFY_EXIT` (`MarkExit`), so an
+    /// immediate `CONNECTED -> DISCONNECTED` resolve cannot resurrect a departing peer over its
+    /// own dying WebSocket before the socket finishes closing. Cleared once a new WS session
+    /// opens, outbound connection succeeds, or the device is removed.
+    exited_ws_sessions: Arc<Mutex<HashMap<String, u64>>>,
+    ws_fallback_grace: Duration,
+    ws_fallback_seq: AtomicU64,
+    pending_ws_fallbacks: PendingWsFallbackMap,
     mdns: OnceLock<Weak<MdnsDiscovery>>,
     pairing_v3: OnceLock<Weak<PairingProtocolV3Service>>,
 }
@@ -173,6 +230,32 @@ impl SyncResolver {
         telnet_helper: Arc<TelnetHelper>,
         ws_connector: WsClientConnector,
     ) -> Self {
+        let pending_ws_fallbacks: PendingWsFallbackMap = Arc::default();
+        let exited_ws_sessions: Arc<Mutex<HashMap<String, u64>>> = Arc::default();
+        let pause_pending = Arc::downgrade(&pending_ws_fallbacks);
+        ws_connector.sessions().add_on_paused_listener(move || {
+            let Some(pending) = pause_pending.upgrade() else {
+                return false;
+            };
+            cancel_all_ws_fallbacks_in(&pending);
+            true
+        });
+        let opened_pending = Arc::downgrade(&pending_ws_fallbacks);
+        let opened_exited = Arc::downgrade(&exited_ws_sessions);
+        ws_connector
+            .sessions()
+            .add_on_session_opened_listener(move |peer| {
+                let mut alive = false;
+                if let Some(pending) = opened_pending.upgrade() {
+                    cancel_ws_fallback_in(&pending, peer);
+                    alive = true;
+                }
+                if let Some(exited) = opened_exited.upgrade() {
+                    crate::pairing::lock(&exited).remove(peer);
+                    alive = true;
+                }
+                alive
+            });
         Self {
             network_interface_service,
             secure_store,
@@ -187,9 +270,47 @@ impl SyncResolver {
             last_heartbeat_advertised: Mutex::default(),
             pending_heartbeat_advertise: Mutex::default(),
             discovery_attempts: Mutex::default(),
+            exited_ws_sessions,
+            ws_fallback_grace: WS_FALLBACK_GRACE,
+            ws_fallback_seq: AtomicU64::new(1),
+            pending_ws_fallbacks,
             mdns: OnceLock::new(),
             pairing_v3: OnceLock::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ws_fallback_grace(mut self, grace: Duration) -> Self {
+        self.ws_fallback_grace = grace;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_ws_fallback_address(&self, peer: &str) -> Option<HostAndPort> {
+        crate::pairing::lock(&self.pending_ws_fallbacks)
+            .get(peer)
+            .map(|entry| entry.address.clone())
+    }
+
+    pub(crate) fn cancel_all_ws_fallbacks(&self) {
+        cancel_all_ws_fallbacks_in(&self.pending_ws_fallbacks);
+    }
+
+    fn is_exited_ws_session(&self, peer: &str) -> bool {
+        let current = self.ws_sessions().current_session_id(peer);
+        let mut exited = crate::pairing::lock(&self.exited_ws_sessions);
+        match (current, exited.get(peer).copied()) {
+            (Some(current_id), Some(exited_id)) if current_id == exited_id => true,
+            (_, Some(_)) => {
+                exited.remove(peer);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn cancel_ws_fallback(&self, peer: &str) {
+        cancel_ws_fallback_in(&self.pending_ws_fallbacks, peer);
     }
 
     /// Handles `event` under the device's lock, so events for that device run serially. The
@@ -363,6 +484,8 @@ impl SyncResolver {
             {
                 if let Some(socket) = socket {
                     self.ws_connector.use_verified_endpoint(peer, socket);
+                } else {
+                    self.cancel_ws_fallback(peer);
                 }
                 tracing::info!(peer, host = %verified_host.host_address, port = hint.port, "Refreshed paired peer address");
             }
@@ -444,14 +567,38 @@ impl SyncResolver {
                     .update_note_name(&info, note_name.clone())?;
             }
             // `completion` is dropped with the event, after this returns.
-            SyncEvent::NotifyExit { .. } => self.sync_device_manager.notify_exit(&info).await,
-            SyncEvent::MarkExit { .. } => {
+            SyncEvent::NotifyExit { .. } => {
+                self.cancel_ws_fallback(&info.app_instance_id);
+                self.sync_device_manager.notify_exit(&info).await;
+            }
+            SyncEvent::MarkExit { ws_session_id, .. } => {
+                let current_session = self.ws_sessions().current_session_id(&info.app_instance_id);
+                if let Some(exited_id) = *ws_session_id
+                    && current_session.is_some_and(|current_id| current_id != exited_id)
+                {
+                    tracing::debug!(
+                        peer = %info.app_instance_id,
+                        exited_session_id = exited_id,
+                        current_session_id = ?current_session,
+                        "Ignoring stale MarkExit from replaced WebSocket session"
+                    );
+                    return Ok(());
+                }
                 // No heartbeat will come to clear this entry, so a graceful exit leaves
                 // nothing behind and a reconnect advertises again.
+                self.cancel_ws_fallback(&info.app_instance_id);
+                if let Some(exited_id) = *ws_session_id
+                    && current_session == Some(exited_id)
+                {
+                    crate::pairing::lock(&self.exited_ws_sessions)
+                        .insert(info.app_instance_id.clone(), exited_id);
+                }
                 self.forget_advertised(&info.app_instance_id);
                 self.sync_device_manager.mark_exit(&info)?;
             }
             SyncEvent::RemoveDevice { .. } => {
+                self.cancel_ws_fallback(&info.app_instance_id);
+                crate::pairing::lock(&self.exited_ws_sessions).remove(&info.app_instance_id);
                 self.forget_advertised(&info.app_instance_id);
                 self.sync_device_manager.remove_device(&info).await?;
             }
@@ -488,21 +635,50 @@ impl SyncResolver {
                 self.update_connect_state(info, state)
             };
         }
-        match info.connect_state {
+        // Try normal outbound resolution first so symmetric peers (including cross-subnet /
+        // VPN peers whose connect_host_address is not yet populated or changed) still resolve
+        // and persist their reachable HTTP endpoint for file pulls and catch-up sync.
+        let resolved_state = match info.connect_state {
             sync_state::DISCONNECTED | sync_state::INCOMPATIBLE => {
-                self.discover_and_connect(info, callback).await
+                self.discover_and_connect(info, callback).await?
             }
             sync_state::CONNECTING | sync_state::UNMATCHED => match &info.connect_host_address {
                 Some(host) => {
                     self.authenticate(info, host, info.connect_network_prefix_length, callback)
-                        .await
+                        .await?
                 }
-                None => self.discover_and_connect(info, callback).await,
+                None => self.discover_and_connect(info, callback).await?,
             },
-            sync_state::UNVERIFIED => self.resolve_unverified(info, callback).await,
-            sync_state::CONNECTED => self.verify_connection(info, callback).await,
-            state => Ok(state),
+            sync_state::UNVERIFIED => self.resolve_unverified(info, callback).await?,
+            sync_state::CONNECTED => self.verify_connection(info, callback).await?,
+            state => state,
+        };
+
+        // When outbound dialing fails (asymmetric firewall / NAT, or a peer whose IP changed)
+        // but an authenticated inbound WebSocket is alive (and has not already announced
+        // NOTIFY_EXIT), reuse that session as a reverse channel instead of leaving the peer
+        // DISCONNECTED.
+        if resolved_state == sync_state::DISCONNECTED
+            && info.connect_state != sync_state::CONNECTED
+            && !self.is_exited_ws_session(&info.app_instance_id)
+            && self
+                .secure_store
+                .exist_crypt_public_key(&info.app_instance_id)?
+            && self
+                .ws_sessions()
+                .is_session_alive(&info.app_instance_id)
+                .await
+        {
+            self.cancel_ws_fallback(&info.app_instance_id);
+            callback.update_version_relation(VersionRelation::EqualTo);
+            tracing::info!(
+                "{} unreachable outbound, marking CONNECTED via inbound WebSocket",
+                info.app_instance_id
+            );
+            return self.update_connect_state(info, sync_state::CONNECTED);
         }
+
+        Ok(resolved_state)
     }
 
     /// Finds a reachable address and connects in the same pass (telnet, then heartbeat).
@@ -697,6 +873,7 @@ impl SyncResolver {
                 .secure_store
                 .exist_crypt_public_key(&info.app_instance_id)?
             {
+                self.cancel_ws_fallback(&info.app_instance_id);
                 if self.is_pending_heartbeat_advertise(&info.app_instance_id)
                     && let Some(host) = &info.connect_host_address
                 {
@@ -831,11 +1008,120 @@ impl SyncResolver {
     }
 
     fn attempt_websocket_upgrade(&self, info: &SyncRuntimeInfo, host: &str) {
-        self.ws_connector.connect_after_heartbeat(
-            &info.app_instance_id,
-            &info.platform,
-            HostAndPort::new(host, port(info)),
-        );
+        let peer = &info.app_instance_id;
+        if self.ws_sessions().is_connected(peer) {
+            self.cancel_ws_fallback(peer);
+            return;
+        }
+        let address = HostAndPort::new(host, port(info));
+        if self
+            .ws_connector
+            .should_initiate_connection(peer, &info.platform)
+        {
+            self.cancel_ws_fallback(peer);
+            tracing::info!("Attempting WebSocket upgrade to {peer} at {address}");
+            self.ws_connector.connect_now(peer, address);
+            return;
+        }
+        if self.is_self_id(peer) {
+            return;
+        }
+        // Not the preferred initiator: normally the peer dials us. If no inbound session
+        // arrives within the grace period (asymmetric firewall / NAT), open the reverse
+        // channel ourselves so the peer can push to us over our outbound connection.
+        self.schedule_ws_fallback(peer, address);
+    }
+
+    fn schedule_ws_fallback(&self, peer: &str, address: HostAndPort) {
+        if !self.ws_sessions().is_accepting_sessions() {
+            return;
+        }
+        let previous_abort = {
+            let mut map = crate::pairing::lock(&self.pending_ws_fallbacks);
+            if let Some(existing) = map.get(peer)
+                && existing.address == address
+                && !existing.abort_handle.is_finished()
+            {
+                return;
+            }
+            let token = self.ws_fallback_seq.fetch_add(1, Ordering::Relaxed);
+            let pending = self.pending_ws_fallbacks.clone();
+            let ws_connector = self.ws_connector.clone();
+            let dao = self.sync_runtime_info_dao.clone();
+            let grace = self.ws_fallback_grace;
+            let peer_owned = peer.to_owned();
+            let dial_address = address.clone();
+            let handle = tokio::spawn(async move {
+                let _guard = FallbackEntryGuard {
+                    pending: pending.clone(),
+                    peer: peer_owned.clone(),
+                    token,
+                };
+                tokio::time::sleep(grace).await;
+                let is_still_latest = || {
+                    crate::pairing::lock(&pending)
+                        .get(&peer_owned)
+                        .is_some_and(|entry| entry.token == token)
+                };
+                if !is_still_latest()
+                    || !ws_connector.sessions().is_accepting_sessions()
+                    || ws_connector.sessions().is_connected(&peer_owned)
+                {
+                    return;
+                }
+                let latest_info = tokio::task::spawn_blocking({
+                    let dao = dao.clone();
+                    let peer = peer_owned.clone();
+                    move || dao.get_sync_runtime_info(&peer)
+                })
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .flatten();
+                let Some(latest_info) = latest_info else {
+                    return;
+                };
+                if latest_info.connect_state != sync_state::CONNECTED {
+                    return;
+                }
+                let latest_address = latest_info
+                    .connect_host_address
+                    .as_deref()
+                    .zip(u16::try_from(latest_info.port).ok().filter(|&p| p > 0))
+                    .map(|(host, port)| HostAndPort::new(host, port));
+                if latest_address.as_ref() != Some(&dial_address) {
+                    tracing::debug!(
+                        peer = %peer_owned,
+                        scheduled = %dial_address,
+                        current = ?latest_address,
+                        "WebSocket: skipping stale grace-period dial because peer endpoint changed"
+                    );
+                    return;
+                }
+                if !is_still_latest()
+                    || !ws_connector.sessions().is_accepting_sessions()
+                    || ws_connector.sessions().is_connected(&peer_owned)
+                {
+                    return;
+                }
+                tracing::info!(
+                    "WebSocket: no inbound from {peer_owned} after grace, initiating reverse channel to {dial_address}"
+                );
+                ws_connector.connect_now(&peer_owned, dial_address);
+            });
+            map.insert(
+                peer.to_owned(),
+                PendingWsFallback {
+                    token,
+                    address,
+                    abort_handle: handle.abort_handle(),
+                },
+            )
+            .map(|old| old.abort_handle)
+        };
+        if let Some(previous) = previous_abort {
+            previous.abort();
+        }
     }
 
     /// One heartbeat, as the state it shows: CONNECTED, INCOMPATIBLE, UNMATCHED (the keys
@@ -1078,6 +1364,9 @@ impl SyncResolver {
         host: Option<String>,
         prefix: Option<i16>,
     ) -> Result<i32> {
+        if state != sync_state::CONNECTED {
+            self.cancel_ws_fallback(&info.app_instance_id);
+        }
         self.sync_runtime_info_dao
             .update_connect_info(&SyncRuntimeInfo {
                 connect_host_address: host,
@@ -1086,6 +1375,12 @@ impl SyncResolver {
                 ..info.clone()
             })?;
         Ok(state)
+    }
+}
+
+impl Drop for SyncResolver {
+    fn drop(&mut self) {
+        self.cancel_all_ws_fallbacks();
     }
 }
 
@@ -2370,5 +2665,468 @@ mod tests {
                 .unwrap(),
             sync_state::DISCONNECTED
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_falls_back_to_live_inbound_ws_when_outbound_unreachable_and_preserves_symmetric_discovery()
+     {
+        // Scenario 1: Asymmetric firewall — outbound HTTP port is closed, but initiator opened
+        // an authenticated inbound WebSocket to responder.
+        let responder = Device::new("responder");
+        let initiator = Device::new("initiator");
+        responder.pair(&initiator);
+
+        let responder_ws = WsClientConnector::new(
+            responder.app_info.clone(),
+            responder.secure_store.clone(),
+            Arc::default(),
+        );
+        let initiator_ws = WsClientConnector::new(
+            initiator.app_info.clone(),
+            initiator.secure_store.clone(),
+            Arc::default(),
+        );
+        let responder_server = responder
+            .serve_routes(
+                responder.sync_manager(),
+                crate::net::ws::ws_routing(responder_ws.clone()),
+            )
+            .await;
+
+        initiator_ws.connect_now(
+            responder.id(),
+            HostAndPort::new(LOOPBACK, responder_server.port),
+        );
+        crate::sync::test_support::wait_until(|| responder_ws.sessions().is_connected("initiator"))
+            .await;
+
+        let unreachable_port = closed_port().await;
+        responder.know(
+            &initiator,
+            unreachable_port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::DISCONNECTED,
+            None,
+        );
+        let resolver = responder.resolver_with_websocket(responder_ws.clone());
+        let cb = Callback::new();
+        let info = responder.stored("initiator");
+        assert_eq!(
+            resolver.resolve(&info, &cb.manual()).await.unwrap(),
+            sync_state::CONNECTED
+        );
+        assert_eq!(cb.version_relation(), VersionRelation::EqualTo);
+        let stored = responder.stored("initiator");
+        assert_eq!(stored.connect_state, sync_state::CONNECTED);
+        assert_eq!(stored.connect_host_address, None);
+
+        // Scenario 2: Symmetric cross-subnet/VPN peer with an active inbound WS AND a
+        // reachable outbound HTTP server must still run outbound discovery and persist
+        // connect_host_address.
+        let initiator_server = initiator.serve().await;
+        responder.know(
+            &initiator,
+            initiator_server.port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::DISCONNECTED,
+            None,
+        );
+        let cb_sym = Callback::new();
+        let info_sym = responder.stored("initiator");
+        assert_eq!(
+            resolver.resolve(&info_sym, &cb_sym.manual()).await.unwrap(),
+            sync_state::CONNECTED
+        );
+        assert_eq!(cb_sym.version_relation(), VersionRelation::EqualTo);
+        let stored_sym = responder.stored("initiator");
+        assert_eq!(stored_sym.connect_state, sync_state::CONNECTED);
+        assert_eq!(stored_sym.connect_host_address.as_deref(), Some(LOOPBACK));
+
+        initiator_ws.sessions().stop().await;
+        responder_ws.sessions().stop().await;
+    }
+
+    #[tokio::test]
+    async fn non_preferred_peer_grace_period_dial_replaces_endpoint_and_cancels_on_lifecycle_events()
+     {
+        // On the same desktop platform weight, local_id > peer_id makes local the NON-preferred
+        // WebSocket initiator (`should_initiate_connection == false`).
+        let local = Device::new("z-local");
+        let peer = Device::new("a-peer");
+        local.pair(&peer);
+
+        let peer_ws_1 = WsClientConnector::new(
+            peer.app_info.clone(),
+            peer.secure_store.clone(),
+            Arc::default(),
+        );
+        let peer_server_1 = peer
+            .serve_routes(
+                peer.sync_manager(),
+                crate::net::ws::ws_routing(peer_ws_1.clone()),
+            )
+            .await;
+
+        let local_ws = WsClientConnector::new(
+            local.app_info.clone(),
+            local.secure_store.clone(),
+            Arc::default(),
+        );
+        assert!(!local_ws.should_initiate_connection(peer.id(), crate::platform_utils::platform()));
+
+        // 1. Grace period expires with no inbound WS -> local dials outbound and connects.
+        local.know(
+            &peer,
+            peer_server_1.port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::DISCONNECTED,
+            None,
+        );
+        let resolver = local
+            .resolver_with_websocket(local_ws.clone())
+            .with_ws_fallback_grace(Duration::from_millis(60));
+        let info = local.stored(peer.id());
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::CONNECTED
+        );
+        assert_eq!(
+            resolver.pending_ws_fallback_address(peer.id()),
+            Some(HostAndPort::new(LOOPBACK, peer_server_1.port))
+        );
+        crate::sync::test_support::wait_until(|| {
+            local_ws.sessions().is_connected(peer.id())
+                && peer_ws_1.sessions().is_connected(local.id())
+        })
+        .await;
+        assert_eq!(resolver.pending_ws_fallback_address(peer.id()), None);
+        local_ws.sessions().close_peer(peer.id());
+        crate::sync::test_support::wait_until(|| !local_ws.sessions().is_connected(peer.id()))
+            .await;
+
+        // 2. Endpoint update during grace window replaces the old timer and dials the new port.
+        let peer_ws_2 = WsClientConnector::new(
+            peer.app_info.clone(),
+            peer.secure_store.clone(),
+            Arc::default(),
+        );
+        let peer_server_2 = peer
+            .serve_routes(
+                peer.sync_manager(),
+                crate::net::ws::ws_routing(peer_ws_2.clone()),
+            )
+            .await;
+        let resolver = local
+            .resolver_with_websocket(local_ws.clone())
+            .with_ws_fallback_grace(Duration::from_millis(120));
+        local.know(
+            &peer,
+            peer_server_1.port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        let info1 = local.stored(peer.id());
+        resolver.attempt_websocket_upgrade(&info1, LOOPBACK);
+        assert_eq!(
+            resolver.pending_ws_fallback_address(peer.id()),
+            Some(HostAndPort::new(LOOPBACK, peer_server_1.port))
+        );
+        local.know(
+            &peer,
+            peer_server_2.port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        let info2 = local.stored(peer.id());
+        resolver.attempt_websocket_upgrade(&info2, LOOPBACK);
+        assert_eq!(
+            resolver.pending_ws_fallback_address(peer.id()),
+            Some(HostAndPort::new(LOOPBACK, peer_server_2.port))
+        );
+        crate::sync::test_support::wait_until(|| {
+            peer_ws_2.sessions().is_connected(local.id())
+                && local_ws.sessions().is_connected(peer.id())
+        })
+        .await;
+        assert!(!peer_ws_1.sessions().is_connected(local.id()));
+        local_ws.sessions().close_peer(peer.id());
+        crate::sync::test_support::wait_until(|| !local_ws.sessions().is_connected(peer.id()))
+            .await;
+
+        // 3. Cancellation on MarkExit, NotifyExit, transition to non-CONNECTED, pause(), and
+        //    RemoveDevice immediately aborts the pending timer so it never dials.
+        let resolver = local
+            .resolver_with_websocket(local_ws.clone())
+            .with_ws_fallback_grace(Duration::from_secs(30));
+
+        // 3a. MarkExit
+        local.know(
+            &peer,
+            peer_server_1.port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        resolver.attempt_websocket_upgrade(&local.stored(peer.id()), LOOPBACK);
+        assert!(resolver.pending_ws_fallback_address(peer.id()).is_some());
+        resolver
+            .emit_event(SyncEvent::MarkExit {
+                sync_runtime_info: local.stored(peer.id()),
+                ws_session_id: None,
+            })
+            .await;
+        assert!(resolver.pending_ws_fallback_address(peer.id()).is_none());
+
+        // 3b. NotifyExit
+        local.know(
+            &peer,
+            peer_server_1.port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        resolver.attempt_websocket_upgrade(&local.stored(peer.id()), LOOPBACK);
+        assert!(resolver.pending_ws_fallback_address(peer.id()).is_some());
+        let (_done_tx, _done_rx) = tokio::sync::oneshot::channel::<()>();
+        resolver
+            .emit_event(SyncEvent::NotifyExit {
+                sync_runtime_info: local.stored(peer.id()),
+                completion: _done_tx,
+            })
+            .await;
+        assert!(resolver.pending_ws_fallback_address(peer.id()).is_none());
+
+        // 3c. Transition to non-CONNECTED cancels pending fallback.
+        resolver.attempt_websocket_upgrade(&local.stored(peer.id()), LOOPBACK);
+        assert!(resolver.pending_ws_fallback_address(peer.id()).is_some());
+        resolver
+            .update_connect_state(&local.stored(peer.id()), sync_state::DISCONNECTED)
+            .unwrap();
+        assert!(resolver.pending_ws_fallback_address(peer.id()).is_none());
+
+        // 3d. WsSessionManager::pause() cancels all pending fallbacks immediately.
+        local.know(
+            &peer,
+            peer_server_1.port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        resolver.attempt_websocket_upgrade(&local.stored(peer.id()), LOOPBACK);
+        assert!(resolver.pending_ws_fallback_address(peer.id()).is_some());
+        local_ws.sessions().pause().await;
+        assert!(resolver.pending_ws_fallback_address(peer.id()).is_none());
+        local_ws.sessions().resume();
+
+        // 3e. Inbound session opening cancels pending fallback immediately.
+        let local_ws_server = local
+            .serve_routes(
+                local.sync_manager(),
+                crate::net::ws::ws_routing(local_ws.clone()),
+            )
+            .await;
+        resolver.attempt_websocket_upgrade(&local.stored(peer.id()), LOOPBACK);
+        assert!(resolver.pending_ws_fallback_address(peer.id()).is_some());
+        peer_ws_1.connect_now(local.id(), HostAndPort::new(LOOPBACK, local_ws_server.port));
+        crate::sync::test_support::wait_until(|| local_ws.sessions().is_connected(peer.id())).await;
+        assert!(resolver.pending_ws_fallback_address(peer.id()).is_none());
+        peer_ws_1.sessions().close_peer(local.id());
+        crate::sync::test_support::wait_until(|| !local_ws.sessions().is_connected(peer.id()))
+            .await;
+
+        // 3f. RemoveDevice cancels pending fallback.
+        resolver.attempt_websocket_upgrade(&local.stored(peer.id()), LOOPBACK);
+        assert!(resolver.pending_ws_fallback_address(peer.id()).is_some());
+        resolver
+            .emit_event(SyncEvent::RemoveDevice {
+                sync_runtime_info: local.stored(peer.id()),
+            })
+            .await;
+        assert!(resolver.pending_ws_fallback_address(peer.id()).is_none());
+
+        // 3g. WsSessionManager::stop() cancels all pending fallbacks immediately.
+        local.know(
+            &peer,
+            peer_server_1.port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        resolver.attempt_websocket_upgrade(&local.stored(peer.id()), LOOPBACK);
+        assert!(resolver.pending_ws_fallback_address(peer.id()).is_some());
+        local_ws.sessions().stop().await;
+        assert!(resolver.pending_ws_fallback_address(peer.id()).is_none());
+
+        peer_ws_1.sessions().stop().await;
+        peer_ws_2.sessions().stop().await;
+    }
+
+    #[tokio::test]
+    async fn stale_mark_exit_from_replaced_session_does_not_block_new_session_recovery() {
+        let responder = Device::new("responder");
+        let initiator = Device::new("initiator");
+        responder.pair(&initiator);
+
+        let responder_ws = WsClientConnector::new(
+            responder.app_info.clone(),
+            responder.secure_store.clone(),
+            Arc::default(),
+        );
+        let responder_server = responder
+            .serve_routes(
+                responder.sync_manager(),
+                crate::net::ws::ws_routing(responder_ws.clone()),
+            )
+            .await;
+
+        let init_ws_old = WsClientConnector::new(
+            initiator.app_info.clone(),
+            initiator.secure_store.clone(),
+            Arc::default(),
+        );
+        init_ws_old.connect_now(
+            responder.id(),
+            HostAndPort::new(LOOPBACK, responder_server.port),
+        );
+        crate::sync::test_support::wait_until(|| {
+            responder_ws.sessions().is_connected(initiator.id())
+        })
+        .await;
+        let old_session_id = responder_ws
+            .sessions()
+            .current_session_id(initiator.id())
+            .unwrap();
+
+        // Peer reconnects with a fresh session before the queued MarkExit from `old_session_id`
+        // reaches the resolver.
+        let init_ws_new = WsClientConnector::new(
+            initiator.app_info.clone(),
+            initiator.secure_store.clone(),
+            Arc::default(),
+        );
+        init_ws_new.connect_now(
+            responder.id(),
+            HostAndPort::new(LOOPBACK, responder_server.port),
+        );
+        crate::sync::test_support::wait_until(|| {
+            responder_ws
+                .sessions()
+                .current_session_id(initiator.id())
+                .is_some_and(|id| id != old_session_id)
+        })
+        .await;
+
+        let dead_port = closed_port().await;
+        responder.know(
+            &initiator,
+            dead_port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        let resolver = responder.resolver_with_websocket(responder_ws.clone());
+
+        // Stale MarkExit referencing old_session_id must be ignored and must not disconnect or
+        // mark the new session as exited.
+        resolver
+            .emit_event(SyncEvent::MarkExit {
+                sync_runtime_info: responder.stored(initiator.id()),
+                ws_session_id: Some(old_session_id),
+            })
+            .await;
+        assert_eq!(
+            responder.stored(initiator.id()).connect_state,
+            sync_state::CONNECTED
+        );
+
+        // Even if the peer record is DISCONNECTED with an unreachable HTTP port, the new
+        // session remains eligible for inbound WS reverse-channel recovery.
+        responder.know(
+            &initiator,
+            dead_port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::DISCONNECTED,
+            Some(LOOPBACK),
+        );
+        let cb = Callback::new();
+        assert_eq!(
+            resolver
+                .resolve(&responder.stored(initiator.id()), &cb.manual())
+                .await
+                .unwrap(),
+            sync_state::CONNECTED
+        );
+        assert_eq!(cb.version_relation(), VersionRelation::EqualTo);
+
+        init_ws_old.sessions().stop().await;
+        init_ws_new.sessions().stop().await;
+        responder_ws.sessions().stop().await;
+    }
+
+    #[tokio::test]
+    async fn grace_period_dial_skips_stale_address_when_db_endpoint_changed() {
+        let local = Device::new("z-local");
+        let peer = Device::new("a-peer");
+        local.pair(&peer);
+
+        let peer_ws_old = WsClientConnector::new(
+            peer.app_info.clone(),
+            peer.secure_store.clone(),
+            Arc::default(),
+        );
+        let peer_server_old = peer
+            .serve_routes(
+                peer.sync_manager(),
+                crate::net::ws::ws_routing(peer_ws_old.clone()),
+            )
+            .await;
+        let new_port = closed_port().await;
+
+        let local_ws = WsClientConnector::new(
+            local.app_info.clone(),
+            local.secure_store.clone(),
+            Arc::default(),
+        );
+        let resolver = local
+            .resolver_with_websocket(local_ws.clone())
+            .with_ws_fallback_grace(Duration::from_millis(80));
+
+        local.know(
+            &peer,
+            peer_server_old.port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        resolver.attempt_websocket_upgrade(&local.stored(peer.id()), LOOPBACK);
+        assert_eq!(
+            resolver.pending_ws_fallback_address(peer.id()),
+            Some(HostAndPort::new(LOOPBACK, peer_server_old.port))
+        );
+
+        // Simulate DB endpoint updating to a new port before the resolver re-verifies and
+        // installs a replacement fallback timer.
+        local.know(
+            &peer,
+            new_port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+
+        // Wait past the grace window: the stale timer must observe the DB endpoint mismatch and
+        // skip dialing peer_server_old.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!peer_ws_old.sessions().is_connected(local.id()));
+        assert!(!local_ws.sessions().is_connected(peer.id()));
+        assert_eq!(resolver.pending_ws_fallback_address(peer.id()), None);
+
+        peer_ws_old.sessions().stop().await;
+        local_ws.sessions().stop().await;
     }
 }

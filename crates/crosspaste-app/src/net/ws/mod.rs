@@ -11,6 +11,9 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use delivery::is_ws_payload_too_large;
+#[cfg(test)]
+pub(crate) use delivery::{WS_NO_SYNC_HANDLER_ERROR, WS_PASTE_INGESTION_FAILED_ERROR};
 pub use session_manager::{PeerNotice, SessionChange, WsSessionManager};
 
 use std::collections::VecDeque;
@@ -53,7 +56,7 @@ use frames::{
     ClientSocket, EnvelopeReader, FRAME_LIMIT, KeepAlive, KeepAliveEvent, Socket, read_envelope,
     write_envelope,
 };
-use session_manager::Connection;
+use session_manager::{Connection, SessionActivity, SessionDirection};
 
 const PATH: &str = "/ws/sync";
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -188,6 +191,7 @@ pub(crate) struct VerifiedEndpoint {
 
 struct SessionStart {
     capabilities: SessionCapabilities,
+    direction: SessionDirection,
     replace_existing: bool,
     buffered: Vec<(WsEnvelopeHeader, Vec<u8>)>,
 }
@@ -279,15 +283,30 @@ impl WsClientConnector {
         }
     }
 
-    pub fn connect_after_heartbeat(&self, peer: &str, platform: &Platform, address: HostAndPort) {
+    /// Kotlin `WsConnectionPolicy.shouldInitiate`: determines whether this device is the
+    /// policy-preferred WebSocket initiator for `peer`.
+    pub fn should_initiate_connection(&self, peer: &str, platform: &Platform) -> bool {
         let local = &self.app.app_instance_id;
         if is_same_app_instance_id(local, peer) {
-            return;
+            return false;
         }
         let local_weight = platform_weight(crate::platform_utils::platform());
         let remote_weight = platform_weight(platform);
-        if local_weight > remote_weight || (local_weight == remote_weight && local.as_str() < peer)
-        {
+        local_weight > remote_weight || (local_weight == remote_weight && local.as_str() < peer)
+    }
+
+    /// Initiates an outbound WebSocket connection immediately, bypassing the initiator
+    /// preference check (used by the preferred side and by `SyncResolver`'s grace-period
+    /// reverse-channel fallback).
+    pub fn connect_now(&self, peer: &str, address: HostAndPort) {
+        if is_same_app_instance_id(&self.app.app_instance_id, peer) {
+            return;
+        }
+        self.connect_in_background(peer, address);
+    }
+
+    pub fn connect_after_heartbeat(&self, peer: &str, platform: &Platform, address: HostAndPort) {
+        if self.should_initiate_connection(peer, platform) {
             self.connect_in_background(peer, address);
         }
     }
@@ -386,6 +405,7 @@ impl WsClientConnector {
         tokio::spawn(async move {
             let start = SessionStart {
                 capabilities,
+                direction: SessionDirection::Outbound,
                 replace_existing: false,
                 buffered: received,
             };
@@ -507,8 +527,16 @@ impl WsClientConnector {
                     read_envelope(socket, WS_MAX_PAYLOAD_CHUNK_COUNT).await?
                 {
                     let is_ack = header.kind == message_type::HEARTBEAT_ACK;
-                    self.handle_envelope(socket, &mut auth, peer, &mut pending, header, payload)
-                        .await?;
+                    self.handle_envelope(
+                        socket,
+                        &mut auth,
+                        peer,
+                        connection.id(),
+                        &mut pending,
+                        header,
+                        payload,
+                    )
+                    .await?;
                     if is_ack {
                         return Ok::<_, WsError>(true);
                     }
@@ -524,6 +552,10 @@ impl WsClientConnector {
         }
         let start = SessionStart {
             capabilities,
+            direction: match role {
+                Role::Acceptor => SessionDirection::Inbound,
+                Role::Initiator => SessionDirection::Outbound,
+            },
             replace_existing: true,
             buffered: Vec::new(),
         };
@@ -541,12 +573,21 @@ impl WsClientConnector {
     ) -> Result<()> {
         let mut pending = PendingRequests::default();
         let (outgoing, mut commands) = mpsc::channel(OUTGOING_CAPACITY);
+        let activity = Arc::new(SessionActivity::default());
         // Subscribe before registering so a wake probe triggered after `Opened` (including
         // while buffered handshake messages are being dispatched) is never missed.
         let mut probe_rx = self.sessions.subscribe_probe();
         probe_rx.borrow_and_update();
-        // Discovery must preserve a normal session that connected during its probe.
-        if !connection.register(start.capabilities, outgoing, start.replace_existing) {
+        // Discovery must preserve a normal session that connected during its probe, and
+        // simultaneous opposite-direction handshakes defer to the lexicographically larger ID.
+        if !connection.register(
+            start.capabilities,
+            outgoing,
+            activity.clone(),
+            start.direction,
+            auth.session_id().to_owned(),
+            start.replace_existing,
+        ) {
             return Ok(());
         }
         let mut socket = KeepAlive::new(socket);
@@ -587,9 +628,13 @@ impl WsClientConnector {
 
         for (header, payload) in start.buffered {
             if is_control_or_response(&header.kind) {
-                if let Some(reply) =
-                    self.dispatch_control_or_response(peer, &mut pending, header, payload)
-                {
+                if let Some(reply) = self.dispatch_control_or_response(
+                    peer,
+                    connection.id(),
+                    &mut pending,
+                    header,
+                    payload,
+                ) {
                     send_envelope(&mut socket, auth, reply.0, reply.1, false).await?;
                 }
             } else {
@@ -634,6 +679,7 @@ impl WsClientConnector {
             };
             match event {
                 LoopEvent::KeepAlive(KeepAliveEvent::Tick) => socket.probe().await?,
+                LoopEvent::KeepAlive(KeepAliveEvent::Pong) => activity.record_inbound(),
                 LoopEvent::KeepAlive(KeepAliveEvent::Message(None | Some(Message::Close(_)))) => {
                     return reader.finish();
                 }
@@ -646,9 +692,11 @@ impl WsClientConnector {
                                 "invalid WebSocket message authentication",
                             ));
                         }
+                        activity.record_inbound();
                         if is_control_or_response(&header.kind) {
                             if let Some(response) = self.dispatch_control_or_response(
                                 peer,
+                                connection.id(),
                                 &mut pending,
                                 header,
                                 payload,
@@ -665,16 +713,25 @@ impl WsClientConnector {
                                 payload,
                             )?;
                         }
+                    } else {
+                        // Intermediate frame of an in-progress chunked envelope proves the
+                        // peer is actively streaming data across the socket.
+                        activity.record_inbound();
                     }
                 }
                 LoopEvent::WorkerReply(reply) => {
                     enqueue_response(&mut responses, peer, reply);
                 }
                 LoopEvent::SendNextChunk => {
-                    if let Some(batch) = &mut sending
-                        && batch.send_next(&mut socket).await?
-                    {
-                        pending.sent(sending.take().expect("completed outgoing paste"));
+                    if let Some(batch) = &mut sending {
+                        let is_data = batch.is_data_transfer();
+                        let done = batch.send_next(&mut socket).await?;
+                        if is_data {
+                            activity.record_outbound_transfer();
+                        }
+                        if done {
+                            pending.sent(sending.take().expect("completed outgoing paste"));
+                        }
                     }
                 }
             }
@@ -686,16 +743,20 @@ impl WsClientConnector {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_envelope(
         &self,
         socket: &mut impl Socket,
         auth: &mut WsAuthenticationContext,
         peer: &str,
+        session_id: u64,
         pending: &mut PendingRequests,
         header: WsEnvelopeHeader,
         payload: Vec<u8>,
     ) -> Result<()> {
-        if let Some((header, payload)) = self.dispatch(auth, peer, pending, header, payload).await?
+        if let Some((header, payload)) = self
+            .dispatch(auth, peer, session_id, pending, header, payload)
+            .await?
         {
             send_envelope(socket, auth, header, payload, false).await?;
         }
@@ -706,6 +767,7 @@ impl WsClientConnector {
         &self,
         auth: &mut WsAuthenticationContext,
         peer: &str,
+        session_id: u64,
         pending: &mut PendingRequests,
         header: WsEnvelopeHeader,
         payload: Vec<u8>,
@@ -714,7 +776,7 @@ impl WsClientConnector {
             return Err(WsError::Policy("invalid WebSocket message authentication"));
         }
         Ok(self
-            .dispatch_verified(auth, peer, pending, header, payload)
+            .dispatch_verified(auth, peer, session_id, pending, header, payload)
             .await)
     }
 
@@ -722,12 +784,13 @@ impl WsClientConnector {
         &self,
         auth: &WsAuthenticationContext,
         peer: &str,
+        session_id: u64,
         pending: &mut PendingRequests,
         header: WsEnvelopeHeader,
         payload: Vec<u8>,
     ) -> Option<(WsEnvelopeHeader, Vec<u8>)> {
         if is_control_or_response(&header.kind) {
-            self.dispatch_control_or_response(peer, pending, header, payload)
+            self.dispatch_control_or_response(peer, session_id, pending, header, payload)
         } else {
             self.handle_business_message(&auth.shared_processor(), peer, header, payload)
                 .await
@@ -737,6 +800,7 @@ impl WsClientConnector {
     fn dispatch_control_or_response(
         &self,
         peer: &str,
+        session_id: u64,
         pending: &mut PendingRequests,
         header: WsEnvelopeHeader,
         payload: Vec<u8>,
@@ -747,16 +811,19 @@ impl WsClientConnector {
                 ack.request_id = header.request_id;
                 return Some((ack, Vec::new()));
             }
-            message_type::HEARTBEAT_ACK => {}
             message_type::NOTIFY_EXIT => {
-                tracing::info!(peer, "WS notify exit");
-                self.sessions.notice(PeerNotice::Exit(peer.to_owned()));
+                tracing::info!(peer, session_id, "WS notify exit");
+                self.sessions.notice(PeerNotice::Exit {
+                    peer: peer.to_owned(),
+                    session_id,
+                });
             }
             message_type::NOTIFY_REMOVE => {
                 tracing::info!(peer, "WS notify remove");
                 self.sessions.notice(PeerNotice::Remove(peer.to_owned()));
             }
-            message_type::PASTE_PUSH_ACK
+            message_type::HEARTBEAT_ACK
+            | message_type::PASTE_PUSH_ACK
             | message_type::FILE_PULL_RESPONSE
             | message_type::ERROR => pending.complete(header, payload),
             _ => {}

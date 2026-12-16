@@ -43,8 +43,13 @@ pub enum SyncEvent {
         sync_runtime_info: SyncRuntimeInfo,
         completion: oneshot::Sender<()>,
     },
-    /// The peer said it is going offline.
-    MarkExit { sync_runtime_info: SyncRuntimeInfo },
+    /// The peer said it is going offline. When triggered by a WebSocket `notify_exit` (or an
+    /// HTTP exit while a WebSocket was active), `ws_session_id` records the local WS session ID
+    /// observed when the notice arrived so a queued notice from a replaced session is ignored.
+    MarkExit {
+        sync_runtime_info: SyncRuntimeInfo,
+        ws_session_id: Option<u64>,
+    },
     /// Ask active mDNS discovery to re-query a specific peer's service records.
     RefreshSyncInfo {
         app_instance_id: String,
@@ -97,7 +102,9 @@ impl SyncEvent {
             | Self::NotifyExit {
                 sync_runtime_info, ..
             }
-            | Self::MarkExit { sync_runtime_info }
+            | Self::MarkExit {
+                sync_runtime_info, ..
+            }
             | Self::RemoveDevice { sync_runtime_info } => Some(sync_runtime_info),
             Self::RefreshSyncInfo { .. } => None,
         }

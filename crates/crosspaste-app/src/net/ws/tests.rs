@@ -320,6 +320,7 @@ async fn probe_all_sends_immediate_ping_and_closes_silent_session() {
                 &mut auth,
                 SessionStart {
                     capabilities: SessionCapabilities::default(),
+                    direction: SessionDirection::Outbound,
                     replace_existing: true,
                     buffered: Vec::new(),
                 },
@@ -434,6 +435,7 @@ async fn probe_all_during_buffered_startup_reply_is_not_lost() {
                 &mut auth,
                 SessionStart {
                     capabilities: SessionCapabilities::default(),
+                    direction: SessionDirection::Outbound,
                     replace_existing: true,
                     buffered: vec![(WsEnvelopeHeader::new(message_type::HEARTBEAT), Vec::new())],
                 },
@@ -1531,8 +1533,15 @@ async fn lifecycle_notices_reach_the_peer_over_its_session() {
     wait_until(|| client.sessions.is_connected("server") && server.sessions.is_connected("client"))
         .await;
 
+    let server_session_id = server.sessions.current_session_id("client").unwrap();
     for (kind, expected) in [
-        (message_type::NOTIFY_EXIT, PeerNotice::Exit("client".into())),
+        (
+            message_type::NOTIFY_EXIT,
+            PeerNotice::Exit {
+                peer: "client".into(),
+                session_id: server_session_id,
+            },
+        ),
         (
             message_type::NOTIFY_REMOVE,
             PeerNotice::Remove("client".into()),
@@ -1561,14 +1570,23 @@ async fn lifecycle_notices_beyond_the_queue_bound_are_dropped() {
     let sessions = WsSessionManager::default();
     let mut notices = sessions.take_notices().unwrap();
     for i in 0..65 {
-        sessions.notice(PeerNotice::Exit(format!("peer-{i}")));
+        sessions.notice(PeerNotice::Exit {
+            peer: format!("peer-{i}"),
+            session_id: i as u64,
+        });
     }
     let mut received = Vec::new();
     while let Ok(notice) = notices.try_recv() {
         received.push(notice);
     }
     assert_eq!(received.len(), 64);
-    assert_eq!(received[63], PeerNotice::Exit("peer-63".into()));
+    assert_eq!(
+        received[63],
+        PeerNotice::Exit {
+            peer: "peer-63".into(),
+            session_id: 63,
+        }
+    );
     // Draining makes room again.
     sessions.notice(PeerNotice::Remove("peer".into()));
     assert_eq!(notices.try_recv(), Ok(PeerNotice::Remove("peer".into())));
@@ -1862,4 +1880,272 @@ async fn inbound_business_queue_overflow_closes_session_with_try_again_later() {
     expect_close(&mut socket, CLOSE_CODE_TRY_AGAIN_LATER).await;
     wait_until(|| !server.sessions.is_connected("client")).await;
     server.sessions.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn simultaneous_opposite_direction_collision_tie_breaks_deterministically() {
+    use super::session_manager::SIMULTANEOUS_HANDSHAKE_WINDOW;
+
+    // 1. Existing Inbound ("session-zzz") vs incoming Outbound ("session-aaa") within window:
+    //    existing has the lexicographically larger session_id, so incoming is rejected.
+    let sessions = Arc::new(WsSessionManager::default());
+    let (inbound, mut inbound_stopped) = sessions.reserve("peer".into(), false).unwrap();
+    let (inbound_tx, _inbound_rx) = mpsc::channel(OUTGOING_CAPACITY);
+    assert!(inbound.register(
+        SessionCapabilities::default(),
+        inbound_tx,
+        Arc::new(SessionActivity::default()),
+        SessionDirection::Inbound,
+        "session-zzz".into(),
+        true,
+    ));
+
+    let (outbound, _outbound_stopped) = sessions.reserve("peer".into(), false).unwrap();
+    let (outbound_tx, _outbound_rx) = mpsc::channel(OUTGOING_CAPACITY);
+    assert!(!outbound.register(
+        SessionCapabilities::default(),
+        outbound_tx,
+        Arc::new(SessionActivity::default()),
+        SessionDirection::Outbound,
+        "session-aaa".into(),
+        true,
+    ));
+    drop(outbound);
+    assert_eq!(
+        sessions.current_handshake_session_id("peer").as_deref(),
+        Some("session-zzz")
+    );
+    assert!(inbound_stopped.try_recv().is_err());
+
+    // 2. Opposite registration order: existing Outbound ("session-aaa") vs incoming Inbound
+    //    ("session-zzz") within window: incoming wins and closes the older session.
+    let sessions_rev = Arc::new(WsSessionManager::default());
+    let (outbound_first, mut outbound_first_stopped) =
+        sessions_rev.reserve("peer".into(), true).unwrap();
+    let (tx1, _rx1) = mpsc::channel(OUTGOING_CAPACITY);
+    assert!(outbound_first.register(
+        SessionCapabilities::default(),
+        tx1,
+        Arc::new(SessionActivity::default()),
+        SessionDirection::Outbound,
+        "session-aaa".into(),
+        true,
+    ));
+
+    let (inbound_second, mut inbound_second_stopped) =
+        sessions_rev.reserve("peer".into(), false).unwrap();
+    let (tx2, _rx2) = mpsc::channel(OUTGOING_CAPACITY);
+    assert!(inbound_second.register(
+        SessionCapabilities::default(),
+        tx2,
+        Arc::new(SessionActivity::default()),
+        SessionDirection::Inbound,
+        "session-zzz".into(),
+        true,
+    ));
+    assert!(outbound_first_stopped.try_recv().is_ok());
+    drop(outbound_first);
+    assert_eq!(
+        sessions_rev.current_handshake_session_id("peer").as_deref(),
+        Some("session-zzz")
+    );
+    assert!(inbound_second_stopped.try_recv().is_err());
+
+    // 3. Same-direction reconnect always replaces unconditionally even with a smaller ID.
+    let (inbound_reconn, _reconn_stopped) = sessions_rev.reserve("peer".into(), false).unwrap();
+    let (tx3, _rx3) = mpsc::channel(OUTGOING_CAPACITY);
+    assert!(inbound_reconn.register(
+        SessionCapabilities::default(),
+        tx3,
+        Arc::new(SessionActivity::default()),
+        SessionDirection::Inbound,
+        "session-000".into(),
+        true,
+    ));
+    assert!(inbound_second_stopped.try_recv().is_ok());
+    drop(inbound_second);
+    assert_eq!(
+        sessions_rev.current_handshake_session_id("peer").as_deref(),
+        Some("session-000")
+    );
+
+    // 4. Opposite-direction reconnect AFTER the 15s collision window replaces unconditionally.
+    tokio::time::advance(SIMULTANEOUS_HANDSHAKE_WINDOW + Duration::from_secs(1)).await;
+    let (post_window_out, _pw_stopped) = sessions.reserve("peer".into(), false).unwrap();
+    let (tx4, _rx4) = mpsc::channel(OUTGOING_CAPACITY);
+    assert!(post_window_out.register(
+        SessionCapabilities::default(),
+        tx4,
+        Arc::new(SessionActivity::default()),
+        SessionDirection::Outbound,
+        "session-aaa".into(),
+        true,
+    ));
+    assert!(inbound_stopped.try_recv().is_ok());
+    drop(inbound);
+    assert_eq!(
+        sessions.current_handshake_session_id("peer").as_deref(),
+        Some("session-aaa")
+    );
+    drop(post_window_out);
+    drop(inbound_reconn);
+}
+
+#[tokio::test]
+async fn is_session_alive_probes_heartbeat_ack_and_closes_unresponsive_session() {
+    let client = Device::new("client");
+    let server = Device::new("server");
+    client.pair(&server);
+    let server_ws = connector(&server);
+    let client_ws = connector(&client);
+    let listening = serve(ws_routing(server_ws.clone())).await;
+
+    // 1. Live peer responds to correlated HEARTBEAT with HEARTBEAT_ACK.
+    client_ws.connect_now(server.id(), HostAndPort::new(LOOPBACK, listening.port));
+    wait_until(|| {
+        server_ws.sessions.is_connected(client.id()) && client_ws.sessions.is_connected(server.id())
+    })
+    .await;
+    assert!(
+        server_ws
+            .sessions
+            .is_session_alive_with_timeout(client.id(), Duration::from_secs(2))
+            .await
+    );
+    assert!(server_ws.sessions.is_connected(client.id()));
+    client_ws.sessions.stop().await;
+    wait_until(|| !server_ws.sessions.is_connected(client.id())).await;
+
+    // 2. Unresponsive socket that ignores HEARTBEAT fails probe and is closed.
+    let mut silent = dial(
+        listening.port,
+        "appInstanceId=client&targetAppInstanceId=server&authVersion=1",
+    )
+    .await;
+    let mut auth = authenticate(&mut silent, &connector(&client), server.id()).await;
+    heartbeat_round_trip(&mut silent, &mut auth).await;
+    assert!(server_ws.sessions.is_connected(client.id()));
+
+    assert!(
+        !server_ws
+            .sessions
+            .is_session_alive_with_timeout(client.id(), Duration::from_millis(120))
+            .await
+    );
+    wait_until(|| !server_ws.sessions.is_connected(client.id())).await;
+    server_ws.sessions.stop().await;
+}
+
+#[tokio::test]
+async fn is_session_alive_keeps_busy_session_streaming_chunks_when_heartbeat_ack_is_delayed() {
+    let client = Device::new("client");
+    let server = Device::new("server");
+    client.pair(&server);
+    let server_ws = connector(&server);
+    let listening = serve(ws_routing(server_ws.clone())).await;
+
+    let mut peer_socket = dial(
+        listening.port,
+        "appInstanceId=client&targetAppInstanceId=server&authVersion=1",
+    )
+    .await;
+    let mut auth = authenticate(&mut peer_socket, &connector(&client), server.id()).await;
+    heartbeat_round_trip(&mut peer_socket, &mut auth).await;
+    assert!(server_ws.sessions.is_connected(client.id()));
+
+    // Start streaming a 3-chunk envelope without answering the probe's HEARTBEAT_ACK within
+    // the 150ms probe window: active inbound chunk traffic proves the link is busy, not dead.
+    let probe_sessions = server_ws.sessions.clone();
+    let probe = tokio::spawn(async move {
+        probe_sessions
+            .is_session_alive_with_timeout("client", Duration::from_millis(150))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let mut chunked_hdr = WsEnvelopeHeader::new(message_type::PASTE_PUSH);
+    chunked_hdr.has_payload = true;
+    chunked_hdr.payload_chunk_count = 3;
+    let full_payload = b"chunk-1-chunk-2-chunk-3";
+    assert!(auth.sign(&mut chunked_hdr, full_payload));
+    peer_socket
+        .send(Message::Text(
+            serde_json::to_string(&chunked_hdr).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    peer_socket
+        .send(Message::Binary(Bytes::from_static(b"chunk-1-")))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    peer_socket
+        .send(Message::Binary(Bytes::from_static(b"chunk-2-")))
+        .await
+        .unwrap();
+
+    assert!(probe.await.unwrap());
+    assert!(server_ws.sessions.is_connected(client.id()));
+
+    // Once the peer stops streaming and stays completely silent, the next probe closes it.
+    assert!(
+        !server_ws
+            .sessions
+            .is_session_alive_with_timeout(client.id(), Duration::from_millis(120))
+            .await
+    );
+    wait_until(|| !server_ws.sessions.is_connected(client.id())).await;
+    server_ws.sessions.stop().await;
+}
+
+#[tokio::test]
+async fn pending_requests_maps_temporary_ws_paste_errors_as_retriable_and_policy_rejections_terminal()
+ {
+    use crate::net::client_api::ClientApiError;
+    use crate::net::ws::frames::PayloadMode;
+
+    let complete_paste_error = |detail: &str| {
+        let pending = PendingRequests::default();
+        let (tx, rx) = oneshot::channel();
+        let auth = WsAuthenticationContext::new("sess".into(), "local".into(), "peer".into(), {
+            let a = Device::new("local");
+            let b = Device::new("peer");
+            a.pair(&b);
+            a.secure_store.get_message_processor("peer").unwrap()
+        });
+        let mut req_header = WsEnvelopeHeader::new(message_type::PASTE_PUSH);
+        req_header.request_id = Some("req-1".into());
+        let outgoing = delivery::OutgoingPaste {
+            header: req_header,
+            payload: b"{}".to_vec(),
+            mode: PayloadMode::SingleFrame,
+            reply: message_type::PASTE_PUSH_ACK,
+            response: tx,
+        };
+        (pending, auth, outgoing, rx, detail.to_owned())
+    };
+
+    for (detail, expected_code) in [
+        (WS_PASTE_INGESTION_FAILED_ERROR, Code::SYNC_PASTE_ERROR),
+        (WS_NO_SYNC_HANDLER_ERROR, Code::SYNC_PASTE_ERROR),
+        (Code::SYNC_PASTE_ERROR.name(), Code::SYNC_PASTE_ERROR),
+        (
+            "Paste rejected by policy",
+            Code::SYNC_PASTE_REJECTED_BY_PEER,
+        ),
+        (
+            Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER.name(),
+            Code::SYNC_PASTE_REJECTED_BY_PEER,
+        ),
+    ] {
+        let (mut pending, mut auth, outgoing, rx, detail) = complete_paste_error(detail);
+        let _prepared = pending.prepare(&mut auth, outgoing).await.unwrap().unwrap();
+        let mut err_header = WsEnvelopeHeader::new(message_type::ERROR);
+        err_header.request_id = Some("req-1".into());
+        pending.complete(err_header, detail.into_bytes());
+        let err = rx.await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, ClientApiError::Failure(ref f) if f.error_code == expected_code.code()),
+            "expected {expected_code:?} for WS error detail, got {err:?}"
+        );
+    }
 }

@@ -166,6 +166,20 @@ impl Device {
         )
     }
 
+    pub fn resolver_with_websocket(
+        &self,
+        connector: crate::net::ws::WsClientConnector,
+    ) -> SyncResolver {
+        super::sync_resolver::test_support::sync_resolver_with_websocket(
+            self.id(),
+            self.dao.clone(),
+            self.secure_store.clone(),
+            self.network_interface_service.clone(),
+            self.sync_info_factory.clone(),
+            connector,
+        )
+    }
+
     /// Serves this device's sync routes on the loopback address; returns the port.
     pub async fn serve(&self) -> Served {
         self.serve_routes(self.sync_manager(), Router::new()).await

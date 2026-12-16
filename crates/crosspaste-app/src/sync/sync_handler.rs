@@ -285,9 +285,10 @@ impl SyncHandler {
         let _ = completed.await;
     }
 
-    pub fn mark_exit(&self) {
+    pub fn mark_exit(&self, ws_session_id: Option<u64>) {
         self.emitter.emit(SyncEvent::MarkExit {
             sync_runtime_info: self.current_sync_runtime_info(),
+            ws_session_id,
         });
     }
 

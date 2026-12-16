@@ -1211,7 +1211,10 @@ mod tests {
         let notice = tokio::time::timeout(std::time::Duration::from_secs(5), notices.recv())
             .await
             .unwrap();
-        assert_eq!(notice, Some(PeerNotice::Exit("module-test".into())));
+        assert!(matches!(
+            notice,
+            Some(PeerNotice::Exit { ref peer, .. }) if peer == "module-test"
+        ));
         peer_ws.sessions().stop().await;
     }
 

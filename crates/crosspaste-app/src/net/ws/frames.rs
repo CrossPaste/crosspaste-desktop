@@ -108,6 +108,7 @@ impl<'a, S: Socket> KeepAlive<'a, S> {
 
 pub(super) enum KeepAliveEvent {
     Tick,
+    Pong,
     Message(Option<Message>),
 }
 
@@ -124,6 +125,7 @@ impl<S: Socket> KeepAlive<'_, S> {
                 if self.ping.as_ref() == Some(&pong) {
                     self.ping = None;
                     self.deadline = Instant::now() + PING_INTERVAL;
+                    return Ok(KeepAliveEvent::Pong);
                 }
             } else {
                 return Ok(KeepAliveEvent::Message(message));
@@ -156,10 +158,11 @@ impl<S: Socket> KeepAlive<'_, S> {
 impl<S: Socket> Socket for KeepAlive<'_, S> {
     async fn receive(&mut self) -> Result<Option<Message>> {
         loop {
-            if let KeepAliveEvent::Message(message) = self.next().await? {
-                return Ok(message);
+            match self.next().await? {
+                KeepAliveEvent::Message(message) => return Ok(message),
+                KeepAliveEvent::Tick => self.probe().await?,
+                KeepAliveEvent::Pong => {}
             }
-            self.probe().await?;
         }
     }
 

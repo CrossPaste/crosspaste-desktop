@@ -1,6 +1,6 @@
 //! Local and relayed clipboard delivery over the same HTTP and WebSocket routes used by Kotlin.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -19,7 +19,7 @@ use crate::net::HostAndPort;
 use crate::net::client_api::{ClientApiError, ClientApiResult, request_unit};
 use crate::net::paste_client::{PasteClient, Target};
 use crate::net::sync_api::VersionRelation;
-use crate::net::ws::WsSessionManager;
+use crate::net::ws::{WsSessionManager, is_ws_payload_too_large};
 use crate::pairing::lock;
 use crate::striped_mutex::StripedMutex;
 
@@ -47,6 +47,13 @@ pub struct PasteSyncService {
     enable_relay: bool,
     max_non_file_bytes: i64,
     retry_base_delay: Duration,
+    http_send_timeout: Duration,
+    /// Remembers the last HTTP endpoint + WS session ID that failed over to an active WebSocket
+    /// reverse channel, so subsequent pastes to a packet-dropping firewall endpoint reuse the
+    /// live WebSocket immediately instead of blocking for `http_send_timeout` on every copy.
+    /// Automatically invalidated whenever `(host, port)` changes, HTTP succeeds, the WS session
+    /// drops/changes, or a paste exceeds the WS payload limit.
+    reverse_channel_endpoints: Mutex<HashMap<String, (HostAndPort, u64)>>,
     sync_jobs: mpsc::UnboundedSender<SyncJob>,
     receive_locks: Arc<StripedMutex>,
     recent: Arc<Mutex<RecentReceipts>>,
@@ -135,6 +142,8 @@ impl PasteSyncService {
                 enable_relay: config.enable_clipboard_relay,
                 max_non_file_bytes: non_file_limit_bytes(config.max_non_file_paste_size),
                 retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
+                http_send_timeout: HTTP_SEND_TIMEOUT,
+                reverse_channel_endpoints: Mutex::default(),
                 sync_jobs,
                 receive_locks: Arc::default(),
                 recent: Arc::default(),
@@ -154,6 +163,19 @@ impl PasteSyncService {
     pub(crate) fn with_retry_base_delay(mut self, delay: Duration) -> Self {
         self.retry_base_delay = delay;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_http_send_timeout(mut self, timeout: Duration) -> Self {
+        self.http_send_timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_reverse_channel_endpoint(&self, peer: &str) -> Option<HostAndPort> {
+        lock(&self.reverse_channel_endpoints)
+            .get(peer)
+            .map(|(address, _)| address.clone())
     }
 
     pub fn with_pasteboard(
@@ -639,31 +661,9 @@ impl PasteSyncService {
             return Ok(());
         }
         if !is_extension && let Some(address) = http_address(peer) {
-            let mut headers = HeaderMap::new();
-            if let Ok(value) = HeaderValue::from_str(&seen.join(",")) {
-                headers.insert(RELAY_SEEN_HEADER, value);
-            }
-            let response = self
-                .client
-                .post_json(
-                    paste,
-                    Some(Target {
-                        app_instance_id: id,
-                        secure: self.live_encrypt(),
-                    }),
-                    &address.url("sync/paste"),
-                    HTTP_SEND_TIMEOUT,
-                    headers,
-                    Some(16 * 1024),
-                )
+            return self
+                .send_to_host_with_ws_fallback(paste, id, address, seen)
                 .await;
-            if response
-                .as_ref()
-                .is_ok_and(|response| response.status == reqwest::StatusCode::UNPROCESSABLE_ENTITY)
-            {
-                return Ok(()); // Kotlin treats a peer's receive policy refusal as settled.
-            }
-            return request_unit(response);
         }
         let seen = if is_extension {
             Vec::new()
@@ -673,6 +673,129 @@ impl PasteSyncService {
         self.sessions
             .send_paste(id, paste, seen, self.live_encrypt(), is_extension)
             .await
+    }
+
+    async fn send_to_host_with_ws_fallback(
+        &self,
+        paste: &PasteData,
+        id: &str,
+        address: HostAndPort,
+        seen: &[String],
+    ) -> ClientApiResult<()> {
+        let mut skip_ws_fallback = false;
+        if self.has_valid_reverse_channel_cache(id, &address) {
+            match self
+                .sessions
+                .send_paste(id, paste, seen.to_vec(), self.live_encrypt(), false)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) if is_ws_payload_too_large(&error) => {
+                    tracing::debug!(
+                        peer = id,
+                        %address,
+                        "Paste exceeds WebSocket payload limit on cached reverse channel; falling back to HTTP"
+                    );
+                    self.clear_reverse_channel_endpoint(id);
+                    skip_ws_fallback = true;
+                }
+                Err(error) if is_ws_transport_unavailable(&error) => {
+                    tracing::debug!(
+                        peer = id,
+                        %address,
+                        ?error,
+                        "Cached WebSocket reverse channel unavailable; falling back to HTTP"
+                    );
+                    self.clear_reverse_channel_endpoint(id);
+                }
+                Err(error) => {
+                    // Explicit peer reply (retriable temporary error or terminal rejection):
+                    // surface it directly instead of stalling on a known-unreachable HTTP host.
+                    return Err(error);
+                }
+            }
+        }
+
+        let mut headers = HeaderMap::new();
+        if let Ok(value) = HeaderValue::from_str(&seen.join(",")) {
+            headers.insert(RELAY_SEEN_HEADER, value);
+        }
+        let response = self
+            .client
+            .post_json(
+                paste,
+                Some(Target {
+                    app_instance_id: id,
+                    secure: self.live_encrypt(),
+                }),
+                &address.url("sync/paste"),
+                self.http_send_timeout,
+                headers,
+                Some(16 * 1024),
+            )
+            .await;
+        if response
+            .as_ref()
+            .is_ok_and(|response| response.status == reqwest::StatusCode::UNPROCESSABLE_ENTITY)
+        {
+            self.clear_reverse_channel_endpoint(id);
+            return Ok(()); // Kotlin treats a peer's receive policy refusal as settled.
+        }
+        let http_result = request_unit(response);
+        if http_result.is_ok() {
+            self.clear_reverse_channel_endpoint(id);
+            return Ok(());
+        }
+        let http_error = http_result.unwrap_err();
+        if skip_ws_fallback || !should_fallback_to_websocket(&http_error) {
+            return Err(http_error);
+        }
+        let Some(session_id) = self.sessions.current_session_id(id) else {
+            return Err(http_error);
+        };
+        tracing::info!(
+            peer = id,
+            %address,
+            ?http_error,
+            "HTTP send failed, falling back to WebSocket reverse channel"
+        );
+        match self
+            .sessions
+            .send_paste(id, paste, seen.to_vec(), self.live_encrypt(), false)
+            .await
+        {
+            Ok(()) => {
+                self.record_reverse_channel_endpoint(id, address, session_id);
+                Ok(())
+            }
+            Err(ws_error) if is_ws_transport_unavailable(&ws_error) => Err(http_error),
+            Err(ws_error) => Err(ws_error),
+        }
+    }
+
+    fn has_valid_reverse_channel_cache(&self, peer: &str, address: &HostAndPort) -> bool {
+        let current_session = self.sessions.current_session_id(peer);
+        let mut cache = lock(&self.reverse_channel_endpoints);
+        let matches = cache
+            .get(peer)
+            .is_some_and(|(cached_address, cached_session)| {
+                cached_address == address && current_session == Some(*cached_session)
+            });
+        if !matches {
+            cache.remove(peer);
+        }
+        matches
+    }
+
+    fn record_reverse_channel_endpoint(&self, peer: &str, address: HostAndPort, session_id: u64) {
+        let current_session = self.sessions.current_session_id(peer);
+        if current_session == Some(session_id) {
+            lock(&self.reverse_channel_endpoints).insert(peer.to_owned(), (address, session_id));
+        }
+    }
+
+    fn clear_reverse_channel_endpoint(&self, peer: &str) {
+        lock(&self.reverse_channel_endpoints).remove(peer);
     }
 }
 
@@ -737,6 +860,33 @@ fn is_eligible_local_target(
         return false;
     }
     true
+}
+
+/// Whether a failed HTTP paste send should fall back to an active WebSocket reverse channel.
+/// Transport failures and stale-IP identity/key mismatches fall back; explicit receive/send
+/// policy refusals do not.
+fn should_fallback_to_websocket(http_error: &ClientApiError) -> bool {
+    match http_error {
+        ClientApiError::ConnectionRefused
+        | ClientApiError::RequestTimeout
+        | ClientApiError::DecryptFail
+        | ClientApiError::UnknownError => true,
+        ClientApiError::EncryptFail => false,
+        ClientApiError::Failure(fail) => {
+            fail.error_code != Code::SYNC_NOT_ALLOW_RECEIVE_BY_APP.code()
+                && fail.error_code != Code::SYNC_NOT_ALLOW_SEND_BY_APP.code()
+                && fail.error_code != Code::SYNC_PASTE_REJECTED_BY_PEER.code()
+                && fail.error_code != Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER.code()
+                && fail.error_code != Code::SYNC_NOT_ALLOW_SEND_BY_USER.code()
+        }
+    }
+}
+
+fn is_ws_transport_unavailable(error: &ClientApiError) -> bool {
+    matches!(
+        error,
+        ClientApiError::ConnectionRefused | ClientApiError::RequestTimeout
+    )
 }
 
 /// Kotlin `SyncPasteTaskExecutor.isNonRetriable`: permanent policy, auth, or peer-identity
@@ -1319,5 +1469,701 @@ mod tests {
         let _ = worker.await;
         manager.stop();
         peer_manager.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn http_to_ws_fallback_caches_endpoint_invalidates_and_skips_policy_refusals() {
+        use std::sync::atomic::AtomicUsize;
+
+        use axum::Router;
+        use axum::body::to_bytes;
+        use axum::extract::Request;
+        use axum::routing::post;
+        use crosspaste_core::net::ws::{WsEnvelopeHeader, message_type};
+
+        use crate::net::response::{fail_response, success_response};
+        use crate::net::ws::{WsClientConnector, ws_routing};
+        use crate::sync::test_support::{LOOPBACK, closed_port, serve, wait_until};
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let responder = Device::new("responder");
+        let initiator = Device::new("initiator");
+        responder.pair(&initiator);
+
+        let responder_dao = Arc::new(SqlPasteDao::new(
+            responder.app_info.clone(),
+            responder.database.clone(),
+            storage.clone(),
+        ));
+        let responder_ws = WsClientConnector::new(
+            responder.app_info.clone(),
+            responder.secure_store.clone(),
+            Arc::default(),
+        );
+        let responder_client = Arc::new(PasteClient::new(
+            responder.id().into(),
+            responder.secure_store.clone(),
+        ));
+        let cfg = AppConfig {
+            enable_encrypt_sync: false,
+            ..AppConfig::default()
+        };
+        let (responder_sync, _queue) = PasteSyncService::new(
+            responder.id().into(),
+            responder_dao.clone(),
+            responder.dao.clone(),
+            responder_client,
+            responder_ws.sessions().clone(),
+            &cfg,
+        );
+        let responder_sync =
+            Arc::new(responder_sync.with_http_send_timeout(Duration::from_millis(250)));
+
+        // Start initiator's real PasteSyncService + WS client connected inbound to responder.
+        let init_dir = tempfile::tempdir().unwrap();
+        let init_storage = Arc::new(UserDataPathProvider::new(init_dir.path().to_path_buf()));
+        let initiator_dao = Arc::new(SqlPasteDao::new(
+            initiator.app_info.clone(),
+            initiator.database.clone(),
+            init_storage,
+        ));
+        let initiator_ws_sessions = Arc::new(WsSessionManager::default());
+        let (initiator_sync, _init_queue) = PasteSyncService::new(
+            initiator.id().into(),
+            initiator_dao.clone(),
+            initiator.dao.clone(),
+            Arc::new(PasteClient::new(
+                initiator.id().into(),
+                initiator.secure_store.clone(),
+            )),
+            initiator_ws_sessions.clone(),
+            &cfg,
+        );
+        let initiator_ws = WsClientConnector::new(
+            initiator.app_info.clone(),
+            initiator.secure_store.clone(),
+            initiator_ws_sessions.clone(),
+        )
+        .with_paste_sync(Arc::new(initiator_sync));
+        initiator.know(&responder, 0, Vec::new(), sync_state::CONNECTED, None);
+
+        let responder_ws_server = serve(ws_routing(responder_ws.clone())).await;
+        initiator_ws.connect_now(
+            responder.id(),
+            HostAndPort::new(LOOPBACK, responder_ws_server.port),
+        );
+        wait_until(|| {
+            responder_ws.sessions().is_connected(initiator.id())
+                && initiator_ws.sessions().is_connected(responder.id())
+        })
+        .await;
+
+        let create_local = |text: &str| {
+            let item = PasteItem::Text(create::text(
+                vec!["Unicode String".into()],
+                text.into(),
+                None,
+            ));
+            let paste = PasteData {
+                app_instance_id: responder.id().into(),
+                paste_type: PasteType::TEXT.code,
+                size: item.size(),
+                hash: item.hash().into(),
+                paste_appear_item: Some(item),
+                paste_state: paste_state::LOADED,
+                remote: false,
+                ..PasteData::default()
+            };
+            responder_dao.create_paste_data(&paste, None).unwrap()
+        };
+
+        // 1. HTTP fails with ConnectionRefused -> falls back to WS and caches endpoint.
+        let dead_port = closed_port().await;
+        responder.know(
+            &initiator,
+            dead_port,
+            Vec::new(),
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        let id1 = create_local("via-reverse-ws-1");
+        responder_sync
+            .send_local(id1, initiator.id())
+            .await
+            .unwrap();
+        assert_eq!(
+            responder_sync.cached_reverse_channel_endpoint(initiator.id()),
+            Some(HostAndPort::new(LOOPBACK, dead_port))
+        );
+        assert_eq!(initiator_dao.get_paste_data_list(10).unwrap().len(), 1);
+
+        // 2. HTTP black-hole / timeout server: first call fails over to WS and caches it;
+        //    second call hits cache immediately without touching HTTP again.
+        let blackhole_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = blackhole_hits.clone();
+        let blackhole_server = serve(Router::new().route(
+            "/sync/paste",
+            post(move || {
+                let hits = hits_clone.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    success_response()
+                }
+            }),
+        ))
+        .await;
+        responder.know(
+            &initiator,
+            blackhole_server.port,
+            Vec::new(),
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        let id2 = create_local("via-reverse-ws-2");
+        responder_sync
+            .send_local(id2, initiator.id())
+            .await
+            .unwrap();
+        assert_eq!(blackhole_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            responder_sync.cached_reverse_channel_endpoint(initiator.id()),
+            Some(HostAndPort::new(LOOPBACK, blackhole_server.port))
+        );
+
+        let id3 = create_local("via-cached-ws-3");
+        let start = tokio::time::Instant::now();
+        responder_sync
+            .send_local(id3, initiator.id())
+            .await
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert_eq!(blackhole_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(initiator_dao.get_paste_data_list(10).unwrap().len(), 3);
+
+        // 3. Endpoint changes to a working HTTP server -> bypasses stale cache, succeeds over
+        //    HTTP, and clears the cache.
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let http_hits_clone = http_hits.clone();
+        let ok_http_server = serve(Router::new().route(
+            "/sync/paste",
+            post(move |request: Request| {
+                let hits = http_hits_clone.clone();
+                async move {
+                    let _ = to_bytes(request.into_body(), 64 * 1024).await.unwrap();
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    success_response()
+                }
+            }),
+        ))
+        .await;
+        responder.know(
+            &initiator,
+            ok_http_server.port,
+            Vec::new(),
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        let id4 = create_local("via-new-http-4");
+        responder_sync
+            .send_local(id4, initiator.id())
+            .await
+            .unwrap();
+        assert_eq!(http_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            responder_sync.cached_reverse_channel_endpoint(initiator.id()),
+            None
+        );
+
+        // 4. Stale-IP identity/key mismatch (NOT_MATCH_APP_INSTANCE_ID & DECRYPT_FAIL) falls back to WS.
+        for code in [Code::NOT_MATCH_APP_INSTANCE_ID, Code::DECRYPT_FAIL] {
+            let mismatch_server = serve(Router::new().route(
+                "/sync/paste",
+                post(move || async move { fail_response(code) }),
+            ))
+            .await;
+            responder.know(
+                &initiator,
+                mismatch_server.port,
+                Vec::new(),
+                sync_state::CONNECTED,
+                Some(LOOPBACK),
+            );
+            let before = initiator_dao.get_paste_data_list(20).unwrap().len();
+            let id = create_local(&format!("stale-ip-fallback-{}", code.name()));
+            responder_sync.send_local(id, initiator.id()).await.unwrap();
+            assert_eq!(
+                initiator_dao.get_paste_data_list(20).unwrap().len(),
+                before + 1
+            );
+        }
+
+        // 5. Explicit policy refusals must NOT fall back to WS.
+        for policy_code in [
+            Code::SYNC_NOT_ALLOW_RECEIVE_BY_APP,
+            Code::SYNC_NOT_ALLOW_SEND_BY_APP,
+            Code::SYNC_PASTE_REJECTED_BY_PEER,
+        ] {
+            let policy_server = serve(Router::new().route(
+                "/sync/paste",
+                post(move || async move { fail_response(policy_code) }),
+            ))
+            .await;
+            responder.know(
+                &initiator,
+                policy_server.port,
+                Vec::new(),
+                sync_state::CONNECTED,
+                Some(LOOPBACK),
+            );
+            let before = initiator_dao.get_paste_data_list(20).unwrap().len();
+            let id = create_local(&format!("policy-refused-{}", policy_code.name()));
+            let err = responder_sync
+                .send_local(id, initiator.id())
+                .await
+                .unwrap_err();
+            assert_eq!(err.error_code(), Some(policy_code.code()));
+            assert_eq!(initiator_dao.get_paste_data_list(20).unwrap().len(), before);
+        }
+
+        // 6. Temporary WS errors ("Paste ingestion failed" & "No sync handler") remain retriable
+        //    on both the HTTP->WS fallback path and the cached reverse-channel path.
+        initiator_ws.sessions().stop().await;
+        wait_until(|| !responder_ws.sessions().is_connected(initiator.id())).await;
+        // Cache must invalidate once WS drops.
+        assert!(!responder_sync.has_valid_reverse_channel_cache(
+            initiator.id(),
+            &HostAndPort::new(LOOPBACK, dead_port),
+        ));
+
+        // Connect a scripted authenticated WS client that answers with temporary errors then ACK.
+        let raw_client = WsClientConnector::new(
+            initiator.app_info.clone(),
+            initiator.secure_store.clone(),
+            Arc::default(),
+        );
+        let (mut ws_socket, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{LOOPBACK}:{}/ws/sync?appInstanceId={}&targetAppInstanceId={}&authVersion=1",
+            responder_ws_server.port,
+            initiator.id(),
+            responder.id(),
+        ))
+        .await
+        .unwrap();
+        let processor = initiator
+            .secure_store
+            .get_message_processor(responder.id())
+            .unwrap();
+        let (session_id, _caps) = {
+            use crosspaste_core::net::ws::{WsAuthChallenge, WsAuthProof, capability};
+            use crosspaste_crypto::pairing::CanonicalWriter;
+            use futures_util::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::Message as TMsg;
+
+            let Some(Ok(TMsg::Text(hdr_json))) = ws_socket.next().await else {
+                panic!("expected challenge header");
+            };
+            let _hdr: WsEnvelopeHeader = serde_json::from_str(&hdr_json).unwrap();
+            let Some(Ok(TMsg::Binary(body))) = ws_socket.next().await else {
+                panic!("expected challenge body");
+            };
+            let challenge: WsAuthChallenge = serde_json::from_slice(&body).unwrap();
+            let client_input = CanonicalWriter::new("crosspaste-ws-handshake-v1")
+                .string(1, "client-proof")
+                .string(2, initiator.id())
+                .string(3, responder.id())
+                .string(4, &challenge.session_id)
+                .bytes(5, &challenge.nonce)
+                .build();
+            let proof = WsAuthProof {
+                authentication_code: processor.authentication_code(&client_input).to_vec(),
+                pairing_version: Some(3),
+                capabilities: vec![
+                    capability::PASTE_PUSH_ACK.into(),
+                    capability::HEARTBEAT_ACK.into(),
+                ],
+            };
+            let mut proof_hdr = WsEnvelopeHeader::new(message_type::AUTH_PROOF);
+            proof_hdr.has_payload = true;
+            ws_socket
+                .send(TMsg::Text(
+                    serde_json::to_string(&proof_hdr).unwrap().into(),
+                ))
+                .await
+                .unwrap();
+            ws_socket
+                .send(TMsg::Binary(serde_json::to_vec(&proof).unwrap().into()))
+                .await
+                .unwrap();
+            // Read AUTH_ACK (2 frames)
+            let _ = ws_socket.next().await.unwrap().unwrap();
+            let _ = ws_socket.next().await.unwrap().unwrap();
+            (challenge.session_id, challenge.capabilities)
+        };
+        wait_until(|| responder_ws.sessions().is_connected(initiator.id())).await;
+
+        let script_initiator_id = initiator.id().to_owned();
+        let script_responder_id = responder.id().to_owned();
+        let script = tokio::spawn(async move {
+            use crosspaste_crypto::pairing::CanonicalWriter;
+            use futures_util::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::Message as TMsg;
+
+            let replies: &[(&str, &[u8])] = &[
+                // Fallback path: temporary ingestion error -> retriable
+                (message_type::ERROR, b"Paste ingestion failed"),
+                // Fallback path: fresh pairing -> retriable
+                (message_type::ERROR, b"No sync handler"),
+                // Fallback path: succeeds and caches reverse-channel endpoint
+                (message_type::PASTE_PUSH_ACK, b""),
+                // Cached path: temporary ingestion error -> retriable (must NOT stall on HTTP)
+                (message_type::ERROR, b"Paste ingestion failed"),
+                // Cached path: terminal policy rejection -> non-retriable
+                (message_type::ERROR, b"Paste rejected"),
+            ];
+            for (idx, (kind, body)) in replies.iter().enumerate() {
+                let send_seq = idx as i64;
+                let Some(Ok(TMsg::Text(hdr_json))) = ws_socket.next().await else {
+                    panic!("expected paste push header");
+                };
+                let hdr: WsEnvelopeHeader = serde_json::from_str(&hdr_json).unwrap();
+                let Some(Ok(TMsg::Binary(_))) = ws_socket.next().await else {
+                    panic!("expected paste push body");
+                };
+                let mut reply = WsEnvelopeHeader::new(*kind);
+                reply.has_payload = !body.is_empty();
+                reply.request_id = hdr.request_id;
+                reply.auth_session_id = Some(session_id.clone());
+                reply.auth_sequence = Some(send_seq);
+                let sig_data = CanonicalWriter::new("crosspaste-ws-envelope-v1")
+                    .string(1, &session_id)
+                    .long(2, send_seq)
+                    .string(3, &script_initiator_id)
+                    .string(4, &script_responder_id)
+                    .string(5, &reply.kind)
+                    .int(6, 0)
+                    .string(7, reply.request_id.as_deref().unwrap_or_default())
+                    .bytes(8, body)
+                    .build();
+                reply.authentication_code = Some(processor.authentication_code(&sig_data).to_vec());
+                ws_socket
+                    .send(TMsg::Text(serde_json::to_string(&reply).unwrap().into()))
+                    .await
+                    .unwrap();
+                if reply.has_payload {
+                    ws_socket
+                        .send(TMsg::Binary((*body).to_vec().into()))
+                        .await
+                        .unwrap();
+                }
+            }
+            drop(raw_client);
+        });
+
+        responder.know(
+            &initiator,
+            dead_port,
+            Vec::new(),
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        let id_retry = create_local("temporary-ws-errors");
+        // 1st attempt: "Paste ingestion failed" -> SYNC_PASTE_ERROR (retriable!)
+        let err1 = responder_sync
+            .send_local(id_retry, initiator.id())
+            .await
+            .unwrap_err();
+        assert_eq!(err1.error_code(), Some(Code::SYNC_PASTE_ERROR.code()));
+        assert!(!is_non_retriable(&err1));
+
+        // 2nd attempt: "No sync handler" -> SYNC_PASTE_ERROR (retriable!)
+        let err2 = responder_sync
+            .send_local(id_retry, initiator.id())
+            .await
+            .unwrap_err();
+        assert_eq!(err2.error_code(), Some(Code::SYNC_PASTE_ERROR.code()));
+        assert!(!is_non_retriable(&err2));
+
+        // 3rd attempt: ACK -> succeeds & populates reverse-channel cache.
+        responder_sync
+            .send_local(id_retry, initiator.id())
+            .await
+            .unwrap();
+        assert_eq!(
+            responder_sync.cached_reverse_channel_endpoint(initiator.id()),
+            Some(HostAndPort::new(LOOPBACK, dead_port))
+        );
+
+        // 4th attempt (on cached path): "Paste ingestion failed" -> still retriable!
+        let err4 = responder_sync
+            .send_local(id_retry, initiator.id())
+            .await
+            .unwrap_err();
+        assert_eq!(err4.error_code(), Some(Code::SYNC_PASTE_ERROR.code()));
+        assert!(!is_non_retriable(&err4));
+
+        // 5th attempt (on cached path): explicit rejection -> non-retriable!
+        let err5 = responder_sync
+            .send_local(id_retry, initiator.id())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err5.error_code(),
+            Some(Code::SYNC_PASTE_REJECTED_BY_PEER.code())
+        );
+        assert!(is_non_retriable(&err5));
+
+        script.await.unwrap();
+
+        // 7. When a paste exceeds the peer's WS payload limit on a cached reverse-channel
+        //    endpoint (e.g. non-chunked peer), the cache is invalidated and delivery falls back
+        //    to HTTP cleanly.
+        let non_chunked_ws_hits = Arc::new(AtomicUsize::new(0));
+        let non_chunked_http_hits = non_chunked_ws_hits.clone();
+        let big_http_server = serve(Router::new().route(
+            "/sync/paste",
+            post(move |request: Request| {
+                let hits = non_chunked_http_hits.clone();
+                async move {
+                    let _ = to_bytes(request.into_body(), 4 * 1024 * 1024)
+                        .await
+                        .unwrap();
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    success_response()
+                }
+            }),
+        ))
+        .await;
+        let (mut legacy_ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{LOOPBACK}:{}/ws/sync?appInstanceId={}&targetAppInstanceId={}&authVersion=1",
+            responder_ws_server.port,
+            initiator.id(),
+            responder.id(),
+        ))
+        .await
+        .unwrap();
+        let processor = initiator
+            .secure_store
+            .get_message_processor(responder.id())
+            .unwrap();
+        {
+            use crosspaste_core::net::ws::{WsAuthChallenge, WsAuthProof};
+            use crosspaste_crypto::pairing::CanonicalWriter;
+            use futures_util::{SinkExt, StreamExt};
+            use tokio_tungstenite::tungstenite::Message as TMsg;
+
+            let _ = legacy_ws.next().await.unwrap().unwrap();
+            let Some(Ok(TMsg::Binary(body))) = legacy_ws.next().await else {
+                panic!("expected challenge body");
+            };
+            let challenge: WsAuthChallenge = serde_json::from_slice(&body).unwrap();
+            let client_input = CanonicalWriter::new("crosspaste-ws-handshake-v1")
+                .string(1, "client-proof")
+                .string(2, initiator.id())
+                .string(3, responder.id())
+                .string(4, &challenge.session_id)
+                .bytes(5, &challenge.nonce)
+                .build();
+            // pairing_version: None -> non-chunked SingleFrame mode (limit ~1 MiB).
+            let proof = WsAuthProof {
+                authentication_code: processor.authentication_code(&client_input).to_vec(),
+                pairing_version: None,
+                capabilities: Vec::new(),
+            };
+            let mut legacy_hdr = WsEnvelopeHeader::new(message_type::AUTH_PROOF);
+            legacy_hdr.has_payload = true;
+            legacy_ws
+                .send(TMsg::Text(
+                    serde_json::to_string(&legacy_hdr).unwrap().into(),
+                ))
+                .await
+                .unwrap();
+            legacy_ws
+                .send(TMsg::Binary(serde_json::to_vec(&proof).unwrap().into()))
+                .await
+                .unwrap();
+            let _ = legacy_ws.next().await.unwrap().unwrap();
+            let _ = legacy_ws.next().await.unwrap().unwrap();
+        }
+        wait_until(|| responder_ws.sessions().is_connected(initiator.id())).await;
+        let session_id_now = responder_ws
+            .sessions()
+            .current_session_id(initiator.id())
+            .unwrap();
+        let big_http_addr = HostAndPort::new(LOOPBACK, big_http_server.port);
+        responder.know(
+            &initiator,
+            big_http_server.port,
+            Vec::new(),
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        responder_sync.record_reverse_channel_endpoint(
+            initiator.id(),
+            big_http_addr.clone(),
+            session_id_now,
+        );
+        assert_eq!(
+            responder_sync.cached_reverse_channel_endpoint(initiator.id()),
+            Some(big_http_addr)
+        );
+        // Oversized paste (> 1 MiB SingleFrame WS limit) must invalidate cache and succeed via HTTP.
+        let big_id = create_local(&"x".repeat(1_200_000));
+        responder_sync
+            .send_local(big_id, initiator.id())
+            .await
+            .unwrap();
+        assert_eq!(non_chunked_ws_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            responder_sync.cached_reverse_channel_endpoint(initiator.id()),
+            None
+        );
+
+        drop(legacy_ws);
+        responder_ws.sessions().stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reverse_channel_loopback_integration_delivers_and_acks_against_closed_http_port() {
+        use crate::net::ws::{WsClientConnector, ws_routing};
+        use crate::sync::test_support::{Callback, LOOPBACK, closed_port, host, serve, wait_until};
+
+        // End-to-end loopback test with real PasteClient against a closed HTTP port + real
+        // authenticated WebSocket pair + SyncResolver + PasteSyncService on both sides.
+        let responder = Device::new("responder");
+        let initiator = Device::new("initiator");
+        responder.pair(&initiator);
+
+        let cfg = AppConfig {
+            enable_encrypt_sync: true,
+            ..AppConfig::default()
+        };
+
+        let responder_dir = tempfile::tempdir().unwrap();
+        let responder_dao = Arc::new(SqlPasteDao::new(
+            responder.app_info.clone(),
+            responder.database.clone(),
+            Arc::new(UserDataPathProvider::new(
+                responder_dir.path().to_path_buf(),
+            )),
+        ));
+        let responder_ws = WsClientConnector::new(
+            responder.app_info.clone(),
+            responder.secure_store.clone(),
+            Arc::default(),
+        );
+        let (responder_sync, _r_queue) = PasteSyncService::new(
+            responder.id().into(),
+            responder_dao.clone(),
+            responder.dao.clone(),
+            Arc::new(PasteClient::new(
+                responder.id().into(),
+                responder.secure_store.clone(),
+            )),
+            responder_ws.sessions().clone(),
+            &cfg,
+        );
+        let responder_sync = Arc::new(responder_sync);
+
+        let initiator_dir = tempfile::tempdir().unwrap();
+        let initiator_dao = Arc::new(SqlPasteDao::new(
+            initiator.app_info.clone(),
+            initiator.database.clone(),
+            Arc::new(UserDataPathProvider::new(
+                initiator_dir.path().to_path_buf(),
+            )),
+        ));
+        let initiator_ws_sessions = Arc::new(WsSessionManager::default());
+        let (initiator_sync, _i_queue) = PasteSyncService::new(
+            initiator.id().into(),
+            initiator_dao.clone(),
+            initiator.dao.clone(),
+            Arc::new(PasteClient::new(
+                initiator.id().into(),
+                initiator.secure_store.clone(),
+            )),
+            initiator_ws_sessions.clone(),
+            &cfg,
+        );
+        let initiator_ws = WsClientConnector::new(
+            initiator.app_info.clone(),
+            initiator.secure_store.clone(),
+            initiator_ws_sessions,
+        )
+        .with_paste_sync(Arc::new(initiator_sync));
+        initiator.know(&responder, 0, Vec::new(), sync_state::CONNECTED, None);
+
+        // Responder serves real WS routing; initiator has NO HTTP server (closed port).
+        let responder_server = serve(ws_routing(responder_ws.clone())).await;
+        let closed_http_port = closed_port().await;
+
+        initiator_ws.connect_now(
+            responder.id(),
+            HostAndPort::new(LOOPBACK, responder_server.port),
+        );
+        wait_until(|| {
+            responder_ws.sessions().is_connected(initiator.id())
+                && initiator_ws.sessions().is_connected(responder.id())
+        })
+        .await;
+
+        // 1. SyncResolver on responder tries outbound discovery against closed port, then falls
+        //    back to the live authenticated inbound WS and marks initiator CONNECTED.
+        responder.know(
+            &initiator,
+            closed_http_port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::DISCONNECTED,
+            Some(LOOPBACK),
+        );
+        let resolver = responder.resolver_with_websocket(responder_ws.clone());
+        let cb = Callback::new();
+        resolver
+            .emit_event(crate::sync::sync_event::SyncEvent::Resolve {
+                sync_runtime_info: responder.stored(initiator.id()),
+                callback: cb.manual(),
+            })
+            .await;
+        assert_eq!(
+            responder.stored(initiator.id()).connect_state,
+            sync_state::CONNECTED
+        );
+        assert_eq!(cb.version_relation(), VersionRelation::EqualTo);
+
+        // 2. Responder pushes a local encrypted paste via PasteSyncService -> HTTP to closed
+        //    port fails -> falls back to authenticated WS reverse channel -> initiator receives,
+        //    decrypts, stores in SQLite, and returns PASTE_PUSH_ACK.
+        let item = PasteItem::Text(create::text(
+            vec!["Unicode String".into()],
+            "reverse-channel-loopback-payload".into(),
+            None,
+        ));
+        let paste = PasteData {
+            app_instance_id: responder.id().into(),
+            paste_type: PasteType::TEXT.code,
+            size: item.size(),
+            hash: item.hash().into(),
+            paste_appear_item: Some(item),
+            paste_state: paste_state::LOADED,
+            remote: false,
+            ..PasteData::default()
+        };
+        let local_id = responder_dao.create_paste_data(&paste, None).unwrap();
+        responder_sync
+            .send_local(local_id, initiator.id())
+            .await
+            .unwrap();
+
+        let stored = initiator_dao.get_paste_data_list(10).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].hash, paste.hash);
+        assert_eq!(
+            responder_sync.cached_reverse_channel_endpoint(initiator.id()),
+            Some(HostAndPort::new(LOOPBACK, closed_http_port))
+        );
+
+        initiator_ws.sessions().stop().await;
+        responder_ws.sessions().stop().await;
     }
 }
