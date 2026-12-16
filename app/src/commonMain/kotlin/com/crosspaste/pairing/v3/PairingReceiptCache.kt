@@ -53,6 +53,7 @@ class PairingReceiptCache(
         val commitMacHex: String,
         val ack: PairingCommitAckV3,
         val storedAt: Long,
+        var lastAckSentAt: Long = storedAt,
     )
 
     private val mutex = Mutex()
@@ -83,13 +84,16 @@ class PairingReceiptCache(
                             .minByOrNull { entry -> entry.value.storedAt }
                             ?.let { oldest -> entries.remove(oldest.key) }
                     }
-                    entries[sessionId] = Entry(peerAppInstanceId, commitMacHex, ackSnapshot, nowEpochMillis())
+                    val now = nowEpochMillis()
+                    entries[sessionId] = Entry(peerAppInstanceId, commitMacHex, ackSnapshot, now)
                     Record.Inserted(ackSnapshot.detachedCopy())
                 }
 
                 existing.peerAppInstanceId == peerAppInstanceId &&
-                    existing.commitMacHex == commitMacHex ->
+                    existing.commitMacHex == commitMacHex -> {
+                    existing.lastAckSentAt = nowEpochMillis()
                     Record.Hit(existing.ack.detachedCopy())
+                }
 
                 else -> Record.Conflict
             }
@@ -111,10 +115,35 @@ class PairingReceiptCache(
             val entry = entries[sessionId]
             when {
                 entry == null || entry.peerAppInstanceId != callerAppInstanceId -> Lookup.Miss
-                entry.commitMacHex == commitMacHex -> Lookup.Hit(entry.ack.detachedCopy())
+                entry.commitMacHex == commitMacHex -> {
+                    entry.lastAckSentAt = nowEpochMillis()
+                    Lookup.Hit(entry.ack.detachedCopy())
+                }
                 else -> Lookup.Conflict
             }
         }
+
+    /**
+     * True when an unexpired commit receipt for [peerAppInstanceId] was recorded or
+     * re-served on an authenticated retry within [maxAgeMillis] of the current clock.
+     *
+     * Used by `SyncResolver` to avoid deleting a newly paired peer's key when our first
+     * post-commit heartbeat reaches the initiator before it finishes persisting our key.
+     */
+    suspend fun hasRecentCommitForPeer(
+        peerAppInstanceId: String,
+        maxAgeMillis: Long,
+    ): Boolean {
+        if (maxAgeMillis <= 0L) return false
+        return mutex.withLock {
+            evictDueLocked()
+            val now = nowEpochMillis()
+            entries.values.any { entry ->
+                entry.peerAppInstanceId == peerAppInstanceId &&
+                    (now - entry.lastAckSentAt).coerceAtLeast(0L) <= maxAgeMillis
+            }
+        }
+    }
 
     private fun PairingCommitAckV3.detachedCopy(): PairingCommitAckV3 =
         PairingCommitAckV3(

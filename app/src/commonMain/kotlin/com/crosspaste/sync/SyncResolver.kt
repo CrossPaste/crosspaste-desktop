@@ -23,6 +23,7 @@ import com.crosspaste.net.filter
 import com.crosspaste.net.ws.WsClientConnector
 import com.crosspaste.net.ws.WsConnectionPolicy
 import com.crosspaste.net.ws.WsSessionManager
+import com.crosspaste.pairing.v3.PairingReceiptCache
 import com.crosspaste.platform.Platform
 import com.crosspaste.secure.SecureKeyPairSerializer
 import com.crosspaste.secure.SecureStore
@@ -34,6 +35,7 @@ import com.crosspaste.utils.buildUrl
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.util.collections.ConcurrentMap
 import io.ktor.util.collections.ConcurrentSet
+import kotlinx.coroutines.delay
 import kotlin.coroutines.cancellation.CancellationException
 
 class SyncResolver(
@@ -53,7 +55,20 @@ class SyncResolver(
     private val tokenCache: TokenCacheApi,
     private val wsClientConnector: WsClientConnector,
     private val wsSessionManager: WsSessionManager,
+    private val pairingReceiptCache: PairingReceiptCache? = null,
+    private val postPairingHeartbeatRetryDelayMillis: Long = POST_PAIRING_HEARTBEAT_RETRY_DELAY_MILLIS,
 ) : SyncResolverApi {
+
+    companion object {
+        // Grace window after accepting a Pairing v3 commit during which a premature
+        // heartbeat DECRYPT_FAIL from the initiator (still validating the commit ACK,
+        // persisting our key, or retrying commit) must retry instead of deleting the
+        // freshly paired key. Covers the automatic sendCommit retry budget
+        // (3 attempts x 3s timeout + retry delays + COMMIT_ADVERTISE_TIMEOUT slack).
+        internal const val POST_PAIRING_COMMIT_GRACE_MILLIS = 15_000L
+        internal const val POST_PAIRING_HEARTBEAT_RETRY_DELAY_MILLIS = 250L
+        internal const val POST_PAIRING_HEARTBEAT_MAX_RETRIES = 3
+    }
 
     private val logger = KotlinLogging.logger {}
 
@@ -365,7 +380,7 @@ class SyncResolver(
         callback: ResolveCallback,
     ): Int =
         if (secureStore.existCryptPublicKey(appInstanceId)) {
-            val state = heartbeat(host, port, appInstanceId, callback)
+            val state = heartbeatWithPairingGrace(host, port, appInstanceId, callback)
             when (state) {
                 SyncState.CONNECTED -> {
                     logger.info { "heartbeat success $appInstanceId $host $port" }
@@ -484,7 +499,7 @@ class SyncResolver(
             // can be LRU-evicted from hostInfoList once the peer advertises newer ones;
             // keeping liveness checks bound to the address (not list membership) is what
             // makes that boundary safe. Do not change this to "only probe hostInfoList".
-            val state = heartbeat(host, port, appInstanceId, callback)
+            val state = heartbeatWithPairingGrace(host, port, appInstanceId, callback)
             when (state) {
                 SyncState.CONNECTED -> {
                     // Still connected over HTTP, but WebSocket is absent (e.g. mobile resume
@@ -608,6 +623,52 @@ class SyncResolver(
     // ──────────────────────────────────────────────────────────────
     // Low-level operations (heartbeat, trust, token cache)
     // ──────────────────────────────────────────────────────────────
+
+    private suspend fun isWithinPairingCommitGrace(appInstanceId: String): Boolean =
+        pairingReceiptCache?.hasRecentCommitForPeer(
+            peerAppInstanceId = appInstanceId,
+            maxAgeMillis = POST_PAIRING_COMMIT_GRACE_MILLIS,
+        ) == true
+
+    /**
+     * Runs [heartbeat], retrying briefly without reporting [SyncState.UNMATCHED] if this
+     * device just accepted a Pairing v3 commit for [targetAppInstanceId] and the initiator
+     * may still be validating the commit ACK or persisting our public key.
+     */
+    private suspend fun heartbeatWithPairingGrace(
+        host: String,
+        port: Int,
+        targetAppInstanceId: String,
+        callback: ResolveCallback,
+    ): Int {
+        var state = heartbeat(host, port, targetAppInstanceId, callback)
+        if ((state != SyncState.UNMATCHED && state != SyncState.DISCONNECTED) ||
+            !isWithinPairingCommitGrace(targetAppInstanceId)
+        ) {
+            return state
+        }
+        for (attempt in 1..POST_PAIRING_HEARTBEAT_MAX_RETRIES) {
+            logger.info {
+                "heartbeat returned state=$state for $targetAppInstanceId during post-pairing " +
+                    "commit grace; retrying ($attempt/$POST_PAIRING_HEARTBEAT_MAX_RETRIES)"
+            }
+            delay(postPairingHeartbeatRetryDelayMillis)
+            state = heartbeat(host, port, targetAppInstanceId, callback)
+            if ((state != SyncState.UNMATCHED && state != SyncState.DISCONNECTED) ||
+                !isWithinPairingCommitGrace(targetAppInstanceId)
+            ) {
+                break
+            }
+        }
+        return if (state == SyncState.UNMATCHED && isWithinPairingCommitGrace(targetAppInstanceId)) {
+            logger.info {
+                "deferring key clear for $targetAppInstanceId while still within post-pairing commit grace"
+            }
+            SyncState.DISCONNECTED
+        } else {
+            state
+        }
+    }
 
     private suspend fun heartbeat(
         host: String,

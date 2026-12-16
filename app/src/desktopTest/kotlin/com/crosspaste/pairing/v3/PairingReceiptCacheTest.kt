@@ -5,7 +5,9 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertTrue
 
 class PairingReceiptCacheTest {
 
@@ -134,5 +136,56 @@ class PairingReceiptCacheTest {
             assertIs<PairingReceiptCache.Lookup.Miss>(cache.lookup("s1", "peer", "mac-1"))
             assertIs<PairingReceiptCache.Lookup.Hit>(cache.lookup("s2", "peer", "mac-2"))
             assertIs<PairingReceiptCache.Lookup.Hit>(cache.lookup("s3", "peer", "mac-3"))
+        }
+
+    @Test
+    fun testRecentCommitForPeerHonorsGraceWindowAndPeerScope() =
+        runTest {
+            val cache = newCache(ttlMillis = 60_000L)
+            assertFalse(cache.hasRecentCommitForPeer("peer", 5_000L))
+
+            cache.recordOrLookup("s1", "peer", "mac-1", ack("s1"))
+            assertTrue(cache.hasRecentCommitForPeer("peer", 5_000L))
+            assertFalse(cache.hasRecentCommitForPeer("other-peer", 5_000L))
+            assertFalse(cache.hasRecentCommitForPeer("peer", 0L))
+
+            now += 5_000L
+            assertTrue(cache.hasRecentCommitForPeer("peer", 5_000L))
+
+            now += 1L
+            assertFalse(cache.hasRecentCommitForPeer("peer", 5_000L))
+        }
+
+    @Test
+    fun testCommitRetryRefreshesGraceWithoutExtendingTtl() =
+        runTest {
+            val cache = newCache(ttlMillis = 10_000L)
+            val original = ack("s1", marker = 2)
+            assertIs<PairingReceiptCache.Record.Inserted>(
+                cache.recordOrLookup("s1", "peer", "mac-1", original),
+            )
+
+            // Once initial grace elapses, wrong-peer and conflicting lookups must not refresh it.
+            now += 6_000L
+            assertFalse(cache.hasRecentCommitForPeer("peer", 5_000L))
+            assertIs<PairingReceiptCache.Lookup.Miss>(cache.lookup("s1", "attacker", "mac-1"))
+            assertIs<PairingReceiptCache.Lookup.Conflict>(cache.lookup("s1", "peer", "mac-other"))
+            assertFalse(cache.hasRecentCommitForPeer("peer", 5_000L))
+
+            // An authenticated commit retry re-arms the grace window.
+            assertIs<PairingReceiptCache.Lookup.Hit>(cache.lookup("s1", "peer", "mac-1"))
+            assertTrue(cache.hasRecentCommitForPeer("peer", 5_000L))
+
+            // recordOrLookup hit also refreshes grace, while receipt TTL stays anchored to storedAt.
+            now += 3_000L
+            assertIs<PairingReceiptCache.Record.Hit>(
+                cache.recordOrLookup("s1", "peer", "mac-1", ack("s1", marker = 9)),
+            )
+            assertTrue(cache.hasRecentCommitForPeer("peer", 5_000L))
+
+            // Total elapsed time is now 10_001ms (> 10_000ms TTL): entry evicts despite recent hit.
+            now += 1_001L
+            assertFalse(cache.hasRecentCommitForPeer("peer", 5_000L))
+            assertIs<PairingReceiptCache.Lookup.Miss>(cache.lookup("s1", "peer", "mac-1"))
         }
 }

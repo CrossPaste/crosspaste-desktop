@@ -7,6 +7,7 @@ import com.crosspaste.db.sync.HostInfo
 import com.crosspaste.db.sync.SyncRuntimeInfo
 import com.crosspaste.db.sync.SyncRuntimeInfoDao
 import com.crosspaste.db.sync.SyncState
+import com.crosspaste.dto.pairing.v3.PairingCommitAckV3
 import com.crosspaste.dto.secure.KeyExchangeResponse
 import com.crosspaste.dto.sync.SyncInfo
 import com.crosspaste.exception.PasteException
@@ -28,6 +29,7 @@ import com.crosspaste.net.clientapi.SyncClientApi
 import com.crosspaste.net.clientapi.UnknownError
 import com.crosspaste.net.ws.WsClientConnector
 import com.crosspaste.net.ws.WsSessionManager
+import com.crosspaste.pairing.v3.PairingReceiptCache
 import com.crosspaste.platform.Platform
 import com.crosspaste.secure.SecureKeyPair
 import com.crosspaste.secure.SecureStore
@@ -90,7 +92,10 @@ class SyncResolverTest {
             coEvery { syncRuntimeInfoDao.getSyncRuntimeInfo(syncRuntimeInfo.appInstanceId) } returns syncRuntimeInfo
         }
 
-        fun createResolver(syncInfoFactoryOverride: SyncInfoFactory = syncInfoFactory): SyncResolver =
+        fun createResolver(
+            syncInfoFactoryOverride: SyncInfoFactory = syncInfoFactory,
+            pairingReceiptCacheOverride: PairingReceiptCache? = null,
+        ): SyncResolver =
             SyncResolver(
                 appInfo = appInfo,
                 localPlatform = localPlatform,
@@ -108,6 +113,7 @@ class SyncResolverTest {
                 tokenCache = tokenCache,
                 wsClientConnector = wsClientConnector,
                 wsSessionManager = wsSessionManager,
+                pairingReceiptCache = pairingReceiptCacheOverride,
             )
     }
 
@@ -1095,6 +1101,125 @@ class SyncResolverTest {
             val flushed = assertNotNull(advertised[1])
             assertEquals(13129, flushed.endpointInfo.port)
             assertEquals(listOf(HostInfo(24, "192.168.1.2")), flushed.endpointInfo.hostInfoList)
+        }
+
+    @Test
+    fun verifyConnection_postPairingCommitRace_preservesKeyAndConvergesOnRetry() =
+        runTest {
+            // Responder just accepted a Pairing v3 commit and trustSyncInfo wrote CONNECTED on
+            // the same subnet. The responder's immediate verification heartbeat reaches the
+            // initiator before it finishes processing the commit ACK and persisting our key, so
+            // the first heartbeat gets DECRYPT_FAIL. During commit grace the responder must NOT
+            // delete the freshly paired key — it retries and converges to CONNECTED once the
+            // initiator saves the key.
+            var now = 1_000L
+            val receiptCache = PairingReceiptCache(nowEpochMillis = { now })
+            val ack =
+                PairingCommitAckV3(
+                    sessionId = ByteArray(16) { 1 },
+                    transcriptHash = ByteArray(32) { 2 },
+                    receiptMac = ByteArray(32) { 3 },
+                )
+            val deps = TestDeps()
+            val resolver = deps.createResolver(pairingReceiptCacheOverride = receiptCache)
+            val syncRuntimeInfo = createConnectedSyncRuntimeInfo(hostAddress = "192.168.1.100")
+
+            receiptCache.recordOrLookup("s1", syncRuntimeInfo.appInstanceId, "mac-1", ack)
+            deps.stubDbRead(syncRuntimeInfo)
+            every { deps.wsSessionManager.isConnected(any()) } returns false
+            coEvery { deps.syncClientApi.heartbeat(any(), any(), any()) } returnsMany
+                listOf(
+                    FailureResult(PasteException(StandardErrorCode.DECRYPT_FAIL.toErrorCode(), "key not saved yet")),
+                    SuccessResult(VersionRelation.EQUAL_TO),
+                )
+
+            resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+
+            coVerify(exactly = 0) { deps.secureStore.deleteCryptPublicKey(any()) }
+            coVerify(exactly = 2) { deps.syncClientApi.heartbeat(any(), eq(syncRuntimeInfo.appInstanceId), any()) }
+            coVerify(exactly = 0) { deps.syncRuntimeInfoDao.updateConnectInfo(any()) }
+        }
+
+    @Test
+    fun authenticate_postPairingCommitRace_persistentDecryptFailDefersKeyDeletionUntilGraceExpires() =
+        runTest {
+            // While still inside the post-commit grace window (e.g. initiator lost the ACK and
+            // is still retrying commit), persistent DECRYPT_FAIL must leave the key intact and
+            // land in DISCONNECTED. Once grace expires, DECRYPT_FAIL resumes normal stale-key
+            // cleanup (deleting the key and moving to UNVERIFIED).
+            var now = 1_000L
+            val receiptCache = PairingReceiptCache(nowEpochMillis = { now })
+            val ack =
+                PairingCommitAckV3(
+                    sessionId = ByteArray(16) { 1 },
+                    transcriptHash = ByteArray(32) { 2 },
+                    receiptMac = ByteArray(32) { 3 },
+                )
+            val deps = TestDeps()
+            val resolver = deps.createResolver(pairingReceiptCacheOverride = receiptCache)
+            val connecting = createConnectingSyncRuntimeInfo(hostAddress = "192.168.1.100")
+
+            receiptCache.recordOrLookup("s1", connecting.appInstanceId, "mac-1", ack)
+            deps.stubDbRead(connecting)
+            coEvery { deps.secureStore.existCryptPublicKey(connecting.appInstanceId) } returns true
+            coEvery { deps.syncClientApi.heartbeat(any(), any(), any()) } returns
+                FailureResult(PasteException(StandardErrorCode.DECRYPT_FAIL.toErrorCode(), "missing key"))
+            coEvery { deps.telnetHelper.telnet(any(), any(), any()) } returns
+                TelnetResult(VersionRelation.EQUAL_TO, connecting.appInstanceId)
+
+            val captured = mutableListOf<SyncRuntimeInfo>()
+            coEvery { deps.syncRuntimeInfoDao.updateConnectInfo(capture(captured)) } returns connecting.appInstanceId
+
+            // 1. Inside grace (6s after commit): retries exhausted -> DISCONNECTED, key preserved.
+            now += 6_000L
+            resolver.emitEvent(SyncEvent.Resolve(connecting, createTestCallback()))
+
+            coVerify(exactly = 0) { deps.secureStore.deleteCryptPublicKey(any()) }
+            assertEquals(SyncState.DISCONNECTED, captured.last().connectState)
+
+            // 2. Past grace (> 15s after commit): normal key mismatch cleanup runs -> UNVERIFIED.
+            now += SyncResolver.POST_PAIRING_COMMIT_GRACE_MILLIS
+            resolver.emitEvent(SyncEvent.Resolve(connecting, createTestCallback()))
+
+            coVerify(exactly = 1) { deps.secureStore.deleteCryptPublicKey(connecting.appInstanceId) }
+            assertEquals(SyncState.UNVERIFIED, captured.last().connectState)
+        }
+
+    @Test
+    fun verifyConnection_postPairingCommitRetryRefreshesGrace_preservesKey() =
+        runTest {
+            // After the initial grace expires, an authenticated commit retry (`lookup` hit)
+            // re-arms the grace window so a subsequent premature DECRYPT_FAIL still retries
+            // instead of wiping the key.
+            var now = 1_000L
+            val receiptCache = PairingReceiptCache(nowEpochMillis = { now })
+            val ack =
+                PairingCommitAckV3(
+                    sessionId = ByteArray(16) { 1 },
+                    transcriptHash = ByteArray(32) { 2 },
+                    receiptMac = ByteArray(32) { 3 },
+                )
+            val deps = TestDeps()
+            val resolver = deps.createResolver(pairingReceiptCacheOverride = receiptCache)
+            val connected = createConnectedSyncRuntimeInfo(hostAddress = "192.168.1.100")
+
+            receiptCache.recordOrLookup("s1", connected.appInstanceId, "mac-1", ack)
+            now += SyncResolver.POST_PAIRING_COMMIT_GRACE_MILLIS + 1_000L
+            // Authenticated commit retry refreshes grace.
+            receiptCache.lookup("s1", connected.appInstanceId, "mac-1")
+
+            deps.stubDbRead(connected)
+            every { deps.wsSessionManager.isConnected(any()) } returns false
+            coEvery { deps.syncClientApi.heartbeat(any(), any(), any()) } returnsMany
+                listOf(
+                    FailureResult(PasteException(StandardErrorCode.DECRYPT_FAIL.toErrorCode(), "key not saved yet")),
+                    SuccessResult(VersionRelation.EQUAL_TO),
+                )
+
+            resolver.emitEvent(SyncEvent.Resolve(connected, createTestCallback()))
+
+            coVerify(exactly = 0) { deps.secureStore.deleteCryptPublicKey(any()) }
+            coVerify(exactly = 2) { deps.syncClientApi.heartbeat(any(), eq(connected.appInstanceId), any()) }
         }
 
     @Test
