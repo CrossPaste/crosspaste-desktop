@@ -3437,6 +3437,7 @@ impl ShellController {
         let shell_open = self.clone();
         let shell_del = self.clone();
         let shell_ren = self.clone();
+        let shell_edit_ended = self.clone();
         let shell_ptag = self.clone();
         let shell_sync = self.clone();
         let shell_ocr = self.clone();
@@ -3497,6 +3498,9 @@ impl ShellController {
             }),
             on_rename_title: Rc::new(move |paste_id, title| {
                 shell_ren.spawn_update_paste_title(paste_id, title);
+            }),
+            on_title_edit_ended: Rc::new(move || {
+                shell_edit_ended.card_strip.schedule_virtual_window_sync();
             }),
             on_toggle_paste_tag: Rc::new(move |paste_id, tag_id| {
                 shell_ptag.spawn_toggle_paste_tag(paste_id, tag_id);

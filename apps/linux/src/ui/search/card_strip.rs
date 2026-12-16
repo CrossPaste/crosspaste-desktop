@@ -11,7 +11,12 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 
-use crosspaste_ui_core::{PasteCardViewModel, ThemePalette};
+use crosspaste_ui_core::{
+    PasteCardViewModel, ThemePalette, VIRTUAL_STRIP_DEFAULT_OVERSCAN_CARDS,
+    VIRTUAL_STRIP_UNMEASURED_FALLBACK_CARDS, VirtualStripMetrics, VirtualStripWindow,
+    compute_virtual_card_origin_x, compute_virtual_strip_content_width,
+    compute_virtual_strip_window, should_trigger_virtual_pagination,
+};
 
 use crate::card_helpers::{
     CARD_DRAG_PREVIEW_OPACITY, compute_card_drag_hotspot, compute_card_drag_preview_size,
@@ -102,64 +107,93 @@ fn is_at_logical_start(view_left: f64, upper: f64, page: f64, is_rtl: bool) -> b
     (view_left - start_offset).abs() <= 1.0
 }
 
-/// Converts physical GTK `hadjustment` viewport geometry into logical `[first_visible, last_visible)`
-/// history indices in `[0, total]`, accounting for RTL layouts where index 0 sits at the physical
-/// right edge (`upper`).
-fn compute_logical_visible_indices(
+/// Converts physical GTK `hadjustment` viewport geometry into a shared [`VirtualStripWindow`]
+/// via `crosspaste-ui-core`, accounting for RTL layouts (including unallocated `upper <= page + 1`)
+/// and any trailing spinner slot extent.
+#[allow(clippy::too_many_arguments)]
+fn compute_strip_window_for_adjustment(
     view_left: f64,
     page: f64,
     upper: f64,
     padding: f64,
+    card_size: f64,
     stride: f64,
     total: usize,
+    extra_trailing_width: f64,
+    overscan_cards: u32,
+    use_unmeasured_fallback: bool,
     is_rtl: bool,
-) -> (usize, usize) {
-    if total == 0 || stride <= 0.0 {
-        return (0, 0);
-    }
-    let (logical_start, logical_end) = if is_rtl {
-        if upper <= page + 1.0 {
-            (0.0, (page - padding).max(0.0))
+) -> (VirtualStripWindow, f64) {
+    let spacing = (stride - card_size).max(0.0);
+    let metrics = VirtualStripMetrics {
+        item_count: total.min(u32::MAX as usize) as u32,
+        card_size,
+        spacing,
+        leading_padding: padding,
+        trailing_padding: padding,
+        extra_trailing_width,
+        is_rtl,
+    };
+    let content_width = compute_virtual_strip_content_width(metrics);
+    let effective_viewport = if page > 1.0 {
+        page
+    } else if use_unmeasured_fallback {
+        stride.max(1.0) * f64::from(VIRTUAL_STRIP_UNMEASURED_FALLBACK_CARDS)
+    } else {
+        0.0
+    };
+    let effective_scroll_x = if is_rtl {
+        let right_edge = content_width.max(effective_viewport);
+        if page <= 1.0 || upper <= page + 1.0 {
+            (right_edge - effective_viewport).max(0.0)
         } else {
-            let start = (upper - (view_left + page) - padding).max(0.0);
-            let end = (upper - view_left - padding).max(0.0);
-            (start, end)
+            // GTK's GtkViewport preserves distance from the right edge in RTL when `upper`
+            // grows or shrinks; translate the measured offset from GTK's current `upper` into
+            // the modeled `content_width` space so appending items before GTK's next layout
+            // pass keeps the currently visible cards (and any active title editor) mounted.
+            let dist_from_right = (upper - (view_left + page)).max(0.0);
+            (right_edge - effective_viewport - dist_from_right).max(0.0)
         }
     } else {
-        let start = (view_left - padding).max(0.0);
-        let end = (view_left + page - padding).max(0.0);
-        (start, end)
+        view_left
     };
-    let first = ((logical_start / stride).floor().max(0.0) as usize).min(total);
-    let last = ((logical_end / stride).ceil().max(0.0) as usize).clamp(first, total);
-    (first, last)
+    let window = compute_virtual_strip_window(
+        metrics,
+        effective_scroll_x,
+        page,
+        overscan_cards,
+        use_unmeasured_fallback,
+    );
+    (window, effective_scroll_x)
 }
 
 const REMOVAL_SLIDE_DURATION_US: i64 = 220_000;
-/// Number of extra cards kept mounted on each side of the measured viewport in virtualized mode
-/// (matching macOS `VirtualizedHorizontalCardStripView`'s 2-card overscan per side).
-const VIRTUAL_MOUNT_OVERSCAN: usize = 2;
+/// Maximum contiguous card span temporarily retained when keeping an actively inline-edited
+/// card mounted across a horizontal scroll step (keeps GTK widget count bounded).
+const MAX_INLINE_EDIT_PRESERVE_SPAN: usize = 32;
 
-/// Computes the `[start, end)` card range that should be mounted in `cards_row` for a viewport
-/// showing `[first_visible, last_visible)` out of `total` items.
-///
-/// Always returns a non-empty range (`start < end <= total`) whenever `total > 0` so `cards_row`'s
-/// leading/trailing margins stay mathematically invariant (`padding + total * stride`).
-fn compute_virtual_mount_window(
-    first_visible: usize,
-    last_visible: usize,
+/// Expands `[target_start, target_end)` to keep an actively inline-edited card mounted while
+/// scrolling (aligning with macOS/Windows), up to `MAX_INLINE_EDIT_PRESERVE_SPAN` cards so
+/// contiguous `GtkBox` spacer virtualization stays strictly bounded.
+fn preserve_editing_index_in_window(
+    target_start: usize,
+    target_end: usize,
+    editing_idx: Option<usize>,
     total: usize,
-    overscan: usize,
 ) -> (usize, usize) {
-    if total == 0 {
-        return (0, 0);
+    let Some(edit_idx) = editing_idx else {
+        return (target_start, target_end);
+    };
+    if edit_idx >= total || (edit_idx >= target_start && edit_idx < target_end) {
+        return (target_start, target_end);
     }
-    let start = first_visible.saturating_sub(overscan).min(total - 1);
-    let end = last_visible
-        .max(start + 1)
-        .saturating_add(overscan)
-        .min(total);
-    (start, end)
+    let expanded_start = target_start.min(edit_idx);
+    let expanded_end = target_end.max(edit_idx + 1).min(total);
+    if expanded_end.saturating_sub(expanded_start) <= MAX_INLINE_EDIT_PRESERVE_SPAN {
+        (expanded_start, expanded_end)
+    } else {
+        (target_start, target_end)
+    }
 }
 
 /// Computes `(leading_spacer_width, trailing_spacer_width)` in logical pixels so that
@@ -184,7 +218,8 @@ fn compute_virtual_spacer_widths(
 }
 
 /// Computes the physical `(left, right)` X coordinates of logical card `logical_idx` in
-/// `strip_inner` coordinates (handling both LTR and RTL without requiring the card to be mounted).
+/// `strip_inner` coordinates via `crosspaste-ui-core` (handling both LTR and RTL without
+/// requiring the card to be mounted).
 #[allow(clippy::too_many_arguments)]
 fn compute_card_physical_x_bounds(
     logical_idx: usize,
@@ -196,16 +231,32 @@ fn compute_card_physical_x_bounds(
     stride: f64,
     is_rtl: bool,
 ) -> (f64, f64) {
-    if is_rtl {
-        let content_width = padding + (total as f64) * stride;
-        let effective_upper = upper.max(page).max(content_width);
-        let right = (effective_upper - padding - (logical_idx as f64) * stride).max(0.0);
-        let left = (right - card_size).max(0.0);
-        (left, right)
+    let spacing = (stride - card_size).max(0.0);
+    let cards_width = if total > 0 {
+        padding + (total as f64) * stride
     } else {
-        let left = padding + (logical_idx as f64) * stride;
-        (left, left + card_size)
-    }
+        0.0
+    };
+    let extra_trailing_width = if upper > cards_width {
+        upper - cards_width
+    } else {
+        0.0
+    };
+    let metrics = VirtualStripMetrics {
+        item_count: total.min(u32::MAX as usize) as u32,
+        card_size,
+        spacing,
+        leading_padding: padding,
+        trailing_padding: padding,
+        extra_trailing_width,
+        is_rtl,
+    };
+    let left = compute_virtual_card_origin_x(
+        metrics,
+        logical_idx.min(u32::MAX as usize) as u32,
+        page.max(upper),
+    );
+    (left, left + card_size)
 }
 
 /// Callback constructing a single GTK card widget tree on demand for virtualized viewport mounting.
@@ -690,33 +741,62 @@ impl HorizontalCardStrip {
         }
     }
 
+    fn compute_strip_window(
+        &self,
+        total: usize,
+        overscan_cards: u32,
+        use_unallocated_fallback: bool,
+    ) -> (VirtualStripWindow, f64, f64, bool) {
+        let hadj = self.scrolled.hadjustment();
+        let metrics = self.metrics.get();
+        let page = hadj.page_size();
+        let stride = f64::from(metrics.card_stride().max(1));
+        let extra_trailing_width = if self.trailing_spinner_slot.is_visible() {
+            stride
+        } else {
+            0.0
+        };
+        let is_rtl = self.cards_row.direction() == gtk4::TextDirection::Rtl;
+        let (window, effective_scroll_x) = compute_strip_window_for_adjustment(
+            hadj.value(),
+            page,
+            hadj.upper(),
+            f64::from(metrics.padding),
+            f64::from(metrics.card_size),
+            stride,
+            total,
+            extra_trailing_width,
+            overscan_cards,
+            use_unallocated_fallback,
+            is_rtl,
+        );
+        (window, effective_scroll_x, page, is_rtl)
+    }
+
     fn logical_visible_range(
         &self,
         total: usize,
         use_unallocated_fallback: bool,
     ) -> (usize, usize) {
-        let hadj = self.scrolled.hadjustment();
-        let metrics = self.metrics.get();
-        let measured_page = hadj.page_size();
-        // Use GTK's measured viewport whenever allocated (including narrow windows < 4 cards wide);
-        // only fall back to a 4-card estimate before initial layout allocates `page_size`.
-        let page = if measured_page > 0.0 {
-            measured_page
-        } else if use_unallocated_fallback {
-            f64::from(metrics.card_size) * 4.0
-        } else {
-            return (0, 0);
-        };
-        let is_rtl = self.cards_row.direction() == gtk4::TextDirection::Rtl;
-        compute_logical_visible_indices(
-            hadj.value(),
-            page,
-            hadj.upper(),
-            f64::from(metrics.padding),
-            f64::from(metrics.card_stride().max(1)),
+        let (window, _, _, _) = self.compute_strip_window(
             total,
-            is_rtl,
-        )
+            VIRTUAL_STRIP_DEFAULT_OVERSCAN_CARDS,
+            use_unallocated_fallback,
+        );
+        (window.visible_start as usize, window.visible_end as usize)
+    }
+
+    /// Defers a virtual window reconciliation onto the GLib main loop (used after inline title
+    /// editing ends so any temporarily retained off-screen edit card is reclaimed safely).
+    pub fn schedule_virtual_window_sync(self: &Rc<Self>) {
+        let strip_weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(strip) = strip_weak.upgrade() {
+                strip.sync_virtual_window();
+                strip.sync_viewport_activity();
+                strip.sync_prefetch_range();
+            }
+        });
     }
 
     /// Returns the `[start, end)` card index window around the current viewport that should have
@@ -857,17 +937,26 @@ impl HorizontalCardStrip {
         let Some(builder) = self.card_builder.borrow().clone() else {
             return;
         };
-        let (first_visible, last_visible) = self.logical_visible_range(total, true);
-        let (target_start, target_end) = compute_virtual_mount_window(
-            first_visible,
-            last_visible,
-            total,
-            VIRTUAL_MOUNT_OVERSCAN,
-        );
-
+        let (window, _, _, _) =
+            self.compute_strip_window(total, VIRTUAL_STRIP_DEFAULT_OVERSCAN_CARDS, true);
         let cur_start = self.mounted_start.get();
         let cur_len = self.handles.borrow().len();
         let cur_end = cur_start.saturating_add(cur_len);
+
+        // Preserve any card currently being inline-edited across scroll updates (matching macOS/Windows).
+        let editing_idx = {
+            let handles = self.handles.borrow();
+            handles
+                .iter()
+                .position(|h| h.is_editing_title())
+                .map(|local_idx| cur_start + local_idx)
+        };
+        let (target_start, target_end) = preserve_editing_index_in_window(
+            window.mounted_start as usize,
+            window.mounted_end as usize,
+            editing_idx,
+            total,
+        );
 
         if cur_len > 0 && cur_start == target_start && cur_end == target_end {
             self.apply_virtual_spacers(target_start, target_end, total);
@@ -1780,13 +1869,13 @@ impl HorizontalCardStrip {
     fn on_scroll_changed(&self) {
         self.sync_virtual_window();
 
-        let hadj = self.scrolled.hadjustment();
-        let page = hadj.page_size();
         let metrics = self.metrics.get();
         let total = self.total_item_count();
+        let (window, effective_scroll_x, page, is_rtl) =
+            self.compute_strip_window(total, VIRTUAL_STRIP_DEFAULT_OVERSCAN_CARDS, false);
 
         let visible_count = metrics.visible_card_count(page as i32);
-        let (first_visible, last_visible) = self.logical_visible_range(total, false);
+        let first_visible = window.visible_start as usize;
 
         // `ToStartView` appears when scrolled past 3 screens (`firstVisibleItemIndex >= visibleSize * 3`).
         let show_to_start = visible_count > 0 && first_visible >= visible_count * 3;
@@ -1798,8 +1887,15 @@ impl HorizontalCardStrip {
         self.sync_trailing_spinner_state();
         self.sync_prefetch_range();
 
-        // Auto-pagination: when `items.len() - last_visible < visible_count`, load next page.
-        if total > 0 && total.saturating_sub(last_visible) < visible_count {
+        // Unified auto-pagination policy: load next page within 1 viewport width of logical end.
+        let has_more = total > 0 && self.trailing_spinner_slot.is_visible();
+        if should_trigger_virtual_pagination(
+            effective_scroll_x,
+            page,
+            window.content_width,
+            has_more,
+            is_rtl,
+        ) {
             (self.callbacks.on_need_load_more)();
         }
 
@@ -1892,6 +1988,7 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
         on_run_plugin: Rc::new(|_, _, _| {}),
         on_delete: Rc::new(|_| {}),
         on_rename_title: Rc::new(|_, _| {}),
+        on_title_edit_ended: Rc::new(|| {}),
         on_toggle_paste_tag: Rc::new(|_, _| {}),
         on_sync_to_device: Rc::new(|_, _| {}),
         get_paste_detail: Rc::new(|_| None),
@@ -2651,10 +2748,13 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
 
 #[cfg(test)]
 mod removal_slide_tests {
+    use crosspaste_ui_core::VIRTUAL_STRIP_DEFAULT_OVERSCAN_CARDS;
+
     use super::{
-        VIRTUAL_MOUNT_OVERSCAN, compute_card_physical_x_bounds, compute_logical_visible_indices,
-        compute_removal_slide_target, compute_start_scroll_offset, compute_virtual_mount_window,
-        compute_virtual_spacer_widths, is_at_logical_start, is_trailing_slot_in_viewport,
+        MAX_INLINE_EDIT_PRESERVE_SPAN, compute_card_physical_x_bounds,
+        compute_removal_slide_target, compute_start_scroll_offset,
+        compute_strip_window_for_adjustment, compute_virtual_spacer_widths, is_at_logical_start,
+        is_trailing_slot_in_viewport, preserve_editing_index_in_window,
     };
 
     #[test]
@@ -2707,45 +2807,87 @@ mod removal_slide_tests {
 
     #[test]
     fn logical_visible_indices_handle_ltr_and_rtl_layouts() {
+        let card_size = 252.0;
         let stride = 268.0;
         let padding = 16.0;
         let total = 50usize;
         let upper = padding + (total as f64) * stride;
         let page = 1280.0;
 
-        // LTR at offset 0 -> shows cards 0..5.
-        assert_eq!(
-            compute_logical_visible_indices(0.0, page, upper, padding, stride, total, false),
-            (0, 5)
-        );
-        // Narrow 640 px LTR window at offset 11,780 -> measured exclusive end is 47 (not inflated to 48),
-        // keeping the offscreen trailing spinner stopped (`47 + 2 < 50`) and pagination idle.
-        assert_eq!(
-            compute_logical_visible_indices(11_780.0, 640.0, upper, padding, stride, total, false),
-            (43, 47)
-        );
-        // RTL at physical right edge (view_left = upper - page) -> shows logical cards 0..5, NOT tail!
-        assert_eq!(
-            compute_logical_visible_indices(
-                upper - page,
+        let visible_of = |view_left: f64, page: f64, upper: f64, is_rtl: bool| {
+            let (win, _) = compute_strip_window_for_adjustment(
+                view_left,
                 page,
                 upper,
                 padding,
+                card_size,
                 stride,
                 total,
-                true,
-            ),
-            (0, 5)
-        );
+                0.0,
+                VIRTUAL_STRIP_DEFAULT_OVERSCAN_CARDS,
+                false,
+                is_rtl,
+            );
+            (win.visible_start as usize, win.visible_end as usize)
+        };
+
+        // LTR at offset 0 -> shows cards 0..5.
+        assert_eq!(visible_of(0.0, page, upper, false), (0, 5));
+        // Narrow 640 px LTR window at offset 11,780 -> measured exclusive end is 47 (not inflated to 48),
+        // keeping the offscreen trailing spinner stopped (`47 + 2 < 50`) and pagination idle.
+        assert_eq!(visible_of(11_780.0, 640.0, upper, false), (43, 47));
+        // RTL at physical right edge (view_left = upper - page) -> shows logical cards 0..5, NOT tail!
+        assert_eq!(visible_of(upper - page, page, upper, true), (0, 5));
         // RTL scrolled to physical left edge (view_left = 0.0) -> shows oldest cards 45..50.
+        assert_eq!(visible_of(0.0, page, upper, true), (45, 50));
+        // RTL before initial layout allocates upper (upper == 0.0) -> defaults safely to start 0..5.
+        assert_eq!(visible_of(0.0, page, 0.0, true), (0, 5));
+        // RTL before either page or upper is allocated with fallback enabled -> mounts leading cards 0..12.
+        let (rtl_unmeasured, _) = compute_strip_window_for_adjustment(
+            0.0,
+            0.0,
+            0.0,
+            padding,
+            card_size,
+            stride,
+            total,
+            0.0,
+            VIRTUAL_STRIP_DEFAULT_OVERSCAN_CARDS,
+            true,
+            true,
+        );
         assert_eq!(
-            compute_logical_visible_indices(0.0, page, upper, padding, stride, total, true),
+            (rtl_unmeasured.visible_start, rtl_unmeasured.visible_end),
+            (0, 10)
+        );
+        assert_eq!(
+            (rtl_unmeasured.mounted_start, rtl_unmeasured.mounted_end),
+            (0, 12)
+        );
+        // RTL pagination append while GTK's `hadjustment` still carries the pre-append `upper`
+        // and `view_left = 0.0` (viewing logical cards 45..50): translating via distance from
+        // the right edge (`upper - (view_left + page)`) keeps 43..52 mounted instead of jumping
+        // to 93..100 and tearing down visible cards / an open inline title editor.
+        let (rtl_stale_append, _) = compute_strip_window_for_adjustment(
+            0.0,
+            page,
+            upper,
+            padding,
+            card_size,
+            stride,
+            100,
+            0.0,
+            VIRTUAL_STRIP_DEFAULT_OVERSCAN_CARDS,
+            true,
+            true,
+        );
+        assert_eq!(
+            (rtl_stale_append.visible_start, rtl_stale_append.visible_end),
             (45, 50)
         );
-        // RTL before initial layout allocates upper (upper == 0.0) -> defaults safely to start 0..5.
         assert_eq!(
-            compute_logical_visible_indices(0.0, page, 0.0, padding, stride, total, true),
-            (0, 5)
+            (rtl_stale_append.mounted_start, rtl_stale_append.mounted_end),
+            (43, 52)
         );
     }
 
@@ -2777,25 +2919,39 @@ mod removal_slide_tests {
     #[test]
     fn virtual_mount_window_and_spacers_preserve_total_strip_width_invariant() {
         let total = 250usize;
+        let card_size = 252i32;
         let stride = 268i32;
         let padding = 16i32;
         let expected_total_width = padding + (total as i32) * stride;
+        let upper = f64::from(expected_total_width);
+        let page = 1280.0;
 
         for first_visible in [0usize, 1, 5, 42, 120, 245, 249] {
-            let last_visible = (first_visible + 5).min(total);
-            let (start, end) = compute_virtual_mount_window(
-                first_visible,
-                last_visible,
+            let view_left = f64::from(padding) + (first_visible as f64) * f64::from(stride);
+            let (win, _) = compute_strip_window_for_adjustment(
+                view_left,
+                page,
+                upper,
+                f64::from(padding),
+                f64::from(card_size),
+                f64::from(stride),
                 total,
-                VIRTUAL_MOUNT_OVERSCAN,
+                0.0,
+                VIRTUAL_STRIP_DEFAULT_OVERSCAN_CARDS,
+                true,
+                false,
             );
+            let start = win.mounted_start as usize;
+            let end = win.mounted_end as usize;
             assert!(start < end && end <= total);
             let mounted = end - start;
             assert!(
-                mounted <= 5 + 2 * VIRTUAL_MOUNT_OVERSCAN,
+                mounted <= 6 + 2 * (VIRTUAL_STRIP_DEFAULT_OVERSCAN_CARDS as usize),
                 "mounted window must stay O(visible), got {mounted}"
             );
             let (leading, trailing) = compute_virtual_spacer_widths(start, end, total, stride);
+            assert_eq!(leading as f64, win.leading_spacer_width);
+            assert_eq!(trailing as f64, win.trailing_spacer_width);
             let cards_row_with_margins = padding + (mounted as i32) * stride;
             assert_eq!(
                 leading + cards_row_with_margins + trailing,
@@ -2803,11 +2959,50 @@ mod removal_slide_tests {
             );
         }
 
-        assert_eq!(
-            compute_virtual_mount_window(0, 0, 0, VIRTUAL_MOUNT_OVERSCAN),
-            (0, 0)
+        let (empty_win, _) = compute_strip_window_for_adjustment(
+            0.0,
+            page,
+            0.0,
+            f64::from(padding),
+            f64::from(card_size),
+            f64::from(stride),
+            0,
+            0.0,
+            VIRTUAL_STRIP_DEFAULT_OVERSCAN_CARDS,
+            true,
+            false,
         );
+        assert_eq!((empty_win.mounted_start, empty_win.mounted_end), (0, 0));
         assert_eq!(compute_virtual_spacer_widths(0, 0, 0, stride), (0, 0));
+    }
+
+    #[test]
+    fn inline_edit_preserve_keeps_editing_card_mounted_within_span_cap() {
+        // Already inside target window -> unchanged.
+        assert_eq!(
+            preserve_editing_index_in_window(10, 19, Some(12), 100),
+            (10, 19)
+        );
+        // Nearby off-screen editing card on leading side -> expanded to preserve editor widget.
+        assert_eq!(
+            preserve_editing_index_in_window(10, 19, Some(4), 100),
+            (4, 19)
+        );
+        // Nearby off-screen editing card on trailing side -> expanded to preserve editor widget.
+        assert_eq!(
+            preserve_editing_index_in_window(10, 19, Some(25), 100),
+            (10, 26)
+        );
+        // Far away editing card exceeding span cap -> falls back to bounded target window.
+        assert_eq!(
+            preserve_editing_index_in_window(50, 59, Some(50 - MAX_INLINE_EDIT_PRESERVE_SPAN), 100),
+            (50, 59)
+        );
+        // None -> unchanged.
+        assert_eq!(
+            preserve_editing_index_in_window(10, 19, None, 100),
+            (10, 19)
+        );
     }
 
     #[test]

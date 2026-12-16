@@ -37,6 +37,7 @@ pub mod storage;
 pub mod sync_progress;
 pub mod theme;
 pub mod updates;
+pub mod virtual_strip;
 
 pub use card_display::{
     AnimatedFrameSamplingPlan, BoundedDisplayText, CARD_DRAG_PREVIEW_OPACITY,
@@ -246,4 +247,10 @@ pub use updates::{
     RELEASES_PAGE_URL, ReleaseMetadata, UPDATE_METADATA_PROPERTIES_URL, UPDATE_VERSION_API_URL,
     UpdateCheckEvaluation, UpdateEndpoints, evaluate_release_metadata, is_valid_proxy_port,
     normalize_proxy_type, parse_desktop_version_json, parse_metadata_properties,
+};
+pub use virtual_strip::{
+    VIRTUAL_STRIP_DEFAULT_OVERSCAN_CARDS, VIRTUAL_STRIP_UNMEASURED_FALLBACK_CARDS,
+    VirtualStripMetrics, VirtualStripWindow, compute_virtual_card_origin_x,
+    compute_virtual_strip_content_width, compute_virtual_strip_window,
+    should_trigger_virtual_pagination,
 };

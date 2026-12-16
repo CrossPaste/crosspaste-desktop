@@ -56,6 +56,7 @@ pub struct CardCallbacks {
     pub on_run_plugin: RunPluginFn,
     pub on_delete: Rc<dyn Fn(i64)>,
     pub on_rename_title: Rc<dyn Fn(i64, String)>,
+    pub on_title_edit_ended: Rc<dyn Fn()>,
     pub on_toggle_paste_tag: Rc<dyn Fn(i64, i64)>,
     pub on_sync_to_device: Rc<dyn Fn(i64, String)>,
     pub get_paste_detail: Rc<dyn Fn(i64) -> Option<PasteDetailViewModel>>,
@@ -125,9 +126,13 @@ pub struct RenderedCardHandle {
     anim_paintable: RefCell<Option<SmartImagePaintable>>,
     loading_spinner: RefCell<Option<gtk4::Spinner>>,
     viewport_active: Cell<bool>,
+    editing_title: Rc<Cell<bool>>,
 }
 
 impl RenderedCardHandle {
+    pub fn is_editing_title(&self) -> bool {
+        self.editing_title.get()
+    }
     pub fn set_selected(&self, selected: bool) {
         if selected {
             self.root.add_css_class("cp-selected");
@@ -404,6 +409,7 @@ pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
     let mut media_slot = CardMediaSlot::None;
     let mut anim_paintable = None;
     let mut loading_spinner = None;
+    let mut editing_title = Rc::new(Cell::new(false));
 
     if card.is_loading {
         let (loading_view, track, fill, shimmer) = build_loading_skeleton(ctx);
@@ -428,6 +434,7 @@ pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
         header_css_provider = Some(header_parts.css_provider);
         header_fg = header_parts.fg;
         header_right_slot = Some(header_parts.right_slot);
+        editing_title = header_parts.editing_title;
 
         let body_parts = build_card_body(ctx, initial_active);
         body_parts.widget.set_vexpand(true);
@@ -500,6 +507,7 @@ pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
         anim_paintable: RefCell::new(anim_paintable),
         loading_spinner: RefCell::new(loading_spinner),
         viewport_active: Cell::new(initial_active),
+        editing_title,
     }
 }
 
@@ -1489,6 +1497,7 @@ struct CardHeaderParts {
     css_provider: gtk4::CssProvider,
     fg: Rc<Cell<ArgbColor>>,
     right_slot: gtk4::Box,
+    editing_title: Rc<Cell<bool>>,
 }
 
 fn build_card_header(ctx: &CardRenderContext<'_>) -> CardHeaderParts {
@@ -1551,12 +1560,15 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> CardHeaderParts {
     // avoiding per-card IM context and 3 event controllers during strip rendering/scrolling.
     // Keep the untruncated title here so inline rename preserves long saved names intact.
     let original_title = Rc::new(RefCell::new(full_title));
+    let editing_title = Rc::new(Cell::new(false));
     {
         let host_weak = title_host.downgrade();
         let label_weak = title_label.downgrade();
         let orig_ref = original_title;
         let fg_ref = fg_cell.clone();
         let on_rename = ctx.callbacks.on_rename_title.clone();
+        let on_title_edit_ended = ctx.callbacks.on_title_edit_ended.clone();
+        let editing_flag = editing_title.clone();
         let paste_id = card.id;
         let click = gtk4::GestureClick::new();
         click.set_button(1);
@@ -1588,6 +1600,7 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> CardHeaderParts {
                 ),
             );
 
+            editing_flag.set(true);
             label.set_visible(false);
             host.append(&entry);
             entry.grab_focus();
@@ -1600,13 +1613,17 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> CardHeaderParts {
                 let entry_w = entry.downgrade();
                 let orig = orig_ref.clone();
                 let rename_cb = on_rename.clone();
+                let edit_ended_cb = on_title_edit_ended.clone();
+                let editing_flag = editing_flag.clone();
                 Rc::new(move |cancel: bool| {
                     if committed.replace(true) {
                         return;
                     }
+                    editing_flag.set(false);
                     let (Some(host), Some(label), Some(entry)) =
                         (host_w.upgrade(), label_w.upgrade(), entry_w.upgrade())
                     else {
+                        edit_ended_cb();
                         return;
                     };
                     if !cancel {
@@ -1625,6 +1642,7 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> CardHeaderParts {
                     }
                     host.remove(&entry);
                     label.set_visible(true);
+                    edit_ended_cb();
                 })
             };
 
@@ -1707,6 +1725,7 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> CardHeaderParts {
         css_provider,
         fg: fg_cell,
         right_slot,
+        editing_title,
     }
 }
 

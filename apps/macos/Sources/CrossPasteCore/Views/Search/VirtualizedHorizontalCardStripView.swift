@@ -5,6 +5,10 @@ import SwiftUI
 /// Pure O(1) horizontal geometry math for the virtualized clipboard card strip (matching Kotlin
 /// `SidePasteboardContentView` leading/inter-item/trailing `SearchWindowMetrics.padding` spacing).
 public struct VirtualizedCardStripGeometry: Equatable, Sendable {
+    public static var defaultOverscanCards: Int {
+        Int(virtualStripDefaultOverscanCards())
+    }
+
     public let cardSize: CGFloat
     public let spacing: CGFloat
 
@@ -17,11 +21,28 @@ public struct VirtualizedCardStripGeometry: Equatable, Sendable {
         max(1, cardSize + spacing)
     }
 
+    private func makeMetrics(
+        itemCount: Int,
+        hasMore: Bool,
+        isRightToLeft: Bool
+    ) -> UiVirtualStripMetrics {
+        UiVirtualStripMetrics(
+            itemCount: UInt32(max(0, itemCount)),
+            cardSize: Double(cardSize),
+            spacing: Double(spacing),
+            leadingPadding: Double(spacing),
+            trailingPadding: Double(spacing),
+            extraTrailingWidth: hasMore ? Double(stride) : 0.0,
+            isRtl: isRightToLeft
+        )
+    }
+
     public func contentWidth(itemCount: Int, hasMore: Bool) -> CGFloat {
-        guard itemCount > 0 else { return 0 }
-        let cardsSpan = spacing + CGFloat(itemCount) * stride
-        let footerSpan = hasMore ? stride : 0
-        return cardsSpan + footerSpan
+        CGFloat(
+            computeVirtualStripContentWidth(
+                metrics: makeMetrics(itemCount: itemCount, hasMore: hasMore, isRightToLeft: false)
+            )
+        )
     }
 
     public func cardOriginX(
@@ -31,11 +52,13 @@ public struct VirtualizedCardStripGeometry: Equatable, Sendable {
         viewportWidth: CGFloat,
         isRightToLeft: Bool
     ) -> CGFloat {
-        if isRightToLeft {
-            let rightEdge = max(contentWidth(itemCount: itemCount, hasMore: hasMore), viewportWidth)
-            return rightEdge - spacing - CGFloat(index) * stride - cardSize
-        }
-        return spacing + CGFloat(index) * stride
+        CGFloat(
+            computeVirtualCardOriginX(
+                metrics: makeMetrics(itemCount: itemCount, hasMore: hasMore, isRightToLeft: isRightToLeft),
+                index: UInt32(max(0, index)),
+                viewportWidth: Double(max(0, viewportWidth))
+            )
+        )
     }
 
     public func footerOriginX(
@@ -61,27 +84,17 @@ public struct VirtualizedCardStripGeometry: Equatable, Sendable {
         itemCount: Int,
         hasMore: Bool,
         isRightToLeft: Bool,
-        overscan: Int = 2
+        overscan: Int = VirtualizedCardStripGeometry.defaultOverscanCards
     ) -> Range<Int> {
-        guard itemCount > 0, viewportWidth > 0 else { return 0 ..< 0 }
-        let clampedOffset = max(0, offsetX)
-        let pad = max(0, overscan)
-
-        let rawStart: Int
-        let rawEnd: Int
-        if isRightToLeft {
-            let rightEdge = max(contentWidth(itemCount: itemCount, hasMore: hasMore), viewportWidth)
-            let distStart = max(0, rightEdge - (clampedOffset + viewportWidth))
-            let distEnd = max(0, rightEdge - clampedOffset)
-            rawStart = Int(floor((distStart - spacing) / stride))
-            rawEnd = Int(floor((distEnd - spacing) / stride))
-        } else {
-            rawStart = Int(floor((clampedOffset - spacing) / stride))
-            rawEnd = Int(floor((clampedOffset + viewportWidth - spacing) / stride))
-        }
-
-        let start = max(0, rawStart - pad)
-        let end = min(itemCount, rawEnd + 1 + pad)
+        let window = computeVirtualStripWindow(
+            metrics: makeMetrics(itemCount: itemCount, hasMore: hasMore, isRightToLeft: isRightToLeft),
+            scrollOffsetX: Double(offsetX),
+            viewportWidth: Double(viewportWidth),
+            overscanCards: UInt32(max(0, overscan)),
+            useUnmeasuredFallback: false
+        )
+        let start = Int(window.mountedStart)
+        let end = Int(window.mountedEnd)
         guard start < end else { return 0 ..< 0 }
         return start ..< end
     }
@@ -92,7 +105,7 @@ public struct VirtualizedCardStripGeometry: Equatable, Sendable {
         itemCount: Int,
         hasMore: Bool,
         isRightToLeft: Bool,
-        overscan: Int = 2
+        overscan: Int = VirtualizedCardStripGeometry.defaultOverscanCards
     ) -> Bool {
         guard hasMore, itemCount > 0, viewportWidth > 0 else { return false }
         let footerLeft = footerOriginX(
@@ -106,6 +119,23 @@ public struct VirtualizedCardStripGeometry: Equatable, Sendable {
         let minX = max(0, offsetX) - overscanPx
         let maxX = max(0, offsetX) + viewportWidth + overscanPx
         return footerRight > minX && footerLeft < maxX
+    }
+
+    public func shouldTriggerPagination(
+        offsetX: CGFloat,
+        viewportWidth: CGFloat,
+        itemCount: Int,
+        hasMore: Bool,
+        isRightToLeft: Bool
+    ) -> Bool {
+        let width = contentWidth(itemCount: itemCount, hasMore: hasMore)
+        return shouldTriggerVirtualPagination(
+            scrollOffsetX: Double(offsetX),
+            viewportWidth: Double(viewportWidth),
+            contentWidth: Double(width),
+            hasMore: hasMore,
+            isRtl: isRightToLeft
+        )
     }
 }
 
@@ -294,7 +324,7 @@ struct VirtualizedHorizontalCardStripView: NSViewRepresentable {
             }
         }
 
-        private static let overscanCards: Int = 2
+        private static let overscanCards: Int = VirtualizedCardStripGeometry.defaultOverscanCards
         private static let maxRecycledPoolSize: Int = 4
 
         var parent: VirtualizedHorizontalCardStripView
@@ -619,6 +649,12 @@ struct VirtualizedHorizontalCardStripView: NSViewRepresentable {
                     isRTL: isRTL,
                     forceRefresh: false
                 )
+                checkAutoPaginationIfNeeded(
+                    geometry: geometry,
+                    offsetX: offsetX,
+                    viewportWidth: viewportWidth,
+                    isRTL: isRTL
+                )
                 return
             }
 
@@ -744,19 +780,40 @@ struct VirtualizedHorizontalCardStripView: NSViewRepresentable {
                 forceRefresh: forceContentRefresh
             )
 
-            // 3. Trigger pagination asynchronously when approaching the last 10 cards.
-            if parent.hasMore,
-               !parent.isLoadingMore,
-               !items.isEmpty,
-               visibleRange.upperBound >= max(0, items.count - 10),
-               lastLoadMoreRequestedCount != items.count
-            {
-                lastLoadMoreRequestedCount = items.count
-                let store = parent.store
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        store.loadMoreIfNeeded()
-                    }
+            // 3. Trigger pagination asynchronously when remaining extent is within 1 viewport width.
+            checkAutoPaginationIfNeeded(
+                geometry: geometry,
+                offsetX: offsetX,
+                viewportWidth: viewportWidth,
+                isRTL: isRTL
+            )
+        }
+
+        private func checkAutoPaginationIfNeeded(
+            geometry: VirtualizedCardStripGeometry,
+            offsetX: CGFloat,
+            viewportWidth: CGFloat,
+            isRTL: Bool
+        ) {
+            let items = parent.items
+            guard parent.hasMore,
+                  !parent.isLoadingMore,
+                  !items.isEmpty,
+                  lastLoadMoreRequestedCount != items.count
+            else { return }
+            guard geometry.shouldTriggerPagination(
+                offsetX: offsetX,
+                viewportWidth: viewportWidth,
+                itemCount: items.count,
+                hasMore: parent.hasMore,
+                isRightToLeft: isRTL
+            ) else { return }
+
+            lastLoadMoreRequestedCount = items.count
+            let store = parent.store
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    store.loadMoreIfNeeded()
                 }
             }
         }

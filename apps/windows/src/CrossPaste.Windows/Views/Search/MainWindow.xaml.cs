@@ -64,7 +64,7 @@ public sealed partial class MainWindow : Window
     private readonly Dictionary<long, PasteCardControl> _cardControlsById = new();
     private readonly List<long> _renderedCardIds = new();
     private readonly Stack<PasteCardControl> _recycledCardPool = new();
-    private const int MaxRecycledCards = 24;
+    private const int MaxRecycledCards = 8;
     private CardStripVirtualWindow _renderedVirtualWindow;
     private double _renderedVirtualCardSize;
 
@@ -1979,12 +1979,16 @@ public sealed partial class MainWindow : Window
             return;
         }
         var viewportWidth = CardStripScrollViewer.ViewportWidth;
-        if (viewportWidth <= 0)
-        {
-            return;
-        }
-        var remainingPx = CardStripScrollViewer.ScrollableWidth - CardStripScrollViewer.HorizontalOffset;
-        if (remainingPx <= viewportWidth)
+        var contentWidth = CardStripVirtualWindow.ComputeContentWidth(
+            _historyStore.Items.Count,
+            _renderedHasMoreSlot,
+            metrics.CardSize,
+            SearchWindowMetrics.Padding);
+        if (CardStripVirtualWindow.ShouldTriggerPagination(
+            horizontalOffset: CardStripScrollViewer.HorizontalOffset,
+            viewportWidth: viewportWidth,
+            contentWidth: contentWidth,
+            hasMore: _historyStore.HasMore))
         {
             _ = _historyStore.LoadMoreAsync(allowRetryFailedCursor: false);
         }

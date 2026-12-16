@@ -1,3 +1,5 @@
+using CrossPaste.FFI;
+
 namespace CrossPaste.Core;
 
 /// <summary>
@@ -140,12 +142,13 @@ public sealed class HorizontalWheelScrollTranslator
 }
 
 /// <summary>
-/// Pure fixed-stride viewport virtualization math for the uniform square horizontal card strip.
+/// Pure fixed-stride viewport virtualization math for the uniform square horizontal card strip,
+/// backed by <c>crosspaste-ui-core</c> via <c>crosspaste-ffi</c>.
 /// </summary>
 public readonly record struct CardStripVirtualWindow(int StartIndex, int EndIndexExclusive)
 {
-    public const int DefaultBufferCards = 6;
-    private const int FallbackVisibleCardsWhenUnmeasured = 10;
+    public static int DefaultBufferCards =>
+        (int)CrosspasteFfiMethods.VirtualStripDefaultOverscanCards();
 
     public int Count => Math.Max(0, EndIndexExclusive - StartIndex);
 
@@ -154,27 +157,47 @@ public readonly record struct CardStripVirtualWindow(int StartIndex, int EndInde
     public static bool ShouldUpdateDimension(double current, double target, double epsilon = 0.5) =>
         double.IsNaN(current) || double.IsInfinity(current) || Math.Abs(current - target) > epsilon;
 
+    private static UiVirtualStripMetrics MakeMetrics(
+        int itemCount,
+        bool showHasMoreSlot,
+        double cardSize,
+        double spacing,
+        bool isRightToLeft = false)
+    {
+        var sanitizedCardSize = double.IsFinite(cardSize) ? Math.Max(1.0, cardSize) : 1.0;
+        var sanitizedSpacing = double.IsFinite(spacing) ? Math.Max(0.0, spacing) : 0.0;
+        var stride = Math.Max(1.0, sanitizedCardSize + sanitizedSpacing);
+        return new UiVirtualStripMetrics(
+            ItemCount: (uint)Math.Max(0, itemCount),
+            CardSize: sanitizedCardSize,
+            Spacing: sanitizedSpacing,
+            LeadingPadding: sanitizedSpacing,
+            TrailingPadding: sanitizedSpacing,
+            ExtraTrailingWidth: showHasMoreSlot ? stride : 0.0,
+            IsRtl: isRightToLeft);
+    }
+
     public static double ComputeCardLeft(int index, double cardSize, double spacing)
     {
-        var stride = Math.Max(1.0, cardSize + spacing);
-        return spacing + index * stride;
+        var safeIndex = Math.Max(0, index);
+        var metrics = MakeMetrics(
+            itemCount: safeIndex + 1,
+            showHasMoreSlot: false,
+            cardSize: cardSize,
+            spacing: spacing);
+        return CrosspasteFfiMethods.ComputeVirtualCardOriginX(
+            metrics,
+            (uint)safeIndex,
+            viewportWidth: 0.0);
     }
 
     public static double ComputeContentWidth(
         int itemCount,
         bool showHasMoreSlot,
         double cardSize,
-        double spacing)
-    {
-        var totalSlots = itemCount + (showHasMoreSlot ? 1 : 0);
-        if (totalSlots <= 0)
-        {
-            return 0.0;
-        }
-
-        // Leading spacing + totalSlots * cardSize + (totalSlots - 1) * spacing + trailing spacing
-        return spacing + totalSlots * (cardSize + spacing);
-    }
+        double spacing) =>
+        CrosspasteFfiMethods.ComputeVirtualStripContentWidth(
+            MakeMetrics(itemCount, showHasMoreSlot, cardSize, spacing));
 
     public static CardStripVirtualWindow Calculate(
         int itemCount,
@@ -182,24 +205,33 @@ public readonly record struct CardStripVirtualWindow(int StartIndex, int EndInde
         double viewportWidth,
         double cardSize,
         double spacing,
-        int bufferCards = DefaultBufferCards)
+        int? bufferCards = null)
     {
         if (itemCount <= 0)
         {
             return new CardStripVirtualWindow(0, 0);
         }
 
-        var stride = Math.Max(1.0, cardSize + spacing);
-        var effectiveViewport = viewportWidth > 1.0
-            ? viewportWidth
-            : stride * FallbackVisibleCardsWhenUnmeasured;
-        var offset = Math.Max(0.0, horizontalOffset);
-
-        var firstVisible = (int)Math.Floor(Math.Max(0.0, offset - spacing) / stride);
-        var lastVisible = (int)Math.Ceiling(Math.Max(0.0, offset + effectiveViewport - spacing) / stride);
-
-        var start = Math.Clamp(firstVisible - bufferCards, 0, itemCount);
-        var end = Math.Clamp(lastVisible + bufferCards, start, itemCount);
-        return new CardStripVirtualWindow(start, end);
+        var overscan = (uint)Math.Max(0, bufferCards ?? DefaultBufferCards);
+        var window = CrosspasteFfiMethods.ComputeVirtualStripWindow(
+            MakeMetrics(itemCount, showHasMoreSlot: false, cardSize, spacing),
+            scrollOffsetX: horizontalOffset,
+            viewportWidth: viewportWidth,
+            overscanCards: overscan,
+            useUnmeasuredFallback: true);
+        return new CardStripVirtualWindow((int)window.MountedStart, (int)window.MountedEnd);
     }
+
+    public static bool ShouldTriggerPagination(
+        double horizontalOffset,
+        double viewportWidth,
+        double contentWidth,
+        bool hasMore,
+        bool isRightToLeft = false) =>
+        CrosspasteFfiMethods.ShouldTriggerVirtualPagination(
+            scrollOffsetX: horizontalOffset,
+            viewportWidth: viewportWidth,
+            contentWidth: contentWidth,
+            hasMore: hasMore,
+            isRtl: isRightToLeft);
 }

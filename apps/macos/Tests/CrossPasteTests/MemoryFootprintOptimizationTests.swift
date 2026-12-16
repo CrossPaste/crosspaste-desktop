@@ -1877,6 +1877,56 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
             overscan: 2
         )
         XCTAssertEqual(rtlStart, 0 ..< 7)
+
+        // Core default overscan and unified 1-viewport pagination rule across LTR & RTL.
+        XCTAssertEqual(VirtualizedCardStripGeometry.defaultOverscanCards, 2)
+        let totalWithMore = geometry.contentWidth(itemCount: 100, hasMore: true)
+        let maxScroll = totalWithMore - 1200
+        XCTAssertFalse(
+            geometry.shouldTriggerPagination(
+                offsetX: 0,
+                viewportWidth: 1200,
+                itemCount: 100,
+                hasMore: true,
+                isRightToLeft: false
+            )
+        )
+        XCTAssertTrue(
+            geometry.shouldTriggerPagination(
+                offsetX: maxScroll - 1200,
+                viewportWidth: 1200,
+                itemCount: 100,
+                hasMore: true,
+                isRightToLeft: false
+            )
+        )
+        XCTAssertFalse(
+            geometry.shouldTriggerPagination(
+                offsetX: maxScroll,
+                viewportWidth: 1200,
+                itemCount: 100,
+                hasMore: true,
+                isRightToLeft: true
+            )
+        )
+        XCTAssertTrue(
+            geometry.shouldTriggerPagination(
+                offsetX: 1200,
+                viewportWidth: 1200,
+                itemCount: 100,
+                hasMore: true,
+                isRightToLeft: true
+            )
+        )
+        XCTAssertFalse(
+            geometry.shouldTriggerPagination(
+                offsetX: maxScroll,
+                viewportWidth: 1200,
+                itemCount: 100,
+                hasMore: false,
+                isRightToLeft: false
+            )
+        )
     }
 
     @MainActor

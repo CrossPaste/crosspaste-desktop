@@ -5972,6 +5972,117 @@ pub fn reconcile_history_selection(
     )
 }
 
+// MARK: - Horizontal Virtualized Card Strip Geometry
+
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct UiVirtualStripMetrics {
+    pub item_count: u32,
+    pub card_size: f64,
+    pub spacing: f64,
+    pub leading_padding: f64,
+    pub trailing_padding: f64,
+    pub extra_trailing_width: f64,
+    pub is_rtl: bool,
+}
+
+impl From<UiVirtualStripMetrics> for ui::VirtualStripMetrics {
+    fn from(value: UiVirtualStripMetrics) -> Self {
+        Self {
+            item_count: value.item_count,
+            card_size: value.card_size,
+            spacing: value.spacing,
+            leading_padding: value.leading_padding,
+            trailing_padding: value.trailing_padding,
+            extra_trailing_width: value.extra_trailing_width,
+            is_rtl: value.is_rtl,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct UiVirtualStripWindow {
+    pub visible_start: u32,
+    pub visible_end: u32,
+    pub mounted_start: u32,
+    pub mounted_end: u32,
+    pub content_width: f64,
+    pub leading_spacer_width: f64,
+    pub trailing_spacer_width: f64,
+}
+
+impl From<ui::VirtualStripWindow> for UiVirtualStripWindow {
+    fn from(value: ui::VirtualStripWindow) -> Self {
+        Self {
+            visible_start: value.visible_start,
+            visible_end: value.visible_end,
+            mounted_start: value.mounted_start,
+            mounted_end: value.mounted_end,
+            content_width: value.content_width,
+            leading_spacer_width: value.leading_spacer_width,
+            trailing_spacer_width: value.trailing_spacer_width,
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn virtual_strip_default_overscan_cards() -> u32 {
+    ui::VIRTUAL_STRIP_DEFAULT_OVERSCAN_CARDS
+}
+
+#[uniffi::export]
+pub fn virtual_strip_unmeasured_fallback_cards() -> u32 {
+    ui::VIRTUAL_STRIP_UNMEASURED_FALLBACK_CARDS
+}
+
+#[uniffi::export]
+pub fn compute_virtual_strip_content_width(metrics: UiVirtualStripMetrics) -> f64 {
+    ui::compute_virtual_strip_content_width(metrics.into())
+}
+
+#[uniffi::export]
+pub fn compute_virtual_strip_window(
+    metrics: UiVirtualStripMetrics,
+    scroll_offset_x: f64,
+    viewport_width: f64,
+    overscan_cards: u32,
+    use_unmeasured_fallback: bool,
+) -> UiVirtualStripWindow {
+    ui::compute_virtual_strip_window(
+        metrics.into(),
+        scroll_offset_x,
+        viewport_width,
+        overscan_cards,
+        use_unmeasured_fallback,
+    )
+    .into()
+}
+
+#[uniffi::export]
+pub fn compute_virtual_card_origin_x(
+    metrics: UiVirtualStripMetrics,
+    index: u32,
+    viewport_width: f64,
+) -> f64 {
+    ui::compute_virtual_card_origin_x(metrics.into(), index, viewport_width)
+}
+
+#[uniffi::export]
+pub fn should_trigger_virtual_pagination(
+    scroll_offset_x: f64,
+    viewport_width: f64,
+    content_width: f64,
+    has_more: bool,
+    is_rtl: bool,
+) -> bool {
+    ui::should_trigger_virtual_pagination(
+        scroll_offset_x,
+        viewport_width,
+        content_width,
+        has_more,
+        is_rtl,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6605,5 +6716,71 @@ mod tests {
         assert!(next_page.applied);
         assert_eq!(next_page.appended_page_indices, vec![1]);
         assert!(!next_page.state.has_more);
+    }
+
+    #[test]
+    fn virtual_strip_ffi_helpers_match_ui_core() {
+        assert_eq!(virtual_strip_default_overscan_cards(), 2);
+        assert_eq!(virtual_strip_unmeasured_fallback_cards(), 10);
+
+        let ltr = UiVirtualStripMetrics {
+            item_count: 100,
+            card_size: 260.0,
+            spacing: 12.0,
+            leading_padding: 12.0,
+            trailing_padding: 12.0,
+            extra_trailing_width: 272.0,
+            is_rtl: false,
+        };
+        let expected_width = 12.0 + 101.0 * 272.0;
+        assert_eq!(compute_virtual_strip_content_width(ltr), expected_width);
+        assert_eq!(compute_virtual_card_origin_x(ltr, 0, 1200.0), 12.0);
+        assert_eq!(
+            compute_virtual_card_origin_x(ltr, 100, 1200.0),
+            12.0 + 100.0 * 272.0
+        );
+
+        let win = compute_virtual_strip_window(
+            ltr,
+            13_600.0,
+            1200.0,
+            virtual_strip_default_overscan_cards(),
+            false,
+        );
+        assert_eq!((win.visible_start, win.visible_end), (49, 55));
+        assert_eq!((win.mounted_start, win.mounted_end), (47, 57));
+        assert_eq!(win.content_width, expected_width);
+        assert_eq!(win.leading_spacer_width, 47.0 * 272.0);
+        assert_eq!(win.trailing_spacer_width, 43.0 * 272.0);
+
+        let max_scroll = expected_width - 1200.0;
+        assert!(!should_trigger_virtual_pagination(
+            0.0,
+            1200.0,
+            expected_width,
+            true,
+            false,
+        ));
+        assert!(should_trigger_virtual_pagination(
+            max_scroll - 1200.0,
+            1200.0,
+            expected_width,
+            true,
+            false,
+        ));
+        assert!(!should_trigger_virtual_pagination(
+            max_scroll,
+            1200.0,
+            expected_width,
+            true,
+            true,
+        ));
+        assert!(should_trigger_virtual_pagination(
+            1200.0,
+            1200.0,
+            expected_width,
+            true,
+            true,
+        ));
     }
 }
