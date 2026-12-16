@@ -4472,6 +4472,31 @@ impl From<ui::AnimatedFrameSamplingPlan> for UiAnimatedFrameSamplingPlan {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct UiLongScreenshotTopSlicePlan {
+    pub scaled_width: u32,
+    pub scaled_height: u32,
+    pub needs_scaling: bool,
+    pub bounds_x: u32,
+    pub bounds_y: u32,
+    pub slice_width: u32,
+    pub slice_height: u32,
+}
+
+impl From<ui::LongScreenshotTopSlicePlan> for UiLongScreenshotTopSlicePlan {
+    fn from(value: ui::LongScreenshotTopSlicePlan) -> Self {
+        Self {
+            scaled_width: value.scaled_width,
+            scaled_height: value.scaled_height,
+            needs_scaling: value.needs_scaling,
+            bounds_x: value.bounds_x,
+            bounds_y: value.bounds_y,
+            slice_width: value.slice_width,
+            slice_height: value.slice_height,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct UiDecodedTransformSizes {
     pub transform_scaled_width: u32,
     pub transform_scaled_height: u32,
@@ -4576,6 +4601,16 @@ impl From<ui::CardDragAnchorPoint> for UiCardDragAnchorPoint {
 }
 
 #[uniffi::export]
+pub fn smart_image_card_decode_max_cap() -> u32 {
+    ui::SMART_IMAGE_CARD_DECODE_MAX_CAP
+}
+
+#[uniffi::export]
+pub fn smart_image_min_top_slice_target_px() -> u32 {
+    ui::SMART_IMAGE_MIN_TOP_SLICE_TARGET_PX
+}
+
+#[uniffi::export]
 pub fn smart_image_is_long_screenshot(
     strategy: UiSmartImageStrategyConfig,
     src_width: f64,
@@ -4604,17 +4639,39 @@ pub fn smart_image_compute_request_size(
     src_height: f64,
     dst_width: f64,
     dst_height: f64,
-    include_fill_width: bool,
 ) -> UiLogicalSize {
     ui::SmartImageDisplayStrategy::from(strategy)
-        .compute_request_size(
-            src_width,
-            src_height,
-            dst_width,
-            dst_height,
-            include_fill_width,
-        )
+        .compute_request_size(src_width, src_height, dst_width, dst_height)
         .into()
+}
+
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn smart_image_compute_long_screenshot_top_slice_plan(
+    strategy: UiSmartImageStrategyConfig,
+    raw_width: u32,
+    raw_height: u32,
+    oriented_width: u32,
+    oriented_height: u32,
+    is_normal_exif_orientation: bool,
+    target_width_px: u32,
+    target_height_px: u32,
+    max_dim_cap_px: u32,
+    max_scaled_height: u32,
+) -> Option<UiLongScreenshotTopSlicePlan> {
+    ui::SmartImageDisplayStrategy::from(strategy)
+        .compute_long_screenshot_top_slice_plan(
+            raw_width,
+            raw_height,
+            oriented_width,
+            oriented_height,
+            is_normal_exif_orientation,
+            target_width_px,
+            target_height_px,
+            max_dim_cap_px,
+            max_scaled_height,
+        )
+        .map(Into::into)
 }
 
 #[uniffi::export]
@@ -6215,6 +6272,34 @@ mod tests {
         let long = smart_image_compute(cfg, 1080.0, 4000.0, 252.0, 192.0);
         assert_eq!(long.content_scale, UiSmartImageContentScale::FillWidth);
         assert_eq!(long.alignment, UiSmartImageAlignment::TopCenter);
+        assert_eq!(smart_image_card_decode_max_cap(), 2048);
+        assert_eq!(smart_image_min_top_slice_target_px(), 64);
+        let req_long = smart_image_compute_request_size(cfg, 1080.0, 4000.0, 504.0, 384.0);
+        assert!((req_long.width - 504.0).abs() < 0.5);
+        assert!((req_long.height - 1866.67).abs() < 0.5);
+        assert_eq!(
+            smart_image_compute_long_screenshot_top_slice_plan(
+                cfg,
+                1000,
+                12000,
+                1000,
+                12000,
+                true,
+                504,
+                400,
+                smart_image_card_decode_max_cap(),
+                65535,
+            ),
+            Some(UiLongScreenshotTopSlicePlan {
+                scaled_width: 504,
+                scaled_height: 6048,
+                needs_scaling: true,
+                bounds_x: 0,
+                bounds_y: 0,
+                slice_width: 504,
+                slice_height: 504,
+            })
+        );
         assert_eq!(
             smart_image_compute_decode_max_pixel_size(
                 cfg,
@@ -6222,7 +6307,7 @@ mod tests {
                 Some(1080.0),
                 504.0,
                 384.0,
-                4096,
+                smart_image_card_decode_max_cap(),
                 1.0,
                 1.0,
             ),

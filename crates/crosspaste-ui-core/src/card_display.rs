@@ -26,7 +26,11 @@ use crate::rich_text::{
 pub const SMART_IMAGE_DEFAULT_LONG_SCREENSHOT_THRESHOLD: f64 = 3.0;
 pub const SMART_IMAGE_DEFAULT_LONG_SCREENSHOT_MIN_HEIGHT: f64 = 2000.0;
 pub const SMART_IMAGE_DEFAULT_ASPECT_RATIO_DIFF_THRESHOLD: f64 = 0.3;
-pub const SMART_IMAGE_DEFAULT_DECODE_MAX_CAP: u32 = 4096;
+/// Unified static image card decode dimension cap (`2048 px`) shared across macOS, Windows, and Linux.
+pub const SMART_IMAGE_CARD_DECODE_MAX_CAP: u32 = 2048;
+pub const SMART_IMAGE_DEFAULT_DECODE_MAX_CAP: u32 = SMART_IMAGE_CARD_DECODE_MAX_CAP;
+/// Minimum target edge (`64 px`) used when clamping long-screenshot top-slice targets.
+pub const SMART_IMAGE_MIN_TOP_SLICE_TARGET_PX: u32 = 64;
 
 /// Scaling rule chosen by [`SmartImageDisplayStrategy::compute`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +64,18 @@ pub struct SmartImageDrawRect {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+}
+
+/// Scale + top-band crop plan for tall [`SmartImageContentScale::FillWidth`] long screenshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LongScreenshotTopSlicePlan {
+    pub scaled_width: u32,
+    pub scaled_height: u32,
+    pub needs_scaling: bool,
+    pub bounds_x: u32,
+    pub bounds_y: u32,
+    pub slice_width: u32,
+    pub slice_height: u32,
 }
 
 /// Exact 1:1 port of Kotlin `SmartImageDisplayStrategy.kt`:
@@ -148,18 +164,14 @@ impl SmartImageDisplayStrategy {
         }
     }
 
-    /// Computes target request dimensions matching Kotlin `SmartImageDisplayStrategy.computeRequestSize`.
-    ///
-    /// When `include_fill_width` is `true`, long screenshots scale by `dst_width / src_width` and
-    /// outputs are clamped to at least `1.0`. When `false`, matches Kotlin's literal
-    /// `computeRequestSize` (Crop vs Fit only).
+    /// Computes target request dimensions under [`Self::compute`] (`FillWidth`, `Crop`, or `Fit`),
+    /// clamped to at least `1.0` per axis.
     pub fn compute_request_size(
         self,
         src_width: f64,
         src_height: f64,
         dst_width: f64,
         dst_height: f64,
-        include_fill_width: bool,
     ) -> LogicalSize {
         if !src_width.is_finite()
             || !src_height.is_finite()
@@ -170,60 +182,32 @@ impl SmartImageDisplayStrategy {
             || dst_width <= 0.0
             || dst_height <= 0.0
         {
-            return if include_fill_width {
-                LogicalSize {
-                    width: dst_width.max(1.0),
-                    height: dst_height.max(1.0),
-                }
-            } else {
-                LogicalSize {
-                    width: dst_width,
-                    height: dst_height,
-                }
+            return LogicalSize {
+                width: if dst_width.is_finite() {
+                    dst_width.max(1.0)
+                } else {
+                    1.0
+                },
+                height: if dst_height.is_finite() {
+                    dst_height.max(1.0)
+                } else {
+                    1.0
+                },
             };
         }
 
-        let scale = if include_fill_width {
-            match self
-                .compute(src_width, src_height, dst_width, dst_height)
-                .content_scale
-            {
-                SmartImageContentScale::FillWidth => dst_width / src_width,
-                SmartImageContentScale::Crop => {
-                    (dst_width / src_width).max(dst_height / src_height)
-                }
-                SmartImageContentScale::Fit => (dst_width / src_width).min(dst_height / src_height),
-            }
-        } else {
-            let scale_x = dst_width / src_width;
-            let scale_y = dst_height / src_height;
-            let max_scale = scale_x.max(scale_y);
-            if max_scale <= 0.0 {
-                return LogicalSize {
-                    width: dst_width,
-                    height: dst_height,
-                };
-            }
-            let ratio_diff = (scale_x - scale_y).abs() / max_scale;
-            if ratio_diff < self.aspect_ratio_difference_threshold {
-                max_scale
-            } else {
-                scale_x.min(scale_y)
-            }
+        let scale = match self
+            .compute(src_width, src_height, dst_width, dst_height)
+            .content_scale
+        {
+            SmartImageContentScale::FillWidth => dst_width / src_width,
+            SmartImageContentScale::Crop => (dst_width / src_width).max(dst_height / src_height),
+            SmartImageContentScale::Fit => (dst_width / src_width).min(dst_height / src_height),
         };
 
-        let out_w = src_width * scale;
-        let out_h = src_height * scale;
-        if include_fill_width {
-            LogicalSize {
-                width: out_w.max(1.0),
-                height: out_h.max(1.0),
-            }
-        } else {
-            LogicalSize {
-                width: out_w,
-                height: out_h,
-            }
+        LogicalSize {
+            width: (src_width * scale).max(1.0),
+            height: (src_height * scale).max(1.0),
         }
     }
 
@@ -288,11 +272,99 @@ impl SmartImageDisplayStrategy {
             return (desired.min(f64::from(safe_cap)) as u32).max(1);
         }
 
-        let req = self.compute_request_size(sw, sh, safe_target_w, safe_target_h, true);
+        let req = self.compute_request_size(sw, sh, safe_target_w, safe_target_h);
         let desired_edge = req.width.max(req.height);
         let native_max = sw.max(sh);
         let bounded = desired_edge.min(native_max).min(f64::from(safe_cap));
         (bounded.ceil() as u32).max(1)
+    }
+
+    /// Computes a scale + top-slice crop plan for tall [`SmartImageContentScale::FillWidth`] long
+    /// screenshots so card previews decode only the visible top band at crisp display width
+    /// instead of allocating a multi-megapixel full-height texture or blurring down to a narrow
+    /// width under a max-edge cap.
+    ///
+    /// Returns `None` for non-long-screenshots, uncropped/detail requests (`target_width_px == 0`
+    /// or `target_height_px == 0`), EXIF-rotated raw inputs where pre-rotation bounds do not align
+    /// with oriented top coordinates, or images whose scaled height already fits within the slice.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_long_screenshot_top_slice_plan(
+        self,
+        raw_width: u32,
+        raw_height: u32,
+        oriented_width: u32,
+        oriented_height: u32,
+        is_normal_exif_orientation: bool,
+        target_width_px: u32,
+        target_height_px: u32,
+        max_dim_cap_px: u32,
+        max_scaled_height: u32,
+    ) -> Option<LongScreenshotTopSlicePlan> {
+        if !is_normal_exif_orientation
+            || raw_width == 0
+            || raw_height == 0
+            || raw_width != oriented_width
+            || raw_height != oriented_height
+            || target_width_px == 0
+            || target_height_px == 0
+            || max_dim_cap_px == 0
+            || max_scaled_height == 0
+        {
+            return None;
+        }
+
+        if !self.is_long_screenshot(f64::from(oriented_width), f64::from(oriented_height)) {
+            return None;
+        }
+
+        let min_target_px = SMART_IMAGE_MIN_TOP_SLICE_TARGET_PX.min(max_dim_cap_px);
+        let clamped_target_w = target_width_px.clamp(min_target_px, max_dim_cap_px);
+        let clamped_target_h = target_height_px.clamp(min_target_px, max_dim_cap_px);
+
+        let mut scaled_w = oriented_width
+            .min(clamped_target_w)
+            .clamp(1, max_dim_cap_px);
+        let max_scaled_h_u64 = u64::from(max_scaled_height);
+        let compute_scaled_h = |w: u32| -> u64 {
+            let raw =
+                (f64::from(oriented_height) * f64::from(w) / f64::from(oriented_width)).round();
+            if !raw.is_finite() || raw <= 1.0 {
+                1
+            } else {
+                (raw as u64).max(1)
+            }
+        };
+
+        let mut scaled_h = compute_scaled_h(scaled_w);
+        if scaled_h > max_scaled_h_u64 {
+            let floored_w = (f64::from(max_scaled_height) * f64::from(oriented_width)
+                / f64::from(oriented_height))
+            .floor();
+            scaled_w = if floored_w.is_finite() && floored_w >= 1.0 {
+                (floored_w as u32).clamp(1, max_dim_cap_px)
+            } else {
+                1
+            };
+            scaled_h = compute_scaled_h(scaled_w).min(max_scaled_h_u64);
+        }
+
+        let max_slice_h = clamped_target_h.max(clamped_target_w);
+        if scaled_h <= u64::from(max_slice_h) {
+            return None;
+        }
+
+        let scaled_h_u32 = scaled_h as u32;
+        let slice_height = scaled_h_u32.min(max_slice_h);
+        let needs_scaling = scaled_w != raw_width || scaled_h_u32 != raw_height;
+        Some(LongScreenshotTopSlicePlan {
+            scaled_width: scaled_w,
+            scaled_height: scaled_h_u32,
+            needs_scaling,
+            bounds_x: 0,
+            bounds_y: 0,
+            slice_width: scaled_w,
+            slice_height,
+        })
     }
 
     /// Computes bounded integer decode dimensions `(width, height)` that never upscale beyond
@@ -2757,13 +2829,214 @@ mod tests {
         );
         // Unknown source fallback honors scale and floor.
         assert_eq!(
-            s.compute_decode_max_pixel_size(None, None, 200.0, 100.0, 4096, 1.5, 512.0),
+            s.compute_decode_max_pixel_size(
+                None,
+                None,
+                200.0,
+                100.0,
+                SMART_IMAGE_CARD_DECODE_MAX_CAP,
+                1.5,
+                512.0
+            ),
             512
         );
         assert_eq!(
-            s.compute_decode_max_pixel_size(None, None, 200.0, 100.0, 4096, 1.0, 1.0),
+            s.compute_decode_max_pixel_size(
+                None,
+                None,
+                200.0,
+                100.0,
+                SMART_IMAGE_CARD_DECODE_MAX_CAP,
+                1.0,
+                1.0
+            ),
             200
         );
+        assert_eq!(SMART_IMAGE_CARD_DECODE_MAX_CAP, 2048);
+        assert_eq!(
+            s.compute_decode_max_pixel_size(
+                Some(1080.0),
+                Some(20000.0),
+                504.0,
+                384.0,
+                SMART_IMAGE_CARD_DECODE_MAX_CAP,
+                1.0,
+                1.0
+            ),
+            2048
+        );
+
+        // Unified compute_request_size handles FillWidth, Crop, and Fit consistently.
+        let req_long = s.compute_request_size(1080.0, 4000.0, 504.0, 384.0);
+        assert!((req_long.width - 504.0).abs() < 0.5);
+        assert!((req_long.height - 1866.67).abs() < 0.5);
+        let req_crop = s.compute_request_size(1920.0, 1080.0, 504.0, 384.0);
+        assert!((req_crop.width - 682.67).abs() < 0.5);
+        assert!((req_crop.height - 384.0).abs() < 0.5);
+        let req_fit = s.compute_request_size(1920.0, 400.0, 504.0, 384.0);
+        assert!((req_fit.width - 504.0).abs() < 0.5);
+        assert!((req_fit.height - 105.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn long_screenshot_top_slice_plan_covers_normal_narrow_clamped_and_skipped_cases() {
+        let s = SmartImageDisplayStrategy::default();
+
+        // Standard long screenshot: 1000x12000 on 504x400 card -> 504x6048 scaled, 504x504 top slice.
+        assert_eq!(
+            s.compute_long_screenshot_top_slice_plan(
+                1000,
+                12000,
+                1000,
+                12000,
+                true,
+                504,
+                400,
+                SMART_IMAGE_CARD_DECODE_MAX_CAP,
+                65535
+            ),
+            Some(LongScreenshotTopSlicePlan {
+                scaled_width: 504,
+                scaled_height: 6048,
+                needs_scaling: true,
+                bounds_x: 0,
+                bounds_y: 0,
+                slice_width: 504,
+                slice_height: 504,
+            })
+        );
+
+        // Narrow long screenshot: 400x4800 on 504x400 card -> never upscales past native 400px width.
+        assert_eq!(
+            s.compute_long_screenshot_top_slice_plan(
+                400,
+                4800,
+                400,
+                4800,
+                true,
+                504,
+                400,
+                SMART_IMAGE_CARD_DECODE_MAX_CAP,
+                65535
+            ),
+            Some(LongScreenshotTopSlicePlan {
+                scaled_width: 400,
+                scaled_height: 4800,
+                needs_scaling: false,
+                bounds_x: 0,
+                bounds_y: 0,
+                slice_width: 400,
+                slice_height: 504,
+            })
+        );
+
+        // Extreme tall screenshot triggers max_scaled_height=65535 (WIC) clamp cleanly.
+        let wic_clamped = s
+            .compute_long_screenshot_top_slice_plan(
+                1000,
+                200_000,
+                1000,
+                200_000,
+                true,
+                504,
+                400,
+                SMART_IMAGE_CARD_DECODE_MAX_CAP,
+                65535,
+            )
+            .expect("extreme tall screenshot should produce clamped slice plan");
+        assert!(wic_clamped.scaled_height <= 65535);
+        assert_eq!(wic_clamped.scaled_width, 327);
+        assert_eq!(wic_clamped.slice_width, 327);
+        assert_eq!(wic_clamped.slice_height, 504);
+        assert!(wic_clamped.needs_scaling);
+
+        // Ordinary portrait image (Crop) -> None.
+        assert_eq!(
+            s.compute_long_screenshot_top_slice_plan(
+                1000,
+                1050,
+                1000,
+                1050,
+                true,
+                504,
+                384,
+                SMART_IMAGE_CARD_DECODE_MAX_CAP,
+                65535
+            ),
+            None
+        );
+
+        // EXIF-rotated image (flag false or swapped raw/oriented dims) -> None.
+        assert_eq!(
+            s.compute_long_screenshot_top_slice_plan(
+                1000,
+                12000,
+                1000,
+                12000,
+                false,
+                504,
+                400,
+                SMART_IMAGE_CARD_DECODE_MAX_CAP,
+                65535
+            ),
+            None
+        );
+        assert_eq!(
+            s.compute_long_screenshot_top_slice_plan(
+                12000,
+                1000,
+                1000,
+                12000,
+                true,
+                504,
+                400,
+                SMART_IMAGE_CARD_DECODE_MAX_CAP,
+                65535
+            ),
+            None
+        );
+
+        // Detail dialog / zero target -> None.
+        assert_eq!(
+            s.compute_long_screenshot_top_slice_plan(
+                1000,
+                12000,
+                1000,
+                12000,
+                true,
+                0,
+                0,
+                SMART_IMAGE_CARD_DECODE_MAX_CAP,
+                65535
+            ),
+            None
+        );
+
+        // Boundary: scaled_height <= max_slice_h -> None (no slice needed).
+        assert_eq!(
+            s.compute_long_screenshot_top_slice_plan(
+                600,
+                2001,
+                600,
+                2001,
+                true,
+                600,
+                2048,
+                SMART_IMAGE_CARD_DECODE_MAX_CAP,
+                65535
+            ),
+            None
+        );
+
+        // Small max_dim_cap_px below SMART_IMAGE_MIN_TOP_SLICE_TARGET_PX must never panic.
+        let small_cap = s
+            .compute_long_screenshot_top_slice_plan(
+                1000, 12000, 1000, 12000, true, 504, 400, 32, 65535,
+            )
+            .expect("small cap should clamp safely without panicking");
+        assert_eq!(small_cap.scaled_width, 32);
+        assert_eq!(small_cap.slice_width, 32);
+        assert_eq!(small_cap.slice_height, 32);
     }
 
     #[test]

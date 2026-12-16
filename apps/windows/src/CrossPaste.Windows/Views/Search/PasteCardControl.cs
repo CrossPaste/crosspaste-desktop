@@ -2151,9 +2151,10 @@ internal sealed partial class PasteCardControl : UserControl
         if (orientedWidth is > 0 && orientedHeight is > 0
             && SmartImageDisplayStrategy.Default.IsLongScreenshot(orientedWidth.Value, orientedHeight.Value))
         {
+            var minTargetPx = SmartImageDisplayStrategy.MinTopSliceTargetPx;
             return (
-                Math.Max(64, (int)Math.Ceiling(contentWidth * dpiScale)),
-                Math.Max(64, (int)Math.Ceiling(contentHeight * dpiScale)));
+                Math.Max(minTargetPx, (int)Math.Ceiling(contentWidth * dpiScale)),
+                Math.Max(minTargetPx, (int)Math.Ceiling(contentHeight * dpiScale)));
         }
         return (0, 0);
     }

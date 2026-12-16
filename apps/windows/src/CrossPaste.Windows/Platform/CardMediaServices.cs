@@ -62,7 +62,8 @@ internal static class CardMediaServices
     private const uint MaxScannedAnimatedFrames = 4096;
     private const long MaxDecodedAnimatedPixelBytes = 16L * 1024 * 1024;
     private const int MaxAnimatedFrameDimensionPx = 512;
-    private const int MaxStaticDecodeDimensionCapPx = 2048;
+    private static readonly int MaxStaticDecodeDimensionCapPx = SmartImageDisplayStrategy.CardDecodeMaxCapPx;
+    private static readonly int MinTopSliceTargetPx = SmartImageDisplayStrategy.MinTopSliceTargetPx;
 
     private readonly record struct CardPathKey(long CardId, string Path);
     private readonly record struct SmartImageKey(
@@ -275,8 +276,8 @@ internal static class CardMediaServices
                 cardId,
                 path,
                 clampedMax,
-                Math.Clamp(topSliceTargetWidthPx, 64, MaxStaticDecodeDimensionCapPx),
-                Math.Clamp(topSliceTargetHeightPx, 64, MaxStaticDecodeDimensionCapPx));
+                Math.Clamp(topSliceTargetWidthPx, MinTopSliceTargetPx, MaxStaticDecodeDimensionCapPx),
+                Math.Clamp(topSliceTargetHeightPx, MinTopSliceTargetPx, MaxStaticDecodeDimensionCapPx));
         }
         return new SmartImageKey(cardId, path, clampedMax);
     }

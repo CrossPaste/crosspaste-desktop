@@ -1289,6 +1289,7 @@ impl ShellController {
                     let total = shell.store.borrow().items().len();
                     let (start, end) = shell.card_strip.current_prefetch_range(total);
                     shell.prefetch_media_for_range(start, end);
+                    shell.apply_cached_card_images_for_range(start, end);
                 }
             });
         }
@@ -2995,16 +2996,24 @@ impl ShellController {
         }
         let palette = self.palette.get();
         match media {
-            MediaResult::CardImage { path, decoded } => {
+            MediaResult::CardImage {
+                path,
+                target_w,
+                target_h,
+                decoded,
+            } => {
                 {
                     let mut cache = self.media_cache.borrow_mut();
-                    cache.insert_decoded_image(path.clone(), decoded);
+                    cache.insert_decoded_image(path.clone(), target_w, target_h, decoded);
                 }
                 if self.window_visible.get() {
-                    let cache_ref = self.media_cache.borrow();
-                    if let Some(cached) = cache_ref.get_image(&path) {
-                        self.card_strip
-                            .apply_card_image(&path, cached, &cache_ref, palette);
+                    let metrics = self.metrics.get();
+                    if self.matches_current_card_image_target(metrics, target_w, target_h) {
+                        let cache_ref = self.media_cache.borrow();
+                        if let Some(cached) = cache_ref.get_image_exact(&path, target_w, target_h) {
+                            self.card_strip
+                                .apply_card_image(&path, cached, &cache_ref, palette);
+                        }
                     }
                 }
             }
@@ -3027,17 +3036,18 @@ impl ShellController {
             MediaResult::FileMeta { paste_id, meta } => {
                 let video_thumb = meta.video_thumb_path.clone();
                 let needs_slow_video_thumb = meta.is_single_video && video_thumb.is_none();
+                let metrics = self.metrics.get();
+                let (vthumb_w, vthumb_h) = self.compact_card_image_target_px(metrics);
                 {
                     let mut cache = self.media_cache.borrow_mut();
                     cache.insert_file_meta(paste_id, meta.clone());
                     if let Some(thumb_path) = video_thumb.as_ref()
-                        && cache.mark_image_in_flight(thumb_path)
+                        && cache.mark_image_in_flight(thumb_path, vthumb_w, vthumb_h)
                     {
-                        let metrics = self.metrics.get();
                         self.media_worker.request(MediaRequest::CardImage {
                             path: thumb_path.clone(),
-                            target_w: (metrics.card_size * 2) as u32,
-                            target_h: ((metrics.card_content_height - 60).max(64) * 2) as u32,
+                            target_w: vthumb_w,
+                            target_h: vthumb_h,
                             allow_animation: false,
                         });
                     } else if needs_slow_video_thumb {
@@ -3060,8 +3070,9 @@ impl ShellController {
                 }
                 if self.window_visible.get() {
                     let cache_ref = self.media_cache.borrow();
-                    let cached_video_thumb =
-                        video_thumb.as_deref().and_then(|p| cache_ref.get_image(p));
+                    let cached_video_thumb = video_thumb
+                        .as_deref()
+                        .and_then(|p| cache_ref.get_image(p, vthumb_w, vthumb_h));
                     self.card_strip
                         .apply_file_meta(paste_id, &meta, cached_video_thumb, palette);
                 }
@@ -3070,17 +3081,18 @@ impl ShellController {
                 paste_id,
                 video_thumb_path,
             } => {
+                let metrics = self.metrics.get();
+                let (vthumb_w, vthumb_h) = self.compact_card_image_target_px(metrics);
                 {
                     let mut cache = self.media_cache.borrow_mut();
                     cache.insert_video_thumb(paste_id, video_thumb_path.clone());
                     if let Some(thumb_path) = video_thumb_path.as_ref()
-                        && cache.mark_image_in_flight(thumb_path)
+                        && cache.mark_image_in_flight(thumb_path, vthumb_w, vthumb_h)
                     {
-                        let metrics = self.metrics.get();
                         self.media_worker.request(MediaRequest::CardImage {
                             path: thumb_path.clone(),
-                            target_w: (metrics.card_size * 2) as u32,
-                            target_h: ((metrics.card_content_height - 60).max(64) * 2) as u32,
+                            target_w: vthumb_w,
+                            target_h: vthumb_h,
                             allow_animation: false,
                         });
                     }
@@ -3090,7 +3102,7 @@ impl ShellController {
                     if let Some(meta) = cache_ref.get_file_meta(paste_id) {
                         let cached_video_thumb = video_thumb_path
                             .as_deref()
-                            .and_then(|p| cache_ref.get_image(p));
+                            .and_then(|p| cache_ref.get_image(p, vthumb_w, vthumb_h));
                         self.card_strip.apply_file_meta(
                             paste_id,
                             meta,
@@ -3099,6 +3111,77 @@ impl ShellController {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    fn card_image_target_px(&self, logical_w: i32, logical_h: i32) -> (u32, u32) {
+        let scale = self.window.scale_factor().clamp(1, 3) as u32;
+        (
+            (logical_w.max(1) as u32).saturating_mul(scale),
+            (logical_h.max(1) as u32).saturating_mul(scale),
+        )
+    }
+
+    fn compact_card_image_target_px(&self, metrics: SearchWindowMetrics) -> (u32, u32) {
+        self.card_image_target_px(
+            metrics.card_size,
+            (metrics.card_content_height - 60).max(64),
+        )
+    }
+
+    fn card_image_target_for_kind(
+        &self,
+        metrics: SearchWindowMetrics,
+        kind: PasteKind,
+    ) -> (u32, u32) {
+        if kind == PasteKind::Url {
+            self.compact_card_image_target_px(metrics)
+        } else {
+            self.card_image_target_px(metrics.card_size, metrics.card_content_height)
+        }
+    }
+
+    fn matches_current_card_image_target(
+        &self,
+        metrics: SearchWindowMetrics,
+        target_w: u32,
+        target_h: u32,
+    ) -> bool {
+        let full = self.card_image_target_px(metrics.card_size, metrics.card_content_height);
+        let compact = self.compact_card_image_target_px(metrics);
+        (target_w, target_h) == full || (target_w, target_h) == compact
+    }
+
+    /// Re-applies already-cached exact-target textures to visible cards after a display scale
+    /// change (e.g. moving 2× → 1× → 2× where the 2× texture is already cached).
+    fn apply_cached_card_images_for_range(&self, start: usize, end: usize) {
+        let items = self.store.borrow().items().to_vec();
+        if items.is_empty() {
+            return;
+        }
+        let metrics = self.metrics.get();
+        let palette = self.palette.get();
+        let win_start = start.min(items.len());
+        let win_end = end.min(items.len());
+        let compact_target = self.compact_card_image_target_px(metrics);
+        let cache_ref = self.media_cache.borrow();
+        for item in &items[win_start..win_end] {
+            if let Some(path) = item.thumbnail_path.as_deref() {
+                let (target_w, target_h) = self.card_image_target_for_kind(metrics, item.kind);
+                if let Some(cached) = cache_ref.get_image_exact(path, target_w, target_h) {
+                    self.card_strip
+                        .apply_card_image(path, cached, &cache_ref, palette);
+                }
+            }
+            if item.kind == PasteKind::File
+                && let Some(meta) = cache_ref.get_file_meta(item.id)
+                && let Some(vthumb) = meta.video_thumb_path.as_deref()
+                && let Some(cached) =
+                    cache_ref.get_image_exact(vthumb, compact_target.0, compact_target.1)
+            {
+                self.card_strip
+                    .apply_card_image(vthumb, cached, &cache_ref, palette);
             }
         }
     }
@@ -3117,19 +3200,20 @@ impl ShellController {
         let items = self.store.borrow().items().to_vec();
         if items.is_empty() {
             let mut cache = self.media_cache.borrow_mut();
-            cache.set_active_image_paths(HashSet::new());
+            cache.set_active_image_keys(HashSet::new());
             cache.set_active_source_icons(HashSet::new(), HashSet::new());
             return;
         }
         let metrics = self.metrics.get();
         let source_icon_request_px = self.source_icon_request_px(metrics);
+        let compact_target = self.compact_card_image_target_px(metrics);
         let win_start = start.min(items.len());
         let win_end = end.min(items.len());
         let (mounted_start, mounted_end) = self.card_strip.mounted_range();
         let mounted_start = mounted_start.min(items.len());
         let mounted_end = mounted_end.min(items.len());
 
-        let mut active_paths = HashSet::new();
+        let mut active_image_keys = HashSet::new();
         let mut active_source_icon_keys = HashSet::new();
         let mut active_source_icon_paths = HashSet::new();
 
@@ -3138,20 +3222,16 @@ impl ShellController {
             let idx = win_start + offset;
             let is_mounted = idx >= mounted_start && idx < mounted_end;
             if let Some(path) = item.thumbnail_path.as_deref() {
+                let (target_w, target_h) = self.card_image_target_for_kind(metrics, item.kind);
                 if is_mounted {
-                    active_paths.insert(path.to_owned());
+                    active_image_keys.insert((path.to_owned(), target_w, target_h));
                 }
-                if cache.mark_image_in_flight(path) {
+                if cache.mark_image_in_flight(path, target_w, target_h) {
                     let allow_anim = item.kind == PasteKind::Image;
-                    let dst_h = if item.kind == PasteKind::Url {
-                        (metrics.card_content_height - 60).max(64)
-                    } else {
-                        metrics.card_content_height
-                    };
                     self.media_worker.request(MediaRequest::CardImage {
                         path: path.to_owned(),
-                        target_w: (metrics.card_size * 2) as u32,
-                        target_h: (dst_h * 2) as u32,
+                        target_w,
+                        target_h,
                         allow_animation: allow_anim,
                     });
                 }
@@ -3180,13 +3260,21 @@ impl ShellController {
                     if let Some(vthumb) = meta.video_thumb_path.as_deref() {
                         let vthumb_owned = vthumb.to_owned();
                         if is_mounted {
-                            active_paths.insert(vthumb_owned.clone());
+                            active_image_keys.insert((
+                                vthumb_owned.clone(),
+                                compact_target.0,
+                                compact_target.1,
+                            ));
                         }
-                        if cache.mark_image_in_flight(&vthumb_owned) {
+                        if cache.mark_image_in_flight(
+                            &vthumb_owned,
+                            compact_target.0,
+                            compact_target.1,
+                        ) {
                             self.media_worker.request(MediaRequest::CardImage {
                                 path: vthumb_owned,
-                                target_w: (metrics.card_size * 2) as u32,
-                                target_h: ((metrics.card_content_height - 60).max(64) * 2) as u32,
+                                target_w: compact_target.0,
+                                target_h: compact_target.1,
                                 allow_animation: false,
                             });
                         }
@@ -3202,7 +3290,7 @@ impl ShellController {
                 }
             }
         }
-        cache.set_active_image_paths(active_paths);
+        cache.set_active_image_keys(active_image_keys);
         cache.set_active_source_icons(active_source_icon_keys, active_source_icon_paths);
     }
 
@@ -3262,11 +3350,13 @@ impl ShellController {
                     store_ref.sync_progress_map().get(&card.id).copied(),
                 )
             };
+            let (card_img_w, card_img_h) = shell.card_image_target_for_kind(metrics, card.kind);
+            let (vthumb_w, vthumb_h) = shell.compact_card_image_target_px(metrics);
             let cache_ref = shell.media_cache.borrow();
             let cached_image = card
                 .thumbnail_path
                 .as_deref()
-                .and_then(|p| cache_ref.get_image(p));
+                .and_then(|p| cache_ref.get_image(p, card_img_w, card_img_h));
             let cached_source_icon = card
                 .source_icon_path
                 .as_deref()
@@ -3274,7 +3364,7 @@ impl ShellController {
             let cached_file_meta = cache_ref.get_file_meta(card.id);
             let cached_video_thumb = cached_file_meta
                 .and_then(|m| m.video_thumb_path.as_deref())
-                .and_then(|p| cache_ref.get_image(p));
+                .and_then(|p| cache_ref.get_image(p, vthumb_w, vthumb_h));
             let ctx = CardRenderContext {
                 card,
                 index,

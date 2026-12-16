@@ -1041,6 +1041,65 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
         XCTAssertEqual(cg.height, 180, "Long screenshot decode must materialize only the visible top slice")
     }
 
+    @MainActor
+    func testLongScreenshotResolveStaticDecodeRequestPreservesRetinaWidthWithin2048CapAndBoundsExtremes() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-longplan-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1) Typical long screenshot (1080x4000) on 252x192 @2x (504x384 px) card:
+        // scaled height 1867 <= 2048 -> full 504px Retina width and 504x504 cropped slice.
+        let typicalURL = tempDir.appendingPathComponent("long_typical.png")
+        try makeSolidPNGData(width: 1080, height: 4000).write(to: typicalURL)
+
+        let typicalReq = SmartImageDisplayStrategy.default.resolveStaticDecodeRequest(
+            sourcePixelSize: CGSize(width: 1080, height: 4000),
+            containerSize: CGSize(width: 252, height: 192),
+            displayScale: 2.0
+        )
+        XCTAssertEqual(typicalReq.maxPixelSize, 1867)
+        XCTAssertEqual(typicalReq.maxCropHeightPx, 504)
+
+        let cache = ImageCache()
+        let typicalLoaded = await cache.loadImage(
+            path: typicalURL.path,
+            maxPixelSize: typicalReq.maxPixelSize,
+            transform: .none,
+            maxCropHeightPx: typicalReq.maxCropHeightPx
+        )
+        let typicalCG = try XCTUnwrap(
+            try XCTUnwrap(typicalLoaded).cgImage(forProposedRect: nil, context: nil, hints: nil)
+        )
+        XCTAssertEqual(typicalCG.width, 504, "Typical long screenshot must preserve full 2x Retina card width")
+        XCTAssertEqual(typicalCG.height, 504, "Long screenshot top slice must crop to plan.sliceHeight")
+
+        // 2) Extreme 1000x8000 long screenshot stays bounded at <= 2048 px before ImageIO
+        // so peak decode memory does not spike, while still materializing only the 504px top slice.
+        let extremeURL = tempDir.appendingPathComponent("long_extreme.png")
+        try makeSolidPNGData(width: 1000, height: 8000).write(to: extremeURL)
+
+        let extremeReq = SmartImageDisplayStrategy.default.resolveStaticDecodeRequest(
+            sourcePixelSize: CGSize(width: 1000, height: 8000),
+            containerSize: CGSize(width: 252, height: 192),
+            displayScale: 2.0
+        )
+        XCTAssertLessThanOrEqual(extremeReq.maxPixelSize, SmartImageDisplayStrategy.cardDecodeMaxCap)
+        XCTAssertEqual(extremeReq.maxCropHeightPx, 504)
+
+        let extremeLoaded = await cache.loadImage(
+            path: extremeURL.path,
+            maxPixelSize: extremeReq.maxPixelSize,
+            transform: .none,
+            maxCropHeightPx: extremeReq.maxCropHeightPx
+        )
+        let extremeCG = try XCTUnwrap(
+            try XCTUnwrap(extremeLoaded).cgImage(forProposedRect: nil, context: nil, hints: nil)
+        )
+        XCTAssertLessThanOrEqual(extremeCG.width, 256)
+        XCTAssertEqual(extremeCG.height, 504)
+    }
+
     func testSourceIconCropperMaterializeCroppedImageProducesStandaloneTightBitmap() throws {
         let pngData = try makeSolidPNGData(width: 256, height: 256)
         let source = try XCTUnwrap(CGImageSourceCreateWithData(pngData as CFData, nil))

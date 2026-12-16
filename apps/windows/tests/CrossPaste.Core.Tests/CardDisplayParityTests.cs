@@ -137,10 +137,14 @@ public sealed class CardDisplayParityTests
         Assert.Equal(SmartImageContentScale.Fit, strategy.Compute(1920, 400, 252, 192).ContentScale);
         Assert.Equal(SmartImageContentScale.Fit, strategy.Compute(1170, 2532, 252, 192).ContentScale);
 
-        // Decode pixel sizing respects DPI, caps at 4096, and never upscales small images.
+        // Decode pixel sizing respects DPI, defaults to Core's 2048 px cap, honors explicit caps,
+        // and never upscales small images.
+        Assert.Equal(2048, SmartImageDisplayStrategy.CardDecodeMaxCapPx);
+        Assert.Equal(64, SmartImageDisplayStrategy.MinTopSliceTargetPx);
         Assert.Equal(683, strategy.ComputeDecodeMaxPixelSize(1920, 1080, 504, 384));
         Assert.Equal(1867, strategy.ComputeDecodeMaxPixelSize(1080, 4000, 504, 384));
-        Assert.Equal(4096, strategy.ComputeDecodeMaxPixelSize(1080, 20000, 504, 384));
+        Assert.Equal(2048, strategy.ComputeDecodeMaxPixelSize(1080, 20000, 504, 384));
+        Assert.Equal(4096, strategy.ComputeDecodeMaxPixelSize(1080, 20000, 504, 384, maxCap: 4096));
         Assert.Equal(64, strategy.ComputeDecodeMaxPixelSize(64, 64, 504, 384));
     }
 

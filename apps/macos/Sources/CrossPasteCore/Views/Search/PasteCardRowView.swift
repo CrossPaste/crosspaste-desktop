@@ -1829,18 +1829,13 @@ public struct PasteCardRowView: View {
 
             if let path = card.thumbnailPath {
                 if forDragSnapshot {
-                    let scale = max(targetDisplayScale, 1.0)
-                    let targetPx = CGSize(width: contentSize.width * scale, height: contentSize.height * scale)
-                    let decodeMaxPx = strategy.computeDecodeMaxPixelSize(
-                        srcSize: sourcePixelSize,
-                        targetSizePx: targetPx
+                    let decodeRequest = strategy.resolveStaticDecodeRequest(
+                        sourcePixelSize: sourcePixelSize,
+                        containerSize: contentSize,
+                        displayScale: targetDisplayScale
                     )
-                    let cropHeightPx: Int? = {
-                        guard let src = sourcePixelSize, src.width > 0, src.height > 0 else { return nil }
-                        let result = strategy.compute(srcSize: src, dstSize: contentSize)
-                        guard result.contentScale == .fillWidth && result.alignment == .top else { return nil }
-                        return max(1, Int(ceil(contentSize.height * scale)))
-                    }()
+                    let decodeMaxPx = decodeRequest.maxPixelSize
+                    let cropHeightPx = decodeRequest.maxCropHeightPx
                     let resolvedImage: NSImage? = loadedThumbnail
                         ?? ImageCache.shared.cachedImage(
                             forPath: path,

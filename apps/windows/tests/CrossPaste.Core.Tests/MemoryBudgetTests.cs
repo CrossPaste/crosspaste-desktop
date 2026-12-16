@@ -220,6 +220,26 @@ public sealed class MemoryBudgetTests
             targetHeightPx: 0));
     }
 
+    [Fact]
+    public void LongScreenshotTopSlicePlan_ClampsExtremeHeightToMaxWicScaledHeight()
+    {
+        var plan = ImageCardDisplayHelper.TryComputeLongScreenshotTopSlicePlan(
+            rawWidth: 1000,
+            rawHeight: 200_000,
+            orientedWidth: 1000,
+            orientedHeight: 200_000,
+            isNormalExifOrientation: true,
+            targetWidthPx: 504,
+            targetHeightPx: 400);
+
+        Assert.NotNull(plan);
+        Assert.True(plan.Value.NeedsScaling);
+        Assert.True(plan.Value.ScaledHeight <= ImageCardDisplayHelper.MaxWicScaledHeight);
+        Assert.Equal(327u, plan.Value.ScaledWidth);
+        Assert.Equal(327u, plan.Value.SliceWidth);
+        Assert.Equal(504u, plan.Value.SliceHeight);
+    }
+
     private static PasteCardViewModel MakeCard(long id, string preview) => new(
         Id: id,
         CreatedAtMs: id * 1000,

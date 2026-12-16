@@ -1126,7 +1126,7 @@ impl ShellController {
                 .image_path
                 .as_deref()
                 .or_else(|| detail.file_paths.first().map(String::as_str))
-                .and_then(|p| cache.get_image(p).flatten().cloned());
+                .and_then(|p| cache.get_best_image_for_path(p).cloned());
             (src_icon, img)
         };
 
