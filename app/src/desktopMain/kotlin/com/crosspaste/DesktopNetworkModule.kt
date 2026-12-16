@@ -348,6 +348,7 @@ fun desktopNetworkModule(
                 tokenCache = get(),
                 wsClientConnector = get(),
                 wsSessionManager = get(),
+                pairingReceiptCache = get(),
             )
         }
         // endregion

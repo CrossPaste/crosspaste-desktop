@@ -111,8 +111,15 @@ fun Routing.pairingV3Routing(
                                     logger.warn(e) { "Failed to parse ${SyncInfoHeaderCodec.HEADER} header" }
                                 }.getOrNull()
                         }
-                    trustSyncInfo(appInstanceId, host, clientSyncInfo, host)
-                    successResponse(call, result.value)
+                    // Respond with the commit ACK before triggering trustSyncInfo so the
+                    // initiator receives the receipt before our new SyncHandler fires its
+                    // immediate verification heartbeat. Still register in `finally` if the
+                    // response write fails so an idempotent commit retry still converges.
+                    try {
+                        successResponse(call, result.value)
+                    } finally {
+                        trustSyncInfo(appInstanceId, host, clientSyncInfo, host)
+                    }
                 }
 
                 is PairingV3ServerResult.Refused ->

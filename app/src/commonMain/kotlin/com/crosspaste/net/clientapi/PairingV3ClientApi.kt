@@ -11,6 +11,7 @@ import com.crosspaste.net.PasteClient
 import com.crosspaste.net.SyncInfoAdvertiser
 import com.crosspaste.net.SyncInfoHeaderCodec
 import com.crosspaste.net.exception.ExceptionHandler
+import com.crosspaste.net.filter
 import com.crosspaste.utils.buildUrl
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.client.call.*
@@ -106,13 +107,18 @@ class PairingV3ClientApi(
      * Prefer the interface(s) on the acceptor's subnet (the address it can route to);
      * when none share its subnet, advertise everything we listen on and let the
      * acceptor's reachability probe pick a candidate.
+     *
+     * This commit is already authenticated by the v3 PAKE transcript, so when discovery
+     * is switched off (empty bound selection) we fall back to live interfaces — otherwise
+     * a discovery-off initiator would omit the header and the acceptor would have neither
+     * mDNS nor a pre-registered SyncInfo to store the peer or dial back.
      */
     private suspend fun buildCommitAdvertiseHeader(toUrl: URLBuilder.() -> Unit): String? {
         val advertiser = syncInfoAdvertiser ?: return null
         val peerHost = URLBuilder().apply(toUrl).host
-        val hostInfoList =
-            advertiser.subnetMatchedHostInfo(peerHost).ifEmpty { advertiser.allHostInfo() }
-        if (hostInfoList.isEmpty()) return null
+        val allHosts = advertiser.allHostInfo(fallbackToAllInterfaces = true)
+        if (allHosts.isEmpty()) return null
+        val hostInfoList = allHosts.filter { it.filter(peerHost) }.ifEmpty { allHosts }
         return advertiser.buildHeader(hostInfoList, COMMIT_ADVERTISE_TIMEOUT)
     }
 

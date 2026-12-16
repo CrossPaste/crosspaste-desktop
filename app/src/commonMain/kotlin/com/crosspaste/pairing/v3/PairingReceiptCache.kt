@@ -53,6 +53,8 @@ class PairingReceiptCache(
         val commitMacHex: String,
         val ack: PairingCommitAckV3,
         val storedAt: Long,
+        var lastAckSentAt: Long = storedAt,
+        var unconfirmedCommit: Boolean = true,
     )
 
     private val mutex = Mutex()
@@ -83,13 +85,16 @@ class PairingReceiptCache(
                             .minByOrNull { entry -> entry.value.storedAt }
                             ?.let { oldest -> entries.remove(oldest.key) }
                     }
-                    entries[sessionId] = Entry(peerAppInstanceId, commitMacHex, ackSnapshot, nowEpochMillis())
+                    val now = nowEpochMillis()
+                    entries[sessionId] = Entry(peerAppInstanceId, commitMacHex, ackSnapshot, now)
                     Record.Inserted(ackSnapshot.detachedCopy())
                 }
 
                 existing.peerAppInstanceId == peerAppInstanceId &&
-                    existing.commitMacHex == commitMacHex ->
+                    existing.commitMacHex == commitMacHex -> {
+                    existing.lastAckSentAt = nowEpochMillis()
                     Record.Hit(existing.ack.detachedCopy())
+                }
 
                 else -> Record.Conflict
             }
@@ -111,10 +116,67 @@ class PairingReceiptCache(
             val entry = entries[sessionId]
             when {
                 entry == null || entry.peerAppInstanceId != callerAppInstanceId -> Lookup.Miss
-                entry.commitMacHex == commitMacHex -> Lookup.Hit(entry.ack.detachedCopy())
+                entry.commitMacHex == commitMacHex -> {
+                    entry.lastAckSentAt = nowEpochMillis()
+                    Lookup.Hit(entry.ack.detachedCopy())
+                }
                 else -> Lookup.Conflict
             }
         }
+
+    /**
+     * True when an unexpired, still-unconfirmed commit receipt for [peerAppInstanceId] was
+     * recorded or re-served on an authenticated retry within [maxAgeMillis] of the current clock.
+     *
+     * Used by `SyncResolver` to trigger short burst retries immediately after commit or retry
+     * while the initiator finishes persisting our key.
+     */
+    suspend fun hasRecentCommitForPeer(
+        peerAppInstanceId: String,
+        maxAgeMillis: Long,
+    ): Boolean {
+        if (maxAgeMillis <= 0L) return false
+        return mutex.withLock {
+            evictDueLocked()
+            val now = nowEpochMillis()
+            entries.values.any { entry ->
+                entry.peerAppInstanceId == peerAppInstanceId &&
+                    entry.unconfirmedCommit &&
+                    (now - entry.lastAckSentAt).coerceAtLeast(0L) <= maxAgeMillis
+            }
+        }
+    }
+
+    /**
+     * True while an unexpired commit receipt for [peerAppInstanceId] is still retryable and
+     * the peer has not yet completed a successful authenticated exchange.
+     *
+     * Used by `SyncResolver` to defer early key deletion for the full manual Retry Commit
+     * lifetime (receipt TTL) until the initiator either confirms possession of the key or
+     * the receipt expires.
+     */
+    suspend fun hasUnconfirmedCommitForPeer(peerAppInstanceId: String): Boolean =
+        mutex.withLock {
+            evictDueLocked()
+            entries.values.any { entry ->
+                entry.peerAppInstanceId == peerAppInstanceId && entry.unconfirmedCommit
+            }
+        }
+
+    /**
+     * Clears the unconfirmed-commit protection for [peerAppInstanceId] once the peer has
+     * completed an authenticated exchange, restoring normal key-mismatch cleanup immediately.
+     */
+    suspend fun markPeerAuthenticated(peerAppInstanceId: String) {
+        mutex.withLock {
+            evictDueLocked()
+            entries.values.forEach { entry ->
+                if (entry.peerAppInstanceId == peerAppInstanceId) {
+                    entry.unconfirmedCommit = false
+                }
+            }
+        }
+    }
 
     private fun PairingCommitAckV3.detachedCopy(): PairingCommitAckV3 =
         PairingCommitAckV3(
