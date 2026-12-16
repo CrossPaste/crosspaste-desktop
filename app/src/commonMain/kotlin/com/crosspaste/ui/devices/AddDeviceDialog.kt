@@ -27,6 +27,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.window.DialogProperties
 import com.composables.icons.materialsymbols.MaterialSymbols
 import com.composables.icons.materialsymbols.rounded.Add
+import com.crosspaste.app.AppInfo
+import com.crosspaste.db.sync.HostInfo
 import com.crosspaste.dto.sync.SyncInfo
 import com.crosspaste.i18n.GlobalCopywriter
 import com.crosspaste.net.clientapi.SuccessResult
@@ -50,6 +52,7 @@ import org.koin.compose.koinInject
 
 @Composable
 fun AddDeviceDialog(onDismiss: () -> Unit) {
+    val appInfo = koinInject<AppInfo>()
     val copywriter = koinInject<GlobalCopywriter>()
     val notificationManager = koinInject<NotificationManager>()
     val syncClientApi = koinInject<SyncClientApi>()
@@ -59,7 +62,7 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
 
     val coroutineScope = rememberCoroutineScope()
 
-    var ip by remember { mutableStateOf("") }
+    var host by remember { mutableStateOf("") }
 
     var port by remember { mutableStateOf("13129") }
 
@@ -69,8 +72,8 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
 
     // Determine if the confirm button should be enabled
     val isInputValid =
-        remember(ip, port) {
-            NetUtils.isValidIp(ip) && NetUtils.isValidPort(port)
+        remember(host, port) {
+            NetUtils.isValidHost(host.trim()) && NetUtils.isValidPort(port)
         }
 
     AlertDialog(
@@ -117,18 +120,21 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
 
                 Column(verticalArrangement = Arrangement.spacedBy(medium)) {
                     OutlinedTextField(
-                        value = ip,
+                        value = host,
                         onValueChange = { newValue ->
-                            // Only update if it matches basic IP character patterns
-                            val formatted = NetUtils.formatIpInput(newValue)
-                            if (formatted.length <= 15) {
-                                ip = formatted
+                            // Preserve raw characters (excluding line breaks) so pasting
+                            // "nas.local:13129" or "http://nas.local" stays visibly invalid
+                            // rather than being silently rewritten into a different hostname.
+                            val sanitized = newValue.replace("\r", "").replace("\n", "")
+                            if (sanitized.trim().length <= NetUtils.MAX_HOSTNAME_LENGTH) {
+                                host = sanitized
                             }
                         },
-                        label = { Text("IP") },
-                        placeholder = { Text("192.168.0.10") },
+                        label = { Text(copywriter.getText("ip_or_host")) },
+                        placeholder = { Text("192.168.0.10 / myhost.local") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
+                        enabled = !isLoading,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                         shape = small2XRoundedCornerShape,
                     )
@@ -138,6 +144,7 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
                         onValueChange = { newValue -> port = newValue },
                         label = copywriter.getText("port"),
                         modifier = Modifier.fillMaxWidth(),
+                        enabled = !isLoading,
                     )
                 }
             }
@@ -149,16 +156,33 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
                 enabled = isInputValid,
                 isLoading = isLoading,
             ) {
+                val dialedHost = NetUtils.normalizeHost(host.trim())
+                val dialedPort = port.toInt()
                 isLoading = true
                 coroutineScope.launch {
-                    val hostAndPort = HostAndPort(ip, port.toInt())
-                    val result = syncClientApi.syncInfo { buildUrl(hostAndPort) }
-
-                    val syncInfo = (result as? SuccessResult)?.getResult<SyncInfo>()
+                    val syncInfo =
+                        fetchManualAddSyncInfo(
+                            dialedHost = dialedHost,
+                            dialedPort = dialedPort,
+                            localAppInstanceId = appInfo.appInstanceId,
+                            fetchSyncInfo = { target ->
+                                (syncClientApi.syncInfo { buildUrl(target) } as? SuccessResult)
+                                    ?.getResult<SyncInfo>()
+                            },
+                        )
 
                     when {
+                        syncInfo != null && syncInfo.appInfo.appInstanceId == appInfo.appInstanceId -> {
+                            isLoading = false
+                            notificationManager.sendNotification(
+                                title = { it.getText("add_device_failed") },
+                                message = { it.getText("add_device_check_address") },
+                                messageType = MessageType.Error,
+                            )
+                        }
                         syncInfo != null && syncInfo.endpointInfo.hostInfoList.isNotEmpty() -> {
-                            syncManager.updateSyncInfoAndReconnect(syncInfo)
+                            val effectiveSyncInfo = prepareManualAddSyncInfo(syncInfo, dialedHost)
+                            syncManager.updateSyncInfoAndReconnect(effectiveSyncInfo)
                             onDismiss() // Close dialog after success
                         }
                         // Reached the device, but it named no address we could reach it at.
@@ -202,5 +226,63 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
                 Text(copywriter.getText("cancel"))
             }
         },
+    )
+}
+
+/**
+ * Fetches `/sync/syncInfo` for manual device add, with a resolved-IPv4 fallback for older
+ * peers (e.g. 2.3.2.2845) whose server only matches literal IPv4 `Host` headers and thus
+ * returns an empty `hostInfoList` for hostname requests even when discovery is enabled.
+ * Discovery-off peers still return an empty list on the IPv4 query, preserving the #5000 guard.
+ */
+internal suspend fun fetchManualAddSyncInfo(
+    dialedHost: String,
+    dialedPort: Int,
+    localAppInstanceId: String,
+    fetchSyncInfo: suspend (HostAndPort) -> SyncInfo?,
+    resolveIpv4: suspend (String) -> String? = NetUtils::resolveHostnameToIpv4,
+): SyncInfo? {
+    val initial = fetchSyncInfo(HostAndPort(dialedHost, dialedPort)) ?: return null
+    if (initial.appInfo.appInstanceId == localAppInstanceId) {
+        return initial
+    }
+    if (initial.endpointInfo.hostInfoList.isNotEmpty() || NetUtils.isValidIp(dialedHost)) {
+        return initial
+    }
+    val resolvedIp = resolveIpv4(dialedHost) ?: return initial
+    val fallback = fetchSyncInfo(HostAndPort(resolvedIp, dialedPort)) ?: return initial
+    return if (
+        fallback.appInfo.appInstanceId == initial.appInfo.appInstanceId &&
+        fallback.endpointInfo.hostInfoList.isNotEmpty()
+    ) {
+        fallback
+    } else {
+        initial
+    }
+}
+
+/**
+ * When the user dialed a hostname, prepend it as a connect candidate so initial connect
+ * and reconnect try the stable name first (even when the remote advertises interface IPs
+ * that may change via DHCP). Only called after verifying the peer advertised at least one
+ * address, preserving the #4996/#5000 empty-address guard when discovery is turned off.
+ */
+internal fun prepareManualAddSyncInfo(
+    syncInfo: SyncInfo,
+    dialedHost: String,
+): SyncInfo {
+    if (NetUtils.isValidIp(dialedHost)) {
+        return syncInfo
+    }
+    val deduped =
+        syncInfo.endpointInfo.hostInfoList.filterNot {
+            it.hostAddress.equals(dialedHost, ignoreCase = true)
+        }
+    val manualHost = HostInfo(networkPrefixLength = 32, hostAddress = dialedHost)
+    return syncInfo.copy(
+        endpointInfo =
+            syncInfo.endpointInfo.copy(
+                hostInfoList = listOf(manualHost) + deduped,
+            ),
     )
 }

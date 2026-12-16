@@ -29,19 +29,34 @@ class SyncInfoAdvertiser(
 
     private val logger = KotlinLogging.logger {}
 
-    /** Every address we currently listen on. */
-    fun allHostInfo(): List<HostInfo> =
-        networkInterfaceService
-            .getCurrentUseNetworkInterfaces()
-            .map { it.toHostInfo() }
+    /**
+     * Local addresses we currently listen on. By default returns only the bound discovery
+     * selection (for unauthenticated probes such as `/sync/telnet`). Pass
+     * [fallbackToAllInterfaces] = `true` on authenticated pairing paths so a discovery-off
+     * but online machine still advertises its real interfaces to the peer it just paired with.
+     */
+    fun allHostInfo(fallbackToAllInterfaces: Boolean = false): List<HostInfo> {
+        val selected = networkInterfaceService.getCurrentUseNetworkInterfaces()
+        val effective =
+            if (selected.isEmpty() && fallbackToAllInterfaces) {
+                networkInterfaceService.getAllNetworkInterfaceInfo()
+            } else {
+                selected
+            }
+        return effective.map { it.toHostInfo() }
+    }
 
     /**
      * The local address(es) the peer at [peerAddress] should use to reach us: our
      * interface(s) on the peer's subnet. Reuses [HostInfo.filter] — the same subnet match
      * the trust flow uses to pick a reachable address. Empty when no local interface shares
-     * the peer's subnet (cross-subnet / offline). Cheap and non-blocking.
+     * the peer's subnet (cross-subnet / offline). Cheap and non-blocking when
+     * [fallbackToAllInterfaces] is `false`.
      */
-    fun subnetMatchedHostInfo(peerAddress: String): List<HostInfo> = allHostInfo().filter { it.filter(peerAddress) }
+    fun subnetMatchedHostInfo(
+        peerAddress: String,
+        fallbackToAllInterfaces: Boolean = false,
+    ): List<HostInfo> = allHostInfo(fallbackToAllInterfaces).filter { it.filter(peerAddress) }
 
     /**
      * Encode [hostInfoList] into the value for [SyncInfoHeaderCodec.HEADER]. Best-effort:

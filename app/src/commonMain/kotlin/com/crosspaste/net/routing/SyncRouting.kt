@@ -216,7 +216,8 @@ fun Routing.syncRouting(
 
     get("/sync/syncInfo") {
         val host = call.request.host()
-        val hostInfoList = networkInterfaceService.advertiseHostInfo(host)
+        val localAddress = runCatching { call.request.local.localAddress }.getOrNull()
+        val hostInfoList = networkInterfaceService.advertiseHostInfo(host, localAddress)
         if (hostInfoList.isEmpty()) {
             logger.debug { "syncInfo request from $host matched no local network interfaces" }
         }

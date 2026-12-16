@@ -1,6 +1,7 @@
 package com.crosspaste.net
 
 import com.crosspaste.db.sync.HostInfo
+import com.crosspaste.utils.NetUtils
 import com.crosspaste.utils.ioDispatcher
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -46,16 +47,39 @@ interface NetworkInterfaceService {
  * them, and the shared side always loses — Windows ICS pins it to 192.168.137.1, and
  * the lowest last octet sorts last.
  *
+ * When the peer dialed a hostname (e.g. `myhost.local`), its HTTP Host header will not
+ * match any interface IP string; prefer the local socket IP if it resolves to a routable
+ * interface address, otherwise fall back to the active discovery selection so discovery-on
+ * peers still answer while discovery-off peers still return empty.
+ *
  * An empty selection means discovery is switched off; that must keep answering with
- * nothing, so the fallback is gated on having a selection at all.
+ * nothing, so all fallbacks are gated on having a selection at all.
  */
-fun NetworkInterfaceService.advertiseHostInfo(dialedHost: String): List<HostInfo> {
-    fun List<NetworkInterfaceInfo>.dialed(): List<HostInfo> =
-        filter { it.hostAddress == dialedHost }.map { it.toHostInfo() }
+fun NetworkInterfaceService.advertiseHostInfo(
+    dialedHost: String,
+    localAddress: String? = null,
+): List<HostInfo> {
+    fun List<NetworkInterfaceInfo>.matching(address: String): List<HostInfo> =
+        filter { it.hostAddress == address }.map { it.toHostInfo() }
 
     val selected = getCurrentUseNetworkInterfaces()
     if (selected.isEmpty()) {
         return emptyList()
     }
-    return selected.dialed().ifEmpty { getAllNetworkInterfaceInfo().dialed() }
+    if (NetUtils.isValidIp(dialedHost)) {
+        val canonicalIp = NetUtils.normalizeHost(dialedHost)
+        return selected.matching(canonicalIp).ifEmpty { getAllNetworkInterfaceInfo().matching(canonicalIp) }
+    }
+    if (NetUtils.isValidHostname(dialedHost)) {
+        val localIp = NetUtils.normalizeRoutableIpv4(localAddress)
+        if (localIp != null) {
+            val matchedLocal =
+                selected.matching(localIp).ifEmpty { getAllNetworkInterfaceInfo().matching(localIp) }
+            if (matchedLocal.isNotEmpty()) {
+                return matchedLocal
+            }
+        }
+        return selected.map { it.toHostInfo() }
+    }
+    return emptyList()
 }

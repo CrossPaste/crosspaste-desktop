@@ -1,6 +1,20 @@
 package com.crosspaste.utils
 
+import io.ktor.network.sockets.InetSocketAddress
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+
 object NetUtils {
+    private const val MAX_CONCURRENT_DNS_LOOKUPS = 4
+
+    private val dnsDispatcher = ioDispatcher.limitedParallelism(MAX_CONCURRENT_DNS_LOOKUPS)
+    private val dnsScope = namedScope(dnsDispatcher, "NetUtilsDns")
+    private val dnsLock = SynchronizedObject()
+    private val inFlightDnsLookups = HashMap<String, Deferred<String?>>()
+
     /**
      * Filter and format IP input while typing
      */
@@ -35,6 +49,44 @@ object NetUtils {
         return ip.matches(ipv4Regex)
     }
 
+    const val MAX_HOSTNAME_LENGTH = 253
+
+    // RFC 1123 hostname: dot-separated labels of 1-63 ASCII letters/digits/hyphens,
+    // no leading/trailing hyphen per label, total length <= 253. Single-label names
+    // ("localhost", "myhost") and mDNS names ("myhost.local") are both accepted.
+    private val hostnameRegex =
+        """^(?=.{1,253}$)([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$"""
+            .toRegex()
+
+    /**
+     * Check if [host] is a valid DNS hostname (not an IP literal). Requires at least one
+     * letter so a malformed all-numeric string like "999.1.2.3" is not mistaken for a name.
+     */
+    fun isValidHostname(host: String): Boolean =
+        host.isNotEmpty() &&
+            host.length <= MAX_HOSTNAME_LENGTH &&
+            hostnameRegex.matches(host) &&
+            host.any { it.isLetter() }
+
+    /**
+     * Accept either a complete IPv4 literal or a DNS hostname for manual device entry.
+     * The network layer (Ktor URLBuilder) resolves hostnames transparently, so the only
+     * historical blocker was the IPv4-only UI validation.
+     */
+    fun isValidHost(host: String): Boolean = isValidIp(host) || isValidHostname(host)
+
+    /**
+     * Canonicalizes a validated host string for dialing and interface matching:
+     * strips leading zeros from IPv4 octets (e.g. `192.168.001.010` -> `192.168.1.10`)
+     * while leaving hostnames untouched.
+     */
+    fun normalizeHost(host: String): String =
+        if (isValidIp(host)) {
+            host.split(".").joinToString(".") { it.toInt().toString() }
+        } else {
+            host
+        }
+
     /**
      * Normalizes an observed peer IP string into a non-loopback, non-unspecified IPv4 literal
      * suitable as a return-connection candidate, or returns null if not usable.
@@ -49,8 +101,51 @@ object NetUtils {
                 trimmed
             }
         if (!isValidIp(candidate)) return null
-        if (candidate == "0.0.0.0" || candidate.startsWith("127.")) return null
-        return candidate
+        val normalized = normalizeHost(candidate)
+        if (normalized == "0.0.0.0" || normalized.startsWith("127.")) return null
+        return normalized
+    }
+
+    /**
+     * Resolves [host] to a routable IPv4 literal via Ktor's socket address resolver.
+     * Coalesces in-flight lookups for the same hostname and caps concurrent blocking calls on
+     * [dnsDispatcher] so stalled lookups cannot saturate shared [ioDispatcher] threads, while
+     * awaiting callers still unwind immediately on `withTimeoutOrNull` or cancellation.
+     */
+    suspend fun resolveHostnameToIpv4(host: String): String? =
+        resolveHostnameToIpv4(host) { target ->
+            runCatching {
+                val bytes = InetSocketAddress(target, 0).resolveAddress() ?: return@runCatching null
+                if (bytes.size != 4) return@runCatching null
+                val ip = bytes.joinToString(".") { (it.toInt() and 0xFF).toString() }
+                normalizeRoutableIpv4(ip)
+            }.getOrNull()
+        }
+
+    internal suspend fun resolveHostnameToIpv4(
+        host: String,
+        lookupBlocking: (String) -> String?,
+    ): String? {
+        val key = host.lowercase()
+        val deferred =
+            synchronized(dnsLock) {
+                inFlightDnsLookups[key]
+                    ?: dnsScope
+                        .async(start = CoroutineStart.LAZY) {
+                            lookupBlocking(host)
+                        }.also { created ->
+                            inFlightDnsLookups[key] = created
+                            created.invokeOnCompletion {
+                                synchronized(dnsLock) {
+                                    if (inFlightDnsLookups[key] === created) {
+                                        inFlightDnsLookups.remove(key)
+                                    }
+                                }
+                            }
+                        }
+            }
+        deferred.start()
+        return deferred.await()
     }
 
     /**

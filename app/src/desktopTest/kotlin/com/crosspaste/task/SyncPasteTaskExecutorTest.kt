@@ -38,6 +38,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -85,6 +86,8 @@ class SyncPasteTaskExecutorTest {
         fun createExecutor(
             wsSingleFramePayloadLimit: Long = WS_MAX_FRAME_SIZE,
             wsChunkedPayloadLimit: Long = WS_MAX_PAYLOAD_SIZE,
+            resolveHostname: suspend (String) -> String? = { null },
+            relayHostnameResolveTimeoutMs: Long = SyncPasteTaskExecutor.RELAY_HOSTNAME_RESOLVE_TIMEOUT_MS,
         ): SyncPasteTaskExecutor =
             SyncPasteTaskExecutor(
                 appControl = appControl,
@@ -97,6 +100,8 @@ class SyncPasteTaskExecutorTest {
                 wsSessionManager = wsSessionManager,
                 wsSingleFramePayloadLimit = wsSingleFramePayloadLimit,
                 wsChunkedPayloadLimit = wsChunkedPayloadLimit,
+                resolveHostname = resolveHostname,
+                relayHostnameResolveTimeoutMs = relayHostnameResolveTimeoutMs,
             )
     }
 
@@ -1050,5 +1055,272 @@ class SyncPasteTaskExecutorTest {
                     any(),
                 )
             }
+        }
+
+    @Test
+    fun doExecuteTask_relay_hostnameSource_skipsSameSubnetAndRelaysCrossSubnet() =
+        runTest {
+            val deps = TestDeps()
+            val executor = deps.createExecutor()
+            val task = createPasteTask(extraInfo = SyncExtraInfo(appInstanceId = "source-host"))
+
+            val source = createMockSyncHandler("source-host", connectHostAddress = "source.local")
+            val sourceInfo =
+                source.currentSyncRuntimeInfo.copy(
+                    hostInfoList =
+                        listOf(
+                            HostInfo(networkPrefixLength = 32, hostAddress = "source.local", lastSeen = 100L),
+                            HostInfo(networkPrefixLength = 24, hostAddress = "192.168.1.10", lastSeen = 200L),
+                        ),
+                )
+            every { source.currentSyncRuntimeInfo } returns sourceInfo
+            coEvery { source.getConnectHostInfo() } returns HostInfo(32, "source.local", lastSeen = 100L)
+
+            val sameSubnetTarget = createMockSyncHandler("same-lan", connectHostAddress = "192.168.1.20")
+            val otherSubnetTarget = createMockSyncHandler("other-lan", connectHostAddress = "10.0.0.5")
+
+            coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns createMockPasteData()
+            coEvery { deps.syncManager.getSyncHandler("source-host") } returns source
+            coEvery { deps.syncManager.getSyncHandlers() } returns
+                mapOf(
+                    "source-host" to source,
+                    "same-lan" to sameSubnetTarget,
+                    "other-lan" to otherSubnetTarget,
+                )
+            coEvery { deps.pasteClientApi.sendPaste(any(), any(), any(), any()) } returns SuccessResult()
+
+            executor.doExecuteTask(task)
+
+            coVerify(exactly = 0) { deps.pasteClientApi.sendPaste(any(), eq("same-lan"), any(), any()) }
+            coVerify(exactly = 1) { deps.pasteClientApi.sendPaste(any(), eq("other-lan"), any(), any()) }
+        }
+
+    @Test
+    fun doExecuteTask_relay_hostnameTarget_skipsSameSubnetAndRelaysCrossSubnet() =
+        runTest {
+            val deps = TestDeps()
+            val executor = deps.createExecutor()
+            val task = createPasteTask(extraInfo = SyncExtraInfo(appInstanceId = "source-ip"))
+
+            val source = createMockSyncHandler("source-ip", connectHostAddress = "192.168.1.10")
+            coEvery { source.getConnectHostInfo() } returns HostInfo(24, "192.168.1.10")
+
+            val sameSubnetHostTarget = createMockSyncHandler("same-host", connectHostAddress = "same.local")
+            val sameSubnetInfo =
+                sameSubnetHostTarget.currentSyncRuntimeInfo.copy(
+                    hostInfoList =
+                        listOf(
+                            HostInfo(32, "same.local", lastSeen = 100L),
+                            HostInfo(24, "192.168.1.20", lastSeen = 200L),
+                        ),
+                )
+            every { sameSubnetHostTarget.currentSyncRuntimeInfo } returns sameSubnetInfo
+            coEvery { sameSubnetHostTarget.getConnectHostInfo() } returns HostInfo(32, "same.local", lastSeen = 100L)
+
+            val otherSubnetHostTarget = createMockSyncHandler("other-host", connectHostAddress = "other.local")
+            val otherSubnetInfo =
+                otherSubnetHostTarget.currentSyncRuntimeInfo.copy(
+                    hostInfoList =
+                        listOf(
+                            HostInfo(32, "other.local", lastSeen = 100L),
+                            HostInfo(24, "10.0.0.5", lastSeen = 200L),
+                        ),
+                )
+            every { otherSubnetHostTarget.currentSyncRuntimeInfo } returns otherSubnetInfo
+            coEvery { otherSubnetHostTarget.getConnectHostInfo() } returns HostInfo(32, "other.local", lastSeen = 100L)
+
+            coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns createMockPasteData()
+            coEvery { deps.syncManager.getSyncHandler("source-ip") } returns source
+            coEvery { deps.syncManager.getSyncHandlers() } returns
+                mapOf(
+                    "source-ip" to source,
+                    "same-host" to sameSubnetHostTarget,
+                    "other-host" to otherSubnetHostTarget,
+                )
+            coEvery { deps.pasteClientApi.sendPaste(any(), any(), any(), any()) } returns SuccessResult()
+
+            executor.doExecuteTask(task)
+
+            coVerify(exactly = 0) { deps.pasteClientApi.sendPaste(any(), eq("same-host"), any(), any()) }
+            coVerify(exactly = 1) { deps.pasteClientApi.sendPaste(any(), eq("other-host"), any(), any()) }
+        }
+
+    @Test
+    fun doExecuteTask_relay_multiHomedHostnameTarget_relaysWhenActiveAddressIsCrossSubnet() =
+        runTest {
+            val deps = TestDeps()
+            val executor =
+                deps.createExecutor(
+                    resolveHostname = { host ->
+                        if (host == "multi.local") "10.20.0.20" else null
+                    },
+                )
+            val task = createPasteTask(extraInfo = SyncExtraInfo(appInstanceId = "source-ip"))
+
+            val source = createMockSyncHandler("source-ip", connectHostAddress = "192.168.1.10")
+            coEvery { source.getConnectHostInfo() } returns HostInfo(24, "192.168.1.10")
+
+            val multiHomedTarget = createMockSyncHandler("multi-target", connectHostAddress = "multi.local")
+            val multiInfo =
+                multiHomedTarget.currentSyncRuntimeInfo.copy(
+                    hostInfoList =
+                        listOf(
+                            HostInfo(32, "multi.local", lastSeen = 100L),
+                            HostInfo(24, "192.168.1.20", lastSeen = 200L),
+                            HostInfo(24, "10.20.0.20", lastSeen = 200L),
+                        ),
+                )
+            every { multiHomedTarget.currentSyncRuntimeInfo } returns multiInfo
+            coEvery { multiHomedTarget.getConnectHostInfo() } returns HostInfo(32, "multi.local", lastSeen = 100L)
+
+            coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns createMockPasteData()
+            coEvery { deps.syncManager.getSyncHandler("source-ip") } returns source
+            coEvery { deps.syncManager.getSyncHandlers() } returns
+                mapOf(
+                    "source-ip" to source,
+                    "multi-target" to multiHomedTarget,
+                )
+            coEvery { deps.pasteClientApi.sendPaste(any(), any(), any(), any()) } returns SuccessResult()
+
+            executor.doExecuteTask(task)
+
+            coVerify(exactly = 1) { deps.pasteClientApi.sendPaste(any(), eq("multi-target"), any(), any()) }
+        }
+
+    @Test
+    fun doExecuteTask_relay_multiHomedHostnameSource_usesActiveAddressMatchingPrefix() =
+        runTest {
+            val deps = TestDeps()
+            val executor =
+                deps.createExecutor(
+                    resolveHostname = { host ->
+                        if (host == "source.local") "192.168.1.10" else null
+                    },
+                )
+            val task = createPasteTask(extraInfo = SyncExtraInfo(appInstanceId = "source-multi"))
+
+            val source = createMockSyncHandler("source-multi", connectHostAddress = "source.local")
+            val sourceInfo =
+                source.currentSyncRuntimeInfo.copy(
+                    hostInfoList =
+                        listOf(
+                            HostInfo(32, "source.local", lastSeen = 100L),
+                            HostInfo(24, "10.20.0.10", lastSeen = 200L),
+                            HostInfo(24, "192.168.1.10", lastSeen = 200L),
+                        ),
+                )
+            every { source.currentSyncRuntimeInfo } returns sourceInfo
+            coEvery { source.getConnectHostInfo() } returns HostInfo(32, "source.local", lastSeen = 100L)
+
+            val sameAsActive = createMockSyncHandler("same-lan", connectHostAddress = "192.168.1.20")
+            val sameAsUnused = createMockSyncHandler("other-lan", connectHostAddress = "10.20.0.20")
+
+            coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns createMockPasteData()
+            coEvery { deps.syncManager.getSyncHandler("source-multi") } returns source
+            coEvery { deps.syncManager.getSyncHandlers() } returns
+                mapOf(
+                    "source-multi" to source,
+                    "same-lan" to sameAsActive,
+                    "other-lan" to sameAsUnused,
+                )
+            coEvery { deps.pasteClientApi.sendPaste(any(), any(), any(), any()) } returns SuccessResult()
+
+            executor.doExecuteTask(task)
+
+            coVerify(exactly = 0) { deps.pasteClientApi.sendPaste(any(), eq("same-lan"), any(), any()) }
+            coVerify(exactly = 1) { deps.pasteClientApi.sendPaste(any(), eq("other-lan"), any(), any()) }
+        }
+
+    @Test
+    fun doExecuteTask_relay_stalledHostnameLookupTimesOutAndStillRelaysToIpTarget() =
+        runTest {
+            val deps = TestDeps()
+            val stalledLookup = CompletableDeferred<String?>()
+            val executor =
+                deps.createExecutor(
+                    resolveHostname = { host ->
+                        if (host == "stalled.local") stalledLookup.await() else null
+                    },
+                    relayHostnameResolveTimeoutMs = 50L,
+                )
+            val task = createPasteTask(extraInfo = SyncExtraInfo(appInstanceId = "source-ip"))
+
+            val source = createMockSyncHandler("source-ip", connectHostAddress = "192.168.1.10")
+            coEvery { source.getConnectHostInfo() } returns HostInfo(24, "192.168.1.10")
+
+            val stalledTarget = createMockSyncHandler("stalled-host", connectHostAddress = "stalled.local")
+            val stalledInfo =
+                stalledTarget.currentSyncRuntimeInfo.copy(
+                    hostInfoList =
+                        listOf(
+                            HostInfo(32, "stalled.local", lastSeen = 100L),
+                            HostInfo(24, "192.168.1.30", lastSeen = 200L),
+                        ),
+                )
+            every { stalledTarget.currentSyncRuntimeInfo } returns stalledInfo
+            coEvery { stalledTarget.getConnectHostInfo() } returns HostInfo(32, "stalled.local", lastSeen = 100L)
+
+            val ipTarget = createMockSyncHandler("direct-ip", connectHostAddress = "10.0.0.5")
+
+            coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns createMockPasteData()
+            coEvery { deps.syncManager.getSyncHandler("source-ip") } returns source
+            coEvery { deps.syncManager.getSyncHandlers() } returns
+                mapOf(
+                    "source-ip" to source,
+                    "stalled-host" to stalledTarget,
+                    "direct-ip" to ipTarget,
+                )
+            coEvery { deps.pasteClientApi.sendPaste(any(), any(), any(), any()) } returns SuccessResult()
+
+            // stalledLookup never completes; the bounded timeout falls back to the advertised IP
+            // and dispatches to the cross-subnet IP target without hanging.
+            executor.doExecuteTask(task)
+
+            coVerify(exactly = 0) { deps.pasteClientApi.sendPaste(any(), eq("stalled-host"), any(), any()) }
+            coVerify(exactly = 1) { deps.pasteClientApi.sendPaste(any(), eq("direct-ip"), any(), any()) }
+        }
+
+    @Test
+    fun doExecuteTask_relay_multiHomedHostnameTarget_doesNotSkipOnDnsTimeout() =
+        runTest {
+            val deps = TestDeps()
+            val stalledLookup = CompletableDeferred<String?>()
+            val executor =
+                deps.createExecutor(
+                    resolveHostname = { host ->
+                        if (host == "multi-slow.local") stalledLookup.await() else null
+                    },
+                    relayHostnameResolveTimeoutMs = 50L,
+                )
+            val task = createPasteTask(extraInfo = SyncExtraInfo(appInstanceId = "source-ip"))
+
+            val source = createMockSyncHandler("source-ip", connectHostAddress = "192.168.1.10")
+            coEvery { source.getConnectHostInfo() } returns HostInfo(24, "192.168.1.10")
+
+            val multiHomedTarget = createMockSyncHandler("multi-target", connectHostAddress = "multi-slow.local")
+            val multiInfo =
+                multiHomedTarget.currentSyncRuntimeInfo.copy(
+                    hostInfoList =
+                        listOf(
+                            HostInfo(32, "multi-slow.local", lastSeen = 100L),
+                            HostInfo(24, "192.168.1.20", lastSeen = 200L),
+                            HostInfo(24, "10.20.0.20", lastSeen = 200L),
+                        ),
+                )
+            every { multiHomedTarget.currentSyncRuntimeInfo } returns multiInfo
+            coEvery { multiHomedTarget.getConnectHostInfo() } returns HostInfo(32, "multi-slow.local", lastSeen = 100L)
+
+            coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns createMockPasteData()
+            coEvery { deps.syncManager.getSyncHandler("source-ip") } returns source
+            coEvery { deps.syncManager.getSyncHandlers() } returns
+                mapOf(
+                    "source-ip" to source,
+                    "multi-target" to multiHomedTarget,
+                )
+            coEvery { deps.pasteClientApi.sendPaste(any(), any(), any(), any()) } returns SuccessResult()
+
+            executor.doExecuteTask(task)
+
+            coVerify(exactly = 1) { deps.pasteClientApi.sendPaste(any(), eq("multi-target"), any(), any()) }
         }
 }

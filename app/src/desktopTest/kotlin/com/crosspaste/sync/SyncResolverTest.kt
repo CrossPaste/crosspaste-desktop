@@ -7,6 +7,7 @@ import com.crosspaste.db.sync.HostInfo
 import com.crosspaste.db.sync.SyncRuntimeInfo
 import com.crosspaste.db.sync.SyncRuntimeInfoDao
 import com.crosspaste.db.sync.SyncState
+import com.crosspaste.dto.pairing.v3.PairingCommitAckV3
 import com.crosspaste.dto.secure.KeyExchangeResponse
 import com.crosspaste.dto.sync.SyncInfo
 import com.crosspaste.exception.PasteException
@@ -28,6 +29,7 @@ import com.crosspaste.net.clientapi.SyncClientApi
 import com.crosspaste.net.clientapi.UnknownError
 import com.crosspaste.net.ws.WsClientConnector
 import com.crosspaste.net.ws.WsSessionManager
+import com.crosspaste.pairing.v3.PairingReceiptCache
 import com.crosspaste.platform.Platform
 import com.crosspaste.secure.SecureKeyPair
 import com.crosspaste.secure.SecureStore
@@ -96,6 +98,7 @@ class SyncResolverTest {
 
         fun createResolver(
             syncInfoFactoryOverride: SyncInfoFactory = syncInfoFactory,
+            pairingReceiptCacheOverride: PairingReceiptCache? = null,
             wsFallbackScope: CoroutineScope? = null,
             wsFallbackGraceMs: Long = SyncResolver.WS_FALLBACK_GRACE_MS,
         ): SyncResolver =
@@ -117,6 +120,7 @@ class SyncResolverTest {
                     tokenCache = tokenCache,
                     wsClientConnector = wsClientConnector,
                     wsSessionManager = wsSessionManager,
+                    pairingReceiptCache = pairingReceiptCacheOverride,
                     wsFallbackScope = wsFallbackScope,
                     wsFallbackGraceMs = wsFallbackGraceMs,
                 )
@@ -138,6 +142,7 @@ class SyncResolverTest {
                     tokenCache = tokenCache,
                     wsClientConnector = wsClientConnector,
                     wsSessionManager = wsSessionManager,
+                    pairingReceiptCache = pairingReceiptCacheOverride,
                 )
             }
     }
@@ -387,6 +392,7 @@ class SyncResolverTest {
 
             deps.stubDbRead(syncRuntimeInfo)
             every { deps.networkInterfaceService.getCurrentUseNetworkInterfaces() } returns emptyList()
+            every { deps.networkInterfaceService.getAllNetworkInterfaceInfo() } returns emptyList()
 
             resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
 
@@ -411,6 +417,7 @@ class SyncResolverTest {
             // Heartbeat on the current address fails → falls through to discoverAndConnect.
             coEvery { deps.syncClientApi.heartbeat(any(), any(), any()) } returns ConnectionRefused
             every { deps.networkInterfaceService.getCurrentUseNetworkInterfaces() } returns emptyList()
+            every { deps.networkInterfaceService.getAllNetworkInterfaceInfo() } returns emptyList()
 
             val capturedInfo = slot<SyncRuntimeInfo>()
             coEvery { deps.syncRuntimeInfoDao.updateConnectInfo(capture(capturedInfo)) } returns "test-app-1"
@@ -419,6 +426,41 @@ class SyncResolverTest {
 
             assertEquals(SyncState.DISCONNECTED, capturedInfo.captured.connectState)
             coVerify(exactly = 0) { deps.telnetHelper.switchHost(any(), any(), any(), any()) }
+        }
+
+    @Test
+    fun discoverAndConnect_discoveryOffButOnline_stillProbesAndConnects() =
+        runTest {
+            // Discovery switched off empties the bound selection, but the machine is online.
+            // The gate must NOT mistake discovery-off for offline: a paired peer must still be
+            // probed and reconnected, otherwise one-sided pairing syncs only initiator→responder
+            // (the responder never dials the initiator back).
+            val deps = TestDeps()
+            val resolver = deps.createResolver()
+            val syncRuntimeInfo =
+                createSyncRuntimeInfo(
+                    connectState = SyncState.DISCONNECTED,
+                    hostInfoList = listOf(HostInfo(24, "192.168.1.100")),
+                )
+            val hostInfo = HostInfo(24, "192.168.1.100")
+
+            deps.stubDbRead(syncRuntimeInfo)
+            every { deps.networkInterfaceService.getCurrentUseNetworkInterfaces() } returns emptyList()
+            every { deps.networkInterfaceService.getAllNetworkInterfaceInfo() } returns
+                listOf(NetworkInterfaceInfo("en0", 24, "192.168.1.2"))
+            coEvery { deps.telnetHelper.switchHost(any(), any(), any(), any()) } returns
+                Pair(hostInfo, TelnetResult(VersionRelation.EQUAL_TO, null))
+            coEvery { deps.secureStore.existCryptPublicKey(any()) } returns true
+            coEvery { deps.syncClientApi.heartbeat(any(), any(), any()) } returns
+                SuccessResult(VersionRelation.EQUAL_TO)
+
+            val capturedInfos = mutableListOf<SyncRuntimeInfo>()
+            coEvery { deps.syncRuntimeInfoDao.updateConnectInfo(capture(capturedInfos)) } returns "test-app-1"
+
+            resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+
+            coVerify(atLeast = 1) { deps.telnetHelper.switchHost(any(), any(), any(), any()) }
+            assertTrue(capturedInfos.any { it.connectState == SyncState.CONNECTED })
         }
 
     @Test
@@ -1156,6 +1198,7 @@ class SyncResolverTest {
             deps.stubDbRead(syncRuntimeInfo)
             coEvery { deps.wsSessionManager.isConnected(any()) } returns false
             every { deps.networkInterfaceService.getCurrentUseNetworkInterfaces() } returns emptyList()
+            every { deps.networkInterfaceService.getAllNetworkInterfaceInfo() } returns emptyList()
 
             val advertised = mutableListOf<SyncInfo?>()
             coEvery {
@@ -1165,8 +1208,267 @@ class SyncResolverTest {
             resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
 
             assertEquals(1, advertised.size)
-            assertNull(advertised[0], "offline / discovery-off must not advertise SyncInfo")
+            assertNull(advertised[0], "truly offline machine must not advertise SyncInfo")
             verify(exactly = 0) { deps.syncInfoFactory.createSyncInfoIfReady(any()) }
+        }
+
+    @Test
+    fun verifyConnection_discoveryOffButOnline_advertisesOnceThenFallsBackToGet() =
+        runTest {
+            // Discovery switched off empties the bound selection, but the machine is online.
+            // Authenticated heartbeats to an already-paired peer must still advertise our
+            // return address once so the peer learns our address (or observes our source IP),
+            // then drop back to plain GET in steady state.
+            val deps = TestDeps()
+            val resolver = deps.createResolver()
+            val syncRuntimeInfo = createConnectedSyncRuntimeInfo(hostAddress = "192.168.1.100")
+
+            deps.stubDbRead(syncRuntimeInfo)
+            coEvery { deps.wsSessionManager.isConnected(any()) } returns false
+            every { deps.networkInterfaceService.getCurrentUseNetworkInterfaces() } returns emptyList()
+            every { deps.networkInterfaceService.getAllNetworkInterfaceInfo() } returns
+                listOf(NetworkInterfaceInfo("en0", 24, "192.168.1.2"))
+
+            val expectedHost = listOf(HostInfo(24, "192.168.1.2"))
+            val expectedSyncInfo = SyncTestFixtures.createSyncInfo(hostInfoList = expectedHost)
+            every { deps.syncInfoFactory.createSyncInfoIfReady(expectedHost) } returns expectedSyncInfo
+
+            val advertised = mutableListOf<SyncInfo?>()
+            coEvery {
+                deps.syncClientApi.heartbeat(captureNullable(advertised), any(), any())
+            } returns SuccessResult(VersionRelation.EQUAL_TO)
+
+            resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+            resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+
+            assertEquals(2, advertised.size)
+            assertEquals(expectedSyncInfo, advertised[0])
+            assertNull(advertised[1], "steady-state heartbeat must return to GET")
+            verify(exactly = 1) { deps.syncInfoFactory.createSyncInfoIfReady(expectedHost) }
+        }
+
+    @Test
+    fun verifyConnection_discoveryOffPortReadyAfterWsUpgrade_flushesPendingAdvertise() =
+        runTest {
+            // Same deferred-port scenario with discovery switched off: initial authenticate()
+            // with port == 0 falls back to GET and records pendingHeartbeatAdvertise; once
+            // the local port binds and WS is active, verifyConnection() must still flush one
+            // authenticated POST using the live interface fallback.
+            val deps = TestDeps()
+            val portFlow = MutableStateFlow(0)
+            val resolver = deps.createResolver(syncInfoFactoryOverride = createRealSyncInfoFactory(deps, portFlow))
+
+            val connecting = createConnectingSyncRuntimeInfo(hostAddress = "192.168.1.100")
+            deps.stubDbRead(connecting)
+            coEvery { deps.secureStore.existCryptPublicKey(any()) } returns true
+            every { deps.networkInterfaceService.getCurrentUseNetworkInterfaces() } returns emptyList()
+            every { deps.networkInterfaceService.getAllNetworkInterfaceInfo() } returns
+                listOf(NetworkInterfaceInfo("en0", 24, "192.168.1.2"))
+            every { deps.wsSessionManager.isConnected(any()) } returns false
+
+            val advertised = mutableListOf<SyncInfo?>()
+            coEvery {
+                deps.syncClientApi.heartbeat(captureNullable(advertised), any(), any())
+            } returns SuccessResult(VersionRelation.EQUAL_TO)
+
+            // Pass 1: port == 0 -> GET heartbeat, pending flag set.
+            resolver.emitEvent(SyncEvent.Resolve(connecting, createTestCallback()))
+
+            val connected = createConnectedSyncRuntimeInfo(hostAddress = "192.168.1.100")
+            deps.stubDbRead(connected)
+            every { deps.wsSessionManager.isConnected(any()) } returns true
+            every { deps.wsSessionManager.supportsHeartbeatAck(any()) } returns false
+            portFlow.value = 13129
+
+            // Pass 2: WS active + port ready -> flushes one POST with the subnet-matched host.
+            resolver.emitEvent(SyncEvent.Resolve(connected, createTestCallback()))
+            // Pass 3: already flushed -> no further POST.
+            resolver.emitEvent(SyncEvent.Resolve(connected, createTestCallback()))
+
+            assertEquals(2, advertised.size)
+            assertNull(advertised[0], "initial pass with port == 0 must send GET")
+            val flushed = assertNotNull(advertised[1])
+            assertEquals(13129, flushed.endpointInfo.port)
+            assertEquals(listOf(HostInfo(24, "192.168.1.2")), flushed.endpointInfo.hostInfoList)
+        }
+
+    @Test
+    fun verifyConnection_postPairingCommitRace_preservesKeyAndConvergesOnRetry() =
+        runTest {
+            // Responder just accepted a Pairing v3 commit and trustSyncInfo wrote CONNECTED on
+            // the same subnet. The responder's immediate verification heartbeat reaches the
+            // initiator before it finishes processing the commit ACK and persisting our key, so
+            // the first heartbeat gets DECRYPT_FAIL. During commit grace the responder must NOT
+            // delete the freshly paired key — it retries and converges to CONNECTED once the
+            // initiator saves the key.
+            var now = 1_000L
+            val receiptCache = PairingReceiptCache(nowEpochMillis = { now })
+            val ack =
+                PairingCommitAckV3(
+                    sessionId = ByteArray(16) { 1 },
+                    transcriptHash = ByteArray(32) { 2 },
+                    receiptMac = ByteArray(32) { 3 },
+                )
+            val deps = TestDeps()
+            val resolver = deps.createResolver(pairingReceiptCacheOverride = receiptCache)
+            val syncRuntimeInfo = createConnectedSyncRuntimeInfo(hostAddress = "192.168.1.100")
+
+            receiptCache.recordOrLookup("s1", syncRuntimeInfo.appInstanceId, "mac-1", ack)
+            deps.stubDbRead(syncRuntimeInfo)
+            every { deps.wsSessionManager.isConnected(any()) } returns false
+            coEvery { deps.syncClientApi.heartbeat(any(), any(), any()) } returnsMany
+                listOf(
+                    FailureResult(PasteException(StandardErrorCode.DECRYPT_FAIL.toErrorCode(), "key not saved yet")),
+                    SuccessResult(VersionRelation.EQUAL_TO),
+                )
+
+            resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+
+            coVerify(exactly = 0) { deps.secureStore.deleteCryptPublicKey(any()) }
+            coVerify(exactly = 2) { deps.syncClientApi.heartbeat(any(), eq(syncRuntimeInfo.appInstanceId), any()) }
+            coVerify(exactly = 0) { deps.syncRuntimeInfoDao.updateConnectInfo(any()) }
+        }
+
+    @Test
+    fun authenticate_postPairingCommitRace_lostAckDelayedManualRetryConvergesWithoutDeletingKey() =
+        runTest {
+            // Regression for delayed manual Retry Commit (receipt TTL = 10 min > 15s burst grace):
+            // 1. Responder accepts commit, ACK is lost on the wire.
+            // 2. Well past the 15s burst grace (at 2 min), a normal resolver poll gets DECRYPT_FAIL
+            //    from the initiator. The responder must NOT delete the freshly saved key while the
+            //    commit receipt is still retryable (and should not waste burst retries past 15s).
+            // 3. At 3 min the user clicks Retry Commit (hitting PairingReceiptCache), the initiator
+            //    saves our key, and the next poll converges to CONNECTED with the key still intact.
+            // 4. Once authenticated, a subsequent DECRYPT_FAIL immediately resumes normal key
+            //    cleanup (UNVERIFIED) even though the 10-min receipt has not yet expired.
+            var now = 1_000L
+            val receiptTtlMillis = 600_000L
+            val receiptCache = PairingReceiptCache(ttlMillis = receiptTtlMillis, nowEpochMillis = { now })
+            val ack =
+                PairingCommitAckV3(
+                    sessionId = ByteArray(16) { 1 },
+                    transcriptHash = ByteArray(32) { 2 },
+                    receiptMac = ByteArray(32) { 3 },
+                )
+            val deps = TestDeps()
+            val resolver = deps.createResolver(pairingReceiptCacheOverride = receiptCache)
+            val connecting = createConnectingSyncRuntimeInfo(hostAddress = "192.168.1.100")
+
+            receiptCache.recordOrLookup("s1", connecting.appInstanceId, "mac-1", ack)
+            deps.stubDbRead(connecting)
+            coEvery { deps.secureStore.existCryptPublicKey(connecting.appInstanceId) } returns true
+            coEvery { deps.telnetHelper.telnet(any(), any(), any()) } returns
+                TelnetResult(VersionRelation.EQUAL_TO, connecting.appInstanceId)
+
+            val captured = mutableListOf<SyncRuntimeInfo>()
+            coEvery { deps.syncRuntimeInfoDao.updateConnectInfo(capture(captured)) } returns connecting.appInstanceId
+
+            // Step 1: 2 minutes after commit (past 15s burst grace, still within 10-min receipt TTL).
+            now += 120_000L
+            coEvery { deps.syncClientApi.heartbeat(any(), any(), any()) } returns
+                FailureResult(PasteException(StandardErrorCode.DECRYPT_FAIL.toErrorCode(), "key not saved yet"))
+
+            resolver.emitEvent(SyncEvent.Resolve(connecting, createTestCallback()))
+
+            coVerify(exactly = 0) { deps.secureStore.deleteCryptPublicKey(any()) }
+            coVerify(exactly = 1) { deps.syncClientApi.heartbeat(any(), eq(connecting.appInstanceId), any()) }
+            assertEquals(SyncState.DISCONNECTED, captured.last().connectState)
+
+            // Step 2: At 3 minutes the user clicks Retry Commit; responder returns cached ACK and
+            // initiator saves our key. Next poll succeeds and clears unconfirmed-commit protection.
+            now += 60_000L
+            receiptCache.lookup("s1", connecting.appInstanceId, "mac-1")
+            coEvery { deps.syncClientApi.heartbeat(any(), any(), any()) } returns
+                SuccessResult(VersionRelation.EQUAL_TO)
+
+            resolver.emitEvent(SyncEvent.Resolve(connecting, createTestCallback()))
+
+            coVerify(exactly = 0) { deps.secureStore.deleteCryptPublicKey(any()) }
+            assertEquals(SyncState.CONNECTED, captured.last().connectState)
+
+            // Step 3: Even 2 seconds later (still well within 10-min receipt TTL), a real key
+            // mismatch must immediately clear the key and transition to UNVERIFIED.
+            now += 2_000L
+            coEvery { deps.syncClientApi.heartbeat(any(), any(), any()) } returns
+                FailureResult(PasteException(StandardErrorCode.DECRYPT_FAIL.toErrorCode(), "peer unpaired"))
+
+            resolver.emitEvent(SyncEvent.Resolve(connecting, createTestCallback()))
+
+            coVerify(exactly = 1) { deps.secureStore.deleteCryptPublicKey(connecting.appInstanceId) }
+            assertEquals(SyncState.UNVERIFIED, captured.last().connectState)
+        }
+
+    @Test
+    fun authenticate_postPairingCommitRace_afterReceiptTtlExpires_resumesKeyDeletion() =
+        runTest {
+            // If the initiator never retries commit and the receipt TTL expires, DECRYPT_FAIL must
+            // resume normal stale-key deletion and move to UNVERIFIED.
+            var now = 1_000L
+            val receiptTtlMillis = 600_000L
+            val receiptCache = PairingReceiptCache(ttlMillis = receiptTtlMillis, nowEpochMillis = { now })
+            val ack =
+                PairingCommitAckV3(
+                    sessionId = ByteArray(16) { 1 },
+                    transcriptHash = ByteArray(32) { 2 },
+                    receiptMac = ByteArray(32) { 3 },
+                )
+            val deps = TestDeps()
+            val resolver = deps.createResolver(pairingReceiptCacheOverride = receiptCache)
+            val connecting = createConnectingSyncRuntimeInfo(hostAddress = "192.168.1.100")
+
+            receiptCache.recordOrLookup("s1", connecting.appInstanceId, "mac-1", ack)
+            deps.stubDbRead(connecting)
+            coEvery { deps.secureStore.existCryptPublicKey(connecting.appInstanceId) } returns true
+            coEvery { deps.syncClientApi.heartbeat(any(), any(), any()) } returns
+                FailureResult(PasteException(StandardErrorCode.DECRYPT_FAIL.toErrorCode(), "missing key"))
+            coEvery { deps.telnetHelper.telnet(any(), any(), any()) } returns
+                TelnetResult(VersionRelation.EQUAL_TO, connecting.appInstanceId)
+
+            val captured = mutableListOf<SyncRuntimeInfo>()
+            coEvery { deps.syncRuntimeInfoDao.updateConnectInfo(capture(captured)) } returns connecting.appInstanceId
+
+            now += receiptTtlMillis + 1L
+            resolver.emitEvent(SyncEvent.Resolve(connecting, createTestCallback()))
+
+            coVerify(exactly = 1) { deps.secureStore.deleteCryptPublicKey(connecting.appInstanceId) }
+            assertEquals(SyncState.UNVERIFIED, captured.last().connectState)
+        }
+
+    @Test
+    fun verifyConnection_postPairingCommitRetryRefreshesGrace_preservesKey() =
+        runTest {
+            // After the initial grace expires, an authenticated commit retry (`lookup` hit)
+            // re-arms the grace window so a subsequent premature DECRYPT_FAIL still retries
+            // instead of wiping the key.
+            var now = 1_000L
+            val receiptCache = PairingReceiptCache(nowEpochMillis = { now })
+            val ack =
+                PairingCommitAckV3(
+                    sessionId = ByteArray(16) { 1 },
+                    transcriptHash = ByteArray(32) { 2 },
+                    receiptMac = ByteArray(32) { 3 },
+                )
+            val deps = TestDeps()
+            val resolver = deps.createResolver(pairingReceiptCacheOverride = receiptCache)
+            val connected = createConnectedSyncRuntimeInfo(hostAddress = "192.168.1.100")
+
+            receiptCache.recordOrLookup("s1", connected.appInstanceId, "mac-1", ack)
+            now += SyncResolver.POST_PAIRING_COMMIT_GRACE_MILLIS + 1_000L
+            // Authenticated commit retry refreshes grace.
+            receiptCache.lookup("s1", connected.appInstanceId, "mac-1")
+
+            deps.stubDbRead(connected)
+            every { deps.wsSessionManager.isConnected(any()) } returns false
+            coEvery { deps.syncClientApi.heartbeat(any(), any(), any()) } returnsMany
+                listOf(
+                    FailureResult(PasteException(StandardErrorCode.DECRYPT_FAIL.toErrorCode(), "key not saved yet")),
+                    SuccessResult(VersionRelation.EQUAL_TO),
+                )
+
+            resolver.emitEvent(SyncEvent.Resolve(connected, createTestCallback()))
+
+            coVerify(exactly = 0) { deps.secureStore.deleteCryptPublicKey(any()) }
+            coVerify(exactly = 2) { deps.syncClientApi.heartbeat(any(), eq(connected.appInstanceId), any()) }
         }
 
     @Test
@@ -2475,6 +2777,43 @@ class SyncResolverTest {
 
             coVerify(exactly = 0) { deps.syncDeviceManager.showPairingCode(any()) }
             assertEquals(ShowPairingCodeResult.UNAVAILABLE, event.completionSignal.await())
+        }
+
+    @Test
+    fun discoverReachableHost_prefersHostnameCandidateAheadOfNewerIp() =
+        runTest {
+            val deps = TestDeps()
+            val resolver = deps.createResolver()
+            val syncRuntimeInfo =
+                createSyncRuntimeInfo(
+                    connectState = SyncState.DISCONNECTED,
+                    connectHostAddress = null,
+                    hostInfoList =
+                        listOf(
+                            HostInfo(24, "192.168.1.50", lastSeen = 200L),
+                            HostInfo(32, "myhost.local", lastSeen = 100L),
+                        ),
+                )
+
+            deps.stubDbRead(syncRuntimeInfo)
+            coEvery {
+                deps.telnetHelper.telnet("myhost.local", syncRuntimeInfo.port, TelnetHelper.FAST_TIMEOUT)
+            } returns TelnetResult(VersionRelation.EQUAL_TO, syncRuntimeInfo.appInstanceId)
+            coEvery { deps.secureStore.existCryptPublicKey(syncRuntimeInfo.appInstanceId) } returns false
+            val captured = mutableListOf<SyncRuntimeInfo>()
+            coEvery {
+                deps.syncRuntimeInfoDao.updateConnectInfo(capture(captured))
+            } returns syncRuntimeInfo.appInstanceId
+
+            resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+
+            coVerify(atLeast = 1) {
+                deps.telnetHelper.telnet("myhost.local", syncRuntimeInfo.port, TelnetHelper.FAST_TIMEOUT)
+            }
+            coVerify(exactly = 0) {
+                deps.telnetHelper.telnet("192.168.1.50", any(), any())
+            }
+            assertEquals("myhost.local", captured.last().connectHostAddress)
         }
 
     private fun extensionPlatform(): Platform =

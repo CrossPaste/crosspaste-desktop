@@ -4,10 +4,12 @@ import coil3.PlatformContext
 import coil3.memory.MemoryCache
 import com.crosspaste.DesktopPairingBackend
 import com.crosspaste.app.AppEnv
+import com.crosspaste.config.DesktopAppConfig
 import com.crosspaste.desktopAppModule
 import com.crosspaste.pairing.v3.PairingCapabilityFlag
 import com.crosspaste.pairing.v3.UnavailablePakeProvider
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.mockk.every
 import io.mockk.mockk
 import org.koin.dsl.koinApplication
 import kotlin.test.Test
@@ -43,7 +45,13 @@ class HeadlessModuleTest {
                         appEnv = AppEnv.TEST,
                         appMetadataRepository = mockk(relaxed = true),
                         appPathProvider = mockk(relaxed = true),
-                        configManager = mockk(relaxed = true),
+                        configManager =
+                            mockk(relaxed = true) {
+                                // MemoryCache now reads imageMemoryCacheSize from config; a
+                                // bare relaxed configManager returns an untyped Object that
+                                // fails the AppConfig cast, so return a typed config mock.
+                                every { getCurrentConfig() } returns mockk<DesktopAppConfig>(relaxed = true)
+                            },
                         crossPasteLogger = mockk(relaxed = true),
                         deviceUtils = mockk(relaxed = true),
                         klogger = KotlinLogging.logger {},

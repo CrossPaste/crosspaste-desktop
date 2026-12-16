@@ -23,6 +23,7 @@ import com.crosspaste.net.filter
 import com.crosspaste.net.ws.WsClientConnector
 import com.crosspaste.net.ws.WsConnectionPolicy
 import com.crosspaste.net.ws.WsSessionManager
+import com.crosspaste.pairing.v3.PairingReceiptCache
 import com.crosspaste.platform.Platform
 import com.crosspaste.secure.SecureKeyPairSerializer
 import com.crosspaste.secure.SecureStore
@@ -62,11 +63,21 @@ class SyncResolver(
     private val tokenCache: TokenCacheApi,
     private val wsClientConnector: WsClientConnector,
     private val wsSessionManager: WsSessionManager,
+    private val pairingReceiptCache: PairingReceiptCache? = null,
+    private val postPairingHeartbeatRetryDelayMillis: Long = POST_PAIRING_HEARTBEAT_RETRY_DELAY_MILLIS,
     private val wsFallbackScope: CoroutineScope = namedScope(ioDispatcher, "SyncResolverWsFallback"),
     private val wsFallbackGraceMs: Long = WS_FALLBACK_GRACE_MS,
 ) : SyncResolverApi {
 
     companion object {
+        // Grace window after accepting a Pairing v3 commit during which a premature
+        // heartbeat DECRYPT_FAIL from the initiator (still validating the commit ACK,
+        // persisting our key, or retrying commit) must retry instead of deleting the
+        // freshly paired key. Covers the automatic sendCommit retry budget
+        // (3 attempts x 3s timeout + retry delays + COMMIT_ADVERTISE_TIMEOUT slack).
+        internal const val POST_PAIRING_COMMIT_GRACE_MILLIS = 15_000L
+        internal const val POST_PAIRING_HEARTBEAT_RETRY_DELAY_MILLIS = 250L
+        internal const val POST_PAIRING_HEARTBEAT_MAX_RETRIES = 3
         internal const val WS_FALLBACK_GRACE_MS = 5_000L
     }
 
@@ -353,13 +364,21 @@ class SyncResolver(
      * to probing the full address list with a longer timeout.
      */
     private suspend fun SyncRuntimeInfo.discoverAndConnect(callback: ResolveCallback): Int {
-        // Gate discovery when the machine has no usable local interface (cold-start
-        // before the network is up, sleep/wake, cable pulled). Every telnet would fail
-        // with UnresolvedAddressException, and the per-poll "no reachable host" line
-        // turns into a log storm (#4509 / #4499: 700+ lines in one offline session).
+        // Gate discovery only when the machine is truly offline (no usable interface at
+        // all: cold-start before the network is up, sleep/wake, cable pulled). Every telnet
+        // would fail with UnresolvedAddressException, and the per-poll "no reachable host"
+        // line turns into a log storm (#4509 / #4499: 700+ lines in one offline session).
         // Skip probing entirely and stay DISCONNECTED; the NetworkStateMonitor re-emits
         // interfaces the moment connectivity returns, and the next poll resolves cleanly.
-        if (networkInterfaceService.getCurrentUseNetworkInterfaces().isEmpty()) {
+        //
+        // The bound discovery selection is empty both when offline AND when the user merely
+        // switched discovery off. Gating on the selection alone permanently blocks a
+        // discovery-off machine from reconnecting a paired peer back, so one-sided pairing
+        // syncs only initiator→responder. Fall back to the real interface snapshot so a
+        // discovery-off but online machine still probes known peers; the selection fast path
+        // keeps the common discovery-on case free of the blocking enumeration.
+        val hasUsableInterface = resolveEffectiveLocalInterfaces().first.isNotEmpty()
+        if (!hasUsableInterface) {
             logger.debug { "$appInstanceId offline (no local interface), skipping discovery" }
             if (connectState != SyncState.DISCONNECTED) {
                 updateConnectState(SyncState.DISCONNECTED)
@@ -413,7 +432,7 @@ class SyncResolver(
         callback: ResolveCallback,
     ): Int =
         if (secureStore.existCryptPublicKey(appInstanceId)) {
-            val state = heartbeat(host, port, appInstanceId, callback)
+            val state = heartbeatWithPairingGrace(host, port, appInstanceId, callback)
             when (state) {
                 SyncState.CONNECTED -> {
                     logger.info { "heartbeat success $appInstanceId $host $port" }
@@ -517,6 +536,7 @@ class SyncResolver(
                 wsSessionManager.probe(appInstanceId)
             ) {
                 cancelWsFallback(appInstanceId)
+                pairingReceiptCache?.markPeerAuthenticated(appInstanceId)
                 if (appInstanceId in pendingHeartbeatAdvertise) {
                     connectHostAddress?.let { host ->
                         flushPendingHeartbeatAdvertise(host, port, appInstanceId)
@@ -533,7 +553,7 @@ class SyncResolver(
             // can be LRU-evicted from hostInfoList once the peer advertises newer ones;
             // keeping liveness checks bound to the address (not list membership) is what
             // makes that boundary safe. Do not change this to "only probe hostInfoList".
-            val state = heartbeat(host, port, appInstanceId, callback)
+            val state = heartbeatWithPairingGrace(host, port, appInstanceId, callback)
             when (state) {
                 SyncState.CONNECTED -> {
                     // Still connected over HTTP, but WebSocket is absent (e.g. mobile resume
@@ -591,7 +611,8 @@ class SyncResolver(
     private suspend fun SyncRuntimeInfo.discoverReachableHost(): Pair<HostInfo, VersionRelation>? {
         val ordered =
             hostInfoList.sortedWith(
-                compareByDescending<HostInfo> { it.lastSeen }
+                compareByDescending<HostInfo> { it.isHostname() }
+                    .thenByDescending { it.lastSeen }
                     .thenByDescending { it.hostAddress == connectHostAddress },
             )
 
@@ -745,6 +766,60 @@ class SyncResolver(
     // Low-level operations (heartbeat, trust, token cache)
     // ──────────────────────────────────────────────────────────────
 
+    private suspend fun isWithinPairingCommitGrace(appInstanceId: String): Boolean =
+        pairingReceiptCache?.hasRecentCommitForPeer(
+            peerAppInstanceId = appInstanceId,
+            maxAgeMillis = POST_PAIRING_COMMIT_GRACE_MILLIS,
+        ) == true
+
+    private suspend fun hasUnconfirmedPairingCommit(appInstanceId: String): Boolean =
+        pairingReceiptCache?.hasUnconfirmedCommitForPeer(appInstanceId) == true
+
+    /**
+     * Runs [heartbeat] with post-commit protection for newly paired v3 peers:
+     * - During the short burst-retry grace immediately after accepting/re-serving a commit,
+     *   retries transient [SyncState.UNMATCHED] / [SyncState.DISCONNECTED] responses while the
+     *   initiator finishes validating the ACK and persisting our key.
+     * - For as long as the unconfirmed commit receipt remains retryable (receipt TTL, e.g.
+     *   manual Retry Commit after a lost ACK), defers key deletion by returning
+     *   [SyncState.DISCONNECTED] instead of [SyncState.UNMATCHED]. Normal mismatch cleanup
+     *   resumes immediately once the peer completes an authenticated exchange (or the receipt
+     *   expires).
+     */
+    private suspend fun heartbeatWithPairingGrace(
+        host: String,
+        port: Int,
+        targetAppInstanceId: String,
+        callback: ResolveCallback,
+    ): Int {
+        var state = heartbeat(host, port, targetAppInstanceId, callback)
+        if ((state == SyncState.UNMATCHED || state == SyncState.DISCONNECTED) &&
+            isWithinPairingCommitGrace(targetAppInstanceId)
+        ) {
+            for (attempt in 1..POST_PAIRING_HEARTBEAT_MAX_RETRIES) {
+                logger.info {
+                    "heartbeat returned state=$state for $targetAppInstanceId during post-pairing " +
+                        "commit grace; retrying ($attempt/$POST_PAIRING_HEARTBEAT_MAX_RETRIES)"
+                }
+                delay(postPairingHeartbeatRetryDelayMillis)
+                state = heartbeat(host, port, targetAppInstanceId, callback)
+                if ((state != SyncState.UNMATCHED && state != SyncState.DISCONNECTED) ||
+                    !isWithinPairingCommitGrace(targetAppInstanceId)
+                ) {
+                    break
+                }
+            }
+        }
+        return if (state == SyncState.UNMATCHED && hasUnconfirmedPairingCommit(targetAppInstanceId)) {
+            logger.info {
+                "deferring key clear for $targetAppInstanceId while pairing v3 commit receipt is still retryable"
+            }
+            SyncState.DISCONNECTED
+        } else {
+            state
+        }
+    }
+
     private suspend fun heartbeat(
         host: String,
         port: Int,
@@ -759,10 +834,16 @@ class SyncResolver(
         // authenticated POST /sync/heartbeat/syncInfo so the peer can observe our real TCP
         // source address and connect back. Once delivered, steady-state heartbeats drop back
         // to plain GET until the advertised list changes or the connection fails.
-        val currentInterfaces = networkInterfaceService.getCurrentUseNetworkInterfaces()
+        val (currentInterfaces, enumeratedAllInterfaces) = resolveEffectiveLocalInterfaces()
         val hasLocalInterface = currentInterfaces.isNotEmpty()
         val advertiseHostInfo = subnetMatchedHostInfo(host, currentInterfaces)
-        val advertiseKey = buildHeartbeatAdvertiseKey(host, currentInterfaces, advertiseHostInfo)
+        val advertiseKey =
+            buildHeartbeatAdvertiseKey(
+                peerHost = host,
+                currentInterfaces = currentInterfaces,
+                advertisedHosts = advertiseHostInfo,
+                alreadyEnumeratedAll = enumeratedAllInterfaces,
+            )
         val advertiseSyncInfo =
             if (hasLocalInterface && lastHeartbeatAdvertised[targetAppInstanceId] != advertiseKey) {
                 // Non-blocking: if the local inbound server is not yet listening (e.g.
@@ -788,6 +869,9 @@ class SyncResolver(
             }
 
         if (result is SuccessResult) {
+            // The peer verified our key on this heartbeat, so any pending Pairing v3
+            // commit receipt no longer needs early-deletion protection.
+            pairingReceiptCache?.markPeerAuthenticated(targetAppInstanceId)
             // Mark delivered only on success, so a failed heartbeat re-advertises next time.
             advertiseSyncInfo?.let {
                 lastHeartbeatAdvertised[targetAppInstanceId] = advertiseKey
@@ -1015,6 +1099,23 @@ class SyncResolver(
     }
 
     /**
+     * Active local interfaces for authenticated peer communication: uses the bound discovery
+     * selection on the fast path, and falls back to all live interfaces when discovery is
+     * switched off so an online machine still reconnects and advertises return addresses to
+     * already-paired peers. Empty only when truly offline.
+     *
+     * Returns `(interfaces, enumeratedAll)` so callers building an advertise key do not
+     * enumerate system interfaces a second time when the fallback already ran.
+     */
+    private fun resolveEffectiveLocalInterfaces(): Pair<List<NetworkInterfaceInfo>, Boolean> {
+        val selected = networkInterfaceService.getCurrentUseNetworkInterfaces()
+        if (selected.isNotEmpty()) {
+            return selected to false
+        }
+        return networkInterfaceService.getAllNetworkInterfaceInfo() to true
+    }
+
+    /**
      * Our local interface address(es) on [host]'s subnet — the address the peer at [host] can
      * actually route back to. Reuses [HostInfo.filter], the same subnet match the discovery and
      * trust flows use. Empty when no local interface shares the peer's subnet (cross-subnet /
@@ -1023,7 +1124,7 @@ class SyncResolver(
     private fun subnetMatchedHostInfo(
         host: String,
         currentInterfaces: List<NetworkInterfaceInfo> =
-            networkInterfaceService.getCurrentUseNetworkInterfaces(),
+            resolveEffectiveLocalInterfaces().first,
     ): List<HostInfo> =
         currentInterfaces
             .map { it.toHostInfo() }
@@ -1033,15 +1134,22 @@ class SyncResolver(
         peerHost: String,
         currentInterfaces: List<NetworkInterfaceInfo>,
         advertisedHosts: List<HostInfo>,
+        alreadyEnumeratedAll: Boolean = false,
     ): HeartbeatAdvertiseKey =
         HeartbeatAdvertiseKey(
             peerHost = peerHost,
             advertisedHosts = advertisedHosts,
             localAddresses =
                 if (advertisedHosts.isEmpty()) {
-                    networkInterfaceService
-                        .getAllNetworkInterfaceInfo()
-                        .ifEmpty { currentInterfaces }
+                    val allInterfaces =
+                        if (alreadyEnumeratedAll) {
+                            currentInterfaces
+                        } else {
+                            networkInterfaceService
+                                .getAllNetworkInterfaceInfo()
+                                .ifEmpty { currentInterfaces }
+                        }
+                    allInterfaces
                         .map { it.hostAddress }
                         .sorted()
                 } else {
@@ -1054,10 +1162,16 @@ class SyncResolver(
         port: Int,
         targetAppInstanceId: String,
     ) {
-        val currentInterfaces = networkInterfaceService.getCurrentUseNetworkInterfaces()
+        val (currentInterfaces, enumeratedAllInterfaces) = resolveEffectiveLocalInterfaces()
         if (currentInterfaces.isEmpty()) return
         val advertiseHostInfo = subnetMatchedHostInfo(host, currentInterfaces)
-        val advertiseKey = buildHeartbeatAdvertiseKey(host, currentInterfaces, advertiseHostInfo)
+        val advertiseKey =
+            buildHeartbeatAdvertiseKey(
+                peerHost = host,
+                currentInterfaces = currentInterfaces,
+                advertisedHosts = advertiseHostInfo,
+                alreadyEnumeratedAll = enumeratedAllInterfaces,
+            )
         if (lastHeartbeatAdvertised[targetAppInstanceId] == advertiseKey) {
             pendingHeartbeatAdvertise.remove(targetAppInstanceId)
             return
@@ -1087,7 +1201,7 @@ class SyncResolver(
         port: Int,
         appInstanceId: String,
     ) {
-        val currentInterfaces = networkInterfaceService.getCurrentUseNetworkInterfaces()
+        val (currentInterfaces, enumeratedAllInterfaces) = resolveEffectiveLocalInterfaces()
         val advertiseHostInfo = subnetMatchedHostInfo(host, currentInterfaces)
         val result =
             syncClientApi.heartbeat(
@@ -1098,7 +1212,12 @@ class SyncResolver(
             }
         if (result is SuccessResult) {
             lastHeartbeatAdvertised[appInstanceId] =
-                buildHeartbeatAdvertiseKey(host, currentInterfaces, advertiseHostInfo)
+                buildHeartbeatAdvertiseKey(
+                    peerHost = host,
+                    currentInterfaces = currentInterfaces,
+                    advertisedHosts = advertiseHostInfo,
+                    alreadyEnumeratedAll = enumeratedAllInterfaces,
+                )
             pendingHeartbeatAdvertise.remove(appInstanceId)
         }
     }
