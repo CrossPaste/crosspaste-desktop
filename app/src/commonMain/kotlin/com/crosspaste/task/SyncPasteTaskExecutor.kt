@@ -36,9 +36,11 @@ import com.crosspaste.utils.getJsonUtils
 import com.crosspaste.utils.ioDispatcher
 import com.crosspaste.utils.namedScope
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.ktor.util.collections.ConcurrentMap
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlin.collections.filter
+import kotlin.coroutines.cancellation.CancellationException
 
 class SyncPasteTaskExecutor(
     private val appControl: AppControl,
@@ -58,6 +60,12 @@ class SyncPasteTaskExecutor(
     private val jsonUtils = getJsonUtils()
 
     private val ioScope = namedScope(ioDispatcher, "SyncPasteTaskExecutor")
+
+    // Remembers the last HTTP endpoint that failed over to an active WebSocket reverse channel,
+    // so subsequent pastes to the same unreachable endpoint (e.g. a packet-dropping asymmetric
+    // firewall) reuse the live WebSocket immediately instead of blocking for the HTTP timeout on
+    // every copy. Automatically bypassed whenever the peer's host/port changes or WS drops.
+    private val reverseChannelEndpoints: MutableMap<String, HostAndPort> = ConcurrentMap()
 
     override val taskType: Int = TaskType.SYNC_PASTE_TASK
 
@@ -178,7 +186,8 @@ class SyncPasteTaskExecutor(
                 }
 
                 Pair(handlerKey, result)
-            }.getOrElse {
+            }.getOrElse { error ->
+                if (error is CancellationException) throw error
                 createExceptionResult(handlerKey)
             }
         }
@@ -251,22 +260,56 @@ class SyncPasteTaskExecutor(
         val hostAddress = handler.getConnectHostAddress()
         if (hostAddress != null) {
             val hostAndPort = HostAndPort(hostAddress, port)
-            val httpResult =
-                pasteClientApi.sendPaste(
-                    pasteData,
-                    targetAppInstanceId,
-                    seenAppInstanceIds,
+            if (reverseChannelEndpoints[targetAppInstanceId] == hostAndPort &&
+                wsSessionManager.isConnected(targetAppInstanceId)
+            ) {
+                val wsResult =
+                    trySendViaWebSocket(targetAppInstanceId, pasteData, isExtensionTarget = false, seenAppInstanceIds)
+                if (wsResult is SuccessResult ||
+                    (
+                        wsResult is FailureResult &&
+                            wsResult.exception.match(StandardErrorCode.SYNC_PASTE_REJECTED_BY_PEER)
+                    )
                 ) {
-                    buildUrl(hostAndPort)
+                    return wsResult
                 }
-            if (httpResult is SuccessResult || !wsSessionManager.isConnected(targetAppInstanceId)) {
+                reverseChannelEndpoints.remove(targetAppInstanceId)
+            }
+
+            val httpResult =
+                try {
+                    pasteClientApi.sendPaste(
+                        pasteData,
+                        targetAppInstanceId,
+                        seenAppInstanceIds,
+                    ) {
+                        buildUrl(hostAndPort)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    logger.info(e) { "HTTP send to $handlerKey failed with exception, checking WebSocket fallback" }
+                    createFailureResult(
+                        StandardErrorCode.SYNC_PASTE_ERROR,
+                        "Failed to sync paste to $handlerKey: ${e.message}",
+                    )
+                }
+            if (httpResult is SuccessResult) {
+                reverseChannelEndpoints.remove(targetAppInstanceId)
+                return httpResult
+            }
+            if (!shouldFallbackToWebSocket(httpResult) || !wsSessionManager.isConnected(targetAppInstanceId)) {
                 return httpResult
             }
             // HTTP path unreachable (asymmetric firewall / stale address): reuse the reverse
             // channel the peer opened to us instead of failing the sync.
             logger.info { "HTTP send to $handlerKey failed, falling back to WebSocket reverse channel" }
-            return trySendViaWebSocket(targetAppInstanceId, pasteData, isExtensionTarget = false, seenAppInstanceIds)
-                ?: httpResult
+            val wsResult =
+                trySendViaWebSocket(targetAppInstanceId, pasteData, isExtensionTarget = false, seenAppInstanceIds)
+            if (wsResult is SuccessResult) {
+                reverseChannelEndpoints[targetAppInstanceId] = hostAndPort
+            }
+            return wsResult ?: httpResult
         }
 
         // 3. No host address — fall back to WebSocket
@@ -275,6 +318,13 @@ class SyncPasteTaskExecutor(
                 StandardErrorCode.CANT_GET_SYNC_ADDRESS,
                 "Failed to get connect host address by $handlerKey and WebSocket unavailable",
             )
+    }
+
+    private fun shouldFallbackToWebSocket(httpResult: ClientApiResult): Boolean {
+        if (httpResult !is FailureResult) return true
+        return !httpResult.exception.match(StandardErrorCode.SYNC_NOT_ALLOW_RECEIVE_BY_APP) &&
+            !httpResult.exception.match(StandardErrorCode.SYNC_NOT_ALLOW_SEND_BY_APP) &&
+            !httpResult.exception.match(StandardErrorCode.SYNC_PASTE_REJECTED_BY_PEER)
     }
 
     private suspend fun trySendViaWebSocket(

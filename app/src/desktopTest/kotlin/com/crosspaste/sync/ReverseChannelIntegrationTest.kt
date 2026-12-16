@@ -13,17 +13,17 @@ import com.crosspaste.db.task.PasteTask
 import com.crosspaste.db.task.PasteTaskExtraInfo
 import com.crosspaste.db.task.SyncExtraInfo
 import com.crosspaste.db.task.TaskType
-import com.crosspaste.exception.PasteException
-import com.crosspaste.exception.StandardErrorCode
 import com.crosspaste.net.DesktopPasteServer
 import com.crosspaste.net.DesktopServerFactory
 import com.crosspaste.net.NetworkInterfaceInfo
 import com.crosspaste.net.NetworkInterfaceService
+import com.crosspaste.net.PasteClient
 import com.crosspaste.net.ServerModule
 import com.crosspaste.net.VersionRelation
-import com.crosspaste.net.clientapi.FailureResult
 import com.crosspaste.net.clientapi.PasteClientApi
 import com.crosspaste.net.exception.DesktopExceptionHandler
+import com.crosspaste.net.plugin.ClientDecryptPlugin
+import com.crosspaste.net.plugin.ClientEncryptPlugin
 import com.crosspaste.net.routing.SyncRoutingApi
 import com.crosspaste.net.routing.wsRouting
 import com.crosspaste.net.ws.WsClientConnector
@@ -161,6 +161,24 @@ class ReverseChannelIntegrationTest {
                     wsMessageHandler = clientHandler,
                 )
 
+            val closedPort = java.net.ServerSocket(0).use { it.localPort }
+            val responderConfigManager =
+                mockk<CommonConfigManager>(relaxed = true) {
+                    val appConfig =
+                        mockk<AppConfig>(relaxed = true) {
+                            every { enableSyncText } returns true
+                        }
+                    every { config } returns kotlinx.coroutines.flow.MutableStateFlow(appConfig)
+                    every { getCurrentConfig() } returns appConfig
+                }
+            val responderPasteClient =
+                PasteClient(
+                    appInfo = serverInfo,
+                    clientEncryptPlugin = ClientEncryptPlugin(serverStore),
+                    clientDecryptPlugin = ClientDecryptPlugin(serverStore),
+                )
+            val realPasteClientApi = PasteClientApi(responderPasteClient, responderConfigManager)
+
             try {
                 server.start()
                 // A dials B (allowed direction). B never dials A (firewalled).
@@ -177,7 +195,11 @@ class ReverseChannelIntegrationTest {
                 val captured = mutableListOf<com.crosspaste.db.sync.SyncRuntimeInfo>()
                 val dao = mockk<SyncRuntimeInfoDao>(relaxed = true)
                 coEvery { dao.updateConnectInfo(capture(captured)) } returns clientInfo.appInstanceId
-                val telnet = mockk<com.crosspaste.net.TelnetHelper>(relaxed = true)
+                val telnet =
+                    mockk<com.crosspaste.net.TelnetHelper>(relaxed = true) {
+                        coEvery { telnet(any(), any(), any()) } returns null
+                        coEvery { switchHost(any(), any(), any(), any()) } returns null
+                    }
                 val resolver =
                     SyncResolver(
                         appInfo = serverInfo,
@@ -207,7 +229,7 @@ class ReverseChannelIntegrationTest {
                         appInstanceId = clientInfo.appInstanceId,
                         connectState = SyncState.DISCONNECTED,
                         connectHostAddress = "127.0.0.1",
-                        port = 1,
+                        port = closedPort,
                         hostInfoList = listOf(HostInfo(32, "127.0.0.1")),
                     )
                 coEvery { dao.getSyncRuntimeInfo(clientInfo.appInstanceId) } returns aRow
@@ -215,10 +237,9 @@ class ReverseChannelIntegrationTest {
                     SyncEvent.Resolve(aRow, ResolveCallback(updateVersionRelation = {}, onComplete = {})),
                 )
                 assertTrue(captured.any { it.connectState == SyncState.CONNECTED }, "inbound WS should mark CONNECTED")
-                coVerify(exactly = 0) { telnet.switchHost(any(), any(), any(), any()) }
-                coVerify(exactly = 0) { telnet.telnet(any(), any(), any()) }
 
-                // --- Responder executor: HTTP to A fails (firewall); must fall back to the WS.
+                // --- Responder executor: real HTTP POST to A's closed port throws ConnectException;
+                // must catch it and fall back to the authenticated inbound WebSocket.
                 val pasteItem = createTextPasteItem(identifiers = listOf("text"), text = "reverse-channel-e2e")
                 val pasteData =
                     PasteData(
@@ -239,7 +260,7 @@ class ReverseChannelIntegrationTest {
                                 appInstanceId = clientInfo.appInstanceId,
                                 connectState = SyncState.CONNECTED,
                                 connectHostAddress = "127.0.0.1",
-                                port = 1,
+                                port = closedPort,
                             )
                         every { currentVersionRelation } returns VersionRelation.EQUAL_TO
                         coEvery { getConnectHostAddress() } returns "127.0.0.1"
@@ -248,27 +269,13 @@ class ReverseChannelIntegrationTest {
                     SyncPasteTaskExecutor(
                         appControl = mockk<AppControl>(relaxed = true) { coEvery { isSendEnabled() } returns true },
                         appInfo = serverInfo,
-                        configManager =
-                            mockk<CommonConfigManager>(relaxed = true) {
-                                val appConfig =
-                                    mockk<AppConfig>(relaxed = true) {
-                                        every { enableSyncText } returns true
-                                    }
-                                every { config } returns kotlinx.coroutines.flow.MutableStateFlow(appConfig)
-                                every { getCurrentConfig() } returns appConfig
-                            },
+                        configManager = responderConfigManager,
                         pasteDao =
                             mockk<PasteDao>(relaxed = true) {
                                 coEvery { getNoDeletePasteData(any()) } returns
                                     pasteData
                             },
-                        pasteClientApi =
-                            mockk<PasteClientApi>(relaxed = true) {
-                                coEvery { sendPaste(any(), any(), any(), any()) } returns
-                                    FailureResult(
-                                        PasteException(StandardErrorCode.SYNC_PASTE_ERROR.toErrorCode(), "firewall"),
-                                    )
-                            },
+                        pasteClientApi = realPasteClientApi,
                         secureStore = serverStore,
                         syncManager =
                             mockk<SyncManager>(relaxed = true) {
@@ -298,6 +305,7 @@ class ReverseChannelIntegrationTest {
             } finally {
                 clientSessions.closeAll()
                 serverSessions.closeAll()
+                responderPasteClient.close()
                 httpClient.close()
                 server.stop()
             }

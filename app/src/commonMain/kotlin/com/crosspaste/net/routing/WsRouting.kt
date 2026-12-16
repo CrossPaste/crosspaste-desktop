@@ -13,6 +13,7 @@ import com.crosspaste.net.ws.WsMessageHandler
 import com.crosspaste.net.ws.WsMessageType
 import com.crosspaste.net.ws.WsServerAuthentication
 import com.crosspaste.net.ws.WsSession
+import com.crosspaste.net.ws.WsSessionDirection
 import com.crosspaste.net.ws.WsSessionManager
 import com.crosspaste.net.ws.dispatchWsSessionMessages
 import com.crosspaste.net.ws.receiveWsEnvelope
@@ -95,6 +96,7 @@ fun Routing.wsRouting(
                 peerSupportsChunkedPayload =
                     SyncApi.supportsPairingV3(serverAuthentication?.remotePairingVersion),
                 peerCapabilities = serverAuthentication?.remoteCapabilities.orEmpty(),
+                direction = WsSessionDirection.INBOUND,
             )
         if (!wsSessionManager.registerSession(appInstanceId, wsSession)) {
             return@webSocket

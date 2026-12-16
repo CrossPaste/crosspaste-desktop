@@ -1,5 +1,6 @@
 package com.crosspaste.net.ws
 
+import com.crosspaste.utils.DateUtils.nowEpochMilliseconds
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.util.collections.*
 import kotlinx.atomicfu.locks.SynchronizedObject
@@ -10,7 +11,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.cancellation.CancellationException
 
-class WsSessionManager {
+class WsSessionManager(
+    private val nowMillis: () -> Long = ::nowEpochMilliseconds,
+) {
 
     private val logger = KotlinLogging.logger {}
     private val pendingRequests = WsPendingRequests()
@@ -72,19 +75,27 @@ class WsSessionManager {
         appInstanceId: String,
         session: WsSession,
     ): Boolean {
-        var rejected = false
+        var rejectedReason: String? = null
         val existing =
             synchronized(lifecycleLock) {
                 if (!acceptingSessions) {
-                    rejected = true
+                    rejectedReason = "Session manager paused"
                     null
                 } else {
-                    sessions.put(appInstanceId, session)
+                    val now = nowMillis()
+                    val current = sessions[appInstanceId]
+                    if (current != null && shouldPreferExistingOnCollision(current, session, now)) {
+                        rejectedReason = "Duplicate concurrent session"
+                        null
+                    } else {
+                        session.registeredAtMs = now
+                        sessions.put(appInstanceId, session)
+                    }
                 }
             }
-        if (rejected) {
-            logger.info { "Rejected WebSocket session registration for $appInstanceId while paused" }
-            closeSessionSafely(appInstanceId, session, "Session manager paused")
+        if (rejectedReason != null) {
+            logger.info { "Rejected WebSocket session registration for $appInstanceId ($rejectedReason)" }
+            closeSessionSafely(appInstanceId, session, rejectedReason)
             return false
         }
         if (existing != null) {
@@ -96,6 +107,29 @@ class WsSessionManager {
         }
         onSessionOpened?.invoke(appInstanceId)
         return true
+    }
+
+    /**
+     * Deterministic tie-breaker for simultaneous opposite-direction handshakes (e.g. when a
+     * non-preferred peer's grace-period fallback crosses the preferred initiator's handshake).
+     * Both sides observe identical handshake [WsSession.sessionId]s on both connections, so
+     * keeping the lexicographically larger ID guarantees both peers retain the same socket
+     * instead of each closing the one the other kept. Same-direction reconnects and stale
+     * sessions outside [SIMULTANEOUS_HANDSHAKE_WINDOW_MS] always replace cleanly.
+     */
+    private fun shouldPreferExistingOnCollision(
+        existing: WsSession,
+        incoming: WsSession,
+        nowMs: Long,
+    ): Boolean {
+        if (!existing.isActive) return false
+        val existingDir = existing.direction ?: return false
+        val incomingDir = incoming.direction ?: return false
+        if (existingDir == incomingDir) return false
+        val existingId = existing.sessionId ?: return false
+        val incomingId = incoming.sessionId ?: return false
+        if (nowMs - existing.registeredAtMs > SIMULTANEOUS_HANDSHAKE_WINDOW_MS) return false
+        return existingId > incomingId
     }
 
     fun unregisterSession(appInstanceId: String) {
@@ -382,5 +416,6 @@ class WsSessionManager {
 
     companion object {
         private const val PROBE_CLOSE_TIMEOUT_MS = 1_000L
+        internal const val SIMULTANEOUS_HANDSHAKE_WINDOW_MS = 15_000L
     }
 }

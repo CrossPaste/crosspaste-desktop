@@ -148,6 +148,7 @@ class WsClientConnector(
                         authenticationContext,
                         peerSupportsChunkedPayload = SyncApi.supportsPairingV3(challenge.pairingVersion),
                         peerCapabilities = challenge.capabilities,
+                        direction = WsSessionDirection.OUTBOUND,
                     )
                 val registered = wsSessionManager.registerSession(targetAppInstanceId, wsSession)
                 onHandshakeFinished()

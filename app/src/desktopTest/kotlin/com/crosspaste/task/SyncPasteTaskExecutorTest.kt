@@ -272,6 +272,58 @@ class SyncPasteTaskExecutorTest {
         }
 
     @Test
+    fun doExecuteTask_httpThrowsTransportExceptionWithLiveWebSocket_fallsBackAndCachesReverseChannel() =
+        runTest {
+            // Real PasteClientApi.sendPaste throws Ktor transport exceptions (ConnectException /
+            // HttpRequestTimeoutException) when the peer is firewalled. The executor must catch
+            // that exception, deliver over the live WebSocket, and skip the unreachable HTTP
+            // endpoint on subsequent copies to avoid paying the HTTP timeout on every paste.
+            val deps = TestDeps()
+            val executor = deps.createExecutor()
+            val pasteData = createRealTextPasteData("reverse-channel-exception")
+            val handler = createMockSyncHandler("remote-1", connectHostAddress = "192.168.1.100")
+
+            coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns pasteData
+            coEvery { deps.syncManager.getSyncHandlers() } returns mapOf("remote-1" to handler)
+            coEvery { deps.pasteClientApi.sendPaste(any(), any(), any(), any()) } throws
+                java.net.ConnectException("Connection refused")
+            every { deps.wsSessionManager.isConnected("remote-1") } returns true
+            coEvery { deps.wsSessionManager.sendPastePush(any(), any(), any(), any()) } returns
+                WsPayloadSendResult.Sent
+
+            val firstResult = executor.doExecuteTask(createPasteTask(pasteDataId = 1L))
+            val secondResult = executor.doExecuteTask(createPasteTask(pasteDataId = 2L))
+
+            assertTrue(firstResult is SuccessPasteTaskResult)
+            assertTrue(secondResult is SuccessPasteTaskResult)
+            coVerify(exactly = 1) { deps.pasteClientApi.sendPaste(any(), eq("remote-1"), any(), any()) }
+            coVerify(exactly = 2) { deps.wsSessionManager.sendPastePush(eq("remote-1"), any(), any(), any()) }
+        }
+
+    @Test
+    fun doExecuteTask_httpRejectedByAppReceivePolicy_doesNotFallbackToWebSocket() =
+        runTest {
+            val deps = TestDeps()
+            val executor = deps.createExecutor()
+            val pasteData = createRealTextPasteData("policy-rejected")
+            val handler = createMockSyncHandler("remote-1", connectHostAddress = "192.168.1.100")
+
+            coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns pasteData
+            coEvery { deps.syncManager.getSyncHandlers() } returns mapOf("remote-1" to handler)
+            coEvery { deps.pasteClientApi.sendPaste(any(), any(), any(), any()) } returns
+                FailureResult(
+                    PasteException(StandardErrorCode.SYNC_NOT_ALLOW_RECEIVE_BY_APP.toErrorCode(), "disabled"),
+                )
+            every { deps.wsSessionManager.isConnected("remote-1") } returns true
+
+            val result = executor.doExecuteTask(createPasteTask())
+
+            assertTrue(result is FailurePasteTaskResult)
+            coVerify(exactly = 1) { deps.pasteClientApi.sendPaste(any(), eq("remote-1"), any(), any()) }
+            coVerify(exactly = 0) { deps.wsSessionManager.sendPastePush(any(), any(), any(), any()) }
+        }
+
+    @Test
     fun doExecuteTask_localPaste_filtersHandlerByVersionRelation() =
         runTest {
             val deps = TestDeps()
