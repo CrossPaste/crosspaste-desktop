@@ -4,7 +4,7 @@
 //! selection change, empty state, and `ToStartView` (>3 screens) return button.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use gtk4::gdk;
@@ -136,6 +136,80 @@ fn compute_logical_visible_indices(
 }
 
 const REMOVAL_SLIDE_DURATION_US: i64 = 220_000;
+/// Number of extra cards kept mounted on each side of the measured viewport in virtualized mode
+/// (matching macOS `VirtualizedHorizontalCardStripView`'s 2-card overscan per side).
+const VIRTUAL_MOUNT_OVERSCAN: usize = 2;
+
+/// Computes the `[start, end)` card range that should be mounted in `cards_row` for a viewport
+/// showing `[first_visible, last_visible)` out of `total` items.
+///
+/// Always returns a non-empty range (`start < end <= total`) whenever `total > 0` so `cards_row`'s
+/// leading/trailing margins stay mathematically invariant (`padding + total * stride`).
+fn compute_virtual_mount_window(
+    first_visible: usize,
+    last_visible: usize,
+    total: usize,
+    overscan: usize,
+) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let start = first_visible.saturating_sub(overscan).min(total - 1);
+    let end = last_visible
+        .max(start + 1)
+        .saturating_add(overscan)
+        .min(total);
+    (start, end)
+}
+
+/// Computes `(leading_spacer_width, trailing_spacer_width)` in logical pixels so that
+/// `leading + cards_row_with_margins + trailing == padding + total * stride`.
+fn compute_virtual_spacer_widths(
+    mounted_start: usize,
+    mounted_end: usize,
+    total: usize,
+    stride: i32,
+) -> (i32, i32) {
+    if total == 0 || mounted_start >= mounted_end || mounted_end > total {
+        return (0, 0);
+    }
+    let s = i64::from(stride.max(1));
+    let leading = (mounted_start as i64)
+        .saturating_mul(s)
+        .min(i64::from(i32::MAX)) as i32;
+    let trailing = (total.saturating_sub(mounted_end) as i64)
+        .saturating_mul(s)
+        .min(i64::from(i32::MAX)) as i32;
+    (leading, trailing)
+}
+
+/// Computes the physical `(left, right)` X coordinates of logical card `logical_idx` in
+/// `strip_inner` coordinates (handling both LTR and RTL without requiring the card to be mounted).
+#[allow(clippy::too_many_arguments)]
+fn compute_card_physical_x_bounds(
+    logical_idx: usize,
+    total: usize,
+    upper: f64,
+    page: f64,
+    padding: f64,
+    card_size: f64,
+    stride: f64,
+    is_rtl: bool,
+) -> (f64, f64) {
+    if is_rtl {
+        let content_width = padding + (total as f64) * stride;
+        let effective_upper = upper.max(page).max(content_width);
+        let right = (effective_upper - padding - (logical_idx as f64) * stride).max(0.0);
+        let left = (right - card_size).max(0.0);
+        (left, right)
+    } else {
+        let left = padding + (logical_idx as f64) * stride;
+        (left, left + card_size)
+    }
+}
+
+/// Callback constructing a single GTK card widget tree on demand for virtualized viewport mounting.
+pub type CardBuilderFn = Rc<dyn Fn(usize, &PasteCardViewModel) -> RenderedCardHandle>;
 
 /// Detects a same-query in-place card removal between `prev_ids` and `next_ids` (excluding live
 /// prepends at index 0) and returns `(first_shifted_index, removed_slots)` for the surviving card
@@ -165,7 +239,10 @@ fn compute_removal_slide_target(prev_ids: &[i64], next_ids: &[i64]) -> Option<(u
 pub struct HorizontalCardStrip {
     pub root: gtk4::Overlay,
     pub scrolled: gtk4::ScrolledWindow,
+    strip_inner: gtk4::Box,
+    leading_spacer: gtk4::Box,
     cards_row: gtk4::Box,
+    trailing_spacer: gtk4::Box,
     trailing_spinner_slot: gtk4::Box,
     trailing_spinner: gtk4::Spinner,
     empty_box: gtk4::Box,
@@ -177,11 +254,16 @@ pub struct HorizontalCardStrip {
     callbacks: CardStripCallbacks,
 
     metrics: Cell<SearchWindowMetrics>,
-    handles: RefCell<Vec<RenderedCardHandle>>,
+    virtual_mode: Cell<bool>,
+    items: RefCell<Vec<PasteCardViewModel>>,
+    mounted_start: Cell<usize>,
+    handles: RefCell<VecDeque<RenderedCardHandle>>,
+    card_builder: RefCell<Option<CardBuilderFn>>,
     card_callbacks: RefCell<Option<CardCallbacks>>,
     window_visible: Cell<bool>,
     last_active_range: Cell<(usize, usize)>,
     last_prefetch_range: Cell<(usize, usize)>,
+    last_mounted_range: Cell<(usize, usize)>,
     last_click_paste_id: Cell<Option<i64>>,
     pending_drag: RefCell<Option<PendingCardDrag>>,
     active_drag_widget: RefCell<Option<glib::WeakRef<gtk4::Box>>>,
@@ -212,11 +294,25 @@ impl HorizontalCardStrip {
         root.set_hexpand(true);
         root.set_vexpand(true);
 
+        let leading_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        leading_spacer.set_valign(gtk4::Align::Start);
+        leading_spacer.set_vexpand(false);
+        leading_spacer.set_can_target(false);
+        leading_spacer.set_focusable(false);
+        leading_spacer.set_visible(false);
+
         let cards_row = gtk4::Box::new(gtk4::Orientation::Horizontal, metrics.padding);
         cards_row.set_margin_start(metrics.padding);
         cards_row.set_margin_end(metrics.padding);
         cards_row.set_valign(gtk4::Align::Start);
         cards_row.set_vexpand(false);
+
+        let trailing_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        trailing_spacer.set_valign(gtk4::Align::Start);
+        trailing_spacer.set_vexpand(false);
+        trailing_spacer.set_can_target(false);
+        trailing_spacer.set_focusable(false);
+        trailing_spacer.set_visible(false);
 
         let trailing_spinner_slot = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         trailing_spinner_slot.set_size_request(metrics.card_size, metrics.card_size);
@@ -240,7 +336,9 @@ impl HorizontalCardStrip {
         let strip_inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         strip_inner.set_valign(gtk4::Align::Start);
         strip_inner.set_margin_bottom(metrics.padding);
+        strip_inner.append(&leading_spacer);
         strip_inner.append(&cards_row);
+        strip_inner.append(&trailing_spacer);
         strip_inner.append(&trailing_spinner_slot);
 
         // `PolicyType::External` on both axes suppresses GTK4's theme-dependent native scrollbars
@@ -317,7 +415,10 @@ impl HorizontalCardStrip {
         let strip = Rc::new(Self {
             root,
             scrolled: scrolled.clone(),
+            strip_inner,
+            leading_spacer,
             cards_row,
+            trailing_spacer,
             trailing_spinner_slot,
             trailing_spinner: spinner,
             empty_box,
@@ -328,11 +429,16 @@ impl HorizontalCardStrip {
             smooth_wheel: smooth_wheel.clone(),
             callbacks,
             metrics: Cell::new(metrics),
-            handles: RefCell::new(Vec::new()),
+            virtual_mode: Cell::new(false),
+            items: RefCell::new(Vec::new()),
+            mounted_start: Cell::new(0),
+            handles: RefCell::new(VecDeque::new()),
+            card_builder: RefCell::new(None),
             card_callbacks: RefCell::new(None),
             window_visible: Cell::new(true),
             last_active_range: Cell::new((0, 0)),
             last_prefetch_range: Cell::new((0, 0)),
+            last_mounted_range: Cell::new((0, 0)),
             last_click_paste_id: Cell::new(None),
             pending_drag: RefCell::new(None),
             active_drag_widget: RefCell::new(None),
@@ -392,28 +498,34 @@ impl HorizontalCardStrip {
 
         // Scroll value listener: auto-pagination + `ToStartView` visibility (>3 screens).
         {
-            let strip_ref = strip.clone();
+            let strip_weak = Rc::downgrade(&strip);
             scrolled.hadjustment().connect_value_changed(move |_| {
-                strip_ref.on_scroll_changed();
+                if let Some(s) = strip_weak.upgrade() {
+                    s.on_scroll_changed();
+                }
             });
         }
-        // Re-evaluate trailing spinner & viewport activity whenever viewport `page_size` or
-        // content `upper` changes (e.g., window resize, pagination append, or slot show/hide).
+        // Re-evaluate virtual window, prefetch range, trailing spinner & viewport activity whenever
+        // viewport `page_size` or content `upper` changes (e.g., window resize, pagination append, or slot show/hide).
         {
             let strip_weak = Rc::downgrade(&strip);
             scrolled.hadjustment().connect_changed(move |_| {
                 if let Some(s) = strip_weak.upgrade() {
+                    s.sync_virtual_window();
                     s.sync_viewport_activity();
                     s.sync_trailing_spinner_state();
+                    s.sync_prefetch_range();
                 }
             });
         }
 
         // `ToStartView` click -> smooth jump back to index 0.
         {
-            let strip_ref = strip.clone();
+            let strip_weak = Rc::downgrade(&strip);
             to_start_button.connect_clicked(move |_| {
-                strip_ref.scroll_to_start();
+                if let Some(s) = strip_weak.upgrade() {
+                    s.scroll_to_start();
+                }
             });
         }
 
@@ -426,7 +538,96 @@ impl HorizontalCardStrip {
         set_fixed_content_height(&self.scrolled, strip_h);
         self.trailing_spinner_slot
             .set_size_request(metrics.card_size, metrics.card_size);
+        if self.virtual_mode.get() {
+            let total = self.items.borrow().len();
+            let start = self.mounted_start.get();
+            let end = start.saturating_add(self.handles.borrow().len());
+            self.apply_virtual_spacers(start, end, total);
+        }
         self.scrollbar.sync_from_adjustment(false);
+    }
+
+    fn total_item_count(&self) -> usize {
+        if self.virtual_mode.get() {
+            self.items.borrow().len()
+        } else {
+            self.handles.borrow().len()
+        }
+    }
+
+    /// Returns the `[start, end)` range of currently mounted card widget indices.
+    pub fn mounted_range(&self) -> (usize, usize) {
+        let start = self.mounted_start.get();
+        let end = start.saturating_add(self.handles.borrow().len());
+        (start, end)
+    }
+
+    /// Returns the number of currently mounted GTK card widget trees (O(visible) in virtual mode).
+    #[cfg(test)]
+    pub fn mounted_card_count(&self) -> usize {
+        self.handles.borrow().len()
+    }
+
+    fn apply_virtual_spacers(&self, mounted_start: usize, mounted_end: usize, total: usize) {
+        let (leading_w, trailing_w) = compute_virtual_spacer_widths(
+            mounted_start,
+            mounted_end,
+            total,
+            self.metrics.get().card_stride(),
+        );
+        if leading_w > 0 {
+            self.leading_spacer.set_size_request(leading_w, 1);
+            self.leading_spacer.set_visible(true);
+        } else {
+            self.leading_spacer.set_size_request(0, 0);
+            self.leading_spacer.set_visible(false);
+        }
+        if trailing_w > 0 {
+            self.trailing_spacer.set_size_request(trailing_w, 1);
+            self.trailing_spacer.set_visible(true);
+        } else {
+            self.trailing_spacer.set_size_request(0, 0);
+            self.trailing_spacer.set_visible(false);
+        }
+    }
+
+    /// Tears down all mounted GTK card widgets, virtual item buffers, spacers, and callbacks
+    /// immediately when the Search Window hides so textures and surfaces are released right away.
+    pub fn clear_cards(&self) {
+        self.smooth_wheel.cancel();
+        self.removal_anim_epoch
+            .set(self.removal_anim_epoch.get().wrapping_add(1));
+        self.clear_dragging_visual();
+        self.pending_drag.borrow_mut().take();
+        self.pending_scroll_anchor.borrow_mut().take();
+        self.close_context_menu();
+
+        {
+            let mut handles = self.handles.borrow_mut();
+            for handle in handles.drain(..) {
+                handle.set_viewport_active(false);
+                self.cards_row.remove(&handle.root);
+            }
+            handles.shrink_to_fit();
+        }
+        while let Some(child) = self.cards_row.first_child() {
+            self.cards_row.remove(&child);
+        }
+        {
+            let mut items = self.items.borrow_mut();
+            *items = Vec::new();
+        }
+        self.mounted_start.set(0);
+        self.virtual_mode.set(false);
+        *self.card_builder.borrow_mut() = None;
+        *self.card_callbacks.borrow_mut() = None;
+        self.last_active_range.set((0, 0));
+        self.last_prefetch_range.set((0, 0));
+        self.last_mounted_range.set((0, 0));
+        self.apply_virtual_spacers(0, 0, 0);
+        self.trailing_spinner.stop();
+        self.trailing_spinner_slot.set_visible(false);
+        self.to_start_button.set_visible(false);
     }
 
     pub fn reset_scrollbar_visibility(&self) {
@@ -463,19 +664,16 @@ impl HorizontalCardStrip {
         if !visible {
             self.smooth_wheel.cancel();
             let handles = self.handles.borrow();
-            let (prev_start, prev_end) = self.last_active_range.get();
-            for handle in handles
-                .iter()
-                .take(prev_end.min(handles.len()))
-                .skip(prev_start.min(handles.len()))
-            {
+            for handle in handles.iter() {
                 handle.set_viewport_active(false);
             }
             self.last_active_range.set((0, 0));
             self.trailing_spinner.stop();
         } else {
+            self.sync_virtual_window();
             self.sync_viewport_activity();
             self.sync_trailing_spinner_state();
+            self.sync_prefetch_range();
         }
     }
 
@@ -537,6 +735,17 @@ impl HorizontalCardStrip {
     /// value and only appends new items at the tail (pagination), allowing append-only DOM updates
     /// without rebuilding existing cards or interrupting kinetic scroll.
     pub fn can_append_prefix(&self, next_items: &[PasteCardViewModel]) -> Option<usize> {
+        if self.virtual_mode.get() {
+            let items = self.items.borrow();
+            let cur_len = items.len();
+            if cur_len == 0 || next_items.len() < cur_len {
+                return None;
+            }
+            if items.iter().zip(next_items.iter()).all(|(a, b)| a == b) {
+                return Some(cur_len);
+            }
+            return None;
+        }
         let handles = self.handles.borrow();
         let cur_len = handles.len();
         if cur_len == 0 || next_items.len() < cur_len {
@@ -548,6 +757,203 @@ impl HorizontalCardStrip {
             }
         }
         Some(cur_len)
+    }
+
+    /// Appends newly paginated items in virtualized mode without rebuilding mounted widgets or
+    /// interrupting active kinetic scroll. Only cards intersecting the overscanned viewport are
+    /// materialized; off-screen tail items are accounted for by `trailing_spacer`.
+    pub fn append_virtual_items(
+        &self,
+        extra_items: Vec<PasteCardViewModel>,
+        card_builder: CardBuilderFn,
+        card_callbacks: CardCallbacks,
+    ) {
+        self.virtual_mode.set(true);
+        *self.card_builder.borrow_mut() = Some(card_builder);
+        *self.card_callbacks.borrow_mut() = Some(card_callbacks);
+        if !extra_items.is_empty() {
+            self.items.borrow_mut().extend(extra_items);
+        }
+        self.sync_virtual_window();
+        self.sync_viewport_activity();
+        self.sync_trailing_spinner_state();
+    }
+
+    /// Replaces the virtualized history dataset and materializes strictly the O(visible + overscan)
+    /// cards intersecting the current viewport.
+    pub fn set_virtual_items(
+        self: &Rc<Self>,
+        next_items: Vec<PasteCardViewModel>,
+        card_builder: CardBuilderFn,
+        card_callbacks: CardCallbacks,
+    ) {
+        let suppress_anim = self.suppress_next_removal_animation.replace(false);
+        let prev_ids: Vec<i64> = if self.virtual_mode.get() {
+            self.items.borrow().iter().map(|c| c.id).collect()
+        } else {
+            self.handles.borrow().iter().map(|h| h.paste_id).collect()
+        };
+        let next_ids: Vec<i64> = next_items.iter().map(|c| c.id).collect();
+        let removal_slide = if suppress_anim {
+            None
+        } else {
+            compute_removal_slide_target(&prev_ids, &next_ids)
+        };
+
+        self.smooth_wheel.cancel();
+        self.removal_anim_epoch
+            .set(self.removal_anim_epoch.get().wrapping_add(1));
+        self.clear_dragging_visual();
+        self.pending_drag.borrow_mut().take();
+        self.virtual_mode.set(true);
+        *self.card_builder.borrow_mut() = Some(card_builder);
+        *self.card_callbacks.borrow_mut() = Some(card_callbacks);
+
+        {
+            let mut handles = self.handles.borrow_mut();
+            for handle in handles.drain(..) {
+                handle.set_viewport_active(false);
+                self.cards_row.remove(&handle.root);
+            }
+        }
+        while let Some(child) = self.cards_row.first_child() {
+            self.cards_row.remove(&child);
+        }
+
+        *self.items.borrow_mut() = next_items;
+        self.mounted_start.set(0);
+        self.last_active_range.set((0, 0));
+        self.last_prefetch_range.set((0, 0));
+        self.last_mounted_range.set((0, 0));
+
+        self.sync_virtual_window();
+
+        if let Some((target_idx, removed_slots)) = removal_slide {
+            self.animate_removal_slide(target_idx, removed_slots);
+        }
+        self.schedule_scroll_anchor_restore();
+        self.on_scroll_changed();
+    }
+
+    /// Incrementally reconciles the mounted widget slice `[mounted_start, mounted_end)` in
+    /// `cards_row` against the current horizontal viewport, preserving overlapping widgets and
+    /// unmounting off-screen cards so GTK widget and GPU texture counts stay strictly O(visible).
+    fn sync_virtual_window(&self) {
+        if !self.virtual_mode.get() {
+            return;
+        }
+        let total = self.items.borrow().len();
+        if total == 0 {
+            let mut handles = self.handles.borrow_mut();
+            for handle in handles.drain(..) {
+                handle.set_viewport_active(false);
+                self.cards_row.remove(&handle.root);
+            }
+            self.mounted_start.set(0);
+            self.apply_virtual_spacers(0, 0, 0);
+            return;
+        }
+
+        let Some(builder) = self.card_builder.borrow().clone() else {
+            return;
+        };
+        let (first_visible, last_visible) = self.logical_visible_range(total, true);
+        let (target_start, target_end) = compute_virtual_mount_window(
+            first_visible,
+            last_visible,
+            total,
+            VIRTUAL_MOUNT_OVERSCAN,
+        );
+
+        let cur_start = self.mounted_start.get();
+        let cur_len = self.handles.borrow().len();
+        let cur_end = cur_start.saturating_add(cur_len);
+
+        if cur_len > 0 && cur_start == target_start && cur_end == target_end {
+            self.apply_virtual_spacers(target_start, target_end, total);
+            return;
+        }
+
+        // Compute the surviving overlap [keep_start, keep_end) and clone only the newly entering
+        // ViewModels before dropping all RefCell borrows so `builder` cannot re-entrantly panic.
+        let (keep_start, keep_end) =
+            if cur_len == 0 || target_end <= cur_start || target_start >= cur_end {
+                (target_start, target_start)
+            } else {
+                (cur_start.max(target_start), cur_end.min(target_end))
+            };
+
+        let (prepend_models, append_models) = {
+            let items = self.items.borrow();
+            if keep_start == keep_end {
+                let all: Vec<(usize, PasteCardViewModel)> = (target_start..target_end)
+                    .map(|idx| (idx, items[idx].clone()))
+                    .collect();
+                (Vec::new(), all)
+            } else {
+                let pre: Vec<(usize, PasteCardViewModel)> = (target_start..keep_start)
+                    .map(|idx| (idx, items[idx].clone()))
+                    .collect();
+                let app: Vec<(usize, PasteCardViewModel)> = (keep_end..target_end)
+                    .map(|idx| (idx, items[idx].clone()))
+                    .collect();
+                (pre, app)
+            }
+        };
+
+        // Build newly entering cards outside any RefCell borrow.
+        let built_prepend: Vec<RenderedCardHandle> = prepend_models
+            .iter()
+            .map(|(idx, model)| builder(*idx, model))
+            .collect();
+        let built_append: Vec<RenderedCardHandle> = append_models
+            .iter()
+            .map(|(idx, model)| builder(*idx, model))
+            .collect();
+
+        {
+            let mut handles = self.handles.borrow_mut();
+            if keep_start == keep_end {
+                for handle in handles.drain(..) {
+                    handle.set_viewport_active(false);
+                    self.cards_row.remove(&handle.root);
+                }
+                while let Some(child) = self.cards_row.first_child() {
+                    self.cards_row.remove(&child);
+                }
+                for handle in built_append {
+                    self.cards_row.append(&handle.root);
+                    handles.push_back(handle);
+                }
+            } else {
+                let drop_front = keep_start.saturating_sub(cur_start);
+                for _ in 0..drop_front {
+                    if let Some(old) = handles.pop_front() {
+                        old.set_viewport_active(false);
+                        self.cards_row.remove(&old.root);
+                    }
+                }
+                let drop_back = cur_end.saturating_sub(keep_end);
+                for _ in 0..drop_back {
+                    if let Some(old) = handles.pop_back() {
+                        old.set_viewport_active(false);
+                        self.cards_row.remove(&old.root);
+                    }
+                }
+                for handle in built_prepend.into_iter().rev() {
+                    self.cards_row.prepend(&handle.root);
+                    handles.push_front(handle);
+                }
+                for handle in built_append {
+                    self.cards_row.append(&handle.root);
+                    handles.push_back(handle);
+                }
+            }
+        }
+
+        self.mounted_start.set(target_start);
+        self.apply_virtual_spacers(target_start, target_end, total);
+        self.last_active_range.set((0, 0));
     }
 
     /// Appends newly paginated cards to the tail of `cards_row` without touching existing widgets
@@ -562,7 +968,7 @@ impl HorizontalCardStrip {
             let mut handles = self.handles.borrow_mut();
             for handle in extra_handles {
                 self.cards_row.append(&handle.root);
-                handles.push(handle);
+                handles.push_back(handle);
             }
         }
         self.sync_viewport_activity();
@@ -648,7 +1054,7 @@ impl HorizontalCardStrip {
             fallback_view_left: view_left,
         };
         for handle in handles.iter() {
-            if let Some(bounds) = handle.root.compute_bounds(&self.cards_row) {
+            if let Some(bounds) = handle.root.compute_bounds(&self.strip_inner) {
                 let card_right = f64::from(bounds.x() + bounds.width());
                 if card_right > view_left {
                     anchor.anchor_id = Some(handle.paste_id);
@@ -680,6 +1086,11 @@ impl HorizontalCardStrip {
             .set(self.removal_anim_epoch.get().wrapping_add(1));
         self.clear_dragging_visual();
         self.pending_drag.borrow_mut().take();
+        self.virtual_mode.set(false);
+        *self.items.borrow_mut() = Vec::new();
+        *self.card_builder.borrow_mut() = None;
+        self.mounted_start.set(0);
+        self.apply_virtual_spacers(0, 0, 0);
         *self.card_callbacks.borrow_mut() = Some(card_callbacks);
         while let Some(child) = self.cards_row.first_child() {
             self.cards_row.remove(&child);
@@ -687,10 +1098,11 @@ impl HorizontalCardStrip {
         for handle in &new_handles {
             self.cards_row.append(&handle.root);
         }
-        *self.handles.borrow_mut() = new_handles;
+        *self.handles.borrow_mut() = VecDeque::from(new_handles);
         // Force fresh viewport-active & prefetch diff on the newly mounted cards.
         self.last_active_range.set((0, 0));
         self.last_prefetch_range.set((0, 0));
+        self.last_mounted_range.set((0, 0));
         if let Some((target_idx, removed_slots)) = removal_slide {
             self.animate_removal_slide(target_idx, removed_slots);
         }
@@ -707,8 +1119,11 @@ impl HorizontalCardStrip {
             return;
         }
         let target_widget = {
+            let local_idx = target_idx.checked_sub(self.mounted_start.get());
             let handles = self.handles.borrow();
-            handles.get(target_idx).map(|h| h.root.clone())
+            local_idx
+                .and_then(|idx| handles.get(idx))
+                .map(|h| h.root.clone())
         };
         let Some(target_widget) = target_widget else {
             return;
@@ -1088,16 +1503,35 @@ impl HorizontalCardStrip {
     }
 
     /// Updates selection borders across rendered cards and optionally scrolls the primary selected
-    /// card into view.
+    /// card into view (supporting both mounted and off-screen virtualized targets).
     pub fn sync_selection(&self, selected_ids: &[i64], scroll_target: Option<i64>) {
-        let handles = self.handles.borrow();
-        for handle in handles.iter() {
-            handle.set_selected(selected_ids.contains(&handle.paste_id));
-        }
-        if let Some(target_id) = scroll_target
-            && let Some(handle) = handles.iter().find(|h| h.paste_id == target_id)
+        let mounted_widget = {
+            let handles = self.handles.borrow();
+            for handle in handles.iter() {
+                handle.set_selected(selected_ids.contains(&handle.paste_id));
+            }
+            scroll_target.and_then(|target_id| {
+                handles
+                    .iter()
+                    .find(|h| h.paste_id == target_id)
+                    .map(|h| h.root.clone())
+            })
+        };
+        if let Some(widget) = mounted_widget {
+            self.scroll_card_into_view(&widget);
+        } else if let Some(target_id) = scroll_target
+            && self.virtual_mode.get()
         {
-            self.scroll_card_into_view(&handle.root);
+            let logical = {
+                let items = self.items.borrow();
+                items
+                    .iter()
+                    .position(|c| c.id == target_id)
+                    .map(|idx| (idx, items.len()))
+            };
+            if let Some((idx, total)) = logical {
+                self.scroll_logical_index_into_view(idx, total);
+            }
         }
     }
 
@@ -1121,14 +1555,37 @@ impl HorizontalCardStrip {
     /// viewport) of the card matching `paste_id` when it is at least partially visible, or `None`
     /// if scrolled completely out of view or absent.
     pub fn card_center_x_in_viewport(&self, paste_id: i64) -> Option<i32> {
-        let handles = self.handles.borrow();
-        let handle = handles.iter().find(|h| h.paste_id == paste_id)?;
-        let bounds = handle.root.compute_bounds(&self.cards_row)?;
         let hadj = self.scrolled.hadjustment();
         let view_left = hadj.value();
         let page = hadj.page_size();
-        let card_left = f64::from(bounds.x());
-        let card_right = card_left + f64::from(bounds.width());
+        let bounds_opt = {
+            let handles = self.handles.borrow();
+            handles
+                .iter()
+                .find(|h| h.paste_id == paste_id)
+                .and_then(|h| h.root.compute_bounds(&self.strip_inner))
+                .map(|b| (f64::from(b.x()), f64::from(b.x() + b.width())))
+        };
+        let (card_left, card_right) = if let Some(pair) = bounds_opt {
+            pair
+        } else if self.virtual_mode.get() {
+            let items = self.items.borrow();
+            let idx = items.iter().position(|c| c.id == paste_id)?;
+            let metrics = self.metrics.get();
+            let is_rtl = self.cards_row.direction() == gtk4::TextDirection::Rtl;
+            compute_card_physical_x_bounds(
+                idx,
+                items.len(),
+                hadj.upper(),
+                page,
+                f64::from(metrics.padding),
+                f64::from(metrics.card_size),
+                f64::from(metrics.card_stride().max(1)),
+                is_rtl,
+            )
+        } else {
+            return None;
+        };
         if page > 0.0 && (card_right <= view_left || card_left >= view_left + page) {
             return None;
         }
@@ -1136,24 +1593,46 @@ impl HorizontalCardStrip {
         Some(center_in_view.round() as i32)
     }
 
-    fn scroll_card_into_view(&self, widget: &gtk4::Box) {
+    fn scroll_bounds_into_view(&self, card_left: f64, card_right: f64) {
         self.smooth_wheel.cancel();
         self.pending_scroll_anchor.borrow_mut().take();
-        if let Some(bounds) = widget.compute_bounds(&self.cards_row) {
-            let hadj = self.scrolled.hadjustment();
-            let card_left = f64::from(bounds.x());
-            let card_right = f64::from(bounds.x() + bounds.width());
-            let view_left = hadj.value();
-            let page = hadj.page_size();
-            let view_right = view_left + page;
-            let margin = f64::from(self.metrics.get().padding);
-            if card_left < view_left + margin {
-                hadj.set_value((card_left - margin).max(0.0));
-            } else if card_right + margin > view_right && page > 0.0 {
-                let max_val = (hadj.upper() - page).max(0.0);
-                hadj.set_value((card_right + margin - page).clamp(0.0, max_val));
-            }
+        let hadj = self.scrolled.hadjustment();
+        let view_left = hadj.value();
+        let page = hadj.page_size();
+        let view_right = view_left + page;
+        let margin = f64::from(self.metrics.get().padding);
+        if card_left < view_left + margin {
+            hadj.set_value((card_left - margin).max(0.0));
+        } else if card_right + margin > view_right && page > 0.0 {
+            let max_val = (hadj.upper() - page).max(0.0);
+            hadj.set_value((card_right + margin - page).clamp(0.0, max_val));
         }
+    }
+
+    fn scroll_card_into_view(&self, widget: &gtk4::Box) {
+        if let Some(bounds) = widget.compute_bounds(&self.strip_inner) {
+            self.scroll_bounds_into_view(
+                f64::from(bounds.x()),
+                f64::from(bounds.x() + bounds.width()),
+            );
+        }
+    }
+
+    fn scroll_logical_index_into_view(&self, logical_idx: usize, total: usize) {
+        let hadj = self.scrolled.hadjustment();
+        let metrics = self.metrics.get();
+        let is_rtl = self.cards_row.direction() == gtk4::TextDirection::Rtl;
+        let (card_left, card_right) = compute_card_physical_x_bounds(
+            logical_idx,
+            total,
+            hadj.upper(),
+            hadj.page_size(),
+            f64::from(metrics.padding),
+            f64::from(metrics.card_size),
+            f64::from(metrics.card_stride().max(1)),
+            is_rtl,
+        );
+        self.scroll_bounds_into_view(card_left, card_right);
     }
 
     fn schedule_scroll_anchor_restore(self: &Rc<Self>) {
@@ -1172,12 +1651,35 @@ impl HorizontalCardStrip {
             let target = anchor
                 .anchor_id
                 .and_then(|anchor_id| {
-                    let handles = strip.handles.borrow();
-                    handles
-                        .iter()
-                        .find(|h| h.paste_id == anchor_id)
-                        .and_then(|h| h.root.compute_bounds(&strip.cards_row))
-                        .map(|bounds| f64::from(bounds.x()) + anchor.offset_within_card)
+                    let mounted_x = {
+                        let handles = strip.handles.borrow();
+                        handles
+                            .iter()
+                            .find(|h| h.paste_id == anchor_id)
+                            .and_then(|h| h.root.compute_bounds(&strip.strip_inner))
+                            .map(|bounds| f64::from(bounds.x()))
+                    };
+                    if let Some(x) = mounted_x {
+                        return Some(x + anchor.offset_within_card);
+                    }
+                    if strip.virtual_mode.get() {
+                        let items = strip.items.borrow();
+                        let idx = items.iter().position(|c| c.id == anchor_id)?;
+                        let metrics = strip.metrics.get();
+                        let is_rtl = strip.cards_row.direction() == gtk4::TextDirection::Rtl;
+                        let (left, _) = compute_card_physical_x_bounds(
+                            idx,
+                            items.len(),
+                            hadj.upper(),
+                            hadj.page_size(),
+                            f64::from(metrics.padding),
+                            f64::from(metrics.card_size),
+                            f64::from(metrics.card_stride().max(1)),
+                            is_rtl,
+                        );
+                        return Some(left + anchor.offset_within_card);
+                    }
+                    None
                 })
                 .unwrap_or(anchor.fallback_view_left);
             hadj.set_value(target.clamp(0.0, max_val));
@@ -1185,15 +1687,12 @@ impl HorizontalCardStrip {
     }
 
     fn sync_viewport_activity(&self) {
+        let total = self.total_item_count();
         let handles = self.handles.borrow();
-        let total = handles.len();
+        let mounted_start = self.mounted_start.get();
         if total == 0 || !self.window_visible.get() {
-            let (prev_start, prev_end) = self.last_active_range.replace((0, 0));
-            for handle in handles
-                .iter()
-                .take(prev_end.min(total))
-                .skip(prev_start.min(total))
-            {
+            self.last_active_range.set((0, 0));
+            for handle in handles.iter() {
                 handle.set_viewport_active(false);
             }
             return;
@@ -1204,27 +1703,32 @@ impl HorizontalCardStrip {
         let next_end = last_visible.saturating_add(2).min(total);
         let (prev_start, prev_end) = self.last_active_range.replace((next_start, next_end));
 
-        if prev_start == 0 && prev_end == 0 {
-            // Initial pass after `set_cards`: activate strictly cards inside the viewport window.
-            for (idx, handle) in handles.iter().enumerate() {
-                handle.set_viewport_active(idx >= next_start && idx < next_end);
+        if self.virtual_mode.get() || (prev_start == 0 && prev_end == 0) {
+            for (local_idx, handle) in handles.iter().enumerate() {
+                let logical_idx = mounted_start + local_idx;
+                handle.set_viewport_active(logical_idx >= next_start && logical_idx < next_end);
             }
             return;
         }
 
-        // Delta-diff: pause only cards that left `[prev_start, prev_end)` and resume only cards
-        // that newly entered `[next_start, next_end)`.
+        // Delta-diff for non-virtual mode: pause only cards that left `[prev_start, prev_end)`
+        // and resume only cards that newly entered `[next_start, next_end)`.
         for (idx, handle) in handles
             .iter()
             .enumerate()
-            .take(prev_end.min(total))
-            .skip(prev_start.min(total))
+            .take(prev_end.min(handles.len()))
+            .skip(prev_start.min(handles.len()))
         {
             if idx < next_start || idx >= next_end {
                 handle.set_viewport_active(false);
             }
         }
-        for (idx, handle) in handles.iter().enumerate().take(next_end).skip(next_start) {
+        for (idx, handle) in handles
+            .iter()
+            .enumerate()
+            .take(next_end.min(handles.len()))
+            .skip(next_start.min(handles.len()))
+        {
             if idx < prev_start || idx >= prev_end {
                 handle.set_viewport_active(true);
             }
@@ -1245,7 +1749,7 @@ impl HorizontalCardStrip {
         // Compute intersection directly from `hadjustment`'s current `(value, page_size, upper)`
         // rather than `compute_bounds(&self.scrolled)`, which lags by one layout pass inside
         // `value-changed` because `GtkViewport` only queues allocation on adjustment changes.
-        let total = self.handles.borrow().len();
+        let total = self.total_item_count();
         let metrics = self.metrics.get();
         let is_rtl = self.cards_row.direction() == gtk4::TextDirection::Rtl;
         let in_viewport =
@@ -1257,11 +1761,29 @@ impl HorizontalCardStrip {
         }
     }
 
+    fn sync_prefetch_range(&self) {
+        if !self.window_visible.get() {
+            return;
+        }
+        let total = self.total_item_count();
+        if total > 0 {
+            let prefetch = self.current_prefetch_range(total);
+            let mounted = self.mounted_range();
+            let prefetch_changed = self.last_prefetch_range.replace(prefetch) != prefetch;
+            let mounted_changed = self.last_mounted_range.replace(mounted) != mounted;
+            if prefetch_changed || mounted_changed {
+                (self.callbacks.on_viewport_range_changed)(prefetch.0, prefetch.1);
+            }
+        }
+    }
+
     fn on_scroll_changed(&self) {
+        self.sync_virtual_window();
+
         let hadj = self.scrolled.hadjustment();
         let page = hadj.page_size();
         let metrics = self.metrics.get();
-        let total = self.handles.borrow().len();
+        let total = self.total_item_count();
 
         let visible_count = metrics.visible_card_count(page as i32);
         let (first_visible, last_visible) = self.logical_visible_range(total, false);
@@ -1274,16 +1796,11 @@ impl HorizontalCardStrip {
 
         self.sync_viewport_activity();
         self.sync_trailing_spinner_state();
+        self.sync_prefetch_range();
 
         // Auto-pagination: when `items.len() - last_visible < visible_count`, load next page.
-        if total > 0 {
-            let prefetch = self.current_prefetch_range(total);
-            if self.last_prefetch_range.replace(prefetch) != prefetch {
-                (self.callbacks.on_viewport_range_changed)(prefetch.0, prefetch.1);
-            }
-            if total.saturating_sub(last_visible) < visible_count {
-                (self.callbacks.on_need_load_more)();
-            }
+        if total > 0 && total.saturating_sub(last_visible) < visible_count {
+            (self.callbacks.on_need_load_more)();
         }
 
         (self.callbacks.on_scrolled)();
@@ -2135,8 +2652,9 @@ pub(super) fn assert_xvfb_search_window_layout_and_scrollbar() {
 #[cfg(test)]
 mod removal_slide_tests {
     use super::{
-        compute_logical_visible_indices, compute_removal_slide_target, compute_start_scroll_offset,
-        is_at_logical_start, is_trailing_slot_in_viewport,
+        VIRTUAL_MOUNT_OVERSCAN, compute_card_physical_x_bounds, compute_logical_visible_indices,
+        compute_removal_slide_target, compute_start_scroll_offset, compute_virtual_mount_window,
+        compute_virtual_spacer_widths, is_at_logical_start, is_trailing_slot_in_viewport,
     };
 
     #[test]
@@ -2254,5 +2772,70 @@ mod removal_slide_tests {
         assert_eq!(compute_removal_slide_target(&[10, 20], &[99, 10, 20]), None);
         // Unchanged list produces no slide.
         assert_eq!(compute_removal_slide_target(&[10, 20], &[10, 20]), None);
+    }
+
+    #[test]
+    fn virtual_mount_window_and_spacers_preserve_total_strip_width_invariant() {
+        let total = 250usize;
+        let stride = 268i32;
+        let padding = 16i32;
+        let expected_total_width = padding + (total as i32) * stride;
+
+        for first_visible in [0usize, 1, 5, 42, 120, 245, 249] {
+            let last_visible = (first_visible + 5).min(total);
+            let (start, end) = compute_virtual_mount_window(
+                first_visible,
+                last_visible,
+                total,
+                VIRTUAL_MOUNT_OVERSCAN,
+            );
+            assert!(start < end && end <= total);
+            let mounted = end - start;
+            assert!(
+                mounted <= 5 + 2 * VIRTUAL_MOUNT_OVERSCAN,
+                "mounted window must stay O(visible), got {mounted}"
+            );
+            let (leading, trailing) = compute_virtual_spacer_widths(start, end, total, stride);
+            let cards_row_with_margins = padding + (mounted as i32) * stride;
+            assert_eq!(
+                leading + cards_row_with_margins + trailing,
+                expected_total_width
+            );
+        }
+
+        assert_eq!(
+            compute_virtual_mount_window(0, 0, 0, VIRTUAL_MOUNT_OVERSCAN),
+            (0, 0)
+        );
+        assert_eq!(compute_virtual_spacer_widths(0, 0, 0, stride), (0, 0));
+    }
+
+    #[test]
+    fn physical_card_x_bounds_match_ltr_and_rtl_strip_geometry() {
+        let total = 50usize;
+        let padding = 16.0;
+        let card_size = 252.0;
+        let stride = 268.0;
+        let upper = padding + (total as f64) * stride;
+        let page = 1280.0;
+
+        // LTR index 0 -> [16, 268], index 10 -> [2696, 2948].
+        assert_eq!(
+            compute_card_physical_x_bounds(
+                0, total, upper, page, padding, card_size, stride, false
+            ),
+            (16.0, 268.0)
+        );
+        assert_eq!(
+            compute_card_physical_x_bounds(
+                10, total, upper, page, padding, card_size, stride, false
+            ),
+            (2696.0, 2948.0)
+        );
+        // RTL index 0 sits at the physical right edge: [upper - 16 - 252, upper - 16].
+        assert_eq!(
+            compute_card_physical_x_bounds(0, total, upper, page, padding, card_size, stride, true),
+            (upper - 268.0, upper - 16.0)
+        );
     }
 }

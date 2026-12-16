@@ -1896,7 +1896,7 @@ fn build_text_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
     overlay.upcast()
 }
 
-const MAX_RICH_TEXT_DOC_CACHE: usize = 256;
+const MAX_RICH_TEXT_DOC_CACHE: usize = 64;
 type RichTextCacheKey = (i64, bool, u64);
 type RichTextDocCache = (
     HashMap<RichTextCacheKey, Rc<Option<RichTextDocument>>>,
@@ -1906,6 +1906,17 @@ type RichTextDocCache = (
 thread_local! {
     static RICH_TEXT_DOC_CACHE: RefCell<RichTextDocCache> =
         RefCell::new((HashMap::new(), VecDeque::new()));
+}
+
+/// Clears the thread-local parsed rich-text document cache when the Search Window hides.
+pub(crate) fn clear_rich_text_doc_cache() {
+    RICH_TEXT_DOC_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.0.clear();
+        cache.0.shrink_to_fit();
+        cache.1.clear();
+        cache.1.shrink_to_fit();
+    });
 }
 
 fn parse_cached_rich_text(
@@ -2916,22 +2927,28 @@ mod smart_image_paintable_imp {
             if self.draw_checkerboard.get() && cached.has_transparency {
                 super::append_checkerboard_repeat(gtk_snap, width, height);
             }
-            let iw = if cached.intrinsic_width > 0 {
-                cached.intrinsic_width as f32
+            let (dx, dy, dw, dh) = if cached.top_cropped {
+                let tw = tex.width().max(1) as f64;
+                let th = tex.height().max(1) as f64;
+                (0.0, 0.0, width, width * (th / tw))
             } else {
-                tex.width().max(1) as f32
+                let iw = if cached.intrinsic_width > 0 {
+                    cached.intrinsic_width as f32
+                } else {
+                    tex.width().max(1) as f32
+                };
+                let ih = if cached.intrinsic_height > 0 {
+                    cached.intrinsic_height as f32
+                } else {
+                    tex.height().max(1) as f32
+                };
+                SmartImageDisplayStrategy::default().compute_draw_rect(
+                    iw,
+                    ih,
+                    width as f32,
+                    height as f32,
+                )
             };
-            let ih = if cached.intrinsic_height > 0 {
-                cached.intrinsic_height as f32
-            } else {
-                tex.height().max(1) as f32
-            };
-            let (dx, dy, dw, dh) = SmartImageDisplayStrategy::default().compute_draw_rect(
-                iw,
-                ih,
-                width as f32,
-                height as f32,
-            );
             gtk_snap.append_texture(
                 tex,
                 &graphene::Rect::new(dx as f32, dy as f32, dw as f32, dh as f32),

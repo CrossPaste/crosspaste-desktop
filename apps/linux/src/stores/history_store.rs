@@ -535,6 +535,24 @@ impl HistoryStore {
         self.pending_reconcile_primary_idx = None;
     }
 
+    /// Cancels the active subscription AND releases all cached history items, pagination buffers,
+    /// selection vectors, and sync-progress entries so hidden Search Windows retain near-zero
+    /// model memory (matching macOS `HistoryStore.releaseIdleItems` / PR #272 immediate teardown).
+    pub fn detach_and_clear(&mut self) {
+        self.detach();
+        self.head_items = Vec::new();
+        self.head_next_cursor = None;
+        self.head_has_more = false;
+        self.tail_items = Vec::new();
+        self.tail_next_cursor = None;
+        self.tail_has_more = false;
+        self.tail_target_pages = 0;
+        self.items = Vec::new();
+        self.selected_ids = Vec::new();
+        self.window_limit = self.page_size;
+        self.error_message = None;
+    }
+
     /// Drains the latest coalesced snapshot from the active mailbox and applies it if fresh.
     ///
     /// Returns `true` if view state changed and the GTK list should re-render.
@@ -2370,5 +2388,34 @@ mod tests {
         ));
         assert_eq!(store.selected_ids(), &[200]);
         assert_eq!(store.selected_paste_ids_for_action(), vec![200]);
+    }
+
+    #[test]
+    fn detach_and_clear_releases_loaded_items_and_pagination_buffers() {
+        let host = MockHost::new();
+        let mut store = HistoryStore::new(50);
+        store.attach(&host, || {}).unwrap();
+
+        let generation = store.generation();
+        host.emit(HistorySnapshot {
+            revision: 1,
+            query_generation: generation,
+            items: (1..=60)
+                .map(|id| sample_card(id, &format!("item-{id}")))
+                .collect(),
+            next_cursor: None,
+            has_more: true,
+        });
+        assert!(store.drain_mailbox());
+        assert_eq!(store.items().len(), 60);
+
+        store.detach_and_clear();
+        assert!(!store.is_attached());
+        assert!(store.items().is_empty());
+        assert!(store.selected_ids().is_empty());
+        assert_eq!(store.items.capacity(), 0);
+        assert_eq!(store.head_items.capacity(), 0);
+        assert_eq!(store.tail_items.capacity(), 0);
+        assert!(!store.has_more());
     }
 }

@@ -6,6 +6,8 @@ use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -18,7 +20,9 @@ use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::imageops::FilterType;
 
-use crate::card_helpers::{SmartImageDisplayStrategy, is_animated_image_path, is_video_file_path};
+use crate::card_helpers::{
+    ImageScaleMode, SmartImageDisplayStrategy, is_animated_image_path, is_video_file_path,
+};
 use crate::color::{ArgbColor, extract_dominant_icon_color_from_rgba};
 use crate::source_icon_cropper::{crop_for_side_card, rgba_to_cairo_argb32};
 
@@ -30,11 +34,15 @@ const MAX_ANIMATED_FRAMES: usize = 120;
 const MAX_ANIMATED_DECODED_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum pixel dimension allowed for off-thread decoded card images.
 const MAX_DECODE_DIM: u32 = 1024;
-/// Maximum inactive entries retained in each media cache.
-const MAX_INACTIVE_CACHE: usize = 128;
+/// Maximum inactive image entries retained in the card image cache.
+const MAX_INACTIVE_CACHE: usize = 32;
+/// Maximum total decoded pixel bytes retained across card images (24 MiB).
+const MAX_IMAGE_CACHE_BYTES: usize = 24 * 1024 * 1024;
 /// Maximum cropped source app icon entries retained in the dedicated source-icon cache
 /// (isolated from thumbnail eviction, matching macOS `ImageCache` and Windows `CardImageCache`).
-const MAX_SOURCE_ICON_CACHE: usize = 256;
+const MAX_SOURCE_ICON_CACHE: usize = 128;
+/// Maximum cached file metadata / video thumbnail resolution records.
+const MAX_FILE_META_CACHE: usize = 256;
 
 /// Decoded RGBA image frame ready to upload to a `gdk::MemoryTexture` on the GTK main thread.
 #[derive(Clone)]
@@ -52,6 +60,10 @@ pub struct DecodedCardImage {
     pub intrinsic_height: u32,
     pub file_size_bytes: u64,
     pub has_transparency: bool,
+    /// True when a tall `FillWidth` screenshot was pre-cropped to its visible top slice during
+    /// decode so `SmartImagePaintable` renders the slice at its actual aspect ratio (top-aligned,
+    /// full-width) instead of stretching it to the full `intrinsic_height`.
+    pub top_cropped: bool,
     pub frames: Vec<DecodedRgbaFrame>,
 }
 
@@ -62,6 +74,8 @@ pub struct CachedCardImage {
     pub intrinsic_height: u32,
     pub file_size_bytes: u64,
     pub has_transparency: bool,
+    pub top_cropped: bool,
+    pub estimated_bytes: usize,
     pub frames: Vec<(gdk::Texture, Duration)>,
 }
 
@@ -150,13 +164,22 @@ pub enum MediaResult {
     },
 }
 
+struct QueuedMediaRequest {
+    generation: u64,
+    req: MediaRequest,
+}
+
 /// Two-lane background media worker:
 /// - `fast_tx` handles lightweight source icons, static thumbnails, and `stat`-only file metadata.
 /// - `slow_tx` handles animated GIF/WebP multi-frame decodes and `ffmpeg`/`ffmpegthumbnailer`
 ///   video thumbnail extraction so slow media never head-of-line blocks fast icons/images.
+///
+/// Supports O(1) generation-based cancellation so stale queued requests are skipped immediately
+/// when the Search Window hides or resets.
 pub struct MediaWorker {
-    fast_tx: mpsc::Sender<MediaRequest>,
-    slow_tx: mpsc::Sender<MediaRequest>,
+    fast_tx: mpsc::Sender<QueuedMediaRequest>,
+    slow_tx: mpsc::Sender<QueuedMediaRequest>,
+    generation: Arc<AtomicU64>,
 }
 
 impl MediaWorker {
@@ -164,25 +187,54 @@ impl MediaWorker {
     where
         F: Fn(MediaResult) + Send + Sync + 'static,
     {
-        let on_result = std::sync::Arc::new(on_result);
-        let (fast_tx, fast_rx) = mpsc::channel::<MediaRequest>();
-        let (slow_tx, slow_rx) = mpsc::channel::<MediaRequest>();
+        let on_result = Arc::new(on_result);
+        let generation = Arc::new(AtomicU64::new(1));
+        let (fast_tx, fast_rx) = mpsc::channel::<QueuedMediaRequest>();
+        let (slow_tx, slow_rx) = mpsc::channel::<QueuedMediaRequest>();
 
-        Self::spawn_lane("crosspaste-media-fast", fast_rx, on_result.clone());
-        Self::spawn_lane("crosspaste-media-slow", slow_rx, on_result);
+        Self::spawn_lane(
+            "crosspaste-media-fast",
+            fast_rx,
+            generation.clone(),
+            on_result.clone(),
+        );
+        Self::spawn_lane(
+            "crosspaste-media-slow",
+            slow_rx,
+            generation.clone(),
+            on_result,
+        );
 
-        Self { fast_tx, slow_tx }
+        Self {
+            fast_tx,
+            slow_tx,
+            generation,
+        }
     }
 
-    fn spawn_lane<F>(name: &str, rx: mpsc::Receiver<MediaRequest>, on_result: std::sync::Arc<F>)
-    where
+    /// Invalidates all previously queued requests so worker lanes skip stale work immediately.
+    pub fn bump_generation(&self) -> u64 {
+        self.generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    fn spawn_lane<F>(
+        name: &str,
+        rx: mpsc::Receiver<QueuedMediaRequest>,
+        generation: Arc<AtomicU64>,
+        on_result: Arc<F>,
+    ) where
         F: Fn(MediaResult) + Send + Sync + 'static,
     {
         std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
-                while let Ok(req) = rx.recv() {
-                    let result = match req {
+                while let Ok(queued) = rx.recv() {
+                    if queued.generation != generation.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let result = match queued.req {
                         MediaRequest::CardImage {
                             path,
                             target_w,
@@ -228,6 +280,9 @@ impl MediaWorker {
                             }
                         }
                     };
+                    if queued.generation != generation.load(Ordering::Acquire) {
+                        continue;
+                    }
                     on_result(result);
                 }
             })
@@ -244,21 +299,27 @@ impl MediaWorker {
             } => *allow_animation && is_animated_image_path(Path::new(path)),
             MediaRequest::SourceIcon { .. } | MediaRequest::FileMeta { .. } => false,
         };
+        let queued = QueuedMediaRequest {
+            generation: self.generation.load(Ordering::Acquire),
+            req,
+        };
         if is_slow {
-            let _ = self.slow_tx.send(req);
+            let _ = self.slow_tx.send(queued);
         } else {
-            let _ = self.fast_tx.send(req);
+            let _ = self.fast_tx.send(queued);
         }
     }
 }
 
-/// Main-thread media cache storing uploaded textures, extracted colors, and file metadata.
-#[derive(Default)]
+/// Main-thread media cache storing uploaded textures, extracted colors, and file metadata
+/// with deterministic byte & entry budgets.
 pub struct MediaCache {
     images: HashMap<String, Option<CachedCardImage>>,
     image_order: VecDeque<String>,
     images_in_flight: HashSet<String>,
     active_image_paths: HashSet<String>,
+    total_image_bytes: usize,
+    max_image_bytes: usize,
 
     source_icons: HashMap<(String, u32), Option<CachedSourceIconSurface>>,
     source_icon_order: VecDeque<(String, u32)>,
@@ -269,12 +330,78 @@ pub struct MediaCache {
     active_source_icon_paths: HashSet<String>,
 
     file_meta: HashMap<i64, FileCardMeta>,
+    file_meta_order: VecDeque<i64>,
     file_meta_in_flight: HashSet<i64>,
     video_thumb_in_flight: HashSet<i64>,
     video_thumb_resolved: HashSet<i64>,
 }
 
+impl Default for MediaCache {
+    fn default() -> Self {
+        Self::with_image_byte_budget(MAX_IMAGE_CACHE_BYTES)
+    }
+}
+
 impl MediaCache {
+    pub fn with_image_byte_budget(max_image_bytes: usize) -> Self {
+        Self {
+            images: HashMap::new(),
+            image_order: VecDeque::new(),
+            images_in_flight: HashSet::new(),
+            active_image_paths: HashSet::new(),
+            total_image_bytes: 0,
+            max_image_bytes,
+            source_icons: HashMap::new(),
+            source_icon_order: VecDeque::new(),
+            source_icons_in_flight: HashSet::new(),
+            active_source_icon_keys: HashSet::new(),
+            source_icon_colors: HashMap::new(),
+            source_icon_color_order: VecDeque::new(),
+            active_source_icon_paths: HashSet::new(),
+            file_meta: HashMap::new(),
+            file_meta_order: VecDeque::new(),
+            file_meta_in_flight: HashSet::new(),
+            video_thumb_in_flight: HashSet::new(),
+            video_thumb_resolved: HashSet::new(),
+        }
+    }
+
+    /// Drops all cached textures, Cairo surfaces, file metadata, and in-flight trackers when
+    /// the Search Window hides so resident GPU/RAM usage drops immediately.
+    pub fn clear_transient(&mut self) {
+        self.images.clear();
+        self.images.shrink_to_fit();
+        self.image_order.clear();
+        self.image_order.shrink_to_fit();
+        self.images_in_flight.clear();
+        self.active_image_paths.clear();
+        self.total_image_bytes = 0;
+
+        self.source_icons.clear();
+        self.source_icons.shrink_to_fit();
+        self.source_icon_order.clear();
+        self.source_icon_order.shrink_to_fit();
+        self.source_icons_in_flight.clear();
+        self.active_source_icon_keys.clear();
+        self.source_icon_colors.clear();
+        self.source_icon_colors.shrink_to_fit();
+        self.source_icon_color_order.clear();
+        self.source_icon_color_order.shrink_to_fit();
+        self.active_source_icon_paths.clear();
+
+        self.file_meta.clear();
+        self.file_meta.shrink_to_fit();
+        self.file_meta_order.clear();
+        self.file_meta_order.shrink_to_fit();
+        self.file_meta_in_flight.clear();
+        self.video_thumb_in_flight.clear();
+        self.video_thumb_resolved.clear();
+    }
+
+    pub fn total_image_bytes(&self) -> usize {
+        self.total_image_bytes
+    }
+
     pub fn set_active_image_paths(&mut self, paths: HashSet<String>) {
         self.active_image_paths = paths;
         self.evict_inactive_images();
@@ -294,24 +421,59 @@ impl MediaCache {
     pub fn insert_decoded_image(&mut self, path: String, decoded: Option<DecodedCardImage>) {
         self.images_in_flight.remove(&path);
         let cached = decoded.map(|img| {
+            let mut estimated_bytes = 0usize;
             let frames = img
                 .frames
                 .into_iter()
-                .map(|frame| (frame_to_texture(frame.clone()), frame.delay))
+                .map(|frame| {
+                    estimated_bytes = estimated_bytes.saturating_add(frame.pixels.len());
+                    let delay = frame.delay;
+                    (frame_to_texture(frame), delay)
+                })
                 .collect();
             CachedCardImage {
                 intrinsic_width: img.intrinsic_width,
                 intrinsic_height: img.intrinsic_height,
                 file_size_bytes: img.file_size_bytes,
                 has_transparency: img.has_transparency,
+                top_cropped: img.top_cropped,
+                estimated_bytes,
                 frames,
             }
         });
-        let is_new = !self.images.contains_key(&path);
-        self.images.insert(path.clone(), cached);
-        if is_new {
-            self.image_order.push_back(path);
+        let new_bytes = cached.as_ref().map_or(0, |c| c.estimated_bytes);
+        let is_active = self.active_image_paths.contains(&path);
+        let prev_bytes = self
+            .images
+            .get(&path)
+            .and_then(|opt| opt.as_ref())
+            .map_or(0, |c| c.estimated_bytes);
+
+        if !is_active && new_bytes > 0 {
+            let projected_without_prev = self.total_image_bytes.saturating_sub(prev_bytes);
+            if projected_without_prev.saturating_add(new_bytes) > self.max_image_bytes {
+                let net_incoming = new_bytes.saturating_sub(prev_bytes);
+                self.evict_inactive_images_for_headroom(net_incoming, Some(path.as_str()));
+                let after_evict = self.total_image_bytes.saturating_sub(prev_bytes);
+                if after_evict.saturating_add(new_bytes) > self.max_image_bytes {
+                    if let Some(removed) = self.images.remove(&path) {
+                        let removed_bytes = removed.as_ref().map_or(0, |c| c.estimated_bytes);
+                        self.total_image_bytes =
+                            self.total_image_bytes.saturating_sub(removed_bytes);
+                        self.image_order.retain(|k| k != &path);
+                    }
+                    return;
+                }
+            }
         }
+
+        if let Some(prev) = self.images.insert(path.clone(), cached) {
+            let prev_bytes = prev.as_ref().map_or(0, |c| c.estimated_bytes);
+            self.total_image_bytes = self.total_image_bytes.saturating_sub(prev_bytes);
+            self.image_order.retain(|k| k != &path);
+        }
+        self.total_image_bytes = self.total_image_bytes.saturating_add(new_bytes);
+        self.image_order.push_back(path);
         self.evict_inactive_images();
     }
 
@@ -432,7 +594,18 @@ impl MediaCache {
         if meta.video_thumb_path.is_some() || !meta.is_single_video {
             self.video_thumb_resolved.insert(paste_id);
         }
+        let is_new = !self.file_meta.contains_key(&paste_id);
         self.file_meta.insert(paste_id, meta);
+        if is_new {
+            self.file_meta_order.push_back(paste_id);
+        }
+        while self.file_meta.len() > MAX_FILE_META_CACHE {
+            let Some(oldest) = self.file_meta_order.pop_front() else {
+                break;
+            };
+            self.file_meta.remove(&oldest);
+            self.video_thumb_resolved.remove(&oldest);
+        }
     }
 
     pub fn mark_video_thumb_in_flight(&mut self, paste_id: i64) -> bool {
@@ -451,18 +624,35 @@ impl MediaCache {
     }
 
     fn evict_inactive_images(&mut self) {
+        self.evict_inactive_images_for_headroom(0, None);
+    }
+
+    fn evict_inactive_images_for_headroom(
+        &mut self,
+        incoming_bytes: usize,
+        exclude_key: Option<&str>,
+    ) {
         let mut inactive = self
             .images
             .keys()
             .filter(|k| !self.active_image_paths.contains(k.as_str()))
             .count();
-        if inactive <= MAX_INACTIVE_CACHE {
+        if inactive == 0
+            || (inactive <= MAX_INACTIVE_CACHE
+                && self.total_image_bytes.saturating_add(incoming_bytes) <= self.max_image_bytes)
+        {
             return;
         }
         let mut retained = VecDeque::with_capacity(self.image_order.len());
         while let Some(key) = self.image_order.pop_front() {
-            if inactive > MAX_INACTIVE_CACHE && !self.active_image_paths.contains(key.as_str()) {
-                if self.images.remove(&key).is_some() {
+            let over_budget = inactive > MAX_INACTIVE_CACHE
+                || self.total_image_bytes.saturating_add(incoming_bytes) > self.max_image_bytes;
+            let can_evict = !self.active_image_paths.contains(key.as_str())
+                && exclude_key.is_none_or(|ex| ex != key.as_str());
+            if over_budget && can_evict {
+                if let Some(removed) = self.images.remove(&key) {
+                    let removed_bytes = removed.as_ref().map_or(0, |c| c.estimated_bytes);
+                    self.total_image_bytes = self.total_image_bytes.saturating_sub(removed_bytes);
                     inactive -= 1;
                 }
             } else if self.images.contains_key(&key) {
@@ -560,6 +750,25 @@ pub(crate) fn decode_card_image(
     target_h: u32,
     allow_animation: bool,
 ) -> Option<DecodedCardImage> {
+    decode_card_image_inner(path, target_w, target_h, allow_animation, true)
+}
+
+pub(crate) fn decode_card_image_uncropped(
+    path: &Path,
+    target_w: u32,
+    target_h: u32,
+    allow_animation: bool,
+) -> Option<DecodedCardImage> {
+    decode_card_image_inner(path, target_w, target_h, allow_animation, false)
+}
+
+fn decode_card_image_inner(
+    path: &Path,
+    target_w: u32,
+    target_h: u32,
+    allow_animation: bool,
+    crop_tall_top: bool,
+) -> Option<DecodedCardImage> {
     if !path.is_file() {
         return None;
     }
@@ -594,16 +803,49 @@ pub(crate) fn decode_card_image(
             img.apply_orientation(orientation);
             let intrinsic_width = img.width();
             let intrinsic_height = img.height();
-            let (req_w, req_h) = SmartImageDisplayStrategy::default().compute_request_size(
+            let clamped_target_w = target_w.clamp(64, MAX_DECODE_DIM);
+            let clamped_target_h = target_h.clamp(64, MAX_DECODE_DIM);
+            let strategy = SmartImageDisplayStrategy::default();
+            let scale_mode = strategy.compute(
                 intrinsic_width as f32,
                 intrinsic_height as f32,
-                target_w.clamp(64, MAX_DECODE_DIM) as f32,
-                target_h.clamp(64, MAX_DECODE_DIM) as f32,
+                clamped_target_w as f32,
+                clamped_target_h as f32,
             );
-            let resized = if req_w < intrinsic_width || req_h < intrinsic_height {
-                img.resize_exact(req_w.max(1), req_h.max(1), FilterType::Triangle)
+            let (req_w, req_h) = strategy.compute_request_size(
+                intrinsic_width as f32,
+                intrinsic_height as f32,
+                clamped_target_w as f32,
+                clamped_target_h as f32,
+            );
+            // Cap tall FillWidthTop screenshots to their visible top slice so a 1000x12000 long
+            // screenshot decodes only the ~target_h top band instead of a 12 MiB+ texture,
+            // while preserving centered cropping for ordinary CropCenter images.
+            let max_slice_h = clamped_target_h.max(clamped_target_w);
+            let (resized, top_cropped) = if crop_tall_top
+                && scale_mode == ImageScaleMode::FillWidthTop
+                && req_h > max_slice_h
+                && req_w > 0
+                && intrinsic_height > 0
+            {
+                let crop_src_h = (((intrinsic_height as f64) * (max_slice_h as f64)
+                    / (req_h as f64))
+                    .ceil() as u32)
+                    .clamp(1, intrinsic_height);
+                let cropped = img.crop_imm(0, 0, intrinsic_width, crop_src_h);
+                let scaled = if req_w < intrinsic_width || max_slice_h < crop_src_h {
+                    cropped.resize_exact(req_w.max(1), max_slice_h.max(1), FilterType::Triangle)
+                } else {
+                    cropped
+                };
+                (scaled, true)
+            } else if req_w < intrinsic_width || req_h < intrinsic_height {
+                (
+                    img.resize_exact(req_w.max(1), req_h.max(1), FilterType::Triangle),
+                    false,
+                )
             } else {
-                img
+                (img, false)
             };
             let rgba = resized.to_rgba8();
             let (w, h) = rgba.dimensions();
@@ -614,6 +856,7 @@ pub(crate) fn decode_card_image(
                 intrinsic_height,
                 file_size_bytes,
                 has_transparency,
+                top_cropped,
                 frames: vec![DecodedRgbaFrame {
                     width: w as i32,
                     height: h as i32,
@@ -744,6 +987,7 @@ where
         intrinsic_height,
         file_size_bytes,
         has_transparency,
+        top_cropped: false,
         frames,
     })
 }
@@ -777,6 +1021,7 @@ fn decode_via_pixbuf(
         intrinsic_height: height as u32,
         file_size_bytes,
         has_transparency,
+        top_cropped: false,
         frames: vec![DecodedRgbaFrame {
             width,
             height,
@@ -855,19 +1100,19 @@ fn decode_source_icon_from_bytes(bytes: &[u8], request_size_px: u32) -> DecodedS
         };
     }
 
-    let orig_rgba = img.to_rgba8();
-    let dominant_color = Some(extract_dominant_icon_color_from_rgba(
-        orig_rgba.as_raw(),
-        orig_w as usize,
-        orig_h as usize,
-    ));
-
+    // Downscale before dominant-color extraction so 512x512/1024x1024 app icons never allocate
+    // a full-resolution intermediate RGBA buffer or run O(W*H) histogramming at native size.
     let scaled = if orig_w > req || orig_h > req {
         img.resize(req, req, FilterType::Lanczos3).to_rgba8()
     } else {
-        orig_rgba
+        img.to_rgba8()
     };
     let (sw, sh) = scaled.dimensions();
+    let dominant_color = Some(extract_dominant_icon_color_from_rgba(
+        scaled.as_raw(),
+        sw as usize,
+        sh as usize,
+    ));
     let (cropped, out_w, out_h) = crop_for_side_card(scaled.as_raw(), sw, sh);
 
     DecodedSourceIcon {
@@ -1187,5 +1432,139 @@ mod tests {
                 .and_then(|m| m.video_thumb_path.as_deref()),
             Some("/tmp/thumb.png")
         );
+    }
+
+    #[test]
+    fn decode_card_image_crops_tall_screenshot_top_slice_and_preserves_intrinsic_dims() {
+        let path = std::env::temp_dir().join(format!(
+            "crosspaste-long-screenshot-{}.png",
+            std::process::id()
+        ));
+        let mut img = image::RgbaImage::from_pixel(400, 4800, image::Rgba([20, 40, 60, 255]));
+        // Paint top band bright red to confirm the top slice is retained.
+        for y in 0..400 {
+            for x in 0..400 {
+                img.put_pixel(x, y, image::Rgba([220, 20, 20, 255]));
+            }
+        }
+        img.save(&path).expect("save long screenshot");
+
+        let decoded = decode_card_image(&path, 252, 200, false).expect("decoded long screenshot");
+        let _ = fs::remove_file(&path);
+        assert_eq!(
+            (decoded.intrinsic_width, decoded.intrinsic_height),
+            (400, 4800)
+        );
+        assert!(decoded.top_cropped);
+        assert_eq!(decoded.frames.len(), 1);
+        let frame = &decoded.frames[0];
+        assert!(frame.width <= 252 && frame.height <= 252);
+        // Top-left pixel should reflect the red top band.
+        assert!(frame.pixels[0] > 180 && frame.pixels[1] < 60);
+    }
+
+    #[test]
+    fn image_cache_enforces_byte_budget_and_clear_transient_releases_all() {
+        // Budget allows ~2 images of 100x100 RGBA (40 KB each -> 80 KB total).
+        let mut cache = MediaCache::with_image_byte_budget(90_000);
+        let make_decoded = || DecodedCardImage {
+            intrinsic_width: 100,
+            intrinsic_height: 100,
+            file_size_bytes: 1024,
+            has_transparency: false,
+            top_cropped: false,
+            frames: vec![DecodedRgbaFrame {
+                width: 100,
+                height: 100,
+                rowstride: 400,
+                pixels: vec![0xAA; 100 * 100 * 4],
+                delay: Duration::from_millis(100),
+            }],
+        };
+
+        cache.insert_decoded_image("/a.png".into(), Some(make_decoded()));
+        cache.insert_decoded_image("/b.png".into(), Some(make_decoded()));
+        assert_eq!(cache.total_image_bytes(), 80_000);
+
+        // Third inactive image pushes total to 120 KB > 90 KB; oldest `/a.png` must evict.
+        cache.insert_decoded_image("/c.png".into(), Some(make_decoded()));
+        assert!(cache.total_image_bytes() <= 90_000);
+        assert!(cache.get_image("/a.png").is_none());
+        assert!(cache.get_image("/b.png").is_some());
+        assert!(cache.get_image("/c.png").is_some());
+
+        // File meta cache is also bounded to MAX_FILE_META_CACHE.
+        for id in 0..(MAX_FILE_META_CACHE as i64 + 10) {
+            cache.insert_file_meta(
+                id,
+                FileCardMeta {
+                    is_dir: false,
+                    is_single_video: false,
+                    file_size_bytes: 1,
+                    video_thumb_path: None,
+                },
+            );
+        }
+        assert_eq!(cache.file_meta.len(), MAX_FILE_META_CACHE);
+        assert!(cache.get_file_meta(0).is_none());
+
+        cache.clear_transient();
+        assert_eq!(cache.total_image_bytes(), 0);
+        assert!(cache.images.is_empty());
+        assert!(cache.file_meta.is_empty());
+        assert!(cache.source_icons.is_empty());
+    }
+
+    #[test]
+    fn decode_card_image_preserves_center_crop_for_ordinary_portrait_images() {
+        let path =
+            std::env::temp_dir().join(format!("crosspaste-crop-center-{}.png", std::process::id()));
+        let img = image::RgbaImage::from_pixel(1000, 1050, image::Rgba([40, 80, 120, 255]));
+        img.save(&path).expect("save crop-center image");
+
+        let decoded = decode_card_image(&path, 504, 384, false).expect("decoded portrait image");
+        let _ = fs::remove_file(&path);
+        assert_eq!(
+            (decoded.intrinsic_width, decoded.intrinsic_height),
+            (1000, 1050)
+        );
+        assert!(
+            !decoded.top_cropped,
+            "ordinary CropCenter image must not be top-cropped"
+        );
+        let frame = &decoded.frames[0];
+        assert!(frame.height > 504);
+    }
+
+    #[test]
+    fn image_cache_rejects_prefetched_entry_that_exceeds_byte_budget_with_mounted_entry() {
+        // 24 MiB budget with two 16 MiB animations: mounted stays pinned, prefetched is rejected.
+        let mut cache = MediaCache::with_image_byte_budget(24 * 1024 * 1024);
+        let make_16mb_anim = || DecodedCardImage {
+            intrinsic_width: 400,
+            intrinsic_height: 400,
+            file_size_bytes: 512_000,
+            has_transparency: false,
+            top_cropped: false,
+            frames: (0..25)
+                .map(|_| DecodedRgbaFrame {
+                    width: 400,
+                    height: 400,
+                    rowstride: 1600,
+                    pixels: vec![0x55; 400 * 400 * 4],
+                    delay: Duration::from_millis(50),
+                })
+                .collect(),
+        };
+
+        cache.set_active_image_paths(HashSet::from(["/mounted.gif".to_owned()]));
+        cache.insert_decoded_image("/mounted.gif".into(), Some(make_16mb_anim()));
+        assert_eq!(cache.total_image_bytes(), 16_000_000);
+
+        // Prefetched GIF is not in active (mounted) set and would push total to 32 MB > 24 MiB.
+        cache.insert_decoded_image("/prefetched.gif".into(), Some(make_16mb_anim()));
+        assert!(cache.total_image_bytes() <= 24 * 1024 * 1024);
+        assert!(cache.get_image("/mounted.gif").is_some());
+        assert!(cache.get_image("/prefetched.gif").is_none());
     }
 }

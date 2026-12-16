@@ -26,7 +26,7 @@ use crate::icons::CrossPasteIcon;
 use crate::ui::icons::icon_image;
 use crate::ui::main_window::widgets::apply_inline_css;
 use crate::ui::media_cache::{
-    CachedCardImage, CachedSourceIcon, decode_card_image, frame_to_texture,
+    CachedCardImage, CachedSourceIcon, decode_card_image_uncropped, frame_to_texture,
 };
 use crate::ui::search::paste_card::{build_checkerboard_canvas, sanitize_for_gtk_label};
 
@@ -387,6 +387,7 @@ fn build_image_detail_body(
 
     if let Some(cached) = cached_image
         && !cached.frames.is_empty()
+        && !cached.top_cropped
     {
         let (preview_overlay, picture) = build_image_preview_surface();
         picture.set_paintable(Some(&cached.frames[0].0));
@@ -421,7 +422,7 @@ fn build_image_detail_body(
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
-            let decoded = decode_card_image(&path, target_w, target_h, true);
+            let decoded = decode_card_image_uncropped(&path, target_w, target_h, true);
             let _ = tx.send(decoded);
         });
         glib::MainContext::default().spawn_local(async move {

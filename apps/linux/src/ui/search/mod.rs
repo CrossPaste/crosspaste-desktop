@@ -77,13 +77,25 @@ use crate::ui::icons;
 use crate::ui::main_window::{MainWindowCallbacks, MainWindowController};
 use crate::ui::media_cache::{MediaCache, MediaRequest, MediaResult, MediaWorker};
 use crate::ui::paste_panel::{PastePanelCallbacks, PastePanelController};
-use crate::ui::search::card_strip::{CardStripCallbacks, HorizontalCardStrip};
+use crate::ui::search::card_strip::{CardBuilderFn, CardStripCallbacks, HorizontalCardStrip};
 use crate::ui::search::paste_card::{
-    CardCallbacks, CardRenderContext, build_paste_card, sanitize_for_gtk_label,
+    CardCallbacks, CardRenderContext, build_paste_card, clear_rich_text_doc_cache,
+    sanitize_for_gtk_label,
 };
 use crate::ui::search::top_bar::{SearchTopBar, TopBarCallbacks};
 use crate::ui::theme_css::build_search_window_css;
 use crate::ui::tray;
+
+/// Returns freed glibc heap pages back to the Linux kernel after tearing down hidden search
+/// window widgets, textures, and transient caches (Linux counterpart of macOS
+/// `malloc_zone_pressure_relief` in PR #269).
+fn reclaim_allocator_memory() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint with no pointer arguments.
+    unsafe {
+        let _ = libc::malloc_trim(0);
+    }
+}
 
 struct LifecycleRestoreTokenStore(Arc<AppLifecycleController<AppHost>>);
 
@@ -1312,7 +1324,7 @@ impl ShellController {
                 shell.top_bar.close_popovers();
                 shell.card_strip.close_context_menu();
                 shell.close_detail_dialog();
-                shell.detach_history();
+                shell.teardown_hidden_search_state();
                 let keep_alive = shell.should_keep_alive_when_search_hides();
                 if keep_alive {
                     shell.window.set_visible(false);
@@ -1796,6 +1808,15 @@ impl ShellController {
         }
     }
 
+    fn teardown_hidden_search_state(&self) {
+        self.media_worker.bump_generation();
+        self.card_strip.clear_cards();
+        self.store.borrow_mut().detach_and_clear();
+        self.media_cache.borrow_mut().clear_transient();
+        clear_rich_text_doc_cache();
+        reclaim_allocator_memory();
+    }
+
     fn close_or_hide_window(&self) {
         self.close_or_hide_window_returning_focus(false);
     }
@@ -1809,7 +1830,7 @@ impl ShellController {
         self.top_bar.close_popovers();
         self.card_strip.close_context_menu();
         self.close_detail_dialog();
-        self.detach_history();
+        self.teardown_hidden_search_state();
         let keep_alive = self.should_keep_alive_when_search_hides();
         if wayland_layer_shell::is_layer_window(&self.window) {
             wayland_layer_shell::set_keyboard_mode(
@@ -2969,6 +2990,9 @@ impl ShellController {
     }
 
     fn handle_media_result(self: &Rc<Self>, media: MediaResult) {
+        if !self.window_visible.get() {
+            return;
+        }
         let palette = self.palette.get();
         match media {
             MediaResult::CardImage { path, decoded } => {
@@ -3086,28 +3110,38 @@ impl ShellController {
         )
     }
 
-    /// Updates active media sets for cache retention across all loaded items, while queuing
-    /// off-thread decodes strictly for cards inside the expanded viewport window `[start, end)`.
+    /// Updates active media sets strictly for cards inside the expanded viewport window
+    /// `[start, end)` so off-screen textures and surfaces are eligible for byte-budgeted LRU
+    /// eviction, while queuing off-thread decodes for newly entering cards.
     fn prefetch_media_for_range(&self, start: usize, end: usize) {
         let items = self.store.borrow().items().to_vec();
         if items.is_empty() {
+            let mut cache = self.media_cache.borrow_mut();
+            cache.set_active_image_paths(HashSet::new());
+            cache.set_active_source_icons(HashSet::new(), HashSet::new());
             return;
         }
         let metrics = self.metrics.get();
         let source_icon_request_px = self.source_icon_request_px(metrics);
         let win_start = start.min(items.len());
         let win_end = end.min(items.len());
+        let (mounted_start, mounted_end) = self.card_strip.mounted_range();
+        let mounted_start = mounted_start.min(items.len());
+        let mounted_end = mounted_end.min(items.len());
 
         let mut active_paths = HashSet::new();
         let mut active_source_icon_keys = HashSet::new();
         let mut active_source_icon_paths = HashSet::new();
 
         let mut cache = self.media_cache.borrow_mut();
-        for (idx, item) in items.iter().enumerate() {
-            let in_window = idx >= win_start && idx < win_end;
+        for (offset, item) in items[win_start..win_end].iter().enumerate() {
+            let idx = win_start + offset;
+            let is_mounted = idx >= mounted_start && idx < mounted_end;
             if let Some(path) = item.thumbnail_path.as_deref() {
-                active_paths.insert(path.to_owned());
-                if in_window && cache.mark_image_in_flight(path) {
+                if is_mounted {
+                    active_paths.insert(path.to_owned());
+                }
+                if cache.mark_image_in_flight(path) {
                     let allow_anim = item.kind == PasteKind::Image;
                     let dst_h = if item.kind == PasteKind::Url {
                         (metrics.card_content_height - 60).max(64)
@@ -3125,8 +3159,7 @@ impl ShellController {
             if let Some(icon_path) = item.source_icon_path.as_deref() {
                 active_source_icon_keys.insert((icon_path.to_owned(), source_icon_request_px));
                 active_source_icon_paths.insert(icon_path.to_owned());
-                if in_window && cache.mark_source_icon_in_flight(icon_path, source_icon_request_px)
-                {
+                if cache.mark_source_icon_in_flight(icon_path, source_icon_request_px) {
                     self.media_worker.request(MediaRequest::SourceIcon {
                         path: icon_path.to_owned(),
                         request_size_px: source_icon_request_px,
@@ -3134,8 +3167,7 @@ impl ShellController {
                 }
             }
             if item.kind == PasteKind::File {
-                if in_window
-                    && let Some(file_path) = item.primary_file_path.as_deref()
+                if let Some(file_path) = item.primary_file_path.as_deref()
                     && cache.mark_file_meta_in_flight(item.id)
                 {
                     self.media_worker.request(MediaRequest::FileMeta {
@@ -3147,8 +3179,10 @@ impl ShellController {
                 if let Some(meta) = cache.get_file_meta(item.id) {
                     if let Some(vthumb) = meta.video_thumb_path.as_deref() {
                         let vthumb_owned = vthumb.to_owned();
-                        active_paths.insert(vthumb_owned.clone());
-                        if in_window && cache.mark_image_in_flight(&vthumb_owned) {
+                        if is_mounted {
+                            active_paths.insert(vthumb_owned.clone());
+                        }
+                        if cache.mark_image_in_flight(&vthumb_owned) {
                             self.media_worker.request(MediaRequest::CardImage {
                                 path: vthumb_owned,
                                 target_w: (metrics.card_size * 2) as u32,
@@ -3156,8 +3190,7 @@ impl ShellController {
                                 allow_animation: false,
                             });
                         }
-                    } else if in_window
-                        && meta.is_single_video
+                    } else if meta.is_single_video
                         && let Some(file_path) = item.primary_file_path.as_deref()
                         && cache.mark_video_thumb_in_flight(item.id)
                     {
@@ -3177,57 +3210,59 @@ impl ShellController {
     // Rendering Horizontal Card Strip
     // ========================================================================
 
-    fn render_history(self: &Rc<Self>) {
-        let items = self.store.borrow().items().to_vec();
-        let selected_ids = self.store.borrow().selected_ids().to_vec();
-        let has_more = self.store.borrow().has_more();
-        let metrics = self.metrics.get();
-        let palette = self.palette.get();
-        let show_top9 = self.ctrl_held.get();
-
-        let can_append =
-            self.render_epoch.get() == self.last_render_epoch.get() && !items.is_empty();
-        let append_from = if can_append {
-            self.card_strip.can_append_prefix(&items)
-        } else {
-            None
-        };
-
-        if append_from.is_none() {
-            self.card_strip.capture_scroll_anchor_if_scrolled();
-        }
-
-        let start_idx = append_from.unwrap_or(0);
-        let slice_items = &items[start_idx..];
-
-        // Batch-format relative times via AppHost (or fallback local formatter) for built cards.
-        let timestamps: Vec<i64> = slice_items.iter().map(|c| c.created_at_ms).collect();
-        let relative_times: Vec<String> = if timestamps.is_empty() {
-            Vec::new()
-        } else if let Some(host) = self.lifecycle.active_host() {
+    fn format_single_relative_time(&self, created_at_ms: i64) -> Option<String> {
+        let timestamps = [created_at_ms];
+        if let Some(host) = self.lifecycle.active_host() {
             host.format_relative_times(&timestamps)
                 .into_iter()
+                .next()
                 .map(|rt| rt.label)
-                .collect()
         } else {
             crosspaste_ui_core::format_relative_times_now(&timestamps)
                 .into_iter()
+                .next()
                 .map(|rt| rt.label)
-                .collect()
-        };
+        }
+    }
 
-        let source_icon_request_px = self.source_icon_request_px(metrics);
-        let (prefetch_start, prefetch_end) = self.card_strip.current_prefetch_range(items.len());
-        self.prefetch_media_for_range(prefetch_start, prefetch_end);
+    fn build_virtual_card_builder(self: &Rc<Self>, card_callbacks: CardCallbacks) -> CardBuilderFn {
+        let shell_weak = Rc::downgrade(self);
+        Rc::new(move |index, card| {
+            let Some(shell) = shell_weak.upgrade() else {
+                let metrics = SearchWindowMetrics::default();
+                let palette = crosspaste_ui_core::theme_palette(false);
+                let ctx = CardRenderContext {
+                    card,
+                    index,
+                    is_selected: false,
+                    show_top9: false,
+                    window_visible: Rc::new(Cell::new(false)),
+                    metrics,
+                    palette,
+                    relative_time_text: None,
+                    sync_progress: None,
+                    cached_image: None,
+                    cached_source_icon: None,
+                    cached_file_meta: None,
+                    cached_video_thumb: None,
+                    callbacks: &card_callbacks,
+                };
+                return build_paste_card(&ctx);
+            };
+            let metrics = shell.metrics.get();
+            let palette = shell.palette.get();
+            let show_top9 = shell.ctrl_held.get();
+            let source_icon_request_px = shell.source_icon_request_px(metrics);
+            let relative_time = shell.format_single_relative_time(card.created_at_ms);
 
-        let card_callbacks = self.build_card_callbacks();
-        let cache_ref = self.media_cache.borrow();
-        let store_ref = self.store.borrow();
-        let progress_ref = store_ref.sync_progress_map();
-        let mut handles = Vec::with_capacity(slice_items.len());
-
-        for (offset, card) in slice_items.iter().enumerate() {
-            let index = start_idx + offset;
+            let (is_selected, sync_progress) = {
+                let store_ref = shell.store.borrow();
+                (
+                    store_ref.selected_ids().contains(&card.id),
+                    store_ref.sync_progress_map().get(&card.id).copied(),
+                )
+            };
+            let cache_ref = shell.media_cache.borrow();
             let cached_image = card
                 .thumbnail_path
                 .as_deref()
@@ -3243,33 +3278,62 @@ impl ShellController {
             let ctx = CardRenderContext {
                 card,
                 index,
-                is_selected: selected_ids.contains(&card.id),
+                is_selected,
                 show_top9,
-                window_visible: self.window_visible.clone(),
+                window_visible: shell.window_visible.clone(),
                 metrics,
                 palette,
-                relative_time_text: relative_times.get(offset).map(String::as_str),
-                sync_progress: progress_ref.get(&card.id).copied(),
+                relative_time_text: relative_time.as_deref(),
+                sync_progress,
                 cached_image,
                 cached_source_icon: cached_source_icon.as_ref(),
                 cached_file_meta,
                 cached_video_thumb,
                 callbacks: &card_callbacks,
             };
-            handles.push(build_paste_card(&ctx));
+            build_paste_card(&ctx)
+        })
+    }
+
+    fn render_history(self: &Rc<Self>) {
+        if !self.window_visible.get() {
+            return;
         }
-        drop(store_ref);
-        drop(cache_ref);
+        let items = self.store.borrow().items().to_vec();
+        let selected_ids = self.store.borrow().selected_ids().to_vec();
+        let has_more = self.store.borrow().has_more();
+        let show_top9 = self.ctrl_held.get();
+
+        let can_append =
+            self.render_epoch.get() == self.last_render_epoch.get() && !items.is_empty();
+        let append_from = if can_append {
+            self.card_strip.can_append_prefix(&items)
+        } else {
+            None
+        };
+
+        if append_from.is_none() {
+            self.card_strip.capture_scroll_anchor_if_scrolled();
+        }
+
+        let (prefetch_start, prefetch_end) = self.card_strip.current_prefetch_range(items.len());
+        self.prefetch_media_for_range(prefetch_start, prefetch_end);
+
+        let card_callbacks = self.build_card_callbacks();
+        let card_builder = self.build_virtual_card_builder(card_callbacks.clone());
 
         self.card_strip
             .set_trailing_loading(has_more && !items.is_empty());
-        if append_from.is_some() {
-            self.card_strip.append_cards(handles, card_callbacks);
+        if let Some(existing_len) = append_from {
+            let extra_items = items[existing_len..].to_vec();
+            self.card_strip
+                .append_virtual_items(extra_items, card_builder, card_callbacks);
             self.card_strip.sync_selection(&selected_ids, None);
             self.card_strip.set_top9_visible(show_top9);
         } else {
             self.last_render_epoch.set(self.render_epoch.get());
-            self.card_strip.set_cards(handles, card_callbacks);
+            self.card_strip
+                .set_virtual_items(items, card_builder, card_callbacks);
         }
         self.refresh_empty_state();
     }
