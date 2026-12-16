@@ -17,6 +17,8 @@ pub const DEFAULT_HISTORY_LIMIT: u32 = 50;
 pub const MAX_HISTORY_LIMIT: u32 = 200;
 /// Maximum number of Unicode scalar values included in [`PasteCardViewModel::preview`].
 pub const MAX_PREVIEW_CHARS: usize = 240;
+/// Maximum number of Unicode scalar values included in card/detail scraped URL titles (`url_title`).
+pub const MAX_URL_TITLE_CHARS: usize = 512;
 /// Maximum byte length for bounded inline HTML/RTF card previews so history snapshots stay light.
 pub const MAX_RICH_PREVIEW_BYTES: usize = 16_384;
 /// Kotlin `DesktopAppSize.MIN_SEARCH_WINDOW_HEIGHT`.
@@ -252,9 +254,7 @@ impl PasteCardViewModel {
                     .as_ref()
                     .and_then(|extra| extra.get(properties::TITLE))
                     .and_then(|value| value.as_str())
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(ToOwned::to_owned);
+                    .and_then(|value| bounded_text(value, MAX_URL_TITLE_CHARS));
                 (title, Some(url.url.clone()))
             }
             _ => (None, None),
@@ -421,9 +421,7 @@ impl PasteDetailViewModel {
                         .as_ref()
                         .and_then(|extra| extra.get(properties::TITLE))
                         .and_then(|value| value.as_str())
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .map(ToOwned::to_owned);
+                        .and_then(|value| bounded_text(value, MAX_URL_TITLE_CHARS));
                 }
             }
             PasteItem::Color(c) => {
@@ -627,18 +625,22 @@ pub struct PasteWriteOutcome {
     pub ready_to_paste: bool,
 }
 
-fn bounded_preview(raw: &str) -> String {
+fn bounded_text(raw: &str, max_chars: usize) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return None;
     }
     let mut chars = trimmed.chars();
-    let preview: String = chars.by_ref().take(MAX_PREVIEW_CHARS).collect();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
-        format!("{preview}…")
+        Some(format!("{truncated}…"))
     } else {
-        preview
+        Some(truncated)
     }
+}
+
+fn bounded_preview(raw: &str) -> String {
+    bounded_text(raw, MAX_PREVIEW_CHARS).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -877,5 +879,62 @@ mod tests {
             Some(r"client\invoice.pdf")
         );
         assert_eq!(card.preview, r"client\invoice.pdf, vendor\invoice.pdf");
+    }
+
+    #[test]
+    fn oversized_url_title_is_bounded_while_user_edit_name_is_preserved() {
+        use crosspaste_core::paste::{ExtraInfo, PasteCollection, create};
+        use serde_json::Value;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = UserDataPathProvider::new(dir.path().to_path_buf());
+
+        let huge_url_title = "标".repeat(MAX_URL_TITLE_CHARS + 5_000);
+        let long_user_name = "名".repeat(MAX_URL_TITLE_CHARS + 200);
+        let mut extra = ExtraInfo::new();
+        extra.insert(properties::TITLE.to_owned(), Value::String(huge_url_title));
+
+        let mut appear_item = PasteItem::Url(create::url(
+            vec!["Unicode String".into()],
+            "https://example.com/archive.tar.gz",
+            Some(extra),
+        ));
+        appear_item.set_user_edit_name(long_user_name.clone());
+        let paste = PasteData {
+            id: 26,
+            app_instance_id: "local".into(),
+            paste_appear_item: Some(appear_item),
+            paste_collection: PasteCollection {
+                paste_items: Vec::new(),
+            },
+            paste_type: PasteType::URL.code,
+            size: 73_139_224,
+            hash: "huge-url-title".into(),
+            create_time: 1_700_000_000_000,
+            paste_state: paste_state::LOADED,
+            remote: false,
+            source: Some("Google Chrome".into()),
+            favorite: false,
+            paste_search_content: None,
+        };
+
+        let card = PasteCardViewModel::from_paste_data(&paste, &paths);
+        let card_url_title = card.url_title.as_deref().expect("bounded url_title");
+        assert_eq!(card_url_title.chars().count(), MAX_URL_TITLE_CHARS + 1);
+        assert!(card_url_title.ends_with('…'));
+        assert_eq!(card.title.as_deref(), Some(long_user_name.as_str()));
+        assert_eq!(
+            card.url_raw.as_deref(),
+            Some("https://example.com/archive.tar.gz")
+        );
+
+        let detail = PasteDetailViewModel::from_paste_data(&paste, Vec::new(), &paths);
+        let detail_url_title = detail
+            .url_title
+            .as_deref()
+            .expect("bounded detail url_title");
+        assert_eq!(detail_url_title.chars().count(), MAX_URL_TITLE_CHARS + 1);
+        assert!(detail_url_title.ends_with('…'));
+        assert_eq!(detail.title.as_deref(), Some(long_user_name.as_str()));
     }
 }

@@ -3638,6 +3638,27 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_bounded_gtk_label_truncates_utf8_and_replaces_nuls() {
+        use crate::ui::search::paste_card::sanitize_bounded_gtk_label;
+
+        let clean = sanitize_bounded_gtk_label("hello", 10);
+        assert!(matches!(clean, Cow::Borrowed("hello")));
+
+        let exact = sanitize_bounded_gtk_label("你好世界", 4);
+        assert!(matches!(exact, Cow::Borrowed("你好世界")));
+
+        let trunc = sanitize_bounded_gtk_label("你好世界!", 4);
+        assert_eq!(trunc.as_ref(), "你好世界…");
+
+        let nul_and_trunc = sanitize_bounded_gtk_label("a\0b\0cdef", 4);
+        assert_eq!(nul_and_trunc.as_ref(), "a\u{FFFD}b\u{FFFD}…");
+        assert!(!nul_and_trunc.contains('\0'));
+
+        let nul_within_limit = sanitize_bounded_gtk_label("a\0b", 10);
+        assert_eq!(nul_within_limit.as_ref(), "a\u{FFFD}b");
+    }
+
+    #[test]
     #[ignore = "requires live GTK4 display (run under Xvfb)"]
     fn xvfb_gtk4_menus_css_and_submenus() {
         use crosspaste_ui_core::theme_palette;

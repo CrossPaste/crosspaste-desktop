@@ -7,7 +7,7 @@
 //!   + always-on-top pin) and scrollable route content
 //! - Overlays: `NotificationHost` toasts, Drag-and-Drop ingestion overlay, and Pairing v3 PIN modal.
 
-mod commands;
+pub(crate) mod commands;
 pub mod devices_pages;
 pub mod secondary_pages;
 pub mod settings_pages;

@@ -36,6 +36,7 @@ use crate::striped_mutex::StripedMutex;
 
 const MAX_CONCURRENT_RENDERS: usize = 4;
 const QUEUE_CAPACITY: usize = 256;
+const MAX_OPEN_GRAPH_TITLE_CHARS: usize = 512;
 
 /// Extracted page title and preview image URL from an HTML/XML document.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -198,6 +199,49 @@ fn find_largest_image(doc: &Html, sel: &Selectors) -> Option<String> {
     best.map(|(_, src)| src)
 }
 
+fn sanitize_open_graph_title(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if pending_space {
+            if count >= MAX_OPEN_GRAPH_TITLE_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count >= MAX_OPEN_GRAPH_TITLE_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+
+    if out.is_empty() {
+        None
+    } else if truncated {
+        out.push('…');
+        Some(out)
+    } else {
+        Some(out)
+    }
+}
+
 /// Parses an HTML document and extracts title and preview image URL in Kotlin `OpenGraphService`'s
 /// exact precedence order.
 pub fn extract_open_graph(html: &str) -> OpenGraphMetadata {
@@ -217,7 +261,7 @@ pub fn extract_open_graph(html: &str) -> OpenGraphMetadata {
     let title = title_candidates
         .into_iter()
         .flatten()
-        .find(|s| !s.trim().is_empty());
+        .find_map(|s| sanitize_open_graph_title(&s));
 
     let large_icon_href = || {
         doc.select(&sel.link_icon)
@@ -1016,5 +1060,32 @@ mod tests {
             .unwrap();
         assert_eq!(by_og_title.len(), 1);
         assert_eq!(by_og_title[0].id, paste.id);
+    }
+
+    #[test]
+    fn extract_open_graph_bounds_and_sanitizes_oversized_titles() {
+        let direct =
+            sanitize_open_graph_title(&format!("  Hello\0\x07\tWorld  {}", "a".repeat(2_000)))
+                .expect("direct sanitized title");
+        assert!(direct.starts_with("Hello World "));
+        assert!(!direct.contains('\0'));
+        assert!(!direct.contains('\x07'));
+        assert_eq!(direct.chars().count(), MAX_OPEN_GRAPH_TITLE_CHARS + 1);
+        assert!(direct.ends_with('…'));
+
+        let huge = format!("  Hello\x07\tWorld  {}", "a".repeat(2_000));
+        let html =
+            format!(r#"<html><head><meta property="og:title" content="{huge}"></head></html>"#);
+        let meta = extract_open_graph(&html);
+        let title = meta.title.expect("sanitized title");
+        assert!(title.starts_with("Hello World "));
+        assert!(!title.contains('\x07'));
+        assert_eq!(title.chars().count(), MAX_OPEN_GRAPH_TITLE_CHARS + 1);
+        assert!(title.ends_with('…'));
+
+        // Control-only metadata should fall through to `<title>`.
+        let raw_ctrl = "<html><head><meta property=\"og:title\" content=\"\x01\x02 \"><title>Clean Fallback</title></head></html>";
+        let meta_fallback = extract_open_graph(raw_ctrl);
+        assert_eq!(meta_fallback.title.as_deref(), Some("Clean Fallback"));
     }
 }

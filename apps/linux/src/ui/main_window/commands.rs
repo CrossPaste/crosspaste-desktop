@@ -3,6 +3,19 @@
 
 use super::*;
 
+/// Writes `text` to `display`'s clipboard with CrossPaste's local-only MIME marker so
+/// CrossPaste's own pasteboard listener ignores the self-write.
+pub(crate) fn copy_text_local_only_to_display(display: &gdk::Display, text: &str) -> bool {
+    let text_bytes = glib::Bytes::from(text.as_bytes());
+    let marker_bytes = glib::Bytes::from_static(CROSSPASTE_LOCAL_ONLY_MARKER);
+    let text_provider = gdk::ContentProvider::for_bytes("text/plain;charset=utf-8", &text_bytes);
+    let plain_provider = gdk::ContentProvider::for_bytes("text/plain", &text_bytes);
+    let marker_provider =
+        gdk::ContentProvider::for_bytes(CROSSPASTE_LOCAL_ONLY_MIME, &marker_bytes);
+    let union = gdk::ContentProvider::new_union(&[text_provider, plain_provider, marker_provider]);
+    display.clipboard().set_content(Some(&union)).is_ok()
+}
+
 impl MainWindowController {
     // ========================================================================
     // Shared Host Commands & Helpers for Sub-pages
@@ -236,16 +249,7 @@ impl MainWindowController {
         let Some(display) = gdk::Display::default() else {
             return false;
         };
-        let text_bytes = glib::Bytes::from(text.as_bytes());
-        let marker_bytes = glib::Bytes::from_static(CROSSPASTE_LOCAL_ONLY_MARKER);
-        let text_provider =
-            gdk::ContentProvider::for_bytes("text/plain;charset=utf-8", &text_bytes);
-        let plain_provider = gdk::ContentProvider::for_bytes("text/plain", &text_bytes);
-        let marker_provider =
-            gdk::ContentProvider::for_bytes(CROSSPASTE_LOCAL_ONLY_MIME, &marker_bytes);
-        let union =
-            gdk::ContentProvider::new_union(&[text_provider, plain_provider, marker_provider]);
-        display.clipboard().set_content(Some(&union)).is_ok()
+        copy_text_local_only_to_display(&display, text)
     }
 
     /// Executes the Kotlin/macOS/Windows-parity Share action for `platform`:

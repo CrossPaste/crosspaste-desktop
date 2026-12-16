@@ -65,7 +65,9 @@ use crate::stores::paste_panel_store::{
     panel_bounds_beside, resized_button_bounds,
 };
 use crate::ui::icons::icon_image;
-use crate::ui::search::paste_card::sanitize_for_gtk_label;
+use crate::ui::search::paste_card::{
+    MAX_GTK_LABEL_DISPLAY_CHARS, sanitize_bounded_gtk_label, sanitize_for_gtk_label,
+};
 use crate::ui::search::top_bar::apply_inline_css;
 
 enum PanelAsyncEvent {
@@ -1503,7 +1505,9 @@ impl PastePanelController {
             // Right single-line ellipsized title.
             let type_name = (self.callbacks.translate)(paste_kind_type_key(card.kind));
             let title = format_paste_panel_row_title(&card, &type_name);
-            let lbl = gtk4::Label::new(Some(sanitize_for_gtk_label(&title).as_ref()));
+            let lbl = gtk4::Label::new(Some(
+                sanitize_bounded_gtk_label(&title, MAX_GTK_LABEL_DISPLAY_CHARS).as_ref(),
+            ));
             lbl.add_css_class("cp-paste-panel-row-label");
             lbl.set_xalign(0.0);
             lbl.set_hexpand(true);

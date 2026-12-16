@@ -1031,8 +1031,7 @@ pub fn url_middle_ellipsis_allocation(
 /// Truncates a URL with a middle ellipsis (`…`) at `ellipsis_position` (default `0.6`) when its
 /// Unicode scalar length exceeds `max_chars`.
 pub fn middle_ellipsis_url(url: &str, max_chars: usize, ellipsis_position: f64) -> String {
-    let chars: Vec<char> = url.chars().collect();
-    if max_chars <= 3 || chars.len() <= max_chars {
+    if max_chars <= 3 || url.chars().nth(max_chars).is_none() {
         return url.to_owned();
     }
     let pos = ellipsis_position.clamp(0.1, 0.9);
@@ -1041,13 +1040,21 @@ pub fn middle_ellipsis_url(url: &str, max_chars: usize, ellipsis_position: f64) 
     let head_len = head_len.clamp(1, available.saturating_sub(1));
     let tail_len = available - head_len;
 
-    let mut out = String::with_capacity(url.len().min(max_chars * 4));
-    for &ch in &chars[..head_len] {
-        out.push(ch);
-    }
+    let head_end = url
+        .char_indices()
+        .nth(head_len)
+        .map_or(url.len(), |(idx, _)| idx);
+    let tail_start = url
+        .char_indices()
+        .rev()
+        .nth(tail_len.saturating_sub(1))
+        .map_or(url.len(), |(idx, _)| idx);
+
+    let mut out = String::with_capacity(head_end + '…'.len_utf8() + (url.len() - tail_start));
+    out.push_str(&url[..head_end]);
     out.push('…');
-    for &ch in &chars[chars.len() - tail_len..] {
-        out.push(ch);
+    if tail_len > 0 {
+        out.push_str(&url[tail_start..]);
     }
     out
 }
