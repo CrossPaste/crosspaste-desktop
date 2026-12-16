@@ -57,9 +57,16 @@ public sealed class HistoryStore : IDisposable
     private List<PasteCardViewModel> _items = new();
     private List<PasteTagViewModel> _tags = new();
     private List<ConnectedDeviceViewModel> _connectedDevices = new();
+    private sealed class RefCountedGate
+    {
+        public SemaphoreSlim Semaphore { get; } = new(1, 1);
+        public int RefCount;
+    }
+
     private Dictionary<long, string> _relativeTimeLabels = new();
     private Dictionary<long, HashSet<long>> _pasteTagsByPasteId = new();
-    private readonly ConcurrentDictionary<long, SemaphoreSlim> _pasteTagToggleGates = new();
+    private readonly object _pasteTagGatesLock = new();
+    private readonly Dictionary<long, RefCountedGate> _pasteTagToggleGates = new();
 
     private HistoryCursor? _nextCursor;
     private bool _hasMore;
@@ -413,6 +420,24 @@ public sealed class HistoryStore : IDisposable
     public void Detach()
     {
         DetachInternal(notify: true);
+    }
+
+    /// <summary>
+    /// Detaches all live subscriptions AND releases loaded history items, relative-time labels,
+    /// selection lists, and cached per-paste tag maps so a hidden Search Window retains near-zero
+    /// model memory (matching macOS PR #272 immediate teardown).
+    /// </summary>
+    public void DetachAndClear()
+    {
+        DetachInternal(notify: false);
+        _items = new List<PasteCardViewModel>();
+        _relativeTimeLabels = new Dictionary<long, string>();
+        _pasteTagsByPasteId = new Dictionary<long, HashSet<long>>();
+        _selectedPasteIds = new List<long>();
+        _primaryScrollTargetPasteId = null;
+        _nextCursor = null;
+        _hasMore = false;
+        _lastError = null;
     }
 
     private void DetachInternal(bool notify)
@@ -1030,8 +1055,18 @@ public sealed class HistoryStore : IDisposable
 
     public async Task<IReadOnlySet<long>?> TogglePasteTagAsync(long pasteId, long tagId)
     {
-        var gate = _pasteTagToggleGates.GetOrAdd(pasteId, static _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync();
+        RefCountedGate entry;
+        lock (_pasteTagGatesLock)
+        {
+            if (!_pasteTagToggleGates.TryGetValue(pasteId, out entry!))
+            {
+                entry = new RefCountedGate();
+                _pasteTagToggleGates[pasteId] = entry;
+            }
+            entry.RefCount++;
+        }
+
+        await entry.Semaphore.WaitAsync();
         try
         {
             var host = _host;
@@ -1054,7 +1089,23 @@ public sealed class HistoryStore : IDisposable
         }
         finally
         {
-            gate.Release();
+            entry.Semaphore.Release();
+            var shouldDispose = false;
+            lock (_pasteTagGatesLock)
+            {
+                entry.RefCount--;
+                if (entry.RefCount == 0
+                    && _pasteTagToggleGates.TryGetValue(pasteId, out var current)
+                    && ReferenceEquals(current, entry))
+                {
+                    _pasteTagToggleGates.Remove(pasteId);
+                    shouldDispose = true;
+                }
+            }
+            if (shouldDispose)
+            {
+                entry.Semaphore.Dispose();
+            }
         }
     }
 

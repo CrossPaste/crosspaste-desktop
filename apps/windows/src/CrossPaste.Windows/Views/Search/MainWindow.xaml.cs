@@ -468,8 +468,34 @@ public sealed partial class MainWindow : Window
         StopSmoothWheelAnimation();
         _wheelScrollTranslator.Reset();
         UpdateCardControlsPanelVisibility(false);
-        _historyStore.ShowTop9Badges = false;
-        _historyStore.Detach();
+        TearDownHiddenCardStrip();
+        _historyStore.DetachAndClear();
+        CardMediaServices.ClearTransientCaches();
+        CardImageCache.ClearTransientCaches();
+        MemoryPressureReleaser.TryReclaimOnHide();
+    }
+
+    /// <summary>
+    /// Unmounts all materialized cards and drains the recycle pool when the Search Window hides so
+    /// offscreen visual subtrees and <c>WriteableBitmap</c> references are eligible for immediate
+    /// garbage collection (Windows counterpart of macOS PR #272 immediate search panel teardown).
+    /// </summary>
+    private void TearDownHiddenCardStrip()
+    {
+        foreach (var card in _cardControlsById.Values)
+        {
+            CardStripPanel.Children.Remove(card);
+            card.DetachFromStrip();
+        }
+        _cardControlsById.Clear();
+
+        while (_recycledCardPool.Count > 0)
+        {
+            var pooled = _recycledCardPool.Pop();
+            pooled.DetachFromStrip();
+        }
+        _recycledCardPool.TrimExcess();
+        _renderedVirtualWindow = default;
     }
 
     private void UpdateCardControlsPanelVisibility(bool isVisible)

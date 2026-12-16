@@ -266,6 +266,7 @@ internal sealed class AnimatedFramePlayer : IDisposable
         _disposed = true;
         _timer.Stop();
         _timer.Tick -= OnTick;
+        _target.Source = null;
     }
 
     private void OnTick(object? sender, object e)

@@ -98,6 +98,31 @@ internal sealed partial class PasteCardControl : UserControl
     private int _bodyLoadGeneration;
     private int _titleEditGeneration;
     private bool _titleCommitInFlight;
+    private CancellationTokenSource? _loadCts;
+
+    private CancellationToken GetOrCreateLoadToken()
+    {
+        _loadCts ??= new CancellationTokenSource();
+        return _loadCts.Token;
+    }
+
+    private void CancelAndDisposeLoadCts()
+    {
+        var cts = _loadCts;
+        _loadCts = null;
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch
+            {
+                // Ignore best-effort cancellation errors during teardown.
+            }
+            cts.Dispose();
+        }
+    }
 
     private double _appliedCardSize = -1;
     private double _appliedTitleHeight = -1;
@@ -566,6 +591,7 @@ internal sealed partial class PasteCardControl : UserControl
         _headerIconLoadGeneration++;
         _bodyLoadGeneration++;
         _titleEditGeneration++;
+        CancelAndDisposeLoadCts();
         if (_isEditingTitle)
         {
             _isEditingTitle = false;
@@ -574,7 +600,14 @@ internal sealed partial class PasteCardControl : UserControl
             _callbacks.OnEditingTitleChanged(null);
         }
         StopAndClearAnimatedMedia();
-        _loadingView?.SetPanelVisibility(false);
+        if (_loadingView is not null)
+        {
+            _loadingView.SetPanelVisibility(false);
+            _cardSurfaceHost.Children.Remove(_loadingView);
+            _loadingView = null;
+        }
+        _bodyHost.Content = null;
+        _headerIconHost.Content = null;
         EndDragState();
         _isHovered = false;
         _extractedHeaderArgb = null;
@@ -1976,9 +2009,16 @@ internal sealed partial class PasteCardControl : UserControl
             ? CardVisualBuilders.BuildImageInfoLabels(externalFolderLabel, chips, contentWidth, FontFamily)
             : null;
 
+        var loadToken = GetOrCreateLoadToken();
         if (meta is { IsAnimated: true })
         {
-            var animBitmap = await CardMediaServices.LoadAnimatedBitmapImageAsync(path, ShouldPlayAnimations, DispatcherQueue);
+            var animatedDecodeWidth = Math.Clamp((int)Math.Ceiling(contentWidth * dpiScale), 64, 1024);
+            var animBitmap = await CardMediaServices.LoadAnimatedBitmapImageAsync(
+                path,
+                ShouldPlayAnimations,
+                DispatcherQueue,
+                decodePixelWidth: animatedDecodeWidth,
+                cancellationToken: loadToken);
             if (generation != _bodyLoadGeneration || _card.Id != card.Id)
             {
                 animBitmap?.Stop();
@@ -2014,7 +2054,12 @@ internal sealed partial class PasteCardControl : UserControl
                 effHeight,
                 contentWidth * dpiScale,
                 contentHeight * dpiScale);
-            var seq = await CardMediaServices.LoadAnimatedFramesAsync(card.Id, path, animDecodeMaxPx, DispatcherQueue);
+            var seq = await CardMediaServices.LoadAnimatedFramesAsync(
+                card.Id,
+                path,
+                animDecodeMaxPx,
+                DispatcherQueue,
+                cancellationToken: loadToken);
             if (generation != _bodyLoadGeneration || _card.Id != card.Id)
             {
                 return;
@@ -2044,7 +2089,12 @@ internal sealed partial class PasteCardControl : UserControl
             effHeight,
             contentWidth * dpiScale,
             contentHeight * dpiScale);
-        var entry = await CardMediaServices.LoadSmartImageAsync(card.Id, path, decodeMaxPx, DispatcherQueue);
+        var entry = await CardMediaServices.LoadSmartImageAsync(
+            card.Id,
+            path,
+            decodeMaxPx,
+            DispatcherQueue,
+            cancellationToken: loadToken);
         if (generation != _bodyLoadGeneration || _card.Id != card.Id)
         {
             return;

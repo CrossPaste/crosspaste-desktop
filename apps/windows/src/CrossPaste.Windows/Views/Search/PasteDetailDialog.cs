@@ -57,7 +57,7 @@ internal static class PasteDetailDialog
         AnimatedFramePlayer? activeFramePlayer = null;
         var linkedTagIds = new HashSet<long>(detail.TagIds);
         var pendingTagIds = new HashSet<long>();
-        var tagToggleGate = new SemaphoreSlim(1, 1);
+        var tagToggleChain = Task.CompletedTask;
 
         var dpiScale = xamlRoot.RasterizationScale is double scale and > 0 ? scale : 2.0;
         var layout = PasteDetailLayoutMetrics.Compute(xamlRoot.Size.Width, xamlRoot.Size.Height);
@@ -334,7 +334,11 @@ internal static class PasteDetailDialog
                 break;
 
             default:
-                var bodyText = detail.FullText ?? detail.Html ?? detail.Rtf ?? string.Empty;
+                const int maxDetailPreviewChars = 200_000;
+                var rawBodyText = detail.FullText ?? detail.Html ?? detail.Rtf ?? string.Empty;
+                var bodyText = rawBodyText.Length > maxDetailPreviewChars
+                    ? string.Concat(rawBodyText.AsSpan(0, maxDetailPreviewChars), "\u2026")
+                    : rawBodyText;
                 if (string.IsNullOrEmpty(bodyText))
                 {
                     var emptyBlock = new TextBlock
@@ -454,9 +458,12 @@ internal static class PasteDetailDialog
                         return;
                     }
                     pillButton.IsEnabled = false;
-                    await tagToggleGate.WaitAsync();
+                    var previousToggle = tagToggleChain;
+                    var currentToggleTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    tagToggleChain = currentToggleTcs.Task;
                     try
                     {
+                        await previousToggle;
                         var updated = await onToggleTagAsync(detail.Id, capturedTag.Id);
                         if (isClosed)
                         {
@@ -473,7 +480,7 @@ internal static class PasteDetailDialog
                     }
                     finally
                     {
-                        tagToggleGate.Release();
+                        currentToggleTcs.TrySetResult();
                         pendingTagIds.Remove(capturedTag.Id);
                         if (!isClosed)
                         {
@@ -809,7 +816,12 @@ internal static class PasteDetailDialog
 
             if (meta is { IsAnimated: true })
             {
-                var animBitmap = await CardMediaServices.LoadAnimatedBitmapImageAsync(imagePath, autoPlay: true, dispatcherQueue);
+                var animDecodeWidth = Math.Clamp((int)Math.Ceiling(previewMaxWidth * dpiScale), 128, 1024);
+                var animBitmap = await CardMediaServices.LoadAnimatedBitmapImageAsync(
+                    imagePath,
+                    autoPlay: true,
+                    dispatcherQueue,
+                    decodePixelWidth: animDecodeWidth);
                 if (isClosed())
                 {
                     animBitmap?.Stop();
