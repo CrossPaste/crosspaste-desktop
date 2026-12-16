@@ -21,6 +21,7 @@ import com.crosspaste.net.filter
 import com.crosspaste.net.ws.WS_MAX_FRAME_SIZE
 import com.crosspaste.net.ws.WS_MAX_PAYLOAD_SIZE
 import com.crosspaste.net.ws.WsEnvelope
+import com.crosspaste.net.ws.WsMessageHandler
 import com.crosspaste.net.ws.WsMessageType
 import com.crosspaste.net.ws.WsPayloadSendResult
 import com.crosspaste.net.ws.WsSessionManager
@@ -38,12 +39,14 @@ import com.crosspaste.utils.getJsonUtils
 import com.crosspaste.utils.ioDispatcher
 import com.crosspaste.utils.namedScope
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.ktor.util.collections.ConcurrentMap
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.collections.filter
+import kotlin.coroutines.cancellation.CancellationException
 
 class SyncPasteTaskExecutor(
     private val appControl: AppControl,
@@ -65,6 +68,12 @@ class SyncPasteTaskExecutor(
     private val jsonUtils = getJsonUtils()
 
     private val ioScope = namedScope(ioDispatcher, "SyncPasteTaskExecutor")
+
+    // Remembers the last HTTP endpoint that failed over to an active WebSocket reverse channel,
+    // so subsequent pastes to the same unreachable endpoint (e.g. a packet-dropping asymmetric
+    // firewall) reuse the live WebSocket immediately instead of blocking for the HTTP timeout on
+    // every copy. Automatically bypassed whenever the peer's host/port changes or WS drops.
+    private val reverseChannelEndpoints: MutableMap<String, HostAndPort> = ConcurrentMap()
 
     override val taskType: Int = TaskType.SYNC_PASTE_TASK
 
@@ -242,7 +251,8 @@ class SyncPasteTaskExecutor(
                 }
 
                 Pair(handlerKey, result)
-            }.getOrElse {
+            }.getOrElse { error ->
+                if (error is CancellationException) throw error
                 createExceptionResult(handlerKey)
             }
         }
@@ -307,7 +317,7 @@ class SyncPasteTaskExecutor(
 
         // 1. Extension targets always use WebSocket
         if (syncRuntimeInfo.platform.isExtension()) {
-            return trySendViaWebSocket(targetAppInstanceId, pasteData, isExtensionTarget = true)
+            return trySendViaWebSocket(targetAppInstanceId, pasteData, isExtensionTarget = true)?.result
                 ?: createFailureResult(
                     StandardErrorCode.SYNC_PASTE_ERROR,
                     "WebSocket send failed for extension $handlerKey",
@@ -317,23 +327,99 @@ class SyncPasteTaskExecutor(
         // 2. Regular devices prefer HTTP (supports concurrent chunk transfer for large files)
         val hostAddress = handler.getConnectHostAddress()
         if (hostAddress != null) {
-            val hostAndPort = HostAndPort(hostAddress, port)
-            return pasteClientApi.sendPaste(
-                pasteData,
-                targetAppInstanceId,
-                seenAppInstanceIds,
-            ) {
-                buildUrl(hostAndPort)
-            }
+            return sendToHostWithWebSocketFallback(
+                handlerKey = handlerKey,
+                targetAppInstanceId = targetAppInstanceId,
+                hostAndPort = HostAndPort(hostAddress, port),
+                pasteData = pasteData,
+                seenAppInstanceIds = seenAppInstanceIds,
+            )
         }
 
         // 3. No host address — fall back to WebSocket
-        return trySendViaWebSocket(targetAppInstanceId, pasteData, isExtensionTarget = false, seenAppInstanceIds)
+        return trySendViaWebSocket(
+            targetAppInstanceId,
+            pasteData,
+            isExtensionTarget = false,
+            seenAppInstanceIds,
+        )?.result
             ?: createFailureResult(
                 StandardErrorCode.CANT_GET_SYNC_ADDRESS,
                 "Failed to get connect host address by $handlerKey and WebSocket unavailable",
             )
     }
+
+    private suspend fun sendToHostWithWebSocketFallback(
+        handlerKey: String,
+        targetAppInstanceId: String,
+        hostAndPort: HostAndPort,
+        pasteData: PasteData,
+        seenAppInstanceIds: Set<String>,
+    ): ClientApiResult {
+        if (reverseChannelEndpoints[targetAppInstanceId] == hostAndPort &&
+            wsSessionManager.isAuthenticatedConnected(targetAppInstanceId)
+        ) {
+            val wsOutcome =
+                trySendViaWebSocket(targetAppInstanceId, pasteData, isExtensionTarget = false, seenAppInstanceIds)
+            if (wsOutcome != null && !wsOutcome.tryHttpFallback) {
+                return wsOutcome.result
+            }
+            reverseChannelEndpoints.remove(targetAppInstanceId)
+        }
+
+        val httpResult =
+            try {
+                pasteClientApi.sendPaste(
+                    pasteData,
+                    targetAppInstanceId,
+                    seenAppInstanceIds,
+                ) {
+                    buildUrl(hostAndPort)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.info(e) { "HTTP send to $handlerKey failed with exception, checking WebSocket fallback" }
+                createFailureResult(
+                    StandardErrorCode.SYNC_PASTE_ERROR,
+                    "Failed to sync paste to $handlerKey: ${e.message}",
+                )
+            }
+        if (httpResult is SuccessResult) {
+            reverseChannelEndpoints.remove(targetAppInstanceId)
+            return httpResult
+        }
+        if (!shouldFallbackToWebSocket(httpResult) ||
+            !wsSessionManager.isAuthenticatedConnected(targetAppInstanceId)
+        ) {
+            return httpResult
+        }
+        // HTTP path unreachable (asymmetric firewall / stale address): reuse the reverse
+        // channel the peer opened to us instead of failing the sync.
+        logger.info { "HTTP send to $handlerKey failed, falling back to WebSocket reverse channel" }
+        val wsOutcome =
+            trySendViaWebSocket(targetAppInstanceId, pasteData, isExtensionTarget = false, seenAppInstanceIds)
+        if (wsOutcome?.result is SuccessResult) {
+            reverseChannelEndpoints[targetAppInstanceId] = hostAndPort
+        }
+        return wsOutcome?.result ?: httpResult
+    }
+
+    private data class WsSendOutcome(
+        val result: ClientApiResult,
+        val tryHttpFallback: Boolean = false,
+    )
+
+    private fun shouldFallbackToWebSocket(httpResult: ClientApiResult): Boolean {
+        if (httpResult !is FailureResult) return true
+        return !httpResult.exception.match(StandardErrorCode.SYNC_NOT_ALLOW_RECEIVE_BY_APP) &&
+            !httpResult.exception.match(StandardErrorCode.SYNC_NOT_ALLOW_SEND_BY_APP) &&
+            !httpResult.exception.match(StandardErrorCode.SYNC_PASTE_REJECTED_BY_PEER)
+    }
+
+    private fun isTemporaryWsIngestionFailure(detail: String): Boolean =
+        detail.equals(WsMessageHandler.PASTE_INGESTION_FAILED_ERROR, ignoreCase = true) ||
+            detail.equals(WsMessageHandler.NO_SYNC_HANDLER_ERROR, ignoreCase = true)
 
     private suspend fun trySendViaWebSocket(
         targetAppInstanceId: String,
@@ -341,7 +427,7 @@ class SyncPasteTaskExecutor(
         isExtensionTarget: Boolean,
         // Extensions never relay, so they are not sent one
         seenAppInstanceIds: Set<String> = emptySet(),
-    ): ClientApiResult? =
+    ): WsSendOutcome? =
         runCatching {
             val jsonBytes = getJsonUtils().JSON.encodeToString(pasteData).encodeToByteArray()
             val encrypt = configManager.getCurrentConfig().enableEncryptSync
@@ -373,24 +459,40 @@ class SyncPasteTaskExecutor(
                         envelope = envelope,
                         singleFramePayloadLimit = singleFramePayloadLimit,
                         chunkedPayloadLimit = wsChunkedPayloadLimit,
+                        requireAuthenticated = !isExtensionTarget,
                     )
             ) {
-                WsPayloadSendResult.Sent -> SuccessResult()
+                WsPayloadSendResult.Sent -> WsSendOutcome(SuccessResult())
                 WsPayloadSendResult.Failed -> null // WebSocket send failed, fall back to HTTP
                 is WsPayloadSendResult.Rejected ->
-                    createFailureResult(
-                        StandardErrorCode.SYNC_PASTE_REJECTED_BY_PEER,
-                        "Paste rejected by $targetAppInstanceId: ${sendResult.detail}",
-                    )
+                    if (isTemporaryWsIngestionFailure(sendResult.detail)) {
+                        WsSendOutcome(
+                            createFailureResult(
+                                StandardErrorCode.SYNC_PASTE_ERROR,
+                                "Temporary paste ingestion failure on $targetAppInstanceId: ${sendResult.detail}",
+                            ),
+                        )
+                    } else {
+                        WsSendOutcome(
+                            createFailureResult(
+                                StandardErrorCode.SYNC_PASTE_REJECTED_BY_PEER,
+                                "Paste rejected by $targetAppInstanceId: ${sendResult.detail}",
+                            ),
+                        )
+                    }
                 is WsPayloadSendResult.PayloadTooLarge -> {
                     logger.warn {
                         "WS paste push to $targetAppInstanceId rejected: " +
                             "payload ${sendResult.payloadSize} bytes exceeds limit ${sendResult.payloadLimit}"
                     }
-                    createFailureResult(
-                        StandardErrorCode.SYNC_PASTE_ERROR,
-                        "Paste payload ${sendResult.payloadSize} bytes exceeds " +
-                            "WebSocket limit for $targetAppInstanceId",
+                    WsSendOutcome(
+                        result =
+                            createFailureResult(
+                                StandardErrorCode.SYNC_PASTE_ERROR,
+                                "Paste payload ${sendResult.payloadSize} bytes exceeds " +
+                                    "WebSocket limit for $targetAppInstanceId",
+                            ),
+                        tryHttpFallback = true,
                     )
                 }
             }

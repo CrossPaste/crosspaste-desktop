@@ -49,7 +49,7 @@ object WsCapability {
 }
 
 class WsAuthenticationContext(
-    private val sessionId: String,
+    internal val sessionId: String,
     private val localAppInstanceId: String,
     private val remoteAppInstanceId: String,
     private val processor: SecureMessageProcessor,

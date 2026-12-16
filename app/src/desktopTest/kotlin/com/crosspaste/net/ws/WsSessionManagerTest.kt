@@ -936,4 +936,115 @@ class WsSessionManagerTest {
             assertTrue(mgr.isConnected("B"))
             assertEquals(listOf("A", "B"), opened)
         }
+
+    @Test
+    fun registerSession_simultaneousOppositeDirectionCollision_retainsSameSessionDeterministically() =
+        runTest {
+            var now = 1_000L
+            val mgrA = WsSessionManager(nowMillis = { now })
+            val mgrB = WsSessionManager(nowMillis = { now })
+
+            fun directedSession(
+                direction: WsSessionDirection,
+                sessionId: String,
+            ): Pair<WsSession, WebSocketSession> {
+                val inner: WebSocketSession =
+                    mockk(relaxed = true) {
+                        every { coroutineContext } returns Job()
+                    }
+                return WsSession(inner, "peer", direction = direction, sessionId = sessionId) to inner
+            }
+
+            // Connection 1 (sessionId = "sid-z") vs Connection 2 (sessionId = "sid-a").
+            // Peer A registers sid-z first then sid-a; Peer B registers sid-a first then sid-z.
+            // Both peers must converge on sid-z and close sid-a.
+            val (aConn1, aInner1) = directedSession(WsSessionDirection.OUTBOUND, "sid-z")
+            val (aConn2, aInner2) = directedSession(WsSessionDirection.INBOUND, "sid-a")
+            assertTrue(mgrA.registerSession("B", aConn1))
+            assertFalse(mgrA.registerSession("B", aConn2))
+            assertEquals(aConn1, mgrA.getSession("B"))
+            coVerify(exactly = 0) { aInner1.send(any<Frame.Close>()) }
+            coVerify(exactly = 1) { aInner2.send(any<Frame.Close>()) }
+
+            val (bConn2, bInner2) = directedSession(WsSessionDirection.OUTBOUND, "sid-a")
+            val (bConn1, bInner1) = directedSession(WsSessionDirection.INBOUND, "sid-z")
+            assertTrue(mgrB.registerSession("A", bConn2))
+            assertTrue(mgrB.registerSession("A", bConn1))
+            assertEquals(bConn1, mgrB.getSession("A"))
+            coVerify(exactly = 1) { bInner2.send(any<Frame.Close>()) }
+            coVerify(exactly = 0) { bInner1.send(any<Frame.Close>()) }
+
+            // Same-direction reconnect within the collision window still replaces unconditionally.
+            val (aReconnect, aReconnectInner) = directedSession(WsSessionDirection.OUTBOUND, "sid-0")
+            assertTrue(mgrA.registerSession("B", aReconnect))
+            assertEquals(aReconnect, mgrA.getSession("B"))
+            coVerify(exactly = 1) { aInner1.send(any<Frame.Close>()) }
+            coVerify(exactly = 0) { aReconnectInner.send(any<Frame.Close>()) }
+
+            // After the collision window expires, an opposite-direction reconnect replaces a stale session.
+            now += WsSessionManager.SIMULTANEOUS_HANDSHAKE_WINDOW_MS + 1L
+            val (aFreshInbound, _) = directedSession(WsSessionDirection.INBOUND, "sid-00")
+            assertTrue(mgrA.registerSession("B", aFreshInbound))
+            assertEquals(aFreshInbound, mgrA.getSession("B"))
+            coVerify(exactly = 1) { aReconnectInner.send(any<Frame.Close>()) }
+        }
+
+    @Test
+    fun authenticatedChecks_rejectUnauthenticatedLoopbackSessionsForNativePeers() =
+        runTest {
+            val mgr = WsSessionManager()
+            val unauthInner: WebSocketSession =
+                mockk(relaxed = true) {
+                    every { coroutineContext } returns Job()
+                }
+            val unauthSession = WsSession(unauthInner, "peer", isAuthenticated = false)
+            assertTrue(mgr.registerSession("A", unauthSession))
+            assertTrue(mgr.isConnected("A"))
+            assertFalse(mgr.isAuthenticatedConnected("A"))
+            assertFalse(mgr.isAuthenticatedSessionAlive("A"))
+
+            val envelope = WsEnvelope(type = WsMessageType.PASTE_PUSH, payload = byteArrayOf(1, 2, 3))
+            // Native send (requireAuthenticated = true) must refuse unauthenticated sessions.
+            assertEquals(
+                WsPayloadSendResult.Failed,
+                mgr.sendPastePush(
+                    appInstanceId = "A",
+                    envelope = envelope,
+                    singleFramePayloadLimit = WS_MAX_FRAME_SIZE,
+                    chunkedPayloadLimit = WS_MAX_PAYLOAD_SIZE,
+                    requireAuthenticated = true,
+                ),
+            )
+            // Legacy extension send (requireAuthenticated = false) remains supported.
+            assertEquals(
+                WsPayloadSendResult.Sent,
+                mgr.sendPastePush(
+                    appInstanceId = "A",
+                    envelope = envelope,
+                    singleFramePayloadLimit = WS_MAX_FRAME_SIZE,
+                    chunkedPayloadLimit = WS_MAX_PAYLOAD_SIZE,
+                    requireAuthenticated = false,
+                ),
+            )
+
+            // Once replaced by an authenticated session, native checks and sends succeed.
+            val authInner: WebSocketSession =
+                mockk(relaxed = true) {
+                    every { coroutineContext } returns Job()
+                }
+            val authSession = WsSession(authInner, "peer", isAuthenticated = true)
+            assertTrue(mgr.registerSession("A", authSession))
+            assertTrue(mgr.isAuthenticatedConnected("A"))
+            assertTrue(mgr.isAuthenticatedSessionAlive("A"))
+            assertEquals(
+                WsPayloadSendResult.Sent,
+                mgr.sendPastePush(
+                    appInstanceId = "A",
+                    envelope = envelope,
+                    singleFramePayloadLimit = WS_MAX_FRAME_SIZE,
+                    chunkedPayloadLimit = WS_MAX_PAYLOAD_SIZE,
+                    requireAuthenticated = true,
+                ),
+            )
+        }
 }

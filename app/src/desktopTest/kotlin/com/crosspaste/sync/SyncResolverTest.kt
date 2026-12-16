@@ -45,7 +45,11 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.Test
@@ -95,26 +99,52 @@ class SyncResolverTest {
         fun createResolver(
             syncInfoFactoryOverride: SyncInfoFactory = syncInfoFactory,
             pairingReceiptCacheOverride: PairingReceiptCache? = null,
+            wsFallbackScope: CoroutineScope? = null,
+            wsFallbackGraceMs: Long = SyncResolver.WS_FALLBACK_GRACE_MS,
         ): SyncResolver =
-            SyncResolver(
-                appInfo = appInfo,
-                localPlatform = localPlatform,
-                lazyPasteBonjourService = lazy { pasteBonjourService },
-                networkInterfaceService = networkInterfaceService,
-                pendingExchangeLedger = pendingExchangeLedger,
-                ratingPromptManager = ratingPromptManager,
-                secureKeyPairSerializer = secureKeyPairSerializer,
-                secureStore = secureStore,
-                syncClientApi = syncClientApi,
-                syncDeviceManager = syncDeviceManager,
-                syncInfoFactory = syncInfoFactoryOverride,
-                syncRuntimeInfoDao = syncRuntimeInfoDao,
-                telnetHelper = telnetHelper,
-                tokenCache = tokenCache,
-                wsClientConnector = wsClientConnector,
-                wsSessionManager = wsSessionManager,
-                pairingReceiptCache = pairingReceiptCacheOverride,
-            )
+            if (wsFallbackScope != null) {
+                SyncResolver(
+                    appInfo = appInfo,
+                    localPlatform = localPlatform,
+                    lazyPasteBonjourService = lazy { pasteBonjourService },
+                    networkInterfaceService = networkInterfaceService,
+                    pendingExchangeLedger = pendingExchangeLedger,
+                    ratingPromptManager = ratingPromptManager,
+                    secureKeyPairSerializer = secureKeyPairSerializer,
+                    secureStore = secureStore,
+                    syncClientApi = syncClientApi,
+                    syncDeviceManager = syncDeviceManager,
+                    syncInfoFactory = syncInfoFactoryOverride,
+                    syncRuntimeInfoDao = syncRuntimeInfoDao,
+                    telnetHelper = telnetHelper,
+                    tokenCache = tokenCache,
+                    wsClientConnector = wsClientConnector,
+                    wsSessionManager = wsSessionManager,
+                    pairingReceiptCache = pairingReceiptCacheOverride,
+                    wsFallbackScope = wsFallbackScope,
+                    wsFallbackGraceMs = wsFallbackGraceMs,
+                )
+            } else {
+                SyncResolver(
+                    appInfo = appInfo,
+                    localPlatform = localPlatform,
+                    lazyPasteBonjourService = lazy { pasteBonjourService },
+                    networkInterfaceService = networkInterfaceService,
+                    pendingExchangeLedger = pendingExchangeLedger,
+                    ratingPromptManager = ratingPromptManager,
+                    secureKeyPairSerializer = secureKeyPairSerializer,
+                    secureStore = secureStore,
+                    syncClientApi = syncClientApi,
+                    syncDeviceManager = syncDeviceManager,
+                    syncInfoFactory = syncInfoFactoryOverride,
+                    syncRuntimeInfoDao = syncRuntimeInfoDao,
+                    telnetHelper = telnetHelper,
+                    tokenCache = tokenCache,
+                    wsClientConnector = wsClientConnector,
+                    wsSessionManager = wsSessionManager,
+                    pairingReceiptCache = pairingReceiptCacheOverride,
+                )
+            }
     }
 
     private class FakeTokenCache : TokenCacheApi {
@@ -433,6 +463,92 @@ class SyncResolverTest {
             assertTrue(capturedInfos.any { it.connectState == SyncState.CONNECTED })
         }
 
+    @Test
+    fun resolve_disconnected_outboundUnreachableWithInboundWebSocket_fallsBackToConnected() =
+        runTest {
+            // Asymmetric firewall: outbound discovery fails, but the peer opened an
+            // authenticated WebSocket to us. Fall back to marking the device CONNECTED
+            // via that live reverse channel instead of leaving it DISCONNECTED.
+            val deps = TestDeps()
+            val resolver = deps.createResolver(wsFallbackScope = backgroundScope)
+            val syncRuntimeInfo =
+                createSyncRuntimeInfo(
+                    connectState = SyncState.DISCONNECTED,
+                    hostInfoList = listOf(HostInfo(24, "192.168.1.100")),
+                )
+
+            deps.stubDbRead(syncRuntimeInfo)
+            coEvery { deps.telnetHelper.telnet(any(), any(), any()) } returns null
+            coEvery { deps.telnetHelper.switchHost(any(), any(), any(), any()) } returns null
+            coEvery { deps.wsSessionManager.isAuthenticatedSessionAlive(any()) } returns true
+
+            val capturedInfos = mutableListOf<SyncRuntimeInfo>()
+            coEvery { deps.syncRuntimeInfoDao.updateConnectInfo(capture(capturedInfos)) } returns "test-app-1"
+
+            resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+
+            assertTrue(capturedInfos.any { it.connectState == SyncState.CONNECTED })
+        }
+
+    @Test
+    fun resolve_disconnected_unauthenticatedLoopbackWebSocket_staysDisconnected() =
+        runTest {
+            val deps = TestDeps()
+            val resolver = deps.createResolver(wsFallbackScope = backgroundScope)
+            val syncRuntimeInfo =
+                createSyncRuntimeInfo(
+                    connectState = SyncState.DISCONNECTED,
+                    hostInfoList = listOf(HostInfo(24, "192.168.1.100")),
+                )
+
+            deps.stubDbRead(syncRuntimeInfo)
+            coEvery { deps.telnetHelper.telnet(any(), any(), any()) } returns null
+            coEvery { deps.telnetHelper.switchHost(any(), any(), any(), any()) } returns null
+            every { deps.wsSessionManager.isConnected(any()) } returns true
+            coEvery { deps.wsSessionManager.isAuthenticatedSessionAlive(any()) } returns false
+
+            val capturedInfos = mutableListOf<SyncRuntimeInfo>()
+            coEvery { deps.syncRuntimeInfoDao.updateConnectInfo(capture(capturedInfos)) } returns "test-app-1"
+
+            resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+
+            assertTrue(capturedInfos.none { it.connectState == SyncState.CONNECTED })
+        }
+
+    @Test
+    fun resolve_disconnected_symmetricPeerWithInboundWebSocket_stillDiscoversConnectHostAddress() =
+        runTest {
+            // Cross-subnet / VPN peer (connectHostAddress is null, observed IP in hostInfoList):
+            // even if the peer's inbound WebSocket arrived first, outbound discovery must still
+            // run so connectHostAddress is populated for HTTP file pulls and catch-up sync.
+            val deps = TestDeps()
+            val resolver = deps.createResolver(wsFallbackScope = backgroundScope)
+            val syncRuntimeInfo =
+                createSyncRuntimeInfo(
+                    connectState = SyncState.DISCONNECTED,
+                    connectHostAddress = null,
+                    hostInfoList = listOf(HostInfo(32, "100.64.0.12")),
+                )
+
+            deps.stubDbRead(syncRuntimeInfo)
+            every { deps.wsSessionManager.isConnected(any()) } returns true
+            every { deps.wsSessionManager.supportsHeartbeatAck(any()) } returns false
+            coEvery { deps.telnetHelper.telnet("100.64.0.12", any(), any()) } returns
+                TelnetResult(VersionRelation.EQUAL_TO, syncRuntimeInfo.appInstanceId)
+            coEvery { deps.secureStore.existCryptPublicKey(syncRuntimeInfo.appInstanceId) } returns true
+            coEvery { deps.syncClientApi.heartbeat(any(), any(), any()) } returns
+                SuccessResult(VersionRelation.EQUAL_TO)
+
+            val capturedInfos = mutableListOf<SyncRuntimeInfo>()
+            coEvery { deps.syncRuntimeInfoDao.updateConnectInfo(capture(capturedInfos)) } returns "test-app-1"
+
+            resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+
+            val connectedWrite = capturedInfos.lastOrNull { it.connectState == SyncState.CONNECTED }
+            assertNotNull(connectedWrite)
+            assertEquals("100.64.0.12", connectedWrite.connectHostAddress)
+        }
+
     // ========== A2. Phase E: recency-first probing + active switch ==========
 
     @Test
@@ -608,12 +724,13 @@ class SyncResolverTest {
             coVerify(exactly = 0) { deps.syncRuntimeInfoDao.updateConnectInfo(any()) }
         }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun verifyConnection_wsAbsent_nonInitiatorDoesNotAttemptWebSocketUpgrade() =
         runTest {
             val deps = TestDeps()
             every { deps.localPlatform.isDesktop() } returns true
-            val resolver = deps.createResolver()
+            val resolver = deps.createResolver(wsFallbackScope = backgroundScope)
             val syncRuntimeInfo =
                 createConnectedSyncRuntimeInfo(
                     appInstanceId = "mobile-peer",
@@ -634,6 +751,78 @@ class SyncResolverTest {
                 SuccessResult(VersionRelation.EQUAL_TO)
 
             resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+            runCurrent()
+
+            coVerify(exactly = 0) { deps.wsClientConnector.connectAsync(any(), any(), any()) }
+        }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun verifyConnection_wsAbsent_nonInitiatorDialsLatestEndpointAfterGracePeriod() =
+        runTest {
+            val deps = TestDeps()
+            every { deps.localPlatform.isDesktop() } returns true
+            val resolver = deps.createResolver(wsFallbackScope = backgroundScope, wsFallbackGraceMs = 5_000L)
+            val oldInfo =
+                createConnectedSyncRuntimeInfo(
+                    appInstanceId = "mobile-peer",
+                    hostAddress = "192.168.1.109",
+                ).copy(
+                    port = 8080,
+                    platform = Platform(Platform.IPHONE, "arm64", 64, "18.0"),
+                )
+            val newInfo = oldInfo.copy(connectHostAddress = "192.168.1.200", port = 9090)
+
+            every { deps.wsSessionManager.isConnected("mobile-peer") } returns false
+            coEvery { deps.syncClientApi.heartbeat(any(), any(), any()) } returns
+                SuccessResult(VersionRelation.EQUAL_TO)
+
+            deps.stubDbRead(oldInfo)
+            resolver.emitEvent(SyncEvent.Resolve(oldInfo, createTestCallback()))
+            advanceTimeBy(2_000L)
+            runCurrent()
+            coVerify(exactly = 0) { deps.wsClientConnector.connectAsync(any(), any(), any()) }
+
+            // Endpoint changes within the grace period: must replace the pending timer and dial the new endpoint.
+            deps.stubDbRead(newInfo)
+            resolver.emitEvent(SyncEvent.Resolve(newInfo, createTestCallback()))
+            advanceTimeBy(4_000L)
+            runCurrent()
+            coVerify(exactly = 0) { deps.wsClientConnector.connectAsync("192.168.1.109", 8080, "mobile-peer") }
+
+            advanceTimeBy(1_000L)
+            runCurrent()
+            coVerify(exactly = 1) { deps.wsClientConnector.connectAsync("192.168.1.200", 9090, "mobile-peer") }
+            coVerify(exactly = 0) { deps.wsClientConnector.connectAsync("192.168.1.109", 8080, "mobile-peer") }
+        }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun verifyConnection_wsAbsent_nonInitiatorCancelsFallbackOnRemoveDevice() =
+        runTest {
+            val deps = TestDeps()
+            every { deps.localPlatform.isDesktop() } returns true
+            val resolver = deps.createResolver(wsFallbackScope = backgroundScope, wsFallbackGraceMs = 5_000L)
+            val syncRuntimeInfo =
+                createConnectedSyncRuntimeInfo(
+                    appInstanceId = "mobile-peer",
+                    hostAddress = "192.168.1.109",
+                ).copy(
+                    platform = Platform(Platform.IPHONE, "arm64", 64, "18.0"),
+                )
+
+            deps.stubDbRead(syncRuntimeInfo)
+            every { deps.wsSessionManager.isConnected("mobile-peer") } returns false
+            coEvery { deps.syncClientApi.heartbeat(any(), any(), any()) } returns
+                SuccessResult(VersionRelation.EQUAL_TO)
+
+            resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+            advanceTimeBy(1_000L)
+            runCurrent()
+
+            resolver.emitEvent(SyncEvent.RemoveDevice(syncRuntimeInfo))
+            advanceTimeBy(5_000L)
+            runCurrent()
 
             coVerify(exactly = 0) { deps.wsClientConnector.connectAsync(any(), any(), any()) }
         }

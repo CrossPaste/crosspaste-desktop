@@ -9,6 +9,11 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.cancellation.CancellationException
 
+enum class WsSessionDirection {
+    INBOUND,
+    OUTBOUND,
+}
+
 sealed interface WsPayloadSendResult {
 
     data object Sent : WsPayloadSendResult
@@ -47,10 +52,14 @@ class WsSession(
     private val authenticationContext: WsAuthenticationContext? = null,
     val peerSupportsChunkedPayload: Boolean = false,
     val peerCapabilities: Set<String> = emptySet(),
+    val direction: WsSessionDirection? = null,
+    val sessionId: String? = authenticationContext?.sessionId,
+    val isAuthenticated: Boolean = authenticationContext != null,
 ) {
     private val json = getJsonUtils().JSON
     private val sendMutex = Mutex()
     private val inboundActivityCount = atomic(0L)
+    internal var registeredAtMs: Long = 0L
 
     val isActive: Boolean
         get() = session.isActive

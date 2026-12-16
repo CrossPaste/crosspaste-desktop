@@ -32,10 +32,18 @@ import com.crosspaste.utils.DateUtils.nowEpochMilliseconds
 import com.crosspaste.utils.HostAndPort
 import com.crosspaste.utils.StripedMutex
 import com.crosspaste.utils.buildUrl
+import com.crosspaste.utils.ioDispatcher
+import com.crosspaste.utils.namedScope
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.util.collections.ConcurrentMap
 import io.ktor.util.collections.ConcurrentSet
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.coroutines.cancellation.CancellationException
 
 class SyncResolver(
@@ -57,6 +65,8 @@ class SyncResolver(
     private val wsSessionManager: WsSessionManager,
     private val pairingReceiptCache: PairingReceiptCache? = null,
     private val postPairingHeartbeatRetryDelayMillis: Long = POST_PAIRING_HEARTBEAT_RETRY_DELAY_MILLIS,
+    private val wsFallbackScope: CoroutineScope = namedScope(ioDispatcher, "SyncResolverWsFallback"),
+    private val wsFallbackGraceMs: Long = WS_FALLBACK_GRACE_MS,
 ) : SyncResolverApi {
 
     companion object {
@@ -68,7 +78,14 @@ class SyncResolver(
         internal const val POST_PAIRING_COMMIT_GRACE_MILLIS = 15_000L
         internal const val POST_PAIRING_HEARTBEAT_RETRY_DELAY_MILLIS = 250L
         internal const val POST_PAIRING_HEARTBEAT_MAX_RETRIES = 3
+        internal const val WS_FALLBACK_GRACE_MS = 5_000L
     }
+
+    private class PendingWsFallback(
+        val host: String,
+        val port: Int,
+        val job: Job,
+    )
 
     private val logger = KotlinLogging.logger {}
 
@@ -96,6 +113,18 @@ class SyncResolver(
     // still flushes one authenticated POST once a port becomes ready, even if an outbound
     // WebSocket upgraded after the fallback GET heartbeat and now short-circuits HTTP checks.
     private val pendingHeartbeatAdvertise: MutableSet<String> = ConcurrentSet()
+
+    // Reverse-channel fallback: when we are not the policy-preferred WebSocket initiator we
+    // normally wait for the peer to dial us. Under an asymmetric firewall the peer may never
+    // reach us, so after a grace period we open the channel ourselves over our outbound path.
+    private val wsFallbackLock = SynchronizedObject()
+    private val pendingWsFallbacks = HashMap<String, PendingWsFallback>()
+
+    init {
+        wsSessionManager.addOnPausedListener {
+            cancelAllWsFallbacks()
+        }
+    }
 
     private fun SyncEvent.appInstanceId(): String =
         when (this) {
@@ -177,11 +206,13 @@ class SyncResolver(
                     }
 
                     is SyncEvent.NotifyExit -> {
+                        cancelWsFallback(syncRuntimeInfo.appInstanceId)
                         syncDeviceManager.notifyExit(syncRuntimeInfo)
                         event.completionSignal.complete(Unit)
                     }
 
                     is SyncEvent.MarkExit -> {
+                        cancelWsFallback(syncRuntimeInfo.appInstanceId)
                         syncDeviceManager.markExit(syncRuntimeInfo)
                         // No more heartbeats will come to clear this on failure; drop it now
                         // so the entry can't linger after a graceful exit (a reconnect starts
@@ -191,6 +222,7 @@ class SyncResolver(
                     }
 
                     is SyncEvent.RemoveDevice -> {
+                        cancelWsFallback(syncRuntimeInfo.appInstanceId)
                         syncDeviceManager.removeDevice(syncRuntimeInfo)
                         lastHeartbeatAdvertised.remove(syncRuntimeInfo.appInstanceId)
                         pendingHeartbeatAdvertise.remove(syncRuntimeInfo.appInstanceId)
@@ -243,31 +275,51 @@ class SyncResolver(
             return resolveExtension(callback)
         }
 
-        return when (connectState) {
-            SyncState.DISCONNECTED,
-            SyncState.INCOMPATIBLE,
-            -> {
-                discoverAndConnect(callback)
+        // Try normal outbound resolution first so symmetric peers (including cross-subnet /
+        // VPN peers whose connectHostAddress is not yet populated or changed) still resolve
+        // and persist their reachable HTTP endpoint for file pulls and catch-up sync.
+        val resolvedState =
+            when (connectState) {
+                SyncState.DISCONNECTED,
+                SyncState.INCOMPATIBLE,
+                -> {
+                    discoverAndConnect(callback)
+                }
+
+                SyncState.CONNECTING,
+                SyncState.UNMATCHED,
+                -> {
+                    connectHostAddress?.let { host ->
+                        authenticate(host, connectNetworkPrefixLength, callback)
+                    } ?: discoverAndConnect(callback)
+                }
+
+                SyncState.UNVERIFIED -> {
+                    resolveUnverified(callback)
+                }
+
+                SyncState.CONNECTED -> {
+                    verifyConnection(callback)
+                }
+
+                else -> connectState
             }
 
-            SyncState.CONNECTING,
-            SyncState.UNMATCHED,
-            -> {
-                connectHostAddress?.let { host ->
-                    authenticate(host, connectNetworkPrefixLength, callback)
-                } ?: discoverAndConnect(callback)
-            }
-
-            SyncState.UNVERIFIED -> {
-                resolveUnverified(callback)
-            }
-
-            SyncState.CONNECTED -> {
-                verifyConnection(callback)
-            }
-
-            else -> connectState
+        // When outbound dialing fails (asymmetric firewall / NAT, or a peer whose IP changed)
+        // but an authenticated inbound WebSocket is alive, reuse that session as a reverse
+        // channel instead of leaving the peer DISCONNECTED.
+        if (resolvedState == SyncState.DISCONNECTED &&
+            connectState != SyncState.CONNECTED &&
+            wsSessionManager.isAuthenticatedSessionAlive(appInstanceId)
+        ) {
+            cancelWsFallback(appInstanceId)
+            callback.updateVersionRelation(VersionRelation.EQUAL_TO)
+            logger.info { "$appInstanceId unreachable outbound, marking CONNECTED via inbound WebSocket" }
+            updateConnectState(SyncState.CONNECTED)
+            return SyncState.CONNECTED
         }
+
+        return resolvedState
     }
 
     /**
@@ -483,6 +535,7 @@ class SyncResolver(
             if (!wsSessionManager.supportsHeartbeatAck(appInstanceId) ||
                 wsSessionManager.probe(appInstanceId)
             ) {
+                cancelWsFallback(appInstanceId)
                 pairingReceiptCache?.markPeerAuthenticated(appInstanceId)
                 if (appInstanceId in pendingHeartbeatAdvertise) {
                     connectHostAddress?.let { host ->
@@ -605,21 +658,108 @@ class SyncResolver(
         host: String,
         port: Int,
     ) {
-        if (wsSessionManager.isConnected(appInstanceId)) return
+        if (wsSessionManager.isConnected(appInstanceId)) {
+            cancelWsFallback(appInstanceId)
+            return
+        }
 
-        if (!WsConnectionPolicy.shouldInitiate(
+        if (WsConnectionPolicy.shouldInitiate(
                 localAppInstanceId = appInfo.appInstanceId,
                 localPlatform = localPlatform,
                 remoteAppInstanceId = appInstanceId,
                 remotePlatform = platform,
             )
         ) {
-            logger.debug { "WebSocket: not initiator for $appInstanceId, waiting for inbound" }
+            cancelWsFallback(appInstanceId)
+            logger.info { "Attempting WebSocket upgrade to $appInstanceId at $host:$port" }
+            wsClientConnector.connectAsync(host, port, appInstanceId)
             return
         }
 
-        logger.info { "Attempting WebSocket upgrade to $appInstanceId at $host:$port" }
-        wsClientConnector.connectAsync(host, port, appInstanceId)
+        // Not the preferred initiator: normally the peer dials us. If no inbound session
+        // arrives within the grace period (asymmetric firewall / NAT), open the reverse
+        // channel ourselves so the peer can push to us over our outbound connection.
+        scheduleWsFallback(appInstanceId, host, port)
+    }
+
+    private fun scheduleWsFallback(
+        appInstanceId: String,
+        host: String,
+        port: Int,
+    ) {
+        var entry: PendingWsFallback? = null
+        val release = {
+            synchronized(wsFallbackLock) {
+                val current = entry
+                if (current != null && pendingWsFallbacks[appInstanceId] === current) {
+                    pendingWsFallbacks.remove(appInstanceId)
+                }
+            }
+        }
+        val job =
+            wsFallbackScope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    delay(wsFallbackGraceMs)
+                    val stillLatest =
+                        synchronized(wsFallbackLock) {
+                            entry != null && pendingWsFallbacks[appInstanceId] === entry
+                        }
+                    if (!stillLatest || wsSessionManager.isConnected(appInstanceId)) return@launch
+                    val latestInfo = syncRuntimeInfoDao.getSyncRuntimeInfo(appInstanceId) ?: return@launch
+                    if (latestInfo.connectState != SyncState.CONNECTED) return@launch
+                    logger.info {
+                        "WebSocket: no inbound from $appInstanceId after grace, " +
+                            "initiating reverse channel to $host:$port"
+                    }
+                    wsClientConnector.connectAsync(host, port, appInstanceId)
+                } finally {
+                    release()
+                }
+            }
+        val candidate = PendingWsFallback(host, port, job)
+        entry = candidate
+
+        var previousJobToCancel: Job? = null
+        val shouldStart =
+            synchronized(wsFallbackLock) {
+                val existing = pendingWsFallbacks[appInstanceId]
+                if (existing != null && existing.host == host && existing.port == port) {
+                    false
+                } else {
+                    previousJobToCancel = existing?.job
+                    pendingWsFallbacks[appInstanceId] = candidate
+                    true
+                }
+            }
+
+        if (!shouldStart) {
+            job.cancel()
+            return
+        }
+        previousJobToCancel?.cancel()
+        job.start()
+    }
+
+    private fun cancelWsFallback(appInstanceId: String) {
+        val jobToCancel =
+            synchronized(wsFallbackLock) {
+                pendingWsFallbacks.remove(appInstanceId)?.job
+            }
+        jobToCancel?.cancel()
+    }
+
+    private fun cancelAllWsFallbacks() {
+        val jobsToCancel =
+            synchronized(wsFallbackLock) {
+                if (pendingWsFallbacks.isEmpty()) {
+                    emptyList()
+                } else {
+                    val jobs = pendingWsFallbacks.values.map { it.job }
+                    pendingWsFallbacks.clear()
+                    jobs
+                }
+            }
+        jobsToCancel.forEach { it.cancel() }
     }
 
     // ──────────────────────────────────────────────────────────────
@@ -937,6 +1077,9 @@ class SyncResolver(
         hostAddress: String? = connectHostAddress,
         networkPrefixLength: Short? = connectNetworkPrefixLength,
     ): Int {
+        if (state != SyncState.CONNECTED) {
+            cancelWsFallback(appInstanceId)
+        }
         syncRuntimeInfoDao.updateConnectInfo(
             this.copy(
                 connectHostAddress = hostAddress,

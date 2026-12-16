@@ -113,7 +113,7 @@ class WsMessageHandler(
         val syncHandler =
             syncRoutingApi.getSyncHandler(appInstanceId) ?: run {
                 logger.error { "WS paste_push: no sync handler for $appInstanceId" }
-                sendPastePushError(appInstanceId, envelope.requestId, "No sync handler")
+                sendPastePushError(appInstanceId, envelope.requestId, NO_SYNC_HANDLER_ERROR)
                 return
             }
 
@@ -159,7 +159,7 @@ class WsMessageHandler(
                 throw e
             } catch (e: Exception) {
                 logger.error(e) { "WS paste_push from $appInstanceId failed" }
-                sendPastePushError(appInstanceId, envelope.requestId, "Paste ingestion failed")
+                sendPastePushError(appInstanceId, envelope.requestId, PASTE_INGESTION_FAILED_ERROR)
                 false
             }
         if (!ingestResult) return
@@ -372,6 +372,12 @@ class WsMessageHandler(
     }
 
     companion object {
+        /** Error payload returned when paste ingestion hits a temporary persistence/processing error. */
+        internal const val PASTE_INGESTION_FAILED_ERROR = "Paste ingestion failed"
+
+        /** Error payload returned while the peer's sync handler is not yet registered (e.g. fresh pairing). */
+        internal const val NO_SYNC_HANDLER_ERROR = "No sync handler"
+
         /**
          * Control and response frames are lightweight and must be handled inline on the
          * receive loop so slow business handlers (e.g. large paste ingestion or file I/O)

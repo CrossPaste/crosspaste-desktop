@@ -250,6 +250,242 @@ class SyncPasteTaskExecutorTest {
         }
 
     @Test
+    fun doExecuteTask_httpFailsWithLiveWebSocket_fallsBackToReverseChannel() =
+        runTest {
+            // Asymmetric firewall: the stored HTTP address is unreachable, but the peer
+            // opened a WebSocket to us. The sync must reuse that reverse channel instead
+            // of failing.
+            val deps = TestDeps()
+            val executor = deps.createExecutor()
+            val task = createPasteTask()
+            val pasteData = createRealTextPasteData("reverse-channel")
+            val handler = createMockSyncHandler("remote-1", connectHostAddress = "192.168.1.100")
+
+            coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns pasteData
+            coEvery { deps.syncManager.getSyncHandlers() } returns mapOf("remote-1" to handler)
+            coEvery { deps.pasteClientApi.sendPaste(any(), any(), any(), any()) } returns
+                FailureResult(PasteException(StandardErrorCode.SYNC_PASTE_ERROR.toErrorCode(), "connection refused"))
+            every { deps.wsSessionManager.isAuthenticatedConnected("remote-1") } returns true
+            coEvery {
+                deps.wsSessionManager.sendPastePush(
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    requireAuthenticated = true,
+                )
+            } returns WsPayloadSendResult.Sent
+
+            val result = executor.doExecuteTask(task)
+
+            assertTrue(result is SuccessPasteTaskResult)
+            coVerify(exactly = 1) { deps.pasteClientApi.sendPaste(any(), eq("remote-1"), any(), any()) }
+            coVerify(exactly = 1) {
+                deps.wsSessionManager.sendPastePush(
+                    eq("remote-1"),
+                    any(),
+                    any(),
+                    any(),
+                    requireAuthenticated = true,
+                )
+            }
+        }
+
+    @Test
+    fun doExecuteTask_httpThrowsTransportExceptionWithLiveWebSocket_fallsBackAndCachesReverseChannel() =
+        runTest {
+            // Real PasteClientApi.sendPaste throws Ktor transport exceptions (ConnectException /
+            // HttpRequestTimeoutException) when the peer is firewalled. The executor must catch
+            // that exception, deliver over the live WebSocket, and skip the unreachable HTTP
+            // endpoint on subsequent copies to avoid paying the HTTP timeout on every paste.
+            val deps = TestDeps()
+            val executor = deps.createExecutor()
+            val pasteData = createRealTextPasteData("reverse-channel-exception")
+            val handler = createMockSyncHandler("remote-1", connectHostAddress = "192.168.1.100")
+
+            coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns pasteData
+            coEvery { deps.syncManager.getSyncHandlers() } returns mapOf("remote-1" to handler)
+            coEvery { deps.pasteClientApi.sendPaste(any(), any(), any(), any()) } throws
+                java.net.ConnectException("Connection refused")
+            every { deps.wsSessionManager.isAuthenticatedConnected("remote-1") } returns true
+            coEvery {
+                deps.wsSessionManager.sendPastePush(
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    requireAuthenticated = true,
+                )
+            } returns WsPayloadSendResult.Sent
+
+            val firstResult = executor.doExecuteTask(createPasteTask(pasteDataId = 1L))
+            val secondResult = executor.doExecuteTask(createPasteTask(pasteDataId = 2L))
+
+            assertTrue(firstResult is SuccessPasteTaskResult)
+            assertTrue(secondResult is SuccessPasteTaskResult)
+            coVerify(exactly = 1) { deps.pasteClientApi.sendPaste(any(), eq("remote-1"), any(), any()) }
+            coVerify(exactly = 2) {
+                deps.wsSessionManager.sendPastePush(
+                    eq("remote-1"),
+                    any(),
+                    any(),
+                    any(),
+                    requireAuthenticated = true,
+                )
+            }
+        }
+
+    @Test
+    fun doExecuteTask_httpFailsWithUnauthenticatedWebSocket_doesNotFallbackToReverseChannel() =
+        runTest {
+            val deps = TestDeps()
+            val executor = deps.createExecutor()
+            val pasteData = createRealTextPasteData("unauthenticated-ws")
+            val handler = createMockSyncHandler("remote-1", connectHostAddress = "192.168.1.100")
+
+            coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns pasteData
+            coEvery { deps.syncManager.getSyncHandlers() } returns mapOf("remote-1" to handler)
+            coEvery { deps.pasteClientApi.sendPaste(any(), any(), any(), any()) } throws
+                java.net.ConnectException("Connection refused")
+            every { deps.wsSessionManager.isConnected("remote-1") } returns true
+            every { deps.wsSessionManager.isAuthenticatedConnected("remote-1") } returns false
+
+            val result = executor.doExecuteTask(createPasteTask())
+
+            assertTrue(result is FailurePasteTaskResult)
+            coVerify(exactly = 0) {
+                deps.wsSessionManager.sendPastePush(any(), any(), any(), any(), any(), any())
+            }
+        }
+
+    @Test
+    fun doExecuteTask_httpFailsWithTemporaryWsIngestionError_preservesRetry() =
+        runTest {
+            val deps = TestDeps()
+            val executor = deps.createExecutor()
+            val pasteData = createRealTextPasteData("temp-ingestion-error")
+            val handler = createMockSyncHandler("remote-1", connectHostAddress = "192.168.1.100")
+
+            coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns pasteData
+            coEvery { deps.syncManager.getSyncHandlers() } returns mapOf("remote-1" to handler)
+            coEvery { deps.pasteClientApi.sendPaste(any(), any(), any(), any()) } returns
+                FailureResult(PasteException(StandardErrorCode.SYNC_PASTE_ERROR.toErrorCode(), "temp db error"))
+            every { deps.wsSessionManager.isAuthenticatedConnected("remote-1") } returns true
+            coEvery {
+                deps.wsSessionManager.sendPastePush(
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    requireAuthenticated = true,
+                )
+            } returns WsPayloadSendResult.Rejected("Paste ingestion failed")
+
+            val result = executor.doExecuteTask(createPasteTask())
+
+            val failResult = result as FailurePasteTaskResult
+            assertTrue(failResult.needRetry)
+        }
+
+    @Test
+    fun doExecuteTask_freshPairingNoSyncHandlerOverWs_retriesAndSucceedsOnceRegistered() =
+        runTest {
+            val deps = TestDeps()
+            val executor = deps.createExecutor()
+            val pasteData = createRealTextPasteData("fresh-pairing-paste")
+            val handler = createMockSyncHandler("remote-1", connectHostAddress = "192.168.1.100")
+
+            coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns pasteData
+            coEvery { deps.syncManager.getSyncHandlers() } returns mapOf("remote-1" to handler)
+            coEvery { deps.pasteClientApi.sendPaste(any(), any(), any(), any()) } returnsMany
+                listOf(
+                    FailureResult(
+                        PasteException(StandardErrorCode.NOT_FOUND_APP_INSTANCE_ID.toErrorCode(), "not registered yet"),
+                    ),
+                    FailureResult(
+                        PasteException(StandardErrorCode.SYNC_PASTE_ERROR.toErrorCode(), "firewall"),
+                    ),
+                )
+            every { deps.wsSessionManager.isAuthenticatedConnected("remote-1") } returns true
+            coEvery {
+                deps.wsSessionManager.sendPastePush(
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    requireAuthenticated = true,
+                )
+            } returnsMany listOf(WsPayloadSendResult.Rejected("No sync handler"), WsPayloadSendResult.Sent)
+
+            val firstResult = executor.doExecuteTask(createPasteTask()) as FailurePasteTaskResult
+            assertTrue(firstResult.needRetry)
+
+            val retryExtraInfo =
+                jsonUtils.JSON.decodeFromString<PasteTaskExtraInfo>(
+                    firstResult.newExtraInfo,
+                ) as SyncExtraInfo
+            assertTrue("remote-1" in retryExtraInfo.syncFails)
+
+            val secondResult = executor.doExecuteTask(createPasteTask(extraInfo = retryExtraInfo))
+            assertTrue(secondResult is SuccessPasteTaskResult)
+        }
+
+    @Test
+    fun doExecuteTask_cachedReverseChannelTemporaryWsIngestionError_preservesRetryWithoutHttpDial() =
+        runTest {
+            val deps = TestDeps()
+            val executor = deps.createExecutor()
+            val pasteData = createRealTextPasteData("cached-temp-ingestion-error")
+            val handler = createMockSyncHandler("remote-1", connectHostAddress = "192.168.1.100")
+
+            coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns pasteData
+            coEvery { deps.syncManager.getSyncHandlers() } returns mapOf("remote-1" to handler)
+            coEvery { deps.pasteClientApi.sendPaste(any(), any(), any(), any()) } throws
+                java.net.ConnectException("Connection refused")
+            every { deps.wsSessionManager.isAuthenticatedConnected("remote-1") } returns true
+            coEvery {
+                deps.wsSessionManager.sendPastePush(
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    requireAuthenticated = true,
+                )
+            } returnsMany listOf(WsPayloadSendResult.Sent, WsPayloadSendResult.Rejected("Paste ingestion failed"))
+
+            assertTrue(executor.doExecuteTask(createPasteTask(pasteDataId = 1L)) is SuccessPasteTaskResult)
+            val secondResult = executor.doExecuteTask(createPasteTask(pasteDataId = 2L)) as FailurePasteTaskResult
+
+            assertTrue(secondResult.needRetry)
+            coVerify(exactly = 1) { deps.pasteClientApi.sendPaste(any(), eq("remote-1"), any(), any()) }
+        }
+
+    @Test
+    fun doExecuteTask_httpRejectedByAppReceivePolicy_doesNotFallbackToWebSocket() =
+        runTest {
+            val deps = TestDeps()
+            val executor = deps.createExecutor()
+            val pasteData = createRealTextPasteData("policy-rejected")
+            val handler = createMockSyncHandler("remote-1", connectHostAddress = "192.168.1.100")
+
+            coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns pasteData
+            coEvery { deps.syncManager.getSyncHandlers() } returns mapOf("remote-1" to handler)
+            coEvery { deps.pasteClientApi.sendPaste(any(), any(), any(), any()) } returns
+                FailureResult(
+                    PasteException(StandardErrorCode.SYNC_NOT_ALLOW_RECEIVE_BY_APP.toErrorCode(), "disabled"),
+                )
+            every { deps.wsSessionManager.isAuthenticatedConnected("remote-1") } returns true
+
+            val result = executor.doExecuteTask(createPasteTask())
+
+            assertTrue(result is FailurePasteTaskResult)
+            coVerify(exactly = 1) { deps.pasteClientApi.sendPaste(any(), eq("remote-1"), any(), any()) }
+            coVerify(exactly = 0) {
+                deps.wsSessionManager.sendPastePush(any(), any(), any(), any(), any(), any())
+            }
+        }
+
+    @Test
     fun doExecuteTask_localPaste_filtersHandlerByVersionRelation() =
         runTest {
             val deps = TestDeps()
@@ -539,7 +775,7 @@ class SyncPasteTaskExecutorTest {
             coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns pasteData
             coEvery { deps.syncManager.getSyncHandlers() } returns mapOf("remote-1" to handler)
             coEvery {
-                deps.wsSessionManager.sendPastePush(any(), any(), any(), any())
+                deps.wsSessionManager.sendPastePush(any(), any(), any(), any(), requireAuthenticated = true)
             } returns WsPayloadSendResult.Sent
 
             val result = executor.doExecuteTask(task)
@@ -551,6 +787,7 @@ class SyncPasteTaskExecutorTest {
                     any(),
                     WS_MAX_FRAME_SIZE,
                     WS_MAX_PAYLOAD_SIZE,
+                    requireAuthenticated = true,
                 )
             }
         }
@@ -568,7 +805,7 @@ class SyncPasteTaskExecutorTest {
             coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns pasteData
             coEvery { deps.syncManager.getSyncHandlers() } returns mapOf("remote-1" to handler)
             coEvery {
-                deps.wsSessionManager.sendPastePush(any(), any(), any(), any())
+                deps.wsSessionManager.sendPastePush(any(), any(), any(), any(), requireAuthenticated = true)
             } returns WsPayloadSendResult.Rejected("Receiving disabled for device")
 
             val result = executor.doExecuteTask(task)
@@ -591,14 +828,26 @@ class SyncPasteTaskExecutorTest {
             coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns pasteData
             coEvery { deps.syncManager.getSyncHandlers() } returns mapOf("remote-1" to handler)
             coEvery {
-                deps.wsSessionManager.sendPastePush("remote-1", any(), 64, WS_MAX_PAYLOAD_SIZE)
+                deps.wsSessionManager.sendPastePush(
+                    "remote-1",
+                    any(),
+                    64,
+                    WS_MAX_PAYLOAD_SIZE,
+                    requireAuthenticated = true,
+                )
             } returns WsPayloadSendResult.PayloadTooLarge(1024, 64)
 
             val result = executor.doExecuteTask(task)
 
             assertTrue(result is FailurePasteTaskResult)
             coVerify(exactly = 1) {
-                deps.wsSessionManager.sendPastePush("remote-1", any(), 64, WS_MAX_PAYLOAD_SIZE)
+                deps.wsSessionManager.sendPastePush(
+                    "remote-1",
+                    any(),
+                    64,
+                    WS_MAX_PAYLOAD_SIZE,
+                    requireAuthenticated = true,
+                )
             }
         }
 
@@ -615,14 +864,26 @@ class SyncPasteTaskExecutorTest {
             coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns pasteData
             coEvery { deps.syncManager.getSyncHandlers() } returns mapOf("remote-1" to handler)
             coEvery {
-                deps.wsSessionManager.sendPastePush("remote-1", any(), 64, WS_MAX_PAYLOAD_SIZE)
+                deps.wsSessionManager.sendPastePush(
+                    "remote-1",
+                    any(),
+                    64,
+                    WS_MAX_PAYLOAD_SIZE,
+                    requireAuthenticated = true,
+                )
             } returns WsPayloadSendResult.Sent
 
             val result = executor.doExecuteTask(task)
 
             assertTrue(result is SuccessPasteTaskResult)
             coVerify(exactly = 1) {
-                deps.wsSessionManager.sendPastePush("remote-1", any(), 64, WS_MAX_PAYLOAD_SIZE)
+                deps.wsSessionManager.sendPastePush(
+                    "remote-1",
+                    any(),
+                    64,
+                    WS_MAX_PAYLOAD_SIZE,
+                    requireAuthenticated = true,
+                )
             }
         }
 
@@ -640,14 +901,14 @@ class SyncPasteTaskExecutorTest {
             coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns pasteData
             coEvery { deps.syncManager.getSyncHandlers() } returns mapOf("remote-1" to handler)
             coEvery {
-                deps.wsSessionManager.sendPastePush("remote-1", any(), 64, 256)
+                deps.wsSessionManager.sendPastePush("remote-1", any(), 64, 256, requireAuthenticated = true)
             } returns WsPayloadSendResult.PayloadTooLarge(1024, 256)
 
             val result = executor.doExecuteTask(task)
 
             assertTrue(result is FailurePasteTaskResult)
             coVerify(exactly = 1) {
-                deps.wsSessionManager.sendPastePush("remote-1", any(), 64, 256)
+                deps.wsSessionManager.sendPastePush("remote-1", any(), 64, 256, requireAuthenticated = true)
             }
         }
 
@@ -708,14 +969,26 @@ class SyncPasteTaskExecutorTest {
             coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns pasteData
             coEvery { deps.syncManager.getSyncHandlers() } returns mapOf("remote-1" to handler)
             coEvery {
-                deps.wsSessionManager.sendPastePush("remote-1", any(), 1024, WS_MAX_PAYLOAD_SIZE)
+                deps.wsSessionManager.sendPastePush(
+                    "remote-1",
+                    any(),
+                    1024,
+                    WS_MAX_PAYLOAD_SIZE,
+                    requireAuthenticated = true,
+                )
             } returns WsPayloadSendResult.PayloadTooLarge(2048, 1024)
 
             val result = executor.doExecuteTask(task)
 
             assertTrue(result is FailurePasteTaskResult)
             coVerify(exactly = 1) {
-                deps.wsSessionManager.sendPastePush("remote-1", any(), 1024, WS_MAX_PAYLOAD_SIZE)
+                deps.wsSessionManager.sendPastePush(
+                    "remote-1",
+                    any(),
+                    1024,
+                    WS_MAX_PAYLOAD_SIZE,
+                    requireAuthenticated = true,
+                )
             }
         }
 
