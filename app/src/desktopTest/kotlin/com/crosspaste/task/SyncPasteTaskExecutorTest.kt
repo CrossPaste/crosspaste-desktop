@@ -38,6 +38,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -86,6 +87,7 @@ class SyncPasteTaskExecutorTest {
             wsSingleFramePayloadLimit: Long = WS_MAX_FRAME_SIZE,
             wsChunkedPayloadLimit: Long = WS_MAX_PAYLOAD_SIZE,
             resolveHostname: suspend (String) -> String? = { null },
+            relayHostnameResolveTimeoutMs: Long = SyncPasteTaskExecutor.RELAY_HOSTNAME_RESOLVE_TIMEOUT_MS,
         ): SyncPasteTaskExecutor =
             SyncPasteTaskExecutor(
                 appControl = appControl,
@@ -99,6 +101,7 @@ class SyncPasteTaskExecutorTest {
                 wsSingleFramePayloadLimit = wsSingleFramePayloadLimit,
                 wsChunkedPayloadLimit = wsChunkedPayloadLimit,
                 resolveHostname = resolveHostname,
+                relayHostnameResolveTimeoutMs = relayHostnameResolveTimeoutMs,
             )
     }
 
@@ -996,5 +999,54 @@ class SyncPasteTaskExecutorTest {
 
             coVerify(exactly = 0) { deps.pasteClientApi.sendPaste(any(), eq("same-lan"), any(), any()) }
             coVerify(exactly = 1) { deps.pasteClientApi.sendPaste(any(), eq("other-lan"), any(), any()) }
+        }
+
+    @Test
+    fun doExecuteTask_relay_stalledHostnameLookupTimesOutAndStillRelaysToIpTarget() =
+        runTest {
+            val deps = TestDeps()
+            val stalledLookup = CompletableDeferred<String?>()
+            val executor =
+                deps.createExecutor(
+                    resolveHostname = { host ->
+                        if (host == "stalled.local") stalledLookup.await() else null
+                    },
+                    relayHostnameResolveTimeoutMs = 50L,
+                )
+            val task = createPasteTask(extraInfo = SyncExtraInfo(appInstanceId = "source-ip"))
+
+            val source = createMockSyncHandler("source-ip", connectHostAddress = "192.168.1.10")
+            coEvery { source.getConnectHostInfo() } returns HostInfo(24, "192.168.1.10")
+
+            val stalledTarget = createMockSyncHandler("stalled-host", connectHostAddress = "stalled.local")
+            val stalledInfo =
+                stalledTarget.currentSyncRuntimeInfo.copy(
+                    hostInfoList =
+                        listOf(
+                            HostInfo(32, "stalled.local", lastSeen = 100L),
+                            HostInfo(24, "192.168.1.30", lastSeen = 200L),
+                        ),
+                )
+            every { stalledTarget.currentSyncRuntimeInfo } returns stalledInfo
+            coEvery { stalledTarget.getConnectHostInfo() } returns HostInfo(32, "stalled.local", lastSeen = 100L)
+
+            val ipTarget = createMockSyncHandler("direct-ip", connectHostAddress = "10.0.0.5")
+
+            coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns createMockPasteData()
+            coEvery { deps.syncManager.getSyncHandler("source-ip") } returns source
+            coEvery { deps.syncManager.getSyncHandlers() } returns
+                mapOf(
+                    "source-ip" to source,
+                    "stalled-host" to stalledTarget,
+                    "direct-ip" to ipTarget,
+                )
+            coEvery { deps.pasteClientApi.sendPaste(any(), any(), any(), any()) } returns SuccessResult()
+
+            // stalledLookup never completes; the bounded timeout falls back to the advertised IP
+            // and dispatches to the cross-subnet IP target without hanging.
+            executor.doExecuteTask(task)
+
+            coVerify(exactly = 0) { deps.pasteClientApi.sendPaste(any(), eq("stalled-host"), any(), any()) }
+            coVerify(exactly = 1) { deps.pasteClientApi.sendPaste(any(), eq("direct-ip"), any(), any()) }
         }
 }

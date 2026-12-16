@@ -40,6 +40,9 @@ import com.crosspaste.utils.namedScope
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.collections.filter
 
 class SyncPasteTaskExecutor(
@@ -54,6 +57,7 @@ class SyncPasteTaskExecutor(
     private val wsSingleFramePayloadLimit: Long = WS_MAX_FRAME_SIZE,
     private val wsChunkedPayloadLimit: Long = WS_MAX_PAYLOAD_SIZE,
     private val resolveHostname: suspend (String) -> String? = NetUtils::resolveHostnameToIpv4,
+    private val relayHostnameResolveTimeoutMs: Long = RELAY_HOSTNAME_RESOLVE_TIMEOUT_MS,
 ) : SingleTypeTaskExecutor {
 
     private val logger = KotlinLogging.logger {}
@@ -138,29 +142,36 @@ class SyncPasteTaskExecutor(
                 val sourceIsExtension = handler.currentSyncRuntimeInfo.platform.isExtension()
                 val connectHostInfo = handler.resolveRelayHostInfo()
                 if (sourceIsExtension || connectHostInfo != null) {
-                    syncManager.getSyncHandlers().filter { (key, targetHandler) ->
-                        if (key != syncExtraInfo.appInstanceId && key !in syncExtraInfo.seenAppInstanceIds) {
-                            val isEligible =
+                    val candidates =
+                        syncManager.getSyncHandlers().filter { (key, targetHandler) ->
+                            key != syncExtraInfo.appInstanceId &&
+                                key !in syncExtraInfo.seenAppInstanceIds &&
                                 targetHandler.currentSyncRuntimeInfo.allowSend &&
-                                    targetHandler.currentSyncRuntimeInfo.connectState == SyncState.CONNECTED &&
-                                    targetHandler.currentVersionRelation == VersionRelation.EQUAL_TO
-                            if (!isEligible) {
-                                false
-                            } else if (
-                                sourceIsExtension ||
-                                targetHandler.currentSyncRuntimeInfo.platform.isExtension()
-                            ) {
-                                // Extension devices use WebSocket — no host address to filter
-                                true
-                            } else {
-                                val targetHostInfo = targetHandler.resolveRelayHostInfo()
-                                targetHostInfo != null &&
-                                    connectHostInfo != null &&
-                                    !connectHostInfo.filter(targetHostInfo.hostAddress)
-                            }
-                        } else {
-                            false
+                                targetHandler.currentSyncRuntimeInfo.connectState == SyncState.CONNECTED &&
+                                targetHandler.currentVersionRelation == VersionRelation.EQUAL_TO
                         }
+                    coroutineScope {
+                        candidates
+                            .map { (key, targetHandler) ->
+                                async {
+                                    val allowed =
+                                        if (
+                                            sourceIsExtension ||
+                                            targetHandler.currentSyncRuntimeInfo.platform.isExtension()
+                                        ) {
+                                            // Extension devices use WebSocket — no host address to filter
+                                            true
+                                        } else {
+                                            val targetHostInfo = targetHandler.resolveRelayHostInfo()
+                                            targetHostInfo != null &&
+                                                connectHostInfo != null &&
+                                                !connectHostInfo.filter(targetHostInfo.hostAddress)
+                                        }
+                                    if (allowed) key to targetHandler else null
+                                }
+                            }.awaitAll()
+                            .filterNotNull()
+                            .toMap()
                     }
                 } else {
                     mapOf()
@@ -171,9 +182,10 @@ class SyncPasteTaskExecutor(
     /**
      * Resolves the numeric [HostInfo] for same-subnet relay filtering.
      * When a peer is connected via a manually-entered hostname, resolve that hostname to its
-     * active IPv4 address and pair it with any matching advertised prefix so multi-homed peers
-     * are judged by their active link rather than unused interfaces. Falls back to the freshest
-     * advertised IP only when resolution is unavailable.
+     * active IPv4 address under [relayHostnameResolveTimeoutMs] (dispatched on [ioScope] so a
+     * stalled blocking OS lookup never hangs the caller) and pair it with any matching
+     * advertised prefix so multi-homed peers are judged by their active link rather than unused
+     * interfaces. Falls back to the freshest advertised IP if resolution fails or times out.
      */
     private suspend fun SyncHandler.resolveRelayHostInfo(): HostInfo? {
         val active = getConnectHostInfo()?.takeIf { it.hostAddress.isNotBlank() }
@@ -189,7 +201,7 @@ class SyncPasteTaskExecutor(
         }
         val hostname = active?.hostAddress ?: activeAddress
         if (hostname != null) {
-            val resolvedIp = resolveHostname(hostname)
+            val resolvedIp = resolveHostnameBounded(hostname)
             if (resolvedIp != null) {
                 return currentSyncRuntimeInfo.hostInfoList.firstOrNull { it.hostAddress == resolvedIp }
                     ?: HostInfo(networkPrefixLength = 32, hostAddress = resolvedIp)
@@ -200,6 +212,11 @@ class SyncPasteTaskExecutor(
             .maxByOrNull { it.lastSeen }
             ?: active
     }
+
+    private suspend fun resolveHostnameBounded(hostname: String): String? =
+        withTimeoutOrNull(relayHostnameResolveTimeoutMs) {
+            resolveHostname(hostname)
+        }
 
     private fun createSyncTask(
         handlerKey: String,
@@ -236,6 +253,9 @@ class SyncPasteTaskExecutor(
 
         /** Chrome extension total files size limit (32MB). */
         const val EXTENSION_MAX_TOTAL_FILE_SIZE: Long = 32L * 1024 * 1024
+
+        /** Bound on DNS/mDNS lookups during relay subnet filtering so a stalled hostname never hangs a batch. */
+        const val RELAY_HOSTNAME_RESOLVE_TIMEOUT_MS: Long = 250L
     }
 
     private suspend fun syncPasteToTarget(

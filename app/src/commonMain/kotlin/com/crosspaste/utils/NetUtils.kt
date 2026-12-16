@@ -1,9 +1,13 @@
 package com.crosspaste.utils
 
 import io.ktor.network.sockets.InetSocketAddress
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 
 object NetUtils {
+    private val dnsScope = namedScope(ioDispatcher, "NetUtilsDns")
+
     /**
      * Filter and format IP input while typing
      */
@@ -107,16 +111,26 @@ object NetUtils {
 
     /**
      * Resolves [host] to a routable IPv4 literal via Ktor's socket address resolver.
-     * Runs on [ioDispatcher] because DNS/mDNS lookups may block.
+     * Dispatches the blocking lookup onto [dnsScope] behind a cancellable continuation so
+     * callers wrapping this in `withTimeoutOrNull` or cancelling a dialog unwind immediately
+     * even if the underlying OS DNS/mDNS syscall is stalled.
      */
     suspend fun resolveHostnameToIpv4(host: String): String? =
-        withContext(ioDispatcher) {
-            runCatching {
-                val bytes = InetSocketAddress(host, 0).resolveAddress() ?: return@runCatching null
-                if (bytes.size != 4) return@runCatching null
-                val ip = bytes.joinToString(".") { (it.toInt() and 0xFF).toString() }
-                normalizeRoutableIpv4(ip)
-            }.getOrNull()
+        suspendCancellableCoroutine { cont ->
+            val job =
+                dnsScope.launch {
+                    val resolved =
+                        runCatching {
+                            val bytes = InetSocketAddress(host, 0).resolveAddress() ?: return@runCatching null
+                            if (bytes.size != 4) return@runCatching null
+                            val ip = bytes.joinToString(".") { (it.toInt() and 0xFF).toString() }
+                            normalizeRoutableIpv4(ip)
+                        }.getOrNull()
+                    if (cont.isActive) {
+                        cont.resume(resolved)
+                    }
+                }
+            cont.invokeOnCancellation { job.cancel() }
         }
 
     /**
