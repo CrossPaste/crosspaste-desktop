@@ -4798,6 +4798,59 @@ pub fn resolve_file_card_display_info(
     .into()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct UiTextPreviewLimits {
+    pub card_rich_text_max_lines: u32,
+    pub card_rich_text_max_chars: u32,
+    pub detail_text_preview_max_chars: u32,
+    pub display_label_max_chars: u32,
+    pub detail_url_label_max_chars: u32,
+    pub url_ellipsis_max_input_chars: u32,
+}
+
+impl From<ui::UiTextPreviewLimits> for UiTextPreviewLimits {
+    fn from(value: ui::UiTextPreviewLimits) -> Self {
+        Self {
+            card_rich_text_max_lines: value.card_rich_text_max_lines,
+            card_rich_text_max_chars: value.card_rich_text_max_chars,
+            detail_text_preview_max_chars: value.detail_text_preview_max_chars,
+            display_label_max_chars: value.display_label_max_chars,
+            detail_url_label_max_chars: value.detail_url_label_max_chars,
+            url_ellipsis_max_input_chars: value.url_ellipsis_max_input_chars,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct UiBoundedDisplayText {
+    pub text: String,
+    pub was_truncated: bool,
+}
+
+impl From<ui::BoundedDisplayText> for UiBoundedDisplayText {
+    fn from(value: ui::BoundedDisplayText) -> Self {
+        Self {
+            text: value.text,
+            was_truncated: value.was_truncated,
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn ui_text_preview_limits() -> UiTextPreviewLimits {
+    ui::ui_text_preview_limits().into()
+}
+
+#[uniffi::export]
+pub fn sanitize_bounded_display_text(input: String, max_chars: u32) -> UiBoundedDisplayText {
+    ui::sanitize_bounded_display_text(&input, max_chars as usize).into()
+}
+
+#[uniffi::export]
+pub fn clamp_url_input_for_ellipsis(url: String, max_chars: u32) -> String {
+    ui::clamp_url_input_for_ellipsis(&url, max_chars as usize)
+}
+
 #[uniffi::export]
 pub fn remove_url_scheme(url: String) -> String {
     ui::remove_url_scheme(&url)
@@ -6224,11 +6277,34 @@ mod tests {
             compute_rich_text_preview_digest(Some("<b>A</b>".into()), None),
             compute_rich_text_preview_digest(Some("<i>A</i>".into()), None)
         );
-        let parsed = parse_html_preview("<p><b>Hello</b></p>".into(), 20, 1600).expect("html");
+        let limits = ui_text_preview_limits();
+        assert_eq!(limits.card_rich_text_max_lines, 12);
+        assert_eq!(limits.card_rich_text_max_chars, 600);
+        assert_eq!(limits.detail_text_preview_max_chars, 200_000);
+        assert_eq!(limits.display_label_max_chars, 512);
+        assert_eq!(limits.detail_url_label_max_chars, 2_048);
+        assert_eq!(limits.url_ellipsis_max_input_chars, 2_048);
+        let bounded = sanitize_bounded_display_text("a\0bcde".into(), 3);
+        assert_eq!(bounded.text, "a\u{FFFD}b…");
+        assert!(bounded.was_truncated);
+        let clamped_url =
+            clamp_url_input_for_ellipsis(format!("example.com/{}/tail", "a".repeat(5_000)), 64);
+        assert_eq!(clamped_url.chars().count(), 64);
+        assert!(clamped_url.ends_with("/tail"));
+        let parsed = parse_html_preview(
+            "<p><b>Hello</b></p>".into(),
+            limits.card_rich_text_max_lines,
+            limits.card_rich_text_max_chars,
+        )
+        .expect("html");
         assert_eq!(rich_text_to_plain_text(parsed), "Hello");
-        let truncated_rtf =
-            truncate_rtf_for_preview(r#"{\rtf1\ansi \bin4 ABCDHello}"#.into(), 20, 1600, 49152)
-                .expect("rtf");
+        let truncated_rtf = truncate_rtf_for_preview(
+            r#"{\rtf1\ansi \bin4 ABCDHello}"#.into(),
+            limits.card_rich_text_max_lines,
+            limits.card_rich_text_max_chars,
+            49152,
+        )
+        .expect("rtf");
         assert!(truncated_rtf.contains("Hello"));
     }
 

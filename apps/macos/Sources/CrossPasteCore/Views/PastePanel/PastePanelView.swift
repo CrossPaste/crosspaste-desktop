@@ -177,7 +177,9 @@ private struct PastePanelRowView: View {
     }
 
     var body: some View {
-        let title = PastePanelRowFormatter.rowTitle(for: card, localizedTypeName: localizedTypeName)
+        let title = DisplayTextBounds.boundedLabel(
+            PastePanelRowFormatter.rowTitle(for: card, localizedTypeName: localizedTypeName)
+        )
         Button(action: onClick) {
             HStack(spacing: PastePanelMetrics.rowIconTextSpacing) {
                 PastePanelRowIconView(card: card)

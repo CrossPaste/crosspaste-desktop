@@ -1103,6 +1103,87 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
         XCTAssertNil(cache.cached(key: "post-trim-html"))
     }
 
+    func testDisplayTextBoundsMatchesSharedLimitsAndGuardsHugeUrlsAndDetailText() {
+        let limits = DisplayTextBounds.limits
+        XCTAssertEqual(Int(limits.cardRichTextMaxLines), 12)
+        XCTAssertEqual(Int(limits.cardRichTextMaxChars), 600)
+        XCTAssertEqual(RtfPreviewTruncator.maxPreviewLines, Int(limits.cardRichTextMaxLines))
+        XCTAssertEqual(RtfPreviewTruncator.maxPreviewChars, Int(limits.cardRichTextMaxChars))
+        XCTAssertEqual(RichTextPreviewCache.maxHtmlPreviewParagraphs, Int(limits.cardRichTextMaxLines))
+        XCTAssertEqual(RichTextPreviewCache.maxHtmlPreviewChars, Int(limits.cardRichTextMaxChars))
+        XCTAssertEqual(Int(limits.detailTextPreviewMaxChars), 200_000)
+
+        let hugeDetail = String(repeating: "a", count: Int(limits.detailTextPreviewMaxChars) + 500)
+        let boundedDetail = DisplayTextBounds.boundedDetailText(hugeDetail)
+        XCTAssertTrue(boundedDetail.wasTruncated)
+        XCTAssertEqual(boundedDetail.text.count, Int(limits.detailTextPreviewMaxChars) + 1)
+        XCTAssertTrue(boundedDetail.text.hasSuffix("…"))
+
+        let hugeUrl = "https://example.com/start/\(String(repeating: "x", count: 100_000))/tail-segment"
+        let formatted = UrlMiddleEllipsisFormatter().format(
+            url: hugeUrl,
+            maxLines: 2,
+            availableWidth: 220,
+            font: NSFont.systemFont(ofSize: 12)
+        )
+        XCTAssertTrue(formatted.hasPrefix("example.com/"))
+        XCTAssertTrue(formatted.contains("…"))
+        XCTAssertTrue(formatted.hasSuffix("tail-segment"))
+        XCTAssertLessThanOrEqual(formatted.count, Int(limits.urlEllipsisMaxInputChars))
+
+        // Local O(maxChars) Swift implementations must match Rust FFI 1:1 on scalar, emoji, and NUL cases.
+        let samples: [(String, Int)] = [
+            ("", 0),
+            ("abc", 0),
+            ("hello", 10),
+            ("你好世界", 4),
+            ("你好世界!", 4),
+            ("😀😀😀", 2),
+            ("a\0b\0cdef", 4),
+            ("a\0b", 10),
+            ("a\0\u{0301}bc", 10),
+            ("a\0\u{0301}bcdef", 4),
+        ]
+        for (sample, cap) in samples {
+            let local = DisplayTextBounds.sanitizeBounded(sample, maxChars: cap)
+            XCTAssertEqual(
+                local,
+                CrossPasteFFI.sanitizeBoundedDisplayText(input: sample, maxChars: UInt32(cap)),
+                "Mismatch for sample=\(sample.debugDescription) cap=\(cap)"
+            )
+            XCTAssertFalse(local.text.unicodeScalars.contains("\0"))
+        }
+        let urlSamples: [(String, Int)] = [
+            ("example.com/short", 64),
+            ("example.com/a\0b/tail", 64),
+            ("example.com/a\0\u{0301}b/tail", 64),
+            ("example.com/start/\(String(repeating: "😀", count: 40))/end\0tail", 24),
+            ("example.com/start/\(String(repeating: "x", count: 40))/end\0\u{0301}tail", 24),
+            ("abcdef", 4),
+            ("abcdef", 3),
+            ("abcdef", 0),
+        ]
+        for (sample, cap) in urlSamples {
+            let local = DisplayTextBounds.clampUrlInputForEllipsis(sample, maxChars: cap)
+            XCTAssertEqual(
+                local,
+                CrossPasteFFI.clampUrlInputForEllipsis(url: sample, maxChars: UInt32(cap)),
+                "URL clamp mismatch for sample=\(sample.debugDescription) cap=\(cap)"
+            )
+            XCTAssertFalse(local.unicodeScalars.contains("\0"))
+        }
+
+        // Combining mark right after the first "://" must not skip the real host to a query URL.
+        let combiningSchemeUrl = "https://\u{0301}example.com/?next=https://example.org/b"
+        let expectedStripped = CrossPasteFFI.clampUrlInputForEllipsis(
+            url: CrossPasteFFI.removeUrlScheme(url: combiningSchemeUrl),
+            maxChars: limits.urlEllipsisMaxInputChars
+        )
+        let localStripped = DisplayTextBounds.stripUrlSchemeAndClampForEllipsis(combiningSchemeUrl)
+        XCTAssertEqual(localStripped, expectedStripped)
+        XCTAssertTrue(localStripped.hasPrefix("\u{0301}example.com/"))
+    }
+
     func testImageCacheDefaultBudgetsPreventSourceIconThrashing() {
         XCTAssertGreaterThanOrEqual(
             ImageCache.defaultMaxSourceIconEntries,

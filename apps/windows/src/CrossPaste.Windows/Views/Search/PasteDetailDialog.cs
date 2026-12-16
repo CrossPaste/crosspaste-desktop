@@ -70,9 +70,10 @@ internal static class PasteDetailDialog
 
         var titleText = new TextBlock
         {
-            Text = string.IsNullOrWhiteSpace(detail.Title)
-                ? localeStore.PasteKindTitle(detail.Kind)
-                : detail.Title,
+            Text = DisplayTextBounds.BoundedLabel(
+                string.IsNullOrWhiteSpace(detail.Title)
+                    ? localeStore.PasteKindTitle(detail.Kind)
+                    : detail.Title),
             FontSize = 15,
             FontWeight = FontWeights.SemiBold,
             Foreground = headerFgBrush,
@@ -309,7 +310,7 @@ internal static class PasteDetailDialog
                 {
                     var urlTitleBlock = new TextBlock
                     {
-                        Text = detail.UrlTitle,
+                        Text = DisplayTextBounds.BoundedLabel(detail.UrlTitle),
                         FontSize = 14,
                         FontWeight = FontWeights.SemiBold,
                         Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnSurface),
@@ -321,24 +322,22 @@ internal static class PasteDetailDialog
                 }
                 if (!string.IsNullOrWhiteSpace(detail.Url))
                 {
+                    var boundedUrl = DisplayTextBounds.BoundedDetailUrl(detail.Url);
                     bodyStack.Children.Add(new TextBlock
                     {
-                        Text = detail.Url,
+                        Text = boundedUrl.Text,
                         FontFamily = new FontFamily("Consolas"),
                         FontSize = 13,
                         Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Primary),
                         TextWrapping = TextWrapping.Wrap,
-                        IsTextSelectionEnabled = true,
+                        IsTextSelectionEnabled = !boundedUrl.WasTruncated,
                     });
                 }
                 break;
 
             default:
-                const int maxDetailPreviewChars = 200_000;
                 var rawBodyText = detail.FullText ?? detail.Html ?? detail.Rtf ?? string.Empty;
-                var bodyText = rawBodyText.Length > maxDetailPreviewChars
-                    ? string.Concat(rawBodyText.AsSpan(0, maxDetailPreviewChars), "\u2026")
-                    : rawBodyText;
+                var bodyText = DisplayTextBounds.BoundedDetailText(rawBodyText).Text;
                 if (string.IsNullOrEmpty(bodyText))
                 {
                     var emptyBlock = new TextBlock

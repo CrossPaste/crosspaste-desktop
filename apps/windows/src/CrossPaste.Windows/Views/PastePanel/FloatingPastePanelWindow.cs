@@ -472,7 +472,8 @@ internal sealed class FloatingPastePanelWindow : Window
             visual.Card = card;
 
             var typeName = LocalizedPasteKindName(card.Kind);
-            var title = PastePanelRowFormatter.FormatRowTitle(card, typeName);
+            var title = DisplayTextBounds.BoundedLabel(
+                PastePanelRowFormatter.FormatRowTitle(card, typeName));
             if (!string.Equals(visual.TitleText.Text, title, StringComparison.Ordinal))
             {
                 visual.TitleText.Text = title;
@@ -488,7 +489,8 @@ internal sealed class FloatingPastePanelWindow : Window
         bool isHighlighted)
     {
         var typeName = LocalizedPasteKindName(card.Kind);
-        var title = PastePanelRowFormatter.FormatRowTitle(card, typeName);
+        var title = DisplayTextBounds.BoundedLabel(
+            PastePanelRowFormatter.FormatRowTitle(card, typeName));
 
         var rowGrid = new Grid
         {

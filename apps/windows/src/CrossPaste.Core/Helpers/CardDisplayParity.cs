@@ -552,6 +552,203 @@ public static class ImageCardDisplayHelper
         CrosspasteFfiMethods.ResolveTextCardFontSize(cardContentHeight);
 }
 
+// MARK: - Shared Display & Preview Text Bounds (crosspaste-ui-core single source of truth)
+
+public static class DisplayTextBounds
+{
+    public const int CardRichTextMaxLines = 12;
+    public const int CardRichTextMaxChars = 600;
+    public const int DetailTextPreviewMaxChars = 200_000;
+    public const int DisplayLabelMaxChars = 512;
+    public const int DetailUrlLabelMaxChars = 2_048;
+    public const int UrlEllipsisMaxInputChars = 2_048;
+
+    public static UiTextPreviewLimits GetLimits() =>
+        CrosspasteFfiMethods.UiTextPreviewLimits();
+
+    /// <summary>
+    /// Bounds and sanitizes <paramref name="text"/> locally in <c>O(maxChars)</c> without
+    /// marshalling multi-megabyte strings across UniFFI, matching
+    /// <c>crosspaste_ui_core::sanitize_bounded_display_text</c> 1:1 on Unicode scalar boundaries.
+    /// </summary>
+    public static UiBoundedDisplayText SanitizeBounded(string? text, int maxChars)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return new UiBoundedDisplayText(string.Empty, WasTruncated: false);
+        }
+        return SanitizeBoundedSpan(text.AsSpan(), originalText: text, maxChars);
+    }
+
+    public static string BoundedLabel(string? text) =>
+        SanitizeBounded(text, DisplayLabelMaxChars).Text;
+
+    public static UiBoundedDisplayText BoundedDetailUrl(string? url) =>
+        SanitizeBounded(url, DetailUrlLabelMaxChars);
+
+    public static UiBoundedDisplayText BoundedDetailText(string? text) =>
+        SanitizeBounded(text, DetailTextPreviewMaxChars);
+
+    /// <summary>
+    /// Pre-clamps an arbitrarily long URL locally in <c>O(maxChars)</c> while preserving head and
+    /// tail segments, matching <c>crosspaste_ui_core::clamp_url_input_for_ellipsis</c> 1:1.
+    /// </summary>
+    public static string ClampUrlInputForEllipsis(string? url, int maxChars = UrlEllipsisMaxInputChars) =>
+        string.IsNullOrEmpty(url)
+            ? string.Empty
+            : ClampUrlSpanForEllipsis(url.AsSpan(), originalText: url, maxChars);
+
+    /// <summary>
+    /// Strips any leading <c>&lt;scheme&gt;://</c> and pre-clamps the remaining slice locally
+    /// without marshalling oversized URLs or data URIs across UniFFI.
+    /// </summary>
+    public static string StripUrlSchemeAndClampForEllipsis(string? url, int maxChars = UrlEllipsisMaxInputChars)
+    {
+        if (string.IsNullOrEmpty(url))
+        {
+            return string.Empty;
+        }
+        var span = url.AsSpan();
+        var schemeIdx = span.IndexOf("://".AsSpan(), StringComparison.Ordinal);
+        if (schemeIdx >= 0)
+        {
+            return ClampUrlSpanForEllipsis(span[(schemeIdx + 3)..], originalText: null, maxChars);
+        }
+        return ClampUrlSpanForEllipsis(span, originalText: url, maxChars);
+    }
+
+    private static UiBoundedDisplayText SanitizeBoundedSpan(
+        ReadOnlySpan<char> span,
+        string? originalText,
+        int maxChars)
+    {
+        if (span.IsEmpty)
+        {
+            return new UiBoundedDisplayText(string.Empty, WasTruncated: false);
+        }
+        if (maxChars <= 0)
+        {
+            return new UiBoundedDisplayText(string.Empty, WasTruncated: true);
+        }
+
+        var hasNul = false;
+        var count = 0;
+        var i = 0;
+        var cutoff = -1;
+        while (i < span.Length)
+        {
+            if (count == maxChars)
+            {
+                cutoff = i;
+                break;
+            }
+            var c = span[i];
+            if (c == '\0')
+            {
+                hasNul = true;
+            }
+            i += StepForwardScalar(span, i);
+            count++;
+        }
+
+        if (cutoff >= 0)
+        {
+            var prefix = span[..cutoff];
+            var sanitized = hasNul ? ReplaceNul(prefix) : prefix.ToString();
+            return new UiBoundedDisplayText(string.Concat(sanitized, "…"), WasTruncated: true);
+        }
+        if (hasNul)
+        {
+            return new UiBoundedDisplayText(ReplaceNul(span), WasTruncated: false);
+        }
+        return new UiBoundedDisplayText(originalText ?? span.ToString(), WasTruncated: false);
+    }
+
+    private static string ClampUrlSpanForEllipsis(
+        ReadOnlySpan<char> span,
+        string? originalText,
+        int maxChars)
+    {
+        if (maxChars <= 0 || span.IsEmpty)
+        {
+            return string.Empty;
+        }
+        if (maxChars <= 3)
+        {
+            return SanitizeBoundedSpan(span, originalText, maxChars).Text;
+        }
+
+        var count = 0;
+        var i = 0;
+        var exceedsLimit = false;
+        var hasNulInPrefix = false;
+        while (i < span.Length)
+        {
+            if (count == maxChars)
+            {
+                exceedsLimit = true;
+                break;
+            }
+            if (span[i] == '\0')
+            {
+                hasNulInPrefix = true;
+            }
+            i += StepForwardScalar(span, i);
+            count++;
+        }
+
+        if (!exceedsLimit)
+        {
+            return hasNulInPrefix ? ReplaceNul(span) : (originalText ?? span.ToString());
+        }
+
+        var available = maxChars - 1; // 1 scalar for '…'
+        var rawHead = (int)Math.Round(available * 0.6, MidpointRounding.AwayFromZero);
+        var headLen = Math.Clamp(rawHead, 1, Math.Max(1, available - 1));
+        var tailLen = available - headLen;
+
+        var headEnd = 0;
+        for (var h = 0; h < headLen && headEnd < span.Length; h++)
+        {
+            headEnd += StepForwardScalar(span, headEnd);
+        }
+
+        var tailStart = span.Length;
+        for (var t = 0; t < tailLen && tailStart > 0; t++)
+        {
+            tailStart -= StepBackwardScalar(span, tailStart);
+        }
+
+        var headSpan = span[..headEnd];
+        var tailSpan = tailLen > 0 ? span[tailStart..] : ReadOnlySpan<char>.Empty;
+        var headStr = headSpan.IndexOf('\0') >= 0 ? ReplaceNul(headSpan) : headSpan.ToString();
+        var tailStr = tailSpan.IsEmpty
+            ? string.Empty
+            : (tailSpan.IndexOf('\0') >= 0 ? ReplaceNul(tailSpan) : tailSpan.ToString());
+        return string.Concat(headStr, "…", tailStr);
+    }
+
+    private static int StepForwardScalar(ReadOnlySpan<char> span, int index) =>
+        char.IsHighSurrogate(span[index]) && index + 1 < span.Length && char.IsLowSurrogate(span[index + 1])
+            ? 2
+            : 1;
+
+    private static int StepBackwardScalar(ReadOnlySpan<char> span, int endIndex) =>
+        endIndex >= 2 && char.IsLowSurrogate(span[endIndex - 1]) && char.IsHighSurrogate(span[endIndex - 2])
+            ? 2
+            : 1;
+
+    private static string ReplaceNul(ReadOnlySpan<char> span)
+    {
+        var chars = new char[span.Length];
+        for (var i = 0; i < span.Length; i++)
+        {
+            chars[i] = span[i] == '\0' ? '\uFFFD' : span[i];
+        }
+        return new string(chars);
+    }
+}
+
 // MARK: - URL Scheme Stripping & 60% Middle Ellipsis (1:1 with Kotlin UrlUtils.kt)
 
 public readonly record struct TextLayoutMetrics(
@@ -588,7 +785,7 @@ public sealed class UrlMiddleEllipsisFormatter
         Func<string, double, bool>? fitsSingleLine = null)
     {
         var clampedLines = Math.Max(1, maxLines);
-        var text = RemoveUrlScheme(url);
+        var text = DisplayTextBounds.StripUrlSchemeAndClampForEllipsis(url);
         if (string.IsNullOrEmpty(text) || availableWidth <= 1.0)
         {
             return text;
@@ -924,8 +1121,8 @@ public readonly record struct FileCardDisplayInfo(string? Title, string Subtitle
 
 public static class RichTextPreviewHelper
 {
-    public const int PreviewMaxLines = 20;
-    public const int PreviewMaxChars = 1600;
+    public const int PreviewMaxLines = DisplayTextBounds.CardRichTextMaxLines;
+    public const int PreviewMaxChars = DisplayTextBounds.CardRichTextMaxChars;
     public const int MaxRtfInputBytes = 2 * 1024 * 1024;
 
     /// <summary>

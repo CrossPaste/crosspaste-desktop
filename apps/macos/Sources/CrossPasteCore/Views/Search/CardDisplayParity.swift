@@ -106,6 +106,161 @@ public enum CardColorAccessibility {
     }
 }
 
+// MARK: - Shared Display & Preview Text Bounds (crosspaste-ui-core single source of truth)
+
+public enum DisplayTextBounds {
+    public static let limits: UiTextPreviewLimits = CrossPasteFFI.uiTextPreviewLimits()
+
+    /// Bounds and sanitizes `text` locally in O(maxChars) without marshalling multi-megabyte
+    /// strings across UniFFI, matching `crosspaste_ui_core::sanitize_bounded_display_text` 1:1.
+    public static func sanitizeBounded(_ text: String, maxChars: Int) -> UiBoundedDisplayText {
+        sanitizeBoundedScalars(text[...].unicodeScalars, originalText: text, maxChars: maxChars)
+    }
+
+    public static func boundedLabel(_ text: String) -> String {
+        sanitizeBounded(text, maxChars: Int(limits.displayLabelMaxChars)).text
+    }
+
+    public static func boundedDetailUrl(_ url: String) -> UiBoundedDisplayText {
+        sanitizeBounded(url, maxChars: Int(limits.detailUrlLabelMaxChars))
+    }
+
+    public static func boundedDetailText(_ text: String) -> UiBoundedDisplayText {
+        sanitizeBounded(text, maxChars: Int(limits.detailTextPreviewMaxChars))
+    }
+
+    /// Pre-clamps an arbitrarily long URL locally in O(maxChars) while preserving head and tail
+    /// segments, matching `crosspaste_ui_core::clamp_url_input_for_ellipsis` 1:1 without FFI copy.
+    public static func clampUrlInputForEllipsis(
+        _ url: String,
+        maxChars: Int = Int(limits.urlEllipsisMaxInputChars)
+    ) -> String {
+        clampUrlScalarsForEllipsis(url[...].unicodeScalars, originalText: url, maxChars: maxChars)
+    }
+
+    /// Strips any leading `<scheme>://` and pre-clamps the remaining slice locally without
+    /// marshalling oversized URLs/data-URIs across UniFFI.
+    public static func stripUrlSchemeAndClampForEllipsis(
+        _ url: String,
+        maxChars: Int = Int(limits.urlEllipsisMaxInputChars)
+    ) -> String {
+        let strippedSlice: Substring
+        if let range = url.range(of: "://", options: .literal) {
+            strippedSlice = url[range.upperBound...]
+        } else {
+            strippedSlice = url[...]
+        }
+        return clampUrlScalarsForEllipsis(
+            strippedSlice.unicodeScalars,
+            originalText: nil,
+            maxChars: maxChars
+        )
+    }
+
+    private static func sanitizeBoundedScalars(
+        _ scalars: Substring.UnicodeScalarView,
+        originalText: String?,
+        maxChars: Int
+    ) -> UiBoundedDisplayText {
+        guard !scalars.isEmpty else {
+            return UiBoundedDisplayText(text: "", wasTruncated: false)
+        }
+        guard maxChars > 0 else {
+            return UiBoundedDisplayText(text: "", wasTruncated: true)
+        }
+
+        var index = scalars.startIndex
+        var count = 0
+        var hasNul = false
+        var cutoff: String.UnicodeScalarView.Index?
+        while index < scalars.endIndex {
+            if count == maxChars {
+                cutoff = index
+                break
+            }
+            if scalars[index] == "\0" {
+                hasNul = true
+            }
+            index = scalars.index(after: index)
+            count += 1
+        }
+
+        if let cutoff {
+            let prefix = String(scalars[..<cutoff])
+            let sanitized = hasNul
+                ? prefix.replacingOccurrences(of: "\0", with: "\u{FFFD}", options: .literal)
+                : prefix
+            return UiBoundedDisplayText(text: sanitized + "…", wasTruncated: true)
+        }
+        let full = originalText ?? String(scalars)
+        if hasNul {
+            return UiBoundedDisplayText(
+                text: full.replacingOccurrences(of: "\0", with: "\u{FFFD}", options: .literal),
+                wasTruncated: false
+            )
+        }
+        return UiBoundedDisplayText(text: full, wasTruncated: false)
+    }
+
+    private static func clampUrlScalarsForEllipsis(
+        _ scalars: Substring.UnicodeScalarView,
+        originalText: String?,
+        maxChars: Int
+    ) -> String {
+        guard maxChars > 0, !scalars.isEmpty else {
+            return ""
+        }
+        if maxChars <= 3 {
+            return sanitizeBoundedScalars(scalars, originalText: originalText, maxChars: maxChars).text
+        }
+
+        var probe = scalars.startIndex
+        var count = 0
+        var exceedsLimit = false
+        var hasNulInPrefix = false
+        while probe < scalars.endIndex {
+            if count == maxChars {
+                exceedsLimit = true
+                break
+            }
+            if scalars[probe] == "\0" {
+                hasNulInPrefix = true
+            }
+            probe = scalars.index(after: probe)
+            count += 1
+        }
+
+        if !exceedsLimit {
+            let full = originalText ?? String(scalars)
+            return hasNulInPrefix
+                ? full.replacingOccurrences(of: "\0", with: "\u{FFFD}", options: .literal)
+                : full
+        }
+
+        let available = maxChars - 1 // 1 scalar for '…'
+        let rawHead = Int((Double(available) * 0.6).rounded())
+        let headLen = min(max(rawHead, 1), max(1, available - 1))
+        let tailLen = available - headLen
+
+        var headEnd = scalars.startIndex
+        for _ in 0 ..< headLen {
+            headEnd = scalars.index(after: headEnd)
+        }
+
+        var tailStart = scalars.endIndex
+        for _ in 0 ..< tailLen {
+            tailStart = scalars.index(before: tailStart)
+        }
+
+        let headStr = String(scalars[..<headEnd])
+        let tailStr = tailLen > 0 ? String(scalars[tailStart...]) : ""
+        let combined = headStr + "…" + tailStr
+        return combined.unicodeScalars.contains("\0")
+            ? combined.replacingOccurrences(of: "\0", with: "\u{FFFD}", options: .literal)
+            : combined
+    }
+}
+
 // MARK: - URL Scheme Stripping & Middle Ellipsis (1:1 with Kotlin UrlUtils.kt)
 
 public final class UrlMiddleEllipsisFormatter: @unchecked Sendable {
@@ -138,7 +293,7 @@ public final class UrlMiddleEllipsisFormatter: @unchecked Sendable {
         ellipsisPosition: CGFloat = 0.6
     ) -> String {
         let clampedLines = max(1, maxLines)
-        let text = Self.removeUrlScheme(url)
+        let text = DisplayTextBounds.stripUrlSchemeAndClampForEllipsis(url)
         guard !text.isEmpty, availableWidth > 1 else {
             return text
         }
@@ -707,7 +862,7 @@ public struct UrlBottomSolidView: View {
 
         VStack(alignment: .leading, spacing: CrossPasteUISize.tiny4X) {
             if let title, !title.isEmpty {
-                Text(title)
+                Text(DisplayTextBounds.boundedLabel(title))
                     .font(theme.font(size: 14, weight: .bold))
                     .foregroundStyle(theme.onSurface)
                     .lineLimit(1)
@@ -744,7 +899,7 @@ public struct FileBottomSolidView: View {
 
         VStack(alignment: .leading, spacing: CrossPasteUISize.tiny4X) {
             if let title = displayInfo.title, !title.isEmpty {
-                Text(title)
+                Text(DisplayTextBounds.boundedLabel(title))
                     .font(theme.font(size: 14, weight: .bold))
                     .foregroundStyle(theme.onSurface)
                     .lineLimit(1)
@@ -752,7 +907,7 @@ public struct FileBottomSolidView: View {
             }
 
             if !displayInfo.subtitle.isEmpty {
-                Text(displayInfo.subtitle)
+                Text(DisplayTextBounds.boundedLabel(displayInfo.subtitle))
                     .font(theme.font(size: 12, weight: .regular))
                     .foregroundStyle(theme.onSurface.opacity(0.65))
                     .lineLimit(subtitleMaxLines)

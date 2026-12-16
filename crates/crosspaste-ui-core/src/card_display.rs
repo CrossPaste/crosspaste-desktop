@@ -7,6 +7,7 @@
 //! (Phase 1 / Step 1D). All behavior matches the Kotlin source of truth in
 //! `~/crosspaste-desktop` 1:1.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crosspaste_core::codec;
@@ -1068,6 +1069,127 @@ pub fn url_char_budget(card_width: i32, max_lines: usize) -> usize {
 }
 
 // =============================================================================
+// Shared Display & Preview Text Bounds (macOS / Windows / Linux single source of truth)
+// =============================================================================
+
+/// Maximum paragraphs kept when materializing HTML/RTF card previews (cards clamp visually to
+/// ~9 lines, so 12 paragraphs / 600 chars preserves full visual fidelity across all card heights
+/// while keeping per-card rich-text allocations small).
+pub const CARD_RICH_TEXT_PREVIEW_MAX_LINES: u32 = 12;
+/// Maximum UTF-16 / character units kept when materializing HTML/RTF card previews.
+pub const CARD_RICH_TEXT_PREVIEW_MAX_CHARS: u32 = 600;
+/// Maximum characters rendered in the detail dialog text preview body (full copy still uses the
+/// untruncated clipboard payload).
+pub const DETAIL_TEXT_PREVIEW_MAX_CHARS: u32 = 200_000;
+/// Maximum Unicode scalar values passed to single-line or compact title/label widgets.
+pub const DISPLAY_LABEL_MAX_CHARS: u32 = 512;
+/// Maximum Unicode scalar values passed to wrapped raw URL labels in detail dialogs.
+pub const DETAIL_URL_LABEL_MAX_CHARS: u32 = 2_048;
+/// Maximum Unicode scalar values passed into native binary-search URL ellipsis formatters so
+/// multi-megabyte data URIs cannot stall font shaping or allocate huge character arrays.
+pub const URL_ELLIPSIS_MAX_INPUT_CHARS: u32 = 2_048;
+
+/// Snapshot of shared cross-platform UI text & rich-text preview bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiTextPreviewLimits {
+    pub card_rich_text_max_lines: u32,
+    pub card_rich_text_max_chars: u32,
+    pub detail_text_preview_max_chars: u32,
+    pub display_label_max_chars: u32,
+    pub detail_url_label_max_chars: u32,
+    pub url_ellipsis_max_input_chars: u32,
+}
+
+/// Returns the canonical cross-platform UI text & rich-text preview bounds.
+pub const fn ui_text_preview_limits() -> UiTextPreviewLimits {
+    UiTextPreviewLimits {
+        card_rich_text_max_lines: CARD_RICH_TEXT_PREVIEW_MAX_LINES,
+        card_rich_text_max_chars: CARD_RICH_TEXT_PREVIEW_MAX_CHARS,
+        detail_text_preview_max_chars: DETAIL_TEXT_PREVIEW_MAX_CHARS,
+        display_label_max_chars: DISPLAY_LABEL_MAX_CHARS,
+        detail_url_label_max_chars: DETAIL_URL_LABEL_MAX_CHARS,
+        url_ellipsis_max_input_chars: URL_ELLIPSIS_MAX_INPUT_CHARS,
+    }
+}
+
+/// Result of [`sanitize_bounded_display_text`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedDisplayText {
+    pub text: String,
+    pub was_truncated: bool,
+}
+
+/// Zero-allocation fast-path version of [`sanitize_bounded_display_text`] for Rust shells.
+///
+/// Scans at most `max_chars + 1` Unicode scalar values so corrupted multi-megabyte payloads never
+/// scan the tail or explode heap usage. Embedded NUL bytes within the kept prefix are replaced
+/// with `U+FFFD`; truncated strings receive a trailing `'…'`.
+pub fn sanitize_bounded_display_text_cow<'a>(
+    input: &'a str,
+    max_chars: usize,
+) -> (Cow<'a, str>, bool) {
+    if max_chars == 0 {
+        return (Cow::Borrowed(""), !input.is_empty());
+    }
+    let mut has_nul = false;
+    let mut cutoff_byte = None;
+    for (count, (byte_idx, ch)) in input.char_indices().enumerate() {
+        if count == max_chars {
+            cutoff_byte = Some(byte_idx);
+            break;
+        }
+        if ch == '\0' {
+            has_nul = true;
+        }
+    }
+    match cutoff_byte {
+        Some(end) => {
+            let prefix = &input[..end];
+            let mut out = if has_nul {
+                prefix.replace('\0', "\u{FFFD}")
+            } else {
+                let mut s = String::with_capacity(prefix.len() + '…'.len_utf8());
+                s.push_str(prefix);
+                s
+            };
+            out.push('…');
+            (Cow::Owned(out), true)
+        }
+        None if has_nul => (Cow::Owned(input.replace('\0', "\u{FFFD}")), false),
+        None => (Cow::Borrowed(input), false),
+    }
+}
+
+/// Bounds and sanitizes display text to at most `max_chars` Unicode scalar values, replacing any
+/// embedded NUL bytes with `U+FFFD` and appending `'…'` when truncated.
+pub fn sanitize_bounded_display_text(input: &str, max_chars: usize) -> BoundedDisplayText {
+    let (cow, was_truncated) = sanitize_bounded_display_text_cow(input, max_chars);
+    BoundedDisplayText {
+        text: cow.into_owned(),
+        was_truncated,
+    }
+}
+
+/// Pre-clamps an arbitrarily long URL (e.g. a multi-megabyte `data:` URI) while preserving both
+/// its leading host/path and trailing segment before handing it to native pixel-measured middle
+/// ellipsis formatters. Runs in `O(max_chars)` time and memory.
+pub fn clamp_url_input_for_ellipsis(url: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let clamped = if max_chars <= 3 {
+        return sanitize_bounded_display_text(url, max_chars).text;
+    } else {
+        middle_ellipsis_url(url, max_chars, 0.6)
+    };
+    if clamped.contains('\0') {
+        clamped.replace('\0', "\u{FFFD}")
+    } else {
+        clamped
+    }
+}
+
+// =============================================================================
 // Title Edit Decision (1:1 Kotlin `TitleEditCommitter.kt`)
 // =============================================================================
 
@@ -1289,8 +1411,8 @@ pub fn compute_card_drag_anchor_point(
 // Rich Text Preview Truncation, Digests, HTML Preview, Style Merge & RTF Helpers
 // =============================================================================
 
-pub const RICH_TEXT_PREVIEW_MAX_LINES: u32 = 20;
-pub const RICH_TEXT_PREVIEW_MAX_CHARS: u32 = 1600;
+pub const RICH_TEXT_PREVIEW_MAX_LINES: u32 = CARD_RICH_TEXT_PREVIEW_MAX_LINES;
+pub const RICH_TEXT_PREVIEW_MAX_CHARS: u32 = CARD_RICH_TEXT_PREVIEW_MAX_CHARS;
 pub const RICH_TEXT_MAX_RTF_INPUT_BYTES: u32 = 2 * 1024 * 1024;
 pub const RTF_PREVIEW_MAX_HEADER_BYTES: u32 = 64 * 1024;
 pub const RTF_PREVIEW_MAX_OUTPUT_BYTES: u32 = 48 * 1024;
@@ -1340,7 +1462,7 @@ pub fn truncate_rich_text_for_preview(
         if paragraphs.len() >= max_lines || remaining_chars == 0 {
             break;
         }
-        let mut runs = Vec::with_capacity(paragraph.runs.len());
+        let mut runs = Vec::with_capacity(paragraph.runs.len().min(remaining_chars));
         for run in paragraph.runs {
             if remaining_chars == 0 {
                 break;
@@ -2993,5 +3115,92 @@ mod tests {
             inject_rtf_default_font_size(r#"{\rtf1\ansi {\b Bold}\par \plain Reset}"#, 14.0);
         assert!(injected.contains(r"\fs28"));
         assert!(injected.contains(r"\plain\fs28"));
+    }
+
+    #[test]
+    fn shared_text_preview_limits_and_sanitizers_bound_large_inputs() {
+        let limits = ui_text_preview_limits();
+        assert_eq!(limits.card_rich_text_max_lines, 12);
+        assert_eq!(limits.card_rich_text_max_chars, 600);
+        assert_eq!(limits.detail_text_preview_max_chars, 200_000);
+        assert_eq!(limits.display_label_max_chars, 512);
+        assert_eq!(limits.detail_url_label_max_chars, 2_048);
+        assert_eq!(limits.url_ellipsis_max_input_chars, 2_048);
+
+        let clean = sanitize_bounded_display_text("hello", 10);
+        assert_eq!(clean.text, "hello");
+        assert!(!clean.was_truncated);
+
+        let exact = sanitize_bounded_display_text("你好世界", 4);
+        assert_eq!(exact.text, "你好世界");
+        assert!(!exact.was_truncated);
+
+        let trunc = sanitize_bounded_display_text("你好世界!", 4);
+        assert_eq!(trunc.text, "你好世界…");
+        assert!(trunc.was_truncated);
+
+        let nul_and_trunc = sanitize_bounded_display_text("a\0b\0cdef", 4);
+        assert_eq!(nul_and_trunc.text, "a\u{FFFD}b\u{FFFD}…");
+        assert!(nul_and_trunc.was_truncated);
+
+        let nul_within = sanitize_bounded_display_text("a\0b", 10);
+        assert_eq!(nul_within.text, "a\u{FFFD}b");
+        assert!(!nul_within.was_truncated);
+
+        let zero = sanitize_bounded_display_text("abc", 0);
+        assert_eq!(zero.text, "");
+        assert!(zero.was_truncated);
+
+        let zero_empty = sanitize_bounded_display_text("", 0);
+        assert_eq!(zero_empty.text, "");
+        assert!(!zero_empty.was_truncated);
+
+        // Zero-allocation Cow fast path borrows unchanged strings.
+        let (cow, was_trunc) = sanitize_bounded_display_text_cow("plain-ascii", 32);
+        assert!(matches!(cow, Cow::Borrowed("plain-ascii")));
+        assert!(!was_trunc);
+
+        // Pre-clamping a huge URL preserves head + tail and replaces embedded NULs.
+        let huge_url = format!(
+            "example.com/start/{}/end-segment\0tail",
+            "x".repeat(100_000)
+        );
+        let clamped = clamp_url_input_for_ellipsis(&huge_url, 64);
+        assert_eq!(clamped.chars().count(), 64);
+        assert!(clamped.starts_with("example.com/start/"));
+        assert!(clamped.contains('…'));
+        assert!(clamped.ends_with("end-segment\u{FFFD}tail"));
+        assert!(!clamped.contains('\0'));
+
+        assert_eq!(clamp_url_input_for_ellipsis("abcdef", 3), "abc…");
+        assert_eq!(clamp_url_input_for_ellipsis("abcdef", 0), "");
+
+        // Truncated rich-text previews must not retain original multi-thousand run capacity.
+        let mut many_runs_html = String::from("<p>");
+        for i in 0..3_600 {
+            if i % 2 == 0 {
+                many_runs_html.push_str("<b>a</b>");
+            } else {
+                many_runs_html.push_str("<i>b</i>");
+            }
+        }
+        many_runs_html.push_str("</p>");
+        let preview = parse_html_preview(
+            &many_runs_html,
+            CARD_RICH_TEXT_PREVIEW_MAX_LINES as usize,
+            CARD_RICH_TEXT_PREVIEW_MAX_CHARS as usize,
+        )
+        .expect("html preview");
+        assert_eq!(preview.paragraphs.len(), 1);
+        assert_eq!(
+            preview.paragraphs[0].runs.len(),
+            CARD_RICH_TEXT_PREVIEW_MAX_CHARS as usize
+        );
+        assert!(
+            preview.paragraphs[0].runs.capacity() <= CARD_RICH_TEXT_PREVIEW_MAX_CHARS as usize,
+            "retained run capacity {} should not exceed preview char budget {}",
+            preview.paragraphs[0].runs.capacity(),
+            CARD_RICH_TEXT_PREVIEW_MAX_CHARS
+        );
     }
 }

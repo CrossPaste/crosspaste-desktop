@@ -67,7 +67,7 @@ public struct PasteDetailSheetView: View {
 
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(detail.title ?? localeStore.pasteKindTitle(for: detail.kind))
+                Text(DisplayTextBounds.boundedLabel(detail.title ?? localeStore.pasteKindTitle(for: detail.kind)))
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(fg)
                     .lineLimit(1)
@@ -223,25 +223,33 @@ public struct PasteDetailSheetView: View {
 
                 case .url:
                     if let title = detail.urlTitle, !title.isEmpty {
-                        Text(title)
+                        Text(DisplayTextBounds.boundedLabel(title))
                             .font(.system(size: 14, weight: .semibold))
                             .textSelection(.enabled)
                     }
                     if let raw = detail.url, !raw.isEmpty {
-                        Text(raw)
-                            .font(.system(size: 13, design: .monospaced))
-                            .foregroundStyle(.blue)
-                            .textSelection(.enabled)
+                        let boundedUrl = DisplayTextBounds.boundedDetailUrl(raw)
+                        if boundedUrl.wasTruncated {
+                            Text(boundedUrl.text)
+                                .font(.system(size: 13, design: .monospaced))
+                                .foregroundStyle(.blue)
+                        } else {
+                            Text(boundedUrl.text)
+                                .font(.system(size: 13, design: .monospaced))
+                                .foregroundStyle(.blue)
+                                .textSelection(.enabled)
+                        }
                     }
 
                 case .text, .html, .rtf, .unknown:
-                    let bodyText = detail.fullText ?? detail.html ?? detail.rtf ?? ""
-                    if bodyText.isEmpty {
+                    let rawBodyText = detail.fullText ?? detail.html ?? detail.rtf ?? ""
+                    if rawBodyText.isEmpty {
                         Text(localeStore.t("no_text_preview_available"))
                             .font(.system(size: 13))
                             .foregroundStyle(.secondary)
                     } else {
-                        Text(bodyText)
+                        let boundedBody = DisplayTextBounds.boundedDetailText(rawBodyText)
+                        Text(boundedBody.text)
                             .font(.system(size: 13))
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)

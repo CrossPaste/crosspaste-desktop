@@ -325,6 +325,79 @@ public sealed class CardDisplayParityTests
     }
 
     [Fact]
+    [Trait("Category", "FfiSmoke")]
+    public void DisplayTextBounds_MatchesSharedFfiLimitsAndBoundsLargeInputs()
+    {
+        var limits = DisplayTextBounds.GetLimits();
+        Assert.Equal((uint)DisplayTextBounds.CardRichTextMaxLines, limits.CardRichTextMaxLines);
+        Assert.Equal((uint)DisplayTextBounds.CardRichTextMaxChars, limits.CardRichTextMaxChars);
+        Assert.Equal((uint)DisplayTextBounds.DetailTextPreviewMaxChars, limits.DetailTextPreviewMaxChars);
+        Assert.Equal((uint)DisplayTextBounds.DisplayLabelMaxChars, limits.DisplayLabelMaxChars);
+        Assert.Equal((uint)DisplayTextBounds.DetailUrlLabelMaxChars, limits.DetailUrlLabelMaxChars);
+        Assert.Equal((uint)DisplayTextBounds.UrlEllipsisMaxInputChars, limits.UrlEllipsisMaxInputChars);
+        Assert.Equal(DisplayTextBounds.CardRichTextMaxLines, RichTextPreviewHelper.PreviewMaxLines);
+        Assert.Equal(DisplayTextBounds.CardRichTextMaxChars, RichTextPreviewHelper.PreviewMaxChars);
+
+        var hugeDetail = new string('a', DisplayTextBounds.DetailTextPreviewMaxChars + 256);
+        var boundedDetail = DisplayTextBounds.BoundedDetailText(hugeDetail);
+        Assert.True(boundedDetail.WasTruncated);
+        Assert.Equal(DisplayTextBounds.DetailTextPreviewMaxChars + 1, boundedDetail.Text.Length);
+        Assert.EndsWith("…", boundedDetail.Text, StringComparison.Ordinal);
+
+        var hugeUrl = "https://example.com/start/" + new string('x', 100_000) + "/tail-segment";
+        var formatter = new UrlMiddleEllipsisFormatter();
+        var formatted = formatter.Format(
+            hugeUrl,
+            maxLines: 1,
+            availableWidth: 210,
+            measure: (text, maxLines, width) =>
+            {
+                var charsPerLine = Math.Max(1, (int)Math.Floor(width / 7.0));
+                var overflow = text.Length > charsPerLine * maxLines;
+                return new TextLayoutMetrics(1, overflow, [Math.Min(text.Length, charsPerLine)]);
+            });
+        Assert.StartsWith("example.com/", formatted, StringComparison.Ordinal);
+        Assert.Contains("…", formatted, StringComparison.Ordinal);
+        Assert.EndsWith("tail-segment", formatted, StringComparison.Ordinal);
+        Assert.True(formatted.Length <= DisplayTextBounds.UrlEllipsisMaxInputChars);
+
+        // Local O(maxChars) C# implementations must match Rust FFI 1:1 on scalar, surrogate-pair, and NUL cases.
+        (string Input, int Cap)[] samples =
+        [
+            ("", 0),
+            ("abc", 0),
+            ("hello", 10),
+            ("你好世界", 4),
+            ("你好世界!", 4),
+            ("😀😀😀", 2),
+            ("a\0b\0cdef", 4),
+            ("a\0b", 10),
+        ];
+        foreach (var (input, cap) in samples)
+        {
+            Assert.Equal(
+                CrosspasteFfiMethods.SanitizeBoundedDisplayText(input, (uint)cap),
+                DisplayTextBounds.SanitizeBounded(input, cap));
+        }
+
+        (string Input, int Cap)[] urlSamples =
+        [
+            ("example.com/short", 64),
+            ("example.com/a\0b/tail", 64),
+            ("example.com/start/" + string.Concat(Enumerable.Repeat("😀", 40)) + "/end\0tail", 24),
+            ("abcdef", 4),
+            ("abcdef", 3),
+            ("abcdef", 0),
+        ];
+        foreach (var (input, cap) in urlSamples)
+        {
+            Assert.Equal(
+                CrosspasteFfiMethods.ClampUrlInputForEllipsis(input, (uint)cap),
+                DisplayTextBounds.ClampUrlInputForEllipsis(input, cap));
+        }
+    }
+
+    [Fact]
     public void HistoryStoreAndSyncProgressBridge_ApplyMonotonicSnapshotsAndClearOnDetach()
     {
         var dispatcher = new ManualUiDispatcher();

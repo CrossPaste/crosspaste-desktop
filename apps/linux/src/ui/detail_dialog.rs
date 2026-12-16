@@ -14,7 +14,10 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crosspaste_ui_core::{PasteDetailViewModel, PasteKind, PasteTagViewModel, ThemePalette};
+use crosspaste_ui_core::{
+    DETAIL_TEXT_PREVIEW_MAX_CHARS, PasteDetailViewModel, PasteKind, PasteTagViewModel,
+    ThemePalette, sanitize_bounded_display_text_cow,
+};
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::pango;
@@ -750,11 +753,9 @@ fn build_url_detail_body(
         .or(detail.full_text.as_deref())
         .filter(|s| !s.trim().is_empty())
     {
-        let is_truncated = url.chars().nth(MAX_GTK_DETAIL_URL_LABEL_CHARS).is_some();
-        let url_lbl = gtk4::Label::new(Some(&sanitize_bounded_gtk_label(
-            url,
-            MAX_GTK_DETAIL_URL_LABEL_CHARS,
-        )));
+        let (bounded_url, is_truncated) =
+            sanitize_bounded_display_text_cow(url, MAX_GTK_DETAIL_URL_LABEL_CHARS);
+        let url_lbl = gtk4::Label::new(Some(bounded_url.as_ref()));
         url_lbl.add_css_class("cp-detail-url-raw");
         url_lbl.set_xalign(0.0);
         url_lbl.set_wrap(true);
@@ -822,7 +823,7 @@ fn build_text_detail_body(
         return box_wrap.upcast();
     };
 
-    let safe = sanitize_for_gtk_label(text);
+    let (safe, _) = sanitize_bounded_display_text_cow(text, DETAIL_TEXT_PREVIEW_MAX_CHARS as usize);
     let text_view = gtk4::TextView::new();
     text_view.add_css_class("cp-detail-textview");
     text_view.set_editable(false);

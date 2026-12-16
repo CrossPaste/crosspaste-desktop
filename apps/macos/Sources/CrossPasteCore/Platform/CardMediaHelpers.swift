@@ -13,8 +13,8 @@ import Vision
 // MARK: - Bounded RTF Preview Truncator (off-main-thread, prevents MainActor stalls on large RTF)
 
 public enum RtfPreviewTruncator {
-    public static let maxPreviewLines = 20
-    public static let maxPreviewChars = 1600
+    public static let maxPreviewLines = Int(DisplayTextBounds.limits.cardRichTextMaxLines)
+    public static let maxPreviewChars = Int(DisplayTextBounds.limits.cardRichTextMaxChars)
     public static let maxHeaderBytes = 64 * 1024
     public static let maxOutputBytes = 48 * 1024
     public static let maxInputBytes = 2 * 1024 * 1024
@@ -106,12 +106,11 @@ private final class CachedSwiftUIAttributedStringBox: NSObject {
 public final class RichTextPreviewCache: @unchecked Sendable {
     public static let shared = RichTextPreviewCache()
 
-    /// Preview bounds for card rendering (cards render with `.lineLimit(9)`, so clamping parsed
-    /// HTML documents to 12 paragraphs / 600 characters off the main thread preserves visual
-    /// fidelity at all window heights while slashing per-card `AttributedString` dictionary
-    /// allocations and main-thread conversion cost by ~8–10×).
-    public static let maxHtmlPreviewParagraphs = 12
-    public static let maxHtmlPreviewChars = 600
+    /// Preview bounds for card rendering (shared with Windows/Linux via `crosspaste-ui-core`:
+    /// cards render with `.lineLimit(9)`, so clamping parsed HTML/RTF documents to 12 paragraphs /
+    /// 600 characters off the main thread preserves visual fidelity while slashing allocations).
+    public static let maxHtmlPreviewParagraphs = Int(DisplayTextBounds.limits.cardRichTextMaxLines)
+    public static let maxHtmlPreviewChars = Int(DisplayTextBounds.limits.cardRichTextMaxChars)
 
     private let lock = NSLock()
     private var trimGeneration: UInt64 = 0
@@ -146,62 +145,17 @@ public final class RichTextPreviewCache: @unchecked Sendable {
         swiftUIAttributedCache.removeAllObjects()
     }
 
-    /// Clamps a normalized `RichTextDocument` to card preview bounds (`maxParagraphs` paragraphs
-    /// and `maxChars` characters total) off the main thread before AppKit/SwiftUI attribute runs
-    /// are materialized.
+    /// Clamps a normalized `RichTextDocument` to card preview bounds via `crosspaste-ui-core`.
     public static func clampDocumentForPreview(
         _ document: RichTextDocument,
         maxParagraphs: Int = maxHtmlPreviewParagraphs,
         maxChars: Int = maxHtmlPreviewChars
     ) -> RichTextDocument {
-        guard maxParagraphs > 0, maxChars > 0, !document.paragraphs.isEmpty else {
-            return RichTextDocument(paragraphs: [RichTextParagraph(runs: [])])
-        }
-        var outParagraphs: [RichTextParagraph] = []
-        outParagraphs.reserveCapacity(min(document.paragraphs.count, maxParagraphs))
-        var remainingChars = maxChars
-
-        for (index, paragraph) in document.paragraphs.enumerated() {
-            if outParagraphs.count >= maxParagraphs || remainingChars <= 0 {
-                break
-            }
-            if index > 0 {
-                remainingChars -= 1 // account for '\n' separator
-                if remainingChars <= 0 {
-                    break
-                }
-            }
-            if paragraph.runs.isEmpty {
-                outParagraphs.append(RichTextParagraph(runs: []))
-                continue
-            }
-            var clampedRuns: [RichTextRun] = []
-            clampedRuns.reserveCapacity(paragraph.runs.count)
-            for run in paragraph.runs {
-                guard !run.text.isEmpty else { continue }
-                if remainingChars <= 0 {
-                    break
-                }
-                let runCount = run.text.count
-                if runCount <= remainingChars {
-                    clampedRuns.append(run)
-                    remainingChars -= runCount
-                } else {
-                    let prefixText = String(run.text.prefix(remainingChars))
-                    if !prefixText.isEmpty {
-                        clampedRuns.append(RichTextRun(text: prefixText, style: run.style))
-                    }
-                    remainingChars = 0
-                    break
-                }
-            }
-            outParagraphs.append(RichTextParagraph(runs: clampedRuns))
-        }
-
-        if outParagraphs.isEmpty {
-            outParagraphs.append(RichTextParagraph(runs: []))
-        }
-        return RichTextDocument(paragraphs: outParagraphs)
+        CrossPasteFFI.truncateRichTextForPreview(
+            document: document,
+            maxLines: UInt32(max(0, maxParagraphs)),
+            maxChars: UInt32(max(0, maxChars))
+        )
     }
 
     public func cached(key: String) -> NSAttributedString? {
@@ -272,13 +226,24 @@ public final class RichTextPreviewCache: @unchecked Sendable {
                 guard let self, let operation, !operation.isCancelled, !cancelled.isCancelled else {
                     return
                 }
-                let document = autoreleasepool {
-                    Self.clampDocumentForPreview(CrossPasteFFI.parseHtmlToRichText(html: html))
+                let document: RichTextDocument? = autoreleasepool {
+                    CrossPasteFFI.parseHtmlPreview(
+                        html: html,
+                        maxLines: DisplayTextBounds.limits.cardRichTextMaxLines,
+                        maxChars: DisplayTextBounds.limits.cardRichTextMaxChars
+                    )
                 }
                 guard !operation.isCancelled,
                       !cancelled.isCancelled,
                       self.currentTrimGeneration() == startGeneration
                 else {
+                    return
+                }
+                guard let document else {
+                    Task { @MainActor in
+                        guard !cancelled.isCancelled else { return }
+                        completion(nil)
+                    }
                     return
                 }
                 Task { @MainActor [weak self] in

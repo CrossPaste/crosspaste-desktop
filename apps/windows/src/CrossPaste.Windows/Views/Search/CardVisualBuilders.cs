@@ -667,7 +667,7 @@ internal static class CardVisualBuilders
         {
             var titleBlock = new TextBlock
             {
-                Text = title!,
+                Text = DisplayTextBounds.BoundedLabel(title!),
                 FontSize = 14,
                 FontWeight = FontWeights.Bold,
                 Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnSurface),
@@ -728,7 +728,7 @@ internal static class CardVisualBuilders
         {
             var titleBlock = new TextBlock
             {
-                Text = displayInfo.Title!,
+                Text = DisplayTextBounds.BoundedLabel(displayInfo.Title!),
                 FontSize = 14,
                 FontWeight = FontWeights.Bold,
                 Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnSurface),
@@ -746,7 +746,7 @@ internal static class CardVisualBuilders
         {
             var subtitleBlock = new TextBlock
             {
-                Text = displayInfo.Subtitle,
+                Text = DisplayTextBounds.BoundedLabel(displayInfo.Subtitle),
                 FontSize = 12,
                 Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnSurface, 0.65),
                 MaxLines = subtitleMaxLines,

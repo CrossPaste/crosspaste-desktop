@@ -653,6 +653,10 @@ public struct PasteCardRowView: View {
         card.title ?? localeStore.pasteKindTitle(for: card.kind)
     }
 
+    private var boundedDisplayTitle: String {
+        DisplayTextBounds.boundedLabel(displayTitle)
+    }
+
     private var richPreviewCacheKey: String? {
         guard card.kind == .html || card.kind == .rtf else { return nil }
         let resolvedColors = CardColorAccessibility.resolveRichTextColors(
@@ -1545,13 +1549,13 @@ public struct PasteCardRowView: View {
                     )
                     .frame(height: metrics.cardTitleEditorHeight)
                 } else if forDragSnapshot {
-                    Text(displayTitle)
+                    Text(boundedDisplayTitle)
                         .crossPasteFont(size: metrics.cardTitleFontSize, weight: .medium)
                         .foregroundStyle(fg)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 } else {
-                    Text(displayTitle)
+                    Text(boundedDisplayTitle)
                         .crossPasteFont(size: metrics.cardTitleFontSize, weight: .medium)
                         .foregroundStyle(fg)
                         .lineLimit(1)

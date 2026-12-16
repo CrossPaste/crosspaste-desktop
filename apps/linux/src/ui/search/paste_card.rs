@@ -11,9 +11,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crosspaste_ui_core::{
-    ConnectedDeviceViewModel, PasteCardViewModel, PasteDetailViewModel, PasteKind,
-    PasteTagViewModel, PluginItemViewModel, RichTextDocument, ThemePalette,
-    parse_html_to_rich_text,
+    CARD_RICH_TEXT_PREVIEW_MAX_CHARS, CARD_RICH_TEXT_PREVIEW_MAX_LINES, ConnectedDeviceViewModel,
+    DETAIL_URL_LABEL_MAX_CHARS, DISPLAY_LABEL_MAX_CHARS, PasteCardViewModel, PasteDetailViewModel,
+    PasteKind, PasteTagViewModel, PluginItemViewModel, RichTextDocument, ThemePalette,
+    parse_html_preview, sanitize_bounded_display_text_cow, truncate_rich_text_for_preview,
 };
 use gtk4::gdk;
 use gtk4::gio;
@@ -1817,10 +1818,10 @@ fn build_card_body(ctx: &CardRenderContext<'_>, viewport_active: bool) -> CardBo
 /// Pango's `gtk_label_set_lines()` caps lines *per paragraph*, not across `\n` breaks,
 /// so bounding paragraphs prevents multi-line text/HTML cards from requesting thousands
 /// of pixels of layout height or wasting Pango shaping work off-screen.
-const MAX_CARD_PREVIEW_PARAGRAPHS: usize = 12;
+const MAX_CARD_PREVIEW_PARAGRAPHS: usize = CARD_RICH_TEXT_PREVIEW_MAX_LINES as usize;
 
 /// Maximum Unicode scalar values rendered into a single rich-text card preview label.
-const MAX_CARD_RICH_PREVIEW_CHARS: usize = 600;
+const MAX_CARD_RICH_PREVIEW_CHARS: usize = CARD_RICH_TEXT_PREVIEW_MAX_CHARS as usize;
 
 /// Truncates `text` to at most `max_lines` newline-separated lines for card preview rendering.
 fn truncate_card_preview_lines(text: &str, max_lines: usize) -> Cow<'_, str> {
@@ -1945,9 +1946,19 @@ fn parse_cached_rich_text(
             return existing.clone();
         }
         let parsed = if is_html {
-            Some(parse_html_to_rich_text(raw))
+            parse_html_preview(
+                raw,
+                MAX_CARD_PREVIEW_PARAGRAPHS,
+                MAX_CARD_RICH_PREVIEW_CHARS,
+            )
         } else {
-            parse_rtf_to_rich_text(raw)
+            parse_rtf_to_rich_text(raw).map(|doc| {
+                truncate_rich_text_for_preview(
+                    &doc,
+                    MAX_CARD_PREVIEW_PARAGRAPHS,
+                    MAX_CARD_RICH_PREVIEW_CHARS,
+                )
+            })
         };
         let entry = Rc::new(parsed);
         if cache.0.len() >= MAX_RICH_TEXT_DOC_CACHE
@@ -3069,9 +3080,9 @@ fn build_smart_image_picture(
 }
 
 /// Maximum Unicode scalar values passed to single-line/compact `gtk4::Label` widgets.
-pub const MAX_GTK_LABEL_DISPLAY_CHARS: usize = 512;
+pub const MAX_GTK_LABEL_DISPLAY_CHARS: usize = DISPLAY_LABEL_MAX_CHARS as usize;
 /// Maximum Unicode scalar values passed to wrapped URL `gtk4::Label` widgets in detail dialogs.
-pub const MAX_GTK_DETAIL_URL_LABEL_CHARS: usize = 2_048;
+pub const MAX_GTK_DETAIL_URL_LABEL_CHARS: usize = DETAIL_URL_LABEL_MAX_CHARS as usize;
 
 /// Replaces embedded NUL bytes with U+FFFD before passing strings to GLib/GTK C APIs,
 /// preventing debug panics and C-string truncation while leaving stored clipboard payloads intact.
@@ -3085,37 +3096,10 @@ pub fn sanitize_for_gtk_label(text: &str) -> Cow<'_, str> {
 
 /// Bounds and sanitizes display text before passing it to `gtk4::Label` / Pango layout.
 ///
-/// Never scans beyond `max_chars + 1` Unicode scalar values so corrupted multi-megabyte legacy
-/// payloads cannot stall Pango shaping or explode heap usage on the GTK main thread.
+/// Delegates to [`crosspaste_ui_core::sanitize_bounded_display_text_cow`] so macOS, Windows, and
+/// Linux share one single-pass truncation and NUL-replacement implementation.
 pub fn sanitize_bounded_gtk_label(text: &str, max_chars: usize) -> Cow<'_, str> {
-    if max_chars == 0 {
-        return Cow::Borrowed("");
-    }
-    let mut has_nul = false;
-    let mut cutoff_byte = None;
-    for (count, (byte_idx, ch)) in text.char_indices().enumerate() {
-        if count == max_chars {
-            cutoff_byte = Some(byte_idx);
-            break;
-        }
-        if ch == '\0' {
-            has_nul = true;
-        }
-    }
-    match cutoff_byte {
-        Some(end) => {
-            let prefix = &text[..end];
-            let mut out = if has_nul {
-                prefix.replace('\0', "\u{FFFD}")
-            } else {
-                prefix.to_owned()
-            };
-            out.push('…');
-            Cow::Owned(out)
-        }
-        None if has_nul => Cow::Owned(text.replace('\0', "\u{FFFD}")),
-        None => Cow::Borrowed(text),
-    }
+    sanitize_bounded_display_text_cow(text, max_chars).0
 }
 
 /// Helper invoked from the single-threaded Xvfb GTK4 test harness in `ui::tests`.
@@ -3323,6 +3307,7 @@ mod tests {
 
     #[test]
     fn rich_text_doc_to_pango_caps_multi_break_html_and_long_runs() {
+        use crosspaste_ui_core::parse_html_to_rich_text;
         let mut html = String::from("<pre>");
         for i in 1..=66 {
             html.push_str(&format!("<b>row {i}</b><br>"));
