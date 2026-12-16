@@ -619,16 +619,22 @@ fn unzip_archive(archive_path: &Path, target_dir: &Path) -> io::Result<()> {
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(io::Error::other)?;
         let Some(rel_path) = entry.enclosed_name() else {
+            let entry_name = entry
+                .name()
+                .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()));
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Zip entry outside target dir: {}", entry.name()),
+                format!("Zip entry outside target dir: {entry_name}"),
             ));
         };
         let out_path = canonical_target.join(rel_path);
         if !out_path.starts_with(&canonical_target) {
+            let entry_name = entry
+                .name()
+                .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()));
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Zip entry outside target dir: {}", entry.name()),
+                format!("Zip entry outside target dir: {entry_name}"),
             ));
         }
         if entry.is_dir() {
