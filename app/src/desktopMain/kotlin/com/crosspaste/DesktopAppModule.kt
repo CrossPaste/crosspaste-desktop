@@ -198,8 +198,11 @@ fun desktopAppModule(
             // memory-constrained machines can shrink it. Thumbnails are already sampled to
             // display size (SmartImageDisplayStrategy), so the 64 MB default keeps hundreds
             // hot; weak references let the GC reclaim evicted entries under pressure. Built
-            // once at startup, so a config change takes effect after restart.
-            val cacheSizeMb = configManager.getCurrentConfig().imageMemoryCacheSize.coerceIn(16, 256)
+            // once at startup, so a config change takes effect after restart. Read via
+            // CommonConfigManager so the value comes off the AppConfig interface (the
+            // property has a default getter, keeping mobile implementations working).
+            val cacheSizeMb =
+                get<CommonConfigManager>().getCurrentConfig().imageMemoryCacheSize.coerceIn(16, 256)
             MemoryCache
                 .Builder()
                 .strongReferencesEnabled(true)
