@@ -31,6 +31,7 @@ import com.crosspaste.sync.SyncHandler
 import com.crosspaste.sync.SyncManager
 import com.crosspaste.sync.isSyncEnabledForType
 import com.crosspaste.utils.HostAndPort
+import com.crosspaste.utils.NetUtils
 import com.crosspaste.utils.TaskUtils
 import com.crosspaste.utils.buildUrl
 import com.crosspaste.utils.getJsonUtils
@@ -52,6 +53,7 @@ class SyncPasteTaskExecutor(
     private val wsSessionManager: WsSessionManager,
     private val wsSingleFramePayloadLimit: Long = WS_MAX_FRAME_SIZE,
     private val wsChunkedPayloadLimit: Long = WS_MAX_PAYLOAD_SIZE,
+    private val resolveHostname: suspend (String) -> String? = NetUtils::resolveHostnameToIpv4,
 ) : SingleTypeTaskExecutor {
 
     private val logger = KotlinLogging.logger {}
@@ -134,8 +136,8 @@ class SyncPasteTaskExecutor(
         } else {
             syncManager.getSyncHandler(syncExtraInfo.appInstanceId)?.let { handler ->
                 val sourceIsExtension = handler.currentSyncRuntimeInfo.platform.isExtension()
-                val sourceHostInfos = handler.resolveRelayHostInfos()
-                if (sourceIsExtension || sourceHostInfos.isNotEmpty()) {
+                val connectHostInfo = handler.resolveRelayHostInfo()
+                if (sourceIsExtension || connectHostInfo != null) {
                     syncManager.getSyncHandlers().filter { (key, targetHandler) ->
                         if (key != syncExtraInfo.appInstanceId && key !in syncExtraInfo.seenAppInstanceIds) {
                             val isEligible =
@@ -151,12 +153,10 @@ class SyncPasteTaskExecutor(
                                 // Extension devices use WebSocket — no host address to filter
                                 true
                             } else {
-                                val targetHostInfos = targetHandler.resolveRelayHostInfos()
-                                targetHostInfos.isNotEmpty() &&
-                                    sourceHostInfos.isNotEmpty() &&
-                                    sourceHostInfos.none { src ->
-                                        targetHostInfos.any { dst -> src.filter(dst.hostAddress) }
-                                    }
+                                val targetHostInfo = targetHandler.resolveRelayHostInfo()
+                                targetHostInfo != null &&
+                                    connectHostInfo != null &&
+                                    !connectHostInfo.filter(targetHostInfo.hostAddress)
                             }
                         } else {
                             false
@@ -169,32 +169,36 @@ class SyncPasteTaskExecutor(
         }
 
     /**
-     * Resolves numeric [HostInfo] candidates for same-subnet relay filtering.
-     * When a peer is connected via a manually-entered hostname (which carries a synthetic /32
-     * and cannot be subnet-masked by [HostInfo.filter]), fall back to its freshest advertised
-     * numeric IP(s) so same-subnet relay suppression still works for both source and target.
+     * Resolves the numeric [HostInfo] for same-subnet relay filtering.
+     * When a peer is connected via a manually-entered hostname, resolve that hostname to its
+     * active IPv4 address and pair it with any matching advertised prefix so multi-homed peers
+     * are judged by their active link rather than unused interfaces. Falls back to the freshest
+     * advertised IP only when resolution is unavailable.
      */
-    private suspend fun SyncHandler.resolveRelayHostInfos(): List<HostInfo> {
+    private suspend fun SyncHandler.resolveRelayHostInfo(): HostInfo? {
         val active = getConnectHostInfo()?.takeIf { it.hostAddress.isNotBlank() }
         if (active != null && !active.isHostname()) {
-            return listOf(active)
+            return active
         }
         val activeAddress = getConnectHostAddress()?.takeIf { it.isNotBlank() }
         if (activeAddress != null && !HostInfo(32, activeAddress).isHostname()) {
-            return listOf(
-                HostInfo(
-                    networkPrefixLength = currentSyncRuntimeInfo.connectNetworkPrefixLength ?: 32,
-                    hostAddress = activeAddress,
-                ),
+            return HostInfo(
+                networkPrefixLength = currentSyncRuntimeInfo.connectNetworkPrefixLength ?: 32,
+                hostAddress = activeAddress,
             )
         }
-        val numericHosts =
-            currentSyncRuntimeInfo.hostInfoList.filter { it.hostAddress.isNotBlank() && !it.isHostname() }
-        val freshestLastSeen = numericHosts.maxOfOrNull { it.lastSeen }
-        if (freshestLastSeen != null) {
-            return numericHosts.filter { it.lastSeen == freshestLastSeen }
+        val hostname = active?.hostAddress ?: activeAddress
+        if (hostname != null) {
+            val resolvedIp = resolveHostname(hostname)
+            if (resolvedIp != null) {
+                return currentSyncRuntimeInfo.hostInfoList.firstOrNull { it.hostAddress == resolvedIp }
+                    ?: HostInfo(networkPrefixLength = 32, hostAddress = resolvedIp)
+            }
         }
-        return listOfNotNull(active)
+        return currentSyncRuntimeInfo.hostInfoList
+            .filter { it.hostAddress.isNotBlank() && !it.isHostname() }
+            .maxByOrNull { it.lastSeen }
+            ?: active
     }
 
     private fun createSyncTask(

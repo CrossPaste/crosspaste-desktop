@@ -1,5 +1,8 @@
 package com.crosspaste.utils
 
+import io.ktor.network.sockets.InetSocketAddress
+import kotlinx.coroutines.withContext
+
 object NetUtils {
     /**
      * Filter and format IP input while typing
@@ -101,6 +104,20 @@ object NetUtils {
         if (normalized == "0.0.0.0" || normalized.startsWith("127.")) return null
         return normalized
     }
+
+    /**
+     * Resolves [host] to a routable IPv4 literal via Ktor's socket address resolver.
+     * Runs on [ioDispatcher] because DNS/mDNS lookups may block.
+     */
+    suspend fun resolveHostnameToIpv4(host: String): String? =
+        withContext(ioDispatcher) {
+            runCatching {
+                val bytes = InetSocketAddress(host, 0).resolveAddress() ?: return@runCatching null
+                if (bytes.size != 4) return@runCatching null
+                val ip = bytes.joinToString(".") { (it.toInt() and 0xFF).toString() }
+                normalizeRoutableIpv4(ip)
+            }.getOrNull()
+        }
 
     /**
      * Check if the port is within valid range (1-65535)
