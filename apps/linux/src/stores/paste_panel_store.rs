@@ -273,6 +273,7 @@ impl RepeatPressGuard {
 /// GTK4 widgets.
 pub struct PastePanelStore {
     history: HistoryStore,
+    tail_session_epoch: u64,
     repeat_guard: RepeatPressGuard,
     button_enabled: bool,
     button_size: PastePanelButtonSize,
@@ -291,6 +292,7 @@ impl PastePanelStore {
     pub fn new() -> Self {
         Self {
             history: HistoryStore::new(PASTE_PANEL_PAGE_SIZE),
+            tail_session_epoch: 0,
             repeat_guard: RepeatPressGuard::new(),
             button_enabled: false,
             button_size: PastePanelButtonSize::Normal,
@@ -315,16 +317,36 @@ impl PastePanelStore {
         self.history.detach();
     }
 
+    /// Cancels the live history subscription and releases all cached paste-panel history items
+    /// and pagination buffers when the Quick Paste Panel hides, while advancing the monotonic
+    /// panel session epoch so in-flight tail fetches from a prior session can never collide with
+    /// requests issued after reopening the panel.
+    pub fn detach_and_clear(&mut self) {
+        self.history.detach();
+        self.tail_session_epoch = self.tail_session_epoch.wrapping_add(1) & 0xFFFF_FFFF;
+        self.history = HistoryStore::new(PASTE_PANEL_PAGE_SIZE);
+    }
+
+    fn tag_tail_request(&self, mut req: TailFetchRequest) -> TailFetchRequest {
+        req.request_id = (self.tail_session_epoch << 32) | (req.request_id & 0xFFFF_FFFF);
+        req
+    }
+
     pub fn drain_mailbox(&mut self) -> bool {
         self.history.drain_mailbox()
     }
 
     pub fn take_tail_fetch_request(&mut self) -> Option<TailFetchRequest> {
-        self.history.take_tail_fetch_request()
+        self.history
+            .take_tail_fetch_request()
+            .map(|req| self.tag_tail_request(req))
     }
 
     pub fn request_load_more(&mut self) -> LoadMoreAction {
-        self.history.request_load_more()
+        match self.history.request_load_more() {
+            LoadMoreAction::FetchTail(req) => LoadMoreAction::FetchTail(self.tag_tail_request(req)),
+            other => other,
+        }
     }
 
     pub fn apply_tail_fetch(
@@ -333,8 +355,12 @@ impl PastePanelStore {
         result: Result<TailFetchResult, UiError>,
         generation: u64,
     ) -> bool {
+        if (request_id >> 32) != self.tail_session_epoch {
+            return false;
+        }
+        let inner_request_id = request_id & 0xFFFF_FFFF;
         self.history
-            .apply_tail_fetch(request_id, result, generation)
+            .apply_tail_fetch(inner_request_id, result, generation)
     }
 
     pub fn items(&self) -> &[PasteCardViewModel] {
@@ -623,5 +649,211 @@ mod tests {
         assert!(store.allow_paste(42, t0));
         assert!(!store.allow_paste(42, t0 + Duration::from_millis(100)));
         assert!(store.allow_paste(42, t0 + Duration::from_millis(REPEAT_PRESS_GUARD_MS)));
+    }
+
+    #[test]
+    fn paste_panel_store_detach_and_clear_releases_loaded_history() {
+        use crate::stores::history_store::HistorySubscription;
+        use crosspaste_ui_core::{HistoryCursor, HistoryListener, HistoryQuery, HistorySnapshot};
+        use std::sync::Arc;
+
+        struct DummySub;
+        impl HistorySubscription for DummySub {
+            fn set_query(&self, _query: HistoryQuery) {}
+            fn cancel(&self) {}
+        }
+
+        struct SingleBatchHost {
+            items: Vec<PasteCardViewModel>,
+        }
+        impl HistoryHost for SingleBatchHost {
+            fn subscribe_history(
+                &self,
+                query: HistoryQuery,
+                listener: Arc<dyn HistoryListener>,
+            ) -> Result<Box<dyn HistorySubscription>, UiError> {
+                listener.on_snapshot(HistorySnapshot {
+                    revision: 1,
+                    query_generation: query.generation,
+                    items: self.items.clone(),
+                    next_cursor: Some(HistoryCursor {
+                        created_at_ms: 0,
+                        id: 1,
+                    }),
+                    has_more: true,
+                });
+                Ok(Box::new(DummySub))
+            }
+
+            fn query_history_page(&self, query: HistoryQuery) -> Result<HistorySnapshot, UiError> {
+                Ok(HistorySnapshot {
+                    revision: 1,
+                    query_generation: query.generation,
+                    items: Vec::new(),
+                    next_cursor: None,
+                    has_more: false,
+                })
+            }
+        }
+
+        let mut second = sample_card(Some("Two"), "world", false);
+        second.id = 2;
+        let host = SingleBatchHost {
+            items: vec![sample_card(Some("One"), "hello", false), second],
+        };
+        let mut store = PastePanelStore::new();
+        store.attach(&host, || {}).expect("attach");
+        assert!(store.drain_mailbox());
+        assert_eq!(store.items().len(), 2);
+        assert!(store.has_more());
+
+        store.detach_and_clear();
+        assert!(store.items().is_empty());
+        assert!(!store.has_more());
+        assert!(!store.is_loading());
+    }
+
+    #[test]
+    fn paste_panel_store_rejects_stale_tail_fetch_across_detach_and_reopen() {
+        use crate::stores::history_store::HistorySubscription;
+        use crosspaste_ui_core::{HistoryCursor, HistoryListener, HistoryQuery, HistorySnapshot};
+        use std::sync::{Arc, Mutex};
+
+        struct ExpansionHost {
+            listener: Mutex<Option<Arc<dyn HistoryListener>>>,
+        }
+        impl ExpansionHost {
+            fn new() -> Self {
+                Self {
+                    listener: Mutex::new(None),
+                }
+            }
+            fn emit_snapshot(&self, generation: u64, count: usize) {
+                let items: Vec<PasteCardViewModel> = (1..=count as i64)
+                    .map(|id| {
+                        let mut c = sample_card(None, &format!("item-{id}"), false);
+                        c.id = id;
+                        c
+                    })
+                    .collect();
+                let listener = self.listener.lock().unwrap().clone().expect("listener");
+                listener.on_snapshot(HistorySnapshot {
+                    revision: generation,
+                    query_generation: generation,
+                    items,
+                    next_cursor: Some(HistoryCursor {
+                        created_at_ms: 0,
+                        id: count as i64,
+                    }),
+                    has_more: true,
+                });
+            }
+        }
+        struct ExpandingSub {
+            host: Arc<ExpansionHost>,
+        }
+        impl HistorySubscription for ExpandingSub {
+            fn set_query(&self, query: HistoryQuery) {
+                self.host
+                    .emit_snapshot(query.generation, query.limit as usize);
+            }
+            fn cancel(&self) {}
+        }
+        impl HistoryHost for Arc<ExpansionHost> {
+            fn subscribe_history(
+                &self,
+                query: HistoryQuery,
+                listener: Arc<dyn HistoryListener>,
+            ) -> Result<Box<dyn HistorySubscription>, UiError> {
+                *self.listener.lock().unwrap() = Some(listener);
+                self.emit_snapshot(query.generation, query.limit as usize);
+                Ok(Box::new(ExpandingSub {
+                    host: Arc::clone(self),
+                }))
+            }
+            fn query_history_page(&self, query: HistoryQuery) -> Result<HistorySnapshot, UiError> {
+                Ok(HistorySnapshot {
+                    revision: query.generation,
+                    query_generation: query.generation,
+                    items: Vec::new(),
+                    next_cursor: None,
+                    has_more: false,
+                })
+            }
+        }
+
+        let host = Arc::new(ExpansionHost::new());
+        let mut store = PastePanelStore::new();
+
+        // Session 1: expand to MAX_HISTORY_LIMIT (200) and issue first tail fetch.
+        store.attach(&host, || {}).expect("attach session 1");
+        assert!(store.drain_mailbox());
+        let mut req_s1 = None;
+        for _ in 0..8 {
+            match store.request_load_more() {
+                LoadMoreAction::SubscriptionExpanded => {
+                    assert!(store.drain_mailbox());
+                }
+                LoadMoreAction::FetchTail(req) => {
+                    req_s1 = Some(req);
+                    break;
+                }
+                other => panic!("unexpected load_more action in session 1: {other:?}"),
+            }
+        }
+        let req_s1 = req_s1.expect("session 1 tail fetch request");
+
+        // Hide & reopen panel before session 1's tail fetch finishes.
+        store.detach_and_clear();
+        store.attach(&host, || {}).expect("attach session 2");
+        assert!(store.drain_mailbox());
+        let mut req_s2 = None;
+        for _ in 0..8 {
+            match store.request_load_more() {
+                LoadMoreAction::SubscriptionExpanded => {
+                    assert!(store.drain_mailbox());
+                }
+                LoadMoreAction::FetchTail(req) => {
+                    req_s2 = Some(req);
+                    break;
+                }
+                other => panic!("unexpected load_more action in session 2: {other:?}"),
+            }
+        }
+        let req_s2 = req_s2.expect("session 2 tail fetch request");
+        assert_ne!(req_s1.request_id, req_s2.request_id);
+
+        let head_items = store.items().to_vec();
+        let make_tail_result = |tail_id: i64| {
+            let mut tail_card = sample_card(None, &format!("tail-{tail_id}"), false);
+            tail_card.id = tail_id;
+            TailFetchResult {
+                head_items: head_items.clone(),
+                head_next_cursor: Some(HistoryCursor {
+                    created_at_ms: 0,
+                    id: 200,
+                }),
+                head_has_more: true,
+                items: vec![tail_card],
+                next_cursor: None,
+                has_more: false,
+            }
+        };
+
+        // Session 1's stale response arrives first: must be ignored without consuming session 2's active request.
+        assert!(!store.apply_tail_fetch(
+            req_s1.request_id,
+            Ok(make_tail_result(9001)),
+            req_s1.generation,
+        ));
+        assert!(!store.items().iter().any(|c| c.id == 9001));
+
+        // Session 2's real response arrives next: must be accepted cleanly.
+        assert!(store.apply_tail_fetch(
+            req_s2.request_id,
+            Ok(make_tail_result(9002)),
+            req_s2.generation,
+        ));
+        assert!(store.items().iter().any(|c| c.id == 9002));
     }
 }
