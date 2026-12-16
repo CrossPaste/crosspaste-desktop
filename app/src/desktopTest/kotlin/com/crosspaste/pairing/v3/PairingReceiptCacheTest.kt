@@ -186,6 +186,28 @@ class PairingReceiptCacheTest {
             // Total elapsed time is now 10_001ms (> 10_000ms TTL): entry evicts despite recent hit.
             now += 1_001L
             assertFalse(cache.hasRecentCommitForPeer("peer", 5_000L))
+            assertFalse(cache.hasUnconfirmedCommitForPeer("peer"))
             assertIs<PairingReceiptCache.Lookup.Miss>(cache.lookup("s1", "peer", "mac-1"))
+        }
+
+    @Test
+    fun testUnconfirmedCommitPersistsUntilAuthenticatedOrTtlExpires() =
+        runTest {
+            val cache = newCache(ttlMillis = 60_000L)
+            cache.recordOrLookup("s1", "peer", "mac-1", ack("s1"))
+
+            // Past the short burst-retry grace (5s), receipt is still retryable and unconfirmed.
+            now += 20_000L
+            assertFalse(cache.hasRecentCommitForPeer("peer", 5_000L))
+            assertTrue(cache.hasUnconfirmedCommitForPeer("peer"))
+            assertFalse(cache.hasUnconfirmedCommitForPeer("other-peer"))
+
+            // First authenticated exchange clears both grace and unconfirmed protection immediately,
+            // while leaving the receipt itself intact for any stray duplicate lookup.
+            cache.markPeerAuthenticated("peer")
+            assertFalse(cache.hasUnconfirmedCommitForPeer("peer"))
+            assertFalse(cache.hasRecentCommitForPeer("peer", 60_000L))
+            assertIs<PairingReceiptCache.Lookup.Hit>(cache.lookup("s1", "peer", "mac-1"))
+            assertFalse(cache.hasUnconfirmedCommitForPeer("peer"))
         }
 }

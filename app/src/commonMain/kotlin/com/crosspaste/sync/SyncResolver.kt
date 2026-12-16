@@ -483,6 +483,7 @@ class SyncResolver(
             if (!wsSessionManager.supportsHeartbeatAck(appInstanceId) ||
                 wsSessionManager.probe(appInstanceId)
             ) {
+                pairingReceiptCache?.markPeerAuthenticated(appInstanceId)
                 if (appInstanceId in pendingHeartbeatAdvertise) {
                     connectHostAddress?.let { host ->
                         flushPendingHeartbeatAdvertise(host, port, appInstanceId)
@@ -630,10 +631,19 @@ class SyncResolver(
             maxAgeMillis = POST_PAIRING_COMMIT_GRACE_MILLIS,
         ) == true
 
+    private suspend fun hasUnconfirmedPairingCommit(appInstanceId: String): Boolean =
+        pairingReceiptCache?.hasUnconfirmedCommitForPeer(appInstanceId) == true
+
     /**
-     * Runs [heartbeat], retrying briefly without reporting [SyncState.UNMATCHED] if this
-     * device just accepted a Pairing v3 commit for [targetAppInstanceId] and the initiator
-     * may still be validating the commit ACK or persisting our public key.
+     * Runs [heartbeat] with post-commit protection for newly paired v3 peers:
+     * - During the short burst-retry grace immediately after accepting/re-serving a commit,
+     *   retries transient [SyncState.UNMATCHED] / [SyncState.DISCONNECTED] responses while the
+     *   initiator finishes validating the ACK and persisting our key.
+     * - For as long as the unconfirmed commit receipt remains retryable (receipt TTL, e.g.
+     *   manual Retry Commit after a lost ACK), defers key deletion by returning
+     *   [SyncState.DISCONNECTED] instead of [SyncState.UNMATCHED]. Normal mismatch cleanup
+     *   resumes immediately once the peer completes an authenticated exchange (or the receipt
+     *   expires).
      */
     private suspend fun heartbeatWithPairingGrace(
         host: String,
@@ -642,27 +652,26 @@ class SyncResolver(
         callback: ResolveCallback,
     ): Int {
         var state = heartbeat(host, port, targetAppInstanceId, callback)
-        if ((state != SyncState.UNMATCHED && state != SyncState.DISCONNECTED) ||
-            !isWithinPairingCommitGrace(targetAppInstanceId)
+        if ((state == SyncState.UNMATCHED || state == SyncState.DISCONNECTED) &&
+            isWithinPairingCommitGrace(targetAppInstanceId)
         ) {
-            return state
-        }
-        for (attempt in 1..POST_PAIRING_HEARTBEAT_MAX_RETRIES) {
-            logger.info {
-                "heartbeat returned state=$state for $targetAppInstanceId during post-pairing " +
-                    "commit grace; retrying ($attempt/$POST_PAIRING_HEARTBEAT_MAX_RETRIES)"
+            for (attempt in 1..POST_PAIRING_HEARTBEAT_MAX_RETRIES) {
+                logger.info {
+                    "heartbeat returned state=$state for $targetAppInstanceId during post-pairing " +
+                        "commit grace; retrying ($attempt/$POST_PAIRING_HEARTBEAT_MAX_RETRIES)"
+                }
+                delay(postPairingHeartbeatRetryDelayMillis)
+                state = heartbeat(host, port, targetAppInstanceId, callback)
+                if ((state != SyncState.UNMATCHED && state != SyncState.DISCONNECTED) ||
+                    !isWithinPairingCommitGrace(targetAppInstanceId)
+                ) {
+                    break
+                }
             }
-            delay(postPairingHeartbeatRetryDelayMillis)
-            state = heartbeat(host, port, targetAppInstanceId, callback)
-            if ((state != SyncState.UNMATCHED && state != SyncState.DISCONNECTED) ||
-                !isWithinPairingCommitGrace(targetAppInstanceId)
-            ) {
-                break
-            }
         }
-        return if (state == SyncState.UNMATCHED && isWithinPairingCommitGrace(targetAppInstanceId)) {
+        return if (state == SyncState.UNMATCHED && hasUnconfirmedPairingCommit(targetAppInstanceId)) {
             logger.info {
-                "deferring key clear for $targetAppInstanceId while still within post-pairing commit grace"
+                "deferring key clear for $targetAppInstanceId while pairing v3 commit receipt is still retryable"
             }
             SyncState.DISCONNECTED
         } else {
@@ -719,6 +728,9 @@ class SyncResolver(
             }
 
         if (result is SuccessResult) {
+            // The peer verified our key on this heartbeat, so any pending Pairing v3
+            // commit receipt no longer needs early-deletion protection.
+            pairingReceiptCache?.markPeerAuthenticated(targetAppInstanceId)
             // Mark delivered only on success, so a failed heartbeat re-advertises next time.
             advertiseSyncInfo?.let {
                 lastHeartbeatAdvertised[targetAppInstanceId] = advertiseKey

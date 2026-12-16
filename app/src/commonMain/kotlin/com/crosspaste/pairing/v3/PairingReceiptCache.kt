@@ -54,6 +54,7 @@ class PairingReceiptCache(
         val ack: PairingCommitAckV3,
         val storedAt: Long,
         var lastAckSentAt: Long = storedAt,
+        var unconfirmedCommit: Boolean = true,
     )
 
     private val mutex = Mutex()
@@ -124,11 +125,11 @@ class PairingReceiptCache(
         }
 
     /**
-     * True when an unexpired commit receipt for [peerAppInstanceId] was recorded or
-     * re-served on an authenticated retry within [maxAgeMillis] of the current clock.
+     * True when an unexpired, still-unconfirmed commit receipt for [peerAppInstanceId] was
+     * recorded or re-served on an authenticated retry within [maxAgeMillis] of the current clock.
      *
-     * Used by `SyncResolver` to avoid deleting a newly paired peer's key when our first
-     * post-commit heartbeat reaches the initiator before it finishes persisting our key.
+     * Used by `SyncResolver` to trigger short burst retries immediately after commit or retry
+     * while the initiator finishes persisting our key.
      */
     suspend fun hasRecentCommitForPeer(
         peerAppInstanceId: String,
@@ -140,7 +141,39 @@ class PairingReceiptCache(
             val now = nowEpochMillis()
             entries.values.any { entry ->
                 entry.peerAppInstanceId == peerAppInstanceId &&
+                    entry.unconfirmedCommit &&
                     (now - entry.lastAckSentAt).coerceAtLeast(0L) <= maxAgeMillis
+            }
+        }
+    }
+
+    /**
+     * True while an unexpired commit receipt for [peerAppInstanceId] is still retryable and
+     * the peer has not yet completed a successful authenticated exchange.
+     *
+     * Used by `SyncResolver` to defer early key deletion for the full manual Retry Commit
+     * lifetime (receipt TTL) until the initiator either confirms possession of the key or
+     * the receipt expires.
+     */
+    suspend fun hasUnconfirmedCommitForPeer(peerAppInstanceId: String): Boolean =
+        mutex.withLock {
+            evictDueLocked()
+            entries.values.any { entry ->
+                entry.peerAppInstanceId == peerAppInstanceId && entry.unconfirmedCommit
+            }
+        }
+
+    /**
+     * Clears the unconfirmed-commit protection for [peerAppInstanceId] once the peer has
+     * completed an authenticated exchange, restoring normal key-mismatch cleanup immediately.
+     */
+    suspend fun markPeerAuthenticated(peerAppInstanceId: String) {
+        mutex.withLock {
+            evictDueLocked()
+            entries.values.forEach { entry ->
+                if (entry.peerAppInstanceId == peerAppInstanceId) {
+                    entry.unconfirmedCommit = false
+                }
             }
         }
     }
