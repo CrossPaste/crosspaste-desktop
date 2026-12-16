@@ -1020,16 +1020,34 @@ private struct DeviceMenuAnchorRepresentable: NSViewRepresentable {
 }
 
 /// Builds and presents the native macOS `NSMenu` for paired-device overflow actions, with native
-/// vibrancy material, SF Symbols, and explicit destructive red styling for "Remove Device".
+/// vibrancy material, SF Symbols, and explicit destructive red styling for "Remove Device" that
+/// dynamically switches to native highlighted foreground styling on hover/selection.
 @MainActor
 public enum DeviceOverflowMenuPresenter {
-    private final class MenuTarget: NSObject {
+    private final class MenuTarget: NSObject, NSMenuDelegate {
         let onEditNickname: () -> Void
         let onRemoveDevice: () -> Void
+        weak var removeItem: NSMenuItem?
+        let normalRemoveTitle: NSAttributedString
+        let highlightedRemoveTitle: NSAttributedString
+        let normalRemoveImage: NSImage?
+        let highlightedRemoveImage: NSImage?
+        private var isRemoveItemHighlighted = false
 
-        init(onEditNickname: @escaping () -> Void, onRemoveDevice: @escaping () -> Void) {
+        init(
+            onEditNickname: @escaping () -> Void,
+            onRemoveDevice: @escaping () -> Void,
+            normalRemoveTitle: NSAttributedString,
+            highlightedRemoveTitle: NSAttributedString,
+            normalRemoveImage: NSImage?,
+            highlightedRemoveImage: NSImage?
+        ) {
             self.onEditNickname = onEditNickname
             self.onRemoveDevice = onRemoveDevice
+            self.normalRemoveTitle = normalRemoveTitle
+            self.highlightedRemoveTitle = highlightedRemoveTitle
+            self.normalRemoveImage = normalRemoveImage
+            self.highlightedRemoveImage = highlightedRemoveImage
         }
 
         @objc func handleEditNickname(_ sender: NSMenuItem) {
@@ -1038,6 +1056,30 @@ public enum DeviceOverflowMenuPresenter {
 
         @objc func handleRemoveDevice(_ sender: NSMenuItem) {
             onRemoveDevice()
+        }
+
+        func menuWillOpen(_ menu: NSMenu) {
+            applyRemoveItemStyle(highlighted: false)
+        }
+
+        func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
+            applyRemoveItemStyle(highlighted: item != nil && item === removeItem)
+        }
+
+        func menuDidClose(_ menu: NSMenu) {
+            applyRemoveItemStyle(highlighted: false)
+        }
+
+        private func applyRemoveItemStyle(highlighted: Bool) {
+            guard isRemoveItemHighlighted != highlighted, let removeItem else { return }
+            isRemoveItemHighlighted = highlighted
+            if highlighted {
+                removeItem.attributedTitle = highlightedRemoveTitle
+                removeItem.image = highlightedRemoveImage
+            } else {
+                removeItem.attributedTitle = normalRemoveTitle
+                removeItem.image = normalRemoveImage
+            }
         }
     }
 
@@ -1048,12 +1090,50 @@ public enum DeviceOverflowMenuPresenter {
         onEditNickname: @escaping () -> Void,
         onRemoveDevice: @escaping () -> Void
     ) -> (menu: NSMenu, target: AnyObject) {
+        let menuFont = NSFont.menuFont(ofSize: 0)
+        let normalRemoveTitle = NSAttributedString(
+            string: removeDeviceTitle,
+            attributes: [
+                .foregroundColor: errorColor,
+                .font: menuFont,
+            ]
+        )
+        let highlightedRemoveTitle = NSAttributedString(
+            string: removeDeviceTitle,
+            attributes: [
+                .font: menuFont,
+            ]
+        )
+        let highlightedRemoveImage: NSImage? = NSImage(
+            systemSymbolName: "delete.left",
+            accessibilityDescription: nil
+        ).map { symbol in
+            let template = (symbol.copy() as? NSImage) ?? symbol
+            template.isTemplate = true
+            return template
+        }
+        let normalRemoveImage: NSImage? = NSImage(
+            systemSymbolName: "delete.left",
+            accessibilityDescription: nil
+        ).map { symbol in
+            let colored = symbol.withSymbolConfiguration(
+                NSImage.SymbolConfiguration(paletteColors: [errorColor])
+            ) ?? (symbol.copy() as? NSImage ?? symbol)
+            colored.isTemplate = false
+            return colored
+        }
+
         let target = MenuTarget(
             onEditNickname: onEditNickname,
-            onRemoveDevice: onRemoveDevice
+            onRemoveDevice: onRemoveDevice,
+            normalRemoveTitle: normalRemoveTitle,
+            highlightedRemoveTitle: highlightedRemoveTitle,
+            normalRemoveImage: normalRemoveImage,
+            highlightedRemoveImage: highlightedRemoveImage
         )
         let menu = NSMenu()
         menu.autoenablesItems = false
+        menu.delegate = target
 
         let editItem = NSMenuItem(
             title: editNicknameTitle,
@@ -1074,20 +1154,9 @@ public enum DeviceOverflowMenuPresenter {
         )
         removeItem.target = target
         removeItem.representedObject = target
-        removeItem.attributedTitle = NSAttributedString(
-            string: removeDeviceTitle,
-            attributes: [
-                .foregroundColor: errorColor,
-                .font: NSFont.menuFont(ofSize: 0),
-            ]
-        )
-        if let symbol = NSImage(systemSymbolName: "delete.left", accessibilityDescription: nil) {
-            let colored = symbol.withSymbolConfiguration(
-                NSImage.SymbolConfiguration(paletteColors: [errorColor])
-            ) ?? symbol
-            colored.isTemplate = false
-            removeItem.image = colored
-        }
+        removeItem.attributedTitle = normalRemoveTitle
+        removeItem.image = normalRemoveImage
+        target.removeItem = removeItem
         menu.addItem(removeItem)
 
         return (menu, target)
