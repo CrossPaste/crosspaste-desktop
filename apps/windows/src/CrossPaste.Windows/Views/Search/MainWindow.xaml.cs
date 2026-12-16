@@ -472,7 +472,7 @@ public sealed partial class MainWindow : Window
         _historyStore.DetachAndClear();
         CardMediaServices.ClearTransientCaches();
         CardImageCache.ClearTransientCaches();
-        MemoryPressureReleaser.TryReclaimOnHide();
+        MemoryPressureReleaser.TryReclaimOnHide(MemoryReclaimScope.SearchPanel);
     }
 
     /// <summary>

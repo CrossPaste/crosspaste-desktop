@@ -234,6 +234,15 @@ public readonly record struct DecodedTransformSizes(
     int OutputOrientedHeight,
     bool NeedsScaling);
 
+public readonly record struct LongScreenshotTopSlicePlan(
+    uint ScaledWidth,
+    uint ScaledHeight,
+    bool NeedsScaling,
+    uint BoundsX,
+    uint BoundsY,
+    uint SliceWidth,
+    uint SliceHeight);
+
 public readonly record struct AnimatedFrameSamplingPlan(
     int[] KeptFrameIndices,
     int[] MergedFrameDelaysMs);
@@ -298,6 +307,78 @@ public static class ImageCardDisplayHelper
             r.OutputOrientedWidth,
             r.OutputOrientedHeight,
             r.NeedsScaling);
+    }
+
+    /// <summary>
+    /// Computes a WIC <c>BitmapTransform</c> scale + top-slice crop plan for tall
+    /// <see cref="SmartImageContentScale.FillWidth"/> long screenshots so card previews decode
+    /// only the visible top band at crisp display width instead of allocating a multi-megapixel
+    /// full-height texture or blurring down to a tiny width under a max-dimension cap.
+    /// Returns <c>null</c> for non-long-screenshots, detail views (<paramref name="targetWidthPx"/> &lt;= 0),
+    /// or EXIF-rotated images where pre-rotation bounds would not match oriented top coordinates.
+    /// </summary>
+    public static LongScreenshotTopSlicePlan? TryComputeLongScreenshotTopSlicePlan(
+        int rawWidth,
+        int rawHeight,
+        int orientedWidth,
+        int orientedHeight,
+        bool isNormalExifOrientation,
+        int targetWidthPx,
+        int targetHeightPx,
+        int maxDimCapPx = 2048,
+        SmartImageDisplayStrategy? strategy = null)
+    {
+        if (!isNormalExifOrientation
+            || rawWidth <= 0
+            || rawHeight <= 0
+            || rawWidth != orientedWidth
+            || rawHeight != orientedHeight
+            || targetWidthPx <= 0
+            || targetHeightPx <= 0
+            || maxDimCapPx <= 0)
+        {
+            return null;
+        }
+
+        var strat = strategy ?? SmartImageDisplayStrategy.Default;
+        if (!strat.IsLongScreenshot(orientedWidth, orientedHeight))
+        {
+            return null;
+        }
+
+        const int minTargetPx = 64;
+        const long maxWicScaledHeight = 65535;
+        var clampedTargetW = Math.Clamp(targetWidthPx, minTargetPx, maxDimCapPx);
+        var clampedTargetH = Math.Clamp(targetHeightPx, minTargetPx, maxDimCapPx);
+
+        var scaledW = Math.Clamp(Math.Min(orientedWidth, clampedTargetW), 1, maxDimCapPx);
+        var scaledH = Math.Max(1L, (long)Math.Round((double)orientedHeight * scaledW / orientedWidth));
+        if (scaledH > maxWicScaledHeight)
+        {
+            scaledW = Math.Max(1, (int)Math.Floor((double)maxWicScaledHeight * orientedWidth / orientedHeight));
+            scaledH = Math.Max(1L, (long)Math.Round((double)orientedHeight * scaledW / orientedWidth));
+            if (scaledH > maxWicScaledHeight)
+            {
+                scaledH = maxWicScaledHeight;
+            }
+        }
+
+        var maxSliceH = Math.Max(clampedTargetH, clampedTargetW);
+        if (scaledH <= maxSliceH)
+        {
+            return null;
+        }
+
+        var sliceH = (int)Math.Min(scaledH, maxSliceH);
+        var needsScaling = scaledW != rawWidth || scaledH != rawHeight;
+        return new LongScreenshotTopSlicePlan(
+            ScaledWidth: (uint)scaledW,
+            ScaledHeight: (uint)scaledH,
+            NeedsScaling: needsScaling,
+            BoundsX: 0,
+            BoundsY: 0,
+            SliceWidth: (uint)scaledW,
+            SliceHeight: (uint)sliceH);
     }
 
     /// <summary>

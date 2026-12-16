@@ -792,34 +792,48 @@ internal static class CardVisualBuilders
         double containerWidth,
         double containerHeight,
         out Image image,
-        SmartImageDisplayStrategy? strategy = null)
+        SmartImageDisplayStrategy? strategy = null,
+        bool topCropped = false)
     {
-        var strat = strategy ?? SmartImageDisplayStrategy.Default;
-        var mode = strat.Compute(srcWidth, srcHeight, containerWidth, containerHeight);
-
         image = new Image { Source = source };
-        switch (mode.ContentScale)
+        if (topCropped)
         {
-            case SmartImageContentScale.FillWidth:
-                var aspect = srcWidth > 0 ? srcHeight / srcWidth : 1.0;
-                image.Width = containerWidth;
-                image.Height = Math.Max(containerHeight, containerWidth * aspect);
-                image.Stretch = Stretch.UniformToFill;
-                image.HorizontalAlignment = HorizontalAlignment.Center;
-                image.VerticalAlignment = VerticalAlignment.Top;
-                break;
+            // Bitmap was pre-cropped to the visible top slice of a FillWidth long screenshot;
+            // render at the slice's true aspect ratio anchored at TopCenter without stretching.
+            var sliceAspect = srcWidth > 0 ? srcHeight / srcWidth : 1.0;
+            image.Width = containerWidth;
+            image.Height = Math.Max(containerHeight, containerWidth * sliceAspect);
+            image.Stretch = Stretch.UniformToFill;
+            image.HorizontalAlignment = HorizontalAlignment.Center;
+            image.VerticalAlignment = VerticalAlignment.Top;
+        }
+        else
+        {
+            var strat = strategy ?? SmartImageDisplayStrategy.Default;
+            var mode = strat.Compute(srcWidth, srcHeight, containerWidth, containerHeight);
+            switch (mode.ContentScale)
+            {
+                case SmartImageContentScale.FillWidth:
+                    var aspect = srcWidth > 0 ? srcHeight / srcWidth : 1.0;
+                    image.Width = containerWidth;
+                    image.Height = Math.Max(containerHeight, containerWidth * aspect);
+                    image.Stretch = Stretch.UniformToFill;
+                    image.HorizontalAlignment = HorizontalAlignment.Center;
+                    image.VerticalAlignment = VerticalAlignment.Top;
+                    break;
 
-            case SmartImageContentScale.Crop:
-                image.Stretch = Stretch.UniformToFill;
-                image.HorizontalAlignment = HorizontalAlignment.Center;
-                image.VerticalAlignment = VerticalAlignment.Center;
-                break;
+                case SmartImageContentScale.Crop:
+                    image.Stretch = Stretch.UniformToFill;
+                    image.HorizontalAlignment = HorizontalAlignment.Center;
+                    image.VerticalAlignment = VerticalAlignment.Center;
+                    break;
 
-            default:
-                image.Stretch = Stretch.Uniform;
-                image.HorizontalAlignment = HorizontalAlignment.Center;
-                image.VerticalAlignment = VerticalAlignment.Center;
-                break;
+                default:
+                    image.Stretch = Stretch.Uniform;
+                    image.HorizontalAlignment = HorizontalAlignment.Center;
+                    image.VerticalAlignment = VerticalAlignment.Center;
+                    break;
+            }
         }
 
         return new Grid

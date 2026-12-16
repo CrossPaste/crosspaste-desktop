@@ -206,6 +206,7 @@ internal sealed class FloatingPastePanelWindow : Window
 
     public void HideWindow()
     {
+        var wasVisible = _isVisible;
         _isVisible = false;
         _hoveredPasteId = null;
         _pressedPasteId = null;
@@ -221,6 +222,10 @@ internal sealed class FloatingPastePanelWindow : Window
             _acrylicBackdrop = null;
         }
         Win32Interop.ShowWindow(_hwnd, Win32Interop.SwHide);
+        if (wasVisible)
+        {
+            MemoryPressureReleaser.TryReclaimOnHide(MemoryReclaimScope.SecondaryWindow);
+        }
     }
 
     public void ApplyAppearance(ThemePalette palette, string? fontUri)

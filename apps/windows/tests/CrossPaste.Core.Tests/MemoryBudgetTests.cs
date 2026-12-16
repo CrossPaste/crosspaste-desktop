@@ -133,6 +133,93 @@ public sealed class MemoryBudgetTests
         Assert.Empty(store.Items);
     }
 
+    [Fact]
+    public void LongScreenshotTopSlicePlan_CropsTallFillWidthScreenshotWithoutDistortion()
+    {
+        // 1000x12000 long screenshot on a 504x400 px HiDPI card:
+        // scales to 504x6048 and decodes only the top 504x504 slice (~1 MB instead of ~12 MB).
+        var plan = ImageCardDisplayHelper.TryComputeLongScreenshotTopSlicePlan(
+            rawWidth: 1000,
+            rawHeight: 12000,
+            orientedWidth: 1000,
+            orientedHeight: 12000,
+            isNormalExifOrientation: true,
+            targetWidthPx: 504,
+            targetHeightPx: 400);
+
+        Assert.NotNull(plan);
+        Assert.True(plan.Value.NeedsScaling);
+        Assert.Equal(504u, plan.Value.ScaledWidth);
+        Assert.Equal(6048u, plan.Value.ScaledHeight);
+        Assert.Equal(0u, plan.Value.BoundsX);
+        Assert.Equal(0u, plan.Value.BoundsY);
+        Assert.Equal(504u, plan.Value.SliceWidth);
+        Assert.Equal(504u, plan.Value.SliceHeight);
+    }
+
+    [Fact]
+    public void LongScreenshotTopSlicePlan_AvoidsUpscalingNarrowLongScreenshots()
+    {
+        // 400x4800 long screenshot on a 504x400 px card: keep 400px width, crop top 504px without scaling.
+        var plan = ImageCardDisplayHelper.TryComputeLongScreenshotTopSlicePlan(
+            rawWidth: 400,
+            rawHeight: 4800,
+            orientedWidth: 400,
+            orientedHeight: 4800,
+            isNormalExifOrientation: true,
+            targetWidthPx: 504,
+            targetHeightPx: 400);
+
+        Assert.NotNull(plan);
+        Assert.False(plan.Value.NeedsScaling);
+        Assert.Equal(400u, plan.Value.ScaledWidth);
+        Assert.Equal(4800u, plan.Value.ScaledHeight);
+        Assert.Equal(400u, plan.Value.SliceWidth);
+        Assert.Equal(504u, plan.Value.SliceHeight);
+    }
+
+    [Fact]
+    public void LongScreenshotTopSlicePlan_SkipsOrdinaryCropFitRotatedAndDetailDialogRequests()
+    {
+        // Ordinary portrait image (CropCenter): must NOT be top-cropped.
+        Assert.Null(ImageCardDisplayHelper.TryComputeLongScreenshotTopSlicePlan(
+            rawWidth: 1000,
+            rawHeight: 1050,
+            orientedWidth: 1000,
+            orientedHeight: 1050,
+            isNormalExifOrientation: true,
+            targetWidthPx: 504,
+            targetHeightPx: 384));
+
+        // EXIF-rotated long image (e.g. 180° or 90°): must fall back to full EXIF-oriented decode.
+        Assert.Null(ImageCardDisplayHelper.TryComputeLongScreenshotTopSlicePlan(
+            rawWidth: 1000,
+            rawHeight: 12000,
+            orientedWidth: 1000,
+            orientedHeight: 12000,
+            isNormalExifOrientation: false,
+            targetWidthPx: 504,
+            targetHeightPx: 400));
+        Assert.Null(ImageCardDisplayHelper.TryComputeLongScreenshotTopSlicePlan(
+            rawWidth: 12000,
+            rawHeight: 1000,
+            orientedWidth: 1000,
+            orientedHeight: 12000,
+            isNormalExifOrientation: true,
+            targetWidthPx: 504,
+            targetHeightPx: 400));
+
+        // Detail dialog request (targetWidthPx == 0): must remain uncropped.
+        Assert.Null(ImageCardDisplayHelper.TryComputeLongScreenshotTopSlicePlan(
+            rawWidth: 1000,
+            rawHeight: 12000,
+            orientedWidth: 1000,
+            orientedHeight: 12000,
+            isNormalExifOrientation: true,
+            targetWidthPx: 0,
+            targetHeightPx: 0));
+    }
+
     private static PasteCardViewModel MakeCard(long id, string preview) => new(
         Id: id,
         CreatedAtMs: id * 1000,

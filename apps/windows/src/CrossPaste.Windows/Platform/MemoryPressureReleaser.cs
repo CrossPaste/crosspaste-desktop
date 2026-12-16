@@ -3,6 +3,12 @@ using System.Runtime.InteropServices;
 
 namespace CrossPaste.Windows;
 
+internal enum MemoryReclaimScope
+{
+    SearchPanel,
+    SecondaryWindow,
+}
+
 /// <summary>
 /// Gently reclaims managed heap generations and trims idle working-set pages back to Windows
 /// after hidden windows tear down their visual trees and transient media caches (Windows
@@ -11,7 +17,8 @@ namespace CrossPaste.Windows;
 internal static class MemoryPressureReleaser
 {
     private static readonly long MinCooldownTicks = TimeSpan.FromSeconds(3).Ticks;
-    private static long _lastReclaimUtcTicks;
+    private static long _lastSearchReclaimUtcTicks;
+    private static long _lastSecondaryReclaimUtcTicks;
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -22,16 +29,22 @@ internal static class MemoryPressureReleaser
 
     /// <summary>
     /// Cooldown-gated reclamation intended for window-hide boundaries (never called mid-scroll).
+    /// Search panel and secondary windows track independent cooldowns so hiding a secondary window
+    /// never suppresses reclamation right after Search Window teardown.
     /// </summary>
-    public static void TryReclaimOnHide()
+    public static void TryReclaimOnHide(MemoryReclaimScope scope = MemoryReclaimScope.SearchPanel)
     {
+        ref var lastTicks = ref scope == MemoryReclaimScope.SearchPanel
+            ? ref _lastSearchReclaimUtcTicks
+            : ref _lastSecondaryReclaimUtcTicks;
+
         var nowTicks = DateTime.UtcNow.Ticks;
-        var prevTicks = Volatile.Read(ref _lastReclaimUtcTicks);
+        var prevTicks = Volatile.Read(ref lastTicks);
         if (nowTicks - prevTicks < MinCooldownTicks)
         {
             return;
         }
-        if (Interlocked.CompareExchange(ref _lastReclaimUtcTicks, nowTicks, prevTicks) != prevTicks)
+        if (Interlocked.CompareExchange(ref lastTicks, nowTicks, prevTicks) != prevTicks)
         {
             return;
         }

@@ -1897,22 +1897,35 @@ internal sealed partial class PasteCardControl : UserControl
             initialHeight,
             contentWidth * dpiScale,
             contentHeight * dpiScale);
+        var (sliceTargetWidthPx, sliceTargetHeightPx) = ResolveLongScreenshotTopSliceTarget(
+            initialWidth,
+            initialHeight,
+            contentWidth,
+            contentHeight,
+            dpiScale);
 
         var isSvg = ImageCardDisplayHelper.IsSvgFile(card.ThumbnailPath);
         if (!isSvg
             && cachedMeta is { IsAnimated: false }
-            && CardMediaServices.TryGetSmartImage(card.Id, card.ThumbnailPath, initialDecodeMaxPx, out var cachedBitmap))
+            && CardMediaServices.TryGetSmartImage(
+                card.Id,
+                card.ThumbnailPath,
+                initialDecodeMaxPx,
+                out var cachedBitmap,
+                topSliceTargetWidthPx: sliceTargetWidthPx,
+                topSliceTargetHeightPx: sliceTargetHeightPx))
         {
             if (cachedBitmap is not null)
             {
                 MountImageWithCheckerboard(
                     imageLayer,
                     cachedBitmap.Bitmap,
-                    initialWidth ?? cachedBitmap.PixelWidth,
-                    initialHeight ?? cachedBitmap.PixelHeight,
+                    cachedBitmap.TopCropped ? cachedBitmap.PixelWidth : (initialWidth ?? cachedBitmap.PixelWidth),
+                    cachedBitmap.TopCropped ? cachedBitmap.PixelHeight : (initialHeight ?? cachedBitmap.PixelHeight),
                     contentWidth,
                     contentHeight,
-                    dpiScale);
+                    dpiScale,
+                    topCropped: cachedBitmap.TopCropped);
             }
             else
             {
@@ -2089,12 +2102,20 @@ internal sealed partial class PasteCardControl : UserControl
             effHeight,
             contentWidth * dpiScale,
             contentHeight * dpiScale);
+        var (sliceTargetWidthPx, sliceTargetHeightPx) = ResolveLongScreenshotTopSliceTarget(
+            effWidth,
+            effHeight,
+            contentWidth,
+            contentHeight,
+            dpiScale);
         var entry = await CardMediaServices.LoadSmartImageAsync(
             card.Id,
             path,
             decodeMaxPx,
             DispatcherQueue,
-            cancellationToken: loadToken);
+            cancellationToken: loadToken,
+            topSliceTargetWidthPx: sliceTargetWidthPx,
+            topSliceTargetHeightPx: sliceTargetHeightPx);
         if (generation != _bodyLoadGeneration || _card.Id != card.Id)
         {
             return;
@@ -2105,17 +2126,35 @@ internal sealed partial class PasteCardControl : UserControl
             MountImageWithCheckerboard(
                 imageLayer,
                 entry.Bitmap,
-                effWidth ?? entry.PixelWidth,
-                effHeight ?? entry.PixelHeight,
+                entry.TopCropped ? entry.PixelWidth : (effWidth ?? entry.PixelWidth),
+                entry.TopCropped ? entry.PixelHeight : (effHeight ?? entry.PixelHeight),
                 contentWidth,
                 contentHeight,
-                dpiScale);
+                dpiScale,
+                topCropped: entry.TopCropped);
         }
         else
         {
             imageLayer.Children.Clear();
             imageLayer.Children.Add(CardVisualBuilders.BuildBrokenImageFallback(contentHeight, palette));
         }
+    }
+
+    private static (int TargetWidthPx, int TargetHeightPx) ResolveLongScreenshotTopSliceTarget(
+        double? orientedWidth,
+        double? orientedHeight,
+        double contentWidth,
+        double contentHeight,
+        double dpiScale)
+    {
+        if (orientedWidth is > 0 && orientedHeight is > 0
+            && SmartImageDisplayStrategy.Default.IsLongScreenshot(orientedWidth.Value, orientedHeight.Value))
+        {
+            return (
+                Math.Max(64, (int)Math.Ceiling(contentWidth * dpiScale)),
+                Math.Max(64, (int)Math.Ceiling(contentHeight * dpiScale)));
+        }
+        return (0, 0);
     }
 
     private static Image MountImageWithCheckerboard(
@@ -2125,7 +2164,8 @@ internal sealed partial class PasteCardControl : UserControl
         double srcHeight,
         double contentWidth,
         double contentHeight,
-        double dpiScale)
+        double dpiScale,
+        bool topCropped = false)
     {
         imageLayer.Children.Clear();
         imageLayer.Children.Add(new Image
@@ -2140,7 +2180,8 @@ internal sealed partial class PasteCardControl : UserControl
             srcHeight,
             contentWidth,
             contentHeight,
-            out var image));
+            out var image,
+            topCropped: topCropped));
         return image;
     }
 

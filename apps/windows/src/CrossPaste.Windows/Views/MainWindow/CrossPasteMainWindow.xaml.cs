@@ -301,6 +301,7 @@ public sealed partial class CrossPasteMainWindow : Window
 
     public void HideWindow()
     {
+        var wasVisible = _isVisible;
         if (Win32Interop.GetWindowPixelRect(_hwnd) is PixelRect rect)
         {
             _lastPixelRect = rect;
@@ -334,6 +335,10 @@ public sealed partial class CrossPasteMainWindow : Window
         _lastRenderedParameter = null;
         _onEndSearchWindowHeightPreview();
         Win32Interop.ShowWindow(_hwnd, Win32Interop.SwHide);
+        if (wasVisible)
+        {
+            MemoryPressureReleaser.TryReclaimOnHide(MemoryReclaimScope.SecondaryWindow);
+        }
     }
 
     public void CloseForShutdown()

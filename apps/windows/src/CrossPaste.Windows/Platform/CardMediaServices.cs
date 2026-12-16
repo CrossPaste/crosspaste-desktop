@@ -20,7 +20,8 @@ internal sealed record ImageFileMetadata(
 internal sealed record DecodedBitmapEntry(
     WriteableBitmap Bitmap,
     int PixelWidth,
-    int PixelHeight);
+    int PixelHeight,
+    bool TopCropped = false);
 
 internal sealed record AnimatedImageFrame(
     WriteableBitmap Bitmap,
@@ -64,7 +65,12 @@ internal static class CardMediaServices
     private const int MaxStaticDecodeDimensionCapPx = 2048;
 
     private readonly record struct CardPathKey(long CardId, string Path);
-    private readonly record struct SmartImageKey(long CardId, string Path, int MaxPixelSize);
+    private readonly record struct SmartImageKey(
+        long CardId,
+        string Path,
+        int MaxPixelSize,
+        int TopSliceTargetWidthPx = 0,
+        int TopSliceTargetHeightPx = 0);
     private readonly record struct ShellIconKey(string CacheKey, bool IsDirectory, uint SizePx);
     private readonly record struct CheckerKey(int WidthPx, int HeightPx, int SquarePx);
     private readonly record struct EpochedKey<TKey>(TKey Key, long Epoch) where TKey : notnull;
@@ -220,21 +226,31 @@ internal static class CardMediaServices
 
     // MARK: - Smart Static Image Decode Cache (off-UI-thread EXIF-oriented, DPI-sized)
 
-    public static bool TryGetSmartImage(long cardId, string path, int maxPixelSize, out DecodedBitmapEntry? entry) =>
-        SmartImages.TryGet(new SmartImageKey(cardId, path, Math.Clamp(maxPixelSize, 1, MaxStaticDecodeDimensionCapPx)), out entry);
+    public static bool TryGetSmartImage(
+        long cardId,
+        string path,
+        int maxPixelSize,
+        out DecodedBitmapEntry? entry,
+        int topSliceTargetWidthPx = 0,
+        int topSliceTargetHeightPx = 0) =>
+        SmartImages.TryGet(
+            BuildSmartImageKey(cardId, path, maxPixelSize, topSliceTargetWidthPx, topSliceTargetHeightPx),
+            out entry);
 
     public static Task<DecodedBitmapEntry?> LoadSmartImageAsync(
         long cardId,
         string path,
         int maxPixelSize,
         DispatcherQueue dispatcherQueue,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        int topSliceTargetWidthPx = 0,
+        int topSliceTargetHeightPx = 0)
     {
         if (string.IsNullOrWhiteSpace(path) || cancellationToken.IsCancellationRequested)
         {
             return Task.FromResult<DecodedBitmapEntry?>(null);
         }
-        var key = new SmartImageKey(cardId, path, Math.Clamp(maxPixelSize, 1, MaxStaticDecodeDimensionCapPx));
+        var key = BuildSmartImageKey(cardId, path, maxPixelSize, topSliceTargetWidthPx, topSliceTargetHeightPx);
         if (SmartImages.TryGet(key, out var cached))
         {
             return Task.FromResult(cached);
@@ -243,6 +259,26 @@ internal static class CardMediaServices
         var inFlightKey = new EpochedKey<SmartImageKey>(key, epoch);
         var task = InFlightSmartImages.GetOrAdd(inFlightKey, _ => DecodeSmartImageInternalAsync(inFlightKey, dispatcherQueue));
         return AwaitOrDefaultOnCancelAsync(task, cancellationToken);
+    }
+
+    private static SmartImageKey BuildSmartImageKey(
+        long cardId,
+        string path,
+        int maxPixelSize,
+        int topSliceTargetWidthPx,
+        int topSliceTargetHeightPx)
+    {
+        var clampedMax = Math.Clamp(maxPixelSize, 1, MaxStaticDecodeDimensionCapPx);
+        if (topSliceTargetWidthPx > 0 && topSliceTargetHeightPx > 0)
+        {
+            return new SmartImageKey(
+                cardId,
+                path,
+                clampedMax,
+                Math.Clamp(topSliceTargetWidthPx, 64, MaxStaticDecodeDimensionCapPx),
+                Math.Clamp(topSliceTargetHeightPx, 64, MaxStaticDecodeDimensionCapPx));
+        }
+        return new SmartImageKey(cardId, path, clampedMax);
     }
 
     private static async Task<DecodedBitmapEntry?> DecodeSmartImageInternalAsync(
@@ -262,7 +298,11 @@ internal static class CardMediaServices
                 return null;
             }
 
-            var decoded = await Task.Run(() => DecodeImageToBgraAsync(key.Path, key.MaxPixelSize)).ConfigureAwait(false);
+            var decoded = await Task.Run(() => DecodeImageToBgraAsync(
+                key.Path,
+                key.MaxPixelSize,
+                key.TopSliceTargetWidthPx,
+                key.TopSliceTargetHeightPx)).ConfigureAwait(false);
             if (Volatile.Read(ref _cacheEpoch) != epoch)
             {
                 return null;
@@ -273,7 +313,7 @@ internal static class CardMediaServices
                 return null;
             }
 
-            var (pixels, width, height) = decoded.Value;
+            var (pixels, width, height, topCropped) = decoded.Value;
             var bitmap = await CreateWriteableBitmapOnUiThreadAsync(dispatcherQueue, pixels, width, height)
                 .ConfigureAwait(false);
             if (bitmap is null || Volatile.Read(ref _cacheEpoch) != epoch)
@@ -281,7 +321,7 @@ internal static class CardMediaServices
                 return null;
             }
 
-            var entry = new DecodedBitmapEntry(bitmap, width, height);
+            var entry = new DecodedBitmapEntry(bitmap, width, height, topCropped);
             CacheSmartImage(key, entry, (long)width * height * 4L);
             return entry;
         }
@@ -1369,9 +1409,11 @@ internal static class CardMediaServices
 
     // MARK: - Low-level Image & Shell Icon Decoders
 
-    private static async Task<(byte[] Pixels, int Width, int Height)?> DecodeImageToBgraAsync(
+    private static async Task<(byte[] Pixels, int Width, int Height, bool TopCropped)?> DecodeImageToBgraAsync(
         string path,
-        int maxPixelSize)
+        int maxPixelSize,
+        int topSliceTargetWidthPx = 0,
+        int topSliceTargetHeightPx = 0)
     {
         if (!File.Exists(path))
         {
@@ -1385,12 +1427,26 @@ internal static class CardMediaServices
             bufferSize: 8192,
             useAsync: true);
         using var ras = fileStream.AsRandomAccessStream();
-        return await DecodeRandomAccessStreamToBgraAsync(ras, maxPixelSize);
+        return await DecodeRandomAccessStreamToBgraWithSliceAsync(
+            ras,
+            maxPixelSize,
+            topSliceTargetWidthPx,
+            topSliceTargetHeightPx);
     }
 
     private static async Task<(byte[] Pixels, int Width, int Height)?> DecodeRandomAccessStreamToBgraAsync(
         global::Windows.Storage.Streams.IRandomAccessStream ras,
         int maxPixelSize)
+    {
+        var decoded = await DecodeRandomAccessStreamToBgraWithSliceAsync(ras, maxPixelSize, 0, 0);
+        return decoded is { } result ? (result.Pixels, result.Width, result.Height) : null;
+    }
+
+    private static async Task<(byte[] Pixels, int Width, int Height, bool TopCropped)?> DecodeRandomAccessStreamToBgraWithSliceAsync(
+        global::Windows.Storage.Streams.IRandomAccessStream ras,
+        int maxPixelSize,
+        int topSliceTargetWidthPx,
+        int topSliceTargetHeightPx)
     {
         var decoder = await BitmapDecoder.CreateAsync(ras);
         var rawWidth = (int)decoder.PixelWidth;
@@ -1400,6 +1456,57 @@ internal static class CardMediaServices
         if (rawWidth <= 0 || rawHeight <= 0 || orientedWidth <= 0 || orientedHeight <= 0)
         {
             return null;
+        }
+
+        if (topSliceTargetWidthPx > 0
+            && topSliceTargetHeightPx > 0
+            && rawWidth == orientedWidth
+            && rawHeight == orientedHeight
+            && SmartImageDisplayStrategy.Default.IsLongScreenshot(orientedWidth, orientedHeight))
+        {
+            var isNormalOrientation = await IsNormalExifOrientationAsync(decoder);
+            var slicePlan = ImageCardDisplayHelper.TryComputeLongScreenshotTopSlicePlan(
+                rawWidth,
+                rawHeight,
+                orientedWidth,
+                orientedHeight,
+                isNormalOrientation,
+                topSliceTargetWidthPx,
+                topSliceTargetHeightPx,
+                MaxStaticDecodeDimensionCapPx);
+            if (slicePlan is { } slice)
+            {
+                var sliceTransform = new BitmapTransform
+                {
+                    Bounds = new BitmapBounds
+                    {
+                        X = slice.BoundsX,
+                        Y = slice.BoundsY,
+                        Width = slice.SliceWidth,
+                        Height = slice.SliceHeight,
+                    },
+                };
+                if (slice.NeedsScaling)
+                {
+                    sliceTransform.ScaledWidth = slice.ScaledWidth;
+                    sliceTransform.ScaledHeight = slice.ScaledHeight;
+                    sliceTransform.InterpolationMode = BitmapInterpolationMode.Fant;
+                }
+
+                var slicePixelData = await decoder.GetPixelDataAsync(
+                    BitmapPixelFormat.Bgra8,
+                    BitmapAlphaMode.Premultiplied,
+                    sliceTransform,
+                    ExifOrientationMode.RespectExifOrientation,
+                    ColorManagementMode.DoNotColorManage);
+                var sliceBytes = slicePixelData.DetachPixelData();
+                var sliceW = (int)slice.SliceWidth;
+                var sliceH = (int)slice.SliceHeight;
+                if (sliceBytes.Length >= sliceW * sliceH * 4)
+                {
+                    return (sliceBytes, sliceW, sliceH, true);
+                }
+            }
         }
 
         var sizes = ImageCardDisplayHelper.ComputeExifTransformSizes(
@@ -1429,7 +1536,32 @@ internal static class CardMediaServices
         {
             return null;
         }
-        return (bytes, targetWidth, targetHeight);
+        return (bytes, targetWidth, targetHeight, false);
+    }
+
+    private static async Task<bool> IsNormalExifOrientationAsync(BitmapDecoder decoder)
+    {
+        const int WincodecErrPropertyNotSupported = unchecked((int)0x88982F41);
+        const int WincodecErrUnsupportedOperation = unchecked((int)0x88982F81);
+        try
+        {
+            var props = await decoder.BitmapProperties.GetPropertiesAsync(["System.Photo.Orientation"]);
+            if (!props.TryGetValue("System.Photo.Orientation", out var typed) || typed.Value is null)
+            {
+                return true;
+            }
+            return Convert.ToUInt16(typed.Value) == 1;
+        }
+        catch (COMException ex) when (ex.HResult is WincodecErrPropertyNotSupported or WincodecErrUnsupportedOperation)
+        {
+            // Codecs without EXIF property support (e.g., standard PNG/BMP/GIF screenshots)
+            // always decode in normal top-left orientation.
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static Task<WriteableBitmap?> CreateWriteableBitmapOnUiThreadAsync(
