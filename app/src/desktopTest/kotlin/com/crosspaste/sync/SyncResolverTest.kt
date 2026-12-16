@@ -1003,6 +1003,7 @@ class SyncResolverTest {
             deps.stubDbRead(syncRuntimeInfo)
             coEvery { deps.wsSessionManager.isConnected(any()) } returns false
             every { deps.networkInterfaceService.getCurrentUseNetworkInterfaces() } returns emptyList()
+            every { deps.networkInterfaceService.getAllNetworkInterfaceInfo() } returns emptyList()
 
             val advertised = mutableListOf<SyncInfo?>()
             coEvery {
@@ -1012,8 +1013,88 @@ class SyncResolverTest {
             resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
 
             assertEquals(1, advertised.size)
-            assertNull(advertised[0], "offline / discovery-off must not advertise SyncInfo")
+            assertNull(advertised[0], "truly offline machine must not advertise SyncInfo")
             verify(exactly = 0) { deps.syncInfoFactory.createSyncInfoIfReady(any()) }
+        }
+
+    @Test
+    fun verifyConnection_discoveryOffButOnline_advertisesOnceThenFallsBackToGet() =
+        runTest {
+            // Discovery switched off empties the bound selection, but the machine is online.
+            // Authenticated heartbeats to an already-paired peer must still advertise our
+            // return address once so the peer learns our address (or observes our source IP),
+            // then drop back to plain GET in steady state.
+            val deps = TestDeps()
+            val resolver = deps.createResolver()
+            val syncRuntimeInfo = createConnectedSyncRuntimeInfo(hostAddress = "192.168.1.100")
+
+            deps.stubDbRead(syncRuntimeInfo)
+            coEvery { deps.wsSessionManager.isConnected(any()) } returns false
+            every { deps.networkInterfaceService.getCurrentUseNetworkInterfaces() } returns emptyList()
+            every { deps.networkInterfaceService.getAllNetworkInterfaceInfo() } returns
+                listOf(NetworkInterfaceInfo("en0", 24, "192.168.1.2"))
+
+            val expectedHost = listOf(HostInfo(24, "192.168.1.2"))
+            val expectedSyncInfo = SyncTestFixtures.createSyncInfo(hostInfoList = expectedHost)
+            every { deps.syncInfoFactory.createSyncInfoIfReady(expectedHost) } returns expectedSyncInfo
+
+            val advertised = mutableListOf<SyncInfo?>()
+            coEvery {
+                deps.syncClientApi.heartbeat(captureNullable(advertised), any(), any())
+            } returns SuccessResult(VersionRelation.EQUAL_TO)
+
+            resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+            resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+
+            assertEquals(2, advertised.size)
+            assertEquals(expectedSyncInfo, advertised[0])
+            assertNull(advertised[1], "steady-state heartbeat must return to GET")
+            verify(exactly = 1) { deps.syncInfoFactory.createSyncInfoIfReady(expectedHost) }
+        }
+
+    @Test
+    fun verifyConnection_discoveryOffPortReadyAfterWsUpgrade_flushesPendingAdvertise() =
+        runTest {
+            // Same deferred-port scenario with discovery switched off: initial authenticate()
+            // with port == 0 falls back to GET and records pendingHeartbeatAdvertise; once
+            // the local port binds and WS is active, verifyConnection() must still flush one
+            // authenticated POST using the live interface fallback.
+            val deps = TestDeps()
+            val portFlow = MutableStateFlow(0)
+            val resolver = deps.createResolver(syncInfoFactoryOverride = createRealSyncInfoFactory(deps, portFlow))
+
+            val connecting = createConnectingSyncRuntimeInfo(hostAddress = "192.168.1.100")
+            deps.stubDbRead(connecting)
+            coEvery { deps.secureStore.existCryptPublicKey(any()) } returns true
+            every { deps.networkInterfaceService.getCurrentUseNetworkInterfaces() } returns emptyList()
+            every { deps.networkInterfaceService.getAllNetworkInterfaceInfo() } returns
+                listOf(NetworkInterfaceInfo("en0", 24, "192.168.1.2"))
+            every { deps.wsSessionManager.isConnected(any()) } returns false
+
+            val advertised = mutableListOf<SyncInfo?>()
+            coEvery {
+                deps.syncClientApi.heartbeat(captureNullable(advertised), any(), any())
+            } returns SuccessResult(VersionRelation.EQUAL_TO)
+
+            // Pass 1: port == 0 -> GET heartbeat, pending flag set.
+            resolver.emitEvent(SyncEvent.Resolve(connecting, createTestCallback()))
+
+            val connected = createConnectedSyncRuntimeInfo(hostAddress = "192.168.1.100")
+            deps.stubDbRead(connected)
+            every { deps.wsSessionManager.isConnected(any()) } returns true
+            every { deps.wsSessionManager.supportsHeartbeatAck(any()) } returns false
+            portFlow.value = 13129
+
+            // Pass 2: WS active + port ready -> flushes one POST with the subnet-matched host.
+            resolver.emitEvent(SyncEvent.Resolve(connected, createTestCallback()))
+            // Pass 3: already flushed -> no further POST.
+            resolver.emitEvent(SyncEvent.Resolve(connected, createTestCallback()))
+
+            assertEquals(2, advertised.size)
+            assertNull(advertised[0], "initial pass with port == 0 must send GET")
+            val flushed = assertNotNull(advertised[1])
+            assertEquals(13129, flushed.endpointInfo.port)
+            assertEquals(listOf(HostInfo(24, "192.168.1.2")), flushed.endpointInfo.hostInfoList)
         }
 
     @Test

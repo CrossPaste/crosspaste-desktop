@@ -310,9 +310,7 @@ class SyncResolver(
         // syncs only initiator→responder. Fall back to the real interface snapshot so a
         // discovery-off but online machine still probes known peers; the selection fast path
         // keeps the common discovery-on case free of the blocking enumeration.
-        val hasUsableInterface =
-            networkInterfaceService.getCurrentUseNetworkInterfaces().isNotEmpty() ||
-                networkInterfaceService.getAllNetworkInterfaceInfo().isNotEmpty()
+        val hasUsableInterface = resolveEffectiveLocalInterfaces().first.isNotEmpty()
         if (!hasUsableInterface) {
             logger.debug { "$appInstanceId offline (no local interface), skipping discovery" }
             if (connectState != SyncState.DISCONNECTED) {
@@ -625,10 +623,16 @@ class SyncResolver(
         // authenticated POST /sync/heartbeat/syncInfo so the peer can observe our real TCP
         // source address and connect back. Once delivered, steady-state heartbeats drop back
         // to plain GET until the advertised list changes or the connection fails.
-        val currentInterfaces = networkInterfaceService.getCurrentUseNetworkInterfaces()
+        val (currentInterfaces, enumeratedAllInterfaces) = resolveEffectiveLocalInterfaces()
         val hasLocalInterface = currentInterfaces.isNotEmpty()
         val advertiseHostInfo = subnetMatchedHostInfo(host, currentInterfaces)
-        val advertiseKey = buildHeartbeatAdvertiseKey(host, currentInterfaces, advertiseHostInfo)
+        val advertiseKey =
+            buildHeartbeatAdvertiseKey(
+                peerHost = host,
+                currentInterfaces = currentInterfaces,
+                advertisedHosts = advertiseHostInfo,
+                alreadyEnumeratedAll = enumeratedAllInterfaces,
+            )
         val advertiseSyncInfo =
             if (hasLocalInterface && lastHeartbeatAdvertised[targetAppInstanceId] != advertiseKey) {
                 // Non-blocking: if the local inbound server is not yet listening (e.g.
@@ -878,6 +882,23 @@ class SyncResolver(
     }
 
     /**
+     * Active local interfaces for authenticated peer communication: uses the bound discovery
+     * selection on the fast path, and falls back to all live interfaces when discovery is
+     * switched off so an online machine still reconnects and advertises return addresses to
+     * already-paired peers. Empty only when truly offline.
+     *
+     * Returns `(interfaces, enumeratedAll)` so callers building an advertise key do not
+     * enumerate system interfaces a second time when the fallback already ran.
+     */
+    private fun resolveEffectiveLocalInterfaces(): Pair<List<NetworkInterfaceInfo>, Boolean> {
+        val selected = networkInterfaceService.getCurrentUseNetworkInterfaces()
+        if (selected.isNotEmpty()) {
+            return selected to false
+        }
+        return networkInterfaceService.getAllNetworkInterfaceInfo() to true
+    }
+
+    /**
      * Our local interface address(es) on [host]'s subnet — the address the peer at [host] can
      * actually route back to. Reuses [HostInfo.filter], the same subnet match the discovery and
      * trust flows use. Empty when no local interface shares the peer's subnet (cross-subnet /
@@ -886,7 +907,7 @@ class SyncResolver(
     private fun subnetMatchedHostInfo(
         host: String,
         currentInterfaces: List<NetworkInterfaceInfo> =
-            networkInterfaceService.getCurrentUseNetworkInterfaces(),
+            resolveEffectiveLocalInterfaces().first,
     ): List<HostInfo> =
         currentInterfaces
             .map { it.toHostInfo() }
@@ -896,15 +917,22 @@ class SyncResolver(
         peerHost: String,
         currentInterfaces: List<NetworkInterfaceInfo>,
         advertisedHosts: List<HostInfo>,
+        alreadyEnumeratedAll: Boolean = false,
     ): HeartbeatAdvertiseKey =
         HeartbeatAdvertiseKey(
             peerHost = peerHost,
             advertisedHosts = advertisedHosts,
             localAddresses =
                 if (advertisedHosts.isEmpty()) {
-                    networkInterfaceService
-                        .getAllNetworkInterfaceInfo()
-                        .ifEmpty { currentInterfaces }
+                    val allInterfaces =
+                        if (alreadyEnumeratedAll) {
+                            currentInterfaces
+                        } else {
+                            networkInterfaceService
+                                .getAllNetworkInterfaceInfo()
+                                .ifEmpty { currentInterfaces }
+                        }
+                    allInterfaces
                         .map { it.hostAddress }
                         .sorted()
                 } else {
@@ -917,10 +945,16 @@ class SyncResolver(
         port: Int,
         targetAppInstanceId: String,
     ) {
-        val currentInterfaces = networkInterfaceService.getCurrentUseNetworkInterfaces()
+        val (currentInterfaces, enumeratedAllInterfaces) = resolveEffectiveLocalInterfaces()
         if (currentInterfaces.isEmpty()) return
         val advertiseHostInfo = subnetMatchedHostInfo(host, currentInterfaces)
-        val advertiseKey = buildHeartbeatAdvertiseKey(host, currentInterfaces, advertiseHostInfo)
+        val advertiseKey =
+            buildHeartbeatAdvertiseKey(
+                peerHost = host,
+                currentInterfaces = currentInterfaces,
+                advertisedHosts = advertiseHostInfo,
+                alreadyEnumeratedAll = enumeratedAllInterfaces,
+            )
         if (lastHeartbeatAdvertised[targetAppInstanceId] == advertiseKey) {
             pendingHeartbeatAdvertise.remove(targetAppInstanceId)
             return
@@ -950,7 +984,7 @@ class SyncResolver(
         port: Int,
         appInstanceId: String,
     ) {
-        val currentInterfaces = networkInterfaceService.getCurrentUseNetworkInterfaces()
+        val (currentInterfaces, enumeratedAllInterfaces) = resolveEffectiveLocalInterfaces()
         val advertiseHostInfo = subnetMatchedHostInfo(host, currentInterfaces)
         val result =
             syncClientApi.heartbeat(
@@ -961,7 +995,12 @@ class SyncResolver(
             }
         if (result is SuccessResult) {
             lastHeartbeatAdvertised[appInstanceId] =
-                buildHeartbeatAdvertiseKey(host, currentInterfaces, advertiseHostInfo)
+                buildHeartbeatAdvertiseKey(
+                    peerHost = host,
+                    currentInterfaces = currentInterfaces,
+                    advertisedHosts = advertiseHostInfo,
+                    alreadyEnumeratedAll = enumeratedAllInterfaces,
+                )
             pendingHeartbeatAdvertise.remove(appInstanceId)
         }
     }

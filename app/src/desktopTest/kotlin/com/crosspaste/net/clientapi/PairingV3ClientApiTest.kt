@@ -103,9 +103,11 @@ class PairingV3ClientApiTest {
     private fun advertiser(
         interfaces: List<NetworkInterfaceInfo>,
         capturedList: CapturingSlot<List<HostInfo>>,
+        allInterfaces: List<NetworkInterfaceInfo> = emptyList(),
     ): SyncInfoAdvertiser {
         val networkInterfaceService = mockk<NetworkInterfaceService>(relaxed = true)
         every { networkInterfaceService.getCurrentUseNetworkInterfaces() } returns interfaces
+        every { networkInterfaceService.getAllNetworkInterfaceInfo() } returns allInterfaces
         val syncInfoFactory = mockk<SyncInfoFactory>()
         coEvery { syncInfoFactory.createSyncInfo(capture(capturedList)) } coAnswers {
             SyncTestFixtures.createSyncInfo(hostInfoList = capturedList.captured)
@@ -172,6 +174,93 @@ class PairingV3ClientApiTest {
         runBlocking {
             val (client, engine) = buildClient()
             val api = PairingV3ClientApi(client, exceptionHandler)
+
+            val result = api.sendCommit(commit, toPeer("192.168.1.20"))
+
+            assertTrue(result is SuccessResult, result.toString())
+            assertNull(onlyCommitRequest(engine).headers[SyncInfoHeaderCodec.HEADER])
+        }
+    }
+
+    @Test
+    fun sendCommit_discoveryOffButOnline_fallsBackToAllInterfacesAndSubnetMatches() {
+        runBlocking {
+            // Discovery switched off leaves the bound selection empty, but the v3 commit is
+            // already PAKE-authenticated: fall back to live interfaces and pick the subnet match
+            // so the acceptor learns where to reach us back.
+            val (client, engine) = buildClient()
+            val captured = slot<List<HostInfo>>()
+            val liveInterfaces =
+                listOf(
+                    NetworkInterfaceInfo("en0", 24, "192.168.1.11"),
+                    NetworkInterfaceInfo("en1", 24, "10.0.0.5"),
+                )
+            val api =
+                PairingV3ClientApi(
+                    client,
+                    exceptionHandler,
+                    advertiser(
+                        interfaces = emptyList(),
+                        capturedList = captured,
+                        allInterfaces = liveInterfaces,
+                    ),
+                )
+
+            val result = api.sendCommit(commit, toPeer("192.168.1.20"))
+
+            assertTrue(result is SuccessResult, result.toString())
+            assertEquals(listOf(HostInfo(24, "192.168.1.11")), captured.captured)
+            val header = onlyCommitRequest(engine).headers[SyncInfoHeaderCodec.HEADER]
+            assertNotNull(header)
+            val advertised = assertNotNull(SyncInfoHeaderCodec.decode(header))
+            assertEquals(listOf(HostInfo(24, "192.168.1.11")), advertised.endpointInfo.hostInfoList)
+        }
+    }
+
+    @Test
+    fun sendCommit_discoveryOffCrossSubnet_fallsBackToAllLiveInterfaces() {
+        runBlocking {
+            val (client, engine) = buildClient()
+            val captured = slot<List<HostInfo>>()
+            val liveInterfaces =
+                listOf(
+                    NetworkInterfaceInfo("en0", 24, "192.168.1.11"),
+                    NetworkInterfaceInfo("en1", 24, "10.0.0.5"),
+                )
+            val api =
+                PairingV3ClientApi(
+                    client,
+                    exceptionHandler,
+                    advertiser(
+                        interfaces = emptyList(),
+                        capturedList = captured,
+                        allInterfaces = liveInterfaces,
+                    ),
+                )
+
+            val result = api.sendCommit(commit, toPeer("172.16.9.9"))
+
+            assertTrue(result is SuccessResult, result.toString())
+            assertEquals(listOf(HostInfo(24, "192.168.1.11"), HostInfo(24, "10.0.0.5")), captured.captured)
+            assertNotNull(onlyCommitRequest(engine).headers[SyncInfoHeaderCodec.HEADER])
+        }
+    }
+
+    @Test
+    fun sendCommit_trulyOffline_omitsHeader() {
+        runBlocking {
+            val (client, engine) = buildClient()
+            val captured = slot<List<HostInfo>>()
+            val api =
+                PairingV3ClientApi(
+                    client,
+                    exceptionHandler,
+                    advertiser(
+                        interfaces = emptyList(),
+                        capturedList = captured,
+                        allInterfaces = emptyList(),
+                    ),
+                )
 
             val result = api.sendCommit(commit, toPeer("192.168.1.20"))
 
