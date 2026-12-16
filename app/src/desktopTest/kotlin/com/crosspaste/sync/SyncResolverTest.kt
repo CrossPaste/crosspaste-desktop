@@ -390,6 +390,34 @@ class SyncResolverTest {
             coVerify(exactly = 0) { deps.telnetHelper.switchHost(any(), any(), any(), any()) }
         }
 
+    @Test
+    fun resolve_disconnected_inboundWebSocket_marksConnectedWithoutDialing() =
+        runTest {
+            // Asymmetric firewall: we cannot dial the peer back, but the peer opened an
+            // authenticated WebSocket to us. That inbound session is a usable reverse
+            // channel, so the device must become CONNECTED without any outbound probe.
+            val deps = TestDeps()
+            val resolver = deps.createResolver()
+            val syncRuntimeInfo =
+                createSyncRuntimeInfo(
+                    connectState = SyncState.DISCONNECTED,
+                    hostInfoList = listOf(HostInfo(24, "192.168.1.100")),
+                )
+
+            deps.stubDbRead(syncRuntimeInfo)
+            every { deps.wsSessionManager.isConnected(any()) } returns true
+            every { deps.wsSessionManager.supportsHeartbeatAck(any()) } returns false
+
+            val capturedInfos = mutableListOf<SyncRuntimeInfo>()
+            coEvery { deps.syncRuntimeInfoDao.updateConnectInfo(capture(capturedInfos)) } returns "test-app-1"
+
+            resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+
+            assertTrue(capturedInfos.any { it.connectState == SyncState.CONNECTED })
+            coVerify(exactly = 0) { deps.telnetHelper.switchHost(any(), any(), any(), any()) }
+            coVerify(exactly = 0) { deps.telnetHelper.telnet(any(), any(), any()) }
+        }
+
     // ========== A2. Phase E: recency-first probing + active switch ==========
 
     @Test

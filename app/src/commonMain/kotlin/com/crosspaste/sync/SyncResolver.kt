@@ -31,9 +31,14 @@ import com.crosspaste.utils.DateUtils.nowEpochMilliseconds
 import com.crosspaste.utils.HostAndPort
 import com.crosspaste.utils.StripedMutex
 import com.crosspaste.utils.buildUrl
+import com.crosspaste.utils.ioDispatcher
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.util.collections.ConcurrentMap
 import io.ktor.util.collections.ConcurrentSet
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.coroutines.cancellation.CancellationException
 
 class SyncResolver(
@@ -81,6 +86,13 @@ class SyncResolver(
     // still flushes one authenticated POST once a port becomes ready, even if an outbound
     // WebSocket upgraded after the fallback GET heartbeat and now short-circuits HTTP checks.
     private val pendingHeartbeatAdvertise: MutableSet<String> = ConcurrentSet()
+
+    // Reverse-channel fallback: when we are not the policy-preferred WebSocket initiator we
+    // normally wait for the peer to dial us. Under an asymmetric firewall the peer may never
+    // reach us, so after a grace period we open the channel ourselves over our outbound path.
+    private val wsFallbackScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val pendingWsFallback = ConcurrentSet<String>()
+    private val wsFallbackGraceMs = 5_000L
 
     private fun SyncEvent.appInstanceId(): String =
         when (this) {
@@ -226,6 +238,21 @@ class SyncResolver(
         // and have no server to telnet/heartbeat back to. Use WebSocket liveness instead.
         if (platform.isExtension()) {
             return resolveExtension(callback)
+        }
+
+        // An authenticated inbound WebSocket proves the peer is reachable even when we
+        // cannot dial it back (asymmetric firewall / NAT, or a peer whose IP changes).
+        // Reuse the peer's outbound connection as a reverse channel instead of leaving it
+        // DISCONNECTED just because our own telnet/heartbeat to it fails. CONNECTED is left
+        // to verifyConnection, which also flushes pending address advertisements.
+        if (connectState != SyncState.CONNECTED &&
+            wsSessionManager.isConnected(appInstanceId) &&
+            (!wsSessionManager.supportsHeartbeatAck(appInstanceId) || wsSessionManager.probe(appInstanceId))
+        ) {
+            callback.updateVersionRelation(VersionRelation.EQUAL_TO)
+            logger.info { "$appInstanceId reachable via inbound WebSocket, marking CONNECTED" }
+            updateConnectState(SyncState.CONNECTED)
+            return SyncState.CONNECTED
         }
 
         return when (connectState) {
@@ -582,19 +609,34 @@ class SyncResolver(
     ) {
         if (wsSessionManager.isConnected(appInstanceId)) return
 
-        if (!WsConnectionPolicy.shouldInitiate(
+        if (WsConnectionPolicy.shouldInitiate(
                 localAppInstanceId = appInfo.appInstanceId,
                 localPlatform = localPlatform,
                 remoteAppInstanceId = appInstanceId,
                 remotePlatform = platform,
             )
         ) {
-            logger.debug { "WebSocket: not initiator for $appInstanceId, waiting for inbound" }
+            logger.info { "Attempting WebSocket upgrade to $appInstanceId at $host:$port" }
+            wsClientConnector.connectAsync(host, port, appInstanceId)
             return
         }
 
-        logger.info { "Attempting WebSocket upgrade to $appInstanceId at $host:$port" }
-        wsClientConnector.connectAsync(host, port, appInstanceId)
+        // Not the preferred initiator: normally the peer dials us. If no inbound session
+        // arrives within the grace period (asymmetric firewall / NAT), open the reverse
+        // channel ourselves so the peer can push to us over our outbound connection.
+        if (pendingWsFallback.contains(appInstanceId)) return
+        pendingWsFallback.add(appInstanceId)
+        wsFallbackScope.launch {
+            try {
+                delay(wsFallbackGraceMs)
+                if (!wsSessionManager.isConnected(appInstanceId)) {
+                    logger.info { "WebSocket: no inbound from $appInstanceId after grace, initiating reverse channel" }
+                    wsClientConnector.connectAsync(host, port, appInstanceId)
+                }
+            } finally {
+                pendingWsFallback.remove(appInstanceId)
+            }
+        }
     }
 
     // ──────────────────────────────────────────────────────────────

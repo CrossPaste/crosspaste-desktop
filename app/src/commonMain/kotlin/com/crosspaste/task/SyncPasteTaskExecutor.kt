@@ -251,13 +251,22 @@ class SyncPasteTaskExecutor(
         val hostAddress = handler.getConnectHostAddress()
         if (hostAddress != null) {
             val hostAndPort = HostAndPort(hostAddress, port)
-            return pasteClientApi.sendPaste(
-                pasteData,
-                targetAppInstanceId,
-                seenAppInstanceIds,
-            ) {
-                buildUrl(hostAndPort)
+            val httpResult =
+                pasteClientApi.sendPaste(
+                    pasteData,
+                    targetAppInstanceId,
+                    seenAppInstanceIds,
+                ) {
+                    buildUrl(hostAndPort)
+                }
+            if (httpResult is SuccessResult || !wsSessionManager.isConnected(targetAppInstanceId)) {
+                return httpResult
             }
+            // HTTP path unreachable (asymmetric firewall / stale address): reuse the reverse
+            // channel the peer opened to us instead of failing the sync.
+            logger.info { "HTTP send to $handlerKey failed, falling back to WebSocket reverse channel" }
+            return trySendViaWebSocket(targetAppInstanceId, pasteData, isExtensionTarget = false, seenAppInstanceIds)
+                ?: httpResult
         }
 
         // 3. No host address — fall back to WebSocket
