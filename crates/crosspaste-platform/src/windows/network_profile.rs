@@ -210,7 +210,7 @@ unsafe fn rule_allows_discovery(rule: &INetFwRule, profile_bit: i32) -> bool {
             direction.0,
             action.0,
             profiles,
-            &grouping.to_string(),
+            &String::from_utf16_lossy(&grouping),
             profile_bit,
         )
     }
