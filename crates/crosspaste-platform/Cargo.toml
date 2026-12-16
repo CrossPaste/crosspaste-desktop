@@ -43,7 +43,7 @@ chardetng = "0.1"
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 libc = "0.2"
-resvg = { version = "0.50", default-features = false, features = ["svgz"] }
+resvg = { version = "0.51", default-features = false, features = ["svgz"] }
 serde_json = { workspace = true }
 url = "2"
 wayland-client = "0.31"

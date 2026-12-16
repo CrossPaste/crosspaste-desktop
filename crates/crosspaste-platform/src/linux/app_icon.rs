@@ -260,7 +260,8 @@ pub fn render_svg_icon_png(svg_bytes: &[u8], target_size: u32) -> Option<Vec<u8>
     }
 
     let options = resvg::usvg::Options::default();
-    let tree = resvg::usvg::Tree::from_data(svg_bytes, &options).ok()?;
+    let resolvers = resvg::usvg::Resolvers::default();
+    let tree = resvg::usvg::Tree::from_data(svg_bytes, &options, &resolvers).ok()?;
     let tree_size = tree.size();
     let src_w = tree_size.width();
     let src_h = tree_size.height();
