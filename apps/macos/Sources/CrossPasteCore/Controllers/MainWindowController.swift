@@ -224,6 +224,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     private let notificationStore: NotificationStore
     private let updateStore: UpdateCheckStore
     private let pluginsStore: PluginsStore
+    private let lifecycle: AppLifecycleController?
     public let router: MainWindowRouter
     public let shareActionCoordinator: ShareActionCoordinator
 
@@ -256,6 +257,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         notificationStore: NotificationStore? = nil,
         updateStore: UpdateCheckStore? = nil,
         pluginsStore: PluginsStore? = nil,
+        lifecycle: AppLifecycleController? = nil,
         router: MainWindowRouter? = nil,
         shareActionCoordinator: ShareActionCoordinator? = nil,
         idleTeardownDelaySeconds: TimeInterval = MainWindowController.defaultIdleTeardownDelaySeconds
@@ -268,6 +270,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         self.notificationStore = notificationStore ?? NotificationStore()
         self.updateStore = updateStore ?? UpdateCheckStore()
         self.pluginsStore = pluginsStore ?? PluginsStore()
+        self.lifecycle = lifecycle
         self.router = router ?? MainWindowRouter(initialRoute: .devices)
         self.shareActionCoordinator = shareActionCoordinator ?? ShareActionCoordinator()
         self.idleTeardownDelaySeconds = max(idleTeardownDelaySeconds, 0)
@@ -437,6 +440,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         window.orderOut(nil)
         window.close()
         self.window = nil
+        lifecycle?.activeHost?.releaseIdleMemory()
         MemoryPressureReleaser.relieveIdleMemory()
     }
 

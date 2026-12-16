@@ -869,6 +869,93 @@ final class MemoryFootprintOptimizationTests: XCTestCase {
     }
 
     @MainActor
+    func testWindowControllersInvokeHostReleaseIdleMemoryOnHiddenTeardown() async throws {
+        _ = NSApplication.shared
+
+        func makeStartedLifecycle(with probe: PastePanelProbeHost) async -> AppLifecycleController {
+            let lifecycle = AppLifecycleController(hostFactory: { probe })
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                lifecycle.start { _ in
+                    continuation.resume()
+                }
+            }
+            return lifecycle
+        }
+
+        // 1. FloatingPanelController teardown invokes host.releaseIdleMemory() once.
+        let searchProbe = PastePanelProbeHost()
+        let searchLifecycle = await makeStartedLifecycle(with: searchProbe)
+        let historyStore = HistoryStore(pageSize: 10)
+        let panelController = FloatingPanelController(
+            store: historyStore,
+            lifecycle: searchLifecycle,
+            idleTeardownDelaySeconds: 0.02
+        )
+        panelController.applyBottomDockedFrame(
+            screenFrame: NSRect(x: 0, y: 0, width: 1440, height: 900),
+            height: SearchWindowMetrics.defaultHeight
+        )
+        panelController.hidePanel(restoreFocus: false)
+        for _ in 0..<25 where panelController.hasResidentPanel {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(panelController.hasResidentPanel)
+        XCTAssertEqual(
+            searchProbe.releaseIdleMemoryCount,
+            1,
+            "FloatingPanelController idle teardown must invoke host.releaseIdleMemory() once"
+        )
+
+        // 2. MainWindowController teardown invokes host.releaseIdleMemory() once.
+        let mainProbe = PastePanelProbeHost()
+        let mainLifecycle = await makeStartedLifecycle(with: mainProbe)
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore(localeStore: localeStore)
+        let mainController = MainWindowController(
+            localeStore: localeStore,
+            settingsStore: settingsStore,
+            lifecycle: mainLifecycle,
+            idleTeardownDelaySeconds: 0.02
+        )
+        mainController.show(route: .settings)
+        XCTAssertTrue(mainController.hasResidentWindow)
+        mainController.hide()
+        for _ in 0..<25 where mainController.hasResidentWindow {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(mainController.hasResidentWindow)
+        XCTAssertEqual(
+            mainProbe.releaseIdleMemoryCount,
+            1,
+            "MainWindowController idle teardown must invoke host.releaseIdleMemory() once"
+        )
+
+        // 3. PastePanelWindowController list teardown invokes host.releaseIdleMemory() once.
+        let pastePanelProbe = PastePanelProbeHost()
+        let pastePanelLifecycle = await makeStartedLifecycle(with: pastePanelProbe)
+        let pastePanelController = PastePanelWindowController(
+            lifecycle: pastePanelLifecycle,
+            localeStore: localeStore,
+            notificationStore: NotificationStore(),
+            fullscreenPollIntervalNanoseconds: 0,
+            fullscreenProbe: { _, _ in false },
+            listIdleTeardownDelaySeconds: 0.02
+        )
+        pastePanelController.showPanel()
+        XCTAssertTrue(pastePanelController.hasResidentListWindow)
+        pastePanelController.hidePanel()
+        for _ in 0..<25 where pastePanelController.hasResidentListWindow {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(pastePanelController.hasResidentListWindow)
+        XCTAssertEqual(
+            pastePanelProbe.releaseIdleMemoryCount,
+            1,
+            "PastePanelWindowController idle teardown must invoke host.releaseIdleMemory() once"
+        )
+    }
+
+    @MainActor
     func testImageCacheCancellationSkipsQueuedDecodesAndPreservesSharedSingleflight() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("crosspaste-image-cancel-\(UUID().uuidString)", isDirectory: true)

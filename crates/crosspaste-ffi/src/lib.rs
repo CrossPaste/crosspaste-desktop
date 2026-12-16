@@ -2464,6 +2464,10 @@ impl AppHost {
         Ok(self.inner.consume_dropped_content(payload.into())?)
     }
 
+    pub fn release_idle_memory(&self) {
+        self.inner.release_idle_memory();
+    }
+
     pub fn shutdown(&self) {
         self.inner.shutdown();
     }

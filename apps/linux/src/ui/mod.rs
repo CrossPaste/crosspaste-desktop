@@ -11,6 +11,7 @@ pub mod detail_dialog;
 pub mod icons;
 pub mod main_window;
 pub mod media_cache;
+pub mod memory;
 pub mod paste_panel;
 pub mod search;
 pub mod theme_css;

@@ -84,6 +84,7 @@ public sealed partial class CrossPasteMainWindow : Window
     private bool _isBackHeaderHovered;
     private bool _firstLaunchCompleted;
     private readonly Action _onOpenTutorial;
+    private readonly Func<ICrossPasteHost?>? _getActiveHost;
 
     internal CrossPasteMainWindow(
         LocaleStore localeStore,
@@ -101,6 +102,7 @@ public sealed partial class CrossPasteMainWindow : Window
         Action onQuitApplication,
         Action onOpenTutorial,
         Action<DroppedPastePayload> onDropPastePayload,
+        Func<ICrossPasteHost?>? getActiveHost = null,
         bool firstLaunchCompleted = false,
         MainWindowRoute initialRoute = MainWindowRoute.Devices)
     {
@@ -120,6 +122,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _onQuitApplication = onQuitApplication;
         _onOpenTutorial = onOpenTutorial;
         _onDropPastePayload = onDropPastePayload;
+        _getActiveHost = getActiveHost;
         _firstLaunchCompleted = firstLaunchCompleted;
 
         InitializeComponent();
@@ -337,7 +340,7 @@ public sealed partial class CrossPasteMainWindow : Window
         Win32Interop.ShowWindow(_hwnd, Win32Interop.SwHide);
         if (wasVisible)
         {
-            MemoryPressureReleaser.TryReclaimOnHide(MemoryReclaimScope.SecondaryWindow);
+            MemoryPressureReleaser.TryReclaimOnHide(_getActiveHost?.Invoke(), MemoryReclaimScope.SecondaryWindow);
         }
     }
 

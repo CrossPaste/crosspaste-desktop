@@ -202,14 +202,6 @@ impl MainEventBridge {
     }
 }
 
-fn reclaim_allocator_memory() {
-    #[cfg(target_env = "gnu")]
-    // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint with no pointer arguments.
-    unsafe {
-        let _ = libc::malloc_trim(0);
-    }
-}
-
 thread_local! {
     static ACTIVE_MAIN_WINDOW: RefCell<Option<Weak<MainWindowController>>> = const { RefCell::new(None) };
 }
@@ -1003,7 +995,7 @@ impl MainWindowController {
         clear_box(&self.sidebar_box);
         clear_box(&self.decoration_bar);
         self.has_rendered_ui.set(false);
-        reclaim_allocator_memory();
+        crate::ui::memory::reclaim_idle_memory(self.lifecycle.active_host().as_deref());
     }
 
     pub fn hide_window(&self) {

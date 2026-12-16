@@ -472,7 +472,7 @@ public sealed partial class MainWindow : Window
         _historyStore.DetachAndClear();
         CardMediaServices.ClearTransientCaches();
         CardImageCache.ClearTransientCaches();
-        MemoryPressureReleaser.TryReclaimOnHide(MemoryReclaimScope.SearchPanel);
+        MemoryPressureReleaser.TryReclaimOnHide(_lifecycle.ActiveHost, MemoryReclaimScope.SearchPanel);
     }
 
     /// <summary>
@@ -4919,6 +4919,7 @@ public sealed partial class MainWindow : Window
             onQuitApplication: QuitApplication,
             onOpenTutorial: OpenTutorialAndDismiss,
             onDropPastePayload: HandleMainWindowDroppedPayload,
+            getActiveHost: () => _lifecycle.ActiveHost,
             firstLaunchCompleted: _firstLaunchCompleted,
             initialRoute: route ?? MainWindowRoute.Devices);
 

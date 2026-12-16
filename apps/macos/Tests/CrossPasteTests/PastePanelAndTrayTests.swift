@@ -848,9 +848,10 @@ private final class RecordingPasteKeystrokeDispatcher: PasteKeystrokeDispatching
     }
 }
 
-private final class PastePanelProbeHost: AppHostProtocol, @unchecked Sendable {
+final class PastePanelProbeHost: AppHostProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var _pastedIds: [Int64] = []
+    private var _releaseIdleMemoryCount: Int = 0
     private let nextPage: HistorySnapshot?
     private let onQueryPage: (@Sendable (HistoryQuery) -> HistorySnapshot)?
 
@@ -866,6 +867,18 @@ private final class PastePanelProbeHost: AppHostProtocol, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return _pastedIds
+    }
+
+    var releaseIdleMemoryCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _releaseIdleMemoryCount
+    }
+
+    func releaseIdleMemory() {
+        lock.lock()
+        _releaseIdleMemoryCount += 1
+        lock.unlock()
     }
 
     func pasteSelected(pasteId: Int64, mode: PasteWriteMode) throws -> PasteWriteOutcome {

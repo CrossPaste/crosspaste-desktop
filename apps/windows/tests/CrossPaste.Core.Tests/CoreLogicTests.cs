@@ -106,6 +106,9 @@ internal sealed class FakeHost : ICrossPasteHost
     public uint WindowHeight { get; set; } = 332;
     public SyncStatus CurrentSyncStatus { get; set; } = new SyncStatus.Running(Port: 14567);
     public bool Running { get; set; } = true;
+    private int _releaseIdleMemoryCount;
+    public int ReleaseIdleMemoryCount => Volatile.Read(ref _releaseIdleMemoryCount);
+    public Action? OnReleaseIdleMemory { get; set; }
     public int ShutdownCount { get; private set; }
     public int DisposeCount { get; private set; }
 
@@ -947,6 +950,12 @@ internal sealed class FakeHost : ICrossPasteHost
     {
         ConsumedDroppedPayloads.Add(payload);
         return OnConsumeDroppedContent is not null ? OnConsumeDroppedContent(payload) : 42L;
+    }
+
+    public void ReleaseIdleMemory()
+    {
+        Interlocked.Increment(ref _releaseIdleMemoryCount);
+        OnReleaseIdleMemory?.Invoke();
     }
 
     public void Shutdown()

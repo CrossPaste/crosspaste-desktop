@@ -43,6 +43,64 @@ public sealed class SecondaryWindowMemoryTests
         Assert.Null(store.HighlightedPasteId);
     }
 
+    [Fact]
+    public void IdleMemoryReclaimCoordinator_InvokesHostReleaseIdleMemoryBeforeManagedReclaimAndDebouncesPerScope()
+    {
+        using var host = new FakeHost();
+        var events = new List<string>();
+        host.OnReleaseIdleMemory = () => events.Add("host");
+
+        var nowTicks = TimeSpan.FromSeconds(10).Ticks;
+        var coordinator = new IdleMemoryReclaimCoordinator(
+            reclaimManagedAndOsMemory: () => events.Add("managed"),
+            cooldown: TimeSpan.FromSeconds(3),
+            utcNowTicks: () => nowTicks,
+            scheduleBackground: work => work());
+
+        // First SearchPanel hide triggers host shrink first, then managed/OS reclaim.
+        Assert.True(coordinator.TryReclaimOnHide(host, MemoryReclaimScope.SearchPanel));
+        Assert.Equal(1, host.ReleaseIdleMemoryCount);
+        Assert.Equal(new[] { "host", "managed" }, events);
+
+        // Repeat SearchPanel hide inside 3s cooldown is debounced.
+        nowTicks += TimeSpan.FromSeconds(2).Ticks;
+        Assert.False(coordinator.TryReclaimOnHide(host, MemoryReclaimScope.SearchPanel));
+        Assert.Equal(1, host.ReleaseIdleMemoryCount);
+
+        // SecondaryWindow uses an independent cooldown so hiding it right after SearchPanel still runs.
+        Assert.True(coordinator.TryReclaimOnHide(host, MemoryReclaimScope.SecondaryWindow));
+        Assert.Equal(2, host.ReleaseIdleMemoryCount);
+        Assert.Equal(new[] { "host", "managed", "host", "managed" }, events);
+
+        // Once SearchPanel cooldown elapses (3s total), it dispatches again.
+        nowTicks += TimeSpan.FromSeconds(1).Ticks;
+        Assert.True(coordinator.TryReclaimOnHide(host, MemoryReclaimScope.SearchPanel));
+        Assert.Equal(3, host.ReleaseIdleMemoryCount);
+    }
+
+    [Fact]
+    public void IdleMemoryReclaimCoordinator_HandlesNullOrThrowingHostSafely()
+    {
+        var managedCount = 0;
+        var nowTicks = TimeSpan.FromSeconds(5).Ticks;
+        var coordinator = new IdleMemoryReclaimCoordinator(
+            reclaimManagedAndOsMemory: () => managedCount++,
+            cooldown: TimeSpan.FromSeconds(3),
+            utcNowTicks: () => nowTicks,
+            scheduleBackground: work => work());
+
+        Assert.True(coordinator.TryReclaimOnHide(host: null, MemoryReclaimScope.SearchPanel));
+        Assert.Equal(1, managedCount);
+
+        using var throwingHost = new FakeHost
+        {
+            OnReleaseIdleMemory = () => throw new InvalidOperationException("simulated shutdown race"),
+        };
+        Assert.True(coordinator.TryReclaimOnHide(throwingHost, MemoryReclaimScope.SecondaryWindow));
+        Assert.Equal(1, throwingHost.ReleaseIdleMemoryCount);
+        Assert.Equal(2, managedCount);
+    }
+
     private static PasteCardViewModel MakeCard(long id, string preview) => new(
         Id: id,
         CreatedAtMs: id * 1000,

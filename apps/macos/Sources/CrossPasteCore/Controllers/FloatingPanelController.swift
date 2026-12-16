@@ -520,6 +520,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         FileCardMetadataCache.shared.trim()
         UrlMiddleEllipsisFormatter.shared.trim()
         IconColorExtractor.shared.trim()
+        lifecycle.activeHost?.releaseIdleMemory()
         MemoryPressureReleaser.relieveIdleMemory()
     }
 

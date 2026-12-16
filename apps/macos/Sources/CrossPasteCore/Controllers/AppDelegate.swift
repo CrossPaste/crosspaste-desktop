@@ -213,7 +213,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             storageStore: storageStore,
             notificationStore: notificationStore,
             updateStore: updateStore,
-            pluginsStore: pluginsStore
+            pluginsStore: pluginsStore,
+            lifecycle: lifecycle
         )
         self.pastePanelController = PastePanelWindowController(
             lifecycle: lifecycle,

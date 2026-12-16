@@ -33,14 +33,6 @@ const MAX_PASTE_PANEL_ICON_CACHE: usize = 64;
 /// Target decode dimension (2× Retina for 24×24 panel row icons).
 const PASTE_PANEL_ICON_DECODE_PX: i32 = 48;
 
-fn reclaim_allocator_memory() {
-    #[cfg(target_env = "gnu")]
-    // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint with no pointer arguments.
-    unsafe {
-        let _ = libc::malloc_trim(0);
-    }
-}
-
 use crate::color::ArgbColor;
 use crate::controllers::paste_action::{
     PasteActionController, PasteDispatchResult, PasteExecutionPlan,
@@ -1282,7 +1274,7 @@ impl PastePanelController {
             order.clear();
             order.shrink_to_fit();
         }
-        reclaim_allocator_memory();
+        crate::ui::memory::reclaim_idle_memory((self.callbacks.active_host)().as_deref());
     }
 
     fn reposition_panel(&self) {

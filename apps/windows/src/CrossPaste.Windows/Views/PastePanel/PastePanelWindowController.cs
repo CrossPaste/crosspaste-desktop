@@ -306,7 +306,8 @@ internal sealed class PastePanelWindowController : IDisposable
             initialPalette: _palette,
             initialFontUri: _fontUri,
             onRowClick: OnPanelRowClicked,
-            onWindowHideRequested: HidePanel);
+            onWindowHideRequested: HidePanel,
+            getActiveHost: _getActiveHost);
     }
 
     private void ShowButtonWindow()

@@ -76,6 +76,7 @@ use crate::ui::detail_dialog::{PasteDetailCallbacks, PasteDetailInput, open_past
 use crate::ui::icons;
 use crate::ui::main_window::{MainWindowCallbacks, MainWindowController};
 use crate::ui::media_cache::{MediaCache, MediaRequest, MediaResult, MediaWorker};
+use crate::ui::memory::reclaim_idle_memory;
 use crate::ui::paste_panel::{PastePanelCallbacks, PastePanelController};
 use crate::ui::search::card_strip::{CardBuilderFn, CardStripCallbacks, HorizontalCardStrip};
 use crate::ui::search::paste_card::{
@@ -85,17 +86,6 @@ use crate::ui::search::paste_card::{
 use crate::ui::search::top_bar::{SearchTopBar, TopBarCallbacks};
 use crate::ui::theme_css::build_search_window_css;
 use crate::ui::tray;
-
-/// Returns freed glibc heap pages back to the Linux kernel after tearing down hidden search
-/// window widgets, textures, and transient caches (Linux counterpart of macOS
-/// `malloc_zone_pressure_relief` in PR #269).
-fn reclaim_allocator_memory() {
-    #[cfg(target_env = "gnu")]
-    // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint with no pointer arguments.
-    unsafe {
-        let _ = libc::malloc_trim(0);
-    }
-}
 
 struct LifecycleRestoreTokenStore(Arc<AppLifecycleController<AppHost>>);
 
@@ -1815,7 +1805,7 @@ impl ShellController {
         self.store.borrow_mut().detach_and_clear();
         self.media_cache.borrow_mut().clear_transient();
         clear_rich_text_doc_cache();
-        reclaim_allocator_memory();
+        reclaim_idle_memory(self.lifecycle.active_host().as_deref());
     }
 
     fn close_or_hide_window(&self) {

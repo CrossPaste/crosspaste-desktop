@@ -136,6 +136,7 @@ public interface ICrossPasteHost : IDisposable
     PluginRunResult RunPluginOnPaste(string directoryPath, long pasteId, string? actionId);
     long? ConsumeDroppedContent(DroppedPastePayload payload);
 
+    void ReleaseIdleMemory();
     void Shutdown();
 }
 
@@ -353,6 +354,7 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
     public long? ConsumeDroppedContent(DroppedPastePayload payload)
         => _inner.ConsumeDroppedContent(payload);
 
+    public void ReleaseIdleMemory() => _inner.ReleaseIdleMemory();
     public void Shutdown() => _inner.Shutdown();
     public void Dispose() => _inner.Dispose();
 }
