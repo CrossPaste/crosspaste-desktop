@@ -558,7 +558,8 @@ class SyncResolver(
     private suspend fun SyncRuntimeInfo.discoverReachableHost(): Pair<HostInfo, VersionRelation>? {
         val ordered =
             hostInfoList.sortedWith(
-                compareByDescending<HostInfo> { it.lastSeen }
+                compareByDescending<HostInfo> { it.isHostname() }
+                    .thenByDescending { it.lastSeen }
                     .thenByDescending { it.hostAddress == connectHostAddress },
             )
 

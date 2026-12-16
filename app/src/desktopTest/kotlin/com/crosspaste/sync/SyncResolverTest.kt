@@ -2590,6 +2590,43 @@ class SyncResolverTest {
             assertEquals(ShowPairingCodeResult.UNAVAILABLE, event.completionSignal.await())
         }
 
+    @Test
+    fun discoverReachableHost_prefersHostnameCandidateAheadOfNewerIp() =
+        runTest {
+            val deps = TestDeps()
+            val resolver = deps.createResolver()
+            val syncRuntimeInfo =
+                createSyncRuntimeInfo(
+                    connectState = SyncState.DISCONNECTED,
+                    connectHostAddress = null,
+                    hostInfoList =
+                        listOf(
+                            HostInfo(24, "192.168.1.50", lastSeen = 200L),
+                            HostInfo(32, "myhost.local", lastSeen = 100L),
+                        ),
+                )
+
+            deps.stubDbRead(syncRuntimeInfo)
+            coEvery {
+                deps.telnetHelper.telnet("myhost.local", syncRuntimeInfo.port, TelnetHelper.FAST_TIMEOUT)
+            } returns TelnetResult(VersionRelation.EQUAL_TO, syncRuntimeInfo.appInstanceId)
+            coEvery { deps.secureStore.existCryptPublicKey(syncRuntimeInfo.appInstanceId) } returns false
+            val captured = mutableListOf<SyncRuntimeInfo>()
+            coEvery {
+                deps.syncRuntimeInfoDao.updateConnectInfo(capture(captured))
+            } returns syncRuntimeInfo.appInstanceId
+
+            resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+
+            coVerify(atLeast = 1) {
+                deps.telnetHelper.telnet("myhost.local", syncRuntimeInfo.port, TelnetHelper.FAST_TIMEOUT)
+            }
+            coVerify(exactly = 0) {
+                deps.telnetHelper.telnet("192.168.1.50", any(), any())
+            }
+            assertEquals("myhost.local", captured.last().connectHostAddress)
+        }
+
     private fun extensionPlatform(): Platform =
         Platform(
             name = Platform.CHROME_EXTENSION,
