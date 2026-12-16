@@ -153,7 +153,7 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
                 enabled = isInputValid,
                 isLoading = isLoading,
             ) {
-                val dialedHost = host
+                val dialedHost = NetUtils.normalizeHost(host)
                 val dialedPort = port.toInt()
                 isLoading = true
                 coroutineScope.launch {

@@ -88,4 +88,13 @@ class NetUtilsTest {
         assertEquals("myhost.local", NetUtils.filterHostInput(" myhost.local "))
         assertEquals("hostname", NetUtils.filterHostInput("host_name!"))
     }
+
+    @Test
+    fun normalizeHost_stripsLeadingZerosFromIpv4AndPreservesHostnames() {
+        assertEquals("192.168.1.10", NetUtils.normalizeHost("192.168.001.010"))
+        assertEquals("0.0.0.0", NetUtils.normalizeHost("000.000.000.000"))
+        assertEquals("192.168.0.10", NetUtils.normalizeHost("192.168.0.10"))
+        assertEquals("001nas.local", NetUtils.normalizeHost("001nas.local"))
+        assertEquals("300box.local", NetUtils.normalizeHost("300box.local"))
+    }
 }

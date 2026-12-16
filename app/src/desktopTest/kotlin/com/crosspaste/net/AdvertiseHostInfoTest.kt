@@ -107,4 +107,14 @@ class AdvertiseHostInfoTest {
         assertEquals(emptyList(), service.advertiseHostInfo("bad..host"))
         assertEquals(emptyList(), service.advertiseHostInfo(""))
     }
+
+    @Test
+    fun `answers with matching interface for leading-zero IPv4 literal`() {
+        val service = service(all = listOf(home, shared), selected = listOf(home))
+
+        assertEquals(
+            listOf(shared.toHostInfo()),
+            service.advertiseHostInfo("192.168.137.001"),
+        )
+    }
 }

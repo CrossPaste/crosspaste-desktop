@@ -72,6 +72,18 @@ object NetUtils {
     fun isValidHost(host: String): Boolean = isValidIp(host) || isValidHostname(host)
 
     /**
+     * Canonicalizes a validated host string for dialing and interface matching:
+     * strips leading zeros from IPv4 octets (e.g. `192.168.001.010` -> `192.168.1.10`)
+     * while leaving hostnames untouched.
+     */
+    fun normalizeHost(host: String): String =
+        if (isValidIp(host)) {
+            host.split(".").joinToString(".") { it.toInt().toString() }
+        } else {
+            host
+        }
+
+    /**
      * Normalizes an observed peer IP string into a non-loopback, non-unspecified IPv4 literal
      * suitable as a return-connection candidate, or returns null if not usable.
      * Unwraps IPv4-mapped IPv6 addresses (e.g. `::ffff:100.64.0.1` -> `100.64.0.1`).
@@ -85,8 +97,9 @@ object NetUtils {
                 trimmed
             }
         if (!isValidIp(candidate)) return null
-        if (candidate == "0.0.0.0" || candidate.startsWith("127.")) return null
-        return candidate
+        val normalized = normalizeHost(candidate)
+        if (normalized == "0.0.0.0" || normalized.startsWith("127.")) return null
+        return normalized
     }
 
     /**

@@ -67,7 +67,8 @@ fun NetworkInterfaceService.advertiseHostInfo(
         return emptyList()
     }
     if (NetUtils.isValidIp(dialedHost)) {
-        return selected.matching(dialedHost).ifEmpty { getAllNetworkInterfaceInfo().matching(dialedHost) }
+        val canonicalIp = NetUtils.normalizeHost(dialedHost)
+        return selected.matching(canonicalIp).ifEmpty { getAllNetworkInterfaceInfo().matching(canonicalIp) }
     }
     if (NetUtils.isValidHostname(dialedHost)) {
         val localIp = NetUtils.normalizeRoutableIpv4(localAddress)
