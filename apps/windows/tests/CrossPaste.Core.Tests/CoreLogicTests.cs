@@ -1991,6 +1991,25 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    public void TokenAutoConfirmGate_ConsumesOnlyOnceAndRespectsManualSubmission()
+    {
+        var gate = new TokenAutoConfirmGate();
+        Assert.False(gate.TryConsume(false));
+        Assert.False(gate.Consumed);
+
+        Assert.True(gate.TryConsume(true));
+        Assert.True(gate.Consumed);
+
+        Assert.False(gate.TryConsume(false));
+        Assert.False(gate.TryConsume(true));
+
+        var manualGate = new TokenAutoConfirmGate();
+        manualGate.MarkConsumed();
+        Assert.True(manualGate.Consumed);
+        Assert.False(manualGate.TryConsume(true));
+    }
+
+    [Fact]
     [Trait("Category", "FfiSmoke")]
     public async Task DevicesStore_HandlesRemoteWakeupAutoDismissAndFifoLifecycleAcrossLateAttach()
     {

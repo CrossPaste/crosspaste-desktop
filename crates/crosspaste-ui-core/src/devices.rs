@@ -575,6 +575,38 @@ pub fn pairing_qr_seconds_remaining(expires_at_ms: i64, now_epoch_ms: i64) -> i6
     pairing_seconds_until(expires_at_ms, now_epoch_ms).min(PAIRING_QR_LIFETIME_SECONDS)
 }
 
+/// One-shot gate for auto-confirming a Pairing v3 verification dialog the first time all
+/// 6 digits are entered. Once consumed (by auto-confirm or a complete manual submission),
+/// subsequent attempts in the same dialog require an explicit Confirm action so editing a
+/// mistyped digit, refreshing the PIN, or retrying after failure never triggers unintended
+/// submissions (Kotlin `#5382`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TokenAutoConfirmGate {
+    consumed: bool,
+}
+
+impl TokenAutoConfirmGate {
+    pub const fn new() -> Self {
+        Self { consumed: false }
+    }
+
+    pub const fn consumed(&self) -> bool {
+        self.consumed
+    }
+
+    pub fn try_consume(&mut self, can_auto_confirm: bool) -> bool {
+        if !can_auto_confirm || self.consumed {
+            return false;
+        }
+        self.consumed = true;
+        true
+    }
+
+    pub fn mark_consumed(&mut self) {
+        self.consumed = true;
+    }
+}
+
 /// Sanitizes an IPv4 input field to ASCII digits and `.`, limited to 15 characters.
 pub fn format_ip_input(raw: &str) -> String {
     raw.chars()
@@ -1977,5 +2009,24 @@ mod tests {
             DevicePlatformKind::from_platform(&non_iphone),
             DevicePlatformKind::Ipad
         );
+    }
+
+    #[test]
+    fn token_auto_confirm_gate_consumes_only_once_and_respects_manual_submission() {
+        let mut gate = TokenAutoConfirmGate::new();
+        assert!(!gate.try_consume(false));
+        assert!(!gate.consumed());
+
+        assert!(gate.try_consume(true));
+        assert!(gate.consumed());
+
+        // Subsequent failure/edit/retry cycles inside the same dialog must not auto-submit.
+        assert!(!gate.try_consume(false));
+        assert!(!gate.try_consume(true));
+
+        let mut manual_gate = TokenAutoConfirmGate::new();
+        manual_gate.mark_consumed();
+        assert!(manual_gate.consumed());
+        assert!(!manual_gate.try_consume(true));
     }
 }

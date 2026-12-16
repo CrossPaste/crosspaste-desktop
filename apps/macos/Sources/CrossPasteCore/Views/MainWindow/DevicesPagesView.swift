@@ -1969,6 +1969,7 @@ struct PairingV3TrustDeviceSheet: View {
     @State private var isLoading = false
     @State private var uiError: PairingV3UiError?
     @State private var recovery: PairingV3Recovery = .none
+    @State private var autoConfirmGate = TokenAutoConfirmGate()
     @FocusState private var pinFieldFocused: Bool
 
     private var session: PairingSessionViewModel? {
@@ -1977,7 +1978,16 @@ struct PairingV3TrustDeviceSheet: View {
 
     private var hasSession: Bool { session != nil }
     private var isTerminal: Bool { session?.state.isTerminal == true }
-    private var pinComplete: Bool { pinInput.count == 6 }
+    private var pinComplete: Bool { PairingTokenCardLogic.isCompleteAsciiPin(pinInput) }
+
+    private var pinBinding: Binding<String> {
+        Binding(
+            get: { pinInput },
+            set: { newValue in
+                pinInput = PairingTokenCardLogic.sanitizePinInput(newValue)
+            }
+        )
+    }
 
     private var canRetry: Bool {
         recovery != .none && (recovery == .retryStart || hasSession)
@@ -1989,6 +1999,10 @@ struct PairingV3TrustDeviceSheet: View {
 
     private var canSubmit: Bool {
         hasSession && !isTerminal && uiError == nil && recovery == .none && pinComplete
+    }
+
+    private var canAutoSubmit: Bool {
+        canSubmit && !isLoading
     }
 
     private var inputLocked: Bool {
@@ -2074,7 +2088,7 @@ struct PairingV3TrustDeviceSheet: View {
                 }
                 .opacity(inputLocked ? 0.5 : 1.0)
                 .background(alignment: .topLeading) {
-                    TextField("", text: $pinInput)
+                    TextField("", text: pinBinding)
                         .textFieldStyle(.plain)
                         .focusEffectDisabled()
                         .foregroundStyle(.clear)
@@ -2085,12 +2099,6 @@ struct PairingV3TrustDeviceSheet: View {
                         .opacity(0.001)
                         .allowsHitTesting(false)
                         .disabled(inputLocked)
-                        .onChange(of: pinInput) { _, next in
-                            let filtered = String(next.filter(\.isNumber).prefix(6))
-                            if filtered != next {
-                                pinInput = filtered
-                            }
-                        }
                         .onSubmit {
                             if canSubmit { submitPin() }
                         }
@@ -2160,6 +2168,14 @@ struct PairingV3TrustDeviceSheet: View {
             recovery = .none
             pinFieldFocused = true
         }
+        .onChange(of: canAutoSubmit) { _, ready in
+            if ready, autoConfirmGate.tryConsume(canAutoConfirm: canAutoSubmit) {
+                submitPin()
+            }
+        }
+        .onChange(of: device.appInstanceId) { _, _ in
+            autoConfirmGate = TokenAutoConfirmGate()
+        }
         .onChange(of: dismissNonce) { _, _ in
             cancelPairing()
         }
@@ -2181,7 +2197,10 @@ struct PairingV3TrustDeviceSheet: View {
     }
 
     private func submitPin() {
-        guard let sessionId = session?.sessionId, !isLoading else { return }
+        guard let sessionId = session?.sessionId,
+              !isLoading,
+              PairingTokenCardLogic.isCompleteAsciiPin(pinInput) else { return }
+        autoConfirmGate.markConsumed()
         isLoading = true
         uiError = nil
         let submittedPin = pinInput

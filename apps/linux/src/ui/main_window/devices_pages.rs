@@ -1749,6 +1749,7 @@ pub struct ActivePairingV3Modal {
     is_loading: Cell<bool>,
     ui_error: Cell<Option<PairingV3UiError>>,
     recovery: Cell<PairingV3Recovery>,
+    auto_confirm_gate: Cell<crosspaste_ui_core::TokenAutoConfirmGate>,
     pin_focused: Cell<bool>,
     last_token_generation: Cell<Option<i64>>,
     disposed: Cell<bool>,
@@ -1784,6 +1785,28 @@ impl ActivePairingV3Modal {
             || self.recovery.get() != PairingV3Recovery::None
     }
 
+    fn can_auto_submit(&self, ctrl: &MainWindowController) -> bool {
+        let Some(session) = self.current_session(ctrl) else {
+            return false;
+        };
+        !session.state.is_terminal()
+            && !self.is_loading.get()
+            && self.ui_error.get().is_none()
+            && self.recovery.get() == PairingV3Recovery::None
+            && self.pin_input.borrow().len() == DevicesInputValidation::PIN_LENGTH
+    }
+
+    fn maybe_auto_submit(self: &Rc<Self>, ctrl: &Rc<MainWindowController>) {
+        if self.disposed.get() {
+            return;
+        }
+        let mut gate = self.auto_confirm_gate.get();
+        if gate.try_consume(self.can_auto_submit(ctrl)) {
+            self.auto_confirm_gate.set(gate);
+            self.submit_pin(ctrl);
+        }
+    }
+
     pub fn update_from_snapshot(
         self: &Rc<Self>,
         ctrl: &Rc<MainWindowController>,
@@ -1803,6 +1826,7 @@ impl ActivePairingV3Modal {
             self.focus_pin_row(ctrl);
         }
         self.sync_visuals(ctrl);
+        self.maybe_auto_submit(ctrl);
     }
 
     pub fn handle_start_result(
@@ -1815,6 +1839,7 @@ impl ActivePairingV3Modal {
         }
         self.apply_result(ctrl, result);
         self.focus_pin_row(ctrl);
+        self.maybe_auto_submit(ctrl);
     }
 
     pub fn handle_step_result(
@@ -1963,6 +1988,9 @@ impl ActivePairingV3Modal {
         if self.disposed.get() || self.is_loading.get() {
             return;
         }
+        let mut gate = self.auto_confirm_gate.get();
+        gate.mark_consumed();
+        self.auto_confirm_gate.set(gate);
         let pin = self.pin_input.borrow().clone();
         if pin.len() != DevicesInputValidation::PIN_LENGTH {
             return;
@@ -2741,6 +2769,7 @@ pub fn build_pairing_v3_trust_modal(
         is_loading: Cell::new(false),
         ui_error: Cell::new(None),
         recovery: Cell::new(PairingV3Recovery::None),
+        auto_confirm_gate: Cell::new(crosspaste_ui_core::TokenAutoConfirmGate::new()),
         pin_focused: Cell::new(false),
         last_token_generation: Cell::new(initial_gen),
         disposed: Cell::new(false),
@@ -2816,6 +2845,7 @@ pub fn build_pairing_v3_trust_modal(
                     pin.push(digit);
                     drop(pin);
                     modal.sync_visuals(&ctrl);
+                    modal.maybe_auto_submit(&ctrl);
                 }
                 return glib::Propagation::Stop;
             }
@@ -2852,6 +2882,7 @@ pub fn build_pairing_v3_trust_modal(
                             if !digits.is_empty() {
                                 *modal.pin_input.borrow_mut() = digits;
                                 modal.sync_visuals(&ctrl);
+                                modal.maybe_auto_submit(&ctrl);
                             }
                         }
                     });

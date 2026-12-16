@@ -146,6 +146,33 @@ public static class DevicesInputValidation
         string.IsNullOrEmpty(raw) ? string.Empty : CrosspasteFfiMethods.SanitizePinInput(raw);
 }
 
+/// <summary>
+/// One-shot gate for auto-confirming a verification dialog the first time all 6 digits are
+/// entered. Once consumed (by auto-confirm or a complete manual submission), retries after
+/// failure, digit edits, PIN refreshes, or session restarts require manually clicking Confirm
+/// (Kotlin #5382).
+/// </summary>
+public sealed class TokenAutoConfirmGate
+{
+    public bool Consumed { get; private set; }
+
+    public bool TryConsume(bool canAutoConfirm)
+    {
+        if (!canAutoConfirm || Consumed)
+        {
+            return false;
+        }
+
+        Consumed = true;
+        return true;
+    }
+
+    public void MarkConsumed()
+    {
+        Consumed = true;
+    }
+}
+
 public static class PairingExtensions
 {
     public static bool IsTerminal(this PairingSessionState state) => state switch

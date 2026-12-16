@@ -6838,4 +6838,40 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(blueRGB.g, 0x7A / 255.0, accuracy: 0.03)
         XCTAssertEqual(blueRGB.b, 1.0, accuracy: 0.03)
     }
+
+    func testTokenAutoConfirmGateConsumesOnlyOnceAndRespectsManualSubmission() {
+        var gate = TokenAutoConfirmGate()
+        XCTAssertFalse(gate.tryConsume(canAutoConfirm: false))
+        XCTAssertFalse(gate.consumed)
+
+        XCTAssertTrue(gate.tryConsume(canAutoConfirm: true))
+        XCTAssertTrue(gate.consumed)
+
+        XCTAssertFalse(gate.tryConsume(canAutoConfirm: false))
+        XCTAssertFalse(gate.tryConsume(canAutoConfirm: true))
+
+        var manualGate = TokenAutoConfirmGate()
+        manualGate.markConsumed()
+        XCTAssertTrue(manualGate.consumed)
+        XCTAssertFalse(manualGate.tryConsume(canAutoConfirm: true))
+
+        // Regression (#289): pasting "12-345" (6 raw chars, 5 digits) must sanitize before
+        // checking completion so it neither submits an incomplete PIN nor consumes the gate.
+        var pasteGate = TokenAutoConfirmGate()
+        let pastedIncomplete = PairingTokenCardLogic.sanitizePinInput("12-345")
+        XCTAssertEqual(pastedIncomplete, "12345")
+        XCTAssertFalse(PairingTokenCardLogic.isCompleteAsciiPin(pastedIncomplete))
+        XCTAssertFalse(pasteGate.tryConsume(canAutoConfirm: PairingTokenCardLogic.isCompleteAsciiPin(pastedIncomplete)))
+        XCTAssertFalse(pasteGate.consumed)
+
+        let fullWidthDigits = PairingTokenCardLogic.sanitizePinInput("１２３４５６")
+        XCTAssertEqual(fullWidthDigits, "")
+        XCTAssertFalse(PairingTokenCardLogic.isCompleteAsciiPin("１２３４５６"))
+
+        let pastedComplete = PairingTokenCardLogic.sanitizePinInput("12-34 56")
+        XCTAssertEqual(pastedComplete, "123456")
+        XCTAssertTrue(PairingTokenCardLogic.isCompleteAsciiPin(pastedComplete))
+        XCTAssertTrue(pasteGate.tryConsume(canAutoConfirm: PairingTokenCardLogic.isCompleteAsciiPin(pastedComplete)))
+        XCTAssertTrue(pasteGate.consumed)
+    }
 }
