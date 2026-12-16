@@ -245,6 +245,33 @@ class SyncPasteTaskExecutorTest {
         }
 
     @Test
+    fun doExecuteTask_httpFailsWithLiveWebSocket_fallsBackToReverseChannel() =
+        runTest {
+            // Asymmetric firewall: the stored HTTP address is unreachable, but the peer
+            // opened a WebSocket to us. The sync must reuse that reverse channel instead
+            // of failing.
+            val deps = TestDeps()
+            val executor = deps.createExecutor()
+            val task = createPasteTask()
+            val pasteData = createRealTextPasteData("reverse-channel")
+            val handler = createMockSyncHandler("remote-1", connectHostAddress = "192.168.1.100")
+
+            coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns pasteData
+            coEvery { deps.syncManager.getSyncHandlers() } returns mapOf("remote-1" to handler)
+            coEvery { deps.pasteClientApi.sendPaste(any(), any(), any(), any()) } returns
+                FailureResult(PasteException(StandardErrorCode.SYNC_PASTE_ERROR.toErrorCode(), "connection refused"))
+            every { deps.wsSessionManager.isConnected("remote-1") } returns true
+            coEvery { deps.wsSessionManager.sendPastePush(any(), any(), any(), any()) } returns
+                WsPayloadSendResult.Sent
+
+            val result = executor.doExecuteTask(task)
+
+            assertTrue(result is SuccessPasteTaskResult)
+            coVerify(exactly = 1) { deps.pasteClientApi.sendPaste(any(), eq("remote-1"), any(), any()) }
+            coVerify(exactly = 1) { deps.wsSessionManager.sendPastePush(eq("remote-1"), any(), any(), any()) }
+        }
+
+    @Test
     fun doExecuteTask_localPaste_filtersHandlerByVersionRelation() =
         runTest {
             val deps = TestDeps()
