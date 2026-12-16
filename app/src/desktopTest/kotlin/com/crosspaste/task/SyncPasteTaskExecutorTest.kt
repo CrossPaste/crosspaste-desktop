@@ -388,6 +388,49 @@ class SyncPasteTaskExecutorTest {
         }
 
     @Test
+    fun doExecuteTask_freshPairingNoSyncHandlerOverWs_retriesAndSucceedsOnceRegistered() =
+        runTest {
+            val deps = TestDeps()
+            val executor = deps.createExecutor()
+            val pasteData = createRealTextPasteData("fresh-pairing-paste")
+            val handler = createMockSyncHandler("remote-1", connectHostAddress = "192.168.1.100")
+
+            coEvery { deps.pasteDao.getNoDeletePasteData(any()) } returns pasteData
+            coEvery { deps.syncManager.getSyncHandlers() } returns mapOf("remote-1" to handler)
+            coEvery { deps.pasteClientApi.sendPaste(any(), any(), any(), any()) } returnsMany
+                listOf(
+                    FailureResult(
+                        PasteException(StandardErrorCode.NOT_FOUND_APP_INSTANCE_ID.toErrorCode(), "not registered yet"),
+                    ),
+                    FailureResult(
+                        PasteException(StandardErrorCode.SYNC_PASTE_ERROR.toErrorCode(), "firewall"),
+                    ),
+                )
+            every { deps.wsSessionManager.isAuthenticatedConnected("remote-1") } returns true
+            coEvery {
+                deps.wsSessionManager.sendPastePush(
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    requireAuthenticated = true,
+                )
+            } returnsMany listOf(WsPayloadSendResult.Rejected("No sync handler"), WsPayloadSendResult.Sent)
+
+            val firstResult = executor.doExecuteTask(createPasteTask()) as FailurePasteTaskResult
+            assertTrue(firstResult.needRetry)
+
+            val retryExtraInfo =
+                jsonUtils.JSON.decodeFromString<PasteTaskExtraInfo>(
+                    firstResult.newExtraInfo,
+                ) as SyncExtraInfo
+            assertTrue("remote-1" in retryExtraInfo.syncFails)
+
+            val secondResult = executor.doExecuteTask(createPasteTask(extraInfo = retryExtraInfo))
+            assertTrue(secondResult is SuccessPasteTaskResult)
+        }
+
+    @Test
     fun doExecuteTask_cachedReverseChannelTemporaryWsIngestionError_preservesRetryWithoutHttpDial() =
         runTest {
             val deps = TestDeps()

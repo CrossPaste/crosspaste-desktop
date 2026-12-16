@@ -418,7 +418,8 @@ class SyncPasteTaskExecutor(
     }
 
     private fun isTemporaryWsIngestionFailure(detail: String): Boolean =
-        detail.equals(WsMessageHandler.PASTE_INGESTION_FAILED_ERROR, ignoreCase = true)
+        detail.equals(WsMessageHandler.PASTE_INGESTION_FAILED_ERROR, ignoreCase = true) ||
+            detail.equals(WsMessageHandler.NO_SYNC_HANDLER_ERROR, ignoreCase = true)
 
     private suspend fun trySendViaWebSocket(
         targetAppInstanceId: String,
