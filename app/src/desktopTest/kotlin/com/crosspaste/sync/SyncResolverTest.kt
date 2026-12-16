@@ -438,8 +438,7 @@ class SyncResolverTest {
             deps.stubDbRead(syncRuntimeInfo)
             coEvery { deps.telnetHelper.telnet(any(), any(), any()) } returns null
             coEvery { deps.telnetHelper.switchHost(any(), any(), any(), any()) } returns null
-            every { deps.wsSessionManager.isConnected(any()) } returns true
-            every { deps.wsSessionManager.supportsHeartbeatAck(any()) } returns false
+            coEvery { deps.wsSessionManager.isAuthenticatedSessionAlive(any()) } returns true
 
             val capturedInfos = mutableListOf<SyncRuntimeInfo>()
             coEvery { deps.syncRuntimeInfoDao.updateConnectInfo(capture(capturedInfos)) } returns "test-app-1"
@@ -447,6 +446,31 @@ class SyncResolverTest {
             resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
 
             assertTrue(capturedInfos.any { it.connectState == SyncState.CONNECTED })
+        }
+
+    @Test
+    fun resolve_disconnected_unauthenticatedLoopbackWebSocket_staysDisconnected() =
+        runTest {
+            val deps = TestDeps()
+            val resolver = deps.createResolver(wsFallbackScope = backgroundScope)
+            val syncRuntimeInfo =
+                createSyncRuntimeInfo(
+                    connectState = SyncState.DISCONNECTED,
+                    hostInfoList = listOf(HostInfo(24, "192.168.1.100")),
+                )
+
+            deps.stubDbRead(syncRuntimeInfo)
+            coEvery { deps.telnetHelper.telnet(any(), any(), any()) } returns null
+            coEvery { deps.telnetHelper.switchHost(any(), any(), any(), any()) } returns null
+            every { deps.wsSessionManager.isConnected(any()) } returns true
+            coEvery { deps.wsSessionManager.isAuthenticatedSessionAlive(any()) } returns false
+
+            val capturedInfos = mutableListOf<SyncRuntimeInfo>()
+            coEvery { deps.syncRuntimeInfoDao.updateConnectInfo(capture(capturedInfos)) } returns "test-app-1"
+
+            resolver.emitEvent(SyncEvent.Resolve(syncRuntimeInfo, createTestCallback()))
+
+            assertTrue(capturedInfos.none { it.connectState == SyncState.CONNECTED })
         }
 
     @Test

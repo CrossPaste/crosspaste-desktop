@@ -988,4 +988,63 @@ class WsSessionManagerTest {
             assertEquals(aFreshInbound, mgrA.getSession("B"))
             coVerify(exactly = 1) { aReconnectInner.send(any<Frame.Close>()) }
         }
+
+    @Test
+    fun authenticatedChecks_rejectUnauthenticatedLoopbackSessionsForNativePeers() =
+        runTest {
+            val mgr = WsSessionManager()
+            val unauthInner: WebSocketSession =
+                mockk(relaxed = true) {
+                    every { coroutineContext } returns Job()
+                }
+            val unauthSession = WsSession(unauthInner, "peer", isAuthenticated = false)
+            assertTrue(mgr.registerSession("A", unauthSession))
+            assertTrue(mgr.isConnected("A"))
+            assertFalse(mgr.isAuthenticatedConnected("A"))
+            assertFalse(mgr.isAuthenticatedSessionAlive("A"))
+
+            val envelope = WsEnvelope(type = WsMessageType.PASTE_PUSH, payload = byteArrayOf(1, 2, 3))
+            // Native send (requireAuthenticated = true) must refuse unauthenticated sessions.
+            assertEquals(
+                WsPayloadSendResult.Failed,
+                mgr.sendPastePush(
+                    appInstanceId = "A",
+                    envelope = envelope,
+                    singleFramePayloadLimit = WS_MAX_FRAME_SIZE,
+                    chunkedPayloadLimit = WS_MAX_PAYLOAD_SIZE,
+                    requireAuthenticated = true,
+                ),
+            )
+            // Legacy extension send (requireAuthenticated = false) remains supported.
+            assertEquals(
+                WsPayloadSendResult.Sent,
+                mgr.sendPastePush(
+                    appInstanceId = "A",
+                    envelope = envelope,
+                    singleFramePayloadLimit = WS_MAX_FRAME_SIZE,
+                    chunkedPayloadLimit = WS_MAX_PAYLOAD_SIZE,
+                    requireAuthenticated = false,
+                ),
+            )
+
+            // Once replaced by an authenticated session, native checks and sends succeed.
+            val authInner: WebSocketSession =
+                mockk(relaxed = true) {
+                    every { coroutineContext } returns Job()
+                }
+            val authSession = WsSession(authInner, "peer", isAuthenticated = true)
+            assertTrue(mgr.registerSession("A", authSession))
+            assertTrue(mgr.isAuthenticatedConnected("A"))
+            assertTrue(mgr.isAuthenticatedSessionAlive("A"))
+            assertEquals(
+                WsPayloadSendResult.Sent,
+                mgr.sendPastePush(
+                    appInstanceId = "A",
+                    envelope = envelope,
+                    singleFramePayloadLimit = WS_MAX_FRAME_SIZE,
+                    chunkedPayloadLimit = WS_MAX_PAYLOAD_SIZE,
+                    requireAuthenticated = true,
+                ),
+            )
+        }
 }

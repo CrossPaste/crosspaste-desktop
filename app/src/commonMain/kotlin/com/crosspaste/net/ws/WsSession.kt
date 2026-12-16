@@ -54,6 +54,7 @@ class WsSession(
     val peerCapabilities: Set<String> = emptySet(),
     val direction: WsSessionDirection? = null,
     val sessionId: String? = authenticationContext?.sessionId,
+    val isAuthenticated: Boolean = authenticationContext != null,
 ) {
     private val json = getJsonUtils().JSON
     private val sendMutex = Mutex()

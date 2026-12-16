@@ -299,7 +299,7 @@ class SyncResolver(
         // channel instead of leaving the peer DISCONNECTED.
         if (resolvedState == SyncState.DISCONNECTED &&
             connectState != SyncState.CONNECTED &&
-            isWebSocketAlive(appInstanceId)
+            wsSessionManager.isAuthenticatedSessionAlive(appInstanceId)
         ) {
             cancelWsFallback(appInstanceId)
             callback.updateVersionRelation(VersionRelation.EQUAL_TO)
@@ -740,10 +740,6 @@ class SyncResolver(
             }
         jobsToCancel.forEach { it.cancel() }
     }
-
-    private suspend fun isWebSocketAlive(appInstanceId: String): Boolean =
-        wsSessionManager.isConnected(appInstanceId) &&
-            (!wsSessionManager.supportsHeartbeatAck(appInstanceId) || wsSessionManager.probe(appInstanceId))
 
     // ──────────────────────────────────────────────────────────────
     // Low-level operations (heartbeat, trust, token cache)

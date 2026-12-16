@@ -155,6 +155,24 @@ class WsSessionManager(
 
     fun isConnected(appInstanceId: String): Boolean = sessions[appInstanceId]?.isActive == true
 
+    fun isAuthenticatedConnected(appInstanceId: String): Boolean =
+        sessions[appInstanceId]?.let { it.isActive && it.isAuthenticated } == true
+
+    /**
+     * Checks liveness of a single authenticated session snapshot so native peer reachability
+     * never accepts a legacy unauthenticated loopback connection, even across a concurrent
+     * session replacement.
+     */
+    suspend fun isAuthenticatedSessionAlive(
+        appInstanceId: String,
+        timeoutMs: Long = WsSession.PING_TIMEOUT_MS,
+    ): Boolean {
+        val session = sessions[appInstanceId] ?: return false
+        if (!session.isActive || !session.isAuthenticated) return false
+        if (WsCapability.HEARTBEAT_ACK !in session.peerCapabilities) return true
+        return probeSession(appInstanceId, session, timeoutMs)
+    }
+
     fun supportsChunkedPayload(appInstanceId: String): Boolean =
         sessions[appInstanceId]?.peerSupportsChunkedPayload == true
 
@@ -170,6 +188,14 @@ class WsSessionManager(
             notifySessionClosed(appInstanceId, session)
             return false
         }
+        return probeSession(appInstanceId, session, timeoutMs)
+    }
+
+    private suspend fun probeSession(
+        appInstanceId: String,
+        session: WsSession,
+        timeoutMs: Long,
+    ): Boolean {
         val success =
             if (WsCapability.HEARTBEAT_ACK in session.peerCapabilities) {
                 if (pendingRequests.hasInFlightForSession(session)) {
@@ -340,8 +366,13 @@ class WsSessionManager(
         singleFramePayloadLimit: Long,
         chunkedPayloadLimit: Long,
         ackTimeoutMs: Long = WsPendingRequests.DEFAULT_TIMEOUT_MS,
+        requireAuthenticated: Boolean = false,
     ): WsPayloadSendResult {
         val session = sessions[appInstanceId] ?: return WsPayloadSendResult.Failed
+        if (requireAuthenticated && !session.isAuthenticated) {
+            logger.warn { "Refusing WebSocket paste push to $appInstanceId over unauthenticated session" }
+            return WsPayloadSendResult.Failed
+        }
         if (WsCapability.PASTE_PUSH_ACK !in session.peerCapabilities) {
             return sendWithPayloadLimits(session, appInstanceId, envelope, singleFramePayloadLimit, chunkedPayloadLimit)
         }
