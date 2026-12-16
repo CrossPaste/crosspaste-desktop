@@ -35,6 +35,8 @@ object NetUtils {
         return ip.matches(ipv4Regex)
     }
 
+    const val MAX_HOSTNAME_LENGTH = 253
+
     // RFC 1123 hostname: dot-separated labels of 1-63 ASCII letters/digits/hyphens,
     // no leading/trailing hyphen per label, total length <= 253. Single-label names
     // ("localhost", "myhost") and mDNS names ("myhost.local") are both accepted.
@@ -43,11 +45,24 @@ object NetUtils {
             .toRegex()
 
     /**
+     * Filter host input while typing without rewriting numeric prefixes.
+     * Both IPv4 literals and RFC 1123 hostnames share this character set; full validity
+     * is enforced by [isValidHost].
+     */
+    fun filterHostInput(input: String): String =
+        input.filter {
+            it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '.' || it == '-'
+        }
+
+    /**
      * Check if [host] is a valid DNS hostname (not an IP literal). Requires at least one
      * letter so a malformed all-numeric string like "999.1.2.3" is not mistaken for a name.
      */
     fun isValidHostname(host: String): Boolean =
-        host.isNotEmpty() && host.length <= 253 && hostnameRegex.matches(host) && host.any { it.isLetter() }
+        host.isNotEmpty() &&
+            host.length <= MAX_HOSTNAME_LENGTH &&
+            hostnameRegex.matches(host) &&
+            host.any { it.isLetter() }
 
     /**
      * Accept either a complete IPv4 literal or a DNS hostname for manual device entry.

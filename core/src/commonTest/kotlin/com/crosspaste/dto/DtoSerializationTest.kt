@@ -20,6 +20,7 @@ import kotlinx.serialization.Serializable
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -391,6 +392,37 @@ class DtoSerializationTest {
         val merged = HostInfo.mergeRecent(existing, incoming, now = 9_000_000L)
 
         assertTrue(merged.any { it.hostAddress == "192.168.1.1" })
+    }
+
+    @Test
+    fun `isHostname distinguishes DNS names from IPv4 and IPv6 literals`() {
+        assertTrue(HostInfo(32, "myhost.local").isHostname())
+        assertTrue(HostInfo(32, "localhost").isHostname())
+        assertTrue(HostInfo(32, "300box.local").isHostname())
+        assertFalse(HostInfo(24, "192.168.1.10").isHostname())
+        assertFalse(HostInfo(128, "fd7a:115c:a1e0::1").isHostname())
+        assertFalse(HostInfo(128, "::1").isHostname())
+    }
+
+    @Test
+    fun `mergeRecent preserves manual hostname ahead of IP LRU eviction`() {
+        val existing =
+            listOf(
+                HostInfo(32, "myhost.local", lastSeen = 10L),
+                HostInfo(24, "192.168.1.10", lastSeen = 20L),
+            )
+        val incoming =
+            (1..HostInfo.MAX_RECENT_HOST_INFO).map { i ->
+                HostInfo(24, "10.0.0.$i")
+            }
+
+        val merged = HostInfo.mergeRecent(existing, incoming, now = 1_000L)
+
+        assertEquals(HostInfo.MAX_RECENT_HOST_INFO, merged.size)
+        assertEquals("myhost.local", merged[0].hostAddress)
+        assertEquals(10L, merged[0].lastSeen)
+        assertTrue(merged.any { it.hostAddress == "10.0.0.1" })
+        assertTrue(merged.none { it.hostAddress == "192.168.1.10" })
     }
 
     // --- HostInfo cross-version wire compatibility (Phase B: lastSeen field) ---

@@ -27,6 +27,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.window.DialogProperties
 import com.composables.icons.materialsymbols.MaterialSymbols
 import com.composables.icons.materialsymbols.rounded.Add
+import com.crosspaste.app.AppInfo
 import com.crosspaste.db.sync.HostInfo
 import com.crosspaste.dto.sync.SyncInfo
 import com.crosspaste.i18n.GlobalCopywriter
@@ -51,6 +52,7 @@ import org.koin.compose.koinInject
 
 @Composable
 fun AddDeviceDialog(onDismiss: () -> Unit) {
+    val appInfo = koinInject<AppInfo>()
     val copywriter = koinInject<GlobalCopywriter>()
     val notificationManager = koinInject<NotificationManager>()
     val syncClientApi = koinInject<SyncClientApi>()
@@ -120,27 +122,16 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
                     OutlinedTextField(
                         value = host,
                         onValueChange = { newValue ->
-                            // Hostnames (letters/hyphens) use a permissive filter; pure-IP
-                            // input keeps the original octet-clamping formatting.
-                            if (newValue.any { it.isLetter() || it == '-' }) {
-                                val filtered =
-                                    newValue.filter {
-                                        it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '.' || it == '-'
-                                    }
-                                if (filtered.length <= 253) {
-                                    host = filtered
-                                }
-                            } else {
-                                val formatted = NetUtils.formatIpInput(newValue)
-                                if (formatted.length <= 15) {
-                                    host = formatted
-                                }
+                            val filtered = NetUtils.filterHostInput(newValue)
+                            if (filtered.length <= NetUtils.MAX_HOSTNAME_LENGTH) {
+                                host = filtered
                             }
                         },
                         label = { Text(copywriter.getText("ip_or_host")) },
                         placeholder = { Text("192.168.0.10 / myhost.local") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
+                        enabled = !isLoading,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                         shape = small2XRoundedCornerShape,
                     )
@@ -150,6 +141,7 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
                         onValueChange = { newValue -> port = newValue },
                         label = copywriter.getText("port"),
                         modifier = Modifier.fillMaxWidth(),
+                        enabled = !isLoading,
                     )
                 }
             }
@@ -161,38 +153,26 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
                 enabled = isInputValid,
                 isLoading = isLoading,
             ) {
+                val dialedHost = host
+                val dialedPort = port.toInt()
                 isLoading = true
                 coroutineScope.launch {
-                    val hostAndPort = HostAndPort(host, port.toInt())
+                    val hostAndPort = HostAndPort(dialedHost, dialedPort)
                     val result = syncClientApi.syncInfo { buildUrl(hostAndPort) }
 
                     val syncInfo = (result as? SuccessResult)?.getResult<SyncInfo>()
 
-                    // When the user dialed a hostname, keep it as a connect candidate: the
-                    // remote advertises only its interface IPs, which may be unreachable or
-                    // change (DHCP), while the typed name is what actually reached it. Inject
-                    // it so reconnect tries the stable name first. IP entry is left untouched
-                    // to preserve the #4996 empty-address guard.
-                    val effectiveSyncInfo =
-                        syncInfo?.let { info ->
-                            if (!NetUtils.isValidIp(host) &&
-                                info.endpointInfo.hostInfoList.none { it.hostAddress == host }
-                            ) {
-                                info.copy(
-                                    endpointInfo =
-                                        info.endpointInfo.copy(
-                                            hostInfoList =
-                                                info.endpointInfo.hostInfoList +
-                                                    HostInfo(networkPrefixLength = 32, hostAddress = host),
-                                        ),
-                                )
-                            } else {
-                                info
-                            }
-                        }
-
                     when {
-                        effectiveSyncInfo != null && effectiveSyncInfo.endpointInfo.hostInfoList.isNotEmpty() -> {
+                        syncInfo != null && syncInfo.appInfo.appInstanceId == appInfo.appInstanceId -> {
+                            isLoading = false
+                            notificationManager.sendNotification(
+                                title = { it.getText("add_device_failed") },
+                                message = { it.getText("add_device_check_address") },
+                                messageType = MessageType.Error,
+                            )
+                        }
+                        syncInfo != null && syncInfo.endpointInfo.hostInfoList.isNotEmpty() -> {
+                            val effectiveSyncInfo = prepareManualAddSyncInfo(syncInfo, dialedHost)
                             syncManager.updateSyncInfoAndReconnect(effectiveSyncInfo)
                             onDismiss() // Close dialog after success
                         }
@@ -202,7 +182,7 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
                         // the far side (discovery switched off, or an older build reporting
                         // only the interface its own auto-select bound), so the address and
                         // firewall hints below would send the user hunting in the wrong place.
-                        effectiveSyncInfo != null -> {
+                        syncInfo != null -> {
                             isLoading = false
                             notificationManager.sendNotification(
                                 title = { it.getText("add_device_failed") },
@@ -237,5 +217,31 @@ fun AddDeviceDialog(onDismiss: () -> Unit) {
                 Text(copywriter.getText("cancel"))
             }
         },
+    )
+}
+
+/**
+ * When the user dialed a hostname, prepend it as a connect candidate so initial connect
+ * and reconnect try the stable name first (even when the remote advertises interface IPs
+ * that may change via DHCP). Only called after verifying the peer advertised at least one
+ * address, preserving the #4996/#5000 empty-address guard when discovery is turned off.
+ */
+internal fun prepareManualAddSyncInfo(
+    syncInfo: SyncInfo,
+    dialedHost: String,
+): SyncInfo {
+    if (NetUtils.isValidIp(dialedHost)) {
+        return syncInfo
+    }
+    val deduped =
+        syncInfo.endpointInfo.hostInfoList.filterNot {
+            it.hostAddress.equals(dialedHost, ignoreCase = true)
+        }
+    val manualHost = HostInfo(networkPrefixLength = 32, hostAddress = dialedHost)
+    return syncInfo.copy(
+        endpointInfo =
+            syncInfo.endpointInfo.copy(
+                hostInfoList = listOf(manualHost) + deduped,
+            ),
     )
 }

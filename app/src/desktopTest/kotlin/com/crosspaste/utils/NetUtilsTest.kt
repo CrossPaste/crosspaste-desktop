@@ -67,4 +67,25 @@ class NetUtilsTest {
         assertFalse(NetUtils.isValidHostname("192.168.0.1"))
         assertFalse(NetUtils.isValidHostname("999.1.2.3"))
     }
+
+    @Test
+    fun filterHostInput_preservesNumericPrefixesWhenTypedCharacterByCharacter() {
+        fun typeSequentially(target: String): String {
+            var current = ""
+            for (ch in target) {
+                val filtered = NetUtils.filterHostInput(current + ch)
+                if (filtered.length <= NetUtils.MAX_HOSTNAME_LENGTH) {
+                    current = filtered
+                }
+            }
+            return current
+        }
+
+        assertEquals("300box.local", typeSequentially("300box.local"))
+        assertEquals("001nas.local", typeSequentially("001nas.local"))
+        assertEquals("192.168.1.10.lan", typeSequentially("192.168.1.10.lan"))
+        assertEquals("192.168.0.10", typeSequentially("192.168.0.10"))
+        assertEquals("myhost.local", NetUtils.filterHostInput(" myhost.local "))
+        assertEquals("hostname", NetUtils.filterHostInput("host_name!"))
+    }
 }
