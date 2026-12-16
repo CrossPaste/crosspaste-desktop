@@ -168,6 +168,12 @@ public sealed class PastePanelStore : IDisposable
         _isRefreshingTail = false;
         _pendingLoadMore = false;
         _loadedExtraLimit = 0;
+        _highlightedPasteId = null;
+        _firstPageItems = new List<PasteCardViewModel>();
+        _extraPageItems = new List<PasteCardViewModel>();
+        _items = new List<PasteCardViewModel>();
+        _nextCursor = null;
+        _hasMore = false;
 
         _listenerBridge?.Invalidate();
         _listenerBridge = null;

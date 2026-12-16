@@ -818,10 +818,16 @@ internal sealed class BubbleEditorWindow : Window
     {
         CancelRichDebounce();
         _mountedSessionKey = null;
-        _plainTextBox = null;
+        if (_plainTextBox is not null)
+        {
+            _plainTextBox.TextChanged -= PlainTextBox_TextChanged;
+            _plainTextBox.PreviewKeyDown -= PlainTextBox_PreviewKeyDown;
+            _plainTextBox = null;
+        }
         _plainHistory = null;
         _plainOriginalText = string.Empty;
         DetachRichEditBox();
+        _bodyHost.Children.Clear();
         _richEditorContainer = null;
         _richSavedDocument = null;
         _richCurrentDocument = null;

@@ -43,7 +43,10 @@ internal sealed class FloatingPastePanelWindow : Window
     private readonly TextBlock _emptyStateText;
     private readonly NotificationToastOverlay _toastOverlay;
 
+    private const int MaxRowIconCacheEntries = 64;
+
     private readonly List<RowVisual> _renderedRows = new();
+    private readonly Dictionary<string, BitmapImage> _rowIconCache = new(StringComparer.OrdinalIgnoreCase);
 
     private AlwaysActiveDesktopAcrylicBackdrop? _acrylicBackdrop;
     private ThemePalette _palette;
@@ -174,6 +177,11 @@ internal sealed class FloatingPastePanelWindow : Window
 
         _hoveredPasteId = null;
         _pressedPasteId = null;
+        if (_useAcrylicSurface && _acrylicBackdrop is null)
+        {
+            _acrylicBackdrop = new AlwaysActiveDesktopAcrylicBackdrop(_palette);
+            SystemBackdrop = _acrylicBackdrop;
+        }
         _scrollViewer.ChangeView(null, 0, null, disableAnimation: true);
         _verticalScrollbar.ResetVisibility();
 
@@ -202,6 +210,16 @@ internal sealed class FloatingPastePanelWindow : Window
         _hoveredPasteId = null;
         _pressedPasteId = null;
         _verticalScrollbar.ResetVisibility();
+        _rowsPanel.Children.Clear();
+        _renderedRows.Clear();
+        _renderedRows.TrimExcess();
+        _rowIconCache.Clear();
+        _rowIconCache.TrimExcess();
+        if (_useAcrylicSurface && _acrylicBackdrop is not null)
+        {
+            SystemBackdrop = null;
+            _acrylicBackdrop = null;
+        }
         Win32Interop.ShowWindow(_hwnd, Win32Interop.SwHide);
     }
 
@@ -240,7 +258,10 @@ internal sealed class FloatingPastePanelWindow : Window
 
         _verticalScrollbar.UpdateTheme(palette);
         _toastOverlay.UpdateAppearance(palette, fontUri);
-        RebuildRows(forceRebuild: true);
+        if (_isVisible)
+        {
+            RebuildRows(forceRebuild: true);
+        }
     }
 
     public void CloseForShutdown()
@@ -561,10 +582,18 @@ internal sealed class FloatingPastePanelWindow : Window
         {
             try
             {
-                var bitmap = new BitmapImage(new Uri(card.SourceIconPath))
+                if (!_rowIconCache.TryGetValue(card.SourceIconPath, out var bitmap))
                 {
-                    DecodePixelWidth = 64,
-                };
+                    if (_rowIconCache.Count >= MaxRowIconCacheEntries)
+                    {
+                        _rowIconCache.Clear();
+                    }
+                    bitmap = new BitmapImage(new Uri(card.SourceIconPath))
+                    {
+                        DecodePixelWidth = 64,
+                    };
+                    _rowIconCache[card.SourceIconPath] = bitmap;
+                }
                 var image = new Image
                 {
                     Source = bitmap,

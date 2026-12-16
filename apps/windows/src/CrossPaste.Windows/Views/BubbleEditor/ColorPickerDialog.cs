@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices.WindowsRuntime;
 using CrossPaste.Core;
 using CrossPaste.FFI;
 using Microsoft.UI;
@@ -5,6 +6,7 @@ using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.UI;
 
@@ -215,26 +217,53 @@ internal static class ColorPickerDialog
             return;
         }
 
-        const double tile = 8.0;
-        var lightBrush = new SolidColorBrush(Color.FromArgb(230, 255, 255, 255));
-        var darkBrush = new SolidColorBrush(Color.FromArgb(72, 128, 128, 128));
+        const int tilePx = 8;
+        var pixelWidth = Math.Clamp((int)Math.Ceiling(width), 1, 1024);
+        var pixelHeight = Math.Clamp((int)Math.Ceiling(height), 1, 1024);
+        var pixels = new byte[pixelWidth * pixelHeight * 4];
 
-        var cols = (int)Math.Ceiling(width / tile);
-        var rows = (int)Math.Ceiling(height / tile);
-        for (var r = 0; r < rows; r++)
+        // Premultiplied BGRA equivalents of:
+        //   light = Color.FromArgb(230, 255, 255, 255) -> (230, 230, 230, 230)
+        //   dark  = Color.FromArgb(72, 128, 128, 128)  -> (36, 36, 36, 72)
+        const byte lightChannel = 230;
+        const byte lightAlpha = 230;
+        const byte darkChannel = 36;
+        const byte darkAlpha = 72;
+
+        for (var y = 0; y < pixelHeight; y++)
         {
-            for (var c = 0; c < cols; c++)
+            var rowParity = (y / tilePx) & 1;
+            var rowOffset = y * pixelWidth * 4;
+            for (var x = 0; x < pixelWidth; x++)
             {
-                var rect = new Rectangle
-                {
-                    Width = tile,
-                    Height = tile,
-                    Fill = ((r + c) & 1) == 0 ? lightBrush : darkBrush,
-                };
-                Canvas.SetLeft(rect, c * tile);
-                Canvas.SetTop(rect, r * tile);
-                canvas.Children.Add(rect);
+                var isLight = (((x / tilePx) & 1) ^ rowParity) == 0;
+                var channel = isLight ? lightChannel : darkChannel;
+                var alpha = isLight ? lightAlpha : darkAlpha;
+                var idx = rowOffset + x * 4;
+                pixels[idx] = channel;
+                pixels[idx + 1] = channel;
+                pixels[idx + 2] = channel;
+                pixels[idx + 3] = alpha;
             }
         }
+
+        var wb = new WriteableBitmap(pixelWidth, pixelHeight);
+        using (var stream = wb.PixelBuffer.AsStream())
+        {
+            stream.Write(pixels, 0, pixels.Length);
+        }
+        wb.Invalidate();
+
+        var image = new Image
+        {
+            Source = wb,
+            Width = width,
+            Height = height,
+            Stretch = Stretch.Fill,
+            IsHitTestVisible = false,
+        };
+        Canvas.SetLeft(image, 0);
+        Canvas.SetTop(image, 0);
+        canvas.Children.Add(image);
     }
 }
