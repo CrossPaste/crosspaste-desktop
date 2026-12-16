@@ -193,11 +193,21 @@ fun desktopAppModule(
                 .build()
         }
         single<MemoryCache> {
+            // Shared by all four ImageLoaders. Decoded bitmaps are the largest app-level
+            // heap consumer; the cap is user-configurable (imageMemoryCacheSize, MB) so
+            // memory-constrained machines can shrink it. Thumbnails are already sampled to
+            // display size (SmartImageDisplayStrategy), so the 64 MB default keeps hundreds
+            // hot; weak references let the GC reclaim evicted entries under pressure. Built
+            // once at startup, so a config change takes effect after restart. Read via
+            // CommonConfigManager so the value comes off the AppConfig interface (the
+            // property has a default getter, keeping mobile implementations working).
+            val cacheSizeMb =
+                get<CommonConfigManager>().getCurrentConfig().imageMemoryCacheSize.coerceIn(16, 256)
             MemoryCache
                 .Builder()
                 .strongReferencesEnabled(true)
                 .weakReferencesEnabled(true)
-                .maxSizeBytes(256L * 1024L * 1024L)
+                .maxSizeBytes(cacheSizeMb * 1024L * 1024L)
                 .build()
         }
         single<VideoThumbnailLoader> { DesktopVideoThumbnailLoader(get(), get()) }

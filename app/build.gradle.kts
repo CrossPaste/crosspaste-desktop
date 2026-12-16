@@ -325,6 +325,30 @@ private fun initJvmArgs(
     // default to Serial GC are unaffected.
     jvmArgs(arrayOf("-XX:+ExplicitGCInvokesConcurrent"))
 
+    // Memory-footprint tuning. With no -Xmx the JVM ergonomically reserves up to 1/4 of
+    // physical RAM, and G1 keeps committed heap rather than returning it, so an idle
+    // clipboard manager settles around ~500 MB RSS. Cap the heap and metaspace/code cache,
+    // and let G1 run a periodic concurrent cycle that uncommits unused regions back to the
+    // OS while idle (the common state for a clipboard app). The G1Periodic* / string-dedup
+    // flags are product flags ignored by non-G1 collectors, so single-core machines that
+    // default to Serial GC are unaffected. The cap stays well below the multi-GB ergonomic
+    // default while leaving headroom for a max-size non-file paste (~64 MiB content +
+    // JSON/encryption overhead), a large image decode, and the 64 MiB image cache; the idle
+    // RSS win comes from the periodic uncommit + smaller cache, not a tight cap. Raise -Xmx
+    // if very large syncs ever OOM.
+    jvmArgs(
+        arrayOf(
+            "-Xms128m",
+            "-Xmx1024m",
+            "-XX:MaxMetaspaceSize=256m",
+            "-XX:ReservedCodeCacheSize=128m",
+            "-XX:+UseStringDeduplication",
+            "-XX:G1PeriodicGCInterval=900000",
+            "-XX:+G1PeriodicGCInvokesConcurrent",
+            "-XX:G1PeriodicGCSystemLoadThreshold=0",
+        ),
+    )
+
     // JDK 24+ (JEP 472) treats System.load / System.loadLibrary as restricted
     // methods: every JNA and jnativehook call site prints a four-line warning
     // block on startup, and the restriction turns into a hard failure in a

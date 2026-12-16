@@ -67,6 +67,12 @@ interface AppConfig {
     val enableAutoPullWriteClipboard: Boolean
         get() = false
 
+    // Upper bound (MB) for the shared Coil decoded-image memory cache. Lower it to
+    // reduce resident memory; raise it to keep more thumbnails hot. The image loaders
+    // read it once at startup, so a change takes effect after an app restart.
+    val imageMemoryCacheSize: Long
+        get() = 64
+
     fun copy(
         key: String,
         value: Any,
