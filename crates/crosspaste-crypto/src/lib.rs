@@ -14,9 +14,12 @@ pub mod message;
 pub mod pairing;
 pub mod secure_data;
 pub mod signature;
+pub mod tls_bootstrap;
+pub mod tls_identity;
 
 pub use key_pair::{EcKeyPair, SecureKeyPair};
 pub use message::SecureMessageProcessor;
+pub use tls_identity::{SpkiSha256, TlsIdentity};
 
 use std::fmt;
 
@@ -38,6 +41,10 @@ pub enum Error {
     Decrypt,
     /// A stored AES key is not valid base64 or not 32 bytes long.
     InvalidAesKey,
+    /// A DER X.509 certificate or TLS identity container is malformed or inconsistent.
+    InvalidCertificate(&'static str),
+    /// An encoded SPKI SHA-256 fingerprint is malformed or has an invalid length.
+    InvalidFingerprint(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -47,6 +54,8 @@ impl fmt::Display for Error {
             Self::InvalidKey(label) => write!(f, "invalid {label}"),
             Self::Decrypt => f.write_str("decryption failed"),
             Self::InvalidAesKey => f.write_str("invalid AES key"),
+            Self::InvalidCertificate(label) => write!(f, "invalid certificate: {label}"),
+            Self::InvalidFingerprint(label) => write!(f, "invalid fingerprint: {label}"),
         }
     }
 }

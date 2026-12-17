@@ -835,6 +835,8 @@ dependencies = [
  "getrandom 0.4.3",
  "hmac",
  "p256",
+ "rustls-pki-types",
+ "rustls-webpki",
  "serde_json",
  "sha2",
  "subtle",

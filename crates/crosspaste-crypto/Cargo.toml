@@ -20,4 +20,6 @@ subtle = "2"
 zeroize = "1"
 
 [dev-dependencies]
+rustls-pki-types = "1"
+rustls-webpki = { version = "0.103", default-features = false, features = ["alloc", "ring"] }
 serde_json.workspace = true
