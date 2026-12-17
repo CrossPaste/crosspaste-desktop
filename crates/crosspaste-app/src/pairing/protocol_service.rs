@@ -254,10 +254,22 @@ impl PairingProtocolV3Service {
     }
 
     /// True when this device recently accepted a Pairing v3 commit for `app_instance_id`
-    /// within `grace_millis`.
+    /// within `grace_millis` and the peer has not yet completed an authenticated exchange.
     pub fn is_within_commit_grace(&self, app_instance_id: &str, grace_millis: i64) -> bool {
         self.receipt_cache
             .has_recent_commit_for_peer(app_instance_id, grace_millis)
+    }
+
+    /// True while an unexpired commit receipt for `app_instance_id` is still retryable and the
+    /// peer has not yet completed an authenticated exchange.
+    pub fn has_unconfirmed_commit(&self, app_instance_id: &str) -> bool {
+        self.receipt_cache
+            .has_unconfirmed_commit_for_peer(app_instance_id)
+    }
+
+    /// Clears post-commit protection for `app_instance_id` once the peer proves key possession.
+    pub fn mark_peer_authenticated(&self, app_instance_id: &str) {
+        self.receipt_cache.mark_peer_authenticated(app_instance_id);
     }
 
     // Acceptor role

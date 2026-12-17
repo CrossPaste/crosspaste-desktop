@@ -22,6 +22,7 @@ use crate::net::response::{
     AppInstanceId, fail_response, receive_json, success_json, success_response,
 };
 use crate::net::routing::sync::SyncRouting;
+use crate::net::server::ResponseFlushHandle;
 use crate::pairing::error_mapping::to_standard_error_code;
 use crate::pairing::protocol_service::PairingProtocolV3Service;
 use crate::pairing::version_coordinator::PairingVersionCoordinator;
@@ -147,21 +148,40 @@ async fn commit(
         return refused(PairingV3ErrorCode::PairingIdentityInvalid);
     }
     let result = state.service.handle_commit(&commit, &caller).await;
-    if result.is_ok() {
-        tracing::info!("pairing v3 commit accepted, trusting {caller}");
-        if let Some(sync_routing) = &state.sync_routing {
-            let remote_address = extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|peer| peer.0.ip().to_string());
-            sync_routing.trust_peer_from_pairing(
-                &caller,
-                remote_address.as_deref(),
-                client_sync_info,
-                remote_address.as_deref(),
-            );
+    match result {
+        Ok(ack) => {
+            tracing::info!("pairing v3 commit accepted, trusting {caller}");
+            if let Some(sync_routing) = state.sync_routing.clone() {
+                let remote_address = extensions
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .map(|peer| peer.0.ip().to_string());
+                let flushed = extensions
+                    .get::<ResponseFlushHandle>()
+                    .map(ResponseFlushHandle::wait_for_response_flush);
+                // Keep peer registration (and its SQLite write + immediate SyncHandler startup)
+                // completely off the HTTP writer path and wait for the transport flush signal so
+                // the initiator receives the commit ACK before our verification heartbeat fires.
+                // If the transport closes/errors before flush, `flushed` still resolves on Drop
+                // so an idempotent commit retry converges (Kotlin `#5385`).
+                tokio::spawn(async move {
+                    if let Some(rx) = flushed {
+                        let _ = rx.await;
+                    }
+                    let _ = tokio::task::spawn_blocking(move || {
+                        sync_routing.trust_peer_from_pairing(
+                            &caller,
+                            remote_address.as_deref(),
+                            client_sync_info,
+                            remote_address.as_deref(),
+                        );
+                    })
+                    .await;
+                });
+            }
+            success_json(ack)
         }
+        Err(code) => refused(code),
     }
-    respond(result)
 }
 
 async fn cancel(

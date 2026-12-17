@@ -37,6 +37,7 @@ struct Entry {
     ack: PairingCommitAckV3,
     stored_at: i64,
     last_ack_sent_at: i64,
+    unconfirmed_commit: bool,
 }
 
 pub struct PairingReceiptCache {
@@ -93,6 +94,7 @@ impl PairingReceiptCache {
                         ack: ack.clone(),
                         stored_at: now,
                         last_ack_sent_at: now,
+                        unconfirmed_commit: true,
                     },
                 );
                 Record::Inserted(ack.clone())
@@ -131,11 +133,12 @@ impl PairingReceiptCache {
         }
     }
 
-    /// True when an unexpired commit receipt for `peer_app_instance_id` was recorded or
-    /// re-served on an authenticated retry within `max_age_millis` of the current clock.
+    /// True when an unexpired, still-unconfirmed commit receipt for `peer_app_instance_id` was
+    /// recorded or re-served on an authenticated retry within `max_age_millis` of the current
+    /// clock.
     ///
-    /// Used by `SyncResolver` to avoid deleting a newly paired peer's key when our first
-    /// post-commit heartbeat reaches the initiator before it finishes persisting our key.
+    /// Used by `SyncResolver` to trigger short burst retries immediately after commit or retry
+    /// while the initiator finishes persisting our key.
     pub fn has_recent_commit_for_peer(
         &self,
         peer_app_instance_id: &str,
@@ -148,8 +151,33 @@ impl PairingReceiptCache {
         let now = (self.now_epoch_millis)();
         entries.values().any(|entry| {
             entry.peer_app_instance_id == peer_app_instance_id
-                && now.saturating_sub(entry.last_ack_sent_at) <= max_age_millis
+                && entry.unconfirmed_commit
+                && now.saturating_sub(entry.last_ack_sent_at).max(0) <= max_age_millis
         })
+    }
+
+    /// True while an unexpired commit receipt for `peer_app_instance_id` is still retryable and
+    /// the peer has not yet completed a successful authenticated exchange.
+    ///
+    /// Used by `SyncResolver` to defer early key deletion for the full manual Retry Commit
+    /// lifetime (receipt TTL) until the initiator either confirms possession of the key or the
+    /// receipt expires.
+    pub fn has_unconfirmed_commit_for_peer(&self, peer_app_instance_id: &str) -> bool {
+        let entries = self.lock_and_evict();
+        entries.values().any(|entry| {
+            entry.peer_app_instance_id == peer_app_instance_id && entry.unconfirmed_commit
+        })
+    }
+
+    /// Clears the unconfirmed-commit protection for `peer_app_instance_id` once the peer has
+    /// completed an authenticated exchange, restoring normal key-mismatch cleanup immediately.
+    pub fn mark_peer_authenticated(&self, peer_app_instance_id: &str) {
+        let mut entries = self.lock_and_evict();
+        for entry in entries.values_mut() {
+            if entry.peer_app_instance_id == peer_app_instance_id {
+                entry.unconfirmed_commit = false;
+            }
+        }
     }
 
     fn lock_and_evict(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
@@ -345,5 +373,40 @@ mod tests {
         clock.advance(1_001);
         assert!(!cache.has_recent_commit_for_peer("peer", 5_000));
         assert_eq!(cache.lookup("s1", "peer", "mac-1"), Lookup::Miss);
+    }
+
+    #[test]
+    fn unconfirmed_commit_persists_for_full_ttl_and_clears_on_authentication() {
+        let clock = ManualClock::default();
+        let cache = cache(&clock, 600_000);
+        assert!(!cache.has_unconfirmed_commit_for_peer("peer"));
+
+        cache.record_or_lookup("s1", "peer", "mac-1", &ack("s1", 2));
+        cache.record_or_lookup("s2", "other-peer", "mac-2", &ack("s2", 3));
+        assert!(cache.has_unconfirmed_commit_for_peer("peer"));
+        assert!(cache.has_unconfirmed_commit_for_peer("other-peer"));
+
+        // After the 15s burst-retry grace expires, unconfirmed protection remains active for the
+        // full receipt TTL.
+        clock.advance(20_000);
+        assert!(!cache.has_recent_commit_for_peer("peer", 15_000));
+        assert!(cache.has_unconfirmed_commit_for_peer("peer"));
+
+        // Marking `peer` authenticated clears both grace and unconfirmed-commit protection only
+        // for `peer`, leaving `other-peer` intact and keeping idempotent receipt lookup working.
+        cache.mark_peer_authenticated("peer");
+        assert!(!cache.has_unconfirmed_commit_for_peer("peer"));
+        assert!(!cache.has_recent_commit_for_peer("peer", 15_000));
+        assert!(cache.has_unconfirmed_commit_for_peer("other-peer"));
+        assert!(matches!(
+            cache.lookup("s1", "peer", "mac-1"),
+            Lookup::Hit(_)
+        ));
+        // Lookup refresh must not re-enable unconfirmed protection after authentication.
+        assert!(!cache.has_recent_commit_for_peer("peer", 15_000));
+
+        // Receipt TTL expiry clears remaining unconfirmed protection.
+        clock.advance(580_001);
+        assert!(!cache.has_unconfirmed_commit_for_peer("other-peer"));
     }
 }

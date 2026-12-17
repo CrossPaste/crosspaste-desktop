@@ -98,15 +98,27 @@ impl PairingV3ClientApi {
 
     /// Prefer the interface(s) on the acceptor's subnet; when none share its subnet, advertise
     /// all currently listened addresses so the acceptor's reachability probe can pick a candidate.
+    ///
+    /// This commit is already authenticated by the v3 PAKE transcript, so when discovery is
+    /// switched off (empty bound selection) we fall back to live interfaces — otherwise a
+    /// discovery-off initiator would omit the header and the acceptor would have neither mDNS
+    /// nor a pre-registered `SyncInfo` to store the peer or dial back.
     async fn build_commit_advertise_header(&self, to: &HostAndPort) -> Option<String> {
         let advertiser = self.sync_info_advertiser.as_ref()?;
-        let mut hosts = advertiser.subnet_matched_host_info(&to.host);
-        if hosts.is_empty() {
-            hosts = advertiser.all_host_info();
-        }
-        if hosts.is_empty() {
+        let all_hosts = advertiser.all_host_info_with_fallback(true);
+        if all_hosts.is_empty() {
             return None;
         }
+        let subnet_matched: Vec<_> = all_hosts
+            .iter()
+            .filter(|host_info| host_info.filter(&to.host))
+            .cloned()
+            .collect();
+        let hosts = if subnet_matched.is_empty() {
+            all_hosts
+        } else {
+            subnet_matched
+        };
         advertiser
             .build_header_with_timeout(hosts, COMMIT_ADVERTISE_TIMEOUT)
             .await
@@ -383,5 +395,121 @@ mod tests {
             decoded.endpoint_info.host_info_list[0].host_address,
             "192.168.1.42"
         );
+    }
+
+    #[tokio::test]
+    async fn send_commit_discovery_off_but_online_falls_back_to_all_interfaces_and_subnet_matches()
+    {
+        use crate::app_info_factory::create_app_info;
+        use crate::endpoint_info_factory::EndpointInfoFactory;
+        use crate::net::network_interface::{
+            DiscoverySelection, NetworkInterfaceInfo, NetworkInterfaceService,
+        };
+        use crate::net::sync_info_factory::SyncInfoFactory;
+        use crate::platform_utils::platform;
+
+        let (_port_tx, port_rx) = watch_port(15432);
+        let interfaces = Arc::new(NetworkInterfaceService::with_enumerate(
+            DiscoverySelection {
+                enable_discovery: false,
+                use_network_interfaces: "[]".into(),
+            },
+            Box::new(|| {
+                vec![
+                    NetworkInterfaceInfo {
+                        name: "en0".into(),
+                        network_prefix_length: 24,
+                        host_address: "192.168.1.11".into(),
+                        is_likely_virtual: false,
+                        kind: Default::default(),
+                    },
+                    NetworkInterfaceInfo {
+                        name: "en1".into(),
+                        network_prefix_length: 24,
+                        host_address: "10.0.0.5".into(),
+                        is_likely_virtual: false,
+                        kind: Default::default(),
+                    },
+                ]
+            }),
+        ));
+        let factory = Arc::new(SyncInfoFactory::new(
+            create_app_info("initiator-app".into()),
+            EndpointInfoFactory::new(port_rx, platform().clone()),
+        ));
+        let advertiser = Arc::new(SyncInfoAdvertiser::new(interfaces, factory));
+        let client = api().with_sync_info_advertiser(advertiser);
+
+        // Same subnet as en0 (192.168.1.0/24): only en0 is advertised.
+        let encoded_same = client
+            .build_commit_advertise_header(&HostAndPort::new("192.168.1.20", 13129))
+            .await
+            .expect("discovery-off online initiator must still advertise subnet-matched interface");
+        let decoded_same = sync_info_header::decode(&encoded_same).unwrap();
+        assert_eq!(decoded_same.endpoint_info.host_info_list.len(), 1);
+        assert_eq!(
+            decoded_same.endpoint_info.host_info_list[0].host_address,
+            "192.168.1.11"
+        );
+
+        // Cross-subnet peer: falls back to all live interfaces.
+        let encoded_cross = client
+            .build_commit_advertise_header(&HostAndPort::new("172.16.0.9", 13129))
+            .await
+            .expect("discovery-off online initiator must fall back to all live interfaces");
+        let decoded_cross = sync_info_header::decode(&encoded_cross).unwrap();
+        let addrs: Vec<&str> = decoded_cross
+            .endpoint_info
+            .host_info_list
+            .iter()
+            .map(|h| h.host_address.as_str())
+            .collect();
+        assert_eq!(addrs, vec!["192.168.1.11", "10.0.0.5"]);
+    }
+
+    #[tokio::test]
+    async fn send_commit_truly_offline_omits_sync_info_header() {
+        use crate::app_info_factory::create_app_info;
+        use crate::endpoint_info_factory::EndpointInfoFactory;
+        use crate::net::network_interface::{DiscoverySelection, NetworkInterfaceService};
+        use crate::net::sync_info_factory::SyncInfoFactory;
+        use crate::platform_utils::platform;
+
+        let ack = PairingCommitAckV3 {
+            session_id: vec![1; 16],
+            transcript_hash: vec![2; 32],
+            receipt_mac: vec![4; 32],
+        };
+        let (to, server) = serve_once("200 OK", serde_json::to_string(&ack).unwrap()).await;
+        let (_port_tx, port_rx) = watch_port(15432);
+        let interfaces = Arc::new(NetworkInterfaceService::with_enumerate(
+            DiscoverySelection {
+                enable_discovery: false,
+                use_network_interfaces: "[]".into(),
+            },
+            Box::new(Vec::new),
+        ));
+        let factory = Arc::new(SyncInfoFactory::new(
+            create_app_info("initiator-app".into()),
+            EndpointInfoFactory::new(port_rx, platform().clone()),
+        ));
+        let advertiser = Arc::new(SyncInfoAdvertiser::new(interfaces, factory));
+        let client = api().with_sync_info_advertiser(advertiser);
+
+        assert_eq!(client.send_commit(&commit(), &to).await, Ok(ack));
+        let received = server.await.unwrap();
+        assert!(
+            received.header(sync_info_header::HEADER).is_none(),
+            "truly offline initiator must omit crosspaste-sync-info header"
+        );
+    }
+
+    fn watch_port(
+        port: u16,
+    ) -> (
+        tokio::sync::watch::Sender<u16>,
+        tokio::sync::watch::Receiver<u16>,
+    ) {
+        tokio::sync::watch::channel(port)
     }
 }

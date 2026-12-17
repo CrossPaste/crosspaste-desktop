@@ -31,10 +31,27 @@ impl SyncInfoAdvertiser {
         }
     }
 
-    /// Every address this device currently listens on.
+    /// Local addresses this device currently listens on. Returns only the bound discovery
+    /// selection (for unauthenticated probes such as `/sync/telnet`).
     pub fn all_host_info(&self) -> Vec<HostInfo> {
-        self.network_interface_service
-            .get_current_use_network_interfaces()
+        self.all_host_info_with_fallback(false)
+    }
+
+    /// Local addresses this device currently listens on. When `fallback_to_all_interfaces` is
+    /// `true` and the bound discovery selection is empty (discovery switched off), falls back
+    /// to all live local interfaces so authenticated pairing paths still advertise reachable
+    /// return addresses.
+    pub fn all_host_info_with_fallback(&self, fallback_to_all_interfaces: bool) -> Vec<HostInfo> {
+        let selected = self
+            .network_interface_service
+            .get_current_use_network_interfaces();
+        let effective = if selected.is_empty() && fallback_to_all_interfaces {
+            self.network_interface_service
+                .get_all_network_interface_info()
+        } else {
+            selected
+        };
+        effective
             .iter()
             .map(NetworkInterfaceInfo::to_host_info)
             .collect()
@@ -42,8 +59,20 @@ impl SyncInfoAdvertiser {
 
     /// This device's address(es) on `peer_address`'s subnet.
     pub fn subnet_matched_host_info(&self, peer_address: &str) -> Vec<HostInfo> {
-        self.network_interface_service
-            .subnet_matched_host_info(peer_address)
+        self.subnet_matched_host_info_with_fallback(peer_address, false)
+    }
+
+    /// This device's address(es) on `peer_address`'s subnet, optionally falling back to all
+    /// live local interfaces when discovery is switched off.
+    pub fn subnet_matched_host_info_with_fallback(
+        &self,
+        peer_address: &str,
+        fallback_to_all_interfaces: bool,
+    ) -> Vec<HostInfo> {
+        self.all_host_info_with_fallback(fallback_to_all_interfaces)
+            .into_iter()
+            .filter(|host_info| host_info.filter(peer_address))
+            .collect()
     }
 
     /// The header value advertising `host_info_list`, or `None` when it cannot be built in

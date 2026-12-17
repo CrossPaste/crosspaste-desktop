@@ -154,6 +154,40 @@ impl SyncResolver {
             })
     }
 
+    fn has_unconfirmed_pairing_commit(&self, app_instance_id: &str) -> bool {
+        self.pairing_v3
+            .get()
+            .and_then(Weak::upgrade)
+            .is_some_and(|svc| svc.has_unconfirmed_commit(app_instance_id))
+    }
+
+    fn mark_peer_authenticated(&self, app_instance_id: &str) {
+        if let Some(svc) = self.pairing_v3.get().and_then(Weak::upgrade) {
+            svc.mark_peer_authenticated(app_instance_id);
+        }
+    }
+
+    /// Active local interfaces for authenticated peer communication: uses the bound discovery
+    /// selection on the fast path, and falls back to all live interfaces when discovery is
+    /// switched off so an online machine still reconnects and advertises return addresses to
+    /// already-paired peers. Empty only when truly offline (Kotlin `#5385`).
+    ///
+    /// Returns `(interfaces, enumerated_all)` so callers building an advertise key do not
+    /// enumerate system interfaces a second time when the fallback already ran.
+    fn resolve_effective_local_interfaces(&self) -> (Vec<NetworkInterfaceInfo>, bool) {
+        let selected = self
+            .network_interface_service
+            .get_current_use_network_interfaces();
+        if !selected.is_empty() {
+            return (selected, false);
+        }
+        (
+            self.network_interface_service
+                .get_all_network_interface_info(),
+            true,
+        )
+    }
+
     pub fn ws_sessions(&self) -> &Arc<WsSessionManager> {
         self.ws_connector.sessions()
     }
@@ -669,6 +703,7 @@ impl SyncResolver {
                 .is_session_alive(&info.app_instance_id)
                 .await
         {
+            self.mark_peer_authenticated(&info.app_instance_id);
             self.cancel_ws_fallback(&info.app_instance_id);
             callback.update_version_relation(VersionRelation::EqualTo);
             tracing::info!(
@@ -687,14 +722,11 @@ impl SyncResolver {
         info: &SyncRuntimeInfo,
         callback: &ResolveCallback,
     ) -> Result<i32> {
-        // With no usable local interface (startup before the network, sleep, cable pulled)
-        // every probe would fail: skip them all and stay DISCONNECTED until the network is
-        // back, instead of logging a failure on every poll.
-        if self
-            .network_interface_service
-            .get_current_use_network_interfaces()
-            .is_empty()
-        {
+        // Gate discovery only when the machine is truly offline (no usable interface at all:
+        // startup before the network, sleep, cable pulled). The bound discovery selection is
+        // empty both when offline and when the user switched discovery off; falling back to all
+        // live interfaces lets a discovery-off but online machine keep reconnecting paired peers.
+        if self.resolve_effective_local_interfaces().0.is_empty() {
             tracing::debug!(
                 "{} offline (no local interface), skipping discovery",
                 info.app_instance_id
@@ -873,6 +905,7 @@ impl SyncResolver {
                 .secure_store
                 .exist_crypt_public_key(&info.app_instance_id)?
             {
+                self.mark_peer_authenticated(&info.app_instance_id);
                 self.cancel_ws_fallback(&info.app_instance_id);
                 if self.is_pending_heartbeat_advertise(&info.app_instance_id)
                     && let Some(host) = &info.connect_host_address
@@ -922,8 +955,14 @@ impl SyncResolver {
         }
     }
 
-    /// Runs [`Self::heartbeat`], retrying briefly without reporting `UNMATCHED` if the peer
-    /// just completed a Pairing v3 commit and may still be persisting our public key.
+    /// Runs [`Self::heartbeat`] with post-commit protection for newly paired v3 peers:
+    /// - During the short burst-retry grace immediately after accepting/re-serving a commit,
+    ///   retries transient `UNMATCHED` / `DISCONNECTED` responses while the initiator finishes
+    ///   validating the ACK and persisting our key.
+    /// - For as long as the unconfirmed commit receipt remains retryable (receipt TTL), defers
+    ///   key deletion by returning `DISCONNECTED` instead of `UNMATCHED`. Normal mismatch cleanup
+    ///   resumes immediately once the peer completes an authenticated exchange or the receipt
+    ///   expires (Kotlin `#5385`).
     async fn heartbeat_with_pairing_grace(
         &self,
         host: &str,
@@ -932,26 +971,25 @@ impl SyncResolver {
         callback: &ResolveCallback,
     ) -> i32 {
         let mut state = self.heartbeat(host, port, app_instance_id, callback).await;
-        if !matches!(state, sync_state::UNMATCHED | sync_state::DISCONNECTED)
-            || !self.is_within_pairing_commit_grace(app_instance_id)
+        if matches!(state, sync_state::UNMATCHED | sync_state::DISCONNECTED)
+            && self.is_within_pairing_commit_grace(app_instance_id)
         {
-            return state;
-        }
-        for attempt in 1..=POST_PAIRING_HEARTBEAT_MAX_RETRIES {
-            tracing::info!(
-                "heartbeat returned state={state} for {app_instance_id} during post-pairing commit grace; retrying ({attempt}/{POST_PAIRING_HEARTBEAT_MAX_RETRIES})"
-            );
-            tokio::time::sleep(POST_PAIRING_HEARTBEAT_RETRY_DELAY).await;
-            state = self.heartbeat(host, port, app_instance_id, callback).await;
-            if !matches!(state, sync_state::UNMATCHED | sync_state::DISCONNECTED)
-                || !self.is_within_pairing_commit_grace(app_instance_id)
-            {
-                break;
+            for attempt in 1..=POST_PAIRING_HEARTBEAT_MAX_RETRIES {
+                tracing::info!(
+                    "heartbeat returned state={state} for {app_instance_id} during post-pairing commit grace; retrying ({attempt}/{POST_PAIRING_HEARTBEAT_MAX_RETRIES})"
+                );
+                tokio::time::sleep(POST_PAIRING_HEARTBEAT_RETRY_DELAY).await;
+                state = self.heartbeat(host, port, app_instance_id, callback).await;
+                if !matches!(state, sync_state::UNMATCHED | sync_state::DISCONNECTED)
+                    || !self.is_within_pairing_commit_grace(app_instance_id)
+                {
+                    break;
+                }
             }
         }
-        if state == sync_state::UNMATCHED && self.is_within_pairing_commit_grace(app_instance_id) {
+        if state == sync_state::UNMATCHED && self.has_unconfirmed_pairing_commit(app_instance_id) {
             tracing::info!(
-                "deferring key clear for {app_instance_id} while still within post-pairing commit grace"
+                "deferring key clear for {app_instance_id} while pairing v3 commit receipt is still retryable"
             );
             sync_state::DISCONNECTED
         } else {
@@ -1139,13 +1177,16 @@ impl SyncResolver {
         // still send one authenticated `POST /sync/heartbeat/syncInfo` so the peer can observe
         // our real TCP source IP. Non-blocking: if the local inbound server port is not bound
         // yet (`port == 0`), fall back to plain `GET` and defer advertisement until ready.
-        let current_interfaces = self
-            .network_interface_service
-            .get_current_use_network_interfaces();
+        let (current_interfaces, enumerated_all_interfaces) =
+            self.resolve_effective_local_interfaces();
         let has_local_interface = !current_interfaces.is_empty();
         let advertise_host_info = subnet_matched_host_info(host, &current_interfaces);
-        let advertise_key =
-            self.build_heartbeat_advertise_key(host, &current_interfaces, &advertise_host_info);
+        let advertise_key = self.build_heartbeat_advertise_key(
+            host,
+            &current_interfaces,
+            &advertise_host_info,
+            enumerated_all_interfaces,
+        );
         let advertise_sync_info: Option<SyncInfo> = if has_local_interface
             && self.last_advertised(target_app_instance_id).as_ref() != Some(&advertise_key)
         {
@@ -1175,6 +1216,10 @@ impl SyncResolver {
                 .unwrap_or_else(|e| e.into_inner());
             if result.is_ok() {
                 if advertise_sync_info.is_some() {
+                    // Only an encrypted `POST /sync/heartbeat/syncInfo` proves the peer holds our
+                    // current pairing key; a plain `GET /sync/heartbeat` only checks key existence
+                    // and must not clear unconfirmed Pairing v3 commit protection.
+                    self.mark_peer_authenticated(target_app_instance_id);
                     advertised.insert(target_app_instance_id.to_owned(), advertise_key);
                     self.pending_heartbeat_advertise
                         .lock()
@@ -1229,18 +1274,26 @@ impl SyncResolver {
         peer_host: &str,
         current_interfaces: &[NetworkInterfaceInfo],
         advertised_hosts: &[HostInfo],
+        already_enumerated_all: bool,
     ) -> HeartbeatAdvertiseKey {
         let local_addresses = if advertised_hosts.is_empty() {
-            let all = self
-                .network_interface_service
-                .get_all_network_interface_info();
-            let mut addrs: Vec<String> = if all.is_empty() {
+            let mut addrs: Vec<String> = if already_enumerated_all {
                 current_interfaces
                     .iter()
                     .map(|i| i.host_address.clone())
                     .collect()
             } else {
-                all.into_iter().map(|i| i.host_address).collect()
+                let all = self
+                    .network_interface_service
+                    .get_all_network_interface_info();
+                if all.is_empty() {
+                    current_interfaces
+                        .iter()
+                        .map(|i| i.host_address.clone())
+                        .collect()
+                } else {
+                    all.into_iter().map(|i| i.host_address).collect()
+                }
             };
             addrs.sort();
             addrs
@@ -1260,15 +1313,18 @@ impl SyncResolver {
         port: u16,
         target_app_instance_id: &str,
     ) {
-        let current_interfaces = self
-            .network_interface_service
-            .get_current_use_network_interfaces();
+        let (current_interfaces, enumerated_all_interfaces) =
+            self.resolve_effective_local_interfaces();
         if current_interfaces.is_empty() {
             return;
         }
         let advertise_host_info = subnet_matched_host_info(host, &current_interfaces);
-        let advertise_key =
-            self.build_heartbeat_advertise_key(host, &current_interfaces, &advertise_host_info);
+        let advertise_key = self.build_heartbeat_advertise_key(
+            host,
+            &current_interfaces,
+            &advertise_host_info,
+            enumerated_all_interfaces,
+        );
         if self.last_advertised(target_app_instance_id).as_ref() == Some(&advertise_key) {
             self.pending_heartbeat_advertise
                 .lock()
@@ -1289,6 +1345,7 @@ impl SyncResolver {
             .await
             .is_ok()
         {
+            self.mark_peer_authenticated(target_app_instance_id);
             self.last_heartbeat_advertised
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2460,7 +2517,7 @@ mod tests {
         let desktop = Device::new("desktop");
         desktop.interfaces.lock().unwrap().clear();
         let phone = Device::new("phone");
-        desktop.trust("phone", &phone);
+        desktop.pair(&phone);
 
         let clock = ManualClock::default();
         let receipt_cache = Arc::new(PairingReceiptCache::new(60_000, 8, clock.clock()));
@@ -2490,9 +2547,10 @@ mod tests {
         receipt_cache.record_or_lookup("s1", "phone", "mac-1", &ack);
 
         // Configurable peer that returns `DECRYPT_FAIL` for the next `remaining_failures`
-        // heartbeats and `200 OK` afterwards.
+        // heartbeats and `200 OK` afterwards (serving both plain GET and encrypted POST routes).
         let remaining_failures = Arc::new(Mutex::new(1usize));
-        let failures_for_route = remaining_failures.clone();
+        let failures_for_get = remaining_failures.clone();
+        let failures_for_post = remaining_failures.clone();
         let peer = serve(
             Router::new()
                 .route(
@@ -2508,7 +2566,7 @@ mod tests {
                 .route(
                     "/sync/heartbeat",
                     get(move || {
-                        let failures = failures_for_route.clone();
+                        let failures = failures_for_get.clone();
                         async move {
                             let should_fail = {
                                 let mut remaining = failures.lock().unwrap();
@@ -2526,7 +2584,33 @@ mod tests {
                             }
                         }
                     }),
-                ),
+                )
+                .route(
+                    "/sync/heartbeat/syncInfo",
+                    axum::routing::post(move || {
+                        let failures = failures_for_post.clone();
+                        async move {
+                            let should_fail = {
+                                let mut remaining = failures.lock().unwrap();
+                                if *remaining > 0 {
+                                    *remaining -= 1;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if should_fail {
+                                fail_response(StandardErrorCode::DECRYPT_FAIL)
+                            } else {
+                                success_json(VERSION_FOR_TESTS).into_response()
+                            }
+                        }
+                    }),
+                )
+                .layer(axum::middleware::from_fn_with_state(
+                    phone.secure_store.clone(),
+                    crate::net::plugin::server_encryption::server_encryption,
+                )),
         )
         .await;
 
@@ -2540,18 +2624,7 @@ mod tests {
             Some(LOOPBACK),
         );
 
-        // 1. First heartbeat fails with DECRYPT_FAIL during grace; retry succeeds and keeps key.
-        let info = desktop.stored("phone");
-        assert_eq!(
-            resolver
-                .resolve(&info, &Callback::new().manual())
-                .await
-                .unwrap(),
-            sync_state::CONNECTED
-        );
-        assert!(desktop.trusts("phone"));
-
-        // 2. Past 5s (before a 3rd automatic commit retry arrives at ~6.6s), persistent
+        // 1. Past 5s (before a 3rd automatic commit retry arrives at ~6.6s), persistent
         //    DECRYPT_FAIL is still within the initial grace window and defers key deletion.
         clock.advance(6_000);
         assert!(pairing_v3.is_within_commit_grace("phone", POST_PAIRING_COMMIT_GRACE_MILLIS));
@@ -2573,10 +2646,33 @@ mod tests {
         );
         assert!(desktop.trusts("phone"));
 
-        // 3. Past the full initial grace window, an authenticated commit retry (`Lookup::Hit`)
-        //    re-arms grace so the triggered heartbeat retry still succeeds without wiping key.
+        // 2. Past the 15s burst-retry grace window, while still inside the 60s receipt TTL and
+        //    unconfirmed, DECRYPT_FAIL still defers key deletion instead of wiping the key.
         clock.advance(POST_PAIRING_COMMIT_GRACE_MILLIS);
         assert!(!pairing_v3.is_within_commit_grace("phone", POST_PAIRING_COMMIT_GRACE_MILLIS));
+        assert!(pairing_v3.has_unconfirmed_commit("phone"));
+        *remaining_failures.lock().unwrap() = 10;
+        desktop.know(
+            &phone,
+            peer.port,
+            Vec::new(),
+            sync_state::CONNECTING,
+            Some(LOOPBACK),
+        );
+        let info = desktop.stored("phone");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::DISCONNECTED
+        );
+        assert!(desktop.trusts("phone"));
+
+        // 3. An authenticated commit retry (`Lookup::Hit`) re-arms the 15s burst-retry grace so a
+        //    transient DECRYPT_FAIL retries and connects without wiping the key. Because local
+        //    interfaces are empty here, this sends a plain `GET /sync/heartbeat`, which does NOT
+        //    prove possession of the new key — so unconfirmed-commit protection stays armed.
         assert_eq!(
             receipt_cache.lookup("s1", "phone", "mac-1"),
             Lookup::Hit(ack)
@@ -2600,9 +2696,64 @@ mod tests {
             sync_state::CONNECTED
         );
         assert!(desktop.trusts("phone"));
+        assert!(
+            pairing_v3.has_unconfirmed_commit("phone"),
+            "a plain GET heartbeat must not clear unconfirmed Pairing v3 commit protection"
+        );
 
-        // 4. Once grace expires, DECRYPT_FAIL resumes normal stale-key cleanup (UNVERIFIED).
+        // A subsequent DECRYPT_FAIL after only a plain GET heartbeat still preserves the key.
         clock.advance(POST_PAIRING_COMMIT_GRACE_MILLIS + 1);
+        *remaining_failures.lock().unwrap() = 10;
+        desktop.know(
+            &phone,
+            peer.port,
+            Vec::new(),
+            sync_state::CONNECTING,
+            Some(LOOPBACK),
+        );
+        let info = desktop.stored("phone");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::DISCONNECTED
+        );
+        assert!(desktop.trusts("phone"));
+
+        // 4. Once the peer completes an encrypted `POST /sync/heartbeat/syncInfo`, unconfirmed
+        //    commit protection is cleared immediately — a subsequent real DECRYPT_FAIL (e.g. peer
+        //    unpaired) deletes the key even while still inside receipt TTL.
+        desktop
+            .interfaces
+            .lock()
+            .unwrap()
+            .push(NetworkInterfaceInfo {
+                name: "lo0".into(),
+                network_prefix_length: 8,
+                host_address: LOOPBACK.into(),
+                is_likely_virtual: false,
+                kind: Default::default(),
+            });
+        *remaining_failures.lock().unwrap() = 0;
+        desktop.know(
+            &phone,
+            peer.port,
+            Vec::new(),
+            sync_state::CONNECTING,
+            Some(LOOPBACK),
+        );
+        let info = desktop.stored("phone");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::CONNECTED
+        );
+        assert!(!pairing_v3.has_unconfirmed_commit("phone"));
+        assert!(!pairing_v3.is_within_commit_grace("phone", POST_PAIRING_COMMIT_GRACE_MILLIS));
+        clock.advance(2_000);
         *remaining_failures.lock().unwrap() = 1;
         desktop.know(
             &phone,
@@ -2620,6 +2771,96 @@ mod tests {
             sync_state::UNVERIFIED
         );
         assert!(!desktop.trusts("phone"));
+
+        // 5. If an unconfirmed receipt expires past its TTL without ever authenticating,
+        //    DECRYPT_FAIL resumes normal stale-key cleanup.
+        desktop.trust("phone", &phone);
+        let ack2 = PairingCommitAckV3 {
+            session_id: b"s2".to_vec(),
+            transcript_hash: vec![3; 32],
+            receipt_mac: vec![4; 32],
+        };
+        receipt_cache.record_or_lookup("s2", "phone", "mac-2", &ack2);
+        assert!(pairing_v3.has_unconfirmed_commit("phone"));
+        clock.advance(60_001);
+        assert!(!pairing_v3.has_unconfirmed_commit("phone"));
+        *remaining_failures.lock().unwrap() = 1;
+        desktop.know(
+            &phone,
+            peer.port,
+            Vec::new(),
+            sync_state::CONNECTING,
+            Some(LOOPBACK),
+        );
+        let info = desktop.stored("phone");
+        assert_eq!(
+            resolver
+                .resolve(&info, &Callback::new().manual())
+                .await
+                .unwrap(),
+            sync_state::UNVERIFIED
+        );
+        assert!(!desktop.trusts("phone"));
+    }
+
+    #[tokio::test]
+    async fn discovery_off_but_online_reconnects_paired_peer_and_advertises_return_address() {
+        use crate::net::network_interface::{DiscoverySelection, NetworkInterfaceService};
+
+        let desktop = Device::new("desktop");
+        let phone = Device::new("phone");
+        desktop.pair(&phone);
+        let listening = phone.serve().await;
+        desktop.port.send(15555).unwrap();
+
+        // Discovery switched off leaves `get_current_use_network_interfaces()` empty while the
+        // machine still has a live interface returned by `get_all_network_interface_info()`.
+        let discovery_off_interfaces = Arc::new(NetworkInterfaceService::with_enumerate(
+            DiscoverySelection {
+                enable_discovery: false,
+                use_network_interfaces: "[]".into(),
+            },
+            Box::new(|| {
+                vec![NetworkInterfaceInfo {
+                    name: "en0".into(),
+                    network_prefix_length: 8,
+                    host_address: LOOPBACK.into(),
+                    is_likely_virtual: false,
+                    kind: Default::default(),
+                }]
+            }),
+        ));
+        assert!(
+            discovery_off_interfaces
+                .get_current_use_network_interfaces()
+                .is_empty()
+        );
+
+        let resolver = test_support::sync_resolver(
+            desktop.id(),
+            desktop.dao.clone(),
+            desktop.secure_store.clone(),
+            discovery_off_interfaces,
+            desktop.sync_info_factory.clone(),
+        );
+        let info = desktop.know(
+            &phone,
+            listening.port,
+            vec![host(LOOPBACK, 0)],
+            sync_state::DISCONNECTED,
+            None,
+        );
+
+        let resolved = resolver
+            .resolve(&info, &Callback::new().manual())
+            .await
+            .unwrap();
+        assert_eq!(resolved, sync_state::CONNECTED);
+        let advertised = resolver
+            .last_advertised(phone.id())
+            .expect("discovery-off online peer must still advertise its live return address");
+        assert_eq!(advertised.advertised_hosts.len(), 1);
+        assert_eq!(advertised.advertised_hosts[0].host_address, LOOPBACK);
     }
 
     #[tokio::test]

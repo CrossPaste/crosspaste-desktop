@@ -5,14 +5,20 @@
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::Request;
+use axum::extract::connect_info::Connected;
+use axum::extract::{ConnectInfo, Request};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use tokio::net::TcpListener;
+use axum::serve::{IncomingStream, Listener};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -30,6 +36,223 @@ use crate::secure::SecureStore;
 /// How long `stop` waits for in-flight requests before dropping them (Ktor's default stop
 /// grace period plus timeout).
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Handle attached to request extensions by [`PasteServer`] so a route handler can wait until
+/// the HTTP transport has actually written and flushed its response bytes (or closed/dropped)
+/// before running post-response side effects (such as `trust_peer_from_pairing`, Kotlin `#5385`).
+#[derive(Clone)]
+pub struct ResponseFlushHandle {
+    state: Arc<FlushTrackState>,
+}
+
+impl std::fmt::Debug for ResponseFlushHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponseFlushHandle")
+            .finish_non_exhaustive()
+    }
+}
+
+struct FlushTrackState {
+    waiter_count: AtomicUsize,
+    inner: Mutex<FlushTrackInner>,
+}
+
+struct FlushTrackInner {
+    bytes_written: u64,
+    waiters: Vec<(u64, oneshot::Sender<()>)>,
+}
+
+impl ResponseFlushHandle {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(FlushTrackState {
+                waiter_count: AtomicUsize::new(0),
+                inner: Mutex::new(FlushTrackInner {
+                    bytes_written: 0,
+                    waiters: Vec::new(),
+                }),
+            }),
+        }
+    }
+
+    /// Registers a one-shot notification that fires once at least one byte is written after this
+    /// call and the underlying transport completes `poll_flush` (or immediately on drop if the
+    /// transport closes/errors first).
+    pub fn wait_for_response_flush(&self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        let mut inner = lock(&self.state.inner);
+        let baseline = inner.bytes_written;
+        inner.waiters.push((baseline, tx));
+        self.state
+            .waiter_count
+            .store(inner.waiters.len(), Ordering::Release);
+        rx
+    }
+
+    fn record_bytes_written(&self, n: usize) {
+        if n == 0 || self.state.waiter_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut inner = lock(&self.state.inner);
+        inner.bytes_written = inner.bytes_written.saturating_add(n as u64);
+    }
+
+    fn notify_flushed(&self) {
+        if self.state.waiter_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let ready = {
+            let mut inner = lock(&self.state.inner);
+            let written = inner.bytes_written;
+            let mut still_pending = Vec::new();
+            let mut ready = Vec::new();
+            for (baseline, tx) in inner.waiters.drain(..) {
+                if written > baseline {
+                    ready.push(tx);
+                } else {
+                    still_pending.push((baseline, tx));
+                }
+            }
+            inner.waiters = still_pending;
+            self.state
+                .waiter_count
+                .store(inner.waiters.len(), Ordering::Release);
+            ready
+        };
+        for tx in ready {
+            let _ = tx.send(());
+        }
+    }
+
+    fn close(&self) {
+        if self.state.waiter_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut inner = lock(&self.state.inner);
+        inner.waiters.clear();
+        self.state.waiter_count.store(0, Ordering::Release);
+    }
+}
+
+struct TrackedIo<S> {
+    inner: S,
+    flush_handle: ResponseFlushHandle,
+}
+
+impl<S> TrackedIo<S> {
+    fn new(inner: S, flush_handle: ResponseFlushHandle) -> Self {
+        Self {
+            inner,
+            flush_handle,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for TrackedIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for TrackedIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = poll {
+            self.flush_handle.record_bytes_written(n);
+        }
+        poll
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = poll {
+            self.flush_handle.record_bytes_written(n);
+        }
+        poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let poll = Pin::new(&mut self.inner).poll_flush(cx);
+        if let Poll::Ready(Ok(())) = poll {
+            self.flush_handle.notify_flushed();
+        }
+        poll
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+impl<S> Drop for TrackedIo<S> {
+    fn drop(&mut self) {
+        self.flush_handle.close();
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TrackedConnInfo {
+    remote: SocketAddr,
+    flush_handle: ResponseFlushHandle,
+}
+
+struct TrackedListener(TcpListener);
+
+impl Listener for TrackedListener {
+    type Io = TrackedIo<TcpStream>;
+    type Addr = TrackedConnInfo;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok((stream, remote)) => {
+                    let flush_handle = ResponseFlushHandle::new();
+                    let io = TrackedIo::new(stream, flush_handle.clone());
+                    return (
+                        io,
+                        TrackedConnInfo {
+                            remote,
+                            flush_handle,
+                        },
+                    );
+                }
+                Err(e) => {
+                    tracing::debug!("paste server accept error: {e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        Ok(TrackedConnInfo {
+            remote: self.0.local_addr()?,
+            flush_handle: ResponseFlushHandle::new(),
+        })
+    }
+}
+
+impl Connected<IncomingStream<'_, TrackedListener>> for TrackedConnInfo {
+    fn connect_info(stream: IncomingStream<'_, TrackedListener>) -> Self {
+        stream.remote_addr().clone()
+    }
+}
 
 /// Every route the paste server serves, behind the body encryption (Kotlin's
 /// `ServerEncryptPlugin` and `ServerDecryptPlugin`, installed for every route).
@@ -59,7 +282,20 @@ pub fn server_module(
             secure_store,
             server_encryption,
         ))
+        .layer(middleware::from_fn(attach_connection_info))
         .layer(middleware::from_fn(log_request))
+}
+
+async fn attach_connection_info(mut request: Request, next: Next) -> Response {
+    if let Some(ConnectInfo(info)) = request
+        .extensions()
+        .get::<ConnectInfo<TrackedConnInfo>>()
+        .cloned()
+    {
+        request.extensions_mut().insert(ConnectInfo(info.remote));
+        request.extensions_mut().insert(info.flush_handle);
+    }
+    next.run(request).await
 }
 
 async fn log_request(request: Request, next: Next) -> Response {
@@ -117,9 +353,9 @@ impl PasteServer {
         let service = self
             .router
             .clone()
-            .into_make_service_with_connect_info::<SocketAddr>();
+            .into_make_service_with_connect_info::<TrackedConnInfo>();
         let task = tokio::spawn(async move {
-            let served = axum::serve(listener, service)
+            let served = axum::serve(TrackedListener(listener), service)
                 .with_graceful_shutdown(async {
                     let _ = shutdown_signal.await;
                 })
@@ -561,14 +797,173 @@ mod tests {
             }
         );
 
-        let registered = acceptor
-            .sync_runtime_info_dao
-            .get_sync_runtime_info(INITIATOR_ID)
-            .unwrap()
-            .expect("acceptor must immediately register initiator SyncInfo on commit");
+        // Commit ACK is written before `trust_peer_from_pairing` runs on response-body completion;
+        // poll briefly so the server task finishes registering `SyncInfo` after the client reads
+        // the ACK.
+        let mut registered = None;
+        for _ in 0..50 {
+            if let Some(info) = acceptor
+                .sync_runtime_info_dao
+                .get_sync_runtime_info(INITIATOR_ID)
+                .unwrap()
+            {
+                registered = Some(info);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let registered =
+            registered.expect("acceptor must immediately register initiator SyncInfo on commit");
         assert_eq!(registered.port, 16789);
         assert_eq!(registered.host_info_list.len(), 1);
         assert_eq!(registered.host_info_list[0].host_address, "192.168.10.55");
         acceptor.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn tracked_io_fires_flush_waiter_only_after_hyper_writes_and_flushes_ack() {
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::AsyncWriteExt;
+
+        struct GateWrite {
+            written: Arc<Mutex<Vec<u8>>>,
+            allow_write: Arc<AtomicBool>,
+            waker: Arc<Mutex<Option<std::task::Waker>>>,
+        }
+
+        impl AsyncWrite for GateWrite {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if !self.allow_write.load(Ordering::SeqCst) {
+                    *lock(&self.waker) = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                lock(&self.written).extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                if !self.allow_write.load(Ordering::SeqCst) {
+                    *lock(&self.waker) = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let allow_write = Arc::new(AtomicBool::new(false));
+        let waker = Arc::new(Mutex::new(None));
+        let handle = ResponseFlushHandle::new();
+        let mut io = TrackedIo::new(
+            GateWrite {
+                written: written.clone(),
+                allow_write: allow_write.clone(),
+                waker: waker.clone(),
+            },
+            handle.clone(),
+        );
+
+        let rx = handle.wait_for_response_flush();
+        let observed_bytes_on_fire = Arc::new(Mutex::new(None::<usize>));
+        let observed_clone = observed_bytes_on_fire.clone();
+        let written_clone = written.clone();
+        let registration = tokio::spawn(async move {
+            let _ = rx.await;
+            let len = lock(&written_clone).len();
+            *lock(&observed_clone) = Some(len);
+        });
+
+        let writer = tokio::spawn(async move {
+            io.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            io.flush().await.unwrap();
+            io
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            lock(&observed_bytes_on_fire).is_none(),
+            "post-response registration must not fire before transport writes and flushes the ACK"
+        );
+
+        allow_write.store(true, Ordering::SeqCst);
+        if let Some(w) = lock(&waker).take() {
+            w.wake();
+        }
+        let _io = writer.await.unwrap();
+        registration.await.unwrap();
+        assert_eq!(
+            *lock(&observed_bytes_on_fire),
+            Some(40),
+            "post-response registration must observe the full flushed HTTP ACK bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn tracked_io_preserves_vectored_writes_and_tracks_flush() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (server_res, client_res) = tokio::join!(listener.accept(), TcpStream::connect(addr));
+        let (mut server_stream, _) = server_res.unwrap();
+        let client_stream = client_res.unwrap();
+        let inner_vectored = client_stream.is_write_vectored();
+
+        let handle = ResponseFlushHandle::new();
+        let mut tracked = TrackedIo::new(client_stream, handle.clone());
+        assert_eq!(
+            tracked.is_write_vectored(),
+            inner_vectored,
+            "TrackedIo must forward is_write_vectored from inner transport"
+        );
+
+        let rx = handle.wait_for_response_flush();
+        let slices = [
+            io::IoSlice::new(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"),
+            io::IoSlice::new(b"{}"),
+        ];
+        let mut written = 0usize;
+        let expected = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        while written < expected.len() {
+            let n = if written < slices[0].len() {
+                let remaining = [io::IoSlice::new(&slices[0][written..]), slices[1]];
+                tracked.write_vectored(&remaining).await.unwrap()
+            } else {
+                let remaining = [io::IoSlice::new(&slices[1][written - slices[0].len()..])];
+                tracked.write_vectored(&remaining).await.unwrap()
+            };
+            assert!(n > 0);
+            written += n;
+        }
+        tracked.flush().await.unwrap();
+        rx.await
+            .expect("vectored write + flush must notify flush waiter");
+
+        let mut received = vec![0u8; expected.len()];
+        server_stream.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
+    async fn tracked_io_drop_still_unblocks_flush_waiter_for_finally_registration() {
+        let handle = ResponseFlushHandle::new();
+        let rx = handle.wait_for_response_flush();
+        {
+            let _io = TrackedIo::new(tokio::io::sink(), handle);
+        }
+        assert!(
+            rx.await.is_err(),
+            "dropping the transport without flush must still unblock the waiter"
+        );
     }
 }
