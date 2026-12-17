@@ -86,6 +86,7 @@ standard_error_codes! {
     TRUST_TIMEOUT = 2006, ExternalError;
     ENCRYPT_FAIL = 2007, InternalError;
     DECRYPT_FAIL = 2008, ExternalError;
+    TLS_BOOTSTRAP_REQUIRED = 2009, ExternalError;
 
     SYNC_PASTE_ERROR = 3000, ExternalError;
     SYNC_PASTE_NOT_FOUND_RESOURCE = 3001, ExternalError;
@@ -161,5 +162,11 @@ mod tests {
             StandardErrorCode::NOT_FOUND_API.error_type(),
             ErrorType::UserError
         );
+        let bootstrap = StandardErrorCode::TLS_BOOTSTRAP_REQUIRED;
+        assert_eq!(
+            (bootstrap.code(), bootstrap.name(), bootstrap.error_type()),
+            (2009, "TLS_BOOTSTRAP_REQUIRED", ErrorType::ExternalError)
+        );
+        assert_eq!(StandardErrorCode::from_code(2009), Some(bootstrap));
     }
 }

@@ -2528,6 +2528,8 @@ pub(crate) mod test_support {
             app_revision: "abc".into(),
             user_name: "testUser".into(),
             pairing_version: None,
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
         };
         SqlPasteDao::new(app_info, database.clone(), unused_storage())
             .create_paste_data(paste, None)
@@ -2571,6 +2573,8 @@ mod tests {
             app_revision: "abc".into(),
             user_name: "testUser".into(),
             pairing_version: None,
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
         };
         let storage = tempfile::tempdir().unwrap();
         let provider = Arc::new(UserDataPathProvider::new(storage.path().to_path_buf()));

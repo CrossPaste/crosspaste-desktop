@@ -196,6 +196,7 @@ impl PairingV3InitiatorEngine {
             initiator_nonce: random_bytes(NONCE_SIZE),
             supported_ciphersuites: vec![self.pake_provider.ciphersuite().to_owned()],
             signature: Vec::new(),
+            initiator_tls_spki_sha256: None,
         };
         intent.signature = sign_data(
             &self.secure_key_pair.sign.secret,
@@ -566,6 +567,7 @@ mod tests {
                 acceptor_nonce: self.nonce.clone(),
                 acceptor_pake_share: session.local_share().to_vec(),
                 signature: Vec::new(),
+                acceptor_tls_spki_sha256: None,
             };
             offer.signature = sign_data(
                 &self.key_pair.sign.secret,

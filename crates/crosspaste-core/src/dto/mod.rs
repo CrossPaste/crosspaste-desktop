@@ -7,3 +7,4 @@ pub mod pull;
 pub mod push;
 pub mod secure;
 pub mod sync;
+pub mod tls;

@@ -528,6 +528,8 @@ mod tests {
                 app_revision: "12345".into(),
                 user_name: "testUser".into(),
                 pairing_version: None,
+                max_transport_version: None,
+                tls_cert_spki_sha256: None,
             },
             endpoint_info: EndpointInfo {
                 device_id: "device-123".into(),

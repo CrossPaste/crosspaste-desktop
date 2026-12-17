@@ -876,6 +876,8 @@ pub(crate) fn recording_pasteboard_service(
         app_revision: "abc".into(),
         user_name: "testUser".into(),
         pairing_version: None,
+        max_transport_version: None,
+        tls_cert_spki_sha256: None,
     };
     let dao = Arc::new(SqlPasteDao::new(app_info, database, storage.clone()));
     let release = Arc::new(PasteReleaseService::new(
@@ -1067,6 +1069,8 @@ mod tests {
             app_revision: "abc".into(),
             user_name: "testUser".into(),
             pairing_version: None,
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
         };
         let storage = Arc::new(UserDataPathProvider::new(
             std::env::temp_dir().join("crosspaste-test-unused-storage"),
@@ -1607,6 +1611,8 @@ mod tests {
             app_revision: "abc".into(),
             user_name: "testUser".into(),
             pairing_version: None,
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
         };
         let dao = Arc::new(SqlPasteDao::new(app_info, database, storage.clone()));
         let release = Arc::new(PasteReleaseService::new(
@@ -1858,6 +1864,8 @@ mod tests {
             app_revision: "abc".into(),
             user_name: "testUser".into(),
             pairing_version: None,
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
         };
         let dao = Arc::new(SqlPasteDao::new(app_info, database, storage.clone()));
         let release = Arc::new(PasteReleaseService::new(
@@ -1975,6 +1983,8 @@ mod tests {
             app_revision: "abc".into(),
             user_name: "testUser".into(),
             pairing_version: None,
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
         };
         let storage = Arc::new(UserDataPathProvider::new(
             std::env::temp_dir().join("crosspaste-test-push-watcher"),
@@ -2280,6 +2290,8 @@ mod tests {
             app_revision: "abc".into(),
             user_name: "testUser".into(),
             pairing_version: None,
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
         };
         let dao = Arc::new(SqlPasteDao::new(app_info, database, storage.clone()));
         let release = Arc::new(PasteReleaseService::new(

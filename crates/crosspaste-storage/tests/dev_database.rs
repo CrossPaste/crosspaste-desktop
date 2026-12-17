@@ -58,6 +58,8 @@ fn queries_match_kotlin_on_the_dev_database() {
         app_revision: "Unknown".into(),
         user_name: "user".into(),
         pairing_version: None,
+        max_transport_version: None,
+        tls_cert_spki_sha256: None,
     };
     report_search_content(&database);
     check_stored_json_round_trip(&database);
@@ -345,6 +347,8 @@ fn cursor_pagination_matches_full_queries_on_the_dev_database() {
         app_revision: "Unknown".into(),
         user_name: "user".into(),
         pairing_version: None,
+        max_transport_version: None,
+        tls_cert_spki_sha256: None,
     };
     let storage = Arc::new(UserDataPathProvider::new(dir.path().join("storage")));
     let dao = SqlPasteDao::new(app_info, database.clone(), storage);

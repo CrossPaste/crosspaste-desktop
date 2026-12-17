@@ -185,6 +185,8 @@ mod tests {
             app_revision: "abc".into(),
             user_name: "testUser".into(),
             pairing_version: None,
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
         };
         let storage = Arc::new(UserDataPathProvider::new(
             std::env::temp_dir().join("crosspaste-test-unused-storage"),

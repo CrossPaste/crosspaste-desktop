@@ -1407,6 +1407,8 @@ mod tests {
             let body = serde_json::to_vec(&TrustRequest {
                 pairing_request,
                 signature,
+                client_tls_spki_sha256: None,
+                client_tls_spki_signature: None,
             })
             .unwrap();
             axum::http::Request::post("/sync/trust")
@@ -1647,6 +1649,8 @@ mod tests {
         let trust_body = serde_json::to_vec(&TrustRequest {
             pairing_request,
             signature,
+            client_tls_spki_sha256: None,
+            client_tls_spki_signature: None,
         })
         .unwrap();
 
@@ -1878,6 +1882,8 @@ mod tests {
                 app_revision: "Unknown".into(),
                 user_name: "user".into(),
                 pairing_version: Some(3),
+                max_transport_version: None,
+                tls_cert_spki_sha256: None,
             },
             endpoint_info: EndpointInfo {
                 device_id: local_device_id.clone(),

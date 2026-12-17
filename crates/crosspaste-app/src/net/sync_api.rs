@@ -4,6 +4,13 @@
 /// The sync protocol version, answered by `/sync/telnet` and the heartbeats.
 pub const VERSION: i32 = 3;
 
+/// Highest sync transport protocol version supported by this build (Protocol v4 TLS/mTLS).
+pub const MAX_TRANSPORT_VERSION: i32 = 4;
+
+/// Response header carried by `/sync/telnet` to advertise [`MAX_TRANSPORT_VERSION`] while
+/// [`VERSION`] remains `3` during the dual-stack transition.
+pub const HEADER_MAX_TRANSPORT_VERSION: &str = "X-CrossPaste-Max-Transport-Version";
+
 pub const ENDPOINT_PROOF_PREFIX: &str = "/sync/heartbeat/proof/";
 
 /// HTTP discovery authenticates the responder and binds its proof to this probe.
@@ -66,5 +73,15 @@ mod tests {
         assert_eq!(parse_version_relation(b"not-a-number"), None);
         assert_eq!(parse_version_relation(b""), None);
         assert_eq!(parse_version_relation(b"\"3\""), None);
+    }
+
+    #[test]
+    fn transport_capability_constants_match_protocol_v4_transition() {
+        assert_eq!(VERSION, 3);
+        assert_eq!(MAX_TRANSPORT_VERSION, 4);
+        assert_eq!(
+            HEADER_MAX_TRANSPORT_VERSION,
+            "X-CrossPaste-Max-Transport-Version"
+        );
     }
 }

@@ -239,6 +239,8 @@ mod tests {
                 app_revision: "test".into(),
                 user_name: "tester".into(),
                 pairing_version: Some(3),
+                max_transport_version: None,
+                tls_cert_spki_sha256: None,
             };
             let path_provider = Arc::new(UserDataPathProvider::new(data_dir.clone()));
             let paste_dao = Arc::new(SqlPasteDao::new(

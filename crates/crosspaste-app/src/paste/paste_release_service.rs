@@ -291,6 +291,8 @@ mod tests {
             app_revision: "abc".into(),
             user_name: "testUser".into(),
             pairing_version: None,
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
         };
         let storage = Arc::new(UserDataPathProvider::new(storage_root));
         let dao = Arc::new(SqlPasteDao::new(app_info, database, storage.clone()));

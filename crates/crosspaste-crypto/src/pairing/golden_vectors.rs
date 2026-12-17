@@ -30,6 +30,7 @@ fn intent() -> PairingIntentV3 {
         initiator_nonce: vec![0x33; NONCE_SIZE],
         supported_ciphersuites: vec![CIPHERSUITE_SPAKE2_P256.into()],
         signature: vec![0x44; 64],
+        initiator_tls_spki_sha256: None,
     }
 }
 
@@ -48,6 +49,7 @@ fn offer() -> PairingOfferV3 {
         acceptor_nonce: vec![0x88; NONCE_SIZE],
         acceptor_pake_share: vec![0x99; 32],
         signature: vec![0xAA; 64],
+        acceptor_tls_spki_sha256: None,
     }
 }
 

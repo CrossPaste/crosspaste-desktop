@@ -134,6 +134,8 @@ fn consumer(storage_root: &Path) -> (Arc<SqlPasteDao>, Arc<TransferableConsumer>
         app_revision: "fixture".into(),
         user_name: "fixture".into(),
         pairing_version: None,
+        max_transport_version: None,
+        tls_cert_spki_sha256: None,
     };
     let storage = Arc::new(UserDataPathProvider::new(storage_root.to_path_buf()));
     let dao = Arc::new(SqlPasteDao::new(app_info, database, storage.clone()));

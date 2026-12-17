@@ -334,6 +334,8 @@ mod tests {
             app_revision: "dev".into(),
             user_name: "tester".into(),
             pairing_version: Some(3),
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
         };
         let dao = SqlPasteDao::new(app_info, Arc::clone(&db), paths);
         TestDb { _dir: dir, db, dao }

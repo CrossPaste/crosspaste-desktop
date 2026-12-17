@@ -92,6 +92,8 @@ mod tests {
                 app_revision: "abc123".to_owned(),
                 user_name: "alice".to_owned(),
                 pairing_version: Some(3),
+                max_transport_version: None,
+                tls_cert_spki_sha256: None,
             },
             endpoint_info: EndpointInfo {
                 device_id: "dev-123".to_owned(),

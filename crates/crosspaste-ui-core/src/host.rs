@@ -2951,6 +2951,8 @@ mod tests {
                 app_revision: "dev".into(),
                 user_name: "user".into(),
                 pairing_version: Some(3),
+                max_transport_version: None,
+                tls_cert_spki_sha256: None,
             },
             endpoint_info: EndpointInfo {
                 device_id: format!("dev-{id}"),
@@ -3567,6 +3569,8 @@ mod tests {
                     app_revision: "1".into(),
                     user_name: "user".into(),
                     pairing_version: Some(3),
+                    max_transport_version: None,
+                    tls_cert_spki_sha256: None,
                 },
                 endpoint_info: EndpointInfo {
                     device_id: "ios-dev-1".into(),

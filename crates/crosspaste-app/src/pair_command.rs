@@ -467,6 +467,8 @@ mod tests {
                 app_revision: "Unknown".into(),
                 user_name: "user".into(),
                 pairing_version: Some(PROTOCOL_VERSION),
+                max_transport_version: None,
+                tls_cert_spki_sha256: None,
             },
             endpoint_info: EndpointInfo {
                 device_id: device_id.into(),

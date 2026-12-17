@@ -82,6 +82,8 @@ pub fn service(
             app_revision: "Unknown".into(),
             user_name: format!("{app_instance_id} user"),
             pairing_version: Some(3),
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
         },
         transport,
         Arc::new(Spake2PakeProvider::new()),

@@ -826,6 +826,7 @@ impl PairingProtocolV3Service {
             initiator_nonce: random_bytes(NONCE_SIZE),
             supported_ciphersuites: vec![self.pake_provider.ciphersuite().to_owned()],
             signature: Vec::new(),
+            initiator_tls_spki_sha256: None,
         };
         intent.signature = sign_data(
             &key_pair.sign.secret,
@@ -1272,6 +1273,7 @@ impl PairingProtocolV3Service {
             acceptor_nonce: acceptor_nonce.to_vec(),
             acceptor_pake_share: local_pake_share.clone(),
             signature: Vec::new(),
+            acceptor_tls_spki_sha256: None,
         };
         offer.signature = sign_data(
             &key_pair.sign.secret,
