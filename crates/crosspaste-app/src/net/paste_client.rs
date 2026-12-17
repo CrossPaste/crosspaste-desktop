@@ -1,9 +1,14 @@
-//! Port of Kotlin `PasteClient` with its `ClientEncryptPlugin` and `ClientDecryptPlugin`: the
-//! shared HTTP client every client API sends through.
+//! Port of Kotlin `PasteClient` with its `ClientEncryptPlugin` and `ClientDecryptPlugin`, plus
+//! Protocol v4 Per-Peer mTLS / SPKI-pinned HTTP client pooling.
 //!
-//! A request for a [`Target`] with `secure` set has its body encrypted for that peer, and
-//! a successful response decrypted: a JSON one whole, an `application/octet-stream` one record
-//! by record. Pairing v3 requests have no target and are never encrypted.
+//! For legacy v3 plaintext peers, a request for a [`Target`] with `secure` set has its body
+//! encrypted for that peer, and a successful response decrypted: a JSON one whole, an
+//! `application/octet-stream` one record by record. Pairing v3 requests have no target and are
+//! never application-layer encrypted.
+//!
+//! For Protocol v4 peers (pinned SPKI SHA-256 / `min_transport_version >= 4`), `PasteClient`
+//! automatically selects a per-`(peer_id, spki)` TLS 1.3 mTLS `reqwest::Client`, upgrades the
+//! request URL to `https://`, and disables application-layer `secure: 1` / AES-CBC.
 //!
 //! An encrypted request body is always sent as `application/json`, as Kotlin's encrypt plugin
 //! does even for `postBinary`: a route cannot tell binary from JSON by the request type. A
@@ -13,26 +18,32 @@
 //! Bodies are read whole before they are returned, as Kotlin's decrypt plugin and every Kotlin
 //! caller do; the largest is a 16 MiB file chunk.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crosspaste_core::dto::pull::{FILE_PULL_PATH, ICON_PULL_PREFIX};
 use crosspaste_core::dto::push::{
     FILE_PUSH_PATH, ICON_PUSH_PREFIX, PUSH_COMPLETE_PATH, PUSH_PREPARE_PATH,
 };
-use crosspaste_crypto::SecureMessageProcessor;
+use crosspaste_core::exception::StandardErrorCode;
+use crosspaste_crypto::{SecureMessageProcessor, SpkiSha256};
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{RequestBuilder, StatusCode};
 use serde::Serialize;
 
+use crate::net::HostAndPort;
 use crate::net::client_api::{ClientApiError, ClientApiResult, classify};
 use crate::net::plugin::encrypted_http_body::{
     ChunkedResponseDecoder, EncryptedBodyError, MAX_JSON_RESPONSE_CIPHERTEXT_SIZE,
     decrypt_json_response, too_large,
 };
 use crate::net::response::has_content_type;
-use crate::net::sync_api::ENDPOINT_PROOF_PREFIX;
+use crate::net::sync_api::{ENDPOINT_PROOF_PREFIX, MAX_TRANSPORT_VERSION};
+use crate::net::tls::{build_pinned_client_config, build_unpinned_client_config};
+use crate::pairing::lock;
 use crate::secure::SecureStore;
 
 /// Push responses contain session metadata, an error, or up to 16,384 missing indexes.
@@ -50,14 +61,14 @@ pub const HEADER_SECURE: &str = "secure";
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(3000);
 
 /// The peer a sync request is for: Kotlin's `targetAppInstanceId` header, plus `secure: 1`
-/// when encrypted sync is enabled.
+/// when encrypted sync is enabled on a plaintext v3 transport.
 #[derive(Debug, Clone, Copy)]
 pub struct Target<'a> {
     pub app_instance_id: &'a str,
     pub secure: bool,
 }
 
-/// A response whose body has been read, and decrypted when it was encrypted.
+/// A response whose body has been read, and decrypted when it was application-layer encrypted.
 #[derive(Debug)]
 pub struct PasteResponse {
     pub url: String,
@@ -67,51 +78,227 @@ pub struct PasteResponse {
     pub remote_addr: Option<SocketAddr>,
 }
 
+/// Resolved outbound transport mode for a paired peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerTransport {
+    Plaintext,
+    PinnedTls(SpkiSha256),
+}
+
+/// Classification of an unpinned TLS-First probe error.
+#[derive(Debug)]
+pub(crate) enum TlsProbeError {
+    /// TCP reached the port, then TLS handshake failed (e.g. legacy v3 plaintext HTTP peer).
+    FallbackEligible(ClientApiError),
+    /// TCP refused/unreachable, DNS failed, timed out, or non-fallback error.
+    Terminal(ClientApiError),
+}
+
+struct PeerTlsPool {
+    revision: u64,
+    clients: HashMap<(String, SpkiSha256), reqwest::Client>,
+}
+
 pub struct PasteClient {
     app_instance_id: String,
     secure_store: Arc<SecureStore>,
-    client: reqwest::Client,
+    plaintext_client: reqwest::Client,
+    unpinned_tls_client: reqwest::Client,
+    peer_tls_clients: Mutex<PeerTlsPool>,
 }
 
 impl PasteClient {
     pub fn new(app_instance_id: String, secure_store: Arc<SecureStore>) -> Self {
-        let mut headers = HeaderMap::new();
-        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-        let default_redirects = reqwest::redirect::Policy::default();
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            // LAN sync only speaks plain HTTP (with application-layer encryption), so bypass
-            // OS CA root loading to avoid startup panics on minimal Linux hosts without
-            // `ca-certificates`.
+        let plaintext_client = base_client_builder(false)
+            // Plaintext LAN client never needs OS CA roots; bypassing OS root loading avoids
+            // startup panics on minimal Linux hosts without `ca-certificates`.
             .tls_certs_only([])
-            .default_headers(headers)
-            .timeout(DEFAULT_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                // Keep file transfers and discovery proofs on the selected endpoint.
-                if attempt.previous().first().is_some_and(|url| {
-                    matches!(
-                        url.path(),
-                        PUSH_PREPARE_PATH | FILE_PUSH_PATH | PUSH_COMPLETE_PATH | FILE_PULL_PATH
-                    ) || url.path().starts_with(ICON_PULL_PREFIX)
-                        || url.path().starts_with(ICON_PUSH_PREFIX)
-                        || url.path().starts_with(ENDPOINT_PROOF_PREFIX)
-                }) {
-                    attempt.stop()
-                } else {
-                    default_redirects.redirect(attempt)
-                }
-            }))
             .build()
-            .expect("an HTTP client without TLS always builds");
+            .expect("plaintext HTTP client always builds");
+
+        let (unpinned_tls_config, _) =
+            build_unpinned_client_config(None).expect("unpinned TLS 1.3 client config builds");
+        let unpinned_tls_client = base_client_builder(true)
+            .tls_backend_preconfigured(unpinned_tls_config)
+            .build()
+            .expect("unpinned TLS HTTP client always builds");
+
+        let revision = secure_store.transport_revision();
         Self {
             app_instance_id,
             secure_store,
-            client,
+            plaintext_client,
+            unpinned_tls_client,
+            peer_tls_clients: Mutex::new(PeerTlsPool {
+                revision,
+                clients: HashMap::new(),
+            }),
         }
     }
 
     pub(crate) fn app_instance_id(&self) -> &str {
         &self.app_instance_id
+    }
+
+    /// Resolves whether outbound requests to `peer_app_instance_id` must use pinned mTLS or
+    /// legacy v3 plaintext. Fails closed if the peer is ratcheted to v4+ without a pinned SPKI or
+    /// if the security database cannot be read.
+    pub(crate) fn resolve_peer_transport(
+        &self,
+        peer_app_instance_id: &str,
+    ) -> ClientApiResult<PeerTransport> {
+        let security = self
+            .secure_store
+            .get_peer_transport_security(peer_app_instance_id)
+            .map_err(|e| {
+                tracing::error!(
+                    peer = %peer_app_instance_id,
+                    "Failed to read peer transport security: {e}"
+                );
+                ClientApiError::UnknownError
+            })?;
+        match security {
+            Some(entry) if entry.min_transport_version >= MAX_TRANSPORT_VERSION => {
+                match entry.pinned_spki_sha256 {
+                    Some(spki) => Ok(PeerTransport::PinnedTls(spki)),
+                    None => {
+                        tracing::error!(
+                            peer = %peer_app_instance_id,
+                            min_version = entry.min_transport_version,
+                            "Ratcheted peer missing pinned SPKI; refusing plaintext fallback"
+                        );
+                        Err(ClientApiError::with_code(
+                            StandardErrorCode::UNTRUSTED_IDENTITY,
+                            "Pinned TLS certificate missing for ratcheted peer",
+                        ))
+                    }
+                }
+            }
+            Some(entry) => match entry.pinned_spki_sha256 {
+                Some(spki) => Ok(PeerTransport::PinnedTls(spki)),
+                None => Ok(PeerTransport::Plaintext),
+            },
+            None => Ok(PeerTransport::Plaintext),
+        }
+    }
+
+    /// Returns `true` when `peer_app_instance_id` uses TLS (pinned or ratcheted to v4+).
+    /// Fails closed (`true`) if reading transport security fails so callers never downgrade to
+    /// plaintext on a storage error.
+    pub fn peer_uses_tls(&self, peer_app_instance_id: &str) -> bool {
+        !matches!(
+            self.resolve_peer_transport(peer_app_instance_id),
+            Ok(PeerTransport::Plaintext)
+        )
+    }
+
+    /// Builds `https://...` or `http://...` for a paired peer based on its current transport mode.
+    pub fn peer_url(&self, peer_app_instance_id: &str, to: &HostAndPort, path: &str) -> String {
+        to.url_for_tls(path, self.peer_uses_tls(peer_app_instance_id))
+    }
+
+    fn pinned_tls_client(
+        &self,
+        peer_app_instance_id: &str,
+        spki: SpkiSha256,
+    ) -> ClientApiResult<reqwest::Client> {
+        let current_rev = self.secure_store.transport_revision();
+        let mut pool = lock(&self.peer_tls_clients);
+        if pool.revision != current_rev {
+            pool.clients.retain(|(cached_peer, cached_spki), _| {
+                self.secure_store
+                    .get_peer_transport_security(cached_peer)
+                    .ok()
+                    .flatten()
+                    .and_then(|entry| entry.pinned_spki_sha256)
+                    == Some(*cached_spki)
+            });
+            pool.revision = current_rev;
+        }
+        let key = (peer_app_instance_id.to_owned(), spki);
+        if let Some(client) = pool.clients.get(&key) {
+            return Ok(client.clone());
+        }
+        let tls_config = build_pinned_client_config(spki, self.secure_store.tls_identity())
+            .map_err(|e| {
+                tracing::error!(
+                    peer = %peer_app_instance_id,
+                    "Failed to build pinned TLS client config: {e}"
+                );
+                ClientApiError::UnknownError
+            })?;
+        let client = base_client_builder(true)
+            .tls_backend_preconfigured(tls_config)
+            .build()
+            .map_err(|e| {
+                tracing::error!(
+                    peer = %peer_app_instance_id,
+                    "Failed to build pinned TLS HTTP client: {e}"
+                );
+                ClientApiError::UnknownError
+            })?;
+        pool.clients.insert(key, client.clone());
+        Ok(client)
+    }
+
+    fn select_client_and_url<'a>(
+        &self,
+        url: &'a str,
+        target: Option<Target<'_>>,
+    ) -> ClientApiResult<(reqwest::Client, Cow<'a, str>, bool)> {
+        if let Some(target) = target {
+            match self.resolve_peer_transport(target.app_instance_id)? {
+                PeerTransport::PinnedTls(spki) => {
+                    let client = self.pinned_tls_client(target.app_instance_id, spki)?;
+                    return Ok((client, ensure_https_url(url), true));
+                }
+                PeerTransport::Plaintext => {
+                    if is_https_url(url) {
+                        tracing::warn!(
+                            peer = %target.app_instance_id,
+                            "Refusing targeted HTTPS request without a pinned peer certificate"
+                        );
+                        return Err(ClientApiError::with_code(
+                            StandardErrorCode::UNTRUSTED_IDENTITY,
+                            "Pinned TLS certificate missing for HTTPS peer request",
+                        ));
+                    }
+                    return Ok((self.plaintext_client.clone(), Cow::Borrowed(url), false));
+                }
+            }
+        }
+        if is_https_url(url) {
+            Ok((self.unpinned_tls_client.clone(), Cow::Borrowed(url), true))
+        } else {
+            Ok((self.plaintext_client.clone(), Cow::Borrowed(url), false))
+        }
+    }
+
+    fn select_client_and_parsed_url(
+        &self,
+        url: reqwest::Url,
+        target: Target<'_>,
+    ) -> ClientApiResult<(reqwest::Client, reqwest::Url, bool)> {
+        match self.resolve_peer_transport(target.app_instance_id)? {
+            PeerTransport::PinnedTls(spki) => {
+                let client = self.pinned_tls_client(target.app_instance_id, spki)?;
+                let url = ensure_https_parsed_url(url)?;
+                Ok((client, url, true))
+            }
+            PeerTransport::Plaintext => {
+                if url.scheme() == "https" {
+                    tracing::warn!(
+                        peer = %target.app_instance_id,
+                        "Refusing targeted HTTPS request without a pinned peer certificate"
+                    );
+                    return Err(ClientApiError::with_code(
+                        StandardErrorCode::UNTRUSTED_IDENTITY,
+                        "Pinned TLS certificate missing for HTTPS peer request",
+                    ));
+                }
+                Ok((self.plaintext_client.clone(), url, false))
+            }
+        }
     }
 
     /// Posts `message` as JSON to `url`.
@@ -158,17 +345,23 @@ impl PasteClient {
             tracing::error!("request body does not serialize: {e}");
             ClientApiError::UnknownError
         })?;
-        let request = self.client.post(url).headers(headers).timeout(timeout);
+        let (client, resolved_url, use_tls) = self.select_client_and_url(url, target)?;
+        let request = client
+            .post(resolved_url.as_ref())
+            .headers(headers)
+            .timeout(timeout);
         self.send(
             request,
             Some((json, "application/json")),
             target,
+            use_tls,
             response_limit,
         )
         .await
     }
 
-    /// Kotlin `postBinary`. Secure requests still use JSON as their content type.
+    /// Kotlin `postBinary`. Plaintext secure requests still use JSON as their content type;
+    /// TLS requests send the raw binary bytes directly.
     pub async fn post_binary(
         &self,
         bytes: Vec<u8>,
@@ -178,11 +371,16 @@ impl PasteClient {
         timeout: Duration,
         headers: HeaderMap,
     ) -> ClientApiResult<PasteResponse> {
-        let request = self.client.post(url).headers(headers).timeout(timeout);
+        let (client, resolved_url, use_tls) = self.select_client_and_url(url, Some(target))?;
+        let request = client
+            .post(resolved_url.as_ref())
+            .headers(headers)
+            .timeout(timeout);
         self.send(
             request,
             Some((bytes, content_type)),
             Some(target),
+            use_tls,
             Some(MAX_PUSH_RESPONSE_BYTES),
         )
         .await
@@ -206,8 +404,12 @@ impl PasteClient {
         url: &str,
         timeout: Duration,
     ) -> ClientApiResult<PasteResponse> {
-        let request = self.client.get(url).headers(headers).timeout(timeout);
-        self.send(request, None, target, None).await
+        let (client, resolved_url, use_tls) = self.select_client_and_url(url, target)?;
+        let request = client
+            .get(resolved_url.as_ref())
+            .headers(headers)
+            .timeout(timeout);
+        self.send(request, None, target, use_tls, None).await
     }
 
     pub(crate) async fn get_bounded(
@@ -217,9 +419,110 @@ impl PasteClient {
         timeout: Duration,
         response_limit: usize,
     ) -> ClientApiResult<PasteResponse> {
-        let request = self.client.get(url).timeout(timeout);
-        self.send(request, None, Some(target), Some(response_limit))
+        let (client, resolved_url, use_tls) = self.select_client_and_parsed_url(url, target)?;
+        let request = client.get(resolved_url).timeout(timeout);
+        self.send(request, None, Some(target), use_tls, Some(response_limit))
             .await
+    }
+
+    /// Sends an unpinned TLS GET request and classifies whether a failure is eligible for a
+    /// legacy v3 plaintext fallback.
+    pub(crate) async fn get_unpinned_tls_probe(
+        &self,
+        headers: HeaderMap,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<PasteResponse, TlsProbeError> {
+        let request = self
+            .unpinned_tls_client
+            .get(url)
+            .headers(headers)
+            .header(HEADER_APP_INSTANCE_ID, &self.app_instance_id)
+            .timeout(timeout);
+        let response = request.send().await.map_err(|error| {
+            let eligible = is_tls_fallback_eligible(&error);
+            let classified = classify(error);
+            if eligible {
+                TlsProbeError::FallbackEligible(classified)
+            } else {
+                TlsProbeError::Terminal(classified)
+            }
+        })?;
+        let url = response.url().to_string();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let remote_addr = response.remote_addr();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|error| TlsProbeError::Terminal(classify(error)))?
+            .to_vec();
+        Ok(PasteResponse {
+            url,
+            status,
+            headers,
+            body,
+            remote_addr,
+        })
+    }
+
+    /// Sends a pinned mTLS GET request for `peer_app_instance_id` without attaching
+    /// `targetAppInstanceId` (used for `/sync/telnet` probing against ratcheted peers).
+    pub(crate) async fn get_pinned_tls_with_headers(
+        &self,
+        peer_app_instance_id: &str,
+        headers: HeaderMap,
+        url: &str,
+        timeout: Duration,
+    ) -> ClientApiResult<PasteResponse> {
+        let spki = match self.resolve_peer_transport(peer_app_instance_id)? {
+            PeerTransport::PinnedTls(spki) => spki,
+            PeerTransport::Plaintext => {
+                return Err(ClientApiError::with_code(
+                    StandardErrorCode::UNTRUSTED_IDENTITY,
+                    "Peer does not have a pinned TLS certificate",
+                ));
+            }
+        };
+        let client = self.pinned_tls_client(peer_app_instance_id, spki)?;
+        let resolved_url = ensure_https_url(url);
+        let request = client
+            .get(resolved_url.as_ref())
+            .headers(headers)
+            .timeout(timeout);
+        self.send(request, None, None, true, None).await
+    }
+
+    /// Performs a TLS-First GET on a public dual-stack route (`https://` first, falling back to
+    /// `http://` only on a TLS handshake/protocol failure within the remaining timeout budget).
+    /// Returns `(response, used_tls)`.
+    pub(crate) async fn get_tls_first(
+        &self,
+        headers: HeaderMap,
+        to: &HostAndPort,
+        path: &str,
+        timeout: Duration,
+    ) -> ClientApiResult<(PasteResponse, bool)> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let https_url = to.https_url(path);
+        match self
+            .get_unpinned_tls_probe(headers.clone(), &https_url, timeout)
+            .await
+        {
+            Ok(response) => Ok((response, true)),
+            Err(TlsProbeError::FallbackEligible(_)) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(ClientApiError::RequestTimeout);
+                }
+                let http_url = to.url(path);
+                let response = self
+                    .get_with_headers(None, headers, &http_url, remaining)
+                    .await?;
+                Ok((response, false))
+            }
+            Err(TlsProbeError::Terminal(err)) => Err(err),
+        }
     }
 
     async fn send(
@@ -227,13 +530,14 @@ impl PasteClient {
         mut request: RequestBuilder,
         body: Option<(Vec<u8>, &'static str)>,
         target: Option<Target<'_>>,
+        use_tls: bool,
         response_limit: Option<usize>,
     ) -> ClientApiResult<PasteResponse> {
         request = request.header(HEADER_APP_INSTANCE_ID, &self.app_instance_id);
         let mut processor = None;
         if let Some(target) = target {
             request = request.header(HEADER_TARGET_APP_INSTANCE_ID, target.app_instance_id);
-            if target.secure {
+            if target.secure && !use_tls {
                 request = request.header(HEADER_SECURE, "1");
                 processor = Some(self.message_processor(target.app_instance_id)?);
             }
@@ -250,7 +554,8 @@ impl PasteClient {
         let status = response.status();
         let headers = response.headers().clone();
         let remote_addr = response.remote_addr();
-        let response_secure = status.is_success()
+        let response_secure = !use_tls
+            && status.is_success()
             && (processor.is_some()
                 || headers.get(HEADER_SECURE).map(HeaderValue::as_bytes) == Some(b"1"));
         let processor = if response_secure {
@@ -289,6 +594,100 @@ impl PasteClient {
                 ClientApiError::EncryptFail
             })
     }
+
+    #[cfg(test)]
+    pub(crate) fn peer_tls_pool_len(&self) -> usize {
+        lock(&self.peer_tls_clients).clients.len()
+    }
+}
+
+fn base_client_builder(tls_only: bool) -> reqwest::ClientBuilder {
+    let mut headers = HeaderMap::new();
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    let default_redirects = reqwest::redirect::Policy::default();
+    reqwest::Client::builder()
+        .no_proxy()
+        .default_headers(headers)
+        .timeout(DEFAULT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            // Never allow redirects on TLS LAN clients (prevents scheme downgrades or cross-host
+            // redirection) and keep file transfers and discovery proofs on the selected endpoint.
+            if tls_only
+                || (attempt
+                    .previous()
+                    .first()
+                    .is_some_and(|prev| prev.scheme() == "https")
+                    && attempt.url().scheme() != "https")
+                || attempt.previous().first().is_some_and(|url| {
+                    matches!(
+                        url.path(),
+                        PUSH_PREPARE_PATH | FILE_PUSH_PATH | PUSH_COMPLETE_PATH | FILE_PULL_PATH
+                    ) || url.path().starts_with(ICON_PULL_PREFIX)
+                        || url.path().starts_with(ICON_PUSH_PREFIX)
+                        || url.path().starts_with(ENDPOINT_PROOF_PREFIX)
+                })
+            {
+                attempt.stop()
+            } else {
+                default_redirects.redirect(attempt)
+            }
+        }))
+}
+
+fn is_https_url(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+}
+
+fn ensure_https_url(url: &str) -> Cow<'_, str> {
+    if url
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        Cow::Owned(format!("https://{}", &url[7..]))
+    } else {
+        Cow::Borrowed(url)
+    }
+}
+
+fn ensure_https_parsed_url(mut url: reqwest::Url) -> ClientApiResult<reqwest::Url> {
+    if url.scheme() == "http" {
+        url.set_scheme("https")
+            .map_err(|()| ClientApiError::UnknownError)?;
+    }
+    Ok(url)
+}
+
+/// Returns `true` only when a TLS request failed during the connection/TLS handshake phase on a
+/// reachable host (e.g. dialing a legacy v3 plaintext HTTP server), excluding post-handshake
+/// request/response errors (`!error.is_connect()`), timeouts, builder errors, TCP-level
+/// refusal/unreachable errors, and DNS lookup failures.
+fn is_tls_fallback_eligible(error: &reqwest::Error) -> bool {
+    if !error.is_connect() || error.is_timeout() || error.is_builder() {
+        return false;
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = source {
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind;
+            if matches!(
+                io_err.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::AddrNotAvailable
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::TimedOut
+            ) {
+                return false;
+            }
+        }
+        let msg = err.to_string();
+        if msg.contains("dns error") || msg.contains("failed to lookup address information") {
+            return false;
+        }
+        source = err.source();
+    }
+    true
 }
 
 /// Kotlin `ClientDecryptPlugin`: other content types are left as they are.

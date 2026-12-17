@@ -87,7 +87,11 @@ impl PushClientApi {
                 .post_push_json(
                     paste,
                     self.target(peer),
-                    &address.url(PUSH_PREPARE_PATH.trim_start_matches('/')),
+                    &self.paste_client.peer_url(
+                        peer,
+                        address,
+                        PUSH_PREPARE_PATH.trim_start_matches('/'),
+                    ),
                     DEFAULT_TIMEOUT,
                     request_headers,
                 )
@@ -111,7 +115,11 @@ impl PushClientApi {
                     bytes,
                     "application/octet-stream",
                     self.target(peer),
-                    &address.url(FILE_PUSH_PATH.trim_start_matches('/')),
+                    &self.paste_client.peer_url(
+                        peer,
+                        address,
+                        FILE_PUSH_PATH.trim_start_matches('/'),
+                    ),
                     self.chunk_timeout,
                     request_headers,
                 )
@@ -147,7 +155,11 @@ impl PushClientApi {
                 .post_push_json(
                     paste,
                     self.target(peer),
-                    &address.url(PUSH_PREPARE_PATH.trim_start_matches('/')),
+                    &self.paste_client.peer_url(
+                        peer,
+                        address,
+                        PUSH_PREPARE_PATH.trim_start_matches('/'),
+                    ),
                     NOTIFY_TIMEOUT,
                     request_headers,
                 )
@@ -167,7 +179,11 @@ impl PushClientApi {
                     Vec::new(),
                     "application/json",
                     self.target(peer),
-                    &address.url(PUSH_COMPLETE_PATH.trim_start_matches('/')),
+                    &self.paste_client.peer_url(
+                        peer,
+                        address,
+                        PUSH_COMPLETE_PATH.trim_start_matches('/'),
+                    ),
                     COMPLETE_TIMEOUT,
                     session_headers(session)?,
                 )
@@ -182,10 +198,14 @@ impl PushClientApi {
         peer: &str,
         address: &HostAndPort,
     ) -> ClientApiResult<()> {
-        let mut url =
-            Url::parse(&address.url(ICON_PUSH_PREFIX.trim_matches('/'))).map_err(|error| {
-                ClientApiError::with_code(Code::PUSH_CHUNK_UPLOAD_FAIL, error.to_string())
-            })?;
+        let mut url = Url::parse(&self.paste_client.peer_url(
+            peer,
+            address,
+            ICON_PUSH_PREFIX.trim_matches('/'),
+        ))
+        .map_err(|error| {
+            ClientApiError::with_code(Code::PUSH_CHUNK_UPLOAD_FAIL, error.to_string())
+        })?;
         url.path_segments_mut()
             .map_err(|()| {
                 ClientApiError::with_code(Code::PUSH_CHUNK_UPLOAD_FAIL, "Invalid icon URL")
@@ -208,7 +228,7 @@ impl PushClientApi {
     fn target<'a>(&self, peer: &'a str) -> Target<'a> {
         Target {
             app_instance_id: peer,
-            secure: self.encrypt_sync(),
+            secure: !self.paste_client.peer_uses_tls(peer) && self.encrypt_sync(),
         }
     }
 }

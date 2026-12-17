@@ -1,10 +1,13 @@
-//! Server-side Protocol v4 TLS 1.3 / mTLS configuration, connection context, and transport
+//! Protocol v4 TLS 1.3 / mTLS server and client configuration, connection context, and transport
 //! authorization middleware.
 
+pub mod client_config;
 pub mod context;
 pub mod server_config;
 pub mod verifier;
 
+#[cfg(test)]
+mod client_tests;
 #[cfg(test)]
 mod tests;
 
@@ -26,6 +29,10 @@ use crate::net::response::{fail_response, fail_response_with};
 use crate::net::sync_api::{ENDPOINT_PROOF_PREFIX, MAX_TRANSPORT_VERSION};
 use crate::secure::SecureStore;
 
+pub use client_config::{
+    PinnedSpkiServerVerifier, RecordingSpkiServerVerifier, build_pinned_client_config,
+    build_unpinned_client_config, tls_server_name,
+};
 pub use context::{AuthenticatedPeer, TransportContext};
 pub use server_config::build_server_config;
 

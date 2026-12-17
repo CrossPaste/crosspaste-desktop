@@ -19,10 +19,16 @@ pub(super) fn connector(device: &Device) -> WsClientConnector {
 }
 
 async fn dial(port: u16, query: &str) -> ClientSocket {
-    tokio_tungstenite::connect_async(format!("ws://{LOOPBACK}:{port}{PATH}?{query}"))
+    let tcp = tokio::net::TcpStream::connect((LOOPBACK, port))
         .await
-        .unwrap()
-        .0
+        .unwrap();
+    tokio_tungstenite::client_async(
+        format!("ws://{LOOPBACK}:{port}{PATH}?{query}"),
+        ClientStream::Plain(tcp),
+    )
+    .await
+    .unwrap()
+    .0
 }
 
 async fn expect_close(socket: &mut impl Socket, code: u16) {
@@ -320,6 +326,7 @@ async fn probe_all_sends_immediate_ping_and_closes_silent_session() {
                 &mut auth,
                 SessionStart {
                     capabilities: SessionCapabilities::default(),
+                    is_tls: false,
                     direction: SessionDirection::Outbound,
                     replace_existing: true,
                     buffered: Vec::new(),
@@ -435,6 +442,7 @@ async fn probe_all_during_buffered_startup_reply_is_not_lost() {
                 &mut auth,
                 SessionStart {
                     capabilities: SessionCapabilities::default(),
+                    is_tls: false,
                     direction: SessionDirection::Outbound,
                     replace_existing: true,
                     buffered: vec![(WsEnvelopeHeader::new(message_type::HEARTBEAT), Vec::new())],
@@ -583,7 +591,7 @@ async fn rejects_oversized_frame_and_invalid_chunk_counts() {
     authenticate(&mut socket, &client, "server").await;
     // The receiver can reject from the declared frame length, before the payload
     // is sent. Write the header alone so a TCP reset during upload cannot hide the close.
-    let tokio_tungstenite::MaybeTlsStream::Plain(stream) = socket.get_mut() else {
+    let ClientStream::Plain(stream) = socket.get_mut() else {
         panic!("loopback uses plain WebSocket");
     };
     let mut frame = vec![0x82, 0xff]; // final binary frame, masked, 64-bit length
@@ -1895,6 +1903,7 @@ async fn simultaneous_opposite_direction_collision_tie_breaks_deterministically(
         SessionCapabilities::default(),
         inbound_tx,
         Arc::new(SessionActivity::default()),
+        false,
         SessionDirection::Inbound,
         "session-zzz".into(),
         true,
@@ -1906,6 +1915,7 @@ async fn simultaneous_opposite_direction_collision_tie_breaks_deterministically(
         SessionCapabilities::default(),
         outbound_tx,
         Arc::new(SessionActivity::default()),
+        false,
         SessionDirection::Outbound,
         "session-aaa".into(),
         true,
@@ -1927,6 +1937,7 @@ async fn simultaneous_opposite_direction_collision_tie_breaks_deterministically(
         SessionCapabilities::default(),
         tx1,
         Arc::new(SessionActivity::default()),
+        false,
         SessionDirection::Outbound,
         "session-aaa".into(),
         true,
@@ -1939,6 +1950,7 @@ async fn simultaneous_opposite_direction_collision_tie_breaks_deterministically(
         SessionCapabilities::default(),
         tx2,
         Arc::new(SessionActivity::default()),
+        false,
         SessionDirection::Inbound,
         "session-zzz".into(),
         true,
@@ -1958,6 +1970,7 @@ async fn simultaneous_opposite_direction_collision_tie_breaks_deterministically(
         SessionCapabilities::default(),
         tx3,
         Arc::new(SessionActivity::default()),
+        false,
         SessionDirection::Inbound,
         "session-000".into(),
         true,
@@ -1977,6 +1990,7 @@ async fn simultaneous_opposite_direction_collision_tie_breaks_deterministically(
         SessionCapabilities::default(),
         tx4,
         Arc::new(SessionActivity::default()),
+        false,
         SessionDirection::Outbound,
         "session-aaa".into(),
         true,

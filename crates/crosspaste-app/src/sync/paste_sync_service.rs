@@ -761,15 +761,16 @@ impl PasteSyncService {
         if let Ok(value) = HeaderValue::from_str(&seen.join(",")) {
             headers.insert(RELAY_SEEN_HEADER, value);
         }
+        let use_tls = self.client.peer_uses_tls(id);
         let response = self
             .client
             .post_json(
                 paste,
                 Some(Target {
                     app_instance_id: id,
-                    secure: self.live_encrypt(),
+                    secure: !use_tls && self.live_encrypt(),
                 }),
-                &address.url("sync/paste"),
+                &address.url_for_tls("sync/paste", use_tls),
                 self.http_send_timeout,
                 headers,
                 Some(16 * 1024),

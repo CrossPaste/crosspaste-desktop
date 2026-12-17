@@ -34,12 +34,22 @@ impl SyncClientApi {
     }
 
     /// Fetches `/sync/syncInfo` along with the remote socket address that answered the request.
+    /// Uses TLS-First (`https://`) with automatic fallback to `http://` for legacy v3 peers.
     pub async fn sync_info_with_remote_addr(
         &self,
         to: &HostAndPort,
     ) -> ClientApiResult<(SyncInfo, Option<SocketAddr>)> {
-        let url = to.url("sync/syncInfo");
-        let response = check_response(self.paste_client.get(None, &url, DEFAULT_TIMEOUT).await)?;
+        let sent = self
+            .paste_client
+            .get_tls_first(
+                reqwest::header::HeaderMap::new(),
+                to,
+                "sync/syncInfo",
+                DEFAULT_TIMEOUT,
+            )
+            .await
+            .map(|(response, _)| response);
+        let response = check_response(sent)?;
         let remote_addr = response.remote_addr;
         let info = serde_json::from_slice(&response.body).map_err(|e| {
             tracing::error!("request error: {}: {e}", response.url);
@@ -70,13 +80,14 @@ impl SyncClientApi {
         target_app_instance_id: &str,
         to: &HostAndPort,
     ) -> ClientApiResult<(Option<VersionRelation>, Option<SocketAddr>)> {
+        let use_tls = self.paste_client.peer_uses_tls(target_app_instance_id);
         let sent = match sync_info {
             Some(sync_info) => {
                 let target = Target {
                     app_instance_id: target_app_instance_id,
-                    secure: true,
+                    secure: !use_tls,
                 };
-                let url = to.url("sync/heartbeat/syncInfo");
+                let url = to.url_for_tls("sync/heartbeat/syncInfo", use_tls);
                 self.paste_client
                     .post(sync_info, Some(target), &url, DEFAULT_TIMEOUT)
                     .await
@@ -86,7 +97,7 @@ impl SyncClientApi {
                     app_instance_id: target_app_instance_id,
                     secure: false,
                 };
-                let url = to.url("sync/heartbeat");
+                let url = to.url_for_tls("sync/heartbeat", use_tls);
                 self.paste_client
                     .get(Some(target), &url, DEFAULT_TIMEOUT)
                     .await
@@ -113,7 +124,7 @@ impl SyncClientApi {
     ) -> bool {
         let nonce = uuid::Uuid::new_v4();
         let path = format!("{}{nonce}", ENDPOINT_PROOF_PREFIX.trim_start_matches('/'));
-        let Ok(url) = to.url(&path).parse() else {
+        let Ok(url) = self.paste_client.peer_url(peer, to, &path).parse() else {
             return false;
         };
         let target = Target {
@@ -133,9 +144,19 @@ impl SyncClientApi {
     }
 
     /// Asks the peer to show its pairing code, which also opens its acceptance window.
+    /// Uses TLS-First (`https://`) with automatic fallback to `http://` for legacy v3 peers.
     pub async fn show_pairing_code(&self, to: &HostAndPort) -> ClientApiResult<()> {
-        let url = to.url("sync/showPairingCode");
-        request_unit(self.paste_client.get(None, &url, DEFAULT_TIMEOUT).await)
+        let sent = self
+            .paste_client
+            .get_tls_first(
+                reqwest::header::HeaderMap::new(),
+                to,
+                "sync/showPairingCode",
+                DEFAULT_TIMEOUT,
+            )
+            .await
+            .map(|(response, _)| response);
+        request_unit(sent)
     }
 
     /// Tells a paired peer this device is going offline.
@@ -177,7 +198,8 @@ impl SyncClientApi {
         legacy_path: &str,
         to: &HostAndPort,
     ) -> ClientApiResult<()> {
-        let challenge_url = to.url("sync/control/challenge");
+        let use_tls = self.paste_client.peer_uses_tls(target_app_instance_id);
+        let challenge_url = to.url_for_tls("sync/control/challenge", use_tls);
         let plain = Target {
             app_instance_id: target_app_instance_id,
             secure: false,
@@ -197,9 +219,9 @@ impl SyncClientApi {
                 };
                 let secure = Target {
                     app_instance_id: target_app_instance_id,
-                    secure: true,
+                    secure: !use_tls,
                 };
-                let url = to.url(&format!("sync/control/{legacy_path}"));
+                let url = to.url_for_tls(&format!("sync/control/{legacy_path}"), use_tls);
                 request_unit(
                     self.paste_client
                         .post(&request, Some(secure), &url, DEFAULT_TIMEOUT)
@@ -207,7 +229,7 @@ impl SyncClientApi {
                 )
             }
             Err(ClientApiError::Failure(fail))
-                if fail.error_code == StandardErrorCode::NOT_FOUND_API.code() =>
+                if !use_tls && fail.error_code == StandardErrorCode::NOT_FOUND_API.code() =>
             {
                 let url = to.url(&format!("sync/{legacy_path}"));
                 request_unit(self.paste_client.get(None, &url, DEFAULT_TIMEOUT).await)

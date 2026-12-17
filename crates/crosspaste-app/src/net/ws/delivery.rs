@@ -101,8 +101,10 @@ impl WsSessionManager {
     ) -> ClientApiResult<()> {
         let unavailable = || ClientApiError::ConnectionRefused;
         let session = self.session(peer).ok_or_else(unavailable)?;
+        // TLS (`wss://`) already provides transport confidentiality; disable frame-level AES-CBC.
+        let effective_encrypt = encrypt && !session.is_tls;
         let mut header = WsEnvelopeHeader::new(message_type::PASTE_PUSH);
-        header.encrypted = encrypt;
+        header.encrypted = effective_encrypt;
         header.relay_seen = (!seen.is_empty()).then_some(seen);
         if session.capabilities.paste_ack {
             header.request_id = Some(uuid::Uuid::new_v4().to_string());
@@ -126,7 +128,7 @@ impl WsSessionManager {
                 .map_err(|_| unavailable())?;
             let payload = serde_json::to_vec(paste).map_err(|_| ClientApiError::UnknownError)?;
             // AES-CBC prepends a 16-byte IV and pads to the next complete block.
-            let wire_size = if encrypt {
+            let wire_size = if effective_encrypt {
                 (payload.len() / 16 + 2) * 16
             } else {
                 payload.len()

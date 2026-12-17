@@ -103,6 +103,7 @@ pub(super) struct Session {
     pub(super) capabilities: SessionCapabilities,
     pub(super) outgoing: mpsc::Sender<OutgoingPaste>,
     pub(super) activity: Arc<SessionActivity>,
+    pub(super) is_tls: bool,
     direction: SessionDirection,
     handshake_session_id: String,
     registered_at: Instant,
@@ -327,6 +328,14 @@ impl WsSessionManager {
             .get(peer)
             .map(|session| session.handshake_session_id.clone())
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_session_tls(&self, peer: &str) -> Option<bool> {
+        lock(&self.state)
+            .current
+            .get(peer)
+            .map(|session| session.is_tls)
+    }
 }
 
 /// Deterministic tie-breaker for simultaneous opposite-direction handshakes (e.g. when a
@@ -369,11 +378,13 @@ impl Connection {
         self.id
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn register(
         &self,
         capabilities: SessionCapabilities,
         outgoing: mpsc::Sender<OutgoingPaste>,
         activity: Arc<SessionActivity>,
+        is_tls: bool,
         direction: SessionDirection,
         handshake_session_id: String,
         replace_existing: bool,
@@ -412,6 +423,7 @@ impl Connection {
                 capabilities,
                 outgoing,
                 activity,
+                is_tls,
                 direction,
                 handshake_session_id,
                 registered_at: now,

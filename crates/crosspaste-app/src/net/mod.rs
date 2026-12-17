@@ -227,6 +227,20 @@ impl HostAndPort {
     pub fn url(&self, path: &str) -> String {
         format!("http://{self}/{path}")
     }
+
+    /// `https://host:port/<path>`.
+    pub fn https_url(&self, path: &str) -> String {
+        format!("https://{self}/{path}")
+    }
+
+    /// `https://host:port/<path>` when `use_tls` is `true`, otherwise `http://host:port/<path>`.
+    pub fn url_for_tls(&self, path: &str, use_tls: bool) -> String {
+        if use_tls {
+            self.https_url(path)
+        } else {
+            self.url(path)
+        }
+    }
 }
 
 /// `host:port`, with an IPv6 literal in brackets.
@@ -253,6 +267,22 @@ mod tests {
         assert_eq!(
             HostAndPort::new("fe80::1", 80).url("a"),
             "http://[fe80::1]:80/a"
+        );
+        assert_eq!(
+            HostAndPort::new("192.168.1.2", 13129).https_url("sync/telnet"),
+            "https://192.168.1.2:13129/sync/telnet"
+        );
+        assert_eq!(
+            HostAndPort::new("fe80::1", 80).https_url("a"),
+            "https://[fe80::1]:80/a"
+        );
+        assert_eq!(
+            HostAndPort::new("192.168.1.2", 13129).url_for_tls("sync/heartbeat", true),
+            "https://192.168.1.2:13129/sync/heartbeat"
+        );
+        assert_eq!(
+            HostAndPort::new("192.168.1.2", 13129).url_for_tls("sync/heartbeat", false),
+            "http://192.168.1.2:13129/sync/heartbeat"
         );
     }
 

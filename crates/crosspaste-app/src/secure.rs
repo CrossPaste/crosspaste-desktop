@@ -150,7 +150,6 @@ impl SecureStore {
         &self.tls_identity
     }
 
-    #[allow(dead_code)] // Consumed by upcoming Protocol v4 outbound TLS client pool (Step 5).
     pub fn transport_revision(&self) -> u64 {
         self.transport_revision.load(Ordering::Acquire)
     }
@@ -208,7 +207,6 @@ impl SecureStore {
         Ok(saved)
     }
 
-    #[allow(dead_code)] // Consumed by upcoming Protocol v4 transport/client steps (Steps 4-6).
     pub fn get_peer_transport_security(
         &self,
         app_instance_id: &str,

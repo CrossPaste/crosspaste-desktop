@@ -52,6 +52,9 @@ impl PullClientApi {
     }
 
     fn should_encrypt(&self, peer: &str) -> bool {
+        if self.paste_client.peer_uses_tls(peer) {
+            return false;
+        }
         self.encrypt_sync() || crate::pairing::lock(&self.encrypted_peers).contains(peer)
     }
 
@@ -79,7 +82,11 @@ impl PullClientApi {
                 .post_json(
                     request,
                     Some(target),
-                    &address.url(FILE_PULL_PATH.trim_start_matches('/')),
+                    &self.paste_client.peer_url(
+                        peer,
+                        address,
+                        FILE_PULL_PATH.trim_start_matches('/'),
+                    ),
                     CHUNK_TIMEOUT,
                     HeaderMap::new(),
                     Some(if target.secure {
@@ -99,13 +106,14 @@ impl PullClientApi {
         address: &HostAndPort,
         expected_size: usize,
     ) -> ClientApiResult<Vec<u8>> {
+        let use_tls = self.paste_client.peer_uses_tls(peer);
         let encrypted = self.should_encrypt(peer);
         let response = match self
             .send_file_chunk(request, peer, address, encrypted)
             .await
         {
             Ok(response) => response,
-            Err(err) if !encrypted && Self::is_decrypt_fail(&err) => {
+            Err(err) if !use_tls && !encrypted && Self::is_decrypt_fail(&err) => {
                 self.remember_encrypted_peer(peer);
                 self.send_file_chunk(request, peer, address, true).await?
             }
@@ -135,10 +143,12 @@ impl PullClientApi {
         peer: &str,
         address: &HostAndPort,
     ) -> ClientApiResult<Vec<u8>> {
-        let mut url =
-            Url::parse(&address.url(ICON_PULL_PREFIX.trim_matches('/'))).map_err(|error| {
-                ClientApiError::with_code(Code::PULL_ICON_TASK_FAIL, error.to_string())
-            })?;
+        let mut url = Url::parse(&self.paste_client.peer_url(
+            peer,
+            address,
+            ICON_PULL_PREFIX.trim_matches('/'),
+        ))
+        .map_err(|error| ClientApiError::with_code(Code::PULL_ICON_TASK_FAIL, error.to_string()))?;
         url.path_segments_mut()
             .map_err(|()| ClientApiError::with_code(Code::PULL_ICON_TASK_FAIL, "Invalid icon URL"))?
             .push(source);
@@ -178,7 +188,8 @@ impl PullClientApi {
             Some(id) => format!("pull/pasteBatchById?afterId={id}&limit={limit}"),
             None => format!("pull/pasteBatch?limit={limit}"),
         };
-        let url = address.url(&path);
+        let use_tls = self.paste_client.peer_uses_tls(peer);
+        let url = address.url_for_tls(&path, use_tls);
         let encrypted = self.should_encrypt(peer);
         let first = request_json(
             self.paste_client
@@ -193,7 +204,7 @@ impl PullClientApi {
                 .await,
         );
         match first {
-            Err(err) if !encrypted && Self::is_decrypt_fail(&err) => {
+            Err(err) if !use_tls && !encrypted && Self::is_decrypt_fail(&err) => {
                 self.remember_encrypted_peer(peer);
                 request_json(
                     self.paste_client

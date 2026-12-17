@@ -467,9 +467,12 @@ impl SyncResolver {
                     return Ok(());
                 }
             }
-            let Ok(Some(version)) =
-                tokio::time::timeout_at(deadline, self.telnet_helper.probe_endpoint(&address))
-                    .await
+            let Ok(Some(version)) = tokio::time::timeout_at(
+                deadline,
+                self.telnet_helper
+                    .probe_endpoint_for_peer(&address, Some(peer)),
+            )
+            .await
             else {
                 continue;
             };
@@ -833,7 +836,7 @@ impl SyncResolver {
         }
         let telnet = self
             .telnet_helper
-            .telnet(host, target_port, FAST_TIMEOUT)
+            .telnet_for_peer(host, target_port, Some(&info.app_instance_id), FAST_TIMEOUT)
             .await;
         match telnet {
             Some(result) if !self.telnet_identity_accepted(&result, &info.app_instance_id) => {
@@ -882,7 +885,7 @@ impl SyncResolver {
         }
         let telnet = self
             .telnet_helper
-            .telnet(host, target_port, FAST_TIMEOUT)
+            .telnet_for_peer(host, target_port, Some(&info.app_instance_id), FAST_TIMEOUT)
             .await;
         match telnet {
             Some(result) if !self.telnet_identity_accepted(&result, &info.app_instance_id) => {
@@ -1036,7 +1039,12 @@ impl SyncResolver {
             );
             if let Some(result) = self
                 .telnet_helper
-                .telnet(&freshest.host_address, port, FAST_TIMEOUT)
+                .telnet_for_peer(
+                    &freshest.host_address,
+                    port,
+                    Some(app_instance_id),
+                    FAST_TIMEOUT,
+                )
                 .await
             {
                 if self.telnet_identity_accepted(&result, app_instance_id) {

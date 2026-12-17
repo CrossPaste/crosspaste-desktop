@@ -1,6 +1,9 @@
 //! The Kotlin wire envelope is a JSON text message followed by zero or more binary messages.
 
 use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -9,15 +12,64 @@ use crosspaste_core::net::ws::{
     WS_MAX_FRAME_SIZE, WS_MAX_PAYLOAD_SIZE, WS_PAYLOAD_CHUNK_SIZE, WsEnvelopeHeader,
 };
 use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep_until, timeout};
+use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::tungstenite::{self, protocol::CloseFrame as TungsteniteClose};
 
 use super::{Result, WsError};
 
 pub(super) const FRAME_LIMIT: usize = WS_MAX_FRAME_SIZE as usize;
-pub(super) type ClientSocket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+/// Underlying client stream supporting both legacy plaintext `ws://` and Protocol v4 `wss://`
+/// (TLS 1.3 mTLS with SPKI pinning).
+pub(super) enum ClientStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for ClientStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ClientStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+pub(super) type ClientSocket = tokio_tungstenite::WebSocketStream<ClientStream>;
 
 /// Both transports use tungstenite, but axum exposes its own message types.
 pub(super) trait Socket: Send {
@@ -42,7 +94,10 @@ impl Socket for WebSocket {
     }
 }
 
-impl Socket for ClientSocket {
+impl<S> Socket for tokio_tungstenite::WebSocketStream<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     async fn receive(&mut self) -> Result<Option<Message>> {
         use tungstenite::Message as Wire;
         while let Some(message) = self.next().await {

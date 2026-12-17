@@ -10,7 +10,7 @@ use crosspaste_core::paste::{FileInfoTree, PasteData, PasteItem, PasteType, crea
 use tokio::time::timeout;
 
 use super::authentication::WsAuthenticationContext;
-use super::frames::{ClientSocket, read_envelope};
+use super::frames::{ClientSocket, ClientStream, read_envelope};
 use super::{PATH, WsClientConnector, send_envelope, send_heartbeat};
 use crate::sync::test_support::{Device, LOOPBACK};
 
@@ -29,10 +29,15 @@ impl ExtensionSession {
             "appInstanceId={}&targetAppInstanceId={desktop}&authVersion=1",
             extension.id()
         );
-        let (mut socket, _) =
-            tokio_tungstenite::connect_async(format!("ws://{LOOPBACK}:{port}{PATH}?{query}"))
-                .await
-                .unwrap();
+        let tcp = tokio::net::TcpStream::connect((LOOPBACK, port))
+            .await
+            .unwrap();
+        let (mut socket, _) = tokio_tungstenite::client_async(
+            format!("ws://{LOOPBACK}:{port}{PATH}?{query}"),
+            ClientStream::Plain(tcp),
+        )
+        .await
+        .unwrap();
         let client = WsClientConnector::new(
             extension.app_info.clone(),
             extension.secure_store.clone(),

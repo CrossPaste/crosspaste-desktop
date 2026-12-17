@@ -41,7 +41,8 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::device::is_same_app_instance_id;
 use crate::net::HostAndPort;
-use crate::net::tls::TransportContext;
+use crate::net::sync_api::MAX_TRANSPORT_VERSION;
+use crate::net::tls::{TransportContext, build_pinned_client_config, tls_server_name};
 use crate::secure::SecureStore;
 use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::paste_receive::bind_peer;
@@ -54,8 +55,8 @@ use authentication::{
 };
 use delivery::{OUTGOING_CAPACITY, PendingRequests, SessionCapabilities};
 use frames::{
-    ClientSocket, EnvelopeReader, FRAME_LIMIT, KeepAlive, KeepAliveEvent, Socket, read_envelope,
-    write_envelope,
+    ClientSocket, ClientStream, EnvelopeReader, FRAME_LIMIT, KeepAlive, KeepAliveEvent, Socket,
+    read_envelope, write_envelope,
 };
 use session_manager::{Connection, SessionActivity, SessionDirection};
 
@@ -183,6 +184,7 @@ enum Role {
 
 pub(crate) struct VerifiedEndpoint {
     socket: ClientSocket,
+    is_tls: bool,
     auth: WsAuthenticationContext,
     capabilities: SessionCapabilities,
     received: Vec<(WsEnvelopeHeader, Vec<u8>)>,
@@ -192,6 +194,7 @@ pub(crate) struct VerifiedEndpoint {
 
 struct SessionStart {
     capabilities: SessionCapabilities,
+    is_tls: bool,
     direction: SessionDirection,
     replace_existing: bool,
     buffered: Vec<(WsEnvelopeHeader, Vec<u8>)>,
@@ -324,7 +327,7 @@ impl WsClientConnector {
         }
         let (connection, mut stopped) = self.sessions.reserve(peer.to_owned(), false)?;
         let proof = async {
-            let mut socket = self.open_socket(peer, address).await?;
+            let (mut socket, is_tls) = self.open_socket(peer, address).await?;
             let (session_id, capabilities) = self
                 .authenticate_server(&mut socket, peer, &processor)
                 .await?;
@@ -353,7 +356,7 @@ impl WsClientConnector {
                     if reply.kind != message_type::ERROR || reply.encrypted {
                         return Err(WsError::Policy("Invalid discovery proof"));
                     }
-                    return Ok((socket, auth, capabilities, received));
+                    return Ok((socket, is_tls, auth, capabilities, received));
                 }
                 // Kotlin may begin normal traffic as soon as it registers the session.
                 // Defer dispatch until the fresh reply has been verified.
@@ -372,8 +375,9 @@ impl WsClientConnector {
             result = timeout(AUTH_TIMEOUT, proof) => result,
         };
         match verified {
-            Ok(Ok((socket, auth, capabilities, received))) => Some(VerifiedEndpoint {
+            Ok(Ok((socket, is_tls, auth, capabilities, received))) => Some(VerifiedEndpoint {
                 socket,
+                is_tls,
                 auth,
                 capabilities,
                 received,
@@ -397,6 +401,7 @@ impl WsClientConnector {
         let peer = peer.to_owned();
         let VerifiedEndpoint {
             mut socket,
+            is_tls,
             mut auth,
             capabilities,
             received,
@@ -406,6 +411,7 @@ impl WsClientConnector {
         tokio::spawn(async move {
             let start = SessionStart {
                 capabilities,
+                is_tls,
                 direction: SessionDirection::Outbound,
                 replace_existing: false,
                 buffered: received,
@@ -430,10 +436,11 @@ impl WsClientConnector {
                 result = timeout(AUTH_TIMEOUT, connector.open(&peer, &address)) => result,
             };
             match result {
-                Ok(Ok((socket, processor))) => {
+                Ok(Ok((socket, is_tls, processor))) => {
                     connector
                         .run(
                             socket,
+                            is_tls,
                             &peer,
                             processor,
                             connection,
@@ -452,15 +459,35 @@ impl WsClientConnector {
         &self,
         peer: &str,
         address: &HostAndPort,
-    ) -> Result<(ClientSocket, Arc<SecureMessageProcessor>)> {
+    ) -> Result<(ClientSocket, bool, Arc<SecureMessageProcessor>)> {
         let processor = self
             .secure_store
             .get_message_processor(peer)
             .map_err(|_| WsError::Policy("WebSocket peer is not paired"))?;
-        Ok((self.open_socket(peer, address).await?, processor))
+        let (socket, is_tls) = self.open_socket(peer, address).await?;
+        Ok((socket, is_tls, processor))
     }
 
-    async fn open_socket(&self, peer: &str, address: &HostAndPort) -> Result<ClientSocket> {
+    async fn open_socket(&self, peer: &str, address: &HostAndPort) -> Result<(ClientSocket, bool)> {
+        let security = self
+            .secure_store
+            .get_peer_transport_security(peer)
+            .map_err(|_| WsError::Policy("Failed to read peer TLS transport security"))?;
+        let pinned_spki = match security {
+            Some(entry) if entry.min_transport_version >= MAX_TRANSPORT_VERSION => {
+                match entry.pinned_spki_sha256 {
+                    Some(spki) => Some(spki),
+                    None => {
+                        return Err(WsError::Policy(
+                            "Pinned TLS certificate missing for ratcheted peer",
+                        ));
+                    }
+                }
+            }
+            Some(entry) => entry.pinned_spki_sha256,
+            None => None,
+        };
+
         let query = form_urlencoded::Serializer::new(String::new())
             .append_pair("appInstanceId", &self.app.app_instance_id)
             .append_pair("targetAppInstanceId", peer)
@@ -469,19 +496,49 @@ impl WsClientConnector {
         let config = WebSocketConfig::default()
             .max_message_size(Some(FRAME_LIMIT))
             .max_frame_size(Some(FRAME_LIMIT));
-        let (socket, _) = tokio_tungstenite::connect_async_with_config(
-            format!("ws://{address}{PATH}?{query}"),
-            Some(config),
-            true,
-        )
-        .await
-        .map_err(|error| WsError::Transport(Box::new(error)))?;
-        Ok(socket)
+        let dial_host = address
+            .host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&address.host);
+        let tcp = tokio::net::TcpStream::connect((dial_host, address.port))
+            .await
+            .map_err(|error| WsError::Transport(Box::new(error)))?;
+        let _ = tcp.set_nodelay(true);
+
+        if let Some(spki) = pinned_spki {
+            let tls_config = build_pinned_client_config(spki, self.secure_store.tls_identity())
+                .map_err(|error| WsError::Transport(Box::new(error)))?;
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
+            let tls_stream = connector
+                .connect(tls_server_name(&address.host), tcp)
+                .await
+                .map_err(|error| WsError::Transport(Box::new(error)))?;
+            let (socket, _) = tokio_tungstenite::client_async_with_config(
+                format!("wss://{address}{PATH}?{query}"),
+                ClientStream::Tls(Box::new(tls_stream)),
+                Some(config),
+            )
+            .await
+            .map_err(|error| WsError::Transport(Box::new(error)))?;
+            Ok((socket, true))
+        } else {
+            let (socket, _) = tokio_tungstenite::client_async_with_config(
+                format!("ws://{address}{PATH}?{query}"),
+                ClientStream::Plain(tcp),
+                Some(config),
+            )
+            .await
+            .map_err(|error| WsError::Transport(Box::new(error)))?;
+            Ok((socket, false))
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run(
         &self,
         mut socket: impl Socket,
+        is_tls: bool,
         peer: &str,
         processor: Arc<SecureMessageProcessor>,
         connection: Connection,
@@ -490,7 +547,7 @@ impl WsClientConnector {
     ) {
         let result = tokio::select! {
             _ = &mut stopped => Ok(()),
-            result = self.authenticate_and_run(&mut socket, peer, processor, &connection, role) => result,
+            result = self.authenticate_and_run(&mut socket, is_tls, peer, processor, &connection, role) => result,
         };
         finish_connection(&mut socket, peer, result).await;
     }
@@ -498,6 +555,7 @@ impl WsClientConnector {
     async fn authenticate_and_run(
         &self,
         socket: &mut impl Socket,
+        is_tls: bool,
         peer: &str,
         processor: Arc<SecureMessageProcessor>,
         connection: &Connection,
@@ -553,6 +611,7 @@ impl WsClientConnector {
         }
         let start = SessionStart {
             capabilities,
+            is_tls,
             direction: match role {
                 Role::Acceptor => SessionDirection::Inbound,
                 Role::Initiator => SessionDirection::Outbound,
@@ -585,6 +644,7 @@ impl WsClientConnector {
             start.capabilities,
             outgoing,
             activity.clone(),
+            start.is_tls,
             start.direction,
             auth.session_id().to_owned(),
             start.replace_existing,
@@ -1024,6 +1084,9 @@ async fn upgrade(
     extensions: axum::http::Extensions,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    let is_tls = extensions
+        .get::<TransportContext>()
+        .is_some_and(TransportContext::is_tls);
     if let Some(TransportContext::Tls {
         authenticated_peer, ..
     }) = extensions.get::<TransportContext>()
@@ -1067,6 +1130,7 @@ async fn upgrade(
             connector
                 .run(
                     socket,
+                    is_tls,
                     &peer,
                     processor,
                     connection,
