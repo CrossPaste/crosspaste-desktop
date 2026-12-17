@@ -108,13 +108,11 @@ public sealed partial class MainWindow : Window
     private ProgressRing? _loadingMoreRing;
     private ulong _renderedGeneration;
     private int _lastScrolledSelectionToken;
-    private const double PanelSlideInDurationSeconds = 0.15;
+    private readonly SearchWindowSlideInStepper _panelSlideInStepper = new();
     private Storyboard? _cardRemovalSlideStoryboard;
     private TranslateTransform? _panelSlideInTransform;
     private bool _panelSlideInActive;
     private bool _hasSlideInWindowRegion;
-    private long _panelSlideInStartTimestamp;
-    private double _panelSlideInStartOffsetY;
     private int _panelSlideInPixelWidth;
     private int _panelSlideInPixelHeight;
     private int _lastSlideInRegionTopPx = -1;
@@ -505,10 +503,14 @@ public sealed partial class MainWindow : Window
         var transform = EnsurePanelSlideInTransform();
         transform.Y = startOffsetY;
 
-        _panelSlideInStartOffsetY = startOffsetY;
         _panelSlideInPixelWidth = targetPixelRect.Width;
         _panelSlideInPixelHeight = targetPixelRect.Height;
-        _panelSlideInStartTimestamp = Stopwatch.GetTimestamp();
+        _panelSlideInStepper.Start(startOffsetY, targetPixelRect.Height);
+        if (!_panelSlideInStepper.IsActive)
+        {
+            StopPanelSlideInAnimation();
+            return;
+        }
         if (!_panelSlideInActive)
         {
             _panelSlideInActive = true;
@@ -524,36 +526,31 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var elapsedSeconds = Stopwatch.GetElapsedTime(_panelSlideInStartTimestamp).TotalSeconds;
-        var rawProgress = Math.Clamp(elapsedSeconds / PanelSlideInDurationSeconds, 0.0, 1.0);
-        if (rawProgress >= 1.0)
+        var frame = _panelSlideInStepper.Step(Stopwatch.GetTimestamp(), Stopwatch.Frequency);
+        if (frame.IsCompleted)
         {
             StopPanelSlideInAnimation();
             return;
         }
 
-        // CubicEase EaseOut: eased = 1 - (1 - t)^3, so remaining offset fraction is (1 - t)^3.
-        var inv = 1.0 - rawProgress;
-        var remaining = inv * inv * inv;
-
-        var transform = EnsurePanelSlideInTransform();
-        transform.Y = _panelSlideInStartOffsetY * remaining;
-
-        var topPx = Math.Clamp((int)Math.Round(_panelSlideInPixelHeight * remaining), 0, _panelSlideInPixelHeight);
-        if (topPx != _lastSlideInRegionTopPx
+        if (frame.RegionTopPx != _lastSlideInRegionTopPx
             && Win32Interop.ApplyBottomRevealRegion(
                 _hwnd,
                 _panelSlideInPixelWidth,
                 _panelSlideInPixelHeight,
-                topPx))
+                frame.RegionTopPx))
         {
             _hasSlideInWindowRegion = true;
-            _lastSlideInRegionTopPx = topPx;
+            _lastSlideInRegionTopPx = frame.RegionTopPx;
         }
+
+        var transform = EnsurePanelSlideInTransform();
+        transform.Y = frame.TransformY;
     }
 
     private void StopPanelSlideInAnimation()
     {
+        _panelSlideInStepper.Reset();
         if (_panelSlideInActive)
         {
             _panelSlideInActive = false;

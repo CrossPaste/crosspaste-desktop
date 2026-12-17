@@ -3590,6 +3590,66 @@ public sealed class CoreLogicTests
         Assert.True(store.GetCachedPasteTags(42)!.SetEquals(new long[] { 1, 2 }));
     }
 
+    [Fact]
+    public void SearchWindowSlideInStepper_LagsRegionRevealByOneTickAndHoldsFinalClear()
+    {
+        const long freq = 1000; // 1 tick = 1 ms
+        var stepper = new SearchWindowSlideInStepper(durationSeconds: 0.15, firstTickLeadSeconds: 0.016);
+        stepper.Start(startOffsetY: 332.0, pixelHeight: 664);
+        Assert.True(stepper.IsActive);
+
+        // Tick 1: clock anchors at first rendering tick (regardless of arbitrary initial delay),
+        // keeping RegionTopPx at full height while queueing the first eased XAML transform.
+        var tick1 = stepper.Step(nowTimestamp: 5000, timestampFrequency: freq);
+        Assert.False(tick1.IsCompleted);
+        Assert.Equal(664, tick1.RegionTopPx);
+        var expectedRem1 = Math.Pow(1.0 - (16.0 / 150.0), 3);
+        Assert.InRange(tick1.TransformY, 332.0 * expectedRem1 - 0.01, 332.0 * expectedRem1 + 0.01);
+
+        // Tick 2 (+16 ms -> 32 ms effective): RegionTopPx matches Tick 1's committed TransformY.
+        var tick2 = stepper.Step(nowTimestamp: 5016, timestampFrequency: freq);
+        Assert.False(tick2.IsCompleted);
+        Assert.Equal((int)Math.Round(664 * expectedRem1), tick2.RegionTopPx);
+        var expectedRem2 = Math.Pow(1.0 - (32.0 / 150.0), 3);
+        Assert.InRange(tick2.TransformY, 332.0 * expectedRem2 - 0.01, 332.0 * expectedRem2 + 0.01);
+
+        // Tick 3 (+134 ms from tick 1 -> 150 ms effective): lands TransformY at 0 while still applying
+        // Tick 2's region so acrylic does not jump ahead of the final XAML commit.
+        var tick3 = stepper.Step(nowTimestamp: 5134, timestampFrequency: freq);
+        Assert.False(tick3.IsCompleted);
+        Assert.Equal(0.0, tick3.TransformY);
+        Assert.Equal((int)Math.Round(664 * expectedRem2), tick3.RegionTopPx);
+        Assert.True(stepper.IsActive);
+
+        // Tick 4: one frame after TransformY = 0 committed, signals completion so caller clears region.
+        var tick4 = stepper.Step(nowTimestamp: 5150, timestampFrequency: freq);
+        Assert.True(tick4.IsCompleted);
+        Assert.Equal(0.0, tick4.TransformY);
+        Assert.Equal(0, tick4.RegionTopPx);
+        Assert.False(stepper.IsActive);
+    }
+
+    [Fact]
+    public void SearchWindowSlideInStepper_ResetAndInvalidInputsCompleteImmediately()
+    {
+        var stepper = new SearchWindowSlideInStepper();
+        stepper.Start(startOffsetY: 0.0, pixelHeight: 664);
+        Assert.False(stepper.IsActive);
+
+        stepper.Start(startOffsetY: 332.0, pixelHeight: 0);
+        Assert.False(stepper.IsActive);
+
+        stepper.Start(startOffsetY: 332.0, pixelHeight: 664);
+        Assert.True(stepper.IsActive);
+        stepper.Reset();
+        Assert.False(stepper.IsActive);
+
+        var afterReset = stepper.Step(nowTimestamp: 1000, timestampFrequency: 1000);
+        Assert.True(afterReset.IsCompleted);
+        Assert.Equal(0.0, afterReset.TransformY);
+        Assert.Equal(0, afterReset.RegionTopPx);
+    }
+
     private sealed class ManualFallbackSparkleDriver : INetSparkleUpdateDriver
     {
         public WindowsUpdateChannel Channel => WindowsUpdateChannel.ManualFallback;
