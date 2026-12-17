@@ -10,11 +10,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crosspaste_crypto::SecureKeyPair;
+use crosspaste_crypto::{SecureKeyPair, TlsIdentity};
+use zeroize::Zeroizing;
 
 use crate::persist::OneFilePersist;
 
 pub const SECURE_DATA_FILE_NAME: &str = "secure.data";
+pub const TLS_IDENTITY_FILE_NAME: &str = "tls-identity.data";
 
 /// Kotlin: `AppFileType.ENCRYPT`.
 pub fn encrypt_dir(user_dir: &Path) -> PathBuf {
@@ -38,32 +40,112 @@ pub fn load_or_create(
     persist: &OneFilePersist,
     protector: &dyn Protector,
 ) -> io::Result<SecureKeyPair> {
+    load_or_create_protected(
+        persist,
+        protector,
+        "secureKeyPair",
+        SecureKeyPair::from_bytes,
+        SecureKeyPair::generate,
+        |key_pair| Zeroizing::new(key_pair.to_bytes()),
+    )
+}
+
+/// Loads this device's long-lived self-signed TLS identity from `encrypt/tls-identity.data`,
+/// or generates and protects a fresh one using the same platform [`Protector`] as `secure.data`.
+/// Corrupt or unrecoverable files are quarantined to `tls-identity.data.corrupt`; platform key
+/// store errors (such as keychain access denied) fail startup without modifying disk.
+pub fn load_or_create_tls_identity(
+    persist: &OneFilePersist,
+    protector: &dyn Protector,
+) -> io::Result<TlsIdentity> {
+    load_or_create_protected(
+        persist,
+        protector,
+        "tlsIdentity",
+        TlsIdentity::from_bytes,
+        TlsIdentity::generate,
+        TlsIdentity::to_bytes,
+    )
+}
+
+fn acquire_identity_lock(path: &Path) -> io::Result<fs::File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("failed to create the parent of {}: {e}", path.display()),
+            )
+        })?;
+    }
+    let mut lock_name = path.as_os_str().to_os_string();
+    lock_name.push(".lock");
+    let lock_path = PathBuf::from(lock_name);
+    let mut options = fs::OpenOptions::new();
+    options.create(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&lock_path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("failed to open lock file {}: {e}", lock_path.display()),
+        )
+    })?;
+    file.lock().map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("failed to lock {}: {e}", lock_path.display()),
+        )
+    })?;
+    Ok(file)
+}
+
+fn load_or_create_protected<T, E: std::fmt::Display>(
+    persist: &OneFilePersist,
+    protector: &dyn Protector,
+    label: &str,
+    decode: impl FnOnce(&[u8]) -> Result<T, E>,
+    generate: impl FnOnce() -> T,
+    encode: impl FnOnce(&T) -> Zeroizing<Vec<u8>>,
+) -> io::Result<T> {
+    // Serialize load/quarantine/create across processes (for example, the long-lived service
+    // starting concurrently with lock-free CLI commands `pair` / `send-file`). Keep the lock
+    // file in place across unlocks to avoid inode-unlink races.
+    let _lock = acquire_identity_lock(persist.path())?;
+
     if persist.exists() {
-        tracing::info!("Found secureKeyPair encrypt file");
-        let data = fs::read(persist.path()).map_err(|e| {
+        tracing::info!("Found {label} encrypt file");
+        let data = Zeroizing::new(fs::read(persist.path()).map_err(|e| {
             io::Error::new(
                 e.kind(),
                 format!("failed to read {}: {e}", persist.path().display()),
             )
-        })?;
+        })?);
         match protector.unprotect(&data)? {
-            Some(plain) => match SecureKeyPair::from_bytes(&plain) {
-                Ok(key_pair) => return Ok(key_pair),
-                Err(e) => tracing::error!("Failed to decode secureKeyPair: {e}"),
-            },
-            None => tracing::error!("Failed to decrypt secureKeyPair"),
+            Some(plain) => {
+                let plain = Zeroizing::new(plain);
+                match decode(&plain) {
+                    Ok(value) => return Ok(value),
+                    Err(e) => tracing::error!("Failed to decode {label}: {e}"),
+                }
+            }
+            None => tracing::error!("Failed to decrypt {label}"),
         }
         if let Some(backup) = persist.quarantine()? {
-            tracing::warn!("Moved secureKeyPair encrypt file to {}", backup.display());
+            tracing::warn!("Moved {label} encrypt file to {}", backup.display());
         }
     } else {
-        tracing::info!("Not found secureKeyPair encrypt file");
+        tracing::info!("Not found {label} encrypt file");
     }
 
-    tracing::info!("Generate secureKeyPair");
-    let key_pair = SecureKeyPair::generate();
-    persist.save_private_bytes(&protector.protect(&key_pair.to_bytes())?)?;
-    Ok(key_pair)
+    tracing::info!("Generate {label}");
+    let value = generate();
+    let encoded = encode(&value);
+    let protected = Zeroizing::new(protector.protect(&encoded)?);
+    persist.save_private_bytes(&protected)?;
+    Ok(value)
 }
 
 /// The protector for this platform.
@@ -307,6 +389,103 @@ mod tests {
 
     fn persist(dir: &Path) -> OneFilePersist {
         OneFilePersist::new(encrypt_dir(dir).join(SECURE_DATA_FILE_NAME))
+    }
+
+    fn tls_persist(dir: &Path) -> OneFilePersist {
+        OneFilePersist::new(encrypt_dir(dir).join(TLS_IDENTITY_FILE_NAME))
+    }
+
+    #[test]
+    fn tls_identity_first_start_generates_and_second_start_reuses_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let persist = tls_persist(dir.path());
+
+        let first = load_or_create_tls_identity(&persist, &PlainProtector).unwrap();
+        let second = load_or_create_tls_identity(&persist, &PlainProtector).unwrap();
+
+        assert_eq!(second.spki_sha256(), first.spki_sha256());
+        assert_eq!(second.certificate_der(), first.certificate_der());
+        assert_eq!(
+            second.private_key_pkcs8_der(),
+            first.private_key_pkcs8_der()
+        );
+    }
+
+    #[test]
+    fn corrupt_tls_identity_is_quarantined_and_replaced_while_key_store_error_preserves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let persist = tls_persist(dir.path());
+        persist.save_bytes(b"corrupt tls identity").unwrap();
+
+        // Key store denial stops startup and leaves the file untouched.
+        assert!(load_or_create_tls_identity(&persist, &Failing).is_err());
+        assert_eq!(fs::read(persist.path()).unwrap(), b"corrupt tls identity");
+        assert!(
+            !encrypt_dir(dir.path())
+                .join("tls-identity.data.corrupt")
+                .exists()
+        );
+
+        // Undecodable decrypted bytes are quarantined and replaced with a valid identity.
+        let fresh = load_or_create_tls_identity(&persist, &PlainProtector).unwrap();
+        assert_eq!(
+            fs::read(encrypt_dir(dir.path()).join("tls-identity.data.corrupt")).unwrap(),
+            b"corrupt tls identity"
+        );
+        let reloaded = load_or_create_tls_identity(&persist, &PlainProtector).unwrap();
+        assert_eq!(reloaded.spki_sha256(), fresh.spki_sha256());
+    }
+
+    #[test]
+    fn concurrent_tls_identity_initialization_converges_on_one_fingerprint() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        struct SlowPlainProtector {
+            protect_calls: Arc<AtomicUsize>,
+        }
+
+        impl Protector for SlowPlainProtector {
+            fn unprotect(&self, data: &[u8]) -> io::Result<Option<Vec<u8>>> {
+                Ok(Some(data.to_vec()))
+            }
+
+            fn protect(&self, data: &[u8]) -> io::Result<Vec<u8>> {
+                self.protect_calls.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(data.to_vec())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let workers = 4;
+        let barrier = Arc::new(Barrier::new(workers));
+        let protect_calls = Arc::new(AtomicUsize::new(0));
+
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let path = dir.path().to_path_buf();
+                let barrier = barrier.clone();
+                let protect_calls = protect_calls.clone();
+                std::thread::spawn(move || {
+                    let persist = tls_persist(&path);
+                    let protector = SlowPlainProtector { protect_calls };
+                    barrier.wait();
+                    load_or_create_tls_identity(&persist, &protector).unwrap()
+                })
+            })
+            .collect();
+
+        let identities: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let persisted =
+            load_or_create_tls_identity(&tls_persist(dir.path()), &PlainProtector).unwrap();
+
+        assert_eq!(protect_calls.load(Ordering::SeqCst), 1);
+        for identity in &identities {
+            assert_eq!(identity.spki_sha256(), persisted.spki_sha256());
+            assert_eq!(identity.certificate_der(), persisted.certificate_der());
+        }
     }
 
     #[test]

@@ -164,7 +164,7 @@ mod tests {
         assert_eq!(pragma(&conn, "synchronous"), "1");
         assert_eq!(pragma(&conn, "busy_timeout"), "10000");
         assert_eq!(pragma(&conn, "foreign_keys"), "0");
-        assert_eq!(pragma(&conn, "user_version"), "8");
+        assert_eq!(pragma(&conn, "user_version"), schema::VERSION.to_string());
     }
 
     #[test]
@@ -218,6 +218,8 @@ mod tests {
             db.connection()
                 .execute_batch(
                     "INSERT INTO TagEntity(name, color, sortOrder) VALUES ('kept', 1, 2);
+                     DROP INDEX IdxPeerTransportSpki;
+                     DROP TABLE PeerTransportSecurity;
                      DROP INDEX IdxPasteDataInstanceStateId;
                      DROP TABLE PastePendingReceiveEntity;
                      DROP TABLE PasteRemoteCursorEntity;
@@ -232,7 +234,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, schema::VERSION);
         let tag: String = conn
             .query_row("SELECT name FROM TagEntity", [], |row| row.get(0))
             .unwrap();

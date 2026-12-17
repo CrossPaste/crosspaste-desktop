@@ -7,10 +7,13 @@
 use rusqlite::{Connection, Result};
 
 /// `Database.Schema.version`: one more than the last migration file.
-pub const VERSION: i64 = 8;
+pub const VERSION: i64 = 9;
 
 /// The statements of `Schema.create`, in the generated order. The FTS table comes last, after
 /// the triggers that write to it: SQLite resolves trigger bodies only when they fire.
+/// Native-only v9+ objects are added exclusively in `MIGRATIONS` (`Database::migrate_if_needed`
+/// runs `migrate` right after `create`) so the Kotlin v8 prefix of `sqlite_master` stays
+/// identical in statement text and row order.
 const CREATE: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS PasteDataEntity (
     id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
@@ -145,6 +148,15 @@ const PLUGIN_STATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS PluginStateEntity (
 
 const INSTANCE_STATE_ID_INDEX: &str = "CREATE INDEX IF NOT EXISTS IdxPasteDataInstanceStateId ON PasteDataEntity(appInstanceId, pasteState, id)";
 
+const PEER_TRANSPORT_SECURITY_TABLE: &str = "CREATE TABLE IF NOT EXISTS PeerTransportSecurity (
+    appInstanceId TEXT PRIMARY KEY NOT NULL,
+    pinnedSpkiSha256 BLOB,
+    minTransportVersion INTEGER NOT NULL DEFAULT 3,
+    updatedAt INTEGER NOT NULL
+)";
+
+const PEER_TRANSPORT_SECURITY_SPKI_INDEX: &str = "CREATE UNIQUE INDEX IF NOT EXISTS IdxPeerTransportSpki ON PeerTransportSecurity(pinnedSpkiSha256) WHERE pinnedSpkiSha256 IS NOT NULL";
+
 /// Migration `n.sqm` upgrades version `n` to `n + 1`.
 const MIGRATIONS: &[&[&str]] = &[
     // 1.sqm
@@ -188,6 +200,11 @@ WHERE tagId NOT IN (SELECT id FROM TagEntity)
     PRIMARY KEY (appInstanceId, remotePasteId)
 )",
         INSTANCE_STATE_ID_INDEX,
+    ],
+    // 8.sqm: Protocol v4 per-peer pinned TLS SPKI fingerprint and anti-downgrade ratchet.
+    &[
+        PEER_TRANSPORT_SECURITY_TABLE,
+        PEER_TRANSPORT_SECURITY_SPKI_INDEX,
     ],
 ];
 
@@ -381,6 +398,49 @@ mod tests {
         conn.execute(
             "INSERT INTO PluginStateEntity(id, version, enabled, source, installedAt) \
              VALUES ('com.example.p', '1.0.0', 1, 'local', 1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn migration_8_creates_peer_transport_security_table_and_unique_spki_index() {
+        let db = Database::open_in_memory().unwrap();
+        let conn = db.connection();
+        conn.execute_batch(
+            "DROP INDEX IdxPeerTransportSpki;
+             DROP TABLE PeerTransportSecurity;",
+        )
+        .unwrap();
+
+        migrate(&conn, 8, 9).unwrap();
+
+        let spki = [0xABu8; 32];
+        conn.execute(
+            "INSERT INTO PeerTransportSecurity(appInstanceId, pinnedSpkiSha256, minTransportVersion, updatedAt) \
+             VALUES ('peer-a', ?, 4, 100)",
+            params![&spki[..]],
+        )
+        .unwrap();
+        // Two different peers cannot claim the same non-NULL SPKI fingerprint.
+        assert!(
+            conn.execute(
+                "INSERT INTO PeerTransportSecurity(appInstanceId, pinnedSpkiSha256, minTransportVersion, updatedAt) \
+                 VALUES ('peer-b', ?, 4, 101)",
+                params![&spki[..]],
+            )
+            .is_err()
+        );
+        // Multiple peers with NULL SPKI remain permitted by the partial unique index.
+        conn.execute(
+            "INSERT INTO PeerTransportSecurity(appInstanceId, pinnedSpkiSha256, minTransportVersion, updatedAt) \
+             VALUES ('peer-c', NULL, 3, 102)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO PeerTransportSecurity(appInstanceId, pinnedSpkiSha256, minTransportVersion, updatedAt) \
+             VALUES ('peer-d', NULL, 3, 103)",
             [],
         )
         .unwrap();

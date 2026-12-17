@@ -16,8 +16,8 @@ use crate::metadata::{self, METADATA_FILE_NAME};
 use crate::paths;
 use crate::persist::OneFilePersist;
 use crate::pid_file;
-use crate::secure_store::{self, Protector, SECURE_DATA_FILE_NAME};
-use crosspaste_crypto::SecureKeyPair;
+use crate::secure_store::{self, Protector, SECURE_DATA_FILE_NAME, TLS_IDENTITY_FILE_NAME};
+use crosspaste_crypto::{SecureKeyPair, TlsIdentity};
 
 /// What startup resolved.
 pub struct Bootstrap {
@@ -25,6 +25,7 @@ pub struct Bootstrap {
     pub data_dir: PathBuf,
     pub app_instance_id: String,
     pub secure_key_pair: SecureKeyPair,
+    pub tls_identity: TlsIdentity,
     /// `appConfig.json`, read once at startup.
     pub config: AppConfig,
 }
@@ -164,16 +165,20 @@ fn bootstrap_in(
     create_dir(&data_dir)?;
 
     // The keychain item is named after the appInstanceId, so it must be resolved first.
+    let protector = protector(&app_instance_id)?;
     let secure_persist =
         OneFilePersist::new(secure_store::encrypt_dir(&user_dir).join(SECURE_DATA_FILE_NAME));
-    let secure_key_pair =
-        secure_store::load_or_create(&secure_persist, protector(&app_instance_id)?.as_ref())?;
+    let secure_key_pair = secure_store::load_or_create(&secure_persist, protector.as_ref())?;
+    let tls_persist =
+        OneFilePersist::new(secure_store::encrypt_dir(&user_dir).join(TLS_IDENTITY_FILE_NAME));
+    let tls_identity = secure_store::load_or_create_tls_identity(&tls_persist, protector.as_ref())?;
 
     Ok(Bootstrap {
         user_dir,
         data_dir,
         app_instance_id,
         secure_key_pair,
+        tls_identity,
         config: app_config,
     })
 }
@@ -231,10 +236,15 @@ mod tests {
         bootstrap_in(user_dir.clone(), generated, plain, false).unwrap();
 
         let first_key = fs::read(user_dir.join("encrypt").join(SECURE_DATA_FILE_NAME)).unwrap();
+        let first_tls = fs::read(user_dir.join("encrypt").join(TLS_IDENTITY_FILE_NAME)).unwrap();
         let second = bootstrap_in(user_dir.clone(), must_not_generate, plain, false).unwrap();
 
         assert_eq!(second.app_instance_id, "generated-id");
         assert_eq!(second.secure_key_pair.to_bytes(), first_key);
+        assert_eq!(
+            second.tls_identity.to_bytes().as_slice(),
+            first_tls.as_slice()
+        );
     }
 
     #[test]

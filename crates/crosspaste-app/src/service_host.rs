@@ -439,7 +439,7 @@ mod tests {
     use std::sync::Arc;
 
     use crosspaste_core::paste::{PasteData, PasteItem, PasteType, create, paste_state};
-    use crosspaste_crypto::SecureKeyPair;
+    use crosspaste_crypto::{SecureKeyPair, TlsIdentity};
     use crosspaste_storage::DB_NAME;
 
     use crate::app_lock::AppLock;
@@ -463,6 +463,7 @@ mod tests {
             data_dir: dir.to_path_buf(),
             app_instance_id: "host-test".into(),
             secure_key_pair: SecureKeyPair::generate(),
+            tls_identity: TlsIdentity::generate(),
             config,
         };
         SingleInstanceBootstrap::from_parts(bootstrap, app_lock, state.first_launch)

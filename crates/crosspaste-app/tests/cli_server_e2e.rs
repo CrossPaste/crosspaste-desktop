@@ -23,7 +23,7 @@ use crosspaste_app::{LaunchMode, ServiceHost, ServiceHostOptions};
 use crosspaste_core::paste::{
     PasteCollection, PasteData, PasteItem, PasteType, create, paste_state,
 };
-use crosspaste_crypto::SecureKeyPair;
+use crosspaste_crypto::{SecureKeyPair, TlsIdentity};
 use crosspaste_platform::pasteboard::{
     ActiveApp, Pasteboard, PasteboardChange, PasteboardContents, RemoteSource,
 };
@@ -103,6 +103,7 @@ fn start_isolated_host_with_id(
         data_dir: dir.to_path_buf(),
         app_instance_id: app_instance_id.into(),
         secure_key_pair: SecureKeyPair::generate(),
+        tls_identity: TlsIdentity::generate(),
         config,
     };
     let single = SingleInstanceBootstrap::from_parts(bootstrap, app_lock, state.first_launch);

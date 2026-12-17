@@ -294,8 +294,9 @@ impl AppModule {
             EndpointInfoFactory::new(server_port_receiver.clone(), platform().clone());
 
         // Security module
-        let secure_store = Arc::new(SecureStore::new(
+        let secure_store = Arc::new(SecureStore::with_tls_identity(
             Arc::new(bootstrap.secure_key_pair),
+            Arc::new(bootstrap.tls_identity),
             Arc::new(SqlSecureDao::new(database.clone())),
         ));
 
@@ -1045,7 +1046,7 @@ impl AppModule {
 mod tests {
     use crosspaste_core::exception::StandardErrorCode;
     use crosspaste_core::net::fail::FailResponse;
-    use crosspaste_crypto::SecureKeyPair;
+    use crosspaste_crypto::{SecureKeyPair, TlsIdentity};
 
     use crate::config::AppConfig;
 
@@ -1061,6 +1062,7 @@ mod tests {
             data_dir: data_dir.path().to_path_buf(),
             app_instance_id: "module-test".into(),
             secure_key_pair: SecureKeyPair::generate(),
+            tls_identity: TlsIdentity::generate(),
             config: AppConfig {
                 port: 0,
                 enable_discovery: false,
@@ -1168,6 +1170,7 @@ mod tests {
             data_dir: data_dir.path().into(),
             app_instance_id: "module-test".into(),
             secure_key_pair: key_pair,
+            tls_identity: TlsIdentity::generate(),
             config: AppConfig {
                 port: 0,
                 enable_discovery: false,
@@ -1252,6 +1255,7 @@ mod tests {
             data_dir: data_dir.path().into(),
             app_instance_id: "module-test".into(),
             secure_key_pair: key_pair,
+            tls_identity: TlsIdentity::generate(),
             config: AppConfig {
                 port: 0,
                 enable_discovery: false,
@@ -1307,6 +1311,7 @@ mod tests {
             data_dir: data_dir.path().to_path_buf(),
             app_instance_id: "module-test".into(),
             secure_key_pair: SecureKeyPair::generate(),
+            tls_identity: TlsIdentity::generate(),
             config: AppConfig {
                 port: 0,
                 enable_discovery: false,
@@ -1389,6 +1394,7 @@ BEGIN SELECT RAISE(ABORT, 'injected startup cleanup failure'); END;",
             data_dir: sender_root.path().into(),
             app_instance_id: "sender".into(),
             secure_key_pair: SecureKeyPair::generate(),
+            tls_identity: TlsIdentity::generate(),
             config: AppConfig::default(),
         })
         .unwrap();

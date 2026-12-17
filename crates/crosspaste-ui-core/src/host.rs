@@ -2327,7 +2327,7 @@ mod tests {
     use crosspaste_core::paste::{
         PasteCollection, PasteData, PasteItem, PasteType, create, paste_state,
     };
-    use crosspaste_crypto::SecureKeyPair;
+    use crosspaste_crypto::{SecureKeyPair, TlsIdentity};
     use crosspaste_platform::pasteboard::{
         ActiveApp, Pasteboard, PasteboardChange, PasteboardContents, RemoteSource, Representation,
     };
@@ -2404,6 +2404,7 @@ mod tests {
             data_dir: dir.to_path_buf(),
             app_instance_id: "ui-core-test".into(),
             secure_key_pair: SecureKeyPair::generate(),
+            tls_identity: TlsIdentity::generate(),
             config: AppConfig {
                 port,
                 enable_discovery: false,
@@ -2647,6 +2648,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             app_instance_id: "ui-core-height-test".into(),
             secure_key_pair: SecureKeyPair::generate(),
+            tls_identity: TlsIdentity::generate(),
             config: AppConfig {
                 port: 0,
                 enable_discovery: false,
@@ -3347,6 +3349,7 @@ mod tests {
                 data_dir,
                 app_instance_id: "ui-core-test".into(),
                 secure_key_pair: SecureKeyPair::generate(),
+                tls_identity: TlsIdentity::generate(),
                 config: AppConfig {
                     port: 0,
                     enable_discovery: false,
@@ -3523,6 +3526,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             app_instance_id: "ui-core-uc-test".into(),
             secure_key_pair: SecureKeyPair::generate(),
+            tls_identity: TlsIdentity::generate(),
             config: AppConfig {
                 port: 0,
                 enable_discovery: false,
@@ -3640,7 +3644,7 @@ mod tests {
         use crosspaste_app::app_lock::AppLock;
         use crosspaste_app::bootstrap::Bootstrap;
         use crosspaste_app::config::AppConfig;
-        use crosspaste_crypto::SecureKeyPair;
+        use crosspaste_crypto::{SecureKeyPair, TlsIdentity};
 
         struct ToastCollector(Mutex<Vec<crate::notifications::UiNotification>>);
         impl NotificationListener for ToastCollector {
@@ -3658,6 +3662,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             app_instance_id: "ui-core-drop-test".into(),
             secure_key_pair: SecureKeyPair::generate(),
+            tls_identity: TlsIdentity::generate(),
             config: AppConfig {
                 port: 0,
                 enable_discovery: false,
@@ -3739,6 +3744,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             app_instance_id: "ui-core-mcp-test".into(),
             secure_key_pair: SecureKeyPair::generate(),
+            tls_identity: TlsIdentity::generate(),
             config: AppConfig {
                 port: 0,
                 enable_discovery: false,
@@ -3835,6 +3841,7 @@ mod tests {
                 data_dir,
                 app_instance_id: "ui-core-test".into(),
                 secure_key_pair: SecureKeyPair::generate(),
+                tls_identity: TlsIdentity::generate(),
                 config: AppConfig {
                     port: 0,
                     enable_discovery: false,
