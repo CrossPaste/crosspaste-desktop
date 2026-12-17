@@ -37,6 +37,12 @@ use crate::secure::SecureStore;
 /// grace period plus timeout).
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Local TCP socket address that accepted a connection, attached to request extensions by
+/// [`PasteServer`] so `/sync/syncInfo` can identify which local interface a hostname-dialed
+/// request arrived on (Kotlin `#5386`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalAddr(pub SocketAddr);
+
 /// Handle attached to request extensions by [`PasteServer`] so a route handler can wait until
 /// the HTTP transport has actually written and flushed its response bytes (or closed/dropped)
 /// before running post-response side effects (such as `trust_peer_from_pairing`, Kotlin `#5385`).
@@ -209,6 +215,7 @@ impl<S> Drop for TrackedIo<S> {
 #[derive(Clone, Debug)]
 struct TrackedConnInfo {
     remote: SocketAddr,
+    local: Option<SocketAddr>,
     flush_handle: ResponseFlushHandle,
 }
 
@@ -222,12 +229,14 @@ impl Listener for TrackedListener {
         loop {
             match self.0.accept().await {
                 Ok((stream, remote)) => {
+                    let local = stream.local_addr().ok();
                     let flush_handle = ResponseFlushHandle::new();
                     let io = TrackedIo::new(stream, flush_handle.clone());
                     return (
                         io,
                         TrackedConnInfo {
                             remote,
+                            local,
                             flush_handle,
                         },
                     );
@@ -241,8 +250,10 @@ impl Listener for TrackedListener {
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
+        let local = self.0.local_addr()?;
         Ok(TrackedConnInfo {
-            remote: self.0.local_addr()?,
+            remote: local,
+            local: Some(local),
             flush_handle: ResponseFlushHandle::new(),
         })
     }
@@ -253,7 +264,6 @@ impl Connected<IncomingStream<'_, TrackedListener>> for TrackedConnInfo {
         stream.remote_addr().clone()
     }
 }
-
 /// Every route the paste server serves, behind the body encryption (Kotlin's
 /// `ServerEncryptPlugin` and `ServerDecryptPlugin`, installed for every route).
 pub fn server_module(
@@ -293,6 +303,9 @@ async fn attach_connection_info(mut request: Request, next: Next) -> Response {
         .cloned()
     {
         request.extensions_mut().insert(ConnectInfo(info.remote));
+        if let Some(local) = info.local {
+            request.extensions_mut().insert(LocalAddr(local));
+        }
         request.extensions_mut().insert(info.flush_handle);
     }
     next.run(request).await

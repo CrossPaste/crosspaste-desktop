@@ -129,8 +129,17 @@ public static class DevicesInputValidation
     public static string FormatIpInput(string? raw) =>
         string.IsNullOrEmpty(raw) ? string.Empty : CrosspasteFfiMethods.FormatIpInput(raw);
 
+    public static string SanitizeHostInput(string? raw) =>
+        string.IsNullOrEmpty(raw) ? string.Empty : CrosspasteFfiMethods.SanitizeHostInput(raw);
+
     public static bool IsValidIpv4(string? raw) =>
         !string.IsNullOrWhiteSpace(raw) && CrosspasteFfiMethods.IsValidIpv4(raw);
+
+    public static bool IsValidHostname(string? raw) =>
+        !string.IsNullOrWhiteSpace(raw) && CrosspasteFfiMethods.IsValidHostname(raw);
+
+    public static bool IsValidHost(string? raw) =>
+        !string.IsNullOrWhiteSpace(raw) && CrosspasteFfiMethods.IsValidHost(raw);
 
     /// <summary>
     /// Filters non-digit characters and limits length to 5 digits without rewriting out-of-range

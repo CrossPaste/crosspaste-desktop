@@ -573,6 +573,18 @@ impl SyncManager {
             .cloned()
     }
 
+    /// Returns the most recent observed routable IPv4 socket address from an outbound heartbeat
+    /// matching `(host, port)`, if any.
+    pub fn observed_outbound_ip(
+        &self,
+        app_instance_id: &str,
+        host: &str,
+        port: u16,
+    ) -> Option<String> {
+        self.sync_resolver
+            .observed_outbound_ip(app_instance_id, host, port)
+    }
+
     /// The peer said it is going offline (e.g. via HTTP `/sync/notifyExit`). Captures any
     /// currently active WS session ID at arrival time so a queued notice cannot poison a newer
     /// reconnect session.
@@ -1730,6 +1742,56 @@ mod tests {
                 .collect();
             assert_eq!(published_ids, vec!["remote-peer".to_owned()]);
             manager.stop();
+        }
+
+        #[tokio::test]
+        async fn inbound_trust_sync_info_does_not_overwrite_outbound_observed_ip_and_lookup_is_endpoint_scoped()
+         {
+            let desktop = Device::new("desktop");
+            let manager = desktop.sync_manager();
+
+            // Record an outbound VPN observation for ("vpn-peer.ts.net", 13129).
+            manager.sync_resolver.record_observed_outbound_ip(
+                "peer-1",
+                &crate::net::HostAndPort::new("vpn-peer.ts.net", 13129),
+                Some("100.64.0.20"),
+            );
+            assert_eq!(
+                manager.observed_outbound_ip("peer-1", "VPN-PEER.TS.NET", 13129),
+                Some("100.64.0.20".into())
+            );
+            assert_eq!(
+                manager.observed_outbound_ip("peer-1", "lan-peer.local", 13129),
+                None
+            );
+            assert_eq!(
+                manager.observed_outbound_ip("peer-1", "vpn-peer.ts.net", 13130),
+                None
+            );
+
+            // An inbound heartbeat over LAN keeps the LAN IP as a return-address candidate
+            // without replacing the outbound VPN observation.
+            let mut inbound = sync_info("peer-1", vec![host_at("vpn-peer.ts.net", 32)]);
+            inbound.endpoint_info.port = 13129;
+            manager.trust_sync_info(&inbound, Some("lan-host.local"), Some("192.168.1.50"));
+
+            let stored = desktop
+                .dao
+                .get_sync_runtime_info("peer-1")
+                .unwrap()
+                .unwrap();
+            assert!(
+                stored
+                    .host_info_list
+                    .iter()
+                    .any(|h| h.host_address == "192.168.1.50"),
+                "inbound LAN IP must still be recorded as a return-address candidate"
+            );
+            assert_eq!(
+                manager.observed_outbound_ip("peer-1", "vpn-peer.ts.net", 13129),
+                Some("100.64.0.20".into()),
+                "inbound LAN heartbeat must not overwrite outbound VPN observation"
+            );
         }
     }
 }

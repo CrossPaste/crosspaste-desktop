@@ -118,10 +118,11 @@ pub use devices::{
     PAIRING_QR_WIDTH_RATIO, PairedDeviceViewModel, PairingRole, PairingSessionState,
     PairingSessionViewModel, PairingV3Recovery, PairingV3UiError, PairingV3UiResult,
     StickyDeviceGroups, TokenAutoConfirmGate, acceptor_pairing_sessions, filter_nearby_devices,
-    format_ip_input, is_pairing_session_self_dismissing, is_valid_add_device_input, is_valid_ipv4,
-    is_valid_port, latest_active_initiator_session, latest_initiator_session, pairing_pin_progress,
-    pairing_qr_display_size, pairing_qr_seconds_remaining, pairing_seconds_until, parse_blacklist,
-    parse_valid_port, sanitize_pin_input, sanitize_port_input, self_dismissing_session_ids,
+    format_ip_input, is_pairing_session_self_dismissing, is_valid_add_device_input, is_valid_host,
+    is_valid_hostname, is_valid_ipv4, is_valid_port, latest_active_initiator_session,
+    latest_initiator_session, normalize_host, pairing_pin_progress, pairing_qr_display_size,
+    pairing_qr_seconds_remaining, pairing_seconds_until, parse_blacklist, parse_valid_port,
+    sanitize_host_input, sanitize_pin_input, sanitize_port_input, self_dismissing_session_ids,
     visible_token_card_sessions,
 };
 pub use editor::{PasteEditOutcome, PasteEditSession};

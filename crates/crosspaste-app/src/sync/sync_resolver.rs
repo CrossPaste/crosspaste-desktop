@@ -17,7 +17,6 @@ use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, SyncRuntimeInfo, sync_state};
 
 use crate::device::{is_same_app_instance_id, is_self_runtime_info};
-use crate::net::HostAndPort;
 use crate::net::client_api::ClientApiError;
 use crate::net::client_api::sync::SyncClientApi;
 use crate::net::mdns::MdnsDiscovery;
@@ -26,6 +25,7 @@ use crate::net::sync_api::VersionRelation;
 use crate::net::sync_info_factory::SyncInfoFactory;
 use crate::net::telnet_helper::{FAST_TIMEOUT, SLOW_TIMEOUT, TelnetHelper, TelnetResult};
 use crate::net::ws::{WsClientConnector, WsSessionManager};
+use crate::net::{HostAndPort, normalize_routable_ipv4};
 use crate::pairing::protocol_service::PairingProtocolV3Service;
 use crate::secure::SecureStore;
 use crate::striped_mutex::StripedMutex;
@@ -93,6 +93,13 @@ struct HeartbeatAdvertiseKey {
     local_addresses: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObservedOutboundIp {
+    host_lower: String,
+    port: u16,
+    ip: String,
+}
+
 pub struct SyncResolver {
     network_interface_service: Arc<NetworkInterfaceService>,
     secure_store: Arc<SecureStore>,
@@ -115,6 +122,10 @@ pub struct SyncResolver {
     /// server had not bound a listening port yet (`port == 0`), flushed once `port > 0` even on
     /// healthy WebSocket paths (Kotlin `#5353`).
     pending_heartbeat_advertise: Mutex<HashSet<String>>,
+    /// Most recent observed routable IPv4 socket address for each peer's outbound heartbeat,
+    /// scoped to the dialed `(host, port)` so inbound heartbeats over another interface or a
+    /// changed outbound endpoint can never contaminate clipboard relay subnet filtering.
+    observed_remote_ips: Mutex<HashMap<String, ObservedOutboundIp>>,
     discovery_attempts: Mutex<HashMap<(String, HostAndPort), tokio::time::Instant>>,
     /// Tracks the local WS session ID that already announced `NOTIFY_EXIT` (`MarkExit`), so an
     /// immediate `CONNECTED -> DISCONNECTED` resolve cannot resurrect a departing peer over its
@@ -303,6 +314,7 @@ impl SyncResolver {
             discovery_in_flight: Mutex::default(),
             last_heartbeat_advertised: Mutex::default(),
             pending_heartbeat_advertise: Mutex::default(),
+            observed_remote_ips: Mutex::default(),
             discovery_attempts: Mutex::default(),
             exited_ws_sessions,
             ws_fallback_grace: WS_FALLBACK_GRACE,
@@ -1008,6 +1020,7 @@ impl SyncResolver {
         let mut ordered = info.host_info_list.clone();
         ordered.sort_by_key(|host_info| {
             std::cmp::Reverse((
+                host_info.is_hostname(),
                 host_info.last_seen,
                 Some(&host_info.host_address) == info.connect_host_address.as_ref(),
             ))
@@ -1206,7 +1219,7 @@ impl SyncResolver {
 
         let result = self
             .sync_client_api
-            .heartbeat(advertise_sync_info.as_ref(), target_app_instance_id, &to)
+            .heartbeat_with_remote_addr(advertise_sync_info.as_ref(), target_app_instance_id, &to)
             .await;
 
         {
@@ -1232,7 +1245,9 @@ impl SyncResolver {
         }
 
         match result {
-            Ok(Some(version_relation)) => {
+            Ok((Some(version_relation), remote_addr)) => {
+                let remote_ip = remote_addr.map(|addr| addr.ip().to_string());
+                self.record_observed_outbound_ip(target_app_instance_id, &to, remote_ip.as_deref());
                 callback.update_version_relation(version_relation);
                 if version_relation == VersionRelation::EqualTo {
                     sync_state::CONNECTED
@@ -1240,11 +1255,13 @@ impl SyncResolver {
                     sync_state::INCOMPATIBLE
                 }
             }
-            Ok(None) => {
+            Ok((None, _)) => {
+                self.clear_observed_outbound_ip(target_app_instance_id);
                 tracing::info!("heartbeat success but versionRelation is null {to}");
                 sync_state::DISCONNECTED
             }
             Err(ClientApiError::Failure(fail)) => {
+                self.clear_observed_outbound_ip(target_app_instance_id);
                 if fail.error_code == StandardErrorCode::DECRYPT_FAIL.code() {
                     tracing::info!("heartbeat decrypt fail, state to unmatched {to}");
                     sync_state::UNMATCHED
@@ -1255,14 +1272,17 @@ impl SyncResolver {
                 }
             }
             Err(ClientApiError::EncryptFail) => {
+                self.clear_observed_outbound_ip(target_app_instance_id);
                 tracing::info!("heartbeat encrypt fail {to}");
                 sync_state::UNMATCHED
             }
             Err(ClientApiError::DecryptFail) => {
+                self.clear_observed_outbound_ip(target_app_instance_id);
                 tracing::info!("heartbeat decrypt fail {to}");
                 sync_state::UNMATCHED
             }
             Err(_) => {
+                self.clear_observed_outbound_ip(target_app_instance_id);
                 tracing::info!("heartbeat connect fail, state to disconnected {to}");
                 sync_state::DISCONNECTED
             }
@@ -1339,13 +1359,16 @@ impl SyncResolver {
             return;
         };
         let to = HostAndPort::new(host, port);
-        if self
+        if let Ok((relation, remote_addr)) = self
             .sync_client_api
-            .heartbeat(Some(&advertise_sync_info), target_app_instance_id, &to)
+            .heartbeat_with_remote_addr(Some(&advertise_sync_info), target_app_instance_id, &to)
             .await
-            .is_ok()
         {
             self.mark_peer_authenticated(target_app_instance_id);
+            if relation.is_some() {
+                let remote_ip = remote_addr.map(|addr| addr.ip().to_string());
+                self.record_observed_outbound_ip(target_app_instance_id, &to, remote_ip.as_deref());
+            }
             self.last_heartbeat_advertised
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1377,8 +1400,55 @@ impl SyncResolver {
             .remove(app_instance_id);
     }
 
+    pub(crate) fn record_observed_outbound_ip(
+        &self,
+        app_instance_id: &str,
+        to: &HostAndPort,
+        remote_ip: Option<&str>,
+    ) {
+        let mut observed = self
+            .observed_remote_ips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ip) = normalize_routable_ipv4(remote_ip) {
+            observed.insert(
+                app_instance_id.to_owned(),
+                ObservedOutboundIp {
+                    host_lower: to.host.trim().to_ascii_lowercase(),
+                    port: to.port,
+                    ip,
+                },
+            );
+        } else {
+            observed.remove(app_instance_id);
+        }
+    }
+
+    pub(crate) fn clear_observed_outbound_ip(&self, app_instance_id: &str) {
+        self.observed_remote_ips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(app_instance_id);
+    }
+
+    pub fn observed_outbound_ip(
+        &self,
+        app_instance_id: &str,
+        host: &str,
+        port: u16,
+    ) -> Option<String> {
+        let expected_host = host.trim().to_ascii_lowercase();
+        self.observed_remote_ips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(app_instance_id)
+            .filter(|entry| entry.host_lower == expected_host && entry.port == port)
+            .map(|entry| entry.ip.clone())
+    }
+
     fn forget_advertised(&self, app_instance_id: &str) {
         self.forget_last_advertised(app_instance_id);
+        self.clear_observed_outbound_ip(app_instance_id);
         self.pending_heartbeat_advertise
             .lock()
             .unwrap_or_else(|e| e.into_inner())

@@ -497,13 +497,21 @@ impl NetworkInterfaceService {
 
     /// Kotlin `advertiseHostInfo`: the address(es) to give a peer that reached us at
     /// `dialed_host`. Normally the selection narrowed to that address; an interface outside
-    /// the selection still answers, since the peer just proved it can route there. Nothing
-    /// when discovery is off.
-    pub fn advertise_host_info(&self, dialed_host: &str) -> Vec<HostInfo> {
-        let dialed = |infos: Vec<NetworkInterfaceInfo>| -> Vec<HostInfo> {
+    /// the selection still answers, since the peer just proved it can route there.
+    ///
+    /// When the peer dialed a hostname (e.g. `myhost.local`), its HTTP `Host` header will not
+    /// match any interface IP string; prefer `local_address` if it resolves to a routable
+    /// interface address, otherwise fall back to the active discovery selection so discovery-on
+    /// peers still answer while discovery-off peers still return empty (Kotlin `#5386`).
+    pub fn advertise_host_info(
+        &self,
+        dialed_host: &str,
+        local_address: Option<&str>,
+    ) -> Vec<HostInfo> {
+        let matching = |infos: Vec<NetworkInterfaceInfo>, address: &str| -> Vec<HostInfo> {
             infos
                 .iter()
-                .filter(|info| info.host_address == dialed_host)
+                .filter(|info| info.host_address == address)
                 .map(NetworkInterfaceInfo::to_host_info)
                 .collect()
         };
@@ -511,12 +519,30 @@ impl NetworkInterfaceService {
         if selected.is_empty() {
             return Vec::new();
         }
-        let host_info = dialed(selected);
-        if host_info.is_empty() {
-            dialed(self.get_all_network_interface_info())
-        } else {
-            host_info
+        if crate::net::is_valid_ip(dialed_host) {
+            let canonical_ip = crate::net::normalize_host(dialed_host);
+            let host_info = matching(selected, &canonical_ip);
+            if host_info.is_empty() {
+                return matching(self.get_all_network_interface_info(), &canonical_ip);
+            }
+            return host_info;
         }
+        if crate::net::is_valid_hostname(dialed_host) {
+            if let Some(local_ip) = crate::net::normalize_routable_ipv4(local_address) {
+                let mut matched = matching(selected.clone(), &local_ip);
+                if matched.is_empty() {
+                    matched = matching(self.get_all_network_interface_info(), &local_ip);
+                }
+                if !matched.is_empty() {
+                    return matched;
+                }
+            }
+            return selected
+                .iter()
+                .map(NetworkInterfaceInfo::to_host_info)
+                .collect();
+        }
+        Vec::new()
     }
 }
 
@@ -1230,17 +1256,40 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            addresses(selected.advertise_host_info("192.168.1.5")),
+            addresses(selected.advertise_host_info("192.168.1.5", None)),
             ["192.168.1.5"]
         );
         assert_eq!(
-            addresses(selected.advertise_host_info("192.168.2.1")),
+            addresses(selected.advertise_host_info("192.168.001.005", None)),
+            ["192.168.1.5"]
+        );
+        assert_eq!(
+            addresses(selected.advertise_host_info("192.168.2.1", None)),
             ["192.168.2.1"]
         );
-        assert!(selected.advertise_host_info("10.9.9.9").is_empty());
+        assert!(selected.advertise_host_info("10.9.9.9", None).is_empty());
+        // Hostname dialed: prefers matching local socket IP, otherwise falls back to active selection.
+        assert_eq!(
+            addresses(selected.advertise_host_info("myhost.local", Some("192.168.2.1"))),
+            ["192.168.2.1"]
+        );
+        assert_eq!(
+            addresses(selected.advertise_host_info("myhost.local", Some("127.0.0.1"))),
+            ["192.168.1.5"]
+        );
+        assert_eq!(
+            addresses(selected.advertise_host_info("myhost.local", None)),
+            ["192.168.1.5"]
+        );
+        assert!(selected.advertise_host_info("not a host", None).is_empty());
+        assert!(
+            service(false, r#"["en0"]"#, all.clone())
+                .advertise_host_info("192.168.1.5", None)
+                .is_empty()
+        );
         assert!(
             service(false, r#"["en0"]"#, all)
-                .advertise_host_info("192.168.1.5")
+                .advertise_host_info("myhost.local", Some("192.168.1.5"))
                 .is_empty()
         );
     }
@@ -1270,7 +1319,7 @@ mod tests {
         .with_config_manager(cm.clone());
 
         assert!(svc.get_current_use_network_interfaces().is_empty());
-        assert!(svc.advertise_host_info("192.168.1.10").is_empty());
+        assert!(svc.advertise_host_info("192.168.1.10", None).is_empty());
 
         cm.update_fields(&[("enableDiscovery", ConfigValue::Bool(true))])
             .unwrap();
@@ -1281,7 +1330,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["en0"]
         );
-        assert_eq!(svc.advertise_host_info("192.168.1.10").len(), 1);
+        assert_eq!(svc.advertise_host_info("192.168.1.10", None).len(), 1);
 
         cm.update_fields(&[(
             "useNetworkInterfaces",
@@ -1299,7 +1348,7 @@ mod tests {
         cm.update_fields(&[("enableDiscovery", ConfigValue::Bool(false))])
             .unwrap();
         assert!(svc.get_current_use_network_interfaces().is_empty());
-        assert!(svc.advertise_host_info("192.168.1.20").is_empty());
+        assert!(svc.advertise_host_info("192.168.1.20", None).is_empty());
     }
 
     #[test]

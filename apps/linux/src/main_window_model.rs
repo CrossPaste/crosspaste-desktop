@@ -1343,6 +1343,10 @@ impl DevicesInputValidation {
         crosspaste_ui_core::format_ip_input(raw)
     }
 
+    pub fn sanitize_host_input(raw: &str) -> String {
+        crosspaste_ui_core::sanitize_host_input(raw)
+    }
+
     pub fn format_port_input(raw: &str) -> String {
         crosspaste_ui_core::sanitize_port_input(raw)
     }

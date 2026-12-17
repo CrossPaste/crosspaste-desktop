@@ -1738,12 +1738,12 @@ private struct AddDeviceSheet: View {
     let onDismiss: () -> Void
     @Environment(\.crossPasteTheme) private var theme
 
-    @State private var ip = ""
+    @State private var host = ""
     @State private var port = "13129"
     @State private var isLoading = false
 
     private var isInputValid: Bool {
-        Self.isValidIpv4(ip) && Self.validPort(port) != nil
+        Self.isValidHost(host) && Self.validPort(port) != nil
     }
 
     var body: some View {
@@ -1763,17 +1763,17 @@ private struct AddDeviceSheet: View {
 
             VStack(alignment: .leading, spacing: CrossPasteUISize.medium) {
                 CrossPasteDialogTextField(
-                    label: "IP",
-                    placeholder: "192.168.0.10",
-                    text: $ip,
+                    label: localeStore.t("ip_or_host"),
+                    placeholder: "192.168.0.10 / myhost.local",
+                    text: $host,
                     isMonospaced: true,
                     isDisabled: isLoading,
                     onSubmit: submitAddDevice
                 )
-                .onChange(of: ip) { _, next in
-                    let filtered = Self.formatIpInput(next)
-                    if filtered != next {
-                        ip = filtered
+                .onChange(of: host) { _, next in
+                    let sanitized = Self.sanitizeHostInput(next)
+                    if sanitized != next {
+                        host = sanitized
                     }
                 }
 
@@ -1811,9 +1811,10 @@ private struct AddDeviceSheet: View {
 
     private func submitAddDevice() {
         guard isInputValid, let portNum = Self.validPort(port), !isLoading else { return }
+        let dialedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         isLoading = true
         Task {
-            let outcome = await devicesStore.addDeviceManually(ip: ip, port: portNum)
+            let outcome = await devicesStore.addDeviceManually(ip: dialedHost, port: portNum)
             isLoading = false
             if outcome == .added {
                 onDismiss()
@@ -1821,12 +1822,12 @@ private struct AddDeviceSheet: View {
         }
     }
 
-    private static func formatIpInput(_ raw: String) -> String {
-        CrossPasteFFI.formatIpInput(raw: raw)
+    private static func sanitizeHostInput(_ raw: String) -> String {
+        CrossPasteFFI.sanitizeHostInput(raw: raw)
     }
 
-    private static func isValidIpv4(_ raw: String) -> Bool {
-        CrossPasteFFI.isValidIpv4(raw: raw)
+    private static func isValidHost(_ raw: String) -> Bool {
+        CrossPasteFFI.isValidHost(raw: raw)
     }
 
     private static func validPort(_ raw: String) -> UInt16? {

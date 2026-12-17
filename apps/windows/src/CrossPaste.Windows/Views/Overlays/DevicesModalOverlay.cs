@@ -521,7 +521,7 @@ internal sealed partial class DevicesModalOverlay : Grid
 
         void UpdateButtons()
         {
-            var valid = DevicesInputValidation.IsValidIpv4(ipValue)
+            var valid = DevicesInputValidation.IsValidHost(ipValue)
                 && DevicesInputValidation.ParseValidPort(portValue) is not null;
             if (cancelHandle is not null)
             {
@@ -545,18 +545,19 @@ internal sealed partial class DevicesModalOverlay : Grid
         async void Submit()
         {
             if (isLoading
-                || !DevicesInputValidation.IsValidIpv4(ipValue)
+                || !DevicesInputValidation.IsValidHost(ipValue)
                 || DevicesInputValidation.ParseValidPort(portValue) is not ushort portNum)
             {
                 return;
             }
 
+            var dialedHost = ipValue.Trim();
             isLoading = true;
             _busyAddDeviceDialog = ownerDialog;
             UpdateButtons();
             try
             {
-                var outcome = await _devicesStore.AddDeviceManuallyAsync(ipValue.Trim(), portNum);
+                var outcome = await _devicesStore.AddDeviceManuallyAsync(dialedHost, portNum);
                 if (_detached)
                 {
                     return;
@@ -616,8 +617,8 @@ internal sealed partial class DevicesModalOverlay : Grid
         ipHandle = DialogComponents.CreateDialogTextField(
             palette: _palette,
             fontUri: _fontUri,
-            label: "IP",
-            placeholder: "192.168.0.10",
+            label: _localeStore.T("ip_or_host"),
+            placeholder: "192.168.0.10 / myhost.local",
             initialText: ipValue,
             isMonospaced: true,
             onTextChanged: raw =>
@@ -627,7 +628,7 @@ internal sealed partial class DevicesModalOverlay : Grid
                     return;
                 }
 
-                var formatted = DevicesInputValidation.FormatIpInput(raw);
+                var formatted = DevicesInputValidation.SanitizeHostInput(raw);
                 if (!string.Equals(formatted, raw, StringComparison.Ordinal))
                 {
                     suppressIp = true;

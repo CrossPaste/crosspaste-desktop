@@ -2316,7 +2316,12 @@ pub fn build_add_device_modal(
     stack.append(&desc);
 
     let fields = gtk4::Box::new(gtk4::Orientation::Vertical, 16);
-    let (ip_box, ip_entry) = dialog_labeled_entry("IP", "192.168.0.10", "", true);
+    let (ip_box, ip_entry) = dialog_labeled_entry(
+        &ctrl.translate("ip_or_host"),
+        "192.168.0.10 / myhost.local",
+        "",
+        true,
+    );
     let (port_box, port_entry) = dialog_labeled_entry(
         &ctrl.translate("port"),
         DevicesInputValidation::DEFAULT_PORT,
@@ -2358,7 +2363,7 @@ pub fn build_add_device_modal(
                 return;
             }
             let raw = e.text();
-            let formatted = DevicesInputValidation::format_ip_input(raw.as_str());
+            let formatted = DevicesInputValidation::sanitize_host_input(raw.as_str());
             if formatted != raw.as_str() {
                 suppressing.set(true);
                 e.set_text(&formatted);

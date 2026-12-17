@@ -5332,6 +5332,11 @@ pub fn format_ip_input(raw: String) -> String {
 }
 
 #[uniffi::export]
+pub fn sanitize_host_input(raw: String) -> String {
+    ui::sanitize_host_input(&raw)
+}
+
+#[uniffi::export]
 pub fn sanitize_port_input(raw: String) -> String {
     ui::sanitize_port_input(&raw)
 }
@@ -5349,6 +5354,21 @@ pub fn parse_valid_port(raw: String) -> Option<u16> {
 #[uniffi::export]
 pub fn is_valid_ipv4(raw: String) -> bool {
     ui::is_valid_ipv4(&raw)
+}
+
+#[uniffi::export]
+pub fn is_valid_hostname(raw: String) -> bool {
+    ui::is_valid_hostname(&raw)
+}
+
+#[uniffi::export]
+pub fn is_valid_host(raw: String) -> bool {
+    ui::is_valid_host(&raw)
+}
+
+#[uniffi::export]
+pub fn normalize_host(raw: String) -> String {
+    ui::normalize_host(&raw)
 }
 
 #[uniffi::export]
@@ -6589,6 +6609,10 @@ mod tests {
         assert_eq!(pairing_qr_display_size(400.0), 260.0);
         assert_eq!(pairing_qr_seconds_remaining(0, 10_000), 30);
         assert_eq!(format_ip_input("192.168.0.10abc".into()), "192.168.0.10");
+        assert_eq!(sanitize_host_input("myhost.local\n".into()), "myhost.local");
+        assert!(is_valid_host("myhost.local".into()));
+        assert!(is_valid_hostname("myhost.local".into()));
+        assert_eq!(normalize_host("192.168.001.010".into()), "192.168.1.10");
         assert_eq!(sanitize_port_input("13a1299".into()), "13129");
         assert_eq!(sanitize_pin_input("12-34 5678".into()), "123456");
         assert_eq!(parse_valid_port("13129".into()), Some(13129));

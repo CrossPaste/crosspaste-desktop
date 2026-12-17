@@ -593,9 +593,18 @@ async fn trust(
 }
 
 /// This device's `SyncInfo`, with the address the caller dialed.
-async fn sync_info(State(routing): Routing, headers: HeaderMap) -> Response {
+async fn sync_info(
+    State(routing): Routing,
+    extensions: Extensions,
+    headers: HeaderMap,
+) -> Response {
     let host = request_host(&headers).unwrap_or_default();
-    let host_info_list = routing.network_interface_service.advertise_host_info(&host);
+    let local_address = extensions
+        .get::<crate::net::server::LocalAddr>()
+        .map(|addr| addr.0.ip().to_string());
+    let host_info_list = routing
+        .network_interface_service
+        .advertise_host_info(&host, local_address.as_deref());
     if host_info_list.is_empty() {
         tracing::debug!("syncInfo request from {host} matched no local network interfaces");
     }

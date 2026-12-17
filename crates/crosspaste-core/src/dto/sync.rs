@@ -68,12 +68,21 @@ impl HostInfo {
         same_prefix(&own, &other, prefix_length as usize)
     }
 
+    /// Whether `host_address` is a DNS/mDNS hostname rather than an IPv4/IPv6 literal.
+    /// Peers only ever advertise interface IP literals, so hostname entries come from explicit
+    /// manual device entry and are preserved ahead of IP-history LRU eviction (Kotlin `#5386`).
+    pub fn is_hostname(&self) -> bool {
+        self.host_address.chars().any(char::is_alphabetic) && !self.host_address.contains(':')
+    }
+
     /// Merges freshly advertised `incoming` addresses into `existing`, newest first.
     ///
     /// Incoming entries are de-duplicated by address and stamped `now`; they replace
     /// existing entries with the same address. The result is ordered by `last_seen`
     /// descending, de-duplicated by address and capped at `max`. Eviction is purely
     /// capacity-based, so a still-advertised address is never aged out by a clock.
+    /// Manually-entered hostnames are retained ahead of IP-history eviction so DHCP/mDNS
+    /// IP churn cannot drop the stable name the user configured.
     pub fn merge_recent(
         existing: &[HostInfo],
         incoming: &[HostInfo],
@@ -95,9 +104,13 @@ impl HostInfo {
             .cloned();
         let mut merged: Vec<HostInfo> = fresh.iter().cloned().chain(retained).collect();
         merged.sort_by_key(|h| std::cmp::Reverse(h.last_seen));
-        let mut merged = distinct_by_address(merged);
-        merged.truncate(max);
-        merged
+        let merged = distinct_by_address(merged);
+        let (mut hostnames, mut ips): (Vec<HostInfo>, Vec<HostInfo>) =
+            merged.into_iter().partition(HostInfo::is_hostname);
+        hostnames.truncate(max);
+        ips.truncate(max.saturating_sub(hostnames.len()));
+        hostnames.extend(ips);
+        hostnames
     }
 }
 
@@ -346,5 +359,22 @@ mod tests {
     fn stale_but_present_address_is_never_time_pruned() {
         let merged = merge(&[host("10.0.0.1", 1)], &[], i64::MAX);
         assert_eq!(addresses(&merged), vec!["10.0.0.1"]);
+    }
+
+    #[test]
+    fn hostnames_are_retained_ahead_of_ip_lru_eviction() {
+        let mut existing = vec![HostInfo {
+            network_prefix_length: 32,
+            host_address: "myhost.local".into(),
+            last_seen: 1,
+        }];
+        existing.extend((1..=8).map(|i| host(&format!("10.0.0.{i}"), i + 10)));
+        let merged = merge(&existing, &[host("10.0.0.99", 0)], 1000);
+        assert_eq!(merged.len(), HostInfo::MAX_RECENT);
+        assert_eq!(merged[0].host_address, "myhost.local");
+        assert!(merged[0].is_hostname());
+        assert!(!host("192.168.1.1", 0).is_hostname());
+        assert!(!host("fe80::1", 0).is_hostname());
+        assert!(addresses(&merged).contains(&"10.0.0.99"));
     }
 }

@@ -1,6 +1,7 @@
 //! Port of Kotlin `SyncClientApi`: `syncInfo`, `heartbeat`, `showPairingCode`, and the exit
 //! and removal notices. The v1/v2 trust calls come with the v2 fallback.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crosspaste_core::dto::sync::{
@@ -27,8 +28,24 @@ impl SyncClientApi {
 
     /// The peer's app and endpoint description.
     pub async fn sync_info(&self, to: &HostAndPort) -> ClientApiResult<SyncInfo> {
+        self.sync_info_with_remote_addr(to)
+            .await
+            .map(|(info, _)| info)
+    }
+
+    /// Fetches `/sync/syncInfo` along with the remote socket address that answered the request.
+    pub async fn sync_info_with_remote_addr(
+        &self,
+        to: &HostAndPort,
+    ) -> ClientApiResult<(SyncInfo, Option<SocketAddr>)> {
         let url = to.url("sync/syncInfo");
-        request_json(self.paste_client.get(None, &url, DEFAULT_TIMEOUT).await)
+        let response = check_response(self.paste_client.get(None, &url, DEFAULT_TIMEOUT).await)?;
+        let remote_addr = response.remote_addr;
+        let info = serde_json::from_slice(&response.body).map_err(|e| {
+            tracing::error!("request error: {}: {e}", response.url);
+            ClientApiError::UnknownError
+        })?;
+        Ok((info, remote_addr))
     }
 
     /// Checks that the peer still trusts this device. With `sync_info`, the heartbeat also
@@ -41,6 +58,18 @@ impl SyncClientApi {
         target_app_instance_id: &str,
         to: &HostAndPort,
     ) -> ClientApiResult<Option<VersionRelation>> {
+        self.heartbeat_with_remote_addr(sync_info, target_app_instance_id, to)
+            .await
+            .map(|(relation, _)| relation)
+    }
+
+    /// Same as [`Self::heartbeat`], also returning the remote socket address that answered.
+    pub async fn heartbeat_with_remote_addr(
+        &self,
+        sync_info: Option<&SyncInfo>,
+        target_app_instance_id: &str,
+        to: &HostAndPort,
+    ) -> ClientApiResult<(Option<VersionRelation>, Option<SocketAddr>)> {
         let sent = match sync_info {
             Some(sync_info) => {
                 let target = Target {
@@ -64,6 +93,7 @@ impl SyncClientApi {
             }
         };
         let response = check_response(sent)?;
+        let remote_addr = response.remote_addr;
         let version_relation = parse_version_relation(&response.body);
         if version_relation.is_none() {
             tracing::warn!(
@@ -71,7 +101,7 @@ impl SyncClientApi {
                 String::from_utf8_lossy(&response.body)
             );
         }
-        Ok(version_relation)
+        Ok((version_relation, remote_addr))
     }
 
     /// Verify a fresh proof from an HTTP endpoint using the current pairing key.

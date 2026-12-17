@@ -13,6 +13,7 @@
 //! Bodies are read whole before they are returned, as Kotlin's decrypt plugin and every Kotlin
 //! caller do; the largest is a 16 MiB file chunk.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -63,6 +64,7 @@ pub struct PasteResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Vec<u8>,
+    pub remote_addr: Option<SocketAddr>,
 }
 
 pub struct PasteClient {
@@ -247,6 +249,7 @@ impl PasteClient {
         let url = response.url().to_string();
         let status = response.status();
         let headers = response.headers().clone();
+        let remote_addr = response.remote_addr();
         let response_secure = status.is_success()
             && (processor.is_some()
                 || headers.get(HEADER_SECURE).map(HeaderValue::as_bytes) == Some(b"1"));
@@ -271,6 +274,7 @@ impl PasteClient {
             status,
             headers,
             body,
+            remote_addr,
         })
     }
 
