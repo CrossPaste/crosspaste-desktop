@@ -151,6 +151,10 @@ pub struct AppConfig {
     /// Height in logical units (dp/pt) of the bottom horizontal search window (Kotlin default 332).
     #[serde(default = "default_search_window_height")]
     pub search_window_height: i32,
+    /// Whether the clipboard search window plays a slide-in animation when opening
+    /// (Kotlin `DesktopAppConfig.enableSearchWindowAnimation`, default `true`, `#5384`).
+    #[serde(default = "default_true")]
+    pub enable_search_window_animation: bool,
     /// Windows only: allow the bottom-docked search window to cover the taskbar instead of
     /// docking inside the monitor work area. Defaults to `false` so the taskbar never obscures
     /// the search window.
@@ -298,6 +302,7 @@ impl Default for AppConfig {
             source_exclusions: default_empty_json_list(),
             source_exclusion_patterns: default_empty_json_list(),
             search_window_height: default_search_window_height(),
+            enable_search_window_animation: true,
             search_window_cover_taskbar: false,
             ocr_language: String::new(),
             use_manual_proxy: false,
@@ -958,6 +963,7 @@ mod tests {
             .unwrap();
 
         let initial = store.load().unwrap();
+        assert!(initial.enable_search_window_animation);
         let manager = ConfigManager::new(store.clone(), initial);
         let rx = manager.subscribe();
 
@@ -966,6 +972,7 @@ mod tests {
                 ("isFollowSystemTheme", ConfigValue::Bool(false)),
                 ("isDarkTheme", ConfigValue::Bool(true)),
                 ("searchWindowHeight", ConfigValue::Int(380)),
+                ("enableSearchWindowAnimation", ConfigValue::Bool(false)),
                 ("pastePanelButtonSize", ConfigValue::String("small".into())),
             ])
             .unwrap();
@@ -973,6 +980,7 @@ mod tests {
         assert!(!updated.is_follow_system_theme);
         assert!(updated.is_dark_theme);
         assert_eq!(updated.search_window_height, 380);
+        assert!(!updated.enable_search_window_animation);
         assert_eq!(updated.paste_panel_button_size, "small");
         assert_eq!(rx.borrow().0, 2);
         assert_eq!(rx.borrow().1, updated);
@@ -982,6 +990,7 @@ mod tests {
         assert_eq!(raw["isFollowSystemTheme"], false);
         assert_eq!(raw["isDarkTheme"], true);
         assert_eq!(raw["searchWindowHeight"], 380);
+        assert_eq!(raw["enableSearchWindowAnimation"], false);
         assert_eq!(raw["pastePanelButtonSize"], "small");
     }
 

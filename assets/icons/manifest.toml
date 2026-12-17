@@ -19,6 +19,13 @@ style = "rounded"
 fill = false
 mode = "monochrome"
 
+[icons.animation]
+source = "material"
+name = "animation"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
 [icons.approval]
 source = "material"
 name = "approval"

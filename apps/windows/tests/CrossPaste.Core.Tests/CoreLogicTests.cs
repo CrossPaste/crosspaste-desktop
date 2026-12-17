@@ -476,6 +476,7 @@ internal sealed class FakeHost : ICrossPasteHost
             AutoDownloadUpdate = patch.AutoDownloadUpdate ?? current.AutoDownloadUpdate,
             EnableDebugMode = patch.EnableDebugMode ?? current.EnableDebugMode,
             SearchWindowHeight = patch.SearchWindowHeight ?? current.SearchWindowHeight,
+            EnableSearchWindowAnimation = patch.EnableSearchWindowAnimation ?? current.EnableSearchWindowAnimation,
             SearchWindowCoverTaskbar = patch.SearchWindowCoverTaskbar ?? current.SearchWindowCoverTaskbar,
             ShowDockIcon = patch.ShowDockIcon ?? current.ShowDockIcon,
             ShowPastePanelButton = patch.ShowPastePanelButton ?? current.ShowPastePanelButton,

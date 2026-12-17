@@ -7,6 +7,7 @@
 pub enum CrossPasteIcon {
     Accessibility,
     Add,
+    Animation,
     AppLogo,
     Approval,
     Archive,
@@ -142,6 +143,7 @@ impl CrossPasteIcon {
     pub const ALL: &'static [CrossPasteIcon] = &[
         Self::Accessibility,
         Self::Add,
+        Self::Animation,
         Self::AppLogo,
         Self::Approval,
         Self::Archive,
@@ -276,6 +278,7 @@ impl CrossPasteIcon {
         match self {
             Self::Accessibility => "accessibility",
             Self::Add => "add",
+            Self::Animation => "animation",
             Self::AppLogo => "app_logo",
             Self::Approval => "approval",
             Self::Archive => "archive",
@@ -411,6 +414,7 @@ impl CrossPasteIcon {
         match self {
             Self::Accessibility => "cp-accessibility-symbolic",
             Self::Add => "cp-add-symbolic",
+            Self::Animation => "cp-animation-symbolic",
             Self::AppLogo => "cp-app-logo",
             Self::Approval => "cp-approval-symbolic",
             Self::Archive => "cp-archive-symbolic",
@@ -546,6 +550,7 @@ impl CrossPasteIcon {
         match self {
             Self::Accessibility => true,
             Self::Add => true,
+            Self::Animation => true,
             Self::AppLogo => false,
             Self::Approval => true,
             Self::Archive => true,
@@ -684,6 +689,9 @@ impl CrossPasteIcon {
             ),
             Self::Add => {
                 include_bytes!("../data/icons/hicolor/scalable/actions/cp-add-symbolic.svg")
+            }
+            Self::Animation => {
+                include_bytes!("../data/icons/hicolor/scalable/actions/cp-animation-symbolic.svg")
             }
             Self::AppLogo => {
                 include_bytes!("../data/icons/hicolor/scalable/actions/cp-app-logo.svg")

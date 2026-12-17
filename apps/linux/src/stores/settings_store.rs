@@ -386,6 +386,7 @@ mod tests {
             auto_download_update: false,
             enable_debug_mode: false,
             search_window_height: height,
+            enable_search_window_animation: true,
             search_window_cover_taskbar: false,
             show_dock_icon: true,
             show_paste_panel_button: true,

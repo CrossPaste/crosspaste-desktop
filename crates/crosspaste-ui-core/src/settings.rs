@@ -12,7 +12,9 @@ use tokio::sync::watch;
 use crate::changelog::should_show_changelog_badge;
 use crate::error::UiError;
 use crate::i18n::I18nCatalog;
-use crate::model::{MAX_SEARCH_WINDOW_HEIGHT, MIN_SEARCH_WINDOW_HEIGHT};
+use crate::model::{
+    DEFAULT_SEARCH_WINDOW_HEIGHT, MAX_SEARCH_WINDOW_HEIGHT, MIN_SEARCH_WINDOW_HEIGHT,
+};
 use crate::updates::{is_valid_proxy_port, normalize_proxy_type};
 
 /// UI theme selection mapped to Kotlin `isFollowSystemTheme` + `isDarkTheme`.
@@ -67,6 +69,51 @@ impl PastePanelButtonSize {
     }
 }
 
+/// Startup appearance preferences pre-read from disk before [`AppHost`] finishes booting, so
+/// native shells that present the Search Window prior to host startup honor persisted window
+/// height and animation preferences on the very first open without modifying `appConfig.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchWindowStartupPrefs {
+    pub search_window_height: u32,
+    pub enable_search_window_animation: bool,
+}
+
+impl Default for SearchWindowStartupPrefs {
+    fn default() -> Self {
+        Self {
+            search_window_height: DEFAULT_SEARCH_WINDOW_HEIGHT,
+            enable_search_window_animation: true,
+        }
+    }
+}
+
+/// Reads persisted search-window startup preferences from the default user config directory
+/// without modifying disk. Falls back to [`SearchWindowStartupPrefs::default`] if unavailable.
+pub fn load_search_window_startup_prefs() -> SearchWindowStartupPrefs {
+    let Ok(user_dir) = crosspaste_app::paths::user_dir() else {
+        return SearchWindowStartupPrefs::default();
+    };
+    load_search_window_startup_prefs_from_dir(&user_dir)
+}
+
+/// Reads persisted search-window startup preferences from `user_dir/appConfig.json` without
+/// modifying disk.
+pub fn load_search_window_startup_prefs_from_dir(
+    user_dir: &std::path::Path,
+) -> SearchWindowStartupPrefs {
+    let persist = crosspaste_app::persist::OneFilePersist::new(
+        user_dir.join(crosspaste_app::config::CONFIG_FILE_NAME),
+    );
+    let config = crosspaste_app::config::load_app_config_readonly(&persist);
+    SearchWindowStartupPrefs {
+        search_window_height: config.search_window_height.clamp(
+            MIN_SEARCH_WINDOW_HEIGHT as i32,
+            MAX_SEARCH_WINDOW_HEIGHT as i32,
+        ) as u32,
+        enable_search_window_animation: config.enable_search_window_animation,
+    }
+}
+
 /// Self-contained, revisioned snapshot of user settings for native desktop shells.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsSnapshot {
@@ -79,6 +126,7 @@ pub struct SettingsSnapshot {
     pub auto_download_update: bool,
     pub enable_debug_mode: bool,
     pub search_window_height: u32,
+    pub enable_search_window_animation: bool,
     pub search_window_cover_taskbar: bool,
     pub show_dock_icon: bool,
     pub show_paste_panel_button: bool,
@@ -145,6 +193,7 @@ pub struct SettingsPatch {
     pub auto_download_update: Option<bool>,
     pub enable_debug_mode: Option<bool>,
     pub search_window_height: Option<u32>,
+    pub enable_search_window_animation: Option<bool>,
     pub search_window_cover_taskbar: Option<bool>,
     pub show_dock_icon: Option<bool>,
     pub show_paste_panel_button: Option<bool>,
@@ -306,6 +355,9 @@ impl SettingsService {
         if let Some(height) = patch.search_window_height {
             let clamped = height.clamp(MIN_SEARCH_WINDOW_HEIGHT, MAX_SEARCH_WINDOW_HEIGHT);
             updates.push(("searchWindowHeight", ConfigValue::Int(i64::from(clamped))));
+        }
+        if let Some(enabled) = patch.enable_search_window_animation {
+            updates.push(("enableSearchWindowAnimation", ConfigValue::Bool(enabled)));
         }
         if let Some(cover_taskbar) = patch.search_window_cover_taskbar {
             updates.push(("searchWindowCoverTaskbar", ConfigValue::Bool(cover_taskbar)));
@@ -721,6 +773,7 @@ fn snapshot_from_config(
         auto_download_update: cfg.auto_download_update,
         enable_debug_mode: cfg.enable_debug_mode,
         search_window_height,
+        enable_search_window_animation: cfg.enable_search_window_animation,
         search_window_cover_taskbar: cfg.search_window_cover_taskbar,
         show_dock_icon: cfg.show_dock_icon,
         show_paste_panel_button: cfg.show_paste_panel_button,
@@ -829,6 +882,7 @@ mod tests {
             .update(SettingsPatch {
                 theme_mode: Some(ThemeMode::Dark),
                 search_window_height: Some(999),
+                enable_search_window_animation: Some(false),
                 search_window_cover_taskbar: Some(true),
                 show_dock_icon: Some(false),
                 paste_panel_button_size: Some(PastePanelButtonSize::Small),
@@ -838,6 +892,7 @@ mod tests {
 
         assert_eq!(updated.theme_mode, ThemeMode::Dark);
         assert_eq!(updated.search_window_height, MAX_SEARCH_WINDOW_HEIGHT);
+        assert!(!updated.enable_search_window_animation);
         assert!(updated.search_window_cover_taskbar);
         assert!(!updated.show_dock_icon);
         assert_eq!(updated.paste_panel_button_size, PastePanelButtonSize::Small);
@@ -1058,5 +1113,43 @@ mod tests {
             .unwrap();
         assert!(updated.unresolved_legacy_network_interfaces.is_empty());
         assert_eq!(updated.use_network_interfaces, vec!["以太网 2"]);
+    }
+
+    #[test]
+    fn load_search_window_startup_prefs_reads_persisted_values_readonly() {
+        let dir = tempfile::tempdir().unwrap();
+        // Missing config file yields defaults without creating a file.
+        let defaults = load_search_window_startup_prefs_from_dir(dir.path());
+        assert_eq!(defaults, SearchWindowStartupPrefs::default());
+        assert!(
+            !dir.path()
+                .join(crosspaste_app::config::CONFIG_FILE_NAME)
+                .exists()
+        );
+
+        // Persisted false animation & custom height are honored and clamped.
+        std::fs::write(
+            dir.path().join(crosspaste_app::config::CONFIG_FILE_NAME),
+            br#"{"enableSearchWindowAnimation":false,"searchWindowHeight":390}"#,
+        )
+        .unwrap();
+        let loaded = load_search_window_startup_prefs_from_dir(dir.path());
+        assert_eq!(
+            loaded,
+            SearchWindowStartupPrefs {
+                search_window_height: 390,
+                enable_search_window_animation: false,
+            }
+        );
+
+        // Out-of-range height is clamped to [MIN, MAX].
+        std::fs::write(
+            dir.path().join(crosspaste_app::config::CONFIG_FILE_NAME),
+            br#"{"enableSearchWindowAnimation":true,"searchWindowHeight":999}"#,
+        )
+        .unwrap();
+        let clamped = load_search_window_startup_prefs_from_dir(dir.path());
+        assert_eq!(clamped.search_window_height, MAX_SEARCH_WINDOW_HEIGHT);
+        assert!(clamped.enable_search_window_animation);
     }
 }

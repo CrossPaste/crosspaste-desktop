@@ -223,8 +223,9 @@ pub use search_navigation::{
     TagDragReorderState, TagDragSlot, compute_tag_drag_move, resolve_search_window_key,
 };
 pub use settings::{
-    PastePanelButtonSize, SettingsListener, SettingsPatch, SettingsService, SettingsSnapshot,
-    SettingsSubscriptionHandle, ThemeMode,
+    PastePanelButtonSize, SearchWindowStartupPrefs, SettingsListener, SettingsPatch,
+    SettingsService, SettingsSnapshot, SettingsSubscriptionHandle, ThemeMode,
+    load_search_window_startup_prefs, load_search_window_startup_prefs_from_dir,
 };
 pub use shortcuts::{
     ShortcutAction, ShortcutBindingViewModel, ShortcutKeyViewModel, ShortcutPasteKind,

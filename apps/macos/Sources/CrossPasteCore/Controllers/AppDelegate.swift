@@ -230,6 +230,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         }
         self.settingsStore.onSettingsChanged = { [weak self] next in
             self?.panelController.updateConfiguredHeight(CGFloat(next.searchWindowHeight))
+            self?.panelController.updateSearchWindowAnimation(next.enableSearchWindowAnimation)
             self?.store.updateUIFontURI(next.font)
             self?.panelController.updateUIFontFamily(CrossPasteFontResolver.familyName(fromURI: next.font))
             self?.store.updateThemeMode(next.themeMode)

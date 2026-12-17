@@ -72,6 +72,7 @@ public sealed class SettingsStore : IDisposable
         AutoDownloadUpdate: true,
         EnableDebugMode: false,
         SearchWindowHeight: (uint)SearchWindowMetrics.DefaultHeight,
+        EnableSearchWindowAnimation: true,
         SearchWindowCoverTaskbar: false,
         ShowDockIcon: true,
         ShowPastePanelButton: false,
@@ -657,6 +658,7 @@ public sealed class SettingsStore : IDisposable
             AutoDownloadUpdate = patch.AutoDownloadUpdate ?? _snapshot.AutoDownloadUpdate,
             EnableDebugMode = patch.EnableDebugMode ?? _snapshot.EnableDebugMode,
             SearchWindowHeight = patch.SearchWindowHeight ?? _snapshot.SearchWindowHeight,
+            EnableSearchWindowAnimation = patch.EnableSearchWindowAnimation ?? _snapshot.EnableSearchWindowAnimation,
             SearchWindowCoverTaskbar = patch.SearchWindowCoverTaskbar ?? _snapshot.SearchWindowCoverTaskbar,
             ShowDockIcon = patch.ShowDockIcon ?? _snapshot.ShowDockIcon,
             ShowPastePanelButton = patch.ShowPastePanelButton ?? _snapshot.ShowPastePanelButton,
@@ -738,6 +740,7 @@ public sealed class SettingsStore : IDisposable
             && a.AutoDownloadUpdate == b.AutoDownloadUpdate
             && a.EnableDebugMode == b.EnableDebugMode
             && a.SearchWindowHeight == b.SearchWindowHeight
+            && a.EnableSearchWindowAnimation == b.EnableSearchWindowAnimation
             && a.SearchWindowCoverTaskbar == b.SearchWindowCoverTaskbar
             && a.ShowDockIcon == b.ShowDockIcon
             && a.ShowPastePanelButton == b.ShowPastePanelButton

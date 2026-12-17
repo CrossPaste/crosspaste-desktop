@@ -81,6 +81,7 @@ public sealed class HistoryStore : IDisposable
     private string? _lastError;
 
     private double _searchWindowHeight = SearchWindowMetrics.DefaultHeight;
+    private bool _enableSearchWindowAnimation = true;
     private bool _searchWindowCoverTaskbar;
     private ThemeMode _themeMode = ThemeMode.System;
 
@@ -220,6 +221,7 @@ public sealed class HistoryStore : IDisposable
     public bool IsAttached => _subscription is not null;
 
     public double SearchWindowHeight => _searchWindowHeight;
+    public bool EnableSearchWindowAnimation => _enableSearchWindowAnimation;
     public bool SearchWindowCoverTaskbar => _searchWindowCoverTaskbar;
     public ThemeMode ThemeMode => _themeMode;
 
@@ -1494,10 +1496,12 @@ public sealed class HistoryStore : IDisposable
     {
         var nextHeight = SearchWindowMetrics.ClampHeight(settings.SearchWindowHeight);
         var changed = Math.Abs(nextHeight - _searchWindowHeight) > 0.01
+            || _enableSearchWindowAnimation != settings.EnableSearchWindowAnimation
             || _searchWindowCoverTaskbar != settings.SearchWindowCoverTaskbar
             || _themeMode != settings.ThemeMode;
 
         _searchWindowHeight = nextHeight;
+        _enableSearchWindowAnimation = settings.EnableSearchWindowAnimation;
         _searchWindowCoverTaskbar = settings.SearchWindowCoverTaskbar;
         _themeMode = settings.ThemeMode;
 

@@ -880,6 +880,18 @@ struct AppearanceSettingsView: View {
                     .padding(.horizontal, CrossPasteUISize.medium)
                     .padding(.vertical, 12)
                     .frame(minHeight: CrossPasteUISize.settingRowMinHeight)
+
+                    SettingRowDivider()
+
+                    SettingSwitchRow(
+                        title: localeStore.t("search_window_animation"),
+                        subtitle: localeStore.t("search_window_animation_description"),
+                        icon: .animation,
+                        iconColor: theme.iconColors.violet,
+                        isOn: settingsStore.snapshot.enableSearchWindowAnimation
+                    ) { enabled in
+                        settingsStore.update(SettingsPatch(enableSearchWindowAnimation: enabled))
+                    }
                 }
 
                 SettingSectionHeader(

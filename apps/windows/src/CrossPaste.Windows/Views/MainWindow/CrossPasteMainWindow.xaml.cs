@@ -1078,6 +1078,7 @@ public sealed partial class CrossPasteMainWindow : Window
             && string.Equals(previous.Font, next.Font, StringComparison.Ordinal)
             && previous.ShowPastePanelButton == next.ShowPastePanelButton
             && previous.PastePanelButtonSize == next.PastePanelButtonSize
+            && previous.EnableSearchWindowAnimation == next.EnableSearchWindowAnimation
             && previous.SearchWindowCoverTaskbar == next.SearchWindowCoverTaskbar
             && previous.ShowTutorial == next.ShowTutorial
             && previous.SearchWindowHeight != next.SearchWindowHeight)

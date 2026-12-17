@@ -64,6 +64,7 @@ public final class SettingsStore: ObservableObject {
             autoDownloadUpdate: true,
             enableDebugMode: false,
             searchWindowHeight: UInt32(SearchWindowMetrics.defaultHeight),
+            enableSearchWindowAnimation: true,
             searchWindowCoverTaskbar: false,
             showDockIcon: true,
             showPastePanelButton: false,
@@ -536,6 +537,7 @@ public final class SettingsStore: ObservableObject {
             let clamped = min(max(Int(v), Int(SearchWindowMetrics.minHeight)), Int(SearchWindowMetrics.maxHeight))
             next.searchWindowHeight = UInt32(clamped)
         }
+        if let v = patch.enableSearchWindowAnimation { next.enableSearchWindowAnimation = v }
         if let v = patch.searchWindowCoverTaskbar { next.searchWindowCoverTaskbar = v }
         if let v = patch.showDockIcon { next.showDockIcon = v }
         if let v = patch.showPastePanelButton { next.showPastePanelButton = v }

@@ -421,6 +421,16 @@ internal static class SettingsPagesBuilder
             CreateRowDivider(ctx),
             CreateSwitchRow(
                 ctx,
+                title: ctx.LocaleStore.T("search_window_animation"),
+                subtitle: ctx.LocaleStore.T("search_window_animation_description"),
+                icon: CrossPasteIcon.Animation,
+                iconColor: ctx.Palette.IconColors.Violet,
+                isSmall: false,
+                isOn: s.EnableSearchWindowAnimation,
+                onChange: enabled => ctx.SettingsStore.Update(new SettingsPatch(EnableSearchWindowAnimation: enabled))),
+            CreateRowDivider(ctx),
+            CreateSwitchRow(
+                ctx,
                 title: ctx.LocaleStore.T("search_window_cover_taskbar"),
                 subtitle: ctx.LocaleStore.T("search_window_cover_taskbar_desc"),
                 icon: CrossPasteIcon.DesktopWindows,

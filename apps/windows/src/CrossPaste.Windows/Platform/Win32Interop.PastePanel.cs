@@ -473,6 +473,46 @@ internal static unsafe partial class Win32Interop
         }
     }
 
+    /// <summary>
+    /// Clips the window surface (including its DWM system backdrop) to a bottom-anchored
+    /// physical-pixel rectangle <c>[0, topPx, widthPx, heightPx)</c>, revealing the backdrop
+    /// synchronously with the Search Window slide-in transform.
+    /// </summary>
+    public static bool ApplyBottomRevealRegion(nint hWnd, int widthPx, int heightPx, int topPx)
+    {
+        if (hWnd == 0 || widthPx <= 0 || heightPx <= 0)
+        {
+            return false;
+        }
+
+        var clampedTop = Math.Clamp(topPx, 0, heightPx);
+        var hrgn = CreateRectRgn(0, clampedTop, widthPx, heightPx);
+        if (hrgn == 0)
+        {
+            return false;
+        }
+
+        // If SetWindowRgn succeeds, Windows takes ownership of hrgn; otherwise we must free it.
+        if (SetWindowRgn(hWnd, hrgn, true) == 0)
+        {
+            _ = DeleteObject(hrgn);
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Clears any custom clip region on <paramref name="hWnd"/> so the full window bounds render.
+    /// </summary>
+    public static void ClearWindowRegion(nint hWnd)
+    {
+        if (hWnd != 0)
+        {
+            _ = SetWindowRgn(hWnd, 0, true);
+        }
+    }
+
     public static bool InstallNoActivateSubclass(nint hWnd)
     {
         if (hWnd == 0)

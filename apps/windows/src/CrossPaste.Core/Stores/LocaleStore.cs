@@ -368,6 +368,8 @@ public sealed class LocaleStore : IDisposable
         "undo" => "Undo",
         "redo" => "Redo",
         "select_all" => "Select all",
+        "search_window_animation" => "Window animation",
+        "search_window_animation_description" => "Slide the search window into view when opening",
         "search_window_cover_taskbar" => "Cover taskbar",
         "search_window_cover_taskbar_desc" => "Extend the search window to the screen edge over the taskbar. Turn off to avoid overlapping the taskbar.",
         "local_devices" => "Local devices",

@@ -333,14 +333,30 @@ pub fn build_appearance_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::
     slider_row.append(&scale);
     slider_row.append(&val_lbl);
 
-    let sw_rows = vec![setting_list_item(
-        Some((CrossPasteIcon::Height, palette.icon_colors.blue)),
-        &ctrl.translate("search_window_height"),
-        None,
-        Some(slider_row.upcast()),
-        false,
-        None,
-    )];
+    let c_anim = ctrl.clone();
+    let sw_rows = vec![
+        setting_list_item(
+            Some((CrossPasteIcon::Height, palette.icon_colors.blue)),
+            &ctrl.translate("search_window_height"),
+            None,
+            Some(slider_row.upcast()),
+            false,
+            None,
+        ),
+        setting_switch_item(
+            Some((CrossPasteIcon::Animation, palette.icon_colors.violet)),
+            &ctrl.translate("search_window_animation"),
+            Some(&ctrl.translate("search_window_animation_description")),
+            settings.enable_search_window_animation,
+            true,
+            Box::new(move |checked| {
+                c_anim.update_settings_patch(SettingsPatch {
+                    enable_search_window_animation: Some(checked),
+                    ..Default::default()
+                });
+            }),
+        ),
+    ];
     root.append(&setting_section_card(sw_rows, DIVIDER_INSET_NORMAL));
 
     // Section 3: Paste Panel

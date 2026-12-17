@@ -243,4 +243,64 @@ final class MacOSUxParityTests: XCTestCase {
         )
         XCTAssertTrue(MainWindowDropExtractor.isEmpty(emptyPayload))
     }
+
+    func testSlideInStartFrameGuardsVerticallyStackedDisplays() {
+        let lowerDisplay = NSRect(x: 0, y: 0, width: 1920, height: 1080)
+        let upperDisplay = NSRect(x: 0, y: 1080, width: 1920, height: 1080)
+        let rightDisplay = NSRect(x: 1920, y: 0, width: 1920, height: 1080)
+
+        let upperTarget = NSRect(x: 0, y: 1080, width: 1920, height: 332)
+        // Upper display above lower display must snap directly to targetFrame instead of flashing
+        // inside the lower display.
+        XCTAssertEqual(
+            FloatingPanelController.slideInStartFrame(
+                for: upperTarget,
+                enableAnimation: true,
+                reduceMotion: false,
+                otherScreenFrames: [lowerDisplay]
+            ),
+            upperTarget
+        )
+
+        // Lower display with upper display above still slides up from below its own bottom edge.
+        let lowerTarget = NSRect(x: 0, y: 0, width: 1920, height: 332)
+        XCTAssertEqual(
+            FloatingPanelController.slideInStartFrame(
+                for: lowerTarget,
+                enableAnimation: true,
+                reduceMotion: false,
+                otherScreenFrames: [upperDisplay]
+            ),
+            NSRect(x: 0, y: -332, width: 1920, height: 332)
+        )
+
+        // Side-by-side display sharing only x = 1920 edge does not block slide-in.
+        XCTAssertEqual(
+            FloatingPanelController.slideInStartFrame(
+                for: lowerTarget,
+                enableAnimation: true,
+                reduceMotion: false,
+                otherScreenFrames: [rightDisplay]
+            ),
+            NSRect(x: 0, y: -332, width: 1920, height: 332)
+        )
+
+        // Animation disabled or Reduce Motion enabled always snaps to targetFrame.
+        XCTAssertEqual(
+            FloatingPanelController.slideInStartFrame(
+                for: lowerTarget,
+                enableAnimation: false,
+                reduceMotion: false
+            ),
+            lowerTarget
+        )
+        XCTAssertEqual(
+            FloatingPanelController.slideInStartFrame(
+                for: lowerTarget,
+                enableAnimation: true,
+                reduceMotion: true
+            ),
+            lowerTarget
+        )
+    }
 }
