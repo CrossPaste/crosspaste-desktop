@@ -1,8 +1,8 @@
 name: Publish Windows Microsoft Store
 
 # Manual-only workflow (mirrors Kotlin msstore-publish.yml and adheres to CLAUDE.md).
-# Currently scoped to single-architecture x64 Store submissions; multi-architecture
-# x64 + ARM64 MSIX Bundle support is tracked in issue #151.
+# Submits the combined multi-architecture (x64 + ARM64) .msixbundle built by
+# windows-release.yml in a single Microsoft Store submission.
 on:
   workflow_dispatch:
     inputs:
@@ -10,7 +10,7 @@ on:
         description: "Full release version (e.g. 3.0.0.1) published under OSS prefix"
         required: true
       dry_run:
-        description: "Validate manifest and release notes without mutating the Store submission"
+        description: "Validate bundle manifest and release notes without mutating the Store submission"
         required: false
         type: boolean
         default: true
@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   msstore:
-    name: Publish to Microsoft Store (x64)
+    name: Publish to Microsoft Store (x64 + ARM64)
     environment: msstore-publish
     runs-on: windows-latest
     timeout-minutes: 45

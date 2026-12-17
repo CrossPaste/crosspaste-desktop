@@ -31,8 +31,9 @@ Run the three manual platform packaging workflows for the same `version` (matchi
      - Production: leave empty (defaults to `https://oss.crosspaste.com/<ver>.<rev>`)
    - `emit_legacy_rss: true` (emits `appcast-aarch64.rss` and `appcast-amd64.rss` for upgrading existing Conveyor macOS installs)
 2. **Windows** (`.github/workflows/windows-release.yml`):
+   - `build_arm64: true` (default) builds both x64 and ARM64 packages and packs the multi-arch `crosspaste-<ver>-store.msixbundle`
    - `download_base_url`: match the target channel prefix above
-   - Optional Microsoft Store submission via `.github/workflows/windows-msstore-publish.yml`
+   - Optional Microsoft Store submission (multi-arch `x64 + ARM64` `.msixbundle`) via `.github/workflows/windows-msstore-publish.yml`
 3. **Linux** (`.github/workflows/linux-release.yml`):
    - Preview: set `rpm_repo_url: https://oss.crosspaste.com/site-native/rpm/` and `apt_repo_url: https://oss.crosspaste.com/site-native/debian`
    - Production: leave defaults (`https://oss.crosspaste.com/site/rpm/` and `https://oss.crosspaste.com/site/debian`)

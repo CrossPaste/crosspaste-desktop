@@ -102,6 +102,7 @@ def _make_windows_bundle(
     zip_name: str | None = None,
     zip_entries: dict[str, bytes] | None = None,
     include_arm64_zip: bool = False,
+    include_msixbundle: bool = False,
     include_portable_appcast: bool = True,
     include_sparkle_key: bool = True,
 ) -> Path:
@@ -117,6 +118,15 @@ def _make_windows_bundle(
         effective_zip_name: _write_sha256(root / effective_zip_name, zip_data),
         msix_name: _write_sha256(root / msix_name, msix_data),
     }
+    if include_msixbundle:
+        arm64_msix_name = f"crosspaste-{version}-store.arm64.msix"
+        bundle_name = f"crosspaste-{version}-store.msixbundle"
+        hashes[arm64_msix_name] = _write_sha256(
+            root / arm64_msix_name, b"PK\x03\x04windows-store-msix-arm64"
+        )
+        hashes[bundle_name] = _write_sha256(
+            root / bundle_name, b"PK\x03\x04windows-store-msixbundle"
+        )
     arm64_zip_name = f"crosspaste-{version}-{revision}-windows-arm64.zip"
     arm64_zip_data: bytes | None = None
     if include_arm64_zip:
@@ -794,8 +804,60 @@ class TestReleaseWorkflowSafetyPolicies(unittest.TestCase):
         self.assertIn("dist-windows/metadata.properties", win_text)
         self.assertIn("dist-windows/desktop.json", win_text)
         self.assertIn('EXPECTED_AMD64_ZIP="crosspaste-${VER}-${REV}-windows-amd64.zip"', win_text)
+        self.assertIn('EXPECTED_STORE_BUNDLE="crosspaste-${VER}-store.msixbundle"', win_text)
         self.assertIn("dist-windows/appcast-windows-portable.xml", win_text)
         self.assertIn('^(0|[1-9][0-9]*)$', win_text)
+
+    def test_stage_includes_windows_store_msixbundle_and_checksum(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cp-stage-bundle-") as tmp:
+            tmp_dir = Path(tmp)
+            win_dir = _make_windows_bundle(
+                tmp_dir / "windows",
+                version="3.0.0",
+                revision=1,
+                base_url="https://oss.crosspaste.com/native-releases/3.0.0.1",
+                include_arm64_zip=True,
+                include_msixbundle=True,
+            )
+            out_dir = tmp_dir / "staged"
+            rc = ar.main(
+                [
+                    "stage",
+                    "--version",
+                    "3.0.0",
+                    "--revision",
+                    "1",
+                    "--channel",
+                    "native-preview",
+                    "--windows-dir",
+                    str(win_dir),
+                    "--output-dir",
+                    str(out_dir),
+                    "--clean",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue((out_dir / "release" / "crosspaste-3.0.0-store.msixbundle").is_file())
+            self.assertTrue((out_dir / "release" / "crosspaste-3.0.0-store.arm64.msix").is_file())
+            checksum_text = (out_dir / "release" / "checksum.txt").read_text(encoding="utf-8")
+            self.assertIn("  crosspaste-3.0.0-store.msixbundle\n", checksum_text)
+            self.assertIn("  crosspaste-3.0.0-store.arm64.msix\n", checksum_text)
+            rc = ar.main(
+                [
+                    "verify-staging",
+                    "--staging-dir",
+                    str(out_dir / "site-staging"),
+                    "--release-dir",
+                    str(out_dir / "release"),
+                    "--version",
+                    "3.0.0",
+                    "--revision",
+                    "1",
+                    "--channel",
+                    "native-preview",
+                ]
+            )
+            self.assertEqual(rc, 0)
 
 
 if __name__ == "__main__":

@@ -22,10 +22,10 @@ on:
           - SelfContained
           - NativeAot
       build_arm64:
-        description: "Also cross-build Windows ARM64 desktop artifacts (Portable ZIP + Installer; Store MSIX stays x64-only per #151)"
+        description: "Also cross-build Windows ARM64 artifacts (Portable ZIP, Installer, Store MSIX) and pack a multi-arch x64+ARM64 .msixbundle"
         required: false
         type: boolean
-        default: false
+        default: true
       download_base_url:
         description: "Public HTTPS base URL for appcast enclosures (e.g. https://oss.crosspaste.com/3.0.0.1)"
         required: false
@@ -43,6 +43,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       revision: ${{ steps.meta.outputs.revision }}
       full_version: ${{ steps.meta.outputs.full_version }}
+      build_arm64: ${{ steps.meta.outputs.build_arm64 }}
       matrix: ${{ steps.meta.outputs.matrix }}
     steps:
       - uses: actions/checkout@v7
@@ -74,7 +75,7 @@ jobs:
           fi
 
           X64_ENTRY='{"platform":"x64","arch":"x64","zip_arch":"amd64","rust_target":"x86_64-pc-windows-msvc","formats":"PortableZip,Installer,Msix","build_msix":true,"run_native_e2e":true}'
-          ARM64_ENTRY='{"platform":"ARM64","arch":"arm64","zip_arch":"arm64","rust_target":"aarch64-pc-windows-msvc","formats":"PortableZip,Installer","build_msix":false,"run_native_e2e":false}'
+          ARM64_ENTRY='{"platform":"ARM64","arch":"arm64","zip_arch":"arm64","rust_target":"aarch64-pc-windows-msvc","formats":"PortableZip,Installer,Msix","build_msix":true,"run_native_e2e":false}'
           if [[ "$INPUT_BUILD_ARM64" == "true" ]]; then
             MATRIX="{\"include\":[${X64_ENTRY},${ARM64_ENTRY}]}"
           else
@@ -85,6 +86,7 @@ jobs:
             echo "version=${WORKSPACE_VER}"
             echo "revision=${REV}"
             echo "full_version=${WORKSPACE_VER}.${REV}"
+            echo "build_arm64=${INPUT_BUILD_ARM64}"
             echo "matrix=${MATRIX}"
           } >> "$GITHUB_OUTPUT"
 
@@ -263,8 +265,54 @@ jobs:
             apps/windows/dist/crosspaste-*-store.${{ matrix.arch }}.msix
           if-no-files-found: error
 
-  appcast-and-checksums:
+  bundle-msix:
     needs: [prepare, build-windows]
+    if: ${{ needs.prepare.outputs.build_arm64 == 'true' }}
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download per-arch Windows release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: windows-dist-*
+          path: dist-incoming
+          merge-multiple: true
+
+      - name: Bundle x64 and ARM64 Store MSIX into .msixbundle
+        env:
+          META_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ver = $env:META_VERSION
+          $x64Msix = "dist-incoming\crosspaste-$ver-store.x64.msix"
+          $arm64Msix = "dist-incoming\crosspaste-$ver-store.arm64.msix"
+          $bundlePath = "apps\windows\dist\crosspaste-$ver-store.msixbundle"
+          .\apps\windows\scripts\package-msix-bundle.ps1 `
+            -MsixPaths @($x64Msix, $arm64Msix) `
+            -Version $ver `
+            -OutputPath $bundlePath `
+            -StoreRevision 0
+          .\apps\windows\scripts\verify-package.ps1 `
+            -Version $ver `
+            -MsixBundlePath $bundlePath
+
+      - name: Upload multi-arch Store MSIX bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-dist-msixbundle
+          path: apps/windows/dist/crosspaste-*-store.msixbundle
+          if-no-files-found: error
+
+  appcast-and-checksums:
+    needs: [prepare, build-windows, bundle-msix]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.build-windows.result == 'success' &&
+      (needs.bundle-msix.result == 'success' || needs.bundle-msix.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -287,6 +335,7 @@ jobs:
           META_VERSION: ${{ needs.prepare.outputs.version }}
           META_REVISION: ${{ needs.prepare.outputs.revision }}
           META_FULL_VERSION: ${{ needs.prepare.outputs.full_version }}
+          META_BUILD_ARM64: ${{ needs.prepare.outputs.build_arm64 }}
           INPUT_DOWNLOAD_BASE_URL: ${{ inputs.download_base_url }}
         run: |
           set -euo pipefail
@@ -307,7 +356,7 @@ jobs:
               echo "Expected at least one Windows setup installer in dist-windows/" >&2
               exit 1
             fi
-            for f in dist-windows/*.zip dist-windows/*.msix; do
+            for f in dist-windows/*.zip dist-windows/*.msix dist-windows/*.msixbundle; do
               EXTRA_ARGS+=(--checksum-extra "$f")
             done
             VERIFY_ARGS=()
@@ -367,6 +416,20 @@ jobs:
           if ! awk -v target="${EXPECTED_AMD64_ZIP}" '$0 ~ /^[0-9a-fA-F]{64}  / && substr($0, 67) == target { found = 1 } END { exit(found ? 0 : 1) }' dist-windows/checksum.txt; then
             echo "checksum.txt is missing exact SHA-256 entry for ${EXPECTED_AMD64_ZIP}" >&2
             exit 1
+          fi
+
+          # When ARM64 is enabled, ensure the combined x64+ARM64 Microsoft Store .msixbundle exists
+          # and appears in checksum.txt for windows-msstore-publish.yml.
+          if [[ "${META_BUILD_ARM64}" == "true" ]]; then
+            EXPECTED_STORE_BUNDLE="crosspaste-${VER}-store.msixbundle"
+            if [[ ! -f "dist-windows/${EXPECTED_STORE_BUNDLE}" ]]; then
+              echo "Missing required multi-arch Microsoft Store bundle: dist-windows/${EXPECTED_STORE_BUNDLE}" >&2
+              exit 1
+            fi
+            if ! awk -v target="${EXPECTED_STORE_BUNDLE}" '$0 ~ /^[0-9a-fA-F]{64}  / && substr($0, 67) == target { found = 1 } END { exit(found ? 0 : 1) }' dist-windows/checksum.txt; then
+              echo "checksum.txt is missing exact SHA-256 entry for ${EXPECTED_STORE_BUNDLE}" >&2
+              exit 1
+            fi
           fi
 
           # Always emit authoritative version/revision metadata (even when Sparkle signing is skipped)

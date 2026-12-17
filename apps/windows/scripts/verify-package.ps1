@@ -1,7 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$PublishDir,
+    [string]$PublishDir = "",
 
     [ValidateSet("x64", "ARM64")]
     [string]$Platform = "x64",
@@ -15,6 +14,10 @@ param(
     [string]$InstallerPath = "",
 
     [string]$MsixPath = "",
+
+    [string]$MsixBundlePath = "",
+
+    [string[]]$ExpectedBundleArchitectures = @("x64", "arm64"),
 
     [string]$AppcastPath = "",
 
@@ -167,35 +170,113 @@ function Invoke-RuntimeSmoke {
     }
 }
 
-$ResolvedPublishDir = (Resolve-Path -LiteralPath $PublishDir).Path
-Write-Host "==> Verifying published directory: $ResolvedPublishDir ($Platform)"
+function Assert-MsixArchive {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ArchivePath,
 
-$ExePath = Join-Path $ResolvedPublishDir "CrossPaste.exe"
-$DllPath = Join-Path $ResolvedPublishDir "crosspaste_ffi.dll"
-$CliPath = Join-Path $ResolvedPublishDir "bin\crosspaste-cli.exe"
-$LicensePath = Join-Path $ResolvedPublishDir "LICENSE"
-$IconPath = Join-Path $ResolvedPublishDir "Assets\Icons\crosspaste.ico"
+        [Parameter(Mandatory = $true)]
+        [string]$ExpectedArch,
 
-foreach ($required in @($ExePath, $DllPath, $CliPath, $LicensePath, $IconPath)) {
-    Assert-Condition (Test-Path -LiteralPath $required -PathType Leaf) "missing required file '$required'"
+        [string]$ExpectedVersion = "",
+
+        [string]$ExpectedIdentityName = "ShenzhenCompileFutureTech.CrossPaste",
+
+        [string]$ExpectedPublisher = "CN=85A51CE1-8911-4CD3-94A0-F98F4E742FED",
+
+        [string]$Label = "MSIX"
+    )
+
+    $msix = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+    try {
+        $entries = @($msix.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
+        foreach ($req in @("AppxManifest.xml", "resources.pri", "CrossPaste.exe", "crosspaste_ffi.dll", "bin/crosspaste-cli.exe", "Assets/Msix/StoreLogo.png", "Assets/Msix/Square44x44Logo.png", "Assets/Msix/Square150x150Logo.png")) {
+            Assert-Condition ($entries -contains $req) "$Label missing '$req'"
+        }
+        Assert-Condition (-not ($entries -contains "NetSparkle_Ed25519.pub")) "Store $Label must not contain NetSparkle_Ed25519.pub"
+
+        $manifestEntry = $msix.GetEntry("AppxManifest.xml")
+        $reader = New-Object System.IO.StreamReader($manifestEntry.Open(), [System.Text.Encoding]::UTF8)
+        try {
+            [xml]$doc = $reader.ReadToEnd()
+        } finally {
+            $reader.Dispose()
+        }
+        $ns = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
+        $ns.AddNamespace("m", "http://schemas.microsoft.com/appx/manifest/foundation/windows10")
+        $ns.AddNamespace("uap3", "http://schemas.microsoft.com/appx/manifest/uap/windows10/3")
+        $ns.AddNamespace("uap8", "http://schemas.microsoft.com/appx/manifest/uap/windows10/8")
+        $ns.AddNamespace("desktop2", "http://schemas.microsoft.com/appx/manifest/desktop/windows10/2")
+
+        $identity = $doc.SelectSingleNode("/m:Package/m:Identity", $ns)
+        Assert-Condition ($null -ne $identity) "$Label missing <Identity>"
+        Assert-Condition ($identity.Attributes["Name"].Value -eq $ExpectedIdentityName) "$Label Identity Name mismatch"
+        Assert-Condition ($identity.Attributes["Publisher"].Value -eq $ExpectedPublisher) "$Label Identity Publisher mismatch"
+        Assert-Condition ($identity.Attributes["ProcessorArchitecture"].Value.ToLowerInvariant() -eq $ExpectedArch.ToLowerInvariant()) "$Label architecture mismatch"
+        if (-not [string]::IsNullOrWhiteSpace($ExpectedVersion)) {
+            Assert-Condition ($identity.Attributes["Version"].Value -eq $ExpectedVersion) "Store $Label version must be '$ExpectedVersion'"
+        }
+        $apps = $doc.SelectNodes("/m:Package/m:Applications/m:Application", $ns)
+        Assert-Condition ($apps.Count -eq 1) "$Label must declare exactly one <Application>"
+        $aliasExt = $doc.SelectSingleNode("//uap3:Extension[@Category='windows.appExecutionAlias']", $ns)
+        Assert-Condition ($null -ne $aliasExt -and $aliasExt.Attributes["Executable"].Value -eq "bin\crosspaste-cli.exe") "$Label execution alias must target bin\crosspaste-cli.exe"
+        $aliases = @($aliasExt.SelectNodes(".//uap8:ExecutionAlias", $ns) | ForEach-Object { $_.Attributes["Alias"].Value })
+        foreach ($expectedAlias in @("crosspaste.exe", "crosspaste-cli.exe")) {
+            Assert-Condition ($aliases -contains $expectedAlias) "$Label missing execution alias '$expectedAlias'"
+        }
+        $fw = $doc.SelectSingleNode("//desktop2:Extension[@Category='windows.firewallRules']/desktop2:FirewallRules", $ns)
+        Assert-Condition ($null -ne $fw -and $fw.Attributes["Executable"].Value -eq "CrossPaste.exe") "$Label firewall rules must target CrossPaste.exe"
+        $protocols = @($fw.SelectNodes("./desktop2:Rule", $ns) | ForEach-Object { $_.Attributes["IPProtocol"].Value })
+        foreach ($proto in @("TCP", "UDP")) {
+            Assert-Condition ($protocols -contains $proto) "$Label firewall rules missing protocol '$proto'"
+        }
+    } finally {
+        $msix.Dispose()
+    }
 }
 
-$verInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($ExePath)
-Write-Host "    ProductName:         $($verInfo.ProductName)"
-Write-Host "    FileVersion:         $($verInfo.FileVersion)"
-Write-Host "    ProductVersion:      $($verInfo.ProductVersion)"
-Assert-Condition ($verInfo.ProductName -eq "CrossPaste") "unexpected PE ProductName '$($verInfo.ProductName)'"
-if (-not [string]::IsNullOrWhiteSpace($Version)) {
-    Assert-Condition ($verInfo.FileVersion.StartsWith("$Version.", [StringComparison]::Ordinal)) "PE FileVersion '$($verInfo.FileVersion)' does not start with '$Version.'"
-}
+$HasPublishDir = -not [string]::IsNullOrWhiteSpace($PublishDir)
+$HasAnyTarget = $HasPublishDir -or
+    (-not [string]::IsNullOrWhiteSpace($PortableZipPath)) -or
+    (-not [string]::IsNullOrWhiteSpace($InstallerPath)) -or
+    (-not [string]::IsNullOrWhiteSpace($MsixPath)) -or
+    (-not [string]::IsNullOrWhiteSpace($MsixBundlePath)) -or
+    (-not [string]::IsNullOrWhiteSpace($AppcastPath)) -or
+    (-not [string]::IsNullOrWhiteSpace($PortableAppcastPath))
+Assert-Condition $HasAnyTarget "Provide -PublishDir or at least one package/appcast path to verify."
 
-$SparklePubPath = Join-Path $ResolvedPublishDir "NetSparkle_Ed25519.pub"
-if ($ExpectSparklePublicKey) {
-    Assert-Condition (Test-Path -LiteralPath $SparklePubPath -PathType Leaf) "expected NetSparkle_Ed25519.pub in publish directory"
-    $keyText = (Get-Content -LiteralPath $SparklePubPath -Raw -Encoding UTF8).Trim()
-    $keyBytes = [Convert]::FromBase64String($keyText)
-    Assert-Condition ($keyBytes.Length -eq 32) "NetSparkle_Ed25519.pub must decode to 32 bytes, got $($keyBytes.Length)"
-    Write-Host "    NetSparkle key:      valid 32-byte Ed25519 public key"
+$ResolvedPublishDir = ""
+if ($HasPublishDir) {
+    $ResolvedPublishDir = (Resolve-Path -LiteralPath $PublishDir).Path
+    Write-Host "==> Verifying published directory: $ResolvedPublishDir ($Platform)"
+
+    $ExePath = Join-Path $ResolvedPublishDir "CrossPaste.exe"
+    $DllPath = Join-Path $ResolvedPublishDir "crosspaste_ffi.dll"
+    $CliPath = Join-Path $ResolvedPublishDir "bin\crosspaste-cli.exe"
+    $LicensePath = Join-Path $ResolvedPublishDir "LICENSE"
+    $IconPath = Join-Path $ResolvedPublishDir "Assets\Icons\crosspaste.ico"
+
+    foreach ($required in @($ExePath, $DllPath, $CliPath, $LicensePath, $IconPath)) {
+        Assert-Condition (Test-Path -LiteralPath $required -PathType Leaf) "missing required file '$required'"
+    }
+
+    $verInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($ExePath)
+    Write-Host "    ProductName:         $($verInfo.ProductName)"
+    Write-Host "    FileVersion:         $($verInfo.FileVersion)"
+    Write-Host "    ProductVersion:      $($verInfo.ProductVersion)"
+    Assert-Condition ($verInfo.ProductName -eq "CrossPaste") "unexpected PE ProductName '$($verInfo.ProductName)'"
+    if (-not [string]::IsNullOrWhiteSpace($Version)) {
+        Assert-Condition ($verInfo.FileVersion.StartsWith("$Version.", [StringComparison]::Ordinal)) "PE FileVersion '$($verInfo.FileVersion)' does not start with '$Version.'"
+    }
+
+    $SparklePubPath = Join-Path $ResolvedPublishDir "NetSparkle_Ed25519.pub"
+    if ($ExpectSparklePublicKey) {
+        Assert-Condition (Test-Path -LiteralPath $SparklePubPath -PathType Leaf) "expected NetSparkle_Ed25519.pub in publish directory"
+        $keyText = (Get-Content -LiteralPath $SparklePubPath -Raw -Encoding UTF8).Trim()
+        $keyBytes = [Convert]::FromBase64String($keyText)
+        Assert-Condition ($keyBytes.Length -eq 32) "NetSparkle_Ed25519.pub must decode to 32 bytes, got $($keyBytes.Length)"
+        Write-Host "    NetSparkle key:      valid 32-byte Ed25519 public key"
+    }
 }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -255,43 +336,100 @@ if (-not [string]::IsNullOrWhiteSpace($PortableZipPath)) {
 if (-not [string]::IsNullOrWhiteSpace($MsixPath)) {
     Assert-Condition (Test-Path -LiteralPath $MsixPath -PathType Leaf) "MSIX package not found: $MsixPath"
     $ResolvedMsixPath = (Resolve-Path -LiteralPath $MsixPath).Path
-    $msix = [System.IO.Compression.ZipFile]::OpenRead($ResolvedMsixPath)
-    try {
-        $entries = @($msix.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
-        foreach ($req in @("AppxManifest.xml", "resources.pri", "CrossPaste.exe", "crosspaste_ffi.dll", "bin/crosspaste-cli.exe", "Assets/Msix/StoreLogo.png", "Assets/Msix/Square44x44Logo.png", "Assets/Msix/Square150x150Logo.png")) {
-            Assert-Condition ($entries -contains $req) "MSIX missing '$req'"
-        }
-        Assert-Condition (-not ($entries -contains "NetSparkle_Ed25519.pub")) "Store MSIX must not contain NetSparkle_Ed25519.pub"
-
-        $manifestEntry = $msix.GetEntry("AppxManifest.xml")
-        $reader = New-Object System.IO.StreamReader($manifestEntry.Open(), [System.Text.Encoding]::UTF8)
-        try {
-            [xml]$doc = $reader.ReadToEnd()
-        } finally {
-            $reader.Dispose()
-        }
-        $ns = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
-        $ns.AddNamespace("m", "http://schemas.microsoft.com/appx/manifest/foundation/windows10")
-        $ns.AddNamespace("uap3", "http://schemas.microsoft.com/appx/manifest/uap/windows10/3")
-        $ns.AddNamespace("uap8", "http://schemas.microsoft.com/appx/manifest/uap/windows10/8")
-        $ns.AddNamespace("desktop2", "http://schemas.microsoft.com/appx/manifest/desktop/windows10/2")
-
-        $identity = $doc.SelectSingleNode("/m:Package/m:Identity", $ns)
-        Assert-Condition ($identity.Attributes["ProcessorArchitecture"].Value -eq $ArchTag) "MSIX architecture mismatch"
-        if (-not [string]::IsNullOrWhiteSpace($Version)) {
-            Assert-Condition ($identity.Attributes["Version"].Value -eq "$Version.0") "Store MSIX version must be '$Version.0'"
-        }
-        $apps = $doc.SelectNodes("/m:Package/m:Applications/m:Application", $ns)
-        Assert-Condition ($apps.Count -eq 1) "MSIX must declare exactly one <Application>"
-        $aliasExt = $doc.SelectSingleNode("//uap3:Extension[@Category='windows.appExecutionAlias']", $ns)
-        Assert-Condition ($null -ne $aliasExt -and $aliasExt.Attributes["Executable"].Value -eq "bin\crosspaste-cli.exe") "MSIX execution alias must target bin\crosspaste-cli.exe"
-        $fw = $doc.SelectSingleNode("//desktop2:Extension[@Category='windows.firewallRules']/desktop2:FirewallRules", $ns)
-        Assert-Condition ($null -ne $fw -and $fw.Attributes["Executable"].Value -eq "CrossPaste.exe") "MSIX firewall rules must target CrossPaste.exe"
-    } finally {
-        $msix.Dispose()
-    }
+    $expectedMsixVer = if (-not [string]::IsNullOrWhiteSpace($Version)) { "$Version.0" } else { "" }
+    Assert-MsixArchive -ArchivePath $ResolvedMsixPath -ExpectedArch $ArchTag -ExpectedVersion $expectedMsixVer -Label "MSIX"
     $msixMb = [math]::Round((Get-Item -LiteralPath $ResolvedMsixPath).Length / 1MB, 2)
     Write-Host "==> Store MSIX static verification PASSED ($msixMb MB)"
+}
+
+if (-not [string]::IsNullOrWhiteSpace($MsixBundlePath)) {
+    Assert-Condition (Test-Path -LiteralPath $MsixBundlePath -PathType Leaf) "MSIX Bundle package not found: $MsixBundlePath"
+    $ResolvedMsixBundlePath = (Resolve-Path -LiteralPath $MsixBundlePath).Path
+    $expectedArchs = @()
+    foreach ($arch in $ExpectedBundleArchitectures) {
+        $normArch = $arch.Trim().ToLowerInvariant()
+        if (-not [string]::IsNullOrWhiteSpace($normArch) -and ($expectedArchs -notcontains $normArch)) {
+            $expectedArchs += $normArch
+        }
+    }
+    Assert-Condition ($expectedArchs.Count -gt 0) "ExpectedBundleArchitectures must contain at least one architecture"
+
+    $tempBundleExtract = Join-Path ([System.IO.Path]::GetTempPath()) ("crosspaste-bundle-verify-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $tempBundleExtract | Out-Null
+    try {
+        $bundleZip = [System.IO.Compression.ZipFile]::OpenRead($ResolvedMsixBundlePath)
+        try {
+            $entryMap = @{}
+            foreach ($entry in $bundleZip.Entries) {
+                $norm = $entry.FullName -replace '\\', '/'
+                $entryMap[$norm.ToLowerInvariant()] = $entry
+            }
+            $manifestEntry = $entryMap["appxmetadata/appxbundlemanifest.xml"]
+            Assert-Condition ($null -ne $manifestEntry) "MSIX Bundle missing AppxMetadata/AppxBundleManifest.xml"
+
+            $reader = New-Object System.IO.StreamReader($manifestEntry.Open(), [System.Text.Encoding]::UTF8)
+            try {
+                [xml]$bundleDoc = $reader.ReadToEnd()
+            } finally {
+                $reader.Dispose()
+            }
+
+            $bns = New-Object System.Xml.XmlNamespaceManager($bundleDoc.NameTable)
+            $bns.AddNamespace("b", $bundleDoc.DocumentElement.NamespaceURI)
+
+            $bundleIdentity = $bundleDoc.SelectSingleNode("/b:Bundle/b:Identity", $bns)
+            Assert-Condition ($null -ne $bundleIdentity) "MSIX Bundle AppxBundleManifest.xml missing <Identity>"
+            $bundleName = $bundleIdentity.Attributes["Name"].Value
+            $bundlePublisher = $bundleIdentity.Attributes["Publisher"].Value
+            $bundleVersion = $bundleIdentity.Attributes["Version"].Value
+
+            Assert-Condition ($bundleName -eq "ShenzhenCompileFutureTech.CrossPaste") "MSIX Bundle Identity Name mismatch ('$bundleName')"
+            Assert-Condition ($bundlePublisher -eq "CN=85A51CE1-8911-4CD3-94A0-F98F4E742FED") "MSIX Bundle Identity Publisher mismatch"
+            if (-not [string]::IsNullOrWhiteSpace($Version)) {
+                Assert-Condition ($bundleVersion -eq "$Version.0") "Store MSIX Bundle version must be '$Version.0', got '$bundleVersion'"
+            } else {
+                Assert-Condition ($bundleVersion -match '^\d+\.\d+\.\d+\.0$') "Store MSIX Bundle version must end with .0, got '$bundleVersion'"
+            }
+
+            $pkgNodes = $bundleDoc.SelectNodes("/b:Bundle/b:Packages/b:Package[@Type='application']", $bns)
+            Assert-Condition ($null -ne $pkgNodes -and $pkgNodes.Count -eq $expectedArchs.Count) "MSIX Bundle must declare exactly $($expectedArchs.Count) application package(s) ($($expectedArchs -join ', '))"
+
+            $foundArchs = @{}
+            foreach ($pkgNode in $pkgNodes) {
+                $pkgArch = $pkgNode.Attributes["Architecture"].Value.Trim().ToLowerInvariant()
+                $pkgVersion = $pkgNode.Attributes["Version"].Value
+                $pkgFile = ($pkgNode.Attributes["FileName"].Value -replace '\\', '/')
+                Assert-Condition ($pkgVersion -eq $bundleVersion) "MSIX Bundle package '$pkgFile' version '$pkgVersion' does not match bundle version '$bundleVersion'"
+                Assert-Condition (-not $foundArchs.ContainsKey($pkgArch)) "MSIX Bundle contains duplicate application architecture '$pkgArch'"
+                $pkgEntry = $entryMap[$pkgFile.ToLowerInvariant()]
+                Assert-Condition ($null -ne $pkgEntry) "MSIX Bundle is missing declared payload '$pkgFile'"
+                $foundArchs[$pkgArch] = $pkgFile
+
+                $innerTempPath = Join-Path $tempBundleExtract ("inner-" + $pkgArch + ".msix")
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($pkgEntry, $innerTempPath, $true)
+                Assert-MsixArchive `
+                    -ArchivePath $innerTempPath `
+                    -ExpectedArch $pkgArch `
+                    -ExpectedVersion $bundleVersion `
+                    -ExpectedIdentityName $bundleName `
+                    -ExpectedPublisher $bundlePublisher `
+                    -Label "MSIX Bundle inner ($pkgArch)"
+            }
+
+            foreach ($reqArch in $expectedArchs) {
+                Assert-Condition ($foundArchs.ContainsKey($reqArch)) "MSIX Bundle missing required architecture '$reqArch'"
+            }
+        } finally {
+            $bundleZip.Dispose()
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tempBundleExtract) {
+            Remove-Item -LiteralPath $tempBundleExtract -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $bundleMb = [math]::Round((Get-Item -LiteralPath $ResolvedMsixBundlePath).Length / 1MB, 2)
+    Write-Host "==> Store MSIX Bundle static verification PASSED ($bundleMb MB | archs: $(($expectedArchs | Sort-Object) -join ', '))"
 }
 
 if (-not [string]::IsNullOrWhiteSpace($AppcastPath)) {
@@ -333,7 +471,10 @@ if (-not [string]::IsNullOrWhiteSpace($PortableAppcastPath)) {
 }
 
 if ($RunSmoke) {
-    Invoke-RuntimeSmoke -InstallRoot $ResolvedPublishDir -Label "PublishDir" -TimeoutSeconds $SmokeTimeoutSeconds
+    Assert-Condition ($HasPublishDir -or (-not [string]::IsNullOrWhiteSpace($PortableZipPath)) -or $TestInstallerLifecycle) "-RunSmoke requires -PublishDir, -PortableZipPath, or -TestInstallerLifecycle"
+    if ($HasPublishDir) {
+        Invoke-RuntimeSmoke -InstallRoot $ResolvedPublishDir -Label "PublishDir" -TimeoutSeconds $SmokeTimeoutSeconds
+    }
     if (-not [string]::IsNullOrWhiteSpace($PortableZipPath)) {
         $tempZipExtract = Join-Path ([System.IO.Path]::GetTempPath()) ("crosspaste-zip-e2e-" + [Guid]::NewGuid().ToString("N"))
         try {

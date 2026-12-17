@@ -67,7 +67,8 @@ Outputs are written under `apps/windows/dist/`:
 | Published folder | `dist/<mode>-win-<arch>/` | Contains `CrossPaste.exe`, `crosspaste_ffi.dll`, `bin\crosspaste-cli.exe`, `LICENSE` |
 | Desktop Installer (Inno Setup 6) | `dist/CrossPaste-<ver>-windows-<arch>-setup.exe` | Embeds `NetSparkle_Ed25519.pub` → **NetSparkleUpdater 3** signed in-app update |
 | Portable ZIP | `dist/crosspaste-<ver>-<rev>-windows-<amd64\|arm64>.zip` | Stages WinUI 3 payload under `bin/` (`bin\CrossPaste.exe`, `bin\NetSparkle_Ed25519.pub`) and standalone CLI under `app\bin\crosspaste-cli.exe` to match Kotlin `WindowsZipUpdater.kt` and `CliSymlinkService` `PATH` entries; writable directories use **PortableZip** Ed25519-verified in-place ZIP self-update via `appcast-windows-portable.xml` (read-only/keyless directories stay on **ManualFallback**) |
-| Microsoft Store MSIX (x64) | `dist/crosspaste-<ver>-store.x64.msix` | Strips `NetSparkle_Ed25519.pub`, manifest Version `x.y.z.0`, includes CLI execution aliases (`crosspaste.exe`, `crosspaste-cli.exe`) & inbound TCP/UDP firewall rules → **Microsoft Store** (multi-arch `x64 + ARM64` `.msixbundle` tracked in #151) |
+| Microsoft Store MSIX (per-arch) | `dist/crosspaste-<ver>-store.<x64\|arm64>.msix` | Strips `NetSparkle_Ed25519.pub`, manifest Version `x.y.z.0`, includes `resources.pri`, CLI execution aliases (`crosspaste.exe`, `crosspaste-cli.exe`) & inbound TCP/UDP firewall rules |
+| Microsoft Store MSIX Bundle (x64 + ARM64) | `dist/crosspaste-<ver>-store.msixbundle` | Combines `x64` and `ARM64` `.msix` packages via `package-msix-bundle.ps1` (`makeappx.exe bundle /bv x.y.z.0`) for single-submission multi-arch **Microsoft Store** publishing |
 
 > **Version alignment**: `build.ps1` reads the workspace version from the root `Cargo.toml` and refuses mismatched `-AppVersion` values, because the Rust host (`CARGO_PKG_VERSION`) and `NetSparkleUpdater` report the compiled workspace version. Bump `Cargo.toml` before cutting a new release.
 
@@ -87,6 +88,8 @@ python3 apps/windows/scripts/generate_appcast.py generate \
   --installer apps/windows/dist/CrossPaste-3.0.0-windows-x64-setup.exe \
   --checksum-extra apps/windows/dist/crosspaste-3.0.0-1-windows-amd64.zip \
   --checksum-extra apps/windows/dist/crosspaste-3.0.0-store.x64.msix \
+  --checksum-extra apps/windows/dist/crosspaste-3.0.0-store.arm64.msix \
+  --checksum-extra apps/windows/dist/crosspaste-3.0.0-store.msixbundle \
   --private-key sparkle-private.key \
   --output apps/windows/dist/appcast-windows.xml \
   --checksum-out apps/windows/dist/checksum.txt
@@ -120,6 +123,16 @@ Set either Certum SimplySign Cloud credentials (`CROSSPASTE_CERTUM_EMAIL`, `CROS
 Run automated static + runtime smoke + silent installer lifecycle verification on a **clean/isolated Windows test environment** (note: `-TestInstallerLifecycle` refuses to run if an existing per-user CrossPaste installation or `crosspaste://` / `Run` registration is present, so it never clobbers a developer's installed copy):
 
 ```powershell
+# Combine x64 + ARM64 Store MSIX packages into a single multi-arch .msixbundle
+.\apps\windows\scripts\package-msix-bundle.ps1 `
+  -MsixPaths @(
+    ".\apps\windows\dist\crosspaste-3.0.0-store.x64.msix",
+    ".\apps\windows\dist\crosspaste-3.0.0-store.arm64.msix"
+  ) `
+  -Version 3.0.0 `
+  -OutputPath .\apps\windows\dist\crosspaste-3.0.0-store.msixbundle `
+  -StoreRevision 0
+
 .\apps\windows\scripts\verify-package.ps1 `
   -PublishDir .\apps\windows\dist\selfcontained-win-x64 `
   -Platform x64 `
@@ -128,6 +141,7 @@ Run automated static + runtime smoke + silent installer lifecycle verification o
   -PortableZipPath .\apps\windows\dist\crosspaste-3.0.0-1-windows-amd64.zip `
   -InstallerPath .\apps\windows\dist\CrossPaste-3.0.0-windows-x64-setup.exe `
   -MsixPath .\apps\windows\dist\crosspaste-3.0.0-store.x64.msix `
+  -MsixBundlePath .\apps\windows\dist\crosspaste-3.0.0-store.msixbundle `
   -AppcastPath .\apps\windows\dist\appcast-windows.xml `
   -ExpectSparklePublicKey `
   -RunSmoke `
@@ -139,8 +153,8 @@ Run automated static + runtime smoke + silent installer lifecycle verification o
 Per `CLAUDE.md`, Windows runners are never triggered automatically on `push` or `pull_request`:
 
 - `.github/workflows/windows-prototype.yml`: quick FFI + `SelfContained` / `NativeAot` prototype build check
-- `.github/workflows/windows-release.yml`: full x64 (+ optional ARM64) release packaging (`PortableZip`, Inno Setup `.exe`, Store `.msix`), optional Authenticode signing, silent installer E2E check, and signed `appcast-windows.xml` + `checksum.txt` bundle
-- `.github/workflows/windows-msstore-publish.yml`: Microsoft Store submission via `apps/windows/scripts/publish-msstore.sh`
+- `.github/workflows/windows-release.yml`: full x64 + ARM64 release packaging (`PortableZip`, Inno Setup `.exe`, per-arch Store `.msix`, and combined `x64 + ARM64` `.msixbundle`), optional Authenticode signing, silent installer E2E check, and signed `appcast-windows.xml` + `checksum.txt` bundle
+- `.github/workflows/windows-msstore-publish.yml`: multi-arch (`x64 + ARM64`) `.msixbundle` Microsoft Store submission via `apps/windows/scripts/publish-msstore.sh`
 
 ## Clean Target Machine Verification Checklist
 
