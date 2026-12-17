@@ -37,6 +37,7 @@ use crate::net::response::{
 use crate::net::routing::control_challenge_store::ControlChallengeStore;
 use crate::net::sync_api;
 use crate::net::sync_info_factory::SyncInfoFactory;
+use crate::net::tls::TransportContext;
 use crate::pairing::acceptance_window::{
     DEFAULT_WINDOW_DURATION_MILLIS, PairingAcceptanceWindow, WindowOpenSource,
 };
@@ -296,7 +297,11 @@ async fn heartbeat_sync_info(
     if let Err(code) = routing.validate_heartbeat(&app_instance_id, &headers) {
         return fail_response(code);
     }
-    if headers.get(HEADER_SECURE).map(HeaderValue::as_bytes) != Some(b"1") {
+    let authenticated_tls = request
+        .extensions()
+        .get::<TransportContext>()
+        .is_some_and(|ctx| ctx.authenticated_peer() == Some(app_instance_id.as_str()));
+    if !authenticated_tls && headers.get(HEADER_SECURE).map(HeaderValue::as_bytes) != Some(b"1") {
         tracing::warn!("Ignoring unauthenticated SyncInfo heartbeat from {app_instance_id}");
         return version();
     }
@@ -394,11 +399,16 @@ async fn authenticated_control(
     request: Request,
     expected: ControlOperation,
 ) -> Response {
-    if request
-        .headers()
-        .get(HEADER_SECURE)
-        .map(HeaderValue::as_bytes)
-        != Some(b"1")
+    let authenticated_tls = request
+        .extensions()
+        .get::<TransportContext>()
+        .is_some_and(|ctx| ctx.authenticated_peer() == Some(app_instance_id.as_str()));
+    if !authenticated_tls
+        && request
+            .headers()
+            .get(HEADER_SECURE)
+            .map(HeaderValue::as_bytes)
+            != Some(b"1")
     {
         return fail_response(StandardErrorCode::DECRYPT_FAIL);
     }

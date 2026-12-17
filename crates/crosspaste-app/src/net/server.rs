@@ -3,30 +3,43 @@
 //!
 //! Pairing v3, sync liveness, paste transfers, and authenticated WebSockets.
 
+use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::connect_info::Connected;
+use axum::body::{Body, HttpBody};
 use axum::extract::{ConnectInfo, Request};
+use axum::http::{HeaderValue, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::serve::{IncomingStream, Listener};
+use crosspaste_crypto::SpkiSha256;
+use crosspaste_crypto::tls_identity::extract_spki_sha256;
+use hyper::body::{Bytes, Frame, Incoming, SizeHint};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{Instant, Sleep};
+use tokio_rustls::TlsAcceptor;
+use tower_service::Service;
 
 use crate::net::plugin::server_encryption::server_encryption;
 use crate::net::routing::pairing_v3::pairing_v3_routing_with_sync;
 use crate::net::routing::paste::{PasteRouting, paste_routing};
 use crate::net::routing::pull::{PullRouting, pull_routing};
 use crate::net::routing::sync::{SyncRouting, sync_routing};
+use crate::net::tls::{
+    AuthenticatedPeer, TransportContext, build_server_config, transport_policy_middleware,
+};
 use crate::net::ws::{WsClientConnector, ws_routing};
 use crate::pairing::lock;
 use crate::pairing::protocol_service::PairingProtocolV3Service;
@@ -36,6 +49,23 @@ use crate::secure::SecureStore;
 /// How long `stop` waits for in-flight requests before dropping them (Ktor's default stop
 /// grace period plus timeout).
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
+/// Maximum time a newly accepted TCP connection may stay idle before sending its protocol header
+/// (guards against Slowloris-style connections stalling the TLS/HTTP peek).
+const DEFAULT_PEEK_TIMEOUT: Duration = Duration::from_secs(3);
+/// Maximum time allowed to finish reading HTTP/1.1 request headers after protocol detection.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum idle interval allowed between HTTP request body frames before timing out the read.
+/// Resets on every received frame so continuous large file uploads complete normally while
+/// stalled request bodies cannot pin connection permits indefinitely.
+const DEFAULT_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum time allowed to complete the TLS 1.3 handshake after peeking a ClientHello.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound on concurrent inbound connections handled by [`PasteServer`].
+const MAX_CONCURRENT_CONNECTIONS: usize = 256;
+/// TLS record content type for Handshake (`0x16`).
+const TLS_CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
+/// TLS record legacy major version (`0x03`, used by TLS 1.0–1.3 ClientHello records).
+const TLS_LEGACY_MAJOR_VERSION: u8 = 0x03;
 
 /// Local TCP socket address that accepted a connection, attached to request extensions by
 /// [`PasteServer`] so `/sync/syncInfo` can identify which local interface a hostname-dialed
@@ -143,13 +173,30 @@ impl ResponseFlushHandle {
 struct TrackedIo<S> {
     inner: S,
     flush_handle: ResponseFlushHandle,
+    /// Connection slot permit held for the full lifetime of the underlying TCP socket (including
+    /// after HTTP -> WebSocket upgrade, when Hyper hands `TrackedIo` to the upgraded WS task).
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl<S> TrackedIo<S> {
+    #[cfg(test)]
     fn new(inner: S, flush_handle: ResponseFlushHandle) -> Self {
         Self {
             inner,
             flush_handle,
+            _permit: None,
+        }
+    }
+
+    fn with_permit(
+        inner: S,
+        flush_handle: ResponseFlushHandle,
+        permit: OwnedSemaphorePermit,
+    ) -> Self {
+        Self {
+            inner,
+            flush_handle,
+            _permit: Some(permit),
         }
     }
 }
@@ -212,60 +259,14 @@ impl<S> Drop for TrackedIo<S> {
     }
 }
 
-#[derive(Clone, Debug)]
-struct TrackedConnInfo {
-    remote: SocketAddr,
-    local: Option<SocketAddr>,
-    flush_handle: ResponseFlushHandle,
+#[derive(Clone)]
+struct ServerTlsState {
+    acceptor: TlsAcceptor,
+    secure_store: Arc<SecureStore>,
 }
 
-struct TrackedListener(TcpListener);
-
-impl Listener for TrackedListener {
-    type Io = TrackedIo<TcpStream>;
-    type Addr = TrackedConnInfo;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            match self.0.accept().await {
-                Ok((stream, remote)) => {
-                    let local = stream.local_addr().ok();
-                    let flush_handle = ResponseFlushHandle::new();
-                    let io = TrackedIo::new(stream, flush_handle.clone());
-                    return (
-                        io,
-                        TrackedConnInfo {
-                            remote,
-                            local,
-                            flush_handle,
-                        },
-                    );
-                }
-                Err(e) => {
-                    tracing::debug!("paste server accept error: {e}");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
-        }
-    }
-
-    fn local_addr(&self) -> io::Result<Self::Addr> {
-        let local = self.0.local_addr()?;
-        Ok(TrackedConnInfo {
-            remote: local,
-            local: Some(local),
-            flush_handle: ResponseFlushHandle::new(),
-        })
-    }
-}
-
-impl Connected<IncomingStream<'_, TrackedListener>> for TrackedConnInfo {
-    fn connect_info(stream: IncomingStream<'_, TrackedListener>) -> Self {
-        stream.remote_addr().clone()
-    }
-}
-/// Every route the paste server serves, behind the body encryption (Kotlin's
-/// `ServerEncryptPlugin` and `ServerDecryptPlugin`, installed for every route).
+/// Every route the paste server serves, behind transport-layer mTLS/ratchet policy enforcement and
+/// plaintext body encryption (Kotlin's `ServerEncryptPlugin` and `ServerDecryptPlugin`).
 pub fn server_module(
     pairing_protocol_v3_service: Arc<PairingProtocolV3Service>,
     secure_store: Arc<SecureStore>,
@@ -289,26 +290,14 @@ pub fn server_module(
         .merge(paste_routing(paste))
         .merge(ws_routing(ws_connector))
         .layer(middleware::from_fn_with_state(
-            secure_store,
+            secure_store.clone(),
             server_encryption,
         ))
-        .layer(middleware::from_fn(attach_connection_info))
+        .layer(middleware::from_fn_with_state(
+            secure_store,
+            transport_policy_middleware,
+        ))
         .layer(middleware::from_fn(log_request))
-}
-
-async fn attach_connection_info(mut request: Request, next: Next) -> Response {
-    if let Some(ConnectInfo(info)) = request
-        .extensions()
-        .get::<ConnectInfo<TrackedConnInfo>>()
-        .cloned()
-    {
-        request.extensions_mut().insert(ConnectInfo(info.remote));
-        if let Some(local) = info.local {
-            request.extensions_mut().insert(LocalAddr(local));
-        }
-        request.extensions_mut().insert(info.flush_handle);
-    }
-    next.run(request).await
 }
 
 async fn log_request(request: Request, next: Next) -> Response {
@@ -321,14 +310,105 @@ async fn log_request(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
+/// Wraps an incoming HTTP request body so that reading stalls longer than `idle_timeout` fail
+/// with `TimedOut`, while active streams reset the deadline on every frame.
+struct IdleTimeoutBody<B> {
+    inner: B,
+    idle_timeout: Duration,
+    sleep: Option<Pin<Box<Sleep>>>,
+    timed_out: Arc<AtomicBool>,
+}
+
+impl<B> IdleTimeoutBody<B> {
+    fn new(inner: B, idle_timeout: Duration, timed_out: Arc<AtomicBool>) -> Self {
+        Self {
+            inner,
+            idle_timeout,
+            sleep: None,
+            timed_out,
+        }
+    }
+}
+
+impl<B> HttpBody for IdleTimeoutBody<B>
+where
+    B: HttpBody<Data = Bytes> + Unpin,
+    B::Error: Into<axum::BoxError>,
+{
+    type Data = Bytes;
+    type Error = axum::BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                self.sleep = None;
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                self.sleep = None;
+                Poll::Ready(Some(Err(err.into())))
+            }
+            Poll::Ready(None) => {
+                self.sleep = None;
+                Poll::Ready(None)
+            }
+            Poll::Pending => {
+                let timeout = self.idle_timeout;
+                let sleep = self.sleep.get_or_insert_with(|| {
+                    Box::pin(tokio::time::sleep_until(Instant::now() + timeout))
+                });
+                if sleep.as_mut().poll(cx).is_ready() {
+                    self.timed_out.store(true, Ordering::Release);
+                    Poll::Ready(Some(Err(Box::new(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "request body read timed out",
+                    )))))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ConnectionLimits {
+    max_connections: usize,
+    peek_timeout: Duration,
+    body_idle_timeout: Duration,
+}
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: MAX_CONCURRENT_CONNECTIONS,
+            peek_timeout: DEFAULT_PEEK_TIMEOUT,
+            body_idle_timeout: DEFAULT_BODY_IDLE_TIMEOUT,
+        }
+    }
+}
+
 struct Running {
-    shutdown: oneshot::Sender<()>,
+    shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
 pub struct PasteServer {
     configured_port: i32,
     router: Router,
+    tls: Option<ServerTlsState>,
+    limits: ConnectionLimits,
     /// Kotlin `portFlow`: the bound port, published once the server listens.
     port: watch::Sender<u16>,
     running: Mutex<Option<Running>>,
@@ -339,9 +419,40 @@ impl PasteServer {
         Self {
             configured_port,
             router,
+            tls: None,
+            limits: ConnectionLimits::default(),
             port,
             running: Mutex::default(),
         }
+    }
+
+    /// Enables single-port TLS 1.3 + plaintext HTTP multiplexing using this device's
+    /// [`crosspaste_crypto::TlsIdentity`] and [`SecureStore`] pin table.
+    pub fn with_tls(mut self, secure_store: Arc<SecureStore>) -> Result<Self, rustls::Error> {
+        let server_config = build_server_config(secure_store.tls_identity())?;
+        self.tls = Some(ServerTlsState {
+            acceptor: TlsAcceptor::from(server_config),
+            secure_store,
+        });
+        Ok(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_peek_timeout(mut self, timeout: Duration) -> Self {
+        self.limits.peek_timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_body_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.limits.body_idle_timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_connections(mut self, max_connections: usize) -> Self {
+        self.limits.max_connections = max_connections;
+        self
     }
 
     /// Binds every IPv4 interface on the configured port, or on a random port when that one
@@ -362,20 +473,12 @@ impl PasteServer {
         };
         let port = listener.local_addr()?.port();
         self.port.send_replace(port);
-        let (shutdown, shutdown_signal) = oneshot::channel();
-        let service = self
-            .router
-            .clone()
-            .into_make_service_with_connect_info::<TrackedConnInfo>();
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let router = self.router.clone();
+        let tls = self.tls.clone();
+        let limits = self.limits;
         let task = tokio::spawn(async move {
-            let served = axum::serve(TrackedListener(listener), service)
-                .with_graceful_shutdown(async {
-                    let _ = shutdown_signal.await;
-                })
-                .await;
-            if let Err(e) = served {
-                tracing::error!("paste server failed: {e}");
-            }
+            run_accept_loop(listener, router, tls, limits, shutdown_rx).await;
         });
         let previous = lock(&self.running).replace(Running { shutdown, task });
         debug_assert!(previous.is_none(), "the paste server was started twice");
@@ -388,7 +491,7 @@ impl PasteServer {
         let Some(mut running) = lock(&self.running).take() else {
             return;
         };
-        let _ = running.shutdown.send(());
+        let _ = running.shutdown.send(true);
         if tokio::time::timeout(STOP_TIMEOUT, &mut running.task)
             .await
             .is_err()
@@ -397,6 +500,266 @@ impl PasteServer {
         }
         tracing::info!("Server stopped");
     }
+}
+
+async fn run_accept_loop(
+    listener: TcpListener,
+    router: Router,
+    tls: Option<ServerTlsState>,
+    limits: ConnectionLimits,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let connection_slots = Arc::new(Semaphore::new(limits.max_connections));
+    let mut connections = JoinSet::new();
+
+    loop {
+        while connections.try_join_next().is_some() {}
+
+        let accepted = tokio::select! {
+            _ = wait_for_shutdown(&mut shutdown) => break,
+            result = listener.accept() => result,
+        };
+        let (stream, remote) = match accepted {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::debug!("paste server accept error: {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+
+        let Ok(permit) = connection_slots.clone().try_acquire_owned() else {
+            tracing::warn!(%remote, "paste server connection limit reached; dropping connection");
+            drop(stream);
+            continue;
+        };
+
+        let _ = stream.set_nodelay(true);
+        let router = router.clone();
+        let tls = tls.clone();
+        let conn_shutdown = shutdown.clone();
+        connections.spawn(async move {
+            handle_connection(stream, remote, router, tls, limits, permit, conn_shutdown).await;
+        });
+    }
+
+    // Drain in-flight connections gracefully; `PasteServer::stop` enforces `STOP_TIMEOUT` and
+    // aborts this task (dropping `connections` and aborting stragglers) if the deadline expires.
+    while connections.join_next().await.is_some() {}
+}
+
+enum PeekOutcome {
+    Tls,
+    Plaintext,
+    Closed,
+}
+
+async fn peek_protocol(stream: &TcpStream, timeout: Duration) -> Result<PeekOutcome, ()> {
+    tokio::time::timeout(timeout, async {
+        let mut buf = [0u8; 3];
+        loop {
+            match stream.peek(&mut buf).await {
+                Ok(0) => return PeekOutcome::Closed,
+                Ok(n) => {
+                    if buf[0] != TLS_CONTENT_TYPE_HANDSHAKE {
+                        return PeekOutcome::Plaintext;
+                    }
+                    if n >= 2 && buf[1] != TLS_LEGACY_MAJOR_VERSION {
+                        return PeekOutcome::Plaintext;
+                    }
+                    if n >= 3 {
+                        return PeekOutcome::Tls;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(e) => {
+                    tracing::debug!("paste server peek error: {e}");
+                    return PeekOutcome::Closed;
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| ())
+}
+
+async fn handle_connection(
+    stream: TcpStream,
+    remote: SocketAddr,
+    router: Router,
+    tls: Option<ServerTlsState>,
+    limits: ConnectionLimits,
+    permit: OwnedSemaphorePermit,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let local = stream.local_addr().ok();
+    let flush_handle = ResponseFlushHandle::new();
+
+    if let Some(tls_state) = tls {
+        let outcome = tokio::select! {
+            _ = wait_for_shutdown(&mut shutdown) => return,
+            outcome = peek_protocol(&stream, limits.peek_timeout) => outcome,
+        };
+        match outcome {
+            Ok(PeekOutcome::Tls) => {
+                // Wrap the raw TCP stream in `TrackedIo` underneath TLS so both
+                // `ResponseFlushHandle` and the connection slot permit stay bound to the real
+                // socket until close (including across HTTP -> WSS upgrades).
+                let tracked = TrackedIo::with_permit(stream, flush_handle.clone(), permit);
+                let handshake = tokio::select! {
+                    _ = wait_for_shutdown(&mut shutdown) => return,
+                    res = tokio::time::timeout(
+                        TLS_HANDSHAKE_TIMEOUT,
+                        tls_state.acceptor.accept(tracked),
+                    ) => res,
+                };
+                let tls_stream = match handshake {
+                    Ok(Ok(stream)) => stream,
+                    Ok(Err(e)) => {
+                        tracing::debug!(%remote, "TLS handshake failed: {e}");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::debug!(%remote, "TLS handshake timed out");
+                        return;
+                    }
+                };
+                let peer_spki_sha256 = tls_stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|certs| certs.first())
+                    .and_then(|cert| extract_spki_sha256(cert.as_ref()).ok());
+                serve_http1_connection(
+                    tls_stream,
+                    router,
+                    remote,
+                    local,
+                    flush_handle,
+                    limits.body_idle_timeout,
+                    Some((peer_spki_sha256, tls_state.secure_store)),
+                    shutdown,
+                )
+                .await;
+                return;
+            }
+            Ok(PeekOutcome::Plaintext) => {}
+            Ok(PeekOutcome::Closed) => return,
+            Err(()) => {
+                tracing::debug!(%remote, "paste server peek timed out; closing idle connection");
+                return;
+            }
+        }
+    }
+
+    let tracked = TrackedIo::with_permit(stream, flush_handle.clone(), permit);
+    serve_http1_connection(
+        tracked,
+        router,
+        remote,
+        local,
+        flush_handle,
+        limits.body_idle_timeout,
+        None,
+        shutdown,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_http1_connection<I>(
+    io: I,
+    router: Router,
+    remote: SocketAddr,
+    local: Option<SocketAddr>,
+    flush_handle: ResponseFlushHandle,
+    body_idle_timeout: Duration,
+    tls_peer: Option<(Option<SpkiSha256>, Arc<SecureStore>)>,
+    mut shutdown: watch::Receiver<bool>,
+) where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    if *shutdown.borrow() {
+        return;
+    }
+
+    let service = service_fn(move |req: http::Request<Incoming>| {
+        let mut router = router.clone();
+        let flush_handle = flush_handle.clone();
+        let tls_peer = tls_peer.clone();
+        async move {
+            let body_timed_out = Arc::new(AtomicBool::new(false));
+            let mut request = req.map(|incoming| {
+                Body::new(IdleTimeoutBody::new(
+                    incoming,
+                    body_idle_timeout,
+                    body_timed_out.clone(),
+                ))
+            });
+            request.extensions_mut().insert(ConnectInfo(remote));
+            if let Some(local) = local {
+                request.extensions_mut().insert(LocalAddr(local));
+            }
+            request.extensions_mut().insert(flush_handle);
+            match tls_peer {
+                Some((peer_spki_sha256, secure_store)) => {
+                    let authenticated_peer = peer_spki_sha256.and_then(|spki| {
+                        match secure_store.find_peer_by_spki_sha256(&spki) {
+                            Ok(peer) => peer,
+                            Err(e) => {
+                                tracing::error!("Failed to look up TLS peer pin: {e}");
+                                None
+                            }
+                        }
+                    });
+                    if let Some(ref peer_id) = authenticated_peer {
+                        request
+                            .extensions_mut()
+                            .insert(AuthenticatedPeer(peer_id.clone()));
+                    }
+                    request.extensions_mut().insert(TransportContext::Tls {
+                        peer_spki_sha256,
+                        authenticated_peer,
+                    });
+                }
+                None => {
+                    request.extensions_mut().insert(TransportContext::Plaintext);
+                }
+            }
+            let mut response = router.call(request).await?;
+            if body_timed_out.load(Ordering::Acquire) {
+                tracing::debug!(%remote, "closing connection after request body idle timeout");
+                response
+                    .headers_mut()
+                    .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            }
+            Ok::<_, std::convert::Infallible>(response)
+        }
+    });
+
+    let mut conn = Box::pin(
+        http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(HEADER_READ_TIMEOUT)
+            .serve_connection(TokioIo::new(io), service)
+            .with_upgrades(),
+    );
+
+    tokio::select! {
+        res = conn.as_mut() => {
+            if let Err(e) = res {
+                tracing::debug!(%remote, "paste server connection error: {e}");
+            }
+        }
+        _ = wait_for_shutdown(&mut shutdown) => {
+            conn.as_mut().graceful_shutdown();
+            let _ = conn.await;
+        }
+    }
+}
+
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|&stopped| stopped).await;
 }
 
 async fn bind(port: u16) -> io::Result<TcpListener> {

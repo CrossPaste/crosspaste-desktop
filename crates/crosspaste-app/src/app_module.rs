@@ -510,7 +510,7 @@ impl AppModule {
             bootstrap.config.port,
             server_module(
                 pairing_protocol_v3_service.clone(),
-                secure_store,
+                secure_store.clone(),
                 sync_routing,
                 pull_routing,
                 paste_routing,
@@ -518,6 +518,15 @@ impl AppModule {
             ),
             server_port,
         );
+        let paste_server = match paste_server.with_tls(secure_store) {
+            Ok(server) => server,
+            Err(e) => {
+                tracing::error!("failed to initialize PasteServer TLS config: {e}");
+                panic!(
+                    "failed to initialize PasteServer TLS config from verified local identity: {e}"
+                );
+            }
+        };
 
         let task_dao = Arc::new(SqlTaskDao::new(database.clone()));
         let clean_scheduler =

@@ -146,7 +146,6 @@ impl SecureStore {
         &self.secure_key_pair
     }
 
-    #[allow(dead_code)] // Consumed by upcoming Protocol v4 transport/handshake steps (Steps 3-6).
     pub fn tls_identity(&self) -> &Arc<TlsIdentity> {
         &self.tls_identity
     }
@@ -219,7 +218,6 @@ impl SecureStore {
         Ok(cache.transport_by_peer.get(app_instance_id).cloned())
     }
 
-    #[allow(dead_code)] // Consumed by upcoming Protocol v4 anti-downgrade ratchet checks (Steps 4-5).
     pub fn peer_min_transport_version(
         &self,
         app_instance_id: &str,
@@ -234,7 +232,6 @@ impl SecureStore {
             }))
     }
 
-    #[allow(dead_code)] // Consumed by upcoming Protocol v4 mTLS server handshake (Step 4).
     pub fn find_peer_by_spki_sha256(
         &self,
         spki_sha256: &SpkiSha256,

@@ -41,6 +41,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::device::is_same_app_instance_id;
 use crate::net::HostAndPort;
+use crate::net::tls::TransportContext;
 use crate::secure::SecureStore;
 use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::paste_receive::bind_peer;
@@ -1020,8 +1021,17 @@ pub fn ws_routing(connector: WsClientConnector) -> Router {
 async fn upgrade(
     State(connector): State<WsClientConnector>,
     Query(query): Query<WsQuery>,
+    extensions: axum::http::Extensions,
     upgrade: WebSocketUpgrade,
 ) -> Response {
+    if let Some(TransportContext::Tls {
+        authenticated_peer, ..
+    }) = extensions.get::<TransportContext>()
+        && (authenticated_peer.is_none()
+            || authenticated_peer.as_deref() != query.app_instance_id.as_deref())
+    {
+        return crate::net::response::fail_response(Code::NOT_MATCH_APP_INSTANCE_ID);
+    }
     upgrade
         .max_frame_size(FRAME_LIMIT)
         .max_message_size(FRAME_LIMIT)

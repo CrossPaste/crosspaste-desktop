@@ -20,6 +20,7 @@ use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
 use crate::net::response::{
     AppInstanceId, fail_response, fail_response_with, receive_json, success_json,
 };
+use crate::net::tls::TransportContext;
 use crate::sync::file_push_service::is_explicit_file_pull_granted;
 use crate::sync::files_index::{CHUNK_SIZE, FilesIndex, validate_file_transfer_metadata};
 use crate::sync::sync_manager::SyncManager;
@@ -65,7 +66,12 @@ impl FromRequestParts<Arc<PullRouting>> for AuthorizedPull {
         if target != Some(routing.app_instance_id.as_str()) {
             return Err(fail_response(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID));
         }
+        let authenticated_tls = parts
+            .extensions
+            .get::<TransportContext>()
+            .is_some_and(|ctx| ctx.authenticated_peer() == Some(caller.as_str()));
         if routing.require_encrypt_sync()
+            && !authenticated_tls
             && parts.headers.get(HEADER_SECURE).map(HeaderValue::as_bytes) != Some(b"1")
         {
             tracing::warn!(

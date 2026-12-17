@@ -26,6 +26,7 @@ use futures_util::StreamExt;
 use super::encrypted_http_body::{encrypt_records, request_ciphertext_limit, too_large};
 use crate::net::paste_client::{HEADER_APP_INSTANCE_ID, HEADER_SECURE};
 use crate::net::response::{fail_response, fail_response_with, has_content_type};
+use crate::net::tls::TransportContext;
 use crate::secure::SecureStore;
 
 pub async fn server_encryption(
@@ -33,6 +34,13 @@ pub async fn server_encryption(
     request: Request,
     next: Next,
 ) -> Response {
+    if request
+        .extensions()
+        .get::<TransportContext>()
+        .is_some_and(TransportContext::is_tls)
+    {
+        return next.run(request).await;
+    }
     let app_instance_id = match secure_peer(request.headers()) {
         None => return next.run(request).await,
         Some(Ok(app_instance_id)) => app_instance_id,
