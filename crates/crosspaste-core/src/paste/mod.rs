@@ -112,6 +112,16 @@ pub mod properties {
     pub const SYNC_TO_DOWNLOAD: &str = "syncToDownload";
 }
 
+/// Canonical desktop paste representation identifiers shared across clipboard capture,
+/// MCP tools, and process plugins.
+pub mod type_ids {
+    pub const UNICODE_STRING: &str = "Unicode String";
+    pub const HTML_ID: &str = "text/html";
+    pub const RTF_ID: &str = "text/rtf";
+    pub const URL: &str = "application/x-java-url";
+    pub const FILE_LIST_ID: &str = "application/x-java-file-list";
+}
+
 /// Ported from Kotlin `PasteTypeTest`.
 #[cfg(test)]
 mod tests {

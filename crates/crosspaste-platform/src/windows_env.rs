@@ -7,9 +7,9 @@ use std::ptr;
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ,
-    REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY,
+    REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW,
+    RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
@@ -53,15 +53,20 @@ pub fn expand_env(value: &str) -> String {
     String::from_utf16_lossy(&buf[..len])
 }
 
-/// Reads raw (unexpanded) `Path` string and whether its type is `REG_EXPAND_SZ`.
-/// Missing value returns `Ok((None, true))`.
-fn read_raw_path(root: HKEY, key_path: &str) -> io::Result<(Option<String>, bool)> {
-    let subkey_w = to_wide_nul(key_path);
-    let value_w = to_wide_nul(PATH_VALUE);
+/// Reads a `REG_SZ` / `REG_EXPAND_SZ` string value from `root\subkey`, returning `(value, is_expandable)`.
+/// Missing keys or values return `Ok((None, true))`.
+fn read_raw_string(
+    root: HKEY,
+    subkey: &str,
+    value_name: &str,
+    access: u32,
+) -> io::Result<(Option<String>, bool)> {
+    let subkey_w = to_wide_nul(subkey);
+    let value_w = to_wide_nul(value_name);
     let mut hkey: HKEY = ptr::null_mut();
 
     // SAFETY: `subkey_w` is NUL-terminated UTF-16.
-    let open_status = unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+    let open_status = unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, access, &mut hkey) };
     if open_status == ERROR_FILE_NOT_FOUND {
         return Ok((None, true));
     }
@@ -119,31 +124,15 @@ fn read_raw_path(root: HKEY, key_path: &str) -> io::Result<(Option<String>, bool
     Ok((Some(String::from_utf16_lossy(&slice[..end])), expandable))
 }
 
-/// Reads the raw HKCU `Environment\Path` value and whether it is `REG_EXPAND_SZ`.
-pub fn read_raw_user_path() -> io::Result<(Option<String>, bool)> {
-    read_raw_path(HKEY_CURRENT_USER, USER_ENV_KEY)
-}
-
-/// Reads and expands HKCU `Environment\Path`.
-pub fn read_expanded_user_path() -> Option<String> {
-    read_raw_user_path()
-        .ok()
-        .and_then(|(raw, _)| raw)
-        .map(|s| expand_env(&s))
-}
-
-/// Reads and expands HKLM `...\Environment\Path`.
-pub fn read_expanded_machine_path() -> Option<String> {
-    read_raw_path(HKEY_LOCAL_MACHINE, MACHINE_ENV_KEY)
-        .ok()
-        .and_then(|(raw, _)| raw)
-        .map(|s| expand_env(&s))
-}
-
-/// Writes HKCU `Environment\Path` as `REG_EXPAND_SZ` or `REG_SZ`.
-pub fn write_user_path(value: &str, expandable: bool) -> io::Result<()> {
-    let subkey_w = to_wide_nul(USER_ENV_KEY);
-    let value_w = to_wide_nul(PATH_VALUE);
+/// Writes a `REG_SZ` or `REG_EXPAND_SZ` value under `HKCU\subkey`.
+fn write_hkcu_string_typed(
+    subkey: &str,
+    value_name: &str,
+    value: &str,
+    expandable: bool,
+) -> io::Result<()> {
+    let subkey_w = to_wide_nul(subkey);
+    let value_w = to_wide_nul(value_name);
     let data_w = to_wide_nul(value);
     let mut hkey: HKEY = ptr::null_mut();
 
@@ -167,7 +156,8 @@ pub fn write_user_path(value: &str, expandable: bool) -> io::Result<()> {
     let _guard = HkeyGuard(hkey);
 
     let reg_type = if expandable { REG_EXPAND_SZ } else { REG_SZ };
-    let byte_len = (data_w.len() * 2) as u32;
+    let byte_len = u32::try_from(data_w.len() * 2)
+        .map_err(|_| io::Error::other("registry value too large"))?;
     // SAFETY: `data_w` is NUL-terminated UTF-16 with length `byte_len` bytes.
     let set_status = unsafe {
         RegSetValueExW(
@@ -183,6 +173,97 @@ pub fn write_user_path(value: &str, expandable: bool) -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(set_status as i32));
     }
     Ok(())
+}
+
+/// Reads a `REG_SZ` / `REG_EXPAND_SZ` string value under `HKCU\subkey`.
+pub fn read_hkcu_string(subkey: &str, value_name: &str) -> io::Result<Option<String>> {
+    read_raw_string(HKEY_CURRENT_USER, subkey, value_name, KEY_READ).map(|(value, _)| value)
+}
+
+/// Writes a `REG_SZ` string value under `HKCU\subkey`.
+pub fn write_hkcu_string(subkey: &str, value_name: &str, value: &str) -> io::Result<()> {
+    write_hkcu_string_typed(subkey, value_name, value, false)
+}
+
+/// Deletes a named value under `HKCU\subkey` (succeeds if the key or value is already absent).
+pub fn delete_hkcu_value(subkey: &str, value_name: &str) -> io::Result<()> {
+    let subkey_w = to_wide_nul(subkey);
+    let value_w = to_wide_nul(value_name);
+    let mut hkey: HKEY = ptr::null_mut();
+
+    // SAFETY: `subkey_w` is NUL-terminated UTF-16.
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if open_status == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    if open_status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(open_status as i32));
+    }
+    let _guard = HkeyGuard(hkey);
+
+    // SAFETY: `hkey` is open with `KEY_SET_VALUE`, and `value_w` is NUL-terminated UTF-16.
+    let delete_status = unsafe { RegDeleteValueW(hkey, value_w.as_ptr()) };
+    if delete_status == ERROR_SUCCESS || delete_status == ERROR_FILE_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(delete_status as i32))
+    }
+}
+
+/// Best-effort deletion of an empty `HKCU\subkey` (used by tests to clean up temporary keys).
+pub fn delete_hkcu_key(subkey: &str) {
+    let subkey_w = to_wide_nul(subkey);
+    // SAFETY: `subkey_w` is NUL-terminated UTF-16.
+    unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, subkey_w.as_ptr()) };
+}
+
+/// Reads a `REG_SZ` / `REG_EXPAND_SZ` string value from the 64-bit registry view
+/// (`KEY_READ | KEY_WOW64_64KEY`) under `HKLM` (`hklm = true`) or `HKCU` (`hklm = false`).
+pub fn read_string_wow64_64(
+    hklm: bool,
+    subkey: &str,
+    value_name: &str,
+) -> io::Result<Option<String>> {
+    let root = if hklm {
+        HKEY_LOCAL_MACHINE
+    } else {
+        HKEY_CURRENT_USER
+    };
+    read_raw_string(root, subkey, value_name, KEY_READ | KEY_WOW64_64KEY).map(|(value, _)| value)
+}
+
+/// Reads the raw HKCU `Environment\Path` value and whether it is `REG_EXPAND_SZ`.
+pub fn read_raw_user_path() -> io::Result<(Option<String>, bool)> {
+    read_raw_string(HKEY_CURRENT_USER, USER_ENV_KEY, PATH_VALUE, KEY_READ)
+}
+
+/// Reads and expands HKCU `Environment\Path`.
+pub fn read_expanded_user_path() -> Option<String> {
+    read_raw_user_path()
+        .ok()
+        .and_then(|(raw, _)| raw)
+        .map(|s| expand_env(&s))
+}
+
+/// Reads and expands HKLM `...\Environment\Path`.
+pub fn read_expanded_machine_path() -> Option<String> {
+    read_raw_string(HKEY_LOCAL_MACHINE, MACHINE_ENV_KEY, PATH_VALUE, KEY_READ)
+        .ok()
+        .and_then(|(raw, _)| raw)
+        .map(|s| expand_env(&s))
+}
+
+/// Writes HKCU `Environment\Path` as `REG_EXPAND_SZ` or `REG_SZ`.
+pub fn write_user_path(value: &str, expandable: bool) -> io::Result<()> {
+    write_hkcu_string_typed(USER_ENV_KEY, PATH_VALUE, value, expandable)
 }
 
 /// Broadcasts `WM_SETTINGCHANGE("Environment")` so Explorer and new shells observe PATH updates.

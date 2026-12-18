@@ -300,107 +300,22 @@ fn machine_id() -> io::Result<Option<String>> {
 /// (`RegOpenKeyExW` + `RegQueryValueExW` with `KEY_WOW64_64KEY`).
 #[cfg(windows)]
 pub(crate) fn reg_query(key: &str, value: &str) -> Option<String> {
-    use std::ptr;
-
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, REG_EXPAND_SZ,
-        REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
-    };
-
-    struct HkeyGuard(HKEY);
-    impl Drop for HkeyGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` is an open registry key handle.
-                unsafe {
-                    RegCloseKey(self.0);
-                }
-            }
-        }
-    }
-
     let (root, subkey) = split_registry_root(key)?;
-    let root_hkey = match root {
-        RegRoot::Hklm => HKEY_LOCAL_MACHINE,
-        RegRoot::Hkcu => HKEY_CURRENT_USER,
-    };
-    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
-    let value_w: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut hkey: HKEY = ptr::null_mut();
-
-    // SAFETY: `subkey_w` is NUL-terminated UTF-16.
-    let open_status = unsafe {
-        RegOpenKeyExW(
-            root_hkey,
-            subkey_w.as_ptr(),
-            0,
-            KEY_READ | KEY_WOW64_64KEY,
-            &mut hkey,
-        )
-    };
-    if open_status != ERROR_SUCCESS {
-        if open_status != ERROR_FILE_NOT_FOUND {
-            tracing::warn!("failed to open registry key {key}: win32 error {open_status}");
+    match crosspaste_platform::windows_env::read_string_wow64_64(
+        root == RegRoot::Hklm,
+        subkey,
+        value,
+    ) {
+        Ok(Some(raw)) => {
+            let trimmed = raw.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
         }
-        return None;
-    }
-    let _guard = HkeyGuard(hkey);
-
-    let mut value_type: u32 = 0;
-    let mut byte_len: u32 = 0;
-    // SAFETY: First query determines required byte buffer length.
-    let size_status = unsafe {
-        RegQueryValueExW(
-            hkey,
-            value_w.as_ptr(),
-            ptr::null(),
-            &mut value_type,
-            ptr::null_mut(),
-            &mut byte_len,
-        )
-    };
-    if size_status != ERROR_SUCCESS {
-        if size_status != ERROR_FILE_NOT_FOUND {
-            tracing::warn!(
-                "failed to query registry value {key}\\{value}: win32 error {size_status}"
-            );
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!("failed to query registry value {key}\\{value}: {error}");
+            None
         }
-        return None;
     }
-    if value_type != REG_SZ && value_type != REG_EXPAND_SZ {
-        return None;
-    }
-
-    let word_len = (byte_len as usize).div_ceil(2);
-    if word_len == 0 {
-        return None;
-    }
-    let mut buf = vec![0u16; word_len];
-    let mut actual_bytes = (buf.len() * 2) as u32;
-    // SAFETY: `buf` is writable for `actual_bytes` bytes.
-    let read_status = unsafe {
-        RegQueryValueExW(
-            hkey,
-            value_w.as_ptr(),
-            ptr::null(),
-            &mut value_type,
-            buf.as_mut_ptr().cast::<u8>(),
-            &mut actual_bytes,
-        )
-    };
-    if read_status != ERROR_SUCCESS {
-        tracing::warn!("failed to read registry value {key}\\{value}: win32 error {read_status}");
-        return None;
-    }
-    let valid_words = (actual_bytes as usize / 2).min(buf.len());
-    let trimmed = &buf[..valid_words];
-    let end = trimmed
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(trimmed.len());
-    let result = String::from_utf16_lossy(&trimmed[..end]).trim().to_string();
-    (!result.is_empty()).then_some(result)
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]

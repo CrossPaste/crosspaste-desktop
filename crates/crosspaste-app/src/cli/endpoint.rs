@@ -2,7 +2,9 @@
 //! (1:1 port of Kotlin `CliEndpointFile.kt`).
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
+#[cfg(not(windows))]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -120,209 +122,17 @@ fn write_atomically(path: &Path, endpoint: &CliEndpoint) -> io::Result<()> {
 
 #[cfg(windows)]
 fn write_atomically(path: &Path, endpoint: &CliEndpoint) -> io::Result<()> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
-    use std::ptr;
-
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-    };
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SDDL_REVISION_1,
-    };
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-        TokenUser,
-    };
-    use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, GetVolumeInformationByHandleW,
-        MOVEFILE_REPLACE_EXISTING, MoveFileExW,
-    };
-    use windows_sys::Win32::System::SystemServices::FILE_PERSISTENT_ACLS;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    struct HandleGuard(HANDLE);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-                unsafe {
-                    CloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    struct LocalMemGuard(*mut core::ffi::c_void);
-    impl Drop for LocalMemGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    LocalFree(self.0);
-                }
-            }
-        }
-    }
-
-    fn wide_null(s: &OsStr) -> Vec<u16> {
-        s.encode_wide().chain(std::iter::once(0)).collect()
-    }
-
-    fn current_user_sid_string() -> io::Result<String> {
-        let mut token: HANDLE = ptr::null_mut();
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let _token_guard = HandleGuard(token);
-
-        let mut needed: u32 = 0;
-        let _ = unsafe { GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed) };
-        if needed == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let word_count = (needed as usize).div_ceil(std::mem::size_of::<usize>());
-        let mut buf = vec![0usize; word_count];
-        if unsafe {
-            GetTokenInformation(
-                token,
-                TokenUser,
-                buf.as_mut_ptr().cast(),
-                needed,
-                &mut needed,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-
-        let token_user = buf.as_ptr().cast::<TOKEN_USER>();
-        let sid = unsafe { (*token_user).User.Sid };
-        let mut sid_ptr: *mut u16 = ptr::null_mut();
-        if unsafe { ConvertSidToStringSidW(sid, &mut sid_ptr) } == 0 || sid_ptr.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let _sid_guard = LocalMemGuard(sid_ptr.cast());
-
-        let mut len = 0usize;
-        while unsafe { *sid_ptr.add(len) } != 0 {
-            len += 1;
-        }
-        let slice = unsafe { std::slice::from_raw_parts(sid_ptr, len) };
-        Ok(String::from_utf16_lossy(slice))
-    }
-
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "endpoint path has no parent")
     })?;
-    fs::create_dir_all(parent)?;
     let encoded = serde_json::to_string_pretty(endpoint)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-    // Build a protected DACL (`D:P`) granting access strictly to the current user SID and
-    // Local System so inherited ACLs from any parent directory cannot expose `authToken`.
-    let sid_str = current_user_sid_string()?;
-    let sddl = format!("D:P(A;;FA;;;{sid_str})(A;;FA;;;SY)");
-    let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide_sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sd,
-            ptr::null_mut(),
-        )
-    } == 0
-        || sd.is_null()
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let _sd_guard = LocalMemGuard(sd);
-
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd,
-        bInheritHandle: 0,
-    };
-
     let tmp_path = parent.join(format!(
         "{CLI_ENDPOINT_FILE_NAME}.{}.{}.tmp",
         std::process::id(),
         uuid::Uuid::new_v4().simple()
     ));
-    let wide_tmp = wide_null(tmp_path.as_os_str());
-    let handle = unsafe {
-        CreateFileW(
-            wide_tmp.as_ptr(),
-            GENERIC_WRITE,
-            0,
-            &sa,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
-            ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-
-    let mut file = unsafe { fs::File::from_raw_handle(handle) };
-
-    // Refuse to write bearer credentials onto filesystems that do not enforce persistent ACLs
-    // (such as FAT32/exFAT removable volumes).
-    let mut fs_flags: u32 = 0;
-    let vol_ok = unsafe {
-        GetVolumeInformationByHandleW(
-            file.as_raw_handle(),
-            ptr::null_mut(),
-            0,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &mut fs_flags,
-            ptr::null_mut(),
-            0,
-        )
-    };
-    if vol_ok == 0 {
-        let err = io::Error::last_os_error();
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if (fs_flags & FILE_PERSISTENT_ACLS) == 0 {
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "CLI endpoint directory filesystem does not support persistent Windows ACLs",
-        ));
-    }
-
-    if let Err(err) = file
-        .write_all(encoded.as_bytes())
-        .and_then(|()| file.sync_all())
-    {
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    drop(file);
-
-    // Same-volume rename preserves the source file's explicit protected DACL (`D:P`).
-    let wide_dest = wide_null(path.as_os_str());
-    if unsafe {
-        MoveFileExW(
-            wide_tmp.as_ptr(),
-            wide_dest.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING,
-        )
-    } == 0
-    {
-        let err = io::Error::last_os_error();
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
+    crosspaste_platform::os_fs::write_owner_only_atomic(path, &tmp_path, encoded.as_bytes())
 }
 
 fn delete_quietly(path: &Path) {

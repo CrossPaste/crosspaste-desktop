@@ -1,21 +1,39 @@
 //! Port of Kotlin `com.crosspaste.plugin.ProcessPluginRunner` and `CliPasteDetailDto` stdin shape.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
-use crosspaste_core::paste::{PasteData, PasteItem, PasteType, create, reader};
+use crosspaste_core::paste::{PasteData, PasteItem, PasteType, create, reader, type_ids};
 use crosspaste_storage::paste::SqlPasteTagDao;
 use crosspaste_storage::paste::files::get_file_paths;
 use crosspaste_storage::path::UserDataPathProvider;
 use serde::Serialize;
 
-use crate::paste::paste_release_service::PasteReleaseService;
-use crate::paste::pasteboard_service::PasteboardService;
-use crate::paste::plugin::type_plugin::DesktopTextTypePlugin;
-
 use super::compatibility::PluginEnvironment;
 use super::executor::{PluginProcessResult, ProcessPluginExecutor};
 use super::manifest::PluginOutput;
 use super::repository::LocalPlugin;
+
+/// Application-provided sink for applying plugin output back to local history and the clipboard.
+pub trait PluginPasteSink: Send + Sync + 'static {
+    /// Persists a locally generated paste item (invoked on a blocking worker thread).
+    /// Returns `Ok(None)` when the item is rejected by size limits.
+    fn create_local_paste(
+        &self,
+        app_instance_id: &str,
+        paste_item: PasteItem,
+        source: &str,
+    ) -> Result<Option<i64>, String>;
+
+    /// Writes a newly created paste item to the OS clipboard.
+    /// Returns `false` if clipboard access is unavailable or writing fails.
+    fn write_clipboard(
+        &self,
+        paste_id: i64,
+        paste_item: PasteItem,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
+}
 
 pub const APP_SOURCE_NAME: &str = "CrossPaste";
 const MAX_ERROR_DETAIL_CHARS: usize = 300;
@@ -126,8 +144,7 @@ pub struct ProcessPluginRunner {
     app_instance_id: String,
     environment: PluginEnvironment,
     executor: ProcessPluginExecutor,
-    pasteboard_service: Option<Arc<PasteboardService>>,
-    paste_release_service: Arc<PasteReleaseService>,
+    paste_sink: Arc<dyn PluginPasteSink>,
     paste_tag_dao: Arc<SqlPasteTagDao>,
     user_data_path_provider: Arc<UserDataPathProvider>,
 }
@@ -137,8 +154,7 @@ impl ProcessPluginRunner {
         app_instance_id: String,
         environment: PluginEnvironment,
         executor: ProcessPluginExecutor,
-        pasteboard_service: Option<Arc<PasteboardService>>,
-        paste_release_service: Arc<PasteReleaseService>,
+        paste_sink: Arc<dyn PluginPasteSink>,
         paste_tag_dao: Arc<SqlPasteTagDao>,
         user_data_path_provider: Arc<UserDataPathProvider>,
     ) -> Self {
@@ -146,8 +162,7 @@ impl ProcessPluginRunner {
             app_instance_id,
             environment,
             executor,
-            pasteboard_service,
-            paste_release_service,
+            paste_sink,
             paste_tag_dao,
             user_data_path_provider,
         }
@@ -315,16 +330,7 @@ impl ProcessPluginRunner {
                         };
                     }
                 };
-                let Some(pasteboard) = &self.pasteboard_service else {
-                    return PluginExecutionOutcome::Failed {
-                        plugin_name,
-                        kind: PluginFailureKind::CopyFailed,
-                    };
-                };
-                if pasteboard
-                    .try_write_pasteboard_item_with_id(Some(paste_id), &paste_item, true)
-                    .await
-                {
+                if self.paste_sink.write_clipboard(paste_id, paste_item).await {
                     PluginExecutionOutcome::ReplacedClipboard {
                         plugin_name,
                         paste_id,
@@ -362,20 +368,19 @@ impl ProcessPluginRunner {
     }
 
     async fn create_local_paste(&self, paste_item: PasteItem) -> Result<Option<i64>, String> {
-        let release = self.paste_release_service.clone();
+        let paste_sink = self.paste_sink.clone();
         let app_instance_id = self.app_instance_id.clone();
         tokio::task::spawn_blocking(move || {
-            release.create_local_paste_data(&app_instance_id, paste_item, APP_SOURCE_NAME)
+            paste_sink.create_local_paste(&app_instance_id, paste_item, APP_SOURCE_NAME)
         })
         .await
         .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
     }
 }
 
 fn text_paste_item(text: String) -> PasteItem {
     PasteItem::Text(create::text(
-        vec![DesktopTextTypePlugin::UNICODE_STRING.to_owned()],
+        vec![type_ids::UNICODE_STRING.to_owned()],
         text,
         None,
     ))
@@ -439,13 +444,54 @@ mod tests {
         use indexmap::IndexMap;
 
         use super::*;
-        use crate::paste::plugin::process_plugin::process_plugins;
-        use crate::plugin::compatibility::RUNTIME_PROCESS;
-        use crate::plugin::manifest::{PluginManifest, PluginPlatform};
+        use crate::compatibility::RUNTIME_PROCESS;
+        use crate::manifest::{PluginManifest, PluginPlatform};
+
+        struct TestPasteSink {
+            paste_dao: Arc<SqlPasteDao>,
+            max_non_file_bytes: i64,
+        }
+
+        impl PluginPasteSink for TestPasteSink {
+            fn create_local_paste(
+                &self,
+                app_instance_id: &str,
+                paste_item: PasteItem,
+                source: &str,
+            ) -> Result<Option<i64>, String> {
+                if paste_item.size() > self.max_non_file_bytes {
+                    return Ok(None);
+                }
+                let paste = PasteData {
+                    app_instance_id: app_instance_id.to_owned(),
+                    paste_appear_item: Some(paste_item.clone()),
+                    paste_collection: PasteCollection::default(),
+                    paste_type: paste_item.paste_type().code,
+                    source: Some(source.to_owned()),
+                    size: paste_item.size(),
+                    hash: paste_item.hash().to_owned(),
+                    paste_state: paste_state::LOADED,
+                    create_time: 0,
+                    ..PasteData::default()
+                };
+                self.paste_dao
+                    .create_paste_data(&paste, Some(paste_state::LOADED))
+                    .map(Some)
+                    .map_err(|error| error.to_string())
+            }
+
+            fn write_clipboard(
+                &self,
+                _paste_id: i64,
+                _paste_item: PasteItem,
+            ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+                Box::pin(async { false })
+            }
+        }
 
         fn test_paste_data() -> PasteData {
             let item = PasteItem::Text(create::text(
-                vec![DesktopTextTypePlugin::UNICODE_STRING.to_owned()],
+                vec![type_ids::UNICODE_STRING.to_owned()],
                 "hello".to_owned(),
                 None,
             ));
@@ -514,11 +560,10 @@ mod tests {
                 provider.clone(),
             ));
             let tag_dao = Arc::new(SqlPasteTagDao::new(database));
-            let release = Arc::new(PasteReleaseService::new(
-                paste_dao.clone(),
-                provider.clone(),
-                process_plugins(max_non_file_bytes, provider.clone()),
-            ));
+            let sink = Arc::new(TestPasteSink {
+                paste_dao: paste_dao.clone(),
+                max_non_file_bytes,
+            });
             let env = PluginEnvironment {
                 platform: Platform {
                     name: Platform::MACOS.to_owned(),
@@ -533,8 +578,7 @@ mod tests {
                 "app".to_owned(),
                 env,
                 ProcessPluginExecutor::default(),
-                None,
-                release,
+                sink,
                 tag_dao,
                 provider,
             );

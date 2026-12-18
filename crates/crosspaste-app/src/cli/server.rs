@@ -226,7 +226,7 @@ fn resolve_posix_socket_path(base_dir: &Path, endpoint_file_path: &Path) -> io::
 
     let raw_user = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_else(|_| unsafe { libc::geteuid().to_string() });
+        .unwrap_or_else(|_| crosspaste_platform::os_fs::effective_uid().to_string());
     let sanitized: String = raw_user
         .chars()
         .map(|c| {
@@ -251,7 +251,7 @@ fn resolve_posix_socket_path(base_dir: &Path, endpoint_file_path: &Path) -> io::
             ),
         ));
     }
-    let euid = unsafe { libc::geteuid() };
+    let euid = crosspaste_platform::os_fs::effective_uid();
     if meta.uid() != euid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,

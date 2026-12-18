@@ -275,7 +275,7 @@ fn cli_server_full_lifecycle_and_api_endpoints() {
     assert!(
         host.app()
             .unwrap()
-            .pairing_protocol_v3_service
+            .pairing_protocol_v3_service()
             .acceptance_window()
             .is_open(),
         "GET /cli/pair/token?arm=start must open the v3 acceptance window"
@@ -866,7 +866,7 @@ fn token_cli_subcommand_handles_empty_json_and_wait_timeout() {
     assert!(
         host.app()
             .unwrap()
-            .pairing_protocol_v3_service
+            .pairing_protocol_v3_service()
             .acceptance_window()
             .is_open(),
         "token --wait must open the v3 acceptance window"

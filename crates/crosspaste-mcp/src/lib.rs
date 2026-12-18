@@ -218,7 +218,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::paste::system_image_writer;
+    use crosspaste_platform::image::system_image_writer;
 
     struct TestFixture {
         _dir: tempfile::TempDir,

@@ -1,0 +1,27 @@
+[package]
+name = "crosspaste-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "CrossPaste Native Desktop built-in MCP server"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+base64 = { workspace = true }
+crosspaste-core = { path = "../crosspaste-core" }
+crosspaste-platform = { path = "../crosspaste-platform" }
+crosspaste-storage = { path = "../crosspaste-storage" }
+futures-util = { version = "0.3", default-features = false }
+indexmap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["net", "sync", "time"] }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

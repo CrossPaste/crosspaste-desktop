@@ -63,7 +63,7 @@ pub fn parse_target(arg: &str) -> Result<HostAndPort, String> {
 
 pub async fn run_pair(app: &AppModule, to: &HostAndPort) -> Result<(), String> {
     let peer = app
-        .sync_client_api
+        .sync_client_api()
         .sync_info(to)
         .await
         .map_err(|e| format!("cannot reach {to}: {e:?}"))?;
@@ -85,11 +85,11 @@ pub async fn run_pair(app: &AppModule, to: &HostAndPort) -> Result<(), String> {
     );
 
     // Kotlin `showPairingCode`: the peer shows its PIN and opens its acceptance window.
-    if let Err(e) = app.sync_client_api.show_pairing_code(to).await {
+    if let Err(e) = app.sync_client_api().show_pairing_code(to).await {
         return Err(show_pairing_code_failure(&e, &peer_name));
     }
 
-    let service = &app.pairing_protocol_v3_service;
+    let service = app.pairing_protocol_v3_service();
     let session_id = match service.start_pairing(&peer_id, &device_name, to).await {
         PairingV3StartResult::Started {
             session_id,

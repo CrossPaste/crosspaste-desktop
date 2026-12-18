@@ -94,3 +94,117 @@ impl DroppedPastePayload {
         PasteboardContents { representations }
     }
 }
+
+/// Bridges [`crosspaste_plugin::PluginPasteSink`] onto the desktop application's
+/// [`PasteReleaseService`] and optional [`PasteboardService`].
+pub struct AppPluginPasteSink {
+    paste_release_service: std::sync::Arc<paste_release_service::PasteReleaseService>,
+    pasteboard_service: Option<std::sync::Arc<PasteboardService>>,
+}
+
+impl AppPluginPasteSink {
+    pub fn new(
+        paste_release_service: std::sync::Arc<paste_release_service::PasteReleaseService>,
+        pasteboard_service: Option<std::sync::Arc<PasteboardService>>,
+    ) -> Self {
+        Self {
+            paste_release_service,
+            pasteboard_service,
+        }
+    }
+}
+
+impl crosspaste_plugin::PluginPasteSink for AppPluginPasteSink {
+    fn create_local_paste(
+        &self,
+        app_instance_id: &str,
+        paste_item: crosspaste_core::paste::PasteItem,
+        source: &str,
+    ) -> Result<Option<i64>, String> {
+        self.paste_release_service
+            .create_local_paste_data(app_instance_id, paste_item, source)
+            .map_err(|error| error.to_string())
+    }
+
+    fn write_clipboard(
+        &self,
+        paste_id: i64,
+        paste_item: crosspaste_core::paste::PasteItem,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        Box::pin(async move {
+            let Some(pasteboard) = &self.pasteboard_service else {
+                return false;
+            };
+            pasteboard
+                .try_write_pasteboard_item_with_id(Some(paste_id), &paste_item, true)
+                .await
+        })
+    }
+}
+
+#[cfg(test)]
+mod plugin_sink_tests {
+    use std::sync::Arc;
+
+    use crosspaste_core::app_info::AppInfo;
+    use crosspaste_core::paste::{PasteItem, create, reader, type_ids};
+    use crosspaste_plugin::PluginPasteSink;
+    use crosspaste_storage::Database;
+    use crosspaste_storage::paste::SqlPasteDao;
+    use crosspaste_storage::path::UserDataPathProvider;
+
+    use super::AppPluginPasteSink;
+    use super::paste_release_service::PasteReleaseService;
+    use super::plugin::process_plugin::process_plugins;
+
+    #[tokio::test]
+    async fn app_plugin_paste_sink_persists_within_limit_and_discards_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        let provider = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let app_info = AppInfo {
+            app_instance_id: "app".to_owned(),
+            app_version: "3.0.0".to_owned(),
+            app_revision: "rev".to_owned(),
+            user_name: "user".to_owned(),
+            pairing_version: None,
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
+        };
+        let paste_dao = Arc::new(SqlPasteDao::new(app_info, database, provider.clone()));
+        let release = Arc::new(PasteReleaseService::new(
+            paste_dao.clone(),
+            provider.clone(),
+            process_plugins(8, provider),
+        ));
+        let sink = AppPluginPasteSink::new(release, None);
+
+        let small = PasteItem::Text(create::text(
+            vec![type_ids::UNICODE_STRING.to_owned()],
+            "HELLO".to_owned(),
+            None,
+        ));
+        let id = sink
+            .create_local_paste("app", small.clone(), "CrossPaste")
+            .unwrap()
+            .expect("within limit should persist");
+        let saved = paste_dao.get_loaded_paste_data(id).unwrap().unwrap();
+        assert_eq!(saved.source.as_deref(), Some("CrossPaste"));
+        assert_eq!(
+            saved.paste_appear_item.as_ref().map(reader::get_summary),
+            Some("HELLO".to_owned())
+        );
+
+        let oversized = PasteItem::Text(create::text(
+            vec![type_ids::UNICODE_STRING.to_owned()],
+            "this output is definitely larger than eight bytes".to_owned(),
+            None,
+        ));
+        assert_eq!(
+            sink.create_local_paste("app", oversized, "CrossPaste")
+                .unwrap(),
+            None
+        );
+        assert!(!sink.write_clipboard(id, small).await);
+    }
+}

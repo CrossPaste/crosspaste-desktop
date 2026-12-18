@@ -273,7 +273,7 @@ pub struct DesktopTextTypePlugin;
 impl DesktopTextTypePlugin {
     /// The first of Kotlin's text identities (`Unicode String`, `text/plain`, `Plain Text`):
     /// the one its distinct step keeps.
-    pub const UNICODE_STRING: &'static str = "Unicode String";
+    pub const UNICODE_STRING: &'static str = crosspaste_core::paste::type_ids::UNICODE_STRING;
 }
 
 impl PasteTypePlugin for DesktopTextTypePlugin {
@@ -328,7 +328,7 @@ impl PasteTypePlugin for DesktopTextTypePlugin {
 pub struct DesktopHtmlTypePlugin;
 
 impl DesktopHtmlTypePlugin {
-    pub const HTML_ID: &'static str = "text/html";
+    pub const HTML_ID: &'static str = crosspaste_core::paste::type_ids::HTML_ID;
 }
 
 impl PasteTypePlugin for DesktopHtmlTypePlugin {
@@ -388,7 +388,7 @@ impl PasteTypePlugin for DesktopHtmlTypePlugin {
 pub struct DesktopRtfTypePlugin;
 
 impl DesktopRtfTypePlugin {
-    pub const RTF_ID: &'static str = "text/rtf";
+    pub const RTF_ID: &'static str = crosspaste_core::paste::type_ids::RTF_ID;
 }
 
 impl PasteTypePlugin for DesktopRtfTypePlugin {
@@ -446,7 +446,7 @@ impl PasteTypePlugin for DesktopRtfTypePlugin {
 pub struct DesktopUrlTypePlugin;
 
 impl DesktopUrlTypePlugin {
-    pub const URL: &'static str = "application/x-java-url";
+    pub const URL: &'static str = crosspaste_core::paste::type_ids::URL;
 }
 
 impl PasteTypePlugin for DesktopUrlTypePlugin {
@@ -506,7 +506,7 @@ pub struct DesktopFilesTypePlugin {
 }
 
 impl DesktopFilesTypePlugin {
-    pub const FILE_LIST_ID: &'static str = "application/x-java-file-list";
+    pub const FILE_LIST_ID: &'static str = crosspaste_core::paste::type_ids::FILE_LIST_ID;
 }
 
 impl PasteTypePlugin for DesktopFilesTypePlugin {

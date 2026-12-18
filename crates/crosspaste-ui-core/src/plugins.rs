@@ -150,12 +150,15 @@ impl PluginsService {
     ) -> Arc<Self> {
         let extra_dirs = plugin_extra_path_dirs(&repository.environment().platform);
         let executor = ProcessPluginExecutor::new(extra_dirs);
+        let paste_sink = Arc::new(crosspaste_app::paste::AppPluginPasteSink::new(
+            paste_release_service,
+            pasteboard_service,
+        ));
         let runner = Arc::new(ProcessPluginRunner::new(
             app_instance_id,
             repository.environment().clone(),
             executor,
-            pasteboard_service,
-            paste_release_service,
+            paste_sink,
             paste_tag_dao,
             user_data_path_provider,
         ));

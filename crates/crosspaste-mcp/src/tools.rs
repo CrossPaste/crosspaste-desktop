@@ -21,9 +21,7 @@ use crosspaste_storage::paste::{PasteSearch, SqlPasteDao, SqlPasteTagDao};
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
 
-use crate::paste::plugin::type_plugin::{
-    DesktopFilesTypePlugin, DesktopHtmlTypePlugin, DesktopRtfTypePlugin, DesktopUrlTypePlugin,
-};
+use crosspaste_core::paste::type_ids;
 
 use super::formatter::{MAX_EDGE, MAX_IMAGES, McpPasteItemFormatter};
 use super::protocol::{CallToolResult, ContentBlock, ToolAnnotations, ToolDescriptor};
@@ -486,11 +484,7 @@ fn build_paste_data(
 ) -> Result<PasteData, String> {
     let (paste_item, paste_type) = match item_type {
         "url" => (
-            PasteItem::Url(create::url(
-                vec![DesktopUrlTypePlugin::URL.to_owned()],
-                content,
-                None,
-            )),
+            PasteItem::Url(create::url(vec![type_ids::URL.to_owned()], content, None)),
             PasteType::URL,
         ),
         "html" => {
@@ -502,7 +496,7 @@ fn build_paste_data(
             }
             (
                 PasteItem::Html(create::html(
-                    vec![DesktopHtmlTypePlugin::HTML_ID.to_owned()],
+                    vec![type_ids::HTML_ID.to_owned()],
                     content.to_owned(),
                     None,
                 )),
@@ -515,7 +509,7 @@ fn build_paste_data(
             }
             (
                 PasteItem::Rtf(create::rtf(
-                    vec![DesktopRtfTypePlugin::RTF_ID.to_owned()],
+                    vec![type_ids::RTF_ID.to_owned()],
                     content.to_owned(),
                     None,
                 )),
@@ -615,7 +609,7 @@ fn create_file_paste_item(
         ))
     } else {
         PasteItem::Files(create::files(
-            vec![DesktopFilesTypePlugin::FILE_LIST_ID.to_owned()],
+            vec![type_ids::FILE_LIST_ID.to_owned()],
             base_path,
             relative_path_list,
             tree_map,

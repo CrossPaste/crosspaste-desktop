@@ -100,7 +100,7 @@ pub(super) fn run_headless() -> ExitCode {
 
     let pins = host.runtime_handle().zip(host.app()).map(|(rt, app)| {
         let sessions = app
-            .pairing_protocol_v3_service
+            .pairing_protocol_v3_service()
             .session_store()
             .subscribe_ui_sessions();
         rt.spawn(pin_display::run(sessions))

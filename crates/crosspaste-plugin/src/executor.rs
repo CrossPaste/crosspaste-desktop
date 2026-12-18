@@ -273,14 +273,8 @@ async fn abort_and_reap(task: Option<tokio::task::JoinHandle<()>>) {
 
 async fn kill_process_tree(child: &mut Child, pid: Option<u32>) {
     #[cfg(unix)]
-    if let Some(pid) = pid
-        && let Ok(pgid) = i32::try_from(pid)
-        && pgid > 0
-    {
-        // SAFETY: Sending SIGKILL to the dedicated process group we created with `process_group(0)`.
-        unsafe {
-            libc::kill(-pgid, libc::SIGKILL);
-        }
+    if let Some(pid) = pid {
+        crosspaste_platform::process::kill_process_group(pid);
     }
     #[cfg(windows)]
     if let Some(pid) = pid
@@ -761,36 +755,9 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_executor_kills_process_tree_on_timeout() {
-        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-        use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-            TerminateProcess,
+        use crosspaste_platform::process::{
+            force_terminate_process as force_cleanup_pid, is_process_alive,
         };
-
-        fn is_process_alive(pid: u32) -> bool {
-            // SAFETY: Standard Win32 query on the spawned grandchild PID.
-            unsafe {
-                let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-                if handle.is_null() {
-                    return false;
-                }
-                let mut exit_code: u32 = 0;
-                let ok = GetExitCodeProcess(handle, &mut exit_code);
-                CloseHandle(handle);
-                ok != 0 && exit_code == STILL_ACTIVE as u32
-            }
-        }
-
-        fn force_cleanup_pid(pid: u32) {
-            // SAFETY: Best-effort test cleanup if the assertion fails so no orphan process remains.
-            unsafe {
-                let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-                if !handle.is_null() {
-                    TerminateProcess(handle, 1);
-                    CloseHandle(handle);
-                }
-            }
-        }
 
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("grandchild.pid");

@@ -407,93 +407,13 @@ fn check_destination(base: &Path, paths: &UserDataPathProvider) -> io::Result<()
 
 /// Obtain the identity from the opened handle, so a replacement between opening and
 /// validating the path can never redirect a write.
-#[cfg(unix)]
 pub(super) fn file_identity(file: &File) -> io::Result<String> {
-    Ok(unix_identity(&file.metadata()?))
-}
-
-#[cfg(unix)]
-fn unix_identity(metadata: &fs::Metadata) -> String {
-    use std::os::unix::fs::MetadataExt;
-
-    // Birth time distinguishes a reused device/inode pair on filesystems that report it.
-    let born = metadata
-        .created()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or_else(|| "-".to_owned(), |age| age.as_nanos().to_string());
-    format!("{}:{}:{born}", metadata.dev(), metadata.ino())
-}
-
-#[cfg(windows)]
-pub(super) fn file_identity(file: &File) -> io::Result<String> {
-    use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
-    };
-
-    let mut info = FILE_ID_INFO::default();
-    // SAFETY: the borrowed handle remains open and the API writes a FILE_ID_INFO
-    // into the correctly sized writable buffer for the duration of the call.
-    let ok = unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileIdInfo,
-            (&mut info as *mut FILE_ID_INFO).cast(),
-            std::mem::size_of::<FILE_ID_INFO>() as u32,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if info.FileId.Identifier == [0; 16] {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "file ID unavailable",
-        ));
-    }
-    Ok(format!(
-        "{}:{:032x}:{}",
-        info.VolumeSerialNumber,
-        u128::from_be_bytes(info.FileId.Identifier),
-        file.metadata()?.creation_time(),
-    ))
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(super) fn file_identity(_file: &File) -> io::Result<String> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "file identity unavailable",
-    ))
+    crosspaste_platform::os_fs::file_identity(file)
 }
 
 /// Identify a recorded path without following a replaced final path component.
-#[cfg(unix)]
 pub(super) fn path_identity(path: &Path) -> io::Result<String> {
-    Ok(unix_identity(&fs::symlink_metadata(path)?))
-}
-
-#[cfg(windows)]
-pub(super) fn path_identity(path: &Path) -> io::Result<String> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    };
-
-    let file = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    file_identity(&file)
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(super) fn path_identity(_path: &Path) -> io::Result<String> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "file identity unavailable",
-    ))
+    crosspaste_platform::os_fs::path_identity(path)
 }
 
 /// The configured storage root may itself be a symlink. Never follow links in the

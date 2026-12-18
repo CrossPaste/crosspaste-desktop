@@ -335,7 +335,7 @@ mod tests {
     use crosspaste_storage::Database;
 
     use super::*;
-    use crate::plugin::compatibility::RUNTIME_PROCESS;
+    use crate::compatibility::RUNTIME_PROCESS;
 
     fn test_env() -> PluginEnvironment {
         PluginEnvironment {

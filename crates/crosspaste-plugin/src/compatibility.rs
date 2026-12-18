@@ -311,7 +311,7 @@ mod tests {
     use indexmap::IndexMap;
 
     use super::*;
-    use crate::plugin::manifest::{PluginAction, PluginManifest, PluginPlatform};
+    use crate::manifest::{PluginAction, PluginManifest, PluginPlatform};
 
     const MANIFEST_JSON: &str = r#"{
       "id": "com.example.translate",

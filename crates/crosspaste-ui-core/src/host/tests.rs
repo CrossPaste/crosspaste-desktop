@@ -781,7 +781,7 @@ fn pairing_v3_acceptor_window_and_reject_flow_updates_devices_snapshot() {
         let guard = host.service_host.read().unwrap();
         let sh = guard.as_ref().unwrap();
         let runtime = sh.runtime_handle().unwrap();
-        let pairing = sh.app().unwrap().pairing_protocol_v3_service.clone();
+        let pairing = sh.app().unwrap().pairing_protocol_v3_service().clone();
         let offer = runtime
             .block_on(pairing.handle_intent(&intent, "mobile-phone", Some("127.0.0.1")))
             .expect("acceptor should accept incoming intent while window is open");

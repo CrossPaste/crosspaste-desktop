@@ -23,19 +23,19 @@ pub const BUNDLED_PLUGINS: &[BundledPlugin] = &[BundledPlugin {
     files: &[
         BundledPluginFile {
             name: "manifest.json",
-            bytes: include_bytes!("../../plugins/translate/manifest.json"),
+            bytes: include_bytes!("../plugins/translate/manifest.json"),
         },
         BundledPluginFile {
             name: "run.js",
-            bytes: include_bytes!("../../plugins/translate/run.js"),
+            bytes: include_bytes!("../plugins/translate/run.js"),
         },
         BundledPluginFile {
             name: "run.py",
-            bytes: include_bytes!("../../plugins/translate/run.py"),
+            bytes: include_bytes!("../plugins/translate/run.py"),
         },
         BundledPluginFile {
             name: "run.ps1",
-            bytes: include_bytes!("../../plugins/translate/run.ps1"),
+            bytes: include_bytes!("../plugins/translate/run.ps1"),
         },
     ],
 }];
@@ -114,8 +114,8 @@ mod tests {
     use crosspaste_storage::plugin::PluginStateDao;
 
     use super::*;
-    use crate::plugin::compatibility::{PluginEnvironment, RUNTIME_PROCESS};
-    use crate::plugin::repository::{MANIFEST_FILE_NAME, PluginRepository};
+    use crate::compatibility::{PluginEnvironment, RUNTIME_PROCESS};
+    use crate::repository::{MANIFEST_FILE_NAME, PluginRepository};
 
     #[test]
     fn copies_bundled_plugins_once() {
