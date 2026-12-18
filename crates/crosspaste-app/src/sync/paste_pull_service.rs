@@ -1,7 +1,7 @@
 //! Pulls one recent window for a connected peer and commits its receipts to local history.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::paste::PasteData;
@@ -23,7 +23,7 @@ use crate::sync::file_pull_service::{FilePullService, FileSource, whole_files};
 use crate::sync::file_receive_destination::FileReceiveDestination;
 use crate::sync::files_index::validate_file_transfer_metadata;
 use crate::sync::paste_receive::{PasteDisposition, classify, non_file_limit_bytes};
-use crate::sync::paste_sync_service::PasteSyncService;
+use crate::sync::paste_sync_queue::PasteSyncQueue;
 use crate::sync::source_icon_pull::{IconEndpoint, SourceIconPull};
 use crate::sync::sync_manager::SyncManager;
 
@@ -49,17 +49,17 @@ pub struct PastePullService {
     /// Retry the ID route when a legacy peer changes version or endpoint.
     legacy_peers: Mutex<HashMap<String, (String, HostAndPort)>>,
     open_graph: Option<Arc<dyn OpenGraphSink>>,
-    paste_sync: Option<Weak<PasteSyncService>>,
+    sync_queue: Option<Arc<PasteSyncQueue>>,
 }
 
 impl PastePullService {
     pub fn new(
         paste_dao: Arc<SqlPasteDao>,
-        pull_client: PullClientApi,
+        pull_client: impl Into<Arc<PullClientApi>>,
         sync_manager: Arc<SyncManager>,
         config: &AppConfig,
     ) -> Self {
-        let pull_client = Arc::new(pull_client);
+        let pull_client = pull_client.into();
         Self {
             file_pull: Arc::new(FilePullService::new(
                 paste_dao.clone(),
@@ -79,8 +79,13 @@ impl PastePullService {
             live_downloads: Mutex::new(Some(JoinSet::new())),
             legacy_peers: Mutex::default(),
             open_graph: None,
-            paste_sync: None,
+            sync_queue: None,
         }
+    }
+
+    pub fn with_icon_pull(mut self, icon_pull: Arc<SourceIconPull>) -> Self {
+        self.icon_pull = icon_pull;
+        self
     }
 
     pub fn with_ws_sessions(mut self, sessions: Arc<WsSessionManager>) -> Self {
@@ -104,8 +109,8 @@ impl PastePullService {
         self
     }
 
-    pub fn with_paste_sync(mut self, paste_sync: &Arc<PasteSyncService>) -> Self {
-        self.paste_sync = Some(Arc::downgrade(paste_sync));
+    pub fn with_sync_queue(mut self, sync_queue: Arc<PasteSyncQueue>) -> Self {
+        self.sync_queue = Some(sync_queue);
         self
     }
 
@@ -220,7 +225,7 @@ impl PastePullService {
         let service = self.file_pull.clone();
         let icons = self.icon_pull.clone();
         let pasteboard = self.pasteboard.clone();
-        let paste_sync = self.paste_sync.clone();
+        let sync_queue = self.sync_queue.clone();
         tasks.spawn(async move {
             let _slot = slot;
             match service.download_claimed(&source, claimed).await {
@@ -235,8 +240,8 @@ impl PastePullService {
                     if let Some(pasteboard) = pasteboard {
                         pasteboard.enqueue_remote_paste(paste);
                     }
-                    if let Some(paste_sync) = paste_sync.and_then(|weak| weak.upgrade()) {
-                        paste_sync.enqueue_relay(landed_id, peer.clone(), seen);
+                    if let Some(sync_queue) = sync_queue {
+                        sync_queue.enqueue_relay(landed_id, peer.clone(), seen);
                     }
                 }
                 Ok(None) => {}
@@ -248,28 +253,16 @@ impl PastePullService {
 
     /// Give the sender's optional icon upload a head start, then pull on a cache miss.
     pub fn schedule_pushed_icon(&self, peer: &str, source: String) {
-        let Some(handler) = self.sync_manager.get_sync_handler(peer) else {
-            return;
-        };
-        let info = handler.current_sync_runtime_info();
-        if !info.allow_receive || info.platform.is_extension() {
-            return;
+        if let Some(handler) = self.sync_manager.get_sync_handler(peer) {
+            self.icon_pull.schedule_after_push(peer, source, handler);
         }
-        self.icon_pull
-            .schedule(peer, source, IconEndpoint::AfterPush(handler));
     }
 
     /// Schedule a best-effort icon pull for a live non-file paste when not already cached.
     pub fn schedule_live_icon(&self, peer: &str, source: String) {
-        let Some(handler) = self.sync_manager.get_sync_handler(peer) else {
-            return;
-        };
-        let info = handler.current_sync_runtime_info();
-        if !info.allow_receive || info.platform.is_extension() {
-            return;
+        if let Some(handler) = self.sync_manager.get_sync_handler(peer) {
+            self.icon_pull.schedule_live(peer, source, handler);
         }
-        self.icon_pull
-            .schedule(peer, source, IconEndpoint::Live(handler));
     }
 
     pub async fn stop_downloads(&self) {
@@ -1859,14 +1852,14 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         assert!(dao.reserve_pull_receipts(peer, &[12]).unwrap().is_empty());
         let destination = FileReceiveDestination::new(&config).with_downloads(downloads.clone());
         let mut directories = Vec::new();
-        let layout = destination
-            .prepare(
-                &mut interrupted,
-                &dao,
-                ExternalReceiveKind::Pull,
-                &mut directories,
-            )
-            .unwrap();
+        let layout = crate::sync::files_index::FilesIndex::prepare_with_destination(
+            &destination,
+            &mut interrupted,
+            &dao,
+            ExternalReceiveKind::Pull,
+            &mut directories,
+        )
+        .unwrap();
         assert_eq!(directories, file_receive_directories(&interrupted, &paths));
         assert!(
             directories

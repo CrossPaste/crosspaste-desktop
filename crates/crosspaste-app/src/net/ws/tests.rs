@@ -1362,9 +1362,36 @@ async fn relays_only_new_live_pastes_to_unseen_compatible_peers() {
     ).unwrap();
 
     let b_ws = connector(&b);
-    let (service, b_dao, relays) = paste_service(&b, &b_ws, true);
     let relay_manager = b.sync_manager();
-    service.attach_sync_manager(&relay_manager);
+    let (service, b_dao, relays) = {
+        let dao = Arc::new(crosspaste_storage::paste::SqlPasteDao::new(
+            b.app_info.clone(),
+            b.database.clone(),
+            Arc::new(crosspaste_storage::path::UserDataPathProvider::new(
+                "unused".into(),
+            )),
+        ));
+        let (service, queue) = PasteSyncService::new(
+            b.id().into(),
+            dao.clone(),
+            b.dao.clone(),
+            Arc::new(crate::net::paste_client::PasteClient::new(
+                b.id().into(),
+                b.secure_store.clone(),
+            )),
+            b_ws.sessions.clone(),
+            &crate::config::AppConfig {
+                enable_encrypt_sync: true,
+                enable_clipboard_relay: true,
+                ..Default::default()
+            },
+        );
+        (
+            Arc::new(service.with_sync_manager(relay_manager.clone())),
+            dao,
+            queue,
+        )
+    };
     relay_manager.start();
     wait_until(|| {
         relay_manager.get_sync_handler(c.id()).is_some()
@@ -1656,8 +1683,7 @@ mod extension_file_pull {
             )
             .with_ws_sessions(ws.sessions.clone()),
         );
-        ws.attach_file_pull(&pull);
-        let listening = serve(ws_routing(ws.clone())).await;
+        let listening = serve(ws_routing(ws.clone().with_file_pull(pull.clone()))).await;
         manager.start();
         wait_until(|| manager.get_sync_handler(extension.id()).is_some()).await;
         let session = ExtensionSession::connect(listening.port, &extension, desktop.id()).await;

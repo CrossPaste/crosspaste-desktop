@@ -21,8 +21,8 @@ use crate::concurrency::lock;
 use crate::net::HostAndPort;
 use crate::net::client_api::pull::PullClientApi;
 use crate::net::ws::WsSessionManager;
-use crate::sync::file_receive_destination::FileReceiveDestination;
-use crate::sync::files_index::{FilesIndex, discard_file_receive};
+use crate::sync::file_receive_destination::{FileReceiveDestination, discard_file_receive};
+use crate::sync::files_index::FilesIndex;
 use crate::sync::progress::{PasteSyncProgressManager, ProgressGuard};
 
 const MAX_DOWNLOADS: usize = 4;
@@ -231,7 +231,8 @@ impl FilePullService {
         let destination = self.destination.clone();
         let download = tokio::task::spawn_blocking(move || {
             let dao = &landing.cleanup.dao;
-            let files = destination.prepare(
+            let files = FilesIndex::prepare_with_destination(
+                &destination,
                 &mut paste,
                 dao,
                 ExternalReceiveKind::Pull,

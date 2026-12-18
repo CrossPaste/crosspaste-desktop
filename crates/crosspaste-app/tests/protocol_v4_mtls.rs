@@ -48,7 +48,9 @@ use crosspaste_app::net::tls::client_config::{
     build_pinned_client_config, build_unpinned_client_config, tls_server_name,
 };
 use crosspaste_app::net::tls::server_config::build_server_config;
-use crosspaste_app::net::ws::{WsClientConnector, WsSessionManager};
+use crosspaste_app::net::ws::{
+    WsClientConnector, WsInboundPasteChannel, WsSessionManager, spawn_ws_inbound_paste_dispatcher,
+};
 use crosspaste_app::pairing::acceptance_window::{PairingAcceptanceWindow, WindowOpenSource};
 use crosspaste_app::pairing::protocol_service::{
     PairingProtocolV3Service, PairingV3PinResult, PairingV3StartResult, PairingV3Timings,
@@ -73,9 +75,11 @@ use crosspaste_app::sync::file_push_service::{FilePushService, FileSendOutcome};
 use crosspaste_app::sync::files_index::CHUNK_SIZE;
 use crosspaste_app::sync::paste_pull_service::PastePullService;
 use crosspaste_app::sync::paste_receive::non_file_limit_bytes;
+use crosspaste_app::sync::paste_sync_queue::PasteSyncQueue;
 use crosspaste_app::sync::paste_sync_service::PasteSyncService;
 use crosspaste_app::sync::progress::PasteSyncProgressManager;
 use crosspaste_app::sync::push_session_manager::PushSessionManager;
+use crosspaste_app::sync::source_icon_pull::SourceIconPull;
 use crosspaste_app::sync::sync_device_manager::SyncDeviceManager;
 use crosspaste_app::sync::sync_manager::SyncManager;
 use crosspaste_app::sync::sync_resolver::SyncResolver;
@@ -250,6 +254,7 @@ struct FullNode {
     ws_sessions: Arc<WsSessionManager>,
     observer: RequestObserver,
     sync_worker: Option<JoinHandle<()>>,
+    ws_paste_dispatcher: Option<(tokio::sync::oneshot::Sender<()>, JoinHandle<()>)>,
     server: Option<PasteServer>,
     port: u16,
 }
@@ -356,31 +361,28 @@ impl FullNode {
             )
             .with_progress_manager(sync_progress.clone()),
         );
-        let (paste_sync, sync_queue) = PasteSyncService::new(
-            id.to_owned(),
-            paste_dao.clone(),
-            sync_runtime_dao.clone(),
-            paste_client.clone(),
-            ws_sessions.clone(),
-            &config,
-        );
-        let paste_sync = Arc::new(paste_sync.with_file_push(file_push_service.clone()));
+        let (paste_sync_queue, sync_queue) =
+            PasteSyncQueue::new(config.enable_clipboard_relay, None);
+        let (ws_inbound_paste, ws_inbound_paste_rx) = WsInboundPasteChannel::new();
 
-        let paste_release_service = Arc::new(PasteReleaseService::new(
-            paste_dao.clone(),
-            paths.clone(),
-            process_plugins_with_hooks(
-                non_file_limit_bytes(config.max_non_file_paste_size),
-                None,
+        let paste_release_service = Arc::new(
+            PasteReleaseService::new(
+                paste_dao.clone(),
                 paths.clone(),
-                None,
-            ),
-        ));
-        paste_release_service.attach_paste_sync(&paste_sync);
+                process_plugins_with_hooks(
+                    non_file_limit_bytes(config.max_non_file_paste_size),
+                    None,
+                    paths.clone(),
+                    None,
+                ),
+            )
+            .with_paste_sync(paste_sync_queue.clone()),
+        );
 
         let ws_connector =
             WsClientConnector::new(app_info.clone(), secure_store.clone(), ws_sessions.clone())
-                .with_paste_sync(paste_sync.clone());
+                .with_paste_sync(ws_inbound_paste.clone())
+                .with_file_pull(ws_inbound_paste);
 
         let clock = system_clock();
         let acceptance_window = Arc::new(PairingAcceptanceWindow::new(
@@ -467,21 +469,41 @@ impl FullNode {
             sync_resolver.clone(),
             sync_runtime_dao.clone(),
         ));
-        paste_sync.attach_sync_manager(&sync_manager);
 
+        let shared_pull_client = Arc::new(PullClientApi::new(
+            paste_client.clone(),
+            enable_encrypt_sync,
+        ));
+        let icon_pull = Arc::new(SourceIconPull::new(
+            shared_pull_client.clone(),
+            paste_dao.clone(),
+        ));
+        let paste_sync = Arc::new(
+            PasteSyncService::new_with_queue(
+                id.to_owned(),
+                paste_dao.clone(),
+                sync_runtime_dao.clone(),
+                paste_client.clone(),
+                ws_sessions.clone(),
+                &config,
+                paste_sync_queue.clone(),
+            )
+            .with_sync_manager(sync_manager.clone())
+            .with_icon_pull(icon_pull.clone())
+            .with_file_push(file_push_service.clone()),
+        );
         let paste_pull_service = Arc::new(
             PastePullService::new(
                 paste_dao.clone(),
-                PullClientApi::new(paste_client.clone(), enable_encrypt_sync),
+                shared_pull_client,
                 sync_manager.clone(),
                 &config,
             )
+            .with_icon_pull(icon_pull)
             .with_ws_sessions(ws_sessions.clone())
             .with_progress_manager(&sync_progress)
-            .with_paste_sync(&paste_sync),
+            .with_sync_queue(paste_sync_queue.clone()),
         );
-        paste_sync.attach_paste_pull(&paste_pull_service);
-        ws_connector.attach_file_pull(&paste_pull_service);
 
         let qr_token_service = {
             let svc = QrTokenService::new(
@@ -511,7 +533,7 @@ impl FullNode {
                 &config,
             )
             .with_progress_manager(sync_progress)
-            .with_paste_sync(paste_sync.clone()),
+            .with_sync_queue(paste_sync_queue),
         );
         let paste_routing = Arc::new(
             PasteRouting::new(
@@ -564,6 +586,11 @@ impl FullNode {
         if enable_tls {
             server = server.with_tls(secure_store.clone()).expect("with_tls");
         }
+        let ws_paste_dispatcher = spawn_ws_inbound_paste_dispatcher(
+            ws_inbound_paste_rx,
+            paste_sync.clone(),
+            paste_pull_service.clone(),
+        );
         let bound_port = server.start().await.expect("PasteServer::start");
         sync_manager.start();
 
@@ -597,6 +624,7 @@ impl FullNode {
             ws_sessions,
             observer,
             sync_worker: Some(sync_worker),
+            ws_paste_dispatcher: Some(ws_paste_dispatcher),
             server: Some(server),
             port: bound_port,
         }
@@ -729,6 +757,10 @@ impl FullNode {
         }
         if let Some(server) = self.server.take() {
             server.stop().await;
+        }
+        if let Some((stop, task)) = self.ws_paste_dispatcher.take() {
+            let _ = stop.send(());
+            let _ = task.await;
         }
     }
 

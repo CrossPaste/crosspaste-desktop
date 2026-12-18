@@ -36,7 +36,7 @@ use serde::Serialize;
 
 use crate::concurrency::lock;
 use crate::net::HostAndPort;
-use crate::net::client_api::{ClientApiError, ClientApiResult, classify};
+use crate::net::client_error::{ClientApiError, ClientApiResult, classify};
 use crate::net::plugin::encrypted_http_body::{
     ChunkedResponseDecoder, EncryptedBodyError, MAX_JSON_RESPONSE_CIPHERTEXT_SIZE,
     decrypt_json_response, too_large,
@@ -50,12 +50,7 @@ use crate::secure::SecureStore;
 /// Even the longest valid index list fits within this bound.
 const MAX_PUSH_RESPONSE_BYTES: usize = 128 * 1024;
 
-/// Kotlin `HEADER_APP_INSTANCE_ID`: identifies the caller on every request.
-pub const HEADER_APP_INSTANCE_ID: &str = "appInstanceId";
-/// The peer a request is meant for.
-pub const HEADER_TARGET_APP_INSTANCE_ID: &str = "targetAppInstanceId";
-/// Present (as `1`) when the request and response bodies are encrypted.
-pub const HEADER_SECURE: &str = "secure";
+pub use crate::protocol::{HEADER_APP_INSTANCE_ID, HEADER_SECURE, HEADER_TARGET_APP_INSTANCE_ID};
 
 /// Kotlin `HttpTimeout.requestTimeoutMillis` and the `post`/`get` default.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(3000);

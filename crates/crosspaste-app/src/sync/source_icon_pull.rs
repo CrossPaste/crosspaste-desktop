@@ -43,19 +43,42 @@ impl IconEndpoint {
     }
 }
 
-pub(super) struct SourceIconPull {
+pub struct SourceIconPull {
     client: Arc<PullClientApi>,
     dao: Arc<SqlPasteDao>,
     active: Mutex<Option<IconPulls>>,
 }
 
 impl SourceIconPull {
-    pub(super) fn new(client: Arc<PullClientApi>, dao: Arc<SqlPasteDao>) -> Self {
+    pub fn new(client: Arc<PullClientApi>, dao: Arc<SqlPasteDao>) -> Self {
         Self {
             client,
             dao,
             active: Mutex::new(Some(HashMap::new())),
         }
+    }
+
+    /// Schedule a best-effort icon pull for a live non-file paste when permitted.
+    pub(crate) fn schedule_live(&self, peer: &str, source: String, handler: Arc<SyncHandler>) {
+        let info = handler.current_sync_runtime_info();
+        if !info.allow_receive || info.platform.is_extension() {
+            return;
+        }
+        self.schedule(peer, source, IconEndpoint::Live(handler));
+    }
+
+    /// Give the sender's optional icon upload a head start, then pull on a cache miss.
+    pub(crate) fn schedule_after_push(
+        &self,
+        peer: &str,
+        source: String,
+        handler: Arc<SyncHandler>,
+    ) {
+        let info = handler.current_sync_runtime_info();
+        if !info.allow_receive || info.platform.is_extension() {
+            return;
+        }
+        self.schedule(peer, source, IconEndpoint::AfterPush(handler));
     }
 
     pub(super) fn schedule(&self, peer: &str, source: String, endpoint: IconEndpoint) {

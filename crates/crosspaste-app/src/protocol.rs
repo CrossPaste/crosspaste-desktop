@@ -14,6 +14,15 @@ pub const CHUNK_SIZE: usize = 1024 * 1024;
 /// HTTP header carrying relay-seen peer instance IDs to prevent relay loops.
 pub const RELAY_SEEN_HEADER: &str = "x-relay-seen";
 
+/// Kotlin `HEADER_APP_INSTANCE_ID`: identifies the caller on every request.
+pub const HEADER_APP_INSTANCE_ID: &str = "appInstanceId";
+
+/// The peer a request is meant for.
+pub const HEADER_TARGET_APP_INSTANCE_ID: &str = "targetAppInstanceId";
+
+/// Present (as `1`) when the request and response bodies are application-layer encrypted.
+pub const HEADER_SECURE: &str = "secure";
+
 /// Converts a configured non-file paste limit in MiB into bytes.
 pub fn non_file_limit_bytes(mebibytes: i64) -> i64 {
     mebibytes.max(0).saturating_mul(1024 * 1024)

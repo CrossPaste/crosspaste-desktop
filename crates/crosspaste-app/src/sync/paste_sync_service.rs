@@ -1,8 +1,7 @@
 //! Local and relayed clipboard delivery over the same HTTP and WebSocket routes used by Kotlin.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crosspaste_core::dto::sync::HostInfo;
@@ -27,8 +26,10 @@ use crate::ports::{LocalPasteSyncSink, OpenGraphSink, RemotePasteSink};
 use crate::striped_mutex::StripedMutex;
 
 use super::file_push_service::FilePushService;
-use super::paste_pull_service::PastePullService;
 use super::paste_receive::{non_file_limit_bytes, store_live};
+pub use super::paste_sync_queue::SyncJob;
+use super::paste_sync_queue::{LocalSync, PasteSyncQueue, Relay};
+use super::source_icon_pull::SourceIconPull;
 use super::sync_manager::SyncManager;
 
 pub use crate::protocol::RELAY_SEEN_HEADER;
@@ -60,16 +61,15 @@ pub struct PasteSyncService {
     /// Automatically invalidated whenever `(host, port)` changes, HTTP succeeds, the WS session
     /// drops/changes, or a paste exceeds the WS payload limit.
     reverse_channel_endpoints: Mutex<HashMap<String, (HostAndPort, u64)>>,
-    sync_jobs: mpsc::UnboundedSender<SyncJob>,
+    sync_queue: Arc<PasteSyncQueue>,
     receive_locks: Arc<StripedMutex>,
     recent: Arc<Mutex<RecentReceipts>>,
-    sync_manager: OnceLock<Weak<SyncManager>>,
-    paste_pull: OnceLock<Weak<PastePullService>>,
+    sync_manager: Option<Arc<SyncManager>>,
+    icon_pull: Option<Arc<SourceIconPull>>,
     file_push: Option<Arc<FilePushService>>,
     open_graph: Option<Arc<dyn OpenGraphSink>>,
     config_manager: Option<Arc<crate::config::ConfigManager>>,
     pasteboard: Option<Arc<dyn RemotePasteSink>>,
-    auto_sync_enabled: AtomicBool,
 }
 
 /// A numbered delivery and a digest of its wire payload. Peers can reuse an ID for new
@@ -110,22 +110,6 @@ impl RecentReceipts {
     }
 }
 
-pub enum SyncJob {
-    Relay(Relay),
-    Local(LocalSync),
-}
-
-pub struct Relay {
-    local_paste_id: i64,
-    source: String,
-    seen: BTreeSet<String>,
-}
-
-pub struct LocalSync {
-    paste_id: i64,
-    target_app_instance_ids: Option<HashSet<String>>,
-}
-
 impl PasteSyncService {
     pub fn new(
         local_id: String,
@@ -135,34 +119,49 @@ impl PasteSyncService {
         sessions: Arc<WsSessionManager>,
         config: &crate::config::AppConfig,
     ) -> (Self, mpsc::UnboundedReceiver<SyncJob>) {
-        let (sync_jobs, incoming) = mpsc::unbounded_channel();
+        let (sync_queue, incoming) = PasteSyncQueue::new(config.enable_clipboard_relay, None);
         (
-            Self {
-                local_id,
-                dao,
-                peers,
-                client,
-                sessions,
-                config: config.paste_sync.clone(),
-                encrypt: config.enable_encrypt_sync,
-                enable_relay: config.enable_clipboard_relay,
-                max_non_file_bytes: non_file_limit_bytes(config.max_non_file_paste_size),
-                retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
-                http_send_timeout: HTTP_SEND_TIMEOUT,
-                reverse_channel_endpoints: Mutex::default(),
-                sync_jobs,
-                receive_locks: Arc::default(),
-                recent: Arc::default(),
-                sync_manager: OnceLock::new(),
-                paste_pull: OnceLock::new(),
-                file_push: None,
-                open_graph: None,
-                config_manager: None,
-                pasteboard: None,
-                auto_sync_enabled: AtomicBool::new(true),
-            },
+            Self::new_with_queue(local_id, dao, peers, client, sessions, config, sync_queue),
             incoming,
         )
+    }
+
+    pub fn new_with_queue(
+        local_id: String,
+        dao: Arc<SqlPasteDao>,
+        peers: Arc<SqlSyncRuntimeInfoDao>,
+        client: Arc<PasteClient>,
+        sessions: Arc<WsSessionManager>,
+        config: &crate::config::AppConfig,
+        sync_queue: Arc<PasteSyncQueue>,
+    ) -> Self {
+        Self {
+            local_id,
+            dao,
+            peers,
+            client,
+            sessions,
+            config: config.paste_sync.clone(),
+            encrypt: config.enable_encrypt_sync,
+            enable_relay: config.enable_clipboard_relay,
+            max_non_file_bytes: non_file_limit_bytes(config.max_non_file_paste_size),
+            retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
+            http_send_timeout: HTTP_SEND_TIMEOUT,
+            reverse_channel_endpoints: Mutex::default(),
+            sync_queue,
+            receive_locks: Arc::default(),
+            recent: Arc::default(),
+            sync_manager: None,
+            icon_pull: None,
+            file_push: None,
+            open_graph: None,
+            config_manager: None,
+            pasteboard: None,
+        }
+    }
+
+    pub fn sync_queue(&self) -> &Arc<PasteSyncQueue> {
+        &self.sync_queue
     }
 
     #[cfg(test)]
@@ -204,12 +203,14 @@ impl PasteSyncService {
         self
     }
 
-    pub fn attach_sync_manager(&self, manager: &Arc<SyncManager>) {
-        let _ = self.sync_manager.set(Arc::downgrade(manager));
+    pub fn with_sync_manager(mut self, manager: Arc<SyncManager>) -> Self {
+        self.sync_manager = Some(manager);
+        self
     }
 
-    pub fn attach_paste_pull(&self, pull: &Arc<PastePullService>) {
-        let _ = self.paste_pull.set(Arc::downgrade(pull));
+    pub fn with_icon_pull(mut self, icon_pull: Arc<SourceIconPull>) -> Self {
+        self.icon_pull = Some(icon_pull);
+        self
     }
 
     fn live_paste_sync_config(&self) -> PasteSyncConfig {
@@ -232,17 +233,17 @@ impl PasteSyncService {
 
     /// Disables local auto-sync enqueueing (used when sync degrades to unavailable in GUI mode).
     pub fn disable_auto_sync(&self) {
-        self.auto_sync_enabled.store(false, Ordering::Relaxed);
+        self.sync_queue.disable_auto_sync();
     }
 
     #[cfg(test)]
     pub(crate) fn is_auto_sync_enabled(&self) -> bool {
-        self.auto_sync_enabled.load(Ordering::Relaxed)
+        self.sync_queue.is_auto_sync_enabled()
     }
 
     #[cfg(test)]
     pub(crate) fn is_sync_queue_closed(&self) -> bool {
-        self.sync_jobs.is_closed()
+        self.sync_queue.is_closed()
     }
 
     /// Queues a newly released local paste for automatic delivery to eligible connected peers.
@@ -251,22 +252,8 @@ impl PasteSyncService {
         paste_id: i64,
         target_app_instance_ids: Option<HashSet<String>>,
     ) {
-        if !self.auto_sync_enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        if self
-            .sync_jobs
-            .send(SyncJob::Local(LocalSync {
-                paste_id,
-                target_app_instance_ids,
-            }))
-            .is_err()
-        {
-            tracing::warn!(
-                paste_id,
-                "Local paste released without auto-sync because the worker has stopped"
-            );
-        }
+        self.sync_queue
+            .enqueue_local_sync(paste_id, target_app_instance_ids);
     }
 
     /// Queues a landed remote paste (including file/image pastes after chunk receive or pull
@@ -275,20 +262,8 @@ impl PasteSyncService {
         if !self.live_enable_relay() {
             return;
         }
-        if self
-            .sync_jobs
-            .send(SyncJob::Relay(Relay {
-                local_paste_id,
-                source,
-                seen,
-            }))
-            .is_err()
-        {
-            tracing::warn!(
-                local_paste_id,
-                "Landed remote paste was not relayed because the worker has stopped"
-            );
-        }
+        self.sync_queue
+            .send_relay_unchecked(local_paste_id, source, seen);
     }
 
     pub async fn receive_live<'a>(
@@ -316,11 +291,12 @@ impl PasteSyncService {
                 non_file_limit_bytes(m.current().max_non_file_paste_size)
             });
         let enable_relay = self.live_enable_relay();
-        let sync_jobs = self.sync_jobs.clone();
+        let sync_queue = self.sync_queue.clone();
         let recent = self.recent.clone();
         let locks = self.receive_locks.clone();
         let pasteboard = self.pasteboard.clone();
-        let paste_pull = self.paste_pull.get().cloned();
+        let sync_manager = self.sync_manager.clone();
+        let icon_pull = self.icon_pull.clone();
         let open_graph = self.open_graph.clone();
         // A dropped HTTP or WebSocket request can leave a blocking SQLite write
         // running. Keep the lock, receipt bookkeeping and relay handoff together.
@@ -352,9 +328,11 @@ impl PasteSyncService {
                     open_graph.enqueue_open_graph(local_paste_id);
                 }
                 if let Some(icon_source) = icon_source
-                    && let Some(pull) = paste_pull.and_then(|weak| weak.upgrade())
+                    && let Some(icon_pull) = icon_pull
+                    && let Some(manager) = sync_manager
+                    && let Some(handler) = manager.get_sync_handler(&source)
                 {
-                    pull.schedule_live_icon(&source, icon_source);
+                    icon_pull.schedule_live(&source, icon_source, handler);
                 }
                 if let Some(pasteboard) = pasteboard
                     && let Some(mut stored) = clipboard_paste
@@ -362,19 +340,8 @@ impl PasteSyncService {
                     stored.id = local_paste_id;
                     pasteboard.enqueue_remote_paste(stored);
                 }
-                if enable_relay
-                    && sync_jobs
-                        .send(SyncJob::Relay(Relay {
-                            local_paste_id,
-                            source,
-                            seen,
-                        }))
-                        .is_err()
-                {
-                    tracing::warn!(
-                        local_paste_id,
-                        "Live paste stored without relay because the worker has stopped"
-                    );
+                if enable_relay {
+                    sync_queue.send_relay_unchecked(local_paste_id, source, seen);
                 }
             }
             Ok(())
@@ -417,7 +384,7 @@ impl PasteSyncService {
     }
 
     async fn sync_local(&self, job: LocalSync) -> ClientApiResult<()> {
-        let Some(manager) = self.sync_manager.get().and_then(Weak::upgrade) else {
+        let Some(manager) = self.sync_manager.as_ref() else {
             return Ok(());
         };
         let dao = self.dao.clone();
@@ -433,7 +400,7 @@ impl PasteSyncService {
             return Ok(());
         }
         let mut pending =
-            self.eligible_local_targets(&manager, &paste, job.target_app_instance_ids.as_ref());
+            self.eligible_local_targets(manager, &paste, job.target_app_instance_ids.as_ref());
         if pending.is_empty() {
             return Ok(());
         }
@@ -503,7 +470,7 @@ impl PasteSyncService {
                 break;
             }
             let failed_set: HashSet<_> = retriable_ids.into_iter().collect();
-            pending = self.eligible_local_targets(&manager, &paste, Some(&failed_set));
+            pending = self.eligible_local_targets(manager, &paste, Some(&failed_set));
             if pending.is_empty() {
                 break;
             }
@@ -536,7 +503,7 @@ impl PasteSyncService {
     }
 
     async fn relay(&self, relay: Relay) -> ClientApiResult<()> {
-        let Some(manager) = self.sync_manager.get().and_then(Weak::upgrade) else {
+        let Some(manager) = self.sync_manager.as_ref() else {
             return Ok(());
         };
         let dao = self.dao.clone();
@@ -563,7 +530,7 @@ impl PasteSyncService {
             return Ok(());
         };
         let source_is_extension = source.platform.is_extension();
-        let source_observed_ip = observed_outbound_ip_for(&manager, source);
+        let source_observed_ip = observed_outbound_ip_for(manager, source);
         let source_host_info = if source_is_extension {
             None
         } else {
@@ -596,7 +563,7 @@ impl PasteSyncService {
             .collect();
         let resolved_targets = futures_util::future::join_all(candidates.into_iter().map(|peer| {
             let source_host_info = source_host_info.as_ref();
-            let target_observed_ip = observed_outbound_ip_for(&manager, peer);
+            let target_observed_ip = observed_outbound_ip_for(manager, peer);
             async move {
                 let allowed = if source_is_extension || peer.platform.is_extension() {
                     true
@@ -1062,6 +1029,7 @@ impl WsLivePasteHandler for PasteSyncService {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use crosspaste_core::paste::{PasteItem, PasteType, create, paste_state};
@@ -1311,16 +1279,19 @@ mod tests {
             Arc::new(WsSessionManager::default()),
             &AppConfig::default(),
         );
-        let service = Arc::new(service.with_retry_base_delay(Duration::from_millis(10)));
-        service.attach_sync_manager(&manager);
+        let service = Arc::new(
+            service
+                .with_retry_base_delay(Duration::from_millis(10))
+                .with_sync_manager(manager.clone()),
+        );
         let worker = tokio::spawn(service.clone().run_sync_jobs(queue));
 
         let release = PasteReleaseService::new(
             dao.clone(),
             storage.clone(),
             process_plugins(1 << 20, storage),
-        );
-        release.attach_paste_sync(&service);
+        )
+        .with_paste_sync(service.sync_queue().clone());
 
         let loading = PasteData {
             app_instance_id: desktop.id().into(),
@@ -1418,11 +1389,9 @@ mod tests {
             desktop.id().into(),
             desktop.secure_store.clone(),
         ));
-        let pull_service = Arc::new(PastePullService::new(
+        let icon_pull = Arc::new(SourceIconPull::new(
+            Arc::new(PullClientApi::new(client.clone(), false)),
             dao.clone(),
-            PullClientApi::new(client.clone(), false),
-            manager.clone(),
-            &AppConfig::default(),
         ));
         let (service, _queue) = PasteSyncService::new(
             desktop.id().into(),
@@ -1432,7 +1401,9 @@ mod tests {
             Arc::new(WsSessionManager::default()),
             &AppConfig::default(),
         );
-        service.attach_paste_pull(&pull_service);
+        let service = service
+            .with_sync_manager(manager.clone())
+            .with_icon_pull(icon_pull.clone());
 
         let mut paste = text_paste("phone", 42, "hello from Notes");
         paste.source = Some("Notes".into());
@@ -1445,7 +1416,7 @@ mod tests {
         wait_until(|| icon.is_cached().unwrap_or(false)).await;
         assert_eq!(icon.read().unwrap(), b"notes-icon-bytes");
 
-        pull_service.stop_downloads().await;
+        icon_pull.stop().await;
         manager.stop();
         phone_manager.stop();
     }
@@ -1556,16 +1527,19 @@ mod tests {
             Arc::new(WsSessionManager::default()),
             &config,
         );
-        let service = Arc::new(service.with_retry_base_delay(Duration::from_millis(10)));
-        service.attach_sync_manager(&manager);
+        let service = Arc::new(
+            service
+                .with_retry_base_delay(Duration::from_millis(10))
+                .with_sync_manager(manager.clone()),
+        );
         let worker = tokio::spawn(service.clone().run_sync_jobs(queue));
 
         let release = PasteReleaseService::new(
             dao.clone(),
             storage.clone(),
             process_plugins(1 << 20, storage.clone()),
-        );
-        release.attach_paste_sync(&service);
+        )
+        .with_paste_sync(service.sync_queue().clone());
 
         let loading = PasteData {
             app_instance_id: desktop.id().into(),

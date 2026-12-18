@@ -20,7 +20,6 @@ use crosspaste_storage::path::UserDataPathProvider;
 use serde_json::{Value, json};
 
 use crate::concurrency::lock;
-use crate::sync::files_index::{FilesIndex, ensure_directory, path_identity};
 use crate::{config::AppConfig, paths::downloads_dir};
 
 /// Lists the destination and the entries the receive created there.
@@ -89,19 +88,19 @@ impl FileReceiveDestination {
         self
     }
 
-    /// Bind a prepared loading row to its landing and allocate its files. Directories in
-    /// managed storage that this creates are appended to `created_directories`. Discarding
-    /// them also removes whatever the receive created in an external destination.
-    pub(super) fn prepare(
+    /// Selects and binds an external landing when `paste` requires external storage, returning
+    /// `Ok(None)` when the receive should land in managed storage instead. Directories created in
+    /// managed storage for the ownership record are appended to `created_directories`.
+    pub(super) fn prepare_landing(
         &self,
         paste: &mut PasteData,
         dao: &SqlPasteDao,
         kind: ExternalReceiveKind,
         created_directories: &mut Vec<PathBuf>,
-    ) -> io::Result<FilesIndex> {
+    ) -> io::Result<Option<ExternalLanding>> {
         let paths = dao.user_data_path_provider();
         let Some(base) = self.select(paste, paths)? else {
-            return FilesIndex::prepare(paste, paths, created_directories);
+            return Ok(None);
         };
         let record = external_record_directory(paste, paths, kind)
             .ok_or_else(|| invalid("file receive has no file item"))?;
@@ -126,7 +125,7 @@ impl FileReceiveDestination {
                 "File receive no longer owns its loading row",
             ));
         }
-        FilesIndex::prepare_external(paste, paths, landing)
+        Ok(Some(landing))
     }
 
     pub(super) fn select(
@@ -404,6 +403,183 @@ fn check_destination(base: &Path, paths: &UserDataPathProvider) -> io::Result<()
     }
     tempfile::tempfile_in(base)?;
     Ok(())
+}
+
+/// Obtain the identity from the opened handle, so a replacement between opening and
+/// validating the path can never redirect a write.
+#[cfg(unix)]
+pub(super) fn file_identity(file: &File) -> io::Result<String> {
+    Ok(unix_identity(&file.metadata()?))
+}
+
+#[cfg(unix)]
+fn unix_identity(metadata: &fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+
+    // Birth time distinguishes a reused device/inode pair on filesystems that report it.
+    let born = metadata
+        .created()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or_else(|| "-".to_owned(), |age| age.as_nanos().to_string());
+    format!("{}:{}:{born}", metadata.dev(), metadata.ino())
+}
+
+#[cfg(windows)]
+pub(super) fn file_identity(file: &File) -> io::Result<String> {
+    use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: the borrowed handle remains open and the API writes a FILE_ID_INFO
+    // into the correctly sized writable buffer for the duration of the call.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.FileId.Identifier == [0; 16] {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "file ID unavailable",
+        ));
+    }
+    Ok(format!(
+        "{}:{:032x}:{}",
+        info.VolumeSerialNumber,
+        u128::from_be_bytes(info.FileId.Identifier),
+        file.metadata()?.creation_time(),
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn file_identity(_file: &File) -> io::Result<String> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "file identity unavailable",
+    ))
+}
+
+/// Identify a recorded path without following a replaced final path component.
+#[cfg(unix)]
+pub(super) fn path_identity(path: &Path) -> io::Result<String> {
+    Ok(unix_identity(&fs::symlink_metadata(path)?))
+}
+
+#[cfg(windows)]
+pub(super) fn path_identity(path: &Path) -> io::Result<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    };
+
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    file_identity(&file)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn path_identity(_path: &Path) -> io::Result<String> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "file identity unavailable",
+    ))
+}
+
+/// The configured storage root may itself be a symlink. Never follow links in the
+/// managed root or its four generated components below that root.
+fn check_receive_directory(directory: &Path) -> io::Result<()> {
+    for component in directory.ancestors().take(5) {
+        match fs::symlink_metadata(component) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(invalid("managed file path is not a directory")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_directory(
+    directory: PathBuf,
+    created_directories: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    check_receive_directory(&directory)?;
+    let parent = directory
+        .parent()
+        .expect("a receive directory has a parent");
+    fs::create_dir_all(
+        parent
+            .parent()
+            .expect("a paste ID directory has a date parent"),
+    )?;
+    let new_parent = match fs::create_dir(parent) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error),
+    };
+    let result = fs::create_dir(&directory);
+    // If marker creation failed after creating the ID directory, track the empty
+    // parent for cleanup as long as no preexisting marker was encountered.
+    if result.is_ok()
+        || (new_parent
+            && result
+                .as_ref()
+                .is_err_and(|error| error.kind() != io::ErrorKind::AlreadyExists))
+    {
+        created_directories.push(directory);
+    }
+    result
+}
+
+pub(super) fn discard_file_receive(dao: &SqlPasteDao, id: i64, directories: &[PathBuf]) -> bool {
+    for directory in directories {
+        if let Err(error) = remove_receive_directory(directory) {
+            tracing::warn!(id, %error, "Failed to remove unfinished received files");
+            return false;
+        }
+    }
+    if let Err(error) = dao.discard_file_receive(id) {
+        tracing::warn!(id, %error, "Failed to discard unfinished file receive row");
+        return false;
+    }
+    true
+}
+
+fn remove_receive_directory(directory: &Path) -> io::Result<()> {
+    check_receive_directory(directory)?;
+    // An external receive records what it created elsewhere. Remove that first, while
+    // the record still exists to retry from.
+    release_landing(directory)?;
+    match fs::remove_dir_all(directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let parent = directory
+        .parent()
+        .expect("a receive directory has a paste ID parent");
+    match fs::remove_dir(parent) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 fn invalid(message: &'static str) -> io::Error {

@@ -20,7 +20,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -70,6 +70,113 @@ pub trait WsLiveFilePasteHandler: Send + Sync {
         paste: PasteData,
         relay_seen: Vec<String>,
     ) -> WsReceiveFuture<'a>;
+}
+
+/// An inbound live paste (non-file or file) delivered over an authenticated WebSocket session,
+/// paired with a oneshot responder for the session's `PASTE_PUSH_ACK` / `ERROR`.
+pub struct WsInboundPaste {
+    pub peer: String,
+    pub paste: PasteData,
+    pub relay_seen: Vec<String>,
+    pub reply: oneshot::Sender<std::result::Result<(), Code>>,
+}
+
+/// Channel-backed inbound WebSocket paste handler implementing both [`WsLivePasteHandler`] and
+/// [`WsLiveFilePasteHandler`]. Passing this handle into [`WsClientConnector`] breaks construction
+/// cycles between `WsClientConnector`, `SyncManager`, `PasteSyncService`, and `PastePullService`.
+#[derive(Clone)]
+pub struct WsInboundPasteChannel {
+    tx: mpsc::UnboundedSender<WsInboundPaste>,
+}
+
+impl WsInboundPasteChannel {
+    pub fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<WsInboundPaste>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Arc::new(Self { tx }), rx)
+    }
+}
+
+impl WsLivePasteHandler for WsInboundPasteChannel {
+    fn receive_live_paste<'a>(
+        &'a self,
+        peer: String,
+        paste: PasteData,
+        relay_seen: Vec<String>,
+    ) -> WsReceiveFuture<'a> {
+        let tx = self.tx.clone();
+        Box::pin(async move {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            tx.send(WsInboundPaste {
+                peer,
+                paste,
+                relay_seen,
+                reply: reply_tx,
+            })
+            .map_err(|_| Code::NOT_FOUND_API)?;
+            reply_rx.await.unwrap_or(Err(Code::SYNC_PASTE_ERROR))
+        })
+    }
+}
+
+impl WsLiveFilePasteHandler for WsInboundPasteChannel {
+    fn receive_live_file_paste<'a>(
+        &'a self,
+        peer: String,
+        paste: PasteData,
+        relay_seen: Vec<String>,
+    ) -> WsReceiveFuture<'a> {
+        let tx = self.tx.clone();
+        Box::pin(async move {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            tx.send(WsInboundPaste {
+                peer,
+                paste,
+                relay_seen,
+                reply: reply_tx,
+            })
+            .map_err(|_| Code::SYNC_PASTE_NOT_FOUND_RESOURCE)?;
+            reply_rx.await.unwrap_or(Err(Code::SYNC_PASTE_ERROR))
+        })
+    }
+}
+
+/// Spawns a background dispatcher that routes [`WsInboundPaste`] messages from `rx` to
+/// `paste_sync` (non-file) or `file_pull` (file) concurrently, stopping cleanly and joining all
+/// active tasks when the returned stop signal fires.
+pub fn spawn_ws_inbound_paste_dispatcher(
+    mut rx: mpsc::UnboundedReceiver<WsInboundPaste>,
+    paste_sync: Arc<dyn WsLivePasteHandler>,
+    file_pull: Arc<dyn WsLiveFilePasteHandler>,
+) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+    let (stop_tx, mut stop_rx) = oneshot::channel();
+    let handle = tokio::spawn(async move {
+        let mut active = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                Some(_) = active.join_next(), if !active.is_empty() => {}
+                msg = rx.recv() => {
+                    let Some(msg) = msg else { break };
+                    let paste_sync = paste_sync.clone();
+                    let file_pull = file_pull.clone();
+                    active.spawn(async move {
+                        let result = if msg.paste.is_file_type() {
+                            file_pull
+                                .receive_live_file_paste(msg.peer, msg.paste, msg.relay_seen)
+                                .await
+                        } else {
+                            paste_sync
+                                .receive_live_paste(msg.peer, msg.paste, msg.relay_seen)
+                                .await
+                        };
+                        let _ = msg.reply.send(result);
+                    });
+                }
+            }
+        }
+        active.shutdown().await;
+    });
+    (stop_tx, handle)
 }
 
 use authentication::{
@@ -249,9 +356,7 @@ pub struct WsClientConnector {
     secure_store: Arc<SecureStore>,
     sessions: Arc<WsSessionManager>,
     paste_sync: Option<Arc<dyn WsLivePasteHandler>>,
-    /// Set once the pull service exists, which is built after the connector. Weak, as the
-    /// pull service reaches the connector through the sync manager.
-    file_pull: Arc<OnceLock<Weak<dyn WsLiveFilePasteHandler>>>,
+    file_pull: Option<Arc<dyn WsLiveFilePasteHandler>>,
     inbound_queue_limits: InboundQueueLimits,
 }
 
@@ -266,7 +371,7 @@ impl WsClientConnector {
             secure_store,
             sessions,
             paste_sync: None,
-            file_pull: Arc::default(),
+            file_pull: None,
             inbound_queue_limits: InboundQueueLimits::default(),
         }
     }
@@ -285,10 +390,12 @@ impl WsClientConnector {
     }
 
     /// Lets the sessions take file pastes from extensions, pulling the files back over them.
-    pub fn attach_file_pull<H: WsLiveFilePasteHandler + 'static>(&self, file_pull: &Arc<H>) {
-        let weak: Weak<dyn WsLiveFilePasteHandler> =
-            Arc::downgrade(file_pull) as Weak<dyn WsLiveFilePasteHandler>;
-        let _ = self.file_pull.set(weak);
+    pub fn with_file_pull<H: WsLiveFilePasteHandler + 'static>(
+        mut self,
+        file_pull: Arc<H>,
+    ) -> Self {
+        self.file_pull = Some(file_pull);
+        self
     }
 
     pub fn with_paste_sync<H: WsLivePasteHandler + 'static>(mut self, paste_sync: Arc<H>) -> Self {
@@ -992,7 +1099,7 @@ impl WsClientConnector {
         header: &WsEnvelopeHeader,
         payload: Vec<u8>,
     ) -> std::result::Result<(), Code> {
-        if self.paste_sync.is_none() && self.file_pull.get().is_none() {
+        if self.paste_sync.is_none() && self.file_pull.is_none() {
             return Err(Code::NOT_FOUND_API);
         }
         let paste = tokio::task::spawn_blocking({
@@ -1025,8 +1132,7 @@ impl WsClientConnector {
             // acknowledges; the files follow over this session.
             let file_pull = self
                 .file_pull
-                .get()
-                .and_then(Weak::upgrade)
+                .as_ref()
                 .ok_or(Code::SYNC_PASTE_NOT_FOUND_RESOURCE)?;
             return file_pull
                 .receive_live_file_paste(peer.to_owned(), paste, seen)

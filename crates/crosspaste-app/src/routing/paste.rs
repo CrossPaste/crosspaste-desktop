@@ -1550,8 +1550,11 @@ BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
             Arc::new(WsSessionManager::default()),
             &relay_config,
         );
-        let sync_b = Arc::new(sync_b.with_file_push(file_push_b));
-        sync_b.attach_sync_manager(&manager_b);
+        let sync_b = Arc::new(
+            sync_b
+                .with_file_push(file_push_b)
+                .with_sync_manager(manager_b.clone()),
+        );
         let relay_worker_b = tokio::spawn(sync_b.clone().run_sync_jobs(jobs_b));
 
         let push_sessions_b = Arc::new(
@@ -1561,7 +1564,7 @@ BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
                 dev_b.secure_store.secure_key_pair().clone(),
                 &relay_config,
             )
-            .with_paste_sync(sync_b.clone()),
+            .with_sync_queue(sync_b.sync_queue().clone()),
         );
 
         let pull_routing_b = Arc::new(

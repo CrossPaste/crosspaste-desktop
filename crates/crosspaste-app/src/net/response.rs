@@ -11,7 +11,7 @@ use crosspaste_core::net::fail::FailResponse;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::net::paste_client::HEADER_APP_INSTANCE_ID;
+use crate::protocol::HEADER_APP_INSTANCE_ID;
 
 /// Kotlin `successResponse(call)`: 200 with an empty body.
 pub fn success_response() -> Response {

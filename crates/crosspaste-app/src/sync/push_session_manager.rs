@@ -24,11 +24,9 @@ use tokio::time::Instant;
 use crate::concurrency::lock;
 use crate::config::AppConfig;
 use crate::ports::RemotePasteSink;
-use crate::sync::file_receive_destination::FileReceiveDestination;
-use crate::sync::files_index::{
-    CHUNK_SIZE, FilesIndex, discard_file_receive, validate_file_transfer_metadata,
-};
-use crate::sync::paste_sync_service::PasteSyncService;
+use crate::sync::file_receive_destination::{FileReceiveDestination, discard_file_receive};
+use crate::sync::files_index::{CHUNK_SIZE, FilesIndex, validate_file_transfer_metadata};
+use crate::sync::paste_sync_queue::PasteSyncQueue;
 use crate::sync::progress::{PasteSyncProgressManager, ProgressGuard};
 
 const MAX_ACTIVE: usize = 16;
@@ -41,7 +39,7 @@ pub struct PushSessionManager {
     identity: Arc<SecureKeyPair>,
     destination: FileReceiveDestination,
     pasteboard: Option<Arc<dyn RemotePasteSink>>,
-    paste_sync: Option<Arc<PasteSyncService>>,
+    sync_queue: Option<Arc<PasteSyncQueue>>,
     accepting: RwLock<bool>,
     slots: Arc<Semaphore>,
     sessions: Mutex<HashMap<i64, Arc<PushSession>>>,
@@ -91,7 +89,7 @@ impl PushSessionManager {
             identity,
             destination: FileReceiveDestination::new(config),
             pasteboard: None,
-            paste_sync: None,
+            sync_queue: None,
             accepting: RwLock::new(true),
             slots: Arc::new(Semaphore::new(MAX_ACTIVE)),
             sessions: Mutex::default(),
@@ -110,8 +108,8 @@ impl PushSessionManager {
         self
     }
 
-    pub fn with_paste_sync(mut self, sync: Arc<PasteSyncService>) -> Self {
-        self.paste_sync = Some(sync);
+    pub fn with_sync_queue(mut self, sync_queue: Arc<PasteSyncQueue>) -> Self {
+        self.sync_queue = Some(sync_queue);
         self
     }
 
@@ -168,7 +166,8 @@ impl PushSessionManager {
         };
 
         let mut created_directories = Vec::new();
-        let files = self.destination.prepare(
+        let files = FilesIndex::prepare_with_destination(
+            &self.destination,
             &mut paste,
             &self.dao,
             ExternalReceiveKind::Push,
@@ -416,8 +415,8 @@ impl PushSessionManager {
         if let Some(pasteboard) = &self.pasteboard {
             pasteboard.enqueue_remote_paste(session.paste.clone());
         }
-        if let Some(paste_sync) = &self.paste_sync {
-            paste_sync.enqueue_relay(
+        if let Some(sync_queue) = &self.sync_queue {
+            sync_queue.enqueue_relay(
                 session.paste.id,
                 session.paste.app_instance_id.clone(),
                 session.relay_seen.clone(),
@@ -809,10 +808,14 @@ BEGIN SELECT RAISE(ABORT, 'injected push cleanup failure'); END;",
                 },
             ));
             let mut landing = Vec::new();
-            let index = sessions
-                .destination
-                .prepare(&mut pull, &dao, ExternalReceiveKind::Pull, &mut landing)
-                .unwrap();
+            let index = FilesIndex::prepare_with_destination(
+                &sessions.destination,
+                &mut pull,
+                &dao,
+                ExternalReceiveKind::Pull,
+                &mut landing,
+            )
+            .unwrap();
             index.chunks[0].write(b"ok").unwrap();
             assert!(dao.complete_file_pull(&pull, 12).unwrap());
             // Even a signature over the right id, timestamp and peer cannot turn a pull into a push.

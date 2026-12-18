@@ -691,16 +691,17 @@ async fn universal_clipboard_narrows_sync_targets_to_non_apple_peers() {
         Arc::new(WsSessionManager::default()),
         &AppConfig::default(),
     );
-    let sync_service = Arc::new(sync_service);
-    sync_service.attach_sync_manager(&manager);
+    let sync_service = Arc::new(sync_service.with_sync_manager(manager.clone()));
     let worker = tokio::spawn(sync_service.clone().run_sync_jobs(queue));
 
-    let release = Arc::new(PasteReleaseService::new(
-        dao.clone(),
-        storage.clone(),
-        process_plugins(8 << 20, storage.clone()),
-    ));
-    release.attach_paste_sync(&sync_service);
+    let release = Arc::new(
+        PasteReleaseService::new(
+            dao.clone(),
+            storage.clone(),
+            process_plugins(8 << 20, storage.clone()),
+        )
+        .with_paste_sync(sync_service.sync_queue().clone()),
+    );
     let plugins = type_plugins(FilePluginDependencies {
         app_instance_id: desktop.id().into(),
         max_backup_file_size: 1,
@@ -715,14 +716,16 @@ async fn universal_clipboard_narrows_sync_targets_to_non_apple_peers() {
     ));
     let producer = Arc::new(TransferableProducer::new(plugins));
     let pasteboard = Arc::new(FakePasteboard::default());
-    let service = Arc::new(PasteboardService::new(
-        pasteboard.clone(),
-        consumer,
-        producer,
-        DesktopSourceExclusionService::new("[]", "[]"),
-        RECORD_PRE_LAUNCH,
-    ));
-    service.attach_sync_manager(&manager);
+    let service = Arc::new(
+        PasteboardService::new(
+            pasteboard.clone(),
+            consumer,
+            producer,
+            DesktopSourceExclusionService::new("[]", "[]"),
+            RECORD_PRE_LAUNCH,
+        )
+        .with_sync_manager(manager.clone()),
+    );
 
     {
         let mut state = pasteboard.state.lock().unwrap();

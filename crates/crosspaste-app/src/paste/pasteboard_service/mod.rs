@@ -17,7 +17,7 @@ mod tests;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crosspaste_core::app_info::APP_NAME;
@@ -96,7 +96,7 @@ pub struct PasteboardService {
     /// Conflated one-slot queue for incoming remote pastes (Kotlin `Channel.CONFLATED`).
     remote_write_slot: Mutex<Option<PasteData>>,
     remote_write_notify: Notify,
-    peer_catalog: OnceLock<Weak<dyn SyncPeerCatalog>>,
+    peer_catalog: Option<Arc<dyn SyncPeerCatalog>>,
     config_manager: OnceLock<Arc<crate::config::ConfigManager>>,
     icon_saver: Option<Arc<SourceIconSaver>>,
     universal_clipboard_tx: tokio::sync::watch::Sender<u64>,
@@ -188,7 +188,7 @@ impl PasteboardService {
             current_paste: Arc::new(Mutex::new(None)),
             remote_write_slot: Mutex::new(None),
             remote_write_notify: Notify::new(),
-            peer_catalog: OnceLock::new(),
+            peer_catalog: None,
             config_manager: OnceLock::new(),
             icon_saver: None,
             universal_clipboard_tx: tokio::sync::watch::channel(0).0,
@@ -199,9 +199,9 @@ impl PasteboardService {
         }
     }
 
-    pub fn attach_sync_manager<C: SyncPeerCatalog + 'static>(&self, manager: &Arc<C>) {
-        let weak: Weak<dyn SyncPeerCatalog> = Arc::downgrade(manager) as Weak<dyn SyncPeerCatalog>;
-        let _ = self.peer_catalog.set(weak);
+    pub fn with_sync_manager<C: SyncPeerCatalog + 'static>(mut self, manager: Arc<C>) -> Self {
+        self.peer_catalog = Some(manager);
+        self
     }
 
     pub fn with_config_manager(self, manager: Arc<crate::config::ConfigManager>) -> Self {
@@ -683,7 +683,7 @@ impl PasteboardService {
     }
 
     fn non_apple_sync_targets(&self) -> HashSet<String> {
-        let Some(catalog) = self.peer_catalog.get().and_then(Weak::upgrade) else {
+        let Some(catalog) = &self.peer_catalog else {
             return HashSet::new();
         };
         catalog.non_apple_peer_ids()

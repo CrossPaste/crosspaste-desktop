@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::hash::{BuildHasher, RandomState};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex};
 
 use crosspaste_core::paste::search_content::create_search_content;
 use crosspaste_core::paste::{PasteCollection, PasteData, PasteItem, reader};
@@ -33,7 +33,7 @@ pub struct PasteReleaseService {
     /// Kotlin `imageDedupMutex`, blocking: releases run on blocking threads.
     image_dedup_mutex: Vec<Mutex<()>>,
     hasher: RandomState,
-    paste_sync: OnceLock<Weak<dyn LocalPasteSyncSink>>,
+    paste_sync: Option<Arc<dyn LocalPasteSyncSink>>,
     open_graph: Option<Arc<dyn OpenGraphSink>>,
 }
 
@@ -56,7 +56,7 @@ impl PasteReleaseService {
             plugins,
             image_dedup_mutex: (0..IMAGE_DEDUP_STRIPES).map(|_| Mutex::new(())).collect(),
             hasher: RandomState::new(),
-            paste_sync: OnceLock::new(),
+            paste_sync: None,
             open_graph: None,
         }
     }
@@ -66,10 +66,9 @@ impl PasteReleaseService {
         self
     }
 
-    pub fn attach_paste_sync<S: LocalPasteSyncSink + 'static>(&self, sync: &Arc<S>) {
-        let weak: Weak<dyn LocalPasteSyncSink> =
-            Arc::downgrade(sync) as Weak<dyn LocalPasteSyncSink>;
-        let _ = self.paste_sync.set(weak);
+    pub fn with_paste_sync<S: LocalPasteSyncSink + 'static>(mut self, sync: Arc<S>) -> Self {
+        self.paste_sync = Some(sync);
+        self
     }
 
     /// Kotlin `PasteReleaseService.createLocalPasteData`: inserts a LOADING row for a single local
@@ -183,7 +182,7 @@ impl PasteReleaseService {
                 .is_none_or(|targets| !targets.is_empty());
             if !paste_data.remote
                 && has_valid_sync_targets
-                && let Some(sync) = self.paste_sync.get().and_then(Weak::upgrade)
+                && let Some(sync) = &self.paste_sync
             {
                 sync.enqueue_local_sync(id, target_app_instance_ids);
             }

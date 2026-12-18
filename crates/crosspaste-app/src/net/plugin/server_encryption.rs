@@ -24,9 +24,9 @@ use crosspaste_crypto::SecureMessageProcessor;
 use futures_util::StreamExt;
 
 use super::encrypted_http_body::{encrypt_records, request_ciphertext_limit, too_large};
-use crate::net::paste_client::{HEADER_APP_INSTANCE_ID, HEADER_SECURE};
 use crate::net::response::{fail_response, fail_response_with, has_content_type};
 use crate::net::tls::TransportContext;
+use crate::protocol::{HEADER_APP_INSTANCE_ID, HEADER_SECURE};
 use crate::secure::SecureStore;
 
 pub async fn server_encryption(
