@@ -8,7 +8,7 @@ fn main() -> ExitCode {
     if std::env::args_os().any(|arg| arg == "--headless") {
         init_logging();
     }
-    crosspaste_app::cli_client::run_from_args(std::env::args_os())
+    crosspaste_cli::run_from_args(std::env::args_os())
 }
 
 /// Logs go to stderr so stdout stays free for CLI output.

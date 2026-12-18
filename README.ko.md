@@ -94,8 +94,8 @@ Rust `1.89+`([rustup](https://rustup.rs/) 권장)가 필요합니다.
    - **Linux** (GTK4): `./apps/linux/scripts/build.sh debug` — [apps/linux/README.md](apps/linux/README.md)
    - **Headless 데몬 & CLI** (디버그 빌드는 격리된 `.dev-data/` 사용):
      ```bash
-     cargo run -p crosspaste-app -- --headless
-     cargo run -p crosspaste-app -- status
+     cargo run -p crosspaste-cli -- --headless
+     cargo run -p crosspaste-cli -- status
      ```
 
 아키텍처, 릴리스 절차 및 변경 이력은 [docs/REWRITE.md](docs/REWRITE.md), [docs/release.md](docs/release.md), [docs/LICENSING.md](docs/LICENSING.md), [CHANGELOG.md](CHANGELOG.md)를 참고하세요. CrossPaste 기술 [블로그 시리즈](https://crosspaste.com/en/blog/introduction)도 함께 확인할 수 있습니다.

@@ -2,12 +2,12 @@
 
 use std::collections::HashSet;
 
-use super::super::format::{
+use super::model::{FilterBarKind, PickFilters, PickRow, TYPE_CYCLE, type_stage_index};
+use crate::format::{
     display_cells, format_relative_time, format_size, sanitize_terminal_text,
     truncate_to_cell_width,
 };
-use super::super::terminal::AnsiLevel;
-use super::model::{FilterBarKind, PickFilters, PickRow, TYPE_CYCLE, type_stage_index};
+use crate::terminal::AnsiLevel;
 
 /// Everything one frame needs; pure snapshot so rendering is unit-testable.
 #[derive(Debug, Clone)]
@@ -688,11 +688,11 @@ fn footer_line(width: usize, style: StylePalette) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::cli::api::CliPasteSummaryDto;
+    use crosspaste_app::cli::api::CliPasteSummaryDto;
 
-    use super::super::super::format::collapse_preview_whitespace;
     use super::super::fuzzy::fuzzy_match;
     use super::*;
+    use crate::format::collapse_preview_whitespace;
 
     fn make_row(id: i64, preview: &str, type_name: &str) -> PickRow {
         let display_text = collapse_preview_whitespace(preview);

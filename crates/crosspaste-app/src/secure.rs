@@ -323,7 +323,7 @@ impl SecureStore {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl SecureStore {
     /// Convenience constructor for tests that do not need a specific persisted TLS identity.
     pub fn new(secure_key_pair: Arc<SecureKeyPair>, secure_io: Arc<SqlSecureDao>) -> Self {
@@ -335,6 +335,7 @@ impl SecureStore {
     }
 
     /// A store with a new key pair and TLS identity over an in-memory database.
+    #[cfg(test)]
     pub(crate) fn in_memory() -> Self {
         let database = crosspaste_storage::Database::open_in_memory().unwrap();
         Self::new(

@@ -13,11 +13,11 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::cli::CliEndpoint;
-use crate::cli::api::{
+use crosspaste_app::cli::CliEndpoint;
+use crosspaste_app::cli::api::{
     CLI_API_VERSION, CLI_AUTH_TOKEN_HEADER, CLI_IMAGE_HEIGHT_HEADER, CLI_IMAGE_WIDTH_HEADER,
 };
-use crate::cli::image_transcoder::{CliRawImage, MAX_BOX_PX};
+use crosspaste_app::cli::image_transcoder::{CliRawImage, MAX_BOX_PX};
 
 /// Default per-request timeout; long-running pair calls override per call.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);

@@ -286,23 +286,23 @@ build_cli_binary() {
     case "${ARCH}" in
         native)
             echo "==> Building Rust CLI binary (${PROFILE}, native)..."
-            (cd "${REPO_ROOT}" && cargo build -p crosspaste-app --bin crosspaste ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"})
+            (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --bin crosspaste ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"})
             CLI_BIN_PATH="${REPO_ROOT}/target/${PROFILE}/crosspaste"
             ;;
         arm64)
             echo "==> Building Rust CLI binary (${PROFILE}, aarch64-apple-darwin)..."
-            (cd "${REPO_ROOT}" && cargo build -p crosspaste-app --bin crosspaste --target aarch64-apple-darwin ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"})
+            (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --bin crosspaste --target aarch64-apple-darwin ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"})
             CLI_BIN_PATH="${REPO_ROOT}/target/aarch64-apple-darwin/${PROFILE}/crosspaste"
             ;;
         x86_64)
             echo "==> Building Rust CLI binary (${PROFILE}, x86_64-apple-darwin)..."
-            (cd "${REPO_ROOT}" && cargo build -p crosspaste-app --bin crosspaste --target x86_64-apple-darwin ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"})
+            (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --bin crosspaste --target x86_64-apple-darwin ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"})
             CLI_BIN_PATH="${REPO_ROOT}/target/x86_64-apple-darwin/${PROFILE}/crosspaste"
             ;;
         universal)
             echo "==> Building Rust CLI binaries (${PROFILE}, arm64 + x86_64)..."
-            (cd "${REPO_ROOT}" && cargo build -p crosspaste-app --bin crosspaste --target aarch64-apple-darwin ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"})
-            (cd "${REPO_ROOT}" && cargo build -p crosspaste-app --bin crosspaste --target x86_64-apple-darwin ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"})
+            (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --bin crosspaste --target aarch64-apple-darwin ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"})
+            (cd "${REPO_ROOT}" && cargo build -p crosspaste-cli --bin crosspaste --target x86_64-apple-darwin ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"})
             mkdir -p "${REPO_ROOT}/target/universal-apple-darwin/${PROFILE}"
             CLI_BIN_PATH="${REPO_ROOT}/target/universal-apple-darwin/${PROFILE}/crosspaste"
             echo "==> Combining arm64 + x86_64 CLI binaries with lipo..."

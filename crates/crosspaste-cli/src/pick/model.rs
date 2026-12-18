@@ -3,12 +3,12 @@
 
 use std::collections::HashSet;
 
-use crate::cli::api::CliPasteSummaryDto;
+use crosspaste_app::cli::api::CliPasteSummaryDto;
 
-use super::super::commands::SortOrder;
-use super::super::format::{EDITABLE_PASTE_TYPES, collapse_preview_whitespace};
-use super::super::terminal::{KeyCode, KeyEvent};
 use super::fuzzy::{FuzzyMatch, fuzzy_match};
+use crate::commands::SortOrder;
+use crate::format::{EDITABLE_PASTE_TYPES, collapse_preview_whitespace};
+use crate::terminal::{KeyCode, KeyEvent};
 
 /// Type stages cycled by Ctrl-T + ←/→ (empty slice = all types).
 pub const TYPE_CYCLE: &[&[&str]] = &[

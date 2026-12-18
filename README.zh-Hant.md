@@ -94,8 +94,8 @@
    - **Linux**（GTK4）：`./apps/linux/scripts/build.sh debug` — 請參閱 [apps/linux/README.md](apps/linux/README.md)
    - **Headless 守護程式與 CLI**（debug 建置預設使用隔離的 `.dev-data/` 目錄）：
      ```bash
-     cargo run -p crosspaste-app -- --headless
-     cargo run -p crosspaste-app -- status
+     cargo run -p crosspaste-cli -- --headless
+     cargo run -p crosspaste-cli -- status
      ```
 
 更多架構說明、發佈流程與版本紀錄請參閱 [docs/REWRITE.md](docs/REWRITE.md)、[docs/release.md](docs/release.md)、[docs/LICENSING.md](docs/LICENSING.md) 與 [CHANGELOG.md](CHANGELOG.md)。此外，關於 CrossPaste 的技術[部落格文章](https://crosspaste.com/blog/introduction)也持續連載，歡迎閱讀。

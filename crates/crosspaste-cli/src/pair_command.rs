@@ -13,14 +13,15 @@ use crosspaste_core::dto::sync::SyncInfo;
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_crypto::pairing::PROTOCOL_VERSION;
 
-use crate::app_module::AppModule;
-use crate::config::DEFAULT_PORT;
-use crate::device::is_self_sync_info;
-use crate::net::HostAndPort;
-use crate::net::client_api::ClientApiError;
-use crate::pairing::protocol_service::{
+use crosspaste_app::app_module::AppModule;
+use crosspaste_app::config::DEFAULT_PORT;
+use crosspaste_app::device::is_self_sync_info;
+use crosspaste_app::net::HostAndPort;
+use crosspaste_app::net::client_api::ClientApiError;
+use crosspaste_app::pairing::protocol_service::{
     PairingProtocolV3Service, PairingV3PinResult, PairingV3RefreshResult, PairingV3StartResult,
 };
+
 use crate::terminal_text::terminal_safe;
 
 pub const PAIR_COMMAND: &str = "pair";
@@ -279,8 +280,8 @@ mod tests {
     use crosspaste_core::net::fail::FailResponse;
 
     use super::*;
-    use crate::pairing::session_state::PairingSessionState::*;
-    use crate::pairing::test_support::{Options, Pair, pair};
+    use crosspaste_app::pairing::session_state::PairingSessionState::*;
+    use crosspaste_app::pairing::test_support::{Options, Pair, pair};
 
     #[test]
     fn target_forms() {
@@ -375,30 +376,26 @@ mod tests {
         assert!(unreachable.contains("unavailable"));
     }
 
-    impl Pair {
-        /// Runs the command's session loop with scripted PINs; `None` stands for the PIN the
-        /// acceptor shows, read once it shows one, as a user would.
-        async fn run(&self, session_id: &str, pins: Vec<Option<&str>>) -> Result<(), String> {
-            let mut pins: VecDeque<_> = pins.into();
-            pair_session(
-                &self.initiator,
-                session_id,
-                "Acceptor",
-                &self.to,
-                async |_: &str| match pins.pop_front() {
-                    Some(Some(pin)) => Ok(pin.to_owned()),
-                    Some(None) => {
-                        self.wait_for_acceptor(|card| {
-                            card.state == PinAvailable && card.pin.is_some()
-                        })
+    /// Runs the command's session loop with scripted PINs; `None` stands for the PIN the
+    /// acceptor shows, read once it shows one, as a user would.
+    async fn run_pair(p: &Pair, session_id: &str, pins: Vec<Option<&str>>) -> Result<(), String> {
+        let mut pins: VecDeque<_> = pins.into();
+        pair_session(
+            &p.initiator,
+            session_id,
+            "Acceptor",
+            &p.to,
+            async |_: &str| match pins.pop_front() {
+                Some(Some(pin)) => Ok(pin.to_owned()),
+                Some(None) => {
+                    p.wait_for_acceptor(|card| card.state == PinAvailable && card.pin.is_some())
                         .await;
-                        Ok(self.displayed_pin())
-                    }
-                    None => Err("no more PINs".to_owned()),
-                },
-            )
-            .await
-        }
+                    Ok(p.displayed_pin())
+                }
+                None => Err("no more PINs".to_owned()),
+            },
+        )
+        .await
     }
 
     fn wrong(pin: &str) -> String {
@@ -412,7 +409,7 @@ mod tests {
         let (session_id, _) = p.started().await;
         let wrong_pin = wrong(&p.displayed_pin());
 
-        let paired = p.run(&session_id, vec![Some(&wrong_pin), None]).await;
+        let paired = run_pair(&p, &session_id, vec![Some(&wrong_pin), None]).await;
         assert_eq!(paired, Ok(()));
         assert_eq!(p.initiator_state(&session_id), Trusted);
     }
@@ -425,7 +422,7 @@ mod tests {
         // succeeds.
         p.transport.failing_commits.store(3, Ordering::SeqCst);
 
-        assert_eq!(p.run(&session_id, vec![None]).await, Ok(()));
+        assert_eq!(run_pair(&p, &session_id, vec![None]).await, Ok(()));
         assert_eq!(p.transport.commits_sent.load(Ordering::SeqCst), 4);
     }
 
@@ -435,7 +432,7 @@ mod tests {
         let (session_id, _) = p.started().await;
         p.transport.failing_commits.store(6, Ordering::SeqCst);
 
-        let error = p.run(&session_id, vec![None]).await.unwrap_err();
+        let error = run_pair(&p, &session_id, vec![None]).await.unwrap_err();
         assert!(error.contains("not finalized"), "{error}");
         assert_eq!(p.transport.commits_sent.load(Ordering::SeqCst), 6);
     }
@@ -448,7 +445,7 @@ mod tests {
             .drop_proof_response
             .store(true, Ordering::SeqCst);
 
-        let error = p.run(&session_id, vec![None]).await.unwrap_err();
+        let error = run_pair(&p, &session_id, vec![None]).await.unwrap_err();
         assert!(error.contains("did not answer"), "{error}");
         assert_eq!(p.initiator_state(&session_id), Cancelled);
         assert_eq!(p.acceptor_card().unwrap().state, Cancelled);
@@ -522,7 +519,7 @@ mod tests {
     async fn closed_input_cancels_the_session() {
         let p = pair(Options::default());
         let (session_id, _) = p.started().await;
-        assert!(p.run(&session_id, vec![]).await.is_err());
+        assert!(run_pair(&p, &session_id, vec![]).await.is_err());
         assert_eq!(p.acceptor_card().unwrap().state, Cancelled);
     }
 }

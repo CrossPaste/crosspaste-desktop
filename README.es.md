@@ -94,8 +94,8 @@ Requiere Rust `1.89+` (a través de [rustup](https://rustup.rs/)).
    - **Linux** (GTK4): `./apps/linux/scripts/build.sh debug` — consulta [apps/linux/README.md](apps/linux/README.md)
    - **Demonio headless y CLI** (las compilaciones de depuración usan `.dev-data/` aislado):
      ```bash
-     cargo run -p crosspaste-app -- --headless
-     cargo run -p crosspaste-app -- status
+     cargo run -p crosspaste-cli -- --headless
+     cargo run -p crosspaste-cli -- status
      ```
 
 Para detalles de arquitectura, flujo de publicación e historial de cambios, consulta [docs/REWRITE.md](docs/REWRITE.md), [docs/release.md](docs/release.md), [docs/LICENSING.md](docs/LICENSING.md) y [CHANGELOG.md](CHANGELOG.md). También publicamos [artículos técnicos](https://crosspaste.com/en/blog/introduction) en nuestro blog.

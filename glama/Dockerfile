@@ -24,7 +24,7 @@ COPY apps/linux/Cargo.toml ./apps/linux/Cargo.toml
 RUN mkdir -p apps/linux/src \
  && printf 'fn main() {}\n' > apps/linux/src/main.rs
 
-RUN cargo build --release --locked -p crosspaste-app --bin crosspaste \
+RUN cargo build --release --locked -p crosspaste-cli --bin crosspaste \
  && strip /src/target/release/crosspaste
 
 FROM node:22-bookworm-slim

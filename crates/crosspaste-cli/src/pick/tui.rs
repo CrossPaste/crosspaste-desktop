@@ -7,26 +7,26 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::cli::api::{CliPasteDetailDto, CliPasteListDto, CliPasteSummaryDto};
-use crate::cli::image_transcoder::CliRawImage;
+use crosspaste_app::cli::api::{CliPasteDetailDto, CliPasteListDto, CliPasteSummaryDto};
+use crosspaste_app::cli::image_transcoder::CliRawImage;
 
-use super::super::commands::build_list_query;
-use super::super::format::format_size;
-use super::super::terminal::{
-    AnsiLevel, RawTerminalSession, TerminalSize, detect_ansi_level, restore_console_modes,
-    terminal_size,
-};
-use super::super::terminal_image::{
-    TerminalImageDisplay, TerminalImageProtocol, fit_image_cell_box, kitty_delete_images,
-    parse_png_dimensions, read_image_within_budget, sixel_pixel_box, write_iterm_inline_image,
-    write_kitty_inline_image, write_sixel_inline_image,
-};
-use super::super::transport::{CliClient, CliClientError};
 use super::model::{PickEffect, PickFilters, PickState, to_pick_action};
 use super::renderer::{
     PREVIEW_PANEL_LINES, PickFrame, PickFrameData, pick_list_height, render_pick_frame,
 };
 use super::sixel_state::{SixelFetchState, SixelRequestKey};
+use crate::commands::build_list_query;
+use crate::format::format_size;
+use crate::terminal::{
+    AnsiLevel, RawTerminalSession, TerminalSize, detect_ansi_level, restore_console_modes,
+    terminal_size,
+};
+use crate::terminal_image::{
+    TerminalImageDisplay, TerminalImageProtocol, fit_image_cell_box, kitty_delete_images,
+    parse_png_dimensions, read_image_within_budget, sixel_pixel_box, write_iterm_inline_image,
+    write_kitty_inline_image, write_sixel_inline_image,
+};
+use crate::transport::{CliClient, CliClientError};
 
 #[derive(Debug, Clone)]
 pub enum PickOutcome {

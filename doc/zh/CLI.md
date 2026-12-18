@@ -289,10 +289,10 @@ crosspaste --generate-completion powershell | Out-String | Invoke-Expression
 
 ```sh
 # 终端 1：启动 dev headless 守护进程（debug 构建默认使用 .dev-data/）
-cargo run -p crosspaste-app -- --headless
+cargo run -p crosspaste-cli -- --headless
 
 # 终端 2：用 debug CLI 连接它
-cargo run -p crosspaste-app -- history -n 5
+cargo run -p crosspaste-cli -- history -n 5
 ```
 
 Debug 构建默认使用仓库根目录下的 `.dev-data/` 作为用户数据目录，不会触碰已安装版本的正式数据库。显式设置 `CROSSPASTE_USER_DATA_DIR` 可指定任意目标目录——在直接运行已构建的二进制或同时测试多个本地实例时很有用：
@@ -306,7 +306,7 @@ CROSSPASTE_USER_DATA_DIR=.dev-data ./target/debug/crosspaste history
 当 stdout 不是 TTY 时，可通过 `COLUMNS` 显式传入宽度（stdout 非交互时 CLI 都会遵循它）：
 
 ```sh
-COLUMNS=$(tput cols) cargo run -p crosspaste-app -- history
+COLUMNS=$(tput cols) cargo run -p crosspaste-cli -- history
 ```
 
 设置了 `CROSSPASTE_USER_DATA_DIR` 后，CLI 不会再提示自动启动已安装的正式版；请自行启动目标实例。

@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::cli::CliEndpoint;
-use crate::cli::api::{CLI_DEV_ENDPOINT_FILE_NAME, CLI_ENDPOINT_FILE_NAME, CliStatusDto};
-use crate::paths::{installed_default_user_dir, user_data_dir_override};
+use crosspaste_app::cli::CliEndpoint;
+use crosspaste_app::cli::api::{CLI_DEV_ENDPOINT_FILE_NAME, CLI_ENDPOINT_FILE_NAME, CliStatusDto};
+use crosspaste_app::paths::{installed_default_user_dir, user_data_dir_override};
 
-use super::transport::CliClient;
+use crate::transport::CliClient;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -376,7 +376,7 @@ pub(crate) fn resolve_linux_gui_launch_spec(
     appdir: Option<&std::ffi::OsStr>,
     extract_env: Option<&std::ffi::OsStr>,
 ) -> Option<LinuxGuiLaunchSpec> {
-    let persistent = crate::app_startup::resolve_linux_persistent_executable_info(
+    let persistent = crosspaste_app::app_startup::resolve_linux_persistent_executable_info(
         resolved_exe,
         appimage,
         appdir,

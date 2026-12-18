@@ -106,7 +106,7 @@ Per `docs/rewrite/ui-architecture.md`, validate this prototype separately on **X
 1. **Session probe**: run `crosspaste-linux --probe-session` and confirm display server, desktop environment, and fallback modes are detected accurately.
 2. **Lifecycle, minimized relaunch & single-instance lock**:
    - Start with `crosspaste-linux --minimize`, then launch via the desktop entry (or run `crosspaste-linux` again) and confirm the existing GTK process opens its window and attaches live history. Close (`Esc`) and reopen it via the launcher, then quit with `Ctrl+Q` and confirm `app.lock` is released.
-   - Start the headless host (`cargo run -p crosspaste-app -- --headless`) first, then launch `crosspaste-linux` and confirm the `AlreadyRunning` diagnostic prints and exits cleanly.
+   - Start the headless host (`cargo run -p crosspaste-cli -- --headless`) first, then launch `crosspaste-linux` and confirm the `AlreadyRunning` diagnostic prints and exits cleanly.
 3. **Window placement & launcher fallback**: confirm the normal GTK4 window opens, focuses the search box, and stays usable without layer-shell on X11 and GNOME Wayland.
 4. **Search, coalescing & IME**: type in the search box (including CJK/IME composition) and verify `↑`/`↓`/`↵`/`Esc` work without breaking preedit, and that rapid updates keep selection stable by ID.
 5. **Clipboard capture & manual-paste fallback**: confirm background capture works via Wayland `ext-data-control-v1`/`zwlr-data-control-v1` (KDE Plasma / wlroots) or X11 `XFixes` (X11 / GNOME XWayland), GNOME Wayland surfaces its XWayland limitation cleanly, and pressing `Enter` copies to the system clipboard for manual `Ctrl+V` paste.

@@ -94,8 +94,8 @@
    - **Linux**（GTK4）：`./apps/linux/scripts/build.sh debug` — 参见 [apps/linux/README.md](apps/linux/README.md)
    - **Headless 守护进程与 CLI**（debug 构建默认使用隔离的 `.dev-data/` 目录）：
      ```bash
-     cargo run -p crosspaste-app -- --headless
-     cargo run -p crosspaste-app -- status
+     cargo run -p crosspaste-cli -- --headless
+     cargo run -p crosspaste-cli -- status
      ```
 
 更多架构说明、发布流程与版本历史请查看 [docs/REWRITE.md](docs/REWRITE.md)、[docs/release.md](docs/release.md)、[docs/LICENSING.md](docs/LICENSING.md) 与 [CHANGELOG.md](CHANGELOG.md)。另外关于 CrossPaste 的[技术博客](https://crosspaste.com/blog/introduction)也在持续连载，欢迎阅读。

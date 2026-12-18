@@ -80,7 +80,7 @@ if (-not (Test-Path $DllPath)) {
 $CliCargoArgs = @(
     "build",
     "--manifest-path", (Join-Path $RepoRoot "Cargo.toml"),
-    "-p", "crosspaste-app",
+    "-p", "crosspaste-cli",
     "--bin", "crosspaste",
     "--target", $RustTarget
 )
@@ -91,7 +91,7 @@ if ($Profile -eq "release") {
 Write-Host "==> Building crosspaste CLI ($Profile | $RustTarget)..."
 & cargo @CliCargoArgs
 if ($LASTEXITCODE -ne 0) {
-    throw "cargo build -p crosspaste-app --bin crosspaste --target $RustTarget failed."
+    throw "cargo build -p crosspaste-cli --bin crosspaste --target $RustTarget failed."
 }
 
 $CliExePath = Join-Path $RepoRoot "target\$RustTarget\$Profile\crosspaste.exe"

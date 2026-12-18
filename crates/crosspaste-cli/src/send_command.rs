@@ -3,9 +3,10 @@
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-use crate::bootstrap::Bootstrap;
-use crate::net::client_api::ClientApiError;
-use crate::sync::file_push_service::FileSendOutcome;
+use crosspaste_app::bootstrap::Bootstrap;
+use crosspaste_app::net::client_api::ClientApiError;
+use crosspaste_app::sync::file_push_service::FileSendOutcome;
+
 use crate::terminal_text::terminal_safe;
 
 pub const SEND_COMMAND: &str = "send-file";
@@ -40,7 +41,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<SendFile
 }
 
 pub async fn run(bootstrap: Bootstrap, command: SendFile) -> ExitCode {
-    let Some(app) = crate::app_module::open_with_logging(bootstrap) else {
+    let Some(app) = crosspaste_app::app_module::open_with_logging(bootstrap) else {
         return ExitCode::FAILURE;
     };
     match app.send_file_paste(command.paste_id, &command.peer).await {

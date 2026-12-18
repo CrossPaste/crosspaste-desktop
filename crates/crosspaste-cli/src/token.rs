@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::cli::api::{CliPairRequestDto, CliPairTokenDto, CliTokenArm, pair_credential};
+use crosspaste_app::cli::api::{CliPairRequestDto, CliPairTokenDto, CliTokenArm, pair_credential};
 
-use super::format::sanitize_terminal_text;
-use super::transport::CliClientError;
+use crate::format::sanitize_terminal_text;
+use crate::transport::CliClientError;
 
 pub const TOKEN_POLL_INTERVAL: Duration = Duration::from_millis(500);
 

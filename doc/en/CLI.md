@@ -289,10 +289,10 @@ To test the CLI against a development app or daemon instance without packaging a
 
 ```sh
 # Terminal 1: start the dev headless daemon (debug builds default to .dev-data/)
-cargo run -p crosspaste-app -- --headless
+cargo run -p crosspaste-cli -- --headless
 
 # Terminal 2: run the debug CLI against it
-cargo run -p crosspaste-app -- history -n 5
+cargo run -p crosspaste-cli -- history -n 5
 ```
 
 Debug builds automatically use `<repo>/.dev-data/` as their user-data directory so they never touch an installed CrossPaste instance's live database. Set `CROSSPASTE_USER_DATA_DIR` explicitly to target any custom directory — useful when running a release binary or testing multiple local instances:
@@ -306,7 +306,7 @@ A PATH-installed CLI also finds a dev instance on its own: debug builds write a 
 When stdout is not a TTY, pass the width explicitly via `COLUMNS` (the CLI honors it whenever stdout is not interactive):
 
 ```sh
-COLUMNS=$(tput cols) cargo run -p crosspaste-app -- history
+COLUMNS=$(tput cols) cargo run -p crosspaste-cli -- history
 ```
 
 When `CROSSPASTE_USER_DATA_DIR` is set, the CLI never offers to auto-launch the installed app; start the target instance yourself.

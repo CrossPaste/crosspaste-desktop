@@ -14,12 +14,10 @@ use crosspaste_app::cli::api::{
     CliMessageDto, CliPairTokenDto, CliPasteDetailDto, CliPasteListDto, CliPasteSummaryDto,
     CliPasteUpdateRequest, CliStatusDto, CliTagCreateRequest, CliTagDto,
 };
-use crosspaste_app::cli_client::discovery::{
-    AppLiveness, CliConfigReader, probe_liveness, read_endpoint_file,
-};
-use crosspaste_app::cli_client::transport::{CliClient, CliClientError};
 use crosspaste_app::config::AppConfig;
 use crosspaste_app::{LaunchMode, ServiceHost, ServiceHostOptions};
+use crosspaste_cli::discovery::{AppLiveness, CliConfigReader, probe_liveness, read_endpoint_file};
+use crosspaste_cli::transport::{CliClient, CliClientError};
 use crosspaste_core::paste::{
     PasteCollection, PasteData, PasteItem, PasteType, create, paste_state,
 };

@@ -10,8 +10,8 @@ pub mod receipt_cache;
 pub mod session;
 pub mod session_state;
 pub mod session_store;
-#[cfg(test)]
-pub(crate) mod test_support;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod version_coordinator;
 
 use std::sync::Arc;

@@ -94,8 +94,8 @@ Rust `1.89+` が必要です（[rustup](https://rustup.rs/) 推奨）。
    - **Linux**（GTK4）：`./apps/linux/scripts/build.sh debug` — [apps/linux/README.md](apps/linux/README.md)
    - **Headless デーモン & CLI**（debug ビルドは隔離された `.dev-data/` を使用）：
      ```bash
-     cargo run -p crosspaste-app -- --headless
-     cargo run -p crosspaste-app -- status
+     cargo run -p crosspaste-cli -- --headless
+     cargo run -p crosspaste-cli -- status
      ```
 
 アーキテクチャ、リリース手順、変更履歴については [docs/REWRITE.md](docs/REWRITE.md)、[docs/release.md](docs/release.md)、[docs/LICENSING.md](docs/LICENSING.md)、[CHANGELOG.md](CHANGELOG.md) をご覧ください。CrossPaste に関する技術[ブログ記事](https://crosspaste.com/en/blog/introduction)も公開しています。

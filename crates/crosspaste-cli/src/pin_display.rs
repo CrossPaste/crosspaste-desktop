@@ -16,8 +16,9 @@ use std::io::Write;
 use crosspaste_crypto::pairing::PakeRole;
 use tokio::sync::watch;
 
-use crate::pairing::session::PairingSessionUiState;
-use crate::pairing::session_state::PairingSessionState;
+use crosspaste_app::pairing::session::PairingSessionUiState;
+use crosspaste_app::pairing::session_state::PairingSessionState;
+
 use crate::terminal_text::terminal_safe;
 
 /// What was last announced for one session: its PIN generation, or its terminal state.

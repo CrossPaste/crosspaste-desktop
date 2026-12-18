@@ -11,7 +11,7 @@ use std::process::Command;
 use crosspaste_core::time::now_epoch_millis;
 use unicode_width::UnicodeWidthChar;
 
-use crate::cli::api::CliPasteSummaryDto;
+use crosspaste_app::cli::api::CliPasteSummaryDto;
 
 /// Strips C0/C1 control characters and DEL so pasteboard-derived text can never inject terminal
 /// escape sequences.
@@ -128,7 +128,7 @@ pub fn format_size(bytes: i64) -> String {
 
 pub fn row_width_budget() -> usize {
     if io::stdout().is_terminal() {
-        let cols = super::terminal::terminal_size().width;
+        let cols = crate::terminal::terminal_size().width;
         if cols > 0 {
             return cols;
         }

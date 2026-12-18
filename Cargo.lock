@@ -768,8 +768,6 @@ version = "3.0.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
- "clap",
- "clap_complete",
  "crosspaste-core",
  "crosspaste-crypto",
  "crosspaste-platform",
@@ -799,14 +797,40 @@ dependencies = [
  "tower",
  "tower-service",
  "tracing",
- "tracing-subscriber",
- "unicode-width",
  "url",
  "uuid",
  "webp",
  "windows-sys 0.101.0",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "crosspaste-cli"
+version = "3.0.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "clap",
+ "clap_complete",
+ "crosspaste-app",
+ "crosspaste-core",
+ "crosspaste-crypto",
+ "crosspaste-platform",
+ "form_urlencoded",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-width",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

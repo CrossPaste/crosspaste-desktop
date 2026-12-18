@@ -94,8 +94,8 @@ Requires Rust `1.89+` (via [rustup](https://rustup.rs/)).
    - **Linux** (GTK4): `./apps/linux/scripts/build.sh debug` — see [apps/linux/README.md](apps/linux/README.md)
    - **Headless daemon & CLI** (debug builds use isolated `.dev-data/`):
      ```bash
-     cargo run -p crosspaste-app -- --headless
-     cargo run -p crosspaste-app -- status
+     cargo run -p crosspaste-cli -- --headless
+     cargo run -p crosspaste-cli -- status
      ```
 
 For architecture details, release procedures, and release history, see [docs/REWRITE.md](docs/REWRITE.md), [docs/release.md](docs/release.md), [docs/LICENSING.md](docs/LICENSING.md), and [CHANGELOG.md](CHANGELOG.md). Technical articles about CrossPaste are also published on our [blog](https://crosspaste.com/en/blog/introduction).

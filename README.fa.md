@@ -94,8 +94,8 @@
    - **Linux** (GTK4): `./apps/linux/scripts/build.sh debug` — ببینید: [apps/linux/README.md](apps/linux/README.md)
    - **سرویس Headless و CLI** (بیلدهای debug از مسیر ایزوله `.dev-data/` استفاده می‌کنند):
      ```bash
-     cargo run -p crosspaste-app -- --headless
-     cargo run -p crosspaste-app -- status
+     cargo run -p crosspaste-cli -- --headless
+     cargo run -p crosspaste-cli -- status
      ```
 
 برای جزئیات معماری، فرآیند انتشار و تاریخچه تغییرات، [docs/REWRITE.md](docs/REWRITE.md)، [docs/release.md](docs/release.md)، [docs/LICENSING.md](docs/LICENSING.md) و [CHANGELOG.md](CHANGELOG.md) را مطالعه کنید. مجموعه [مقالات فنی](https://crosspaste.com/en/blog/introduction) نیز در وبلاگ ما منتشر می‌شود.

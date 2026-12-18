@@ -48,6 +48,6 @@ cp "$src/encrypt/secure.data" .dev-data/encrypt/
 sqlite3 "$src/data/crosspaste.db" ".backup '.dev-data/data/crosspaste.db'"
 ```
 
-The Kotlin app names the Keychain entry after its environment (`crosspaste-PRODUCTION-<appInstanceId>`, account = home directory name), so a debug build reads that production entry. For the macOS app bundle (`apps/macos/scripts/build.sh`), signing with a local `Apple Development` certificate gives a stable Designated Requirement so choosing "Always Allow" once persists across launches and rebuilds; unsigned/ad-hoc binaries (e.g. `cargo run -p crosspaste-app`) still prompt once per rebuild. Denying access stops startup without touching anything.
+The Kotlin app names the Keychain entry after its environment (`crosspaste-PRODUCTION-<appInstanceId>`, account = home directory name), so a debug build reads that production entry. For the macOS app bundle (`apps/macos/scripts/build.sh`), signing with a local `Apple Development` certificate gives a stable Designated Requirement so choosing "Always Allow" once persists across launches and rebuilds; unsigned/ad-hoc binaries (e.g. `cargo run -p crosspaste-cli`) still prompt once per rebuild. Denying access stops startup without touching anything.
 
 The full cost estimates and risks are in the maintainer notes (not tracked).
