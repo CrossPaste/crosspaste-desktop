@@ -1,0 +1,221 @@
+//! Port of Kotlin `PairingProtocolV3Service` and `PairingProtocolV3Results`.
+//!
+//! Acceptor role (server side): `handle_intent`, `handle_proof`, `handle_commit`,
+//! `handle_cancel` back the `/sync/pairing/v3/...` endpoints; the service rotates PIN
+//! generations and expires sessions. Kotlin `PairingV3ServerResult` becomes
+//! `Result<T, PairingV3ErrorCode>`: `Err` carries the wire error code exactly as the peer must
+//! see it. Every proof-stage rejection (wrong PIN, transcript, confirmation, or identity
+//! mismatch, and a malformed share) collapses to `PairingProofInvalid` and spends the same
+//! budgets.
+//!
+//! Initiator role (client side): `start_pairing`, then the user enters the PIN, then
+//! `submit_pin`; `refresh_offer` adopts a rotated generation and `retry_commit` finishes an
+//! interrupted commit.
+//!
+//! Neither role adopts a transcript hash from the peer: each recomputes it from its own session.
+
+mod acceptor;
+mod initiator;
+mod runtime;
+mod validation;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use crosspaste_core::app_info::AppInfo;
+use crosspaste_core::dto::pairing_v3::PairingV3ErrorCode;
+use crosspaste_crypto::pairing::Spake2PakeProvider;
+use tokio::task::JoinHandle;
+
+use self::runtime::{AcceptorRuntime, InitiatorRuntime};
+use super::acceptance_window::PairingAcceptanceWindow;
+use super::rate_limiter::PairingRateLimiter;
+use super::receipt_cache::PairingReceiptCache;
+use super::session_store::PairingSessionStore;
+use super::{
+    Clock, DEFAULT_GENERATION_GRACE_MILLIS, DEFAULT_PIN_LIFETIME_MILLIS,
+    DEFAULT_SESSION_TTL_MILLIS, lock,
+};
+use crate::net::client_api::ClientApiError;
+use crate::net::client_api::pairing_v3::PairingV3Transport;
+use crate::secure::SecureStore;
+
+/// Frozen as empty until the first capability negotiation ships.
+const NEGOTIATED_CAPABILITIES: [String; 0] = [];
+/// Lengths in UTF-16 code units, as Kotlin's `String.length`.
+const MAX_DISPLAY_NAME_LENGTH: usize = 128;
+
+/// Kotlin's `pinLifetime`, `generationGrace`, and `sessionTtl` constructor defaults.
+#[derive(Debug, Clone, Copy)]
+pub struct PairingV3Timings {
+    pub pin_lifetime_millis: i64,
+    pub generation_grace_millis: i64,
+    pub session_ttl_millis: i64,
+}
+
+impl Default for PairingV3Timings {
+    fn default() -> Self {
+        Self {
+            pin_lifetime_millis: DEFAULT_PIN_LIFETIME_MILLIS,
+            generation_grace_millis: DEFAULT_GENERATION_GRACE_MILLIS,
+            session_ttl_millis: DEFAULT_SESSION_TTL_MILLIS,
+        }
+    }
+}
+
+/// Outcome of the initiator-side intent → offer exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairingV3StartResult {
+    /// The session is created locally and waits for the user-entered PIN.
+    Started {
+        session_id: String,
+        token_generation: i64,
+        pin_expires_at: i64,
+        peer_key_fingerprint_display: String,
+    },
+    Refused(PairingV3ErrorCode),
+    /// Transport failure without a v3 error code; the caller may retry.
+    NetworkError(ClientApiError),
+}
+
+/// Outcome of the initiator-side proof → commit sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairingV3PinResult {
+    /// Both peers committed; the peer's crypt key is persisted locally.
+    Paired {
+        peer_app_instance_id: String,
+    },
+    Refused(PairingV3ErrorCode),
+    /// Transport failure. With `commit_pending` the session holds a verified transcript in
+    /// `Committing` and `retry_commit` can finish without a new PIN. Otherwise the proof
+    /// response was lost: the acceptor may have verified the proof, so this session cannot be
+    /// proven again and the caller must cancel it and start a fresh one.
+    NetworkError {
+        failure: ClientApiError,
+        commit_pending: bool,
+    },
+}
+
+/// Outcome of re-fetching the acceptor's current offer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairingV3RefreshResult {
+    Refreshed {
+        token_generation: i64,
+        pin_expires_at: i64,
+    },
+    Refused(PairingV3ErrorCode),
+    NetworkError(ClientApiError),
+}
+
+pub struct PairingProtocolV3Service {
+    app_info: AppInfo,
+    transport: Arc<dyn PairingV3Transport>,
+    pake_provider: Arc<Spake2PakeProvider>,
+    receipt_cache: Arc<PairingReceiptCache>,
+    rate_limiter: Arc<PairingRateLimiter>,
+    secure_store: Arc<SecureStore>,
+    session_store: Arc<PairingSessionStore>,
+    acceptance_window: Arc<PairingAcceptanceWindow>,
+    is_pairing_v3_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+    timings: PairingV3Timings,
+    now_epoch_millis: Clock,
+    acceptor_runtimes: Mutex<HashMap<String, Arc<AcceptorRuntime>>>,
+    initiator_runtimes: Mutex<HashMap<String, Arc<InitiatorRuntime>>>,
+    maintenance_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl PairingProtocolV3Service {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        app_info: AppInfo,
+        transport: Arc<dyn PairingV3Transport>,
+        pake_provider: Arc<Spake2PakeProvider>,
+        receipt_cache: Arc<PairingReceiptCache>,
+        rate_limiter: Arc<PairingRateLimiter>,
+        secure_store: Arc<SecureStore>,
+        session_store: Arc<PairingSessionStore>,
+        acceptance_window: Arc<PairingAcceptanceWindow>,
+        is_pairing_v3_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+        timings: PairingV3Timings,
+        now_epoch_millis: Clock,
+    ) -> Self {
+        Self {
+            app_info,
+            transport,
+            pake_provider,
+            receipt_cache,
+            rate_limiter,
+            secure_store,
+            session_store,
+            acceptance_window,
+            is_pairing_v3_enabled,
+            timings,
+            now_epoch_millis,
+            acceptor_runtimes: Mutex::default(),
+            initiator_runtimes: Mutex::default(),
+            maintenance_task: Mutex::default(),
+        }
+    }
+
+    pub fn acceptance_window(&self) -> &Arc<PairingAcceptanceWindow> {
+        &self.acceptance_window
+    }
+
+    pub fn session_store(&self) -> &Arc<PairingSessionStore> {
+        &self.session_store
+    }
+
+    /// Downgrade guard: legacy trust is refused while either v3 role is active for the peer.
+    pub fn has_active_session(&self, app_instance_id: &str) -> bool {
+        self.session_store
+            .active_sessions()
+            .iter()
+            .any(|session| session.peer_app_instance_id == app_instance_id)
+    }
+
+    /// True when this device recently accepted a Pairing v3 commit for `app_instance_id`
+    /// within `grace_millis` and the peer has not yet completed an authenticated exchange.
+    pub fn is_within_commit_grace(&self, app_instance_id: &str, grace_millis: i64) -> bool {
+        self.receipt_cache
+            .has_recent_commit_for_peer(app_instance_id, grace_millis)
+    }
+
+    /// True while an unexpired commit receipt for `app_instance_id` is still retryable and the
+    /// peer has not yet completed an authenticated exchange.
+    pub fn has_unconfirmed_commit(&self, app_instance_id: &str) -> bool {
+        self.receipt_cache
+            .has_unconfirmed_commit_for_peer(app_instance_id)
+    }
+
+    /// Clears post-commit protection for `app_instance_id` once the peer proves key possession.
+    pub fn mark_peer_authenticated(&self, app_instance_id: &str) {
+        self.receipt_cache.mark_peer_authenticated(app_instance_id);
+    }
+}
+
+/// Runs until the session leaves the PIN states, its runtime is cleaned up (which aborts this
+/// task), or the service is dropped.
+impl Drop for PairingProtocolV3Service {
+    /// Background tasks hold only `Weak` references; abort them so none outlives the service.
+    fn drop(&mut self) {
+        for runtime in lock(&self.acceptor_runtimes).values() {
+            if let Some(task) = lock(&runtime.rotation_task).take() {
+                task.abort();
+            }
+        }
+        if let Some(task) = lock(&self.maintenance_task).take() {
+            task.abort();
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn short_id(session_id: &str) -> &str {
+    session_id.get(..8).unwrap_or(session_id)
+}

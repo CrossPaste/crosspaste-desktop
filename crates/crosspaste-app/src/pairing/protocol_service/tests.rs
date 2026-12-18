@@ -1,10 +1,18 @@
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use crosspaste_core::dto::pairing_v3::{
+    PairingCommitAckV3, PairingCommitV3, PairingIntentV3, PairingOfferV3, PairingProofResponseV3,
+    PairingProofV3, PairingV3ErrorCode::*,
+};
 use crosspaste_crypto::SecureKeyPair;
-use crosspaste_crypto::pairing::PairingV3InitiatorEngine;
+use crosspaste_crypto::pairing::key_schedule::identity_signature_payload;
+use crosspaste_crypto::pairing::{PairingV3InitiatorEngine, PakeRole};
+use crosspaste_crypto::signature::sign_data;
 
 use super::*;
+use crate::pairing::session::PairingSession;
+use crate::pairing::session_state::PairingSessionState::*;
 use crate::pairing::test_support::{
     ACCEPTOR_ID, INITIATOR_ID, Options, PeerTransport, pair, service,
 };
