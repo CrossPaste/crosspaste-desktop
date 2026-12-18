@@ -25,13 +25,6 @@ use super::app_icon::resolve_app_icon_png;
 use super::wayland::WaylandBackend;
 use super::x11::X11Backend;
 
-/// Active Linux clipboard transport chosen by [`LinuxPasteboard::try_system`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LinuxClipboardBackendKind {
-    WaylandDataControl,
-    X11,
-}
-
 type SubscriberEntry = (u64, Arc<dyn Fn() + Send + Sync>);
 
 #[derive(Default)]
@@ -176,15 +169,6 @@ impl LinuxPasteboard {
 
         info!("LinuxPasteboard unavailable (no Wayland data-control or X11 display reachable)");
         None
-    }
-
-    pub fn backend_kind(&self) -> LinuxClipboardBackendKind {
-        self.maybe_fallback_to_x11();
-        let guard = self.active.read().unwrap_or_else(|e| e.into_inner());
-        match &guard.backend {
-            Backend::Wayland(_) => LinuxClipboardBackendKind::WaylandDataControl,
-            Backend::X11(_) => LinuxClipboardBackendKind::X11,
-        }
     }
 
     /// Mirrors Kotlin `LinuxPasteboardService`: if the Wayland data-control backend finishes or

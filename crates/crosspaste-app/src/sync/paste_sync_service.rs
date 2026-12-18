@@ -1071,7 +1071,7 @@ mod tests {
 
     use super::*;
     use crate::config::AppConfig;
-    use crate::paste::macos_pasteboard_service::recording_pasteboard_service;
+    use crate::paste::pasteboard_service::recording_pasteboard_service;
     use crate::sync::test_support::Device;
 
     fn text_paste(peer: &str, id: i64, text: &str) -> PasteData {

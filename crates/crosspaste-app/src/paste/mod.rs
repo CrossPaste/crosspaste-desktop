@@ -1,13 +1,13 @@
 //! Local clipboard capture: the shared layer that turns what a platform's [`Pasteboard`] read
 //! into a stored paste.
 //!
-//! The flow follows Kotlin's: [`MacosPasteboardService`] polls the change count and decides
+//! The flow follows Kotlin's: [`PasteboardService`] monitors clipboard changes and decides
 //! whether a change is recorded, [`TransferableConsumer`] gives each representation to its type
 //! plugin, [`PasteCollector`] creates the LOADING row and collects the items, and
 //! [`PasteReleaseService`] runs the process plugins and makes the row LOADED.
 //!
 //! [`Pasteboard`]: crosspaste_platform::pasteboard::Pasteboard
-//! [`MacosPasteboardService`]: macos_pasteboard_service::MacosPasteboardService
+//! [`PasteboardService`]: pasteboard_service::PasteboardService
 //! [`TransferableConsumer`]: transferable_consumer::TransferableConsumer
 //! [`PasteCollector`]: paste_collector::PasteCollector
 //! [`PasteReleaseService`]: paste_release_service::PasteReleaseService
@@ -15,9 +15,9 @@
 pub mod capture_policy;
 pub mod export_import;
 pub mod image_handler;
-pub mod macos_pasteboard_service;
 pub mod paste_collector;
 pub mod paste_release_service;
+pub mod pasteboard_service;
 pub mod plugin;
 pub mod source_exclusion;
 pub mod transferable_consumer;
@@ -27,69 +27,10 @@ pub mod transferable_producer;
 mod capture_golden_tests;
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
-use crosspaste_platform::image::ImageWriter;
-use crosspaste_platform::pasteboard::Pasteboard;
-
-/// This platform's clipboard, or `None` when no display/clipboard service is reachable.
-pub fn system_pasteboard() -> Option<Arc<dyn Pasteboard>> {
-    #[cfg(target_os = "macos")]
-    {
-        Some(Arc::new(
-            crosspaste_platform::macos::pasteboard::MacosPasteboard::general(),
-        ))
-    }
-    #[cfg(windows)]
-    {
-        Some(Arc::new(
-            crosspaste_platform::windows::pasteboard::WindowsPasteboard::system(),
-        ))
-    }
-    #[cfg(target_os = "linux")]
-    {
-        crosspaste_platform::linux::pasteboard::LinuxPasteboard::try_system()
-            .map(|pb| Arc::new(pb) as Arc<dyn Pasteboard>)
-    }
-    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
-    {
-        None
-    }
-}
-
-/// This platform's image codecs, or one that writes nothing where none exists yet.
-pub fn system_image_writer() -> Arc<dyn ImageWriter> {
-    #[cfg(target_os = "macos")]
-    {
-        Arc::new(crosspaste_platform::macos::image::MacosImageWriter)
-    }
-    #[cfg(windows)]
-    {
-        Arc::new(crosspaste_platform::windows::image::WindowsImageWriter)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        Arc::new(crosspaste_platform::linux::image::LinuxImageWriter)
-    }
-    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
-    {
-        struct NoImageWriter;
-        impl ImageWriter for NoImageWriter {
-            fn write_image(&self, _: &[u8], _: &str, _: &std::path::Path) -> bool {
-                false
-            }
-
-            fn decode_rgba(&self, _: &[u8]) -> Option<crosspaste_platform::image::RgbaImage> {
-                None
-            }
-
-            fn encode_png(&self, _: &[u8]) -> Option<Vec<u8>> {
-                None
-            }
-        }
-        Arc::new(NoImageWriter)
-    }
-}
+pub use crosspaste_platform::image::system_image_writer;
+pub use crosspaste_platform::pasteboard::system_pasteboard;
+pub use pasteboard_service::{PasteboardConfig, PasteboardService};
 
 /// Kotlin `PasteSourceContext` for a local capture: the application the content came from and
 /// the peers it should sync to (`None` = all eligible peers; `Some(empty)` = skip syncing, e.g.

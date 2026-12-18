@@ -54,7 +54,6 @@ impl AppHost {
         if app_name.trim().is_empty() {
             return None;
         }
-        #[cfg(target_os = "linux")]
         if let Ok((paste_dao, _)) = self.daos()
             && let Some(icon) = crosspaste_storage::paste::SourceIcon::new(
                 paste_dao.user_data_path_provider(),
@@ -63,9 +62,7 @@ impl AppHost {
             )
             && matches!(icon.is_cached(), Ok(false))
             && let Some(bytes) =
-                crosspaste_platform::linux::app_icon::read_desktop_file_icon_png_default(
-                    desktop_path,
-                )
+                crosspaste_platform::desktop_entry::read_desktop_file_icon_png(desktop_path)
         {
             let _ = icon.store(&bytes);
         }

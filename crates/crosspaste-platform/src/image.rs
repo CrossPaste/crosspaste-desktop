@@ -6,6 +6,7 @@
 //! layer from [`ImageWriter::decode_rgba`]'s pixels.
 
 use std::path::Path;
+use std::sync::Arc;
 
 /// An image's pixels: rows of straight (not premultiplied) 8-bit RGBA.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,5 +50,39 @@ pub trait ImageWriter: Send + Sync {
         _jpeg_quality: f32,
     ) -> Option<(Vec<u8>, &'static str)> {
         None
+    }
+}
+
+/// Returns this platform's native image codec adapter, or a no-op fallback on unsupported targets.
+pub fn system_image_writer() -> Arc<dyn ImageWriter> {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(crate::macos::image::MacosImageWriter)
+    }
+    #[cfg(windows)]
+    {
+        Arc::new(crate::windows::image::WindowsImageWriter)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(crate::linux::image::LinuxImageWriter)
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    {
+        struct NoImageWriter;
+        impl ImageWriter for NoImageWriter {
+            fn write_image(&self, _: &[u8], _: &str, _: &Path) -> bool {
+                false
+            }
+
+            fn decode_rgba(&self, _: &[u8]) -> Option<RgbaImage> {
+                None
+            }
+
+            fn encode_png(&self, _: &[u8]) -> Option<Vec<u8>> {
+                None
+            }
+        }
+        Arc::new(NoImageWriter)
     }
 }

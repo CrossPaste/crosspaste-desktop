@@ -2065,10 +2065,9 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         desktop_manager.start();
         wait_until(|| desktop_manager.get_sync_handler(phone.id()).is_some()).await;
 
-        let (pasteboard, writes) =
-            crate::paste::macos_pasteboard_service::recording_pasteboard_service(Arc::new(
-                UserDataPathProvider::new(local_storage.path().into()),
-            ));
+        let (pasteboard, writes) = crate::paste::pasteboard_service::recording_pasteboard_service(
+            Arc::new(UserDataPathProvider::new(local_storage.path().into())),
+        );
         pasteboard.start();
 
         let client = Arc::new(PasteClient::new(
@@ -2147,7 +2146,7 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         use crosspaste_platform::pasteboard::{PasteboardContents, Representation};
         use crosspaste_storage::paste::SourceIcon;
 
-        use crate::paste::macos_pasteboard_service::recording_pasteboard_service;
+        use crate::paste::pasteboard_service::recording_pasteboard_service;
 
         let make_text = |id: i64, value: &str| {
             let item = PasteItem::Text(create::text(

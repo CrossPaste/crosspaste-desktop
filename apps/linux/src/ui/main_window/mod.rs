@@ -68,7 +68,7 @@ pub struct MainWindowCallbacks {
     pub on_configure_wayland_shortcuts: Rc<dyn Fn() -> bool>,
 }
 
-/// Linux local-only clipboard MIME marker matching `crosspaste_platform::linux::mime::CROSSPASTE_ORIGIN_MIME`.
+/// Linux local-only clipboard MIME marker matching `crosspaste_platform::pasteboard::markers::LINUX_CROSSPASTE_ORIGIN_MIME`.
 const CROSSPASTE_LOCAL_ONLY_MIME: &str = "application/x-crosspaste-origin";
 const CROSSPASTE_LOCAL_ONLY_MARKER: &[u8] = b"crosspaste";
 

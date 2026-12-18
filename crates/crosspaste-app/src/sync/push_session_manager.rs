@@ -904,7 +904,7 @@ BEGIN SELECT RAISE(ABORT, 'injected push cleanup failure'); END;",
             paths.clone(),
         ));
         let (pasteboard, writes) =
-            crate::paste::macos_pasteboard_service::recording_pasteboard_service(paths.clone());
+            crate::paste::pasteboard_service::recording_pasteboard_service(paths.clone());
         pasteboard.start();
 
         let manager = PushSessionManager::new(

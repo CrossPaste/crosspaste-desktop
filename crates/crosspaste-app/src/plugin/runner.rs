@@ -8,8 +8,8 @@ use crosspaste_storage::paste::files::get_file_paths;
 use crosspaste_storage::path::UserDataPathProvider;
 use serde::Serialize;
 
-use crate::paste::macos_pasteboard_service::MacosPasteboardService;
 use crate::paste::paste_release_service::PasteReleaseService;
+use crate::paste::pasteboard_service::PasteboardService;
 use crate::paste::plugin::type_plugin::DesktopTextTypePlugin;
 
 use super::compatibility::PluginEnvironment;
@@ -126,7 +126,7 @@ pub struct ProcessPluginRunner {
     app_instance_id: String,
     environment: PluginEnvironment,
     executor: ProcessPluginExecutor,
-    pasteboard_service: Option<Arc<MacosPasteboardService>>,
+    pasteboard_service: Option<Arc<PasteboardService>>,
     paste_release_service: Arc<PasteReleaseService>,
     paste_tag_dao: Arc<SqlPasteTagDao>,
     user_data_path_provider: Arc<UserDataPathProvider>,
@@ -137,7 +137,7 @@ impl ProcessPluginRunner {
         app_instance_id: String,
         environment: PluginEnvironment,
         executor: ProcessPluginExecutor,
-        pasteboard_service: Option<Arc<MacosPasteboardService>>,
+        pasteboard_service: Option<Arc<PasteboardService>>,
         paste_release_service: Arc<PasteReleaseService>,
         paste_tag_dao: Arc<SqlPasteTagDao>,
         user_data_path_provider: Arc<UserDataPathProvider>,

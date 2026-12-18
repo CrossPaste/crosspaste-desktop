@@ -48,6 +48,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCSTR, PCWSTR, w};
 
 use crate::image::ImageWriter;
+use crate::pasteboard::markers::{
+    RUSTDESK_OWNER_FORMAT, WINDOWS_CAN_INCLUDE_IN_HISTORY, WINDOWS_CLIPBOARD_VIEWER_IGNORE,
+    WINDOWS_CROSSPASTE_FORMAT, WINDOWS_EXCLUDE_FROM_MONITORING,
+};
 use crate::pasteboard::{
     ActiveApp, Pasteboard, PasteboardChange, PasteboardContents, RemoteSource, Representation,
 };
@@ -154,23 +158,25 @@ impl Pasteboard for WindowsPasteboard {
         let formats = FormatIds::get();
         if is_format_available(formats.crosspaste) {
             change.from_crosspaste = true;
-            change.types.push("CrossPaste".to_owned());
+            change.types.push(WINDOWS_CROSSPASTE_FORMAT.to_owned());
         }
         if is_format_available(formats.rustdesk_owner) {
-            change.types.push("dyn.com.rustdesk.owner".to_owned());
+            change.types.push(RUSTDESK_OWNER_FORMAT.to_owned());
         }
         if is_format_available(formats.exclude_from_monitor) {
             change.concealed = true;
             change
                 .types
-                .push("ExcludeClipboardContentFromMonitorProcessing".to_owned());
+                .push(WINDOWS_EXCLUDE_FROM_MONITORING.to_owned());
         }
         if is_format_available(formats.clipboard_viewer_ignore) {
             change.concealed = true;
-            change.types.push("Clipboard Viewer Ignore".to_owned());
+            change
+                .types
+                .push(WINDOWS_CLIPBOARD_VIEWER_IGNORE.to_owned());
         }
         if is_format_available(formats.can_include_in_history) {
-            change.types.push("CanIncludeInClipboardHistory".to_owned());
+            change.types.push(WINDOWS_CAN_INCLUDE_IN_HISTORY.to_owned());
         }
         change
     }
@@ -178,7 +184,7 @@ impl Pasteboard for WindowsPasteboard {
     fn read_clipboard_dword(&self, format_name: &str) -> Option<u32> {
         let formats = FormatIds::get();
         let id = match format_name {
-            "CanIncludeInClipboardHistory" => formats.can_include_in_history,
+            WINDOWS_CAN_INCLUDE_IN_HISTORY => formats.can_include_in_history,
             other => {
                 let wide: Vec<u16> = other.encode_utf16().chain(std::iter::once(0)).collect();
                 // SAFETY: `wide` is a valid NUL-terminated UTF-16 string.

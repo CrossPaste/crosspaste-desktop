@@ -26,8 +26,7 @@ use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::codec;
 use crosspaste_core::paste::{PasteItem, paste_state};
 use crosspaste_core::time::{local_ymd, now_epoch_millis};
-use crosspaste_platform::macos::pasteboard::MacosPasteboard;
-use crosspaste_platform::pasteboard::Pasteboard;
+use crosspaste_platform::pasteboard::{NamedPasteboard, Pasteboard};
 use crosspaste_storage::Database;
 use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::path::UserDataPathProvider;
@@ -98,8 +97,8 @@ const DIVERGENCES: &[(&str, &str)] = &[
 ];
 
 /// A named pasteboard for one test, unique to this process.
-fn named_pasteboard(name: &str) -> MacosPasteboard {
-    MacosPasteboard::named(&format!(
+fn named_pasteboard(name: &str) -> NamedPasteboard {
+    NamedPasteboard::new(&format!(
         "com.crosspaste.golden.{name}.{}",
         std::process::id()
     ))
@@ -365,8 +364,9 @@ fn stored_file(
             ),
             None => (
                 image_format(bytes),
-                crosspaste_platform::macos::image::image_size(bytes)
-                    .map_or(Value::Null, |(w, h)| json!([w, h])),
+                system_image_writer()
+                    .decode_rgba(bytes)
+                    .map_or(Value::Null, |img| json!([img.width, img.height])),
             ),
         };
         json!({ "path": path, "format": format, "pixels": size })
@@ -473,7 +473,7 @@ fn captures_release_what_kotlin_released() {
 /// the content first, so it is tested deterministically against a fake pasteboard.)
 #[tokio::test(flavor = "multi_thread")]
 async fn the_polling_service_records_a_change_on_a_named_pasteboard() {
-    use super::macos_pasteboard_service::{MacosPasteboardService, PasteboardConfig};
+    use super::pasteboard_service::{PasteboardConfig, PasteboardService};
     use super::plugin::type_plugin::{FilePluginDependencies, PasteWriteScope, type_plugins};
     use super::source_exclusion::DesktopSourceExclusionService;
     use super::transferable_producer::TransferableProducer;
@@ -498,7 +498,7 @@ async fn the_polling_service_records_a_change_on_a_named_pasteboard() {
         },
     )));
     let initial_change_count = pasteboard.change_count();
-    let service = Arc::new(MacosPasteboardService::new(
+    let service = Arc::new(PasteboardService::new(
         Arc::new(pasteboard.clone()),
         consumer,
         producer,

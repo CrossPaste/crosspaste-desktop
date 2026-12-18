@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, Window};
 use x11rb::rust_connection::RustConnection;
 
+use crate::desktop_entry;
 use crate::image::RgbaImage;
 
-use super::desktop_entry;
 use super::image::{encode_argb_icon_png, encode_rgba_to_png};
 
 const ICON_SIZES: &[u32] = &[512, 256, 192, 128, 96, 64, 48];
@@ -104,6 +104,7 @@ where
 }
 
 /// Finds the best PNG icon on disk for `app_id` across `data_dirs`.
+#[cfg(test)]
 pub fn find_icon_png(app_id: &str, data_dirs: &[PathBuf]) -> Option<PathBuf> {
     let icon_name = desktop_entry_icon_name(app_id, data_dirs).unwrap_or_else(|| app_id.to_owned());
     find_icon_png_by_name(&icon_name, data_dirs)

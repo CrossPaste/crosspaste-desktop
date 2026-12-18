@@ -4,7 +4,6 @@
 
 pub mod active_app;
 pub mod app_icon;
-pub mod desktop_entry;
 pub mod html_decoder;
 pub mod image;
 pub mod mime;

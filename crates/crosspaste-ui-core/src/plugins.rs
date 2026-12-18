@@ -141,7 +141,7 @@ impl PluginsService {
             crosspaste_app::paste::paste_release_service::PasteReleaseService,
         >,
         pasteboard_service: Option<
-            Arc<crosspaste_app::paste::macos_pasteboard_service::MacosPasteboardService>,
+            Arc<crosspaste_app::paste::pasteboard_service::PasteboardService>,
         >,
         user_data_path_provider: Arc<UserDataPathProvider>,
         localization: Arc<LocalizationService>,

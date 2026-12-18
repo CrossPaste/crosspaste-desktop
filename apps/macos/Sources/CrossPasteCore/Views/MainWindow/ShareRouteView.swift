@@ -178,7 +178,7 @@ public enum ShareService {
     }
 
     /// Writes `text` to `pasteboard` with the `com.crosspaste` local-only marker so
-    /// `MacosPasteboardService` ignores the self-write instead of recording or syncing it.
+    /// `PasteboardService` ignores the self-write instead of recording or syncing it.
     @discardableResult
     public static func writeLocalOnlyText(
         _ text: String,

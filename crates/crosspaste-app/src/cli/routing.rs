@@ -30,8 +30,8 @@ use tracing::warn;
 use crate::app_startup::sync_launch_at_login_from_config;
 use crate::clean::CLEAN_TIME_OPTIONS;
 use crate::config::{AppConfig, ConfigManager, ConfigValue};
-use crate::paste::macos_pasteboard_service::MacosPasteboardService;
 use crate::paste::paste_release_service::PasteReleaseService;
+use crate::paste::pasteboard_service::PasteboardService;
 use crate::rendering::OpenGraphScheduler;
 use crate::sync::paste_receive::non_file_limit_bytes;
 use crate::sync::sync_manager::SyncManager;
@@ -109,7 +109,7 @@ pub struct CliRouterState {
     pub config_manager: Arc<ConfigManager>,
     pub supports_paste_copy: Arc<AtomicBool>,
     pub apply_launch_at_login: Arc<AtomicBool>,
-    pub pasteboard_service: Option<Arc<MacosPasteboardService>>,
+    pub pasteboard_service: Option<Arc<PasteboardService>>,
     pub paste_dao: Arc<SqlPasteDao>,
     pub paste_release_service: Arc<PasteReleaseService>,
     pub paste_tag_dao: Arc<SqlPasteTagDao>,

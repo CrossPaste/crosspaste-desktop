@@ -282,7 +282,8 @@ pub fn decode(data: &[u8]) -> Option<CFRetained<CGImage>> {
 }
 
 /// The display-oriented pixel width and height of the first image of `data`.
-pub fn image_size(data: &[u8]) -> Option<(usize, usize)> {
+#[cfg(test)]
+pub(crate) fn image_size(data: &[u8]) -> Option<(usize, usize)> {
     objc2::rc::autoreleasepool(|_| {
         let image = decode(data)?;
         Some((CGImage::width(Some(&image)), CGImage::height(Some(&image))))

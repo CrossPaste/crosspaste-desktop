@@ -43,8 +43,8 @@ use crate::pairing::session_store::PairingSessionStore;
 use crate::pairing::system_clock;
 use crate::pairing::version_coordinator::PairingVersionCoordinator;
 use crate::paste::image_handler::DesktopImageHandler;
-use crate::paste::macos_pasteboard_service::{MacosPasteboardService, PasteboardConfig};
 use crate::paste::paste_release_service::PasteReleaseService;
+use crate::paste::pasteboard_service::{PasteboardConfig, PasteboardService};
 use crate::paste::plugin::process_plugin::process_plugins_with_hooks;
 use crate::paste::plugin::type_plugin::{
     FilePluginDependencies, PasteWriteScope, type_plugins_with_config,
@@ -185,7 +185,7 @@ pub struct AppModule {
     oversized_paste_discarded_tx: tokio::sync::watch::Sender<u64>,
     open_graph_scheduler: Arc<OpenGraphScheduler>,
     /// `None` on platforms without a clipboard reader yet.
-    pasteboard_service: Option<Arc<MacosPasteboardService>>,
+    pasteboard_service: Option<Arc<PasteboardService>>,
     clean_scheduler: CleanScheduler,
     delayed_delete: Arc<DelayedDeleteCoordinator>,
     pid_file: DesktopPidFileService,
@@ -282,7 +282,7 @@ impl AppModule {
         let transferable_producer = Arc::new(TransferableProducer::new(plugins));
         let pasteboard_service = pasteboard.map(|pasteboard| {
             Arc::new(
-                MacosPasteboardService::new(
+                PasteboardService::new(
                     pasteboard,
                     transferable_consumer.clone(),
                     transferable_producer,
@@ -770,7 +770,7 @@ impl AppModule {
         &self.sync_runtime_info_dao
     }
 
-    pub fn pasteboard_service(&self) -> Option<&Arc<MacosPasteboardService>> {
+    pub fn pasteboard_service(&self) -> Option<&Arc<PasteboardService>> {
         self.pasteboard_service.as_ref()
     }
 

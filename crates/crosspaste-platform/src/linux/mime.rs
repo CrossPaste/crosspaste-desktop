@@ -10,6 +10,9 @@ use std::path::PathBuf;
 use url::Url;
 
 use crate::image::ImageWriter;
+use crate::pasteboard::markers::{
+    LINUX_CROSSPASTE_ORIGIN_MIME, LINUX_PASSWORD_MANAGER_HINT as MARKER_PASSWORD_MANAGER_HINT,
+};
 use crate::pasteboard::{PasteboardContents, Representation};
 
 use super::html_decoder;
@@ -17,13 +20,13 @@ use super::image::{LinuxImageWriter, can_decode};
 
 /// MIME type attached to CrossPaste's own Linux clipboard writes (`local_only`) so capture loops
 /// recognize and skip the echo of CrossPaste's own writes (including across XWayland bridges).
-pub const CROSSPASTE_ORIGIN_MIME: &str = "application/x-crosspaste-origin";
+pub const CROSSPASTE_ORIGIN_MIME: &str = LINUX_CROSSPASTE_ORIGIN_MIME;
 
 /// Payload served under [`CROSSPASTE_ORIGIN_MIME`].
 pub const CROSSPASTE_ORIGIN_MARKER: &[u8] = b"crosspaste";
 
 /// Password-manager concealment hint on Linux (Bitwarden, KeePassXC, 1Password, Klipper).
-pub const LINUX_PASSWORD_MANAGER_HINT: &str = "x-kde-passwordManagerHint";
+pub const LINUX_PASSWORD_MANAGER_HINT: &str = MARKER_PASSWORD_MANAGER_HINT;
 
 pub const URI_LIST_MIME: &str = "text/uri-list";
 pub const GNOME_COPIED_FILES_MIME: &str = "x-special/gnome-copied-files";
