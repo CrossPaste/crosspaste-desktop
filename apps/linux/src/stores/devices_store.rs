@@ -2,6 +2,15 @@
 //!
 //! Canonical L2 store matching macOS `DevicesStore.swift` and Windows `DevicesStore.cs`.
 
+use crosspaste_ui_core::{
+    DEFAULT_SYNC_PORT, PAIRING_ACCEPTANCE_WINDOW_RENEW_INTERVAL_SECS,
+    PAIRING_DEFAULT_PIN_LIFETIME_SECONDS, PAIRING_PIN_LENGTH, PAIRING_QR_BITMAP_SIZE,
+    PAIRING_QR_LIFETIME_SECONDS, PAIRING_QR_MAX_DISPLAY_SIZE, PAIRING_QR_MIN_DISPLAY_SIZE,
+    PAIRING_QR_QUIET_ZONE_MODULES, PAIRING_QR_WIDTH_RATIO, PairingSessionState,
+    PairingSessionViewModel,
+};
+use qrcodegen::{QrCode, QrCodeEcc};
+
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -11,7 +20,6 @@ use crosspaste_ui_core::{
 };
 
 use crate::mailbox::LatestValueMailbox;
-use crate::main_window_model::{PairingTokenCardLogic, should_wake_on_pairing_code_seq};
 use crate::stores::CancelableSubscription;
 
 /// Abstract host seam for [`DevicesStore`].
@@ -267,6 +275,190 @@ impl Drop for DevicesStore {
     }
 }
 
+/// Crisp, integer-scaled RGBA8 QR code bitmap matching Kotlin `DesktopQRCodeImage.kt`
+/// (pure white background, 4-module quiet zone, zero antialiasing).
+#[derive(Debug, Clone)]
+pub struct QrCodeRgba {
+    pub width: i32,
+    pub height: i32,
+    pub module_count: i32,
+    pub rgba: Vec<u8>,
+}
+
+/// Encodes `payload` into a pixel-aligned RGBA8 QR bitmap of `pixel_size × pixel_size`.
+pub fn render_qr_code_rgba(payload: &str, pixel_size: i32, quiet_zone: i32) -> Option<QrCodeRgba> {
+    if payload.is_empty() || pixel_size <= 0 || quiet_zone < 0 {
+        return None;
+    }
+    let qr = QrCode::encode_text(payload, QrCodeEcc::Low).ok()?;
+    let modules = qr.size();
+    if modules <= 0 {
+        return None;
+    }
+
+    let total_modules = modules + quiet_zone * 2;
+    let scale = (pixel_size / total_modules).max(1);
+    let draw_size = modules * scale;
+    let pad = (pixel_size - draw_size) / 2;
+
+    let size_usize = usize::try_from(pixel_size).ok()?;
+    let byte_len = size_usize.checked_mul(size_usize)?.checked_mul(4)?;
+    let mut rgba = vec![0xFFu8; byte_len];
+
+    for my in 0..modules {
+        for mx in 0..modules {
+            if !qr.get_module(mx, my) {
+                continue;
+            }
+            let x0 = (pad + mx * scale).max(0);
+            let y0 = (pad + my * scale).max(0);
+            let x1 = (pad + (mx + 1) * scale).min(pixel_size);
+            let y1 = (pad + (my + 1) * scale).min(pixel_size);
+            for py in y0..y1 {
+                let row = (py as usize) * size_usize * 4;
+                for px in x0..x1 {
+                    let off = row + (px as usize) * 4;
+                    rgba[off] = 0x00;
+                    rgba[off + 1] = 0x00;
+                    rgba[off + 2] = 0x00;
+                    rgba[off + 3] = 0xFF;
+                }
+            }
+        }
+    }
+
+    Some(QrCodeRgba {
+        width: pixel_size,
+        height: pixel_size,
+        module_count: modules,
+        rgba,
+    })
+}
+
+/// Decides whether a new `show_pairing_code_seq` should wake up the Main Window.
+///
+/// The initial snapshot (`prev == None`) only records the baseline without spuriously opening the
+/// window; any subsequent increase (including the very first `0 -> 1` remote request) wakes up.
+pub fn should_wake_on_pairing_code_seq(prev: Option<u64>, next: u64) -> bool {
+    prev.is_some_and(|p| next > p)
+}
+
+/// Exact metrics matching Kotlin `TokenView.kt`, `TokenInputRow.kt`, and `DesktopAppSize.kt`.
+pub struct TokenViewMetrics;
+
+impl TokenViewMetrics {
+    pub const CARD_WIDTH: i32 = 320;
+    pub const CARD_CORNER_RADIUS: i32 = 16;
+    pub const DIGIT_BOX_WIDTH: i32 = 36;
+    pub const DIGIT_BOX_HEIGHT: i32 = 48;
+    pub const DIGIT_BOX_CORNER_RADIUS: i32 = 12;
+    pub const DIGIT_BOX_SPACING: i32 = 14;
+    pub const PROGRESS_BAR_WIDTH_RATIO: f64 = 0.9;
+    pub const PROGRESS_BAR_HEIGHT: i32 = 6;
+    pub const TOP_OFFSET: i32 = 36;
+}
+
+/// Exact sizing and countdown helpers matching Kotlin `PairingCodeContentView.kt` and
+/// `DesktopQRCodeImage.kt`, backed by `crosspaste_ui_core::devices`.
+pub struct PairingCodeMetrics;
+
+impl PairingCodeMetrics {
+    pub const QR_BITMAP_SIZE: i32 = PAIRING_QR_BITMAP_SIZE;
+    pub const QR_QUIET_ZONE_MODULES: i32 = PAIRING_QR_QUIET_ZONE_MODULES;
+    pub const QR_WIDTH_RATIO: f64 = PAIRING_QR_WIDTH_RATIO;
+    pub const QR_MIN_DISPLAY_SIZE: i32 = PAIRING_QR_MIN_DISPLAY_SIZE as i32;
+    pub const QR_MAX_DISPLAY_SIZE: i32 = PAIRING_QR_MAX_DISPLAY_SIZE as i32;
+    pub const QR_LIFETIME_SECONDS: i64 = PAIRING_QR_LIFETIME_SECONDS;
+
+    pub fn qr_display_size(available_width: i32) -> i32 {
+        crosspaste_ui_core::pairing_qr_display_size(f64::from(available_width)).round() as i32
+    }
+
+    pub fn qr_seconds_remaining(expires_at_ms: i64, now_epoch_ms: i64) -> i64 {
+        crosspaste_ui_core::pairing_qr_seconds_remaining(expires_at_ms, now_epoch_ms)
+    }
+}
+
+/// Thin adapter over `crosspaste_ui_core::devices` pairing token card logic.
+pub struct PairingTokenCardLogic;
+
+impl PairingTokenCardLogic {
+    pub const DEFAULT_PIN_LIFETIME_SECONDS: f64 = PAIRING_DEFAULT_PIN_LIFETIME_SECONDS;
+    pub const ACCEPTANCE_WINDOW_RENEW_INTERVAL_SECS: u64 =
+        PAIRING_ACCEPTANCE_WINDOW_RENEW_INTERVAL_SECS;
+
+    pub fn is_self_dismissing(state: PairingSessionState) -> bool {
+        crosspaste_ui_core::is_pairing_session_self_dismissing(state)
+    }
+
+    pub fn visible_token_card_sessions(
+        sessions: &[PairingSessionViewModel],
+    ) -> Vec<PairingSessionViewModel> {
+        crosspaste_ui_core::visible_token_card_sessions(sessions)
+    }
+
+    pub fn self_dismissing_session_ids(sessions: &[PairingSessionViewModel]) -> Vec<String> {
+        crosspaste_ui_core::self_dismissing_session_ids(sessions)
+    }
+
+    pub fn latest_initiator_session(
+        sessions: &[PairingSessionViewModel],
+        peer_app_instance_id: &str,
+    ) -> Option<PairingSessionViewModel> {
+        crosspaste_ui_core::latest_initiator_session(sessions, peer_app_instance_id)
+    }
+
+    pub fn latest_active_initiator_session(
+        sessions: &[PairingSessionViewModel],
+        peer_app_instance_id: &str,
+    ) -> Option<PairingSessionViewModel> {
+        crosspaste_ui_core::latest_active_initiator_session(sessions, peer_app_instance_id)
+    }
+
+    pub fn seconds_until(expires_at_ms: i64, now_epoch_ms: i64) -> i64 {
+        crosspaste_ui_core::pairing_seconds_until(expires_at_ms, now_epoch_ms)
+    }
+
+    pub fn pin_progress(seconds_remaining: i64) -> f64 {
+        crosspaste_ui_core::pairing_pin_progress(
+            seconds_remaining,
+            Self::DEFAULT_PIN_LIFETIME_SECONDS,
+        )
+    }
+}
+
+/// Thin adapter over `crosspaste_ui_core::devices` modal input sanitizers and validators.
+pub struct DevicesInputValidation;
+
+impl DevicesInputValidation {
+    pub const PIN_LENGTH: usize = PAIRING_PIN_LENGTH;
+    pub const DEFAULT_PORT: &'static str = DEFAULT_SYNC_PORT;
+
+    pub fn format_ip_input(raw: &str) -> String {
+        crosspaste_ui_core::format_ip_input(raw)
+    }
+
+    pub fn sanitize_host_input(raw: &str) -> String {
+        crosspaste_ui_core::sanitize_host_input(raw)
+    }
+
+    pub fn format_port_input(raw: &str) -> String {
+        crosspaste_ui_core::sanitize_port_input(raw)
+    }
+
+    pub fn sanitize_pin_input(raw: &str) -> String {
+        crosspaste_ui_core::sanitize_pin_input(raw)
+    }
+
+    pub fn parse_valid_port(raw: &str) -> Option<u16> {
+        crosspaste_ui_core::parse_valid_port(raw)
+    }
+
+    pub fn is_valid_add_device_input(ip: &str, port: &str) -> bool {
+        crosspaste_ui_core::is_valid_add_device_input(ip, port)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,5 +651,111 @@ mod tests {
             !out.should_wake_window,
             "initial snapshot alone must establish baseline without waking the window"
         );
+    }
+
+    #[test]
+    fn qr_code_renderer_produces_crisp_rgba_buffer() {
+        let qr =
+            render_qr_code_rgba("crosspaste-test-payload-123456", 240, 4).expect("valid QR render");
+        assert_eq!(qr.width, 240);
+        assert_eq!(qr.height, 240);
+        assert_eq!(qr.rgba.len(), 240 * 240 * 4);
+        // Top-left quiet zone pixel is white.
+        assert_eq!(&qr.rgba[0..4], &[0xFF, 0xFF, 0xFF, 0xFF]);
+        // Must contain dark modules.
+        assert!(qr.rgba.as_chunks::<4>().0.contains(&[0, 0, 0, 0xFF]));
+    }
+
+    #[test]
+    fn remote_pairing_code_seq_wakes_on_first_zero_to_one_increment() {
+        assert!(!should_wake_on_pairing_code_seq(None, 0));
+        assert!(!should_wake_on_pairing_code_seq(None, 2));
+        assert!(!should_wake_on_pairing_code_seq(Some(0), 0));
+        assert!(should_wake_on_pairing_code_seq(Some(0), 1));
+        assert!(!should_wake_on_pairing_code_seq(Some(1), 1));
+        assert!(should_wake_on_pairing_code_seq(Some(1), 2));
+    }
+
+    #[test]
+    fn pairing_code_metrics_and_token_card_logic_match_kotlin() {
+        use crosspaste_ui_core::PairingRole;
+        assert_eq!(PairingCodeMetrics::qr_display_size(100), 120);
+        assert_eq!(PairingCodeMetrics::qr_display_size(408), 265);
+        assert_eq!(PairingCodeMetrics::qr_display_size(800), 320);
+        assert_eq!(PairingCodeMetrics::qr_seconds_remaining(0, 10_000), 30);
+        assert_eq!(PairingCodeMetrics::qr_seconds_remaining(15_100, 10_000), 6);
+        assert_eq!(PairingCodeMetrics::qr_seconds_remaining(90_000, 10_000), 30);
+        assert_eq!(PairingCodeMetrics::qr_seconds_remaining(9_000, 10_000), 0);
+
+        let make_session =
+            |id: &str, role: PairingRole, state: PairingSessionState| PairingSessionViewModel {
+                session_id: id.into(),
+                role,
+                peer_display_name: "Peer".into(),
+                peer_app_instance_id: "peer-1".into(),
+                peer_key_fingerprint_display: "AA:BB".into(),
+                pin: Some("123456".into()),
+                pin_expires_at: 30_000,
+                token_generation: 1,
+                state,
+                created_at: 1,
+            };
+        let sessions = vec![
+            make_session(
+                "s1",
+                PairingRole::Acceptor,
+                PairingSessionState::PinAvailable,
+            ),
+            make_session("s2", PairingRole::Acceptor, PairingSessionState::Trusted),
+            make_session("s3", PairingRole::Acceptor, PairingSessionState::Cancelled),
+            make_session("s4", PairingRole::Acceptor, PairingSessionState::Rejected),
+            make_session("s5", PairingRole::Acceptor, PairingSessionState::Failed),
+            make_session(
+                "s6",
+                PairingRole::Initiator,
+                PairingSessionState::PinAvailable,
+            ),
+        ];
+
+        let visible: Vec<String> = PairingTokenCardLogic::visible_token_card_sessions(&sessions)
+            .into_iter()
+            .map(|s| s.session_id)
+            .collect();
+        assert_eq!(visible, vec!["s1", "s5"]);
+
+        let self_dismiss = PairingTokenCardLogic::self_dismissing_session_ids(&sessions);
+        assert_eq!(self_dismiss, vec!["s2", "s3"]);
+
+        assert!((PairingTokenCardLogic::pin_progress(15) - 0.5).abs() < 1e-6);
+        assert_eq!(PairingTokenCardLogic::pin_progress(45), 1.0);
+        assert_eq!(PairingTokenCardLogic::pin_progress(-5), 0.0);
+    }
+
+    #[test]
+    fn devices_input_validation_matches_kotlin_rules() {
+        assert_eq!(
+            DevicesInputValidation::format_ip_input("192.168.0.10abc999999"),
+            "192.168.0.10999"
+        );
+        assert_eq!(
+            DevicesInputValidation::format_port_input("13a1299"),
+            "13129"
+        );
+        assert_eq!(
+            DevicesInputValidation::sanitize_pin_input("12-34 5678"),
+            "123456"
+        );
+        assert!(DevicesInputValidation::is_valid_add_device_input(
+            "192.168.1.10",
+            "13129"
+        ));
+        assert!(!DevicesInputValidation::is_valid_add_device_input(
+            "999.1.1.1",
+            "13129"
+        ));
+        assert!(!DevicesInputValidation::is_valid_add_device_input(
+            "192.168.1.10",
+            "0"
+        ));
     }
 }

@@ -1,8 +1,10 @@
 use super::*;
+use crosspaste_ui_core::{DeviceConnectState, PairedDeviceViewModel};
 use crosspaste_ui_core::{
     DevicePlatformKind, DevicesSnapshot, LocalDeviceViewModel, PastePanelButtonSize,
     SettingsSnapshot, ThemeMode, theme_palette,
 };
+use gtk4::gio;
 
 fn dummy_settings_snapshot() -> SettingsSnapshot {
     SettingsSnapshot {
@@ -1499,7 +1501,7 @@ pub(crate) fn assert_xvfb_main_window_in_place_updates() {
         );
 
         // Deselecting all kinds disables the bottom Export action button.
-        for kind in crate::main_window_model::EXPORTABLE_PASTE_KINDS {
+        for kind in crate::stores::storage_store::EXPORTABLE_PASTE_KINDS {
             ctrl.toggle_export_kind(kind);
         }
         while ctx.iteration(false) {}
@@ -2354,7 +2356,7 @@ pub(crate) fn assert_xvfb_main_window_in_place_updates() {
         ctrl.navigate_and_clear_stack(MainWindowRoute::ShortcutKeys, None);
         while ctx.iteration(false) {}
         ctrl.open_app_modal(ActiveAppModal::SetShortcut {
-            action: crate::main_window_model::SHORTCUT_WINDOW_ACTIONS[0],
+            action: crate::stores::shortcuts_store::SHORTCUT_WINDOW_ACTIONS[0],
         });
         while ctx.iteration(false) {}
         let first_modal_seq = ctrl.app_modal_seq.get();
@@ -2372,14 +2374,14 @@ pub(crate) fn assert_xvfb_main_window_in_place_updates() {
         );
         // Open a second modal and post a stale ShortcutUpdated for the first modal_seq.
         ctrl.open_app_modal(ActiveAppModal::SetShortcut {
-            action: crate::main_window_model::SHORTCUT_WINDOW_ACTIONS[1],
+            action: crate::stores::shortcuts_store::SHORTCUT_WINDOW_ACTIONS[1],
         });
         while ctx.iteration(false) {}
         let second_modal_seq = ctrl.app_modal_seq.get();
         assert_ne!(first_modal_seq, second_modal_seq);
         let current_shortcuts = ctrl.stores.shortcuts.borrow().snapshot().clone();
         ctrl.events.post(MainEvent::ShortcutUpdated {
-            action: crate::main_window_model::SHORTCUT_WINDOW_ACTIONS[0],
+            action: crate::stores::shortcuts_store::SHORTCUT_WINDOW_ACTIONS[0],
             modal_seq: first_modal_seq,
             result: Ok(ShortcutUpdateResult::Updated {
                 snapshot: current_shortcuts.clone(),
@@ -2391,7 +2393,7 @@ pub(crate) fn assert_xvfb_main_window_in_place_updates() {
             "Stale ShortcutUpdated from an older modal_seq must not close a newer modal"
         );
         ctrl.events.post(MainEvent::ShortcutUpdated {
-            action: crate::main_window_model::SHORTCUT_WINDOW_ACTIONS[1],
+            action: crate::stores::shortcuts_store::SHORTCUT_WINDOW_ACTIONS[1],
             modal_seq: second_modal_seq,
             result: Ok(ShortcutUpdateResult::Updated {
                 snapshot: current_shortcuts,

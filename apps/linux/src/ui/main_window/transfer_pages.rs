@@ -12,7 +12,7 @@ use gtk4::pango;
 use gtk4::prelude::*;
 
 use crate::icons::CrossPasteIcon;
-use crate::main_window_model::{
+use crate::stores::storage_store::{
     EXPORTABLE_PASTE_KINDS, ImportOutcomeModel, ImportOutcomePresentation, clamp_transfer_progress,
     export_kind_css_class, export_kind_icon, export_kind_label_key,
     format_selected_import_file_details, transfer_progress_percent,

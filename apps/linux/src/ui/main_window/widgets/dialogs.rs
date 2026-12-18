@@ -1,0 +1,269 @@
+//! In-window modal cards, confirm dialogs, and native GTK4 file/folder choosers.
+
+use super::*;
+
+/// Wraps modal card content inside a centered `cp-devices-modal-card` container of `width` px
+/// so backdrop scrim hit-testing (`is_inside_devices_modal_card`) works consistently across all
+/// Main Window modals.
+pub fn wrap_centered_modal_card(content: &gtk4::Widget, width: i32) -> gtk4::Box {
+    let center = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    center.set_halign(gtk4::Align::Center);
+    center.set_valign(gtk4::Align::Center);
+    center.set_hexpand(true);
+    center.set_vexpand(true);
+
+    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    card.add_css_class("cp-devices-modal-card");
+    card.set_size_request(width, -1);
+    card.append(content);
+
+    center.append(&card);
+    center
+}
+
+/// Builds a centered in-window confirmation modal matching macOS/Windows `CrossPasteDialogButton`
+/// layout (340 px width, title + body + right-aligned Cancel / Confirm actions).
+pub fn build_in_window_confirm_modal(
+    ctrl: &Rc<crate::ui::main_window::MainWindowController>,
+    pending: crate::ui::main_window::PendingConfirmModal,
+) -> gtk4::Widget {
+    let stack = gtk4::Box::new(gtk4::Orientation::Vertical, 16);
+
+    let title_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(&pending.title)));
+    title_lbl.add_css_class("cp-dialog-title-sm");
+    title_lbl.set_xalign(0.0);
+    title_lbl.set_wrap(true);
+    stack.append(&title_lbl);
+
+    let body_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(&pending.body)));
+    body_lbl.add_css_class("cp-dialog-desc");
+    body_lbl.set_xalign(0.0);
+    body_lbl.set_wrap(true);
+    stack.append(&body_lbl);
+
+    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    actions.set_halign(gtk4::Align::End);
+
+    let cancel_btn = gtk4::Button::with_label(&pending.cancel_label);
+    cancel_btn.add_css_class("cp-dialog-text-btn");
+    {
+        let c = ctrl.clone();
+        cancel_btn.connect_clicked(move |_| c.close_app_modal());
+    }
+
+    let confirm_btn = gtk4::Button::with_label(&pending.confirm_label);
+    confirm_btn.add_css_class(if pending.destructive {
+        "cp-dialog-error-btn"
+    } else {
+        "cp-dialog-filled-btn"
+    });
+    {
+        let c = ctrl.clone();
+        let on_confirm = pending.on_confirm;
+        confirm_btn.connect_clicked(move |_| {
+            c.close_app_modal();
+            on_confirm();
+        });
+    }
+
+    actions.append(&cancel_btn);
+    actions.append(&confirm_btn);
+    stack.append(&actions);
+
+    let cancel_weak = cancel_btn.downgrade();
+    glib::idle_add_local_once(move || {
+        if let Some(b) = cancel_weak.upgrade() {
+            b.grab_focus();
+        }
+    });
+
+    wrap_centered_modal_card(stack.upcast_ref(), 340).upcast()
+}
+
+/// Builds a clean modal confirmation dialog parented to `transient_for`.
+#[allow(dead_code)]
+pub fn show_confirm_dialog(
+    parent: &gtk4::Window,
+    title: &str,
+    body: &str,
+    cancel_label: &str,
+    confirm_label: &str,
+    destructive: bool,
+    on_confirm: Box<dyn FnOnce()>,
+) {
+    let dialog = gtk4::Window::builder()
+        .transient_for(parent)
+        .modal(true)
+        .title(title)
+        .default_width(360)
+        .resizable(false)
+        .build();
+    dialog.add_css_class("cp-main-window");
+
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    root.set_margin_top(18);
+    root.set_margin_bottom(18);
+    root.set_margin_start(18);
+    root.set_margin_end(18);
+
+    let title_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(title)));
+    title_lbl.add_css_class("cp-row-title");
+    title_lbl.set_xalign(0.0);
+    root.append(&title_lbl);
+
+    let body_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(body)));
+    body_lbl.add_css_class("cp-row-subtitle");
+    body_lbl.set_xalign(0.0);
+    body_lbl.set_wrap(true);
+    body_lbl.set_max_width_chars(46);
+    root.append(&body_lbl);
+
+    let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    btn_row.set_halign(gtk4::Align::End);
+    btn_row.set_margin_top(6);
+
+    let cancel_btn = gtk4::Button::with_label(cancel_label);
+    cancel_btn.add_css_class("cp-tonal-btn");
+    let dlg_cancel = dialog.clone();
+    cancel_btn.connect_clicked(move |_| dlg_cancel.close());
+
+    let confirm_btn = gtk4::Button::with_label(confirm_label);
+    confirm_btn.add_css_class(if destructive {
+        "cp-destructive-btn"
+    } else {
+        "cp-primary-btn"
+    });
+    let cb_cell = std::cell::RefCell::new(Some(on_confirm));
+    let dlg_ok = dialog.clone();
+    confirm_btn.connect_clicked(move |_| {
+        dlg_ok.close();
+        if let Some(cb) = cb_cell.borrow_mut().take() {
+            cb();
+        }
+    });
+
+    btn_row.append(&cancel_btn);
+    btn_row.append(&confirm_btn);
+    root.append(&btn_row);
+
+    dialog.set_child(Some(&root));
+    dialog.present();
+}
+
+thread_local! {
+    static ACTIVE_NATIVE_FILE_CHOOSERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns `true` while any native folder/file chooser opened from the Main Window is active.
+pub fn has_active_native_file_chooser() -> bool {
+    ACTIVE_NATIVE_FILE_CHOOSERS.with(|c| c.get() > 0)
+}
+
+/// Opens a GTK 4.8-compatible native folder chooser dialog.
+#[allow(deprecated)]
+pub fn open_folder_chooser(
+    parent: &gtk4::Window,
+    title: &str,
+    confirm_label: &str,
+    cancel_label: &str,
+    on_selected: Box<dyn FnOnce(String)>,
+) {
+    let chooser = gtk4::FileChooserNative::new(
+        Some(title),
+        Some(parent),
+        gtk4::FileChooserAction::SelectFolder,
+        Some(confirm_label),
+        Some(cancel_label),
+    );
+    ACTIVE_NATIVE_FILE_CHOOSERS.with(|c| c.set(c.get().saturating_add(1)));
+    let released = std::cell::Cell::new(false);
+    let cb_cell = std::cell::RefCell::new(Some(on_selected));
+    let keep_alive = std::cell::RefCell::new(Some(chooser.clone()));
+    chooser.connect_response(move |dlg, resp| {
+        if !released.replace(true) {
+            ACTIVE_NATIVE_FILE_CHOOSERS.with(|c| c.set(c.get().saturating_sub(1)));
+        }
+        if resp == gtk4::ResponseType::Accept
+            && let Some(file) = dlg.file()
+            && let Some(path) = file.path()
+            && let Some(cb) = cb_cell.borrow_mut().take()
+        {
+            cb(path.to_string_lossy().into_owned());
+        }
+        dlg.destroy();
+        keep_alive.borrow_mut().take();
+    });
+    chooser.show();
+}
+
+/// Opens a GTK 4.8-compatible native file chooser dialog with optional extension filter.
+#[allow(deprecated)]
+pub fn open_file_chooser(
+    parent: &gtk4::Window,
+    title: &str,
+    confirm_label: &str,
+    cancel_label: &str,
+    pattern: Option<(&str, &str)>,
+    on_selected: Box<dyn FnOnce(String)>,
+) {
+    open_file_chooser_in_dir(
+        parent,
+        title,
+        confirm_label,
+        cancel_label,
+        pattern,
+        None,
+        on_selected,
+    );
+}
+
+/// Opens a GTK 4.8-compatible native file chooser dialog with optional extension filter and
+/// initial directory (e.g. `/usr/share/applications` for `.desktop` app pickers).
+#[allow(deprecated)]
+pub fn open_file_chooser_in_dir(
+    parent: &gtk4::Window,
+    title: &str,
+    confirm_label: &str,
+    cancel_label: &str,
+    pattern: Option<(&str, &str)>,
+    initial_dir: Option<&std::path::Path>,
+    on_selected: Box<dyn FnOnce(String)>,
+) {
+    let chooser = gtk4::FileChooserNative::new(
+        Some(title),
+        Some(parent),
+        gtk4::FileChooserAction::Open,
+        Some(confirm_label),
+        Some(cancel_label),
+    );
+    if let Some(dir) = initial_dir
+        && dir.is_dir()
+    {
+        let _ = chooser.set_current_folder(Some(&gtk4::gio::File::for_path(dir)));
+    }
+    if let Some((filter_name, glob)) = pattern {
+        let filter = gtk4::FileFilter::new();
+        filter.set_name(Some(filter_name));
+        filter.add_pattern(glob);
+        chooser.add_filter(&filter);
+    }
+    ACTIVE_NATIVE_FILE_CHOOSERS.with(|c| c.set(c.get().saturating_add(1)));
+    let released = std::cell::Cell::new(false);
+    let cb_cell = std::cell::RefCell::new(Some(on_selected));
+    let keep_alive = std::cell::RefCell::new(Some(chooser.clone()));
+    chooser.connect_response(move |dlg, resp| {
+        if !released.replace(true) {
+            ACTIVE_NATIVE_FILE_CHOOSERS.with(|c| c.set(c.get().saturating_sub(1)));
+        }
+        if resp == gtk4::ResponseType::Accept
+            && let Some(file) = dlg.file()
+            && let Some(path) = file.path()
+            && let Some(cb) = cb_cell.borrow_mut().take()
+        {
+            cb(path.to_string_lossy().into_owned());
+        }
+        dlg.destroy();
+        keep_alive.borrow_mut().take();
+    });
+    chooser.show();
+}

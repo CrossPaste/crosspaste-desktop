@@ -14,7 +14,7 @@ use ksni::menu::StandardItem;
 use ksni::{Icon, MenuItem, Tray};
 use tracing::warn;
 
-use crate::main_window_model::MainWindowRoute;
+use crate::ui::main_window::MainWindowRoute;
 
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icons/app/crosspaste.png");
 const TRAY_ICON_SIZES: [i32; 2] = [32, 64];

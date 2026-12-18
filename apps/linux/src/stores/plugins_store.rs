@@ -4,6 +4,7 @@
 //! Holds the single app-scoped `PluginsSubscriptionHandle` shared by the Search Window card
 //! context menus and the Main Window Plugins page.
 
+use crosspaste_ui_core::CliSymlinkState;
 use std::sync::Arc;
 
 use crosspaste_ui_core::{
@@ -11,7 +12,6 @@ use crosspaste_ui_core::{
 };
 
 use crate::mailbox::LatestValueMailbox;
-use crate::main_window_model::plugin_consent_still_valid;
 use crate::stores::CancelableSubscription;
 
 /// Abstract host seam for [`PluginsStore`].
@@ -139,9 +139,130 @@ impl Drop for PluginsStore {
     }
 }
 
+/// Built-in MCP Server endpoint & port validation helpers matching Kotlin `McpContentView.kt`.
+pub struct McpExtensionConfig;
+
+impl McpExtensionConfig {
+    pub const DEFAULT_PORT: u16 = 13130;
+    pub const MIN_PORT: u16 = 1024;
+    pub const MAX_PORT: u16 = 65535;
+    pub const HTTP_PATH: &'static str = "/mcp";
+
+    pub fn resolve_port(raw_port: u16) -> u16 {
+        if raw_port >= Self::MIN_PORT {
+            raw_port
+        } else {
+            Self::DEFAULT_PORT
+        }
+    }
+
+    pub fn endpoint_url(port: u16) -> String {
+        format!(
+            "http://127.0.0.1:{}{}",
+            Self::resolve_port(port),
+            Self::HTTP_PATH
+        )
+    }
+
+    pub fn claude_command(port: u16) -> String {
+        format!(
+            "claude mcp add --transport http crosspaste {}",
+            Self::endpoint_url(port)
+        )
+    }
+
+    pub fn parse_valid_port(raw: &str) -> Option<u16> {
+        let parsed: u16 = raw.trim().parse().ok()?;
+        (parsed >= Self::MIN_PORT).then_some(parsed)
+    }
+}
+
+/// CLI tool status presentation helpers matching macOS `CliToolView` & Windows `CliToolPresentation`.
+pub struct CliToolPresentation;
+
+impl CliToolPresentation {
+    pub fn title_key(state: CliSymlinkState) -> &'static str {
+        match state {
+            CliSymlinkState::Probing
+            | CliSymlinkState::BinaryMissing
+            | CliSymlinkState::ExternallyManaged => "command_line",
+            CliSymlinkState::Installed
+            | CliSymlinkState::NotInstalled
+            | CliSymlinkState::NeedsRepair
+            | CliSymlinkState::Translocated
+            | CliSymlinkState::Conflict => "install_cli_tool",
+        }
+    }
+
+    pub fn subtitle_key(state: CliSymlinkState, is_debug: bool) -> &'static str {
+        match state {
+            CliSymlinkState::Translocated => "cli_tool_translocated_desc",
+            CliSymlinkState::Conflict => "cli_tool_conflict_desc",
+            CliSymlinkState::ExternallyManaged => "cli_tool_external_desc",
+            CliSymlinkState::BinaryMissing => {
+                if is_debug {
+                    "cli_binary_missing_dev_desc"
+                } else {
+                    "cli_binary_missing_desc"
+                }
+            }
+            CliSymlinkState::NotInstalled
+            | CliSymlinkState::NeedsRepair
+            | CliSymlinkState::Installed
+            | CliSymlinkState::Probing => "install_cli_tool_desc",
+        }
+    }
+
+    pub fn is_actionable(state: CliSymlinkState) -> bool {
+        matches!(
+            state,
+            CliSymlinkState::NotInstalled | CliSymlinkState::NeedsRepair
+        )
+    }
+
+    pub fn action_key(state: CliSymlinkState) -> &'static str {
+        if state == CliSymlinkState::NeedsRepair {
+            "repair"
+        } else {
+            "install"
+        }
+    }
+}
+
+/// Formats the plugin identity metadata line shown in the enable-consent dialog, matching
+/// Kotlin `PluginsContentView.kt`, macOS `PluginsExtensionView`, and Windows `PluginsModalOverlay`.
+pub fn format_plugin_metadata_line(plugin: &PluginItemViewModel) -> String {
+    let id_part = plugin.id.as_deref().unwrap_or(&plugin.directory_name);
+    let version_part = plugin
+        .version
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .map(|v| format!(" {v}"))
+        .unwrap_or_default();
+    let types_part = plugin.paste_types.join(", ");
+    format!("{id_part}{version_part} · {types_part}")
+}
+
+/// Verifies whether a pending enable-consent plugin still matches the latest scanned manifest
+/// (manifest drift guard matching macOS `PluginsExtensionView` & Windows `PluginsModalOverlay`).
+pub fn plugin_consent_still_valid(
+    pending: &PluginItemViewModel,
+    updated_plugins: &[PluginItemViewModel],
+) -> bool {
+    updated_plugins.iter().any(|latest| {
+        latest.directory_path == pending.directory_path
+            && latest.id == pending.id
+            && latest.version == pending.version
+            && latest.paste_types == pending.paste_types
+            && latest.hosts == pending.hosts
+            && latest.toggleable
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crosspaste_ui_core::PasteKind;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -277,5 +398,90 @@ mod tests {
                 .map(|s| s.plugins_directory.as_str()),
             Some("/tmp/sync-initial")
         );
+    }
+
+    #[test]
+    fn mcp_config_validators_match_kotlin_bounds() {
+        assert_eq!(McpExtensionConfig::resolve_port(0), 13130);
+        assert_eq!(McpExtensionConfig::resolve_port(14000), 14000);
+        assert_eq!(McpExtensionConfig::parse_valid_port("1023"), None);
+        assert_eq!(McpExtensionConfig::parse_valid_port("13130"), Some(13130));
+        assert_eq!(
+            McpExtensionConfig::claude_command(13130),
+            "claude mcp add --transport http crosspaste http://127.0.0.1:13130/mcp"
+        );
+    }
+
+    #[test]
+    fn cli_tool_presentation_matches_macos_and_windows_keys() {
+        assert_eq!(
+            CliToolPresentation::title_key(CliSymlinkState::Installed),
+            "install_cli_tool"
+        );
+        assert_eq!(
+            CliToolPresentation::title_key(CliSymlinkState::ExternallyManaged),
+            "command_line"
+        );
+        assert_eq!(
+            CliToolPresentation::subtitle_key(CliSymlinkState::BinaryMissing, false),
+            "cli_binary_missing_desc"
+        );
+        assert_eq!(
+            CliToolPresentation::subtitle_key(CliSymlinkState::BinaryMissing, true),
+            "cli_binary_missing_dev_desc"
+        );
+        assert!(CliToolPresentation::is_actionable(
+            CliSymlinkState::NotInstalled
+        ));
+        assert!(CliToolPresentation::is_actionable(
+            CliSymlinkState::NeedsRepair
+        ));
+        assert!(!CliToolPresentation::is_actionable(
+            CliSymlinkState::Installed
+        ));
+        assert_eq!(
+            CliToolPresentation::action_key(CliSymlinkState::NotInstalled),
+            "install"
+        );
+        assert_eq!(
+            CliToolPresentation::action_key(CliSymlinkState::NeedsRepair),
+            "repair"
+        );
+    }
+
+    #[test]
+    fn plugin_consent_drift_guard_and_metadata_line() {
+        let base = PluginItemViewModel {
+            id: Some("com.crosspaste.translate".into()),
+            directory_name: "translate".into(),
+            directory_path: "/tmp/plugins/translate".into(),
+            display_name: "Translate".into(),
+            version: Some("1.0.0".into()),
+            paste_types: vec!["text".into(), "url".into()],
+            supported_kinds: vec![PasteKind::Text, PasteKind::Url],
+            hosts: vec!["api.example.com".into()],
+            actions: Vec::new(),
+            enabled: false,
+            toggleable: true,
+            runnable: false,
+            status_text: "Ready".into(),
+            has_error_status: false,
+        };
+        assert_eq!(
+            format_plugin_metadata_line(&base),
+            "com.crosspaste.translate 1.0.0 · text, url"
+        );
+        assert!(plugin_consent_still_valid(
+            &base,
+            std::slice::from_ref(&base)
+        ));
+
+        let mut drifted = base.clone();
+        drifted.hosts.push("evil.example.com".into());
+        assert!(!plugin_consent_still_valid(&base, &[drifted]));
+
+        let mut disabled = base.clone();
+        disabled.toggleable = false;
+        assert!(!plugin_consent_still_valid(&base, &[disabled]));
     }
 }

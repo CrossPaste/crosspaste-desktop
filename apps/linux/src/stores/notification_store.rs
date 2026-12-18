@@ -14,7 +14,6 @@ use crosspaste_ui_core::{
 };
 
 use crate::mailbox::{LatestValueMailbox, OrderedEventQueue};
-use crate::main_window_model::should_apply_notification_snapshot;
 use crate::stores::CancelableSubscription;
 
 /// Abstract host seam for [`NotificationStore`].
@@ -333,6 +332,38 @@ impl Drop for NotificationStore {
     }
 }
 
+/// Relative-time refresh interval for the Notification Center matching macOS & Windows:
+/// 1s when the newest notification is less than 60s old, otherwise 30s.
+pub fn notification_relative_time_interval_ms(newest_created_at_ms: i64, now_ms: i64) -> u64 {
+    if now_ms.saturating_sub(newest_created_at_ms) < 60_000 {
+        1_000
+    } else {
+        30_000
+    }
+}
+
+/// Returns `true` when `incoming` should replace `current` without regressing to an older
+/// Notification Center snapshot revision.
+///
+/// Same-revision snapshots are accepted when they transition `loaded` from `false` to `true` or
+/// refresh localized relative times (`incoming.loaded || !current.loaded`), while strictly older
+/// revisions are ignored.
+pub fn should_apply_notification_snapshot(
+    current: Option<&NotificationCenterSnapshot>,
+    incoming: &NotificationCenterSnapshot,
+) -> bool {
+    let Some(cur) = current else {
+        return true;
+    };
+    if incoming.revision > cur.revision {
+        return true;
+    }
+    if incoming.revision == cur.revision {
+        return incoming.loaded || !cur.loaded;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,5 +508,57 @@ mod tests {
 
         store.detach();
         assert!(host.saved_cancelled.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn notification_relative_time_timer_intervals_match_kotlin() {
+        assert_eq!(
+            notification_relative_time_interval_ms(10_000, 40_000),
+            1_000
+        );
+        assert_eq!(
+            notification_relative_time_interval_ms(10_000, 75_000),
+            30_000
+        );
+    }
+
+    #[test]
+    fn notification_snapshot_revision_guard_rejects_stale_revisions() {
+        let rev1_unloaded = NotificationCenterSnapshot {
+            revision: 1,
+            loaded: false,
+            entries: Vec::new(),
+            has_saved_notifications: false,
+        };
+        let rev1_loaded = NotificationCenterSnapshot {
+            revision: 1,
+            loaded: true,
+            entries: Vec::new(),
+            has_saved_notifications: false,
+        };
+        let rev2_loaded = NotificationCenterSnapshot {
+            revision: 2,
+            loaded: true,
+            entries: Vec::new(),
+            has_saved_notifications: true,
+        };
+
+        assert!(should_apply_notification_snapshot(None, &rev1_unloaded));
+        assert!(should_apply_notification_snapshot(
+            Some(&rev1_unloaded),
+            &rev1_loaded
+        ));
+        assert!(!should_apply_notification_snapshot(
+            Some(&rev1_loaded),
+            &rev1_unloaded
+        ));
+        assert!(should_apply_notification_snapshot(
+            Some(&rev1_loaded),
+            &rev2_loaded
+        ));
+        assert!(!should_apply_notification_snapshot(
+            Some(&rev2_loaded),
+            &rev1_loaded
+        ));
     }
 }

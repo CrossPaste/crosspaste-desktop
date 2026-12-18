@@ -4,6 +4,7 @@
 //! Holds the single app-scoped `ShortcutsSubscriptionHandle` shared by the Search Window shell,
 //! X11/KDE/Wayland hotkey backends, and Main Window Shortcut Keys page.
 
+use crosspaste_ui_core::ShortcutKeyViewModel;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -150,6 +151,51 @@ impl Drop for ShortcutsStore {
     }
 }
 
+/// Validates whether a captured shortcut key list is a legal binding matching Kotlin
+/// `SetShortcutKeysDialog.kt`: either empty (clear), contains at least one modifier + one
+/// non-modifier key, or is a single function key (`F1..F20`).
+pub fn is_valid_shortcut_combination(keys: &[ShortcutKeyViewModel]) -> bool {
+    if keys.is_empty() {
+        return true;
+    }
+    let modifier_count = keys.iter().filter(|k| k.is_modifier).count();
+    let regular_count = keys.len() - modifier_count;
+    if regular_count == 0 {
+        return false;
+    }
+    if modifier_count > 0 {
+        return true;
+    }
+    regular_count == 1 && is_function_key_label(&keys[0].label)
+}
+
+fn is_function_key_label(label: &str) -> bool {
+    let Some(rest) = label.strip_prefix('F') else {
+        return false;
+    };
+    rest.parse::<u8>().is_ok_and(|n| (1..=20).contains(&n))
+}
+
+/// Canonical groups for `ShortcutKeysContentView.kt`.
+pub const SHORTCUT_PASTE_ACTIONS: [ShortcutAction; 4] = [
+    ShortcutAction::PastePlainText,
+    ShortcutAction::PastePrimaryType,
+    ShortcutAction::PasteLocalLast,
+    ShortcutAction::PasteRemoteLast,
+];
+
+pub const SHORTCUT_WINDOW_ACTIONS: [ShortcutAction; 4] = [
+    ShortcutAction::ShowMain,
+    ShortcutAction::ShowSearch,
+    ShortcutAction::ShowPastePanel,
+    ShortcutAction::HideWindow,
+];
+
+pub const SHORTCUT_QUICK_ACTIONS: [ShortcutAction; 2] = [
+    ShortcutAction::TogglePasteboardMonitoring,
+    ShortcutAction::ToggleEncrypt,
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +273,21 @@ mod tests {
         store.detach();
         assert!(host.cancelled.load(Ordering::SeqCst));
         assert!(store.drain_mailbox().is_none());
+    }
+
+    use crosspaste_ui_core::current_platform_key_catalog;
+
+    #[test]
+    fn shortcut_combination_validation_rules() {
+        let catalog = current_platform_key_catalog();
+        let ctrl = catalog.iter().find(|k| k.label == "Ctrl").cloned().unwrap();
+        let v = catalog.iter().find(|k| k.label == "V").cloned().unwrap();
+        let f5 = catalog.iter().find(|k| k.label == "F5").cloned().unwrap();
+
+        assert!(is_valid_shortcut_combination(&[]));
+        assert!(!is_valid_shortcut_combination(std::slice::from_ref(&ctrl)));
+        assert!(!is_valid_shortcut_combination(std::slice::from_ref(&v)));
+        assert!(is_valid_shortcut_combination(&[ctrl, v]));
+        assert!(is_valid_shortcut_combination(&[f5]));
     }
 }

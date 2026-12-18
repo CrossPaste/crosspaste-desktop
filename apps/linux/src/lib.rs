@@ -10,7 +10,6 @@ pub mod crosspaste_glyph;
 pub mod icons;
 pub mod layout_metrics;
 pub mod mailbox;
-pub mod main_window_model;
 pub mod platform;
 pub mod search_keys;
 pub mod source_icon_cropper;

@@ -44,7 +44,6 @@ use crate::controllers::session::{DesktopEnvironment, DisplayServer, SessionCapa
 use crate::layout_metrics::{
     MonitorGeometry, SearchWindowMetrics, WindowBounds, select_active_monitor,
 };
-use crate::main_window_model::{CrossPasteWebUrl, MainWindowRoute, MainWindowTrigger};
 use crate::platform::kde_shortcuts::KdeGlobalShortcutsService;
 use crate::platform::network_monitor::LinuxNetworkWakeMonitor;
 use crate::platform::ocr::{OcrFailure, extract_text_from_images};
@@ -78,6 +77,7 @@ use crate::ui::bubble_editor::{BubbleEditorAnchor, BubbleEditorCallbacks, Bubble
 use crate::ui::color_picker::open_color_picker_dialog;
 use crate::ui::detail_dialog::{PasteDetailCallbacks, PasteDetailInput, open_paste_detail_dialog};
 use crate::ui::icons;
+use crate::ui::main_window::{CrossPasteWebUrl, MainWindowRoute, MainWindowTrigger};
 use crate::ui::main_window::{MainWindowCallbacks, MainWindowController};
 use crate::ui::media_cache::{MediaCache, MediaRequest, MediaResult, MediaWorker};
 use crate::ui::memory::reclaim_idle_memory;

@@ -40,7 +40,6 @@ use crate::controllers::paste_action::{
 use crate::controllers::session::DisplayServer;
 use crate::icons::CrossPasteIcon;
 use crate::layout_metrics::{MonitorGeometry, WindowBounds};
-use crate::main_window_model::MainWindowRoute;
 use crate::platform::sound::SoundEffect;
 use crate::platform::wayland_layer_shell;
 use crate::platform::x11_window;
@@ -57,6 +56,7 @@ use crate::stores::paste_panel_store::{
     panel_bounds_beside, resized_button_bounds,
 };
 use crate::ui::icons::icon_image;
+use crate::ui::main_window::MainWindowRoute;
 use crate::ui::search::paste_card::{
     MAX_GTK_LABEL_DISPLAY_CHARS, sanitize_bounded_gtk_label, sanitize_for_gtk_label,
 };
