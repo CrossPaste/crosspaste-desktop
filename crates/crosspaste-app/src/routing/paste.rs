@@ -200,7 +200,7 @@ mod tests {
     use crate::net::paste_client::{
         DEFAULT_TIMEOUT, HEADER_APP_INSTANCE_ID, HEADER_SECURE, PasteClient, Target,
     };
-    use crate::net::routing::pull::{PullRouting, pull_routing};
+    use crate::routing::pull::{PullRouting, pull_routing};
     use crate::sync::files_index::CHUNK_SIZE;
     use crate::sync::paste_pull_service::PastePullService;
     use crate::sync::paste_pull_trigger::PastePullTrigger;
@@ -1453,8 +1453,8 @@ BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
         use crate::config::{AppConfig, PasteSyncConfig};
         use crate::net::client_api::pull::PullClientApi;
         use crate::net::client_api::push::PushClientApi;
-        use crate::net::routing::pull::{PullRouting, pull_routing};
         use crate::net::ws::WsSessionManager;
+        use crate::routing::pull::{PullRouting, pull_routing};
         use crate::sync::file_push_service::{FilePushService, FileSendOutcome};
         use crosspaste_core::dto::pull::PullFileRequest;
         use crosspaste_core::dto::sync::HostInfo;
@@ -1550,18 +1550,19 @@ BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
             Arc::new(WsSessionManager::default()),
             &relay_config,
         );
-        let sync_b = Arc::new(sync_b);
+        let sync_b = Arc::new(sync_b.with_file_push(file_push_b));
         sync_b.attach_sync_manager(&manager_b);
-        sync_b.attach_file_push(file_push_b);
         let relay_worker_b = tokio::spawn(sync_b.clone().run_sync_jobs(jobs_b));
 
-        let push_sessions_b = Arc::new(PushSessionManager::new(
-            dao_b.clone(),
-            paths_b.clone(),
-            dev_b.secure_store.secure_key_pair().clone(),
-            &relay_config,
-        ));
-        push_sessions_b.attach_paste_sync(&sync_b);
+        let push_sessions_b = Arc::new(
+            PushSessionManager::new(
+                dao_b.clone(),
+                paths_b.clone(),
+                dev_b.secure_store.secure_key_pair().clone(),
+                &relay_config,
+            )
+            .with_paste_sync(sync_b.clone()),
+        );
 
         let pull_routing_b = Arc::new(
             PullRouting::new(

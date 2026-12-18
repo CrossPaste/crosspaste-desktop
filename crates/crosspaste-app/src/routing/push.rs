@@ -240,8 +240,8 @@ mod tests {
     use crate::net::client_api::push::PushClientApi;
     use crate::net::paste_client::PasteClient;
     use crate::net::paste_client::{HEADER_APP_INSTANCE_ID, HEADER_SECURE};
-    use crate::net::routing::paste::paste_routing;
-    use crate::net::routing::pull::{PullRouting, pull_routing};
+    use crate::routing::paste::paste_routing;
+    use crate::routing::pull::{PullRouting, pull_routing};
     use crate::sync::file_push_service::{FilePushService, FileSendOutcome};
     use crate::sync::files_index::CHUNK_SIZE;
     use crate::sync::paste_pull_service::PastePullService;

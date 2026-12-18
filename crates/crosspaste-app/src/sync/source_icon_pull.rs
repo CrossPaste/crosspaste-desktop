@@ -7,9 +7,9 @@ use std::time::Duration;
 use crosspaste_storage::paste::{SourceIcon, SqlPasteDao};
 use tokio::task::JoinHandle;
 
+use crate::concurrency::lock;
 use crate::net::HostAndPort;
 use crate::net::client_api::pull::PullClientApi;
-use crate::pairing::lock;
 use crate::sync::sync_handler::SyncHandler;
 
 const MAX_ICON_PULLS: usize = 16;

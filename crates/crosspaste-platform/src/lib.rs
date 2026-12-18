@@ -1,6 +1,7 @@
 //! Operating system integration. Each platform module exists only on the platform it wraps;
 //! [`pasteboard`] is the interface they share.
 
+pub mod desktop_entry;
 #[cfg(windows)]
 pub mod dpapi;
 pub mod image;
@@ -14,3 +15,5 @@ pub mod network_profile;
 pub mod pasteboard;
 #[cfg(windows)]
 pub mod windows;
+#[cfg(windows)]
+pub mod windows_env;

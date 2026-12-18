@@ -32,6 +32,7 @@ use tracing::{debug, info, warn};
 use crate::config::ConfigManager;
 use crate::net::resources_client::{ResourceFetchPolicy, ResourcesClient, is_http_url, limits};
 use crate::paste::image_handler::DesktopImageHandler;
+use crate::ports::OpenGraphSink;
 use crate::striped_mutex::StripedMutex;
 
 const MAX_CONCURRENT_RENDERS: usize = 4;
@@ -682,6 +683,12 @@ impl OpenGraphScheduler {
             handle.abort();
             let _ = handle.await;
         }
+    }
+}
+
+impl OpenGraphSink for OpenGraphScheduler {
+    fn enqueue_open_graph(&self, paste_id: i64) {
+        self.enqueue(paste_id);
     }
 }
 

@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
-use crate::pairing::lock;
+use crate::concurrency::lock;
 
 use super::delivery::{OutgoingPaste, SessionCapabilities};
 

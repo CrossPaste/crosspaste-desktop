@@ -36,13 +36,13 @@ use crate::net::HostAndPort;
 use crate::net::paste_client::{
     HEADER_APP_INSTANCE_ID, HEADER_SECURE, HEADER_TARGET_APP_INSTANCE_ID, PasteClient,
 };
-use crate::net::routing::paste::PasteRouting;
-use crate::net::routing::pull::PullRouting;
-use crate::net::server::{PasteServer, server_module};
 use crate::net::sync_api::{MAX_TRANSPORT_VERSION, VERSION};
 use crate::net::ws::WsClientConnector;
 use crate::pairing::test_support::{Options, service};
+use crate::routing::paste::PasteRouting;
+use crate::routing::pull::PullRouting;
 use crate::secure::SecureStore;
+use crate::server::{PasteServer, server_module};
 use crate::sync::push_session_manager::PushSessionManager;
 
 const SERVER_ID: &str = "server-v4";
@@ -178,7 +178,7 @@ impl DualStackServer {
             Arc::new(PasteClient::new(SERVER_ID.into(), secure_store.clone())),
         ));
         let (pairing_service, _, _) = service(SERVER_ID, Options::default(), transport);
-        let sync = crate::net::routing::sync::test_support::fixture_with_pairing(
+        let sync = crate::routing::sync::test_support::fixture_with_pairing(
             SERVER_ID,
             secure_store.clone(),
             true,
@@ -842,7 +842,7 @@ async fn tls_response_flush_handle_fires_after_tls_record_flushes() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::watch;
 
-    use crate::net::server::ResponseFlushHandle;
+    use crate::server::ResponseFlushHandle;
 
     let secure_store = Arc::new(SecureStore::in_memory());
     let server_spki = *secure_store.tls_identity().spki_sha256();
@@ -916,7 +916,7 @@ async fn stalled_request_body_times_out_and_releases_connection_permit() {
         Arc::new(PasteClient::new(SERVER_ID.into(), secure_store.clone())),
     ));
     let (pairing_service, _, _) = service(SERVER_ID, Options::default(), transport);
-    let sync = crate::net::routing::sync::test_support::fixture_with_pairing(
+    let sync = crate::routing::sync::test_support::fixture_with_pairing(
         SERVER_ID,
         secure_store.clone(),
         true,
@@ -1114,7 +1114,7 @@ async fn upgraded_websocket_holds_connection_permit_until_closed() {
         Arc::new(PasteClient::new(SERVER_ID.into(), secure_store.clone())),
     ));
     let (pairing_service, _, _) = service(SERVER_ID, Options::default(), transport);
-    let sync = crate::net::routing::sync::test_support::fixture_with_pairing(
+    let sync = crate::routing::sync::test_support::fixture_with_pairing(
         SERVER_ID,
         secure_store.clone(),
         true,

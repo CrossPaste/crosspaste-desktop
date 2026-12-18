@@ -19,8 +19,7 @@ use crosspaste_storage::path::UserDataPathProvider;
 
 use crate::sync::file_receive_destination::{self, ExternalLanding};
 
-/// Kotlin `FilePullService.CHUNK_SIZE`.
-pub const CHUNK_SIZE: usize = 1024 * 1024;
+pub use crate::protocol::CHUNK_SIZE;
 
 #[derive(Default)]
 pub struct FilesIndex {

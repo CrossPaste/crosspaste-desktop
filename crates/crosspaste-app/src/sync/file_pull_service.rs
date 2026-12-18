@@ -17,10 +17,10 @@ use futures_util::{StreamExt, stream};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
+use crate::concurrency::lock;
 use crate::net::HostAndPort;
 use crate::net::client_api::pull::PullClientApi;
 use crate::net::ws::WsSessionManager;
-use crate::pairing::lock;
 use crate::sync::file_receive_destination::FileReceiveDestination;
 use crate::sync::files_index::{FilesIndex, discard_file_receive};
 use crate::sync::progress::{PasteSyncProgressManager, ProgressGuard};

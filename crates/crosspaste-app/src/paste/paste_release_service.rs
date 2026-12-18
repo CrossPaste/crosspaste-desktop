@@ -16,8 +16,7 @@ use crosspaste_storage::paste::files::{clear_paste_item, get_file_paths};
 use crosspaste_storage::path::UserDataPathProvider;
 use tracing::{debug, info};
 
-use crate::rendering::OpenGraphScheduler;
-use crate::sync::paste_sync_service::PasteSyncService;
+use crate::ports::{LocalPasteSyncSink, OpenGraphSink};
 
 use super::plugin::process_plugin::PasteProcessPlugin;
 
@@ -34,8 +33,8 @@ pub struct PasteReleaseService {
     /// Kotlin `imageDedupMutex`, blocking: releases run on blocking threads.
     image_dedup_mutex: Vec<Mutex<()>>,
     hasher: RandomState,
-    paste_sync: OnceLock<Weak<PasteSyncService>>,
-    open_graph: OnceLock<Weak<OpenGraphScheduler>>,
+    paste_sync: OnceLock<Weak<dyn LocalPasteSyncSink>>,
+    open_graph: Option<Arc<dyn OpenGraphSink>>,
 }
 
 fn files(item: &PasteItem) -> Option<&crosspaste_core::paste::FilesPasteItem> {
@@ -58,16 +57,19 @@ impl PasteReleaseService {
             image_dedup_mutex: (0..IMAGE_DEDUP_STRIPES).map(|_| Mutex::new(())).collect(),
             hasher: RandomState::new(),
             paste_sync: OnceLock::new(),
-            open_graph: OnceLock::new(),
+            open_graph: None,
         }
     }
 
-    pub fn attach_paste_sync(&self, sync: &Arc<PasteSyncService>) {
-        let _ = self.paste_sync.set(Arc::downgrade(sync));
+    pub fn with_open_graph<S: OpenGraphSink + 'static>(mut self, open_graph: Arc<S>) -> Self {
+        self.open_graph = Some(open_graph);
+        self
     }
 
-    pub fn attach_open_graph(&self, open_graph: &Arc<OpenGraphScheduler>) {
-        let _ = self.open_graph.set(Arc::downgrade(open_graph));
+    pub fn attach_paste_sync<S: LocalPasteSyncSink + 'static>(&self, sync: &Arc<S>) {
+        let weak: Weak<dyn LocalPasteSyncSink> =
+            Arc::downgrade(sync) as Weak<dyn LocalPasteSyncSink>;
+        let _ = self.paste_sync.set(weak);
     }
 
     /// Kotlin `PasteReleaseService.createLocalPasteData`: inserts a LOADING row for a single local
@@ -173,9 +175,8 @@ impl PasteReleaseService {
                     .paste_items
                     .iter()
                     .any(|item| matches!(item, PasteItem::Url(_)));
-            if has_url_item && let Some(open_graph) = self.open_graph.get().and_then(Weak::upgrade)
-            {
-                open_graph.enqueue(id);
+            if has_url_item && let Some(open_graph) = &self.open_graph {
+                open_graph.enqueue_open_graph(id);
             }
             let has_valid_sync_targets = target_app_instance_ids
                 .as_ref()

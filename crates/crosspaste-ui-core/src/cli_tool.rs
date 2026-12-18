@@ -808,22 +808,14 @@ pub fn probe_shell_availability(command_name: &str) -> Vec<ShellAvailability> {
 
 #[cfg(windows)]
 mod win_path {
-    use std::io;
     use std::os::windows::process::CommandExt;
     use std::path::Path;
     use std::process::{Command, Stdio};
-    use std::ptr;
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
-    use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ,
-        REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW,
-        RegQueryValueExW, RegSetValueExW,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+    use crosspaste_platform::windows_env::{
+        broadcast_environment_change, expand_env, read_expanded_machine_path,
+        read_expanded_user_path, read_raw_user_path, write_user_path,
     };
 
     use super::{
@@ -833,191 +825,16 @@ mod win_path {
         path_value_contains_dir, promote_in_path_value,
     };
 
-    const USER_ENV_KEY: &str = "Environment";
-    const MACHINE_ENV_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
-    const PATH_VALUE: &str = "Path";
-    const BROADCAST_PER_WINDOW_TIMEOUT_MS: u32 = 1000;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    struct HkeyGuard(HKEY);
-    impl Drop for HkeyGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` is an open registry key handle.
-                unsafe { RegCloseKey(self.0) };
-            }
-        }
-    }
-
-    fn to_wide_nul(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    fn expand_env(value: &str) -> String {
-        let input = to_wide_nul(value);
-        // SAFETY: Query required output length with null destination buffer.
-        let required = unsafe { ExpandEnvironmentStringsW(input.as_ptr(), ptr::null_mut(), 0) };
-        if required == 0 {
-            return value.to_owned();
-        }
-        let mut buf = vec![0u16; required as usize];
-        // SAFETY: `buf` has capacity `required` UTF-16 code units.
-        let written =
-            unsafe { ExpandEnvironmentStringsW(input.as_ptr(), buf.as_mut_ptr(), required) };
-        if written == 0 || written > required {
-            return value.to_owned();
-        }
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        String::from_utf16_lossy(&buf[..len])
-    }
-
-    /// Reads raw (unexpanded) `Path` string and whether its type is `REG_EXPAND_SZ`.
-    /// Missing value returns `Ok((None, true))`.
-    fn read_raw_path(root: HKEY, key_path: &str) -> io::Result<(Option<String>, bool)> {
-        let subkey_w = to_wide_nul(key_path);
-        let value_w = to_wide_nul(PATH_VALUE);
-        let mut hkey: HKEY = ptr::null_mut();
-
-        // SAFETY: `subkey_w` is NUL-terminated UTF-16.
-        let open_status = unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) };
-        if open_status == ERROR_FILE_NOT_FOUND {
-            return Ok((None, true));
-        }
-        if open_status != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(open_status as i32));
-        }
-        let _guard = HkeyGuard(hkey);
-
-        let mut value_type: u32 = 0;
-        let mut byte_len: u32 = 0;
-        // SAFETY: First query gets the byte length of the value.
-        let size_status = unsafe {
-            RegQueryValueExW(
-                hkey,
-                value_w.as_ptr(),
-                ptr::null(),
-                &mut value_type,
-                ptr::null_mut(),
-                &mut byte_len,
-            )
-        };
-        if size_status == ERROR_FILE_NOT_FOUND {
-            return Ok((None, true));
-        }
-        if size_status != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(size_status as i32));
-        }
-        if value_type != REG_SZ && value_type != REG_EXPAND_SZ {
-            return Ok((None, true));
-        }
-        let expandable = value_type == REG_EXPAND_SZ;
-        if byte_len == 0 {
-            return Ok((Some(String::new()), expandable));
-        }
-
-        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
-        let mut actual_len = (buf.len() * 2) as u32;
-        // SAFETY: `buf` has `actual_len` writable bytes.
-        let read_status = unsafe {
-            RegQueryValueExW(
-                hkey,
-                value_w.as_ptr(),
-                ptr::null(),
-                &mut value_type,
-                buf.as_mut_ptr().cast::<u8>(),
-                &mut actual_len,
-            )
-        };
-        if read_status != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(read_status as i32));
-        }
-        let utf16_len = (actual_len as usize) / 2;
-        let slice = &buf[..utf16_len.min(buf.len())];
-        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-        Ok((Some(String::from_utf16_lossy(&slice[..end])), expandable))
-    }
-
-    fn read_expanded_path(root: HKEY, key_path: &str) -> Option<String> {
-        read_raw_path(root, key_path)
-            .ok()
-            .and_then(|(raw, _)| raw)
-            .map(|s| expand_env(&s))
-    }
-
-    fn write_user_path(value: &str, expandable: bool) -> io::Result<()> {
-        let subkey_w = to_wide_nul(USER_ENV_KEY);
-        let value_w = to_wide_nul(PATH_VALUE);
-        let data_w = to_wide_nul(value);
-        let mut hkey: HKEY = ptr::null_mut();
-
-        // SAFETY: `subkey_w` is NUL-terminated UTF-16.
-        let create_status = unsafe {
-            RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                subkey_w.as_ptr(),
-                0,
-                ptr::null(),
-                REG_OPTION_NON_VOLATILE,
-                KEY_SET_VALUE,
-                ptr::null(),
-                &mut hkey,
-                ptr::null_mut(),
-            )
-        };
-        if create_status != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(create_status as i32));
-        }
-        let _guard = HkeyGuard(hkey);
-
-        let reg_type = if expandable { REG_EXPAND_SZ } else { REG_SZ };
-        let byte_len = (data_w.len() * 2) as u32;
-        // SAFETY: `data_w` is NUL-terminated UTF-16 with length `byte_len` bytes.
-        let set_status = unsafe {
-            RegSetValueExW(
-                hkey,
-                value_w.as_ptr(),
-                0,
-                reg_type,
-                data_w.as_ptr().cast::<u8>(),
-                byte_len,
-            )
-        };
-        if set_status != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(set_status as i32));
-        }
-        Ok(())
-    }
-
-    fn broadcast_environment_change() {
-        let param = to_wide_nul("Environment");
-        let mut _result: usize = 0;
-        // SAFETY: `param` is NUL-terminated UTF-16 kept alive across the synchronous call.
-        let ret = unsafe {
-            SendMessageTimeoutW(
-                HWND_BROADCAST,
-                WM_SETTINGCHANGE,
-                0,
-                param.as_ptr() as isize,
-                SMTO_ABORTIFHUNG,
-                BROADCAST_PER_WINDOW_TIMEOUT_MS,
-                &mut _result,
-            )
-        };
-        if ret == 0 {
-            tracing::warn!(
-                "WM_SETTINGCHANGE broadcast timed out or failed; open terminals may need a re-login"
-            );
-        }
-    }
 
     fn new_process_path() -> Option<String> {
         let mut parts = Vec::new();
-        if let Some(machine) = read_expanded_path(HKEY_LOCAL_MACHINE, MACHINE_ENV_KEY)
+        if let Some(machine) = read_expanded_machine_path()
             && !machine.is_empty()
         {
             parts.push(machine);
         }
-        if let Some(user) = read_expanded_path(HKEY_CURRENT_USER, USER_ENV_KEY)
+        if let Some(user) = read_expanded_user_path()
             && !user.is_empty()
         {
             parts.push(user);
@@ -1030,7 +847,7 @@ mod win_path {
     }
 
     fn is_on_path(dir: &str) -> bool {
-        let user_raw = match read_raw_path(HKEY_CURRENT_USER, USER_ENV_KEY) {
+        let user_raw = match read_raw_user_path() {
             Ok((raw, _)) => raw,
             Err(err) => {
                 tracing::warn!(%err, "Failed to read HKCU Environment Path");
@@ -1040,7 +857,7 @@ mod win_path {
         if path_value_contains_dir(user_raw.as_deref(), dir, expand_env) {
             return true;
         }
-        let machine = read_expanded_path(HKEY_LOCAL_MACHINE, MACHINE_ENV_KEY);
+        let machine = read_expanded_machine_path();
         path_value_contains_dir(machine.as_deref(), dir, expand_env)
     }
 
@@ -1048,7 +865,7 @@ mod win_path {
     where
         F: FnOnce(Option<&str>) -> String,
     {
-        let (raw, expandable) = match read_raw_path(HKEY_CURRENT_USER, USER_ENV_KEY) {
+        let (raw, expandable) = match read_raw_user_path() {
             Ok(pair) => pair,
             Err(err) => {
                 tracing::warn!(%err, "Failed to read HKCU Environment Path");
@@ -1057,7 +874,7 @@ mod win_path {
         };
         let updated = transform(raw.as_deref());
         if raw.as_deref() != Some(updated.as_str()) {
-            let machine = read_expanded_path(HKEY_LOCAL_MACHINE, MACHINE_ENV_KEY);
+            let machine = read_expanded_machine_path();
             let combined_len =
                 append_to_path_value(machine.as_deref(), &expand_env(&updated)).len();
             if combined_len > MAX_COMBINED_PATH_CHARS {

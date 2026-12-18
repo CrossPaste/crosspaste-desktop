@@ -142,9 +142,7 @@ impl DiscardOversizedNonFilePlugin {
         self.config_manager
             .as_ref()
             .map_or(self.max_non_file_bytes, |m| {
-                crate::sync::paste_receive::non_file_limit_bytes(
-                    m.current().max_non_file_paste_size,
-                )
+                crate::protocol::non_file_limit_bytes(m.current().max_non_file_paste_size)
             })
     }
 }

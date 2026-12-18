@@ -74,10 +74,6 @@ use crate::net::network_interface::{
 use crate::net::paste_client::{
     DEFAULT_TIMEOUT, HEADER_APP_INSTANCE_ID, HEADER_TARGET_APP_INSTANCE_ID, PasteClient,
 };
-use crate::net::routing::paste::PasteRouting;
-use crate::net::routing::pull::PullRouting;
-use crate::net::routing::sync::SyncRouting;
-use crate::net::server::{PasteServer, server_module};
 use crate::net::sync_api::{MAX_TRANSPORT_VERSION, VersionRelation};
 use crate::net::sync_info_factory::SyncInfoFactory;
 use crate::net::ws::{WsClientConnector, WsSessionManager};
@@ -91,7 +87,11 @@ use crate::pairing::rate_limiter::{DEFAULT_MAX_GLOBAL, DEFAULT_WINDOW_MILLIS, Pa
 use crate::pairing::receipt_cache::PairingReceiptCache;
 use crate::pairing::session_store::PairingSessionStore;
 use crate::pairing::{MAX_ACCEPTOR_PROOF_FAILURES, system_clock};
+use crate::routing::paste::PasteRouting;
+use crate::routing::pull::PullRouting;
+use crate::routing::sync::SyncRouting;
 use crate::secure::SecureStore;
+use crate::server::{PasteServer, server_module};
 use crate::sync::paste_sync_service::PasteSyncService;
 use crate::sync::push_session_manager::PushSessionManager;
 use crate::sync::sync_event::{ResolveCallback, SyncEvent};
@@ -252,9 +252,9 @@ impl Step6Peer {
                 sync_info_factory.clone(),
                 ws_connector.clone(),
             )
-            .with_ws_fallback_grace(Duration::from_millis(50)),
+            .with_ws_fallback_grace(Duration::from_millis(50))
+            .with_pairing_v3(pairing_service.clone()),
         );
-        sync_resolver.attach_pairing_v3(&pairing_service);
         let sync_manager = Arc::new(SyncManager::new(
             sync_resolver.clone(),
             sync_runtime_dao.clone(),

@@ -2,12 +2,10 @@
 
 use crosspaste_core::app_info::AppInfo;
 
-use crate::net::sync_api::MAX_TRANSPORT_VERSION;
 use crate::paths;
+use crate::protocol::MAX_TRANSPORT_VERSION;
 
-/// Kotlin `SyncApi.PAIRING_VERSION`. Kotlin falls back to 2 when its OpenSSL backend is
-/// missing; the Rust SPAKE2 provider is always available.
-pub const PAIRING_VERSION: i32 = 3;
+pub use crate::protocol::PAIRING_VERSION;
 
 pub fn create_app_info(app_instance_id: String) -> AppInfo {
     AppInfo {

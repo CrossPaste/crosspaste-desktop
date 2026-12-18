@@ -36,7 +36,6 @@ use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
 use crate::net::response::{
     AppInstanceId, fail_response, fail_response_with, receive_json, success_json, success_response,
 };
-use crate::net::routing::control_challenge_store::ControlChallengeStore;
 use crate::net::sync_api;
 use crate::net::sync_info_factory::SyncInfoFactory;
 use crate::net::tls::TransportContext;
@@ -47,6 +46,7 @@ use crate::pairing::protocol_service::PairingProtocolV3Service;
 use crate::pairing::qr_token_service::QrTokenService;
 use crate::pairing::rate_limiter::{PairingAttemptSource, PairingRateLimiter};
 use crate::pairing::version_coordinator::PairingVersionCoordinator;
+use crate::routing::control_challenge_store::ControlChallengeStore;
 use crate::secure::SecureStore;
 use crate::sync::sync_manager::SyncManager;
 
@@ -708,7 +708,7 @@ async fn sync_info(
 ) -> Response {
     let host = request_host(&headers).unwrap_or_default();
     let local_address = extensions
-        .get::<crate::net::server::LocalAddr>()
+        .get::<crate::routing::LocalAddr>()
         .map(|addr| addr.0.ip().to_string());
     let host_info_list = routing
         .network_interface_service
@@ -900,7 +900,7 @@ mod tests {
     use crate::net::client_api::{ClientApiError, ClientApiResult, request_json};
     use crate::net::paste_client::{DEFAULT_TIMEOUT, PasteClient, Target};
     use crate::net::plugin::server_encryption::server_encryption;
-    use crate::net::server::PasteServer;
+    use crate::server::PasteServer;
 
     const SERVER_ID: &str = "desktop";
     const PEER_ID: &str = "phone";
@@ -1682,8 +1682,8 @@ mod tests {
 
         use crate::net::client_api::pairing_v3::PairingV3ClientApi;
         use crate::net::paste_client::PasteClient;
-        use crate::net::routing::pairing_v3::pairing_v3_routing;
         use crate::pairing::test_support::{Options, service as v3_service};
+        use crate::routing::pairing_v3::pairing_v3_routing;
 
         const LOCAL_ID: &str = "local-coord";
         const PEER_ID: &str = "peer-coord";
@@ -1878,8 +1878,8 @@ mod tests {
 
         use crate::net::client_api::pairing_v3::PairingV3ClientApi;
         use crate::net::paste_client::PasteClient;
-        use crate::net::routing::pairing_v3::pairing_v3_routing_with_sync;
         use crate::pairing::test_support::{Options, service as v3_service};
+        use crate::routing::pairing_v3::pairing_v3_routing_with_sync;
 
         const LOCAL_ID: &str = "local-v3-acceptor";
 

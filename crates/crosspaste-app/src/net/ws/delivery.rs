@@ -10,8 +10,8 @@ use crosspaste_core::paste::PasteData;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use crate::app_info_factory::PAIRING_VERSION;
 use crate::net::client_api::{ClientApiError, ClientApiResult};
+use crate::protocol::PAIRING_VERSION;
 
 use super::frames::{EnvelopeWriter, PayloadMode, Socket};
 use super::session_manager::Session;

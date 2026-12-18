@@ -18,8 +18,10 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::device::{is_self_runtime_info, is_self_sync_info};
+use crate::net::mdns::DiscoveryTarget;
 use crate::net::normalize_routable_ipv4;
 use crate::net::sync_api::MAX_TRANSPORT_VERSION;
+use crate::ports::SyncPeerCatalog;
 use crate::sync::sync_event::{DiscoveryHint, SyncEvent};
 use crate::sync::sync_handler::{EventSender, SyncHandler};
 use crate::sync::sync_resolver::SyncResolver;
@@ -806,6 +808,22 @@ impl SyncManager {
         {
             handler.fast_reconnect();
         }
+    }
+}
+
+impl DiscoveryTarget for SyncManager {
+    fn on_discovery_refresh(&self, info: SyncInfo, source_addresses: &[IpAddr]) {
+        self.refresh_from_discovery(info, source_addresses);
+    }
+}
+
+impl SyncPeerCatalog for SyncManager {
+    fn non_apple_peer_ids(&self) -> HashSet<String> {
+        self.get_sync_handlers()
+            .into_iter()
+            .filter(|(_, handler)| !handler.current_sync_runtime_info().platform.is_apple())
+            .map(|(id, _)| id)
+            .collect()
     }
 }
 

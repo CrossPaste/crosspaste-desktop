@@ -1,4 +1,4 @@
-//! Request-scoped transport metadata injected by [`crate::net::server::PasteServer`].
+//! Request-scoped transport metadata injected by [`crate::server::PasteServer`].
 
 use crosspaste_crypto::SpkiSha256;
 

@@ -7,7 +7,7 @@ use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -26,25 +26,25 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, Sleep};
 use tokio_rustls::TlsAcceptor;
 use tower_service::Service;
 
+use crate::concurrency::lock;
 use crate::net::plugin::server_encryption::server_encryption;
-use crate::net::routing::pairing_v3::pairing_v3_routing_with_sync;
-use crate::net::routing::paste::{PasteRouting, paste_routing};
-use crate::net::routing::pull::{PullRouting, pull_routing};
-use crate::net::routing::sync::{SyncRouting, sync_routing};
-use crate::net::routing::tls_bootstrap::tls_bootstrap_routing;
 use crate::net::tls::{
     AuthenticatedPeer, TransportContext, build_server_config, transport_policy_middleware,
 };
 use crate::net::ws::{WsClientConnector, ws_routing};
-use crate::pairing::lock;
 use crate::pairing::protocol_service::PairingProtocolV3Service;
 use crate::pairing::version_coordinator::PairingVersionCoordinator;
+use crate::routing::pairing_v3::pairing_v3_routing_with_sync;
+use crate::routing::paste::{PasteRouting, paste_routing};
+use crate::routing::pull::{PullRouting, pull_routing};
+use crate::routing::sync::{SyncRouting, sync_routing};
+use crate::routing::tls_bootstrap::tls_bootstrap_routing;
 use crate::secure::SecureStore;
 
 /// How long `stop` waits for in-flight requests before dropping them (Ktor's default stop
@@ -68,108 +68,7 @@ const TLS_CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
 /// TLS record legacy major version (`0x03`, used by TLS 1.0–1.3 ClientHello records).
 const TLS_LEGACY_MAJOR_VERSION: u8 = 0x03;
 
-/// Local TCP socket address that accepted a connection, attached to request extensions by
-/// [`PasteServer`] so `/sync/syncInfo` can identify which local interface a hostname-dialed
-/// request arrived on (Kotlin `#5386`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LocalAddr(pub SocketAddr);
-
-/// Handle attached to request extensions by [`PasteServer`] so a route handler can wait until
-/// the HTTP transport has actually written and flushed its response bytes (or closed/dropped)
-/// before running post-response side effects (such as `trust_peer_from_pairing`, Kotlin `#5385`).
-#[derive(Clone)]
-pub struct ResponseFlushHandle {
-    state: Arc<FlushTrackState>,
-}
-
-impl std::fmt::Debug for ResponseFlushHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ResponseFlushHandle")
-            .finish_non_exhaustive()
-    }
-}
-
-struct FlushTrackState {
-    waiter_count: AtomicUsize,
-    inner: Mutex<FlushTrackInner>,
-}
-
-struct FlushTrackInner {
-    bytes_written: u64,
-    waiters: Vec<(u64, oneshot::Sender<()>)>,
-}
-
-impl ResponseFlushHandle {
-    fn new() -> Self {
-        Self {
-            state: Arc::new(FlushTrackState {
-                waiter_count: AtomicUsize::new(0),
-                inner: Mutex::new(FlushTrackInner {
-                    bytes_written: 0,
-                    waiters: Vec::new(),
-                }),
-            }),
-        }
-    }
-
-    /// Registers a one-shot notification that fires once at least one byte is written after this
-    /// call and the underlying transport completes `poll_flush` (or immediately on drop if the
-    /// transport closes/errors first).
-    pub fn wait_for_response_flush(&self) -> oneshot::Receiver<()> {
-        let (tx, rx) = oneshot::channel();
-        let mut inner = lock(&self.state.inner);
-        let baseline = inner.bytes_written;
-        inner.waiters.push((baseline, tx));
-        self.state
-            .waiter_count
-            .store(inner.waiters.len(), Ordering::Release);
-        rx
-    }
-
-    fn record_bytes_written(&self, n: usize) {
-        if n == 0 || self.state.waiter_count.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        let mut inner = lock(&self.state.inner);
-        inner.bytes_written = inner.bytes_written.saturating_add(n as u64);
-    }
-
-    fn notify_flushed(&self) {
-        if self.state.waiter_count.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        let ready = {
-            let mut inner = lock(&self.state.inner);
-            let written = inner.bytes_written;
-            let mut still_pending = Vec::new();
-            let mut ready = Vec::new();
-            for (baseline, tx) in inner.waiters.drain(..) {
-                if written > baseline {
-                    ready.push(tx);
-                } else {
-                    still_pending.push((baseline, tx));
-                }
-            }
-            inner.waiters = still_pending;
-            self.state
-                .waiter_count
-                .store(inner.waiters.len(), Ordering::Release);
-            ready
-        };
-        for tx in ready {
-            let _ = tx.send(());
-        }
-    }
-
-    fn close(&self) {
-        if self.state.waiter_count.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        let mut inner = lock(&self.state.inner);
-        inner.waiters.clear();
-        self.state.waiter_count.store(0, Ordering::Release);
-    }
-}
+pub use crate::routing::{LocalAddr, ResponseFlushHandle};
 
 struct TrackedIo<S> {
     inner: S,
@@ -818,7 +717,7 @@ mod tests {
         let (service, secure_io, key_pair) =
             service(ACCEPTOR_ID, Options::default(), http_transport(ACCEPTOR_ID));
         let secure_store = Arc::new(SecureStore::new(key_pair, secure_io.clone()));
-        let sync = crate::net::routing::sync::test_support::fixture_with_pairing(
+        let sync = crate::routing::sync::test_support::fixture_with_pairing(
             ACCEPTOR_ID,
             secure_store.clone(),
             true,

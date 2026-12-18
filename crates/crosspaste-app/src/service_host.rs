@@ -24,6 +24,7 @@ use base64::engine::general_purpose::STANDARD;
 use tokio::runtime::{Handle, Runtime};
 
 use crate::app_lock::AppLock;
+pub use crate::app_module::LaunchMode;
 use crate::app_module::{AppModule, SyncStartupState};
 use crate::app_startup::sync_launch_at_login_from_config;
 use crate::bootstrap::{self, BootstrapError, SingleInstanceBootstrap};
@@ -54,20 +55,6 @@ fn build_service_runtime() -> io::Result<Runtime> {
         .worker_threads(service_worker_thread_count())
         .enable_all()
         .build()
-}
-
-/// How the service host is launched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LaunchMode {
-    /// Interactive GUI session:
-    /// - Sync listener bind failure degrades to [`SyncStartupState::Unavailable`] while keeping
-    ///   local history and clipboard capture active.
-    /// - Applies the OS launch-at-login preference on startup (no-op in debug builds).
-    Gui,
-    /// Headless daemon (`crosspaste --headless`):
-    /// - Sync listener bind failure is fatal and aborts startup.
-    /// - Never modifies OS launch-at-login settings.
-    Headless,
 }
 
 /// Fatal startup errors returned by [`ServiceHost::start`].

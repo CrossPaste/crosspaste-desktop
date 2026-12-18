@@ -20,7 +20,7 @@ use crosspaste_storage::secure::{
     DEFAULT_MIN_TRANSPORT_VERSION, PeerTransportSecurity, SqlSecureDao,
 };
 
-use crate::pairing::lock;
+use crate::concurrency::lock;
 
 /// Why [`SecureStore::get_message_processor`] has no processor for a peer. Kotlin throws
 /// `ENCRYPT_FAIL` for a missing key; every case here is answered that way.

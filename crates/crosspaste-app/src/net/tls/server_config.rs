@@ -1,4 +1,4 @@
-//! Builds the TLS 1.3 `rustls::ServerConfig` for [`crate::net::server::PasteServer`].
+//! Builds the TLS 1.3 `rustls::ServerConfig` for [`crate::server::PasteServer`].
 
 use std::sync::Arc;
 

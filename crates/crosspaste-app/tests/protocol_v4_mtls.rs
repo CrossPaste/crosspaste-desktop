@@ -41,11 +41,6 @@ use crosspaste_app::net::network_interface::{
 use crosspaste_app::net::paste_client::{
     HEADER_APP_INSTANCE_ID, HEADER_TARGET_APP_INSTANCE_ID, PasteClient,
 };
-use crosspaste_app::net::routing::control_challenge_store::ControlChallengeStore;
-use crosspaste_app::net::routing::paste::PasteRouting;
-use crosspaste_app::net::routing::pull::PullRouting;
-use crosspaste_app::net::routing::sync::SyncRouting;
-use crosspaste_app::net::server::{PasteServer, server_module};
 use crosspaste_app::net::sync_api::{MAX_TRANSPORT_VERSION, VersionRelation};
 use crosspaste_app::net::sync_info_factory::SyncInfoFactory;
 use crosspaste_app::net::telnet_helper::TelnetHelper;
@@ -68,7 +63,12 @@ use crosspaste_app::pairing::{MAX_ACCEPTOR_PROOF_FAILURES, system_clock};
 use crosspaste_app::paste::paste_release_service::PasteReleaseService;
 use crosspaste_app::paste::plugin::process_plugin::process_plugins_with_hooks;
 use crosspaste_app::platform_utils::platform;
+use crosspaste_app::routing::control_challenge_store::ControlChallengeStore;
+use crosspaste_app::routing::paste::PasteRouting;
+use crosspaste_app::routing::pull::PullRouting;
+use crosspaste_app::routing::sync::SyncRouting;
 use crosspaste_app::secure::SecureStore;
+use crosspaste_app::server::{PasteServer, server_module};
 use crosspaste_app::sync::file_push_service::{FilePushService, FileSendOutcome};
 use crosspaste_app::sync::files_index::CHUNK_SIZE;
 use crosspaste_app::sync::paste_pull_service::PastePullService;
@@ -348,6 +348,14 @@ impl FullNode {
         ));
 
         let ws_sessions = Arc::new(WsSessionManager::default());
+        let sync_progress = Arc::new(PasteSyncProgressManager::new());
+        let file_push_service = Arc::new(
+            FilePushService::new(
+                PushClientApi::new(paste_client.clone(), enable_encrypt_sync),
+                paths.clone(),
+            )
+            .with_progress_manager(sync_progress.clone()),
+        );
         let (paste_sync, sync_queue) = PasteSyncService::new(
             id.to_owned(),
             paste_dao.clone(),
@@ -356,7 +364,7 @@ impl FullNode {
             ws_sessions.clone(),
             &config,
         );
-        let paste_sync = Arc::new(paste_sync);
+        let paste_sync = Arc::new(paste_sync.with_file_push(file_push_service.clone()));
 
         let paste_release_service = Arc::new(PasteReleaseService::new(
             paste_dao.clone(),
@@ -373,6 +381,30 @@ impl FullNode {
         let ws_connector =
             WsClientConnector::new(app_info.clone(), secure_store.clone(), ws_sessions.clone())
                 .with_paste_sync(paste_sync.clone());
+
+        let clock = system_clock();
+        let acceptance_window = Arc::new(PairingAcceptanceWindow::new(
+            MAX_ACCEPTOR_PROOF_FAILURES,
+            clock.clone(),
+        ));
+        let pairing_service = Arc::new(PairingProtocolV3Service::new(
+            app_info.clone(),
+            pairing_v3_client_api,
+            Arc::new(Spake2PakeProvider::new()),
+            Arc::new(PairingReceiptCache::with_defaults(clock.clone())),
+            Arc::new(PairingRateLimiter::new(
+                10,
+                DEFAULT_MAX_GLOBAL,
+                DEFAULT_WINDOW_MILLIS,
+                clock.clone(),
+            )),
+            secure_store.clone(),
+            Arc::new(PairingSessionStore::with_defaults(clock.clone())),
+            acceptance_window.clone(),
+            Arc::new(|| true),
+            PairingV3Timings::default(),
+            clock.clone(),
+        ));
 
         // When simulating a legacy Protocol v3 peer (`enable_tls = false`), isolate outbound
         // `SyncResolver` calls from the real `secure_store` so the v4 codebase's own resolver
@@ -418,31 +450,24 @@ impl FullNode {
             sync_runtime_dao.clone(),
             ws_sessions.clone(),
         ));
-        let sync_resolver = Arc::new(SyncResolver::new(
-            network_interface_service.clone(),
-            resolver_secure_store,
-            resolver_sync_client_api,
-            sync_device_manager,
-            sync_info_factory.clone(),
-            sync_runtime_dao.clone(),
-            resolver_telnet_helper,
-            ws_connector.clone(),
-        ));
+        let sync_resolver = Arc::new(
+            SyncResolver::new(
+                network_interface_service.clone(),
+                resolver_secure_store,
+                resolver_sync_client_api,
+                sync_device_manager,
+                sync_info_factory.clone(),
+                sync_runtime_dao.clone(),
+                resolver_telnet_helper,
+                ws_connector.clone(),
+            )
+            .with_pairing_v3(pairing_service.clone()),
+        );
         let sync_manager = Arc::new(SyncManager::new(
             sync_resolver.clone(),
             sync_runtime_dao.clone(),
         ));
         paste_sync.attach_sync_manager(&sync_manager);
-
-        let sync_progress = Arc::new(PasteSyncProgressManager::new());
-        let file_push_service = Arc::new(
-            FilePushService::new(
-                PushClientApi::new(paste_client.clone(), enable_encrypt_sync),
-                paths.clone(),
-            )
-            .with_progress_manager(sync_progress.clone()),
-        );
-        paste_sync.attach_file_push(file_push_service.clone());
 
         let paste_pull_service = Arc::new(
             PastePullService::new(
@@ -451,37 +476,12 @@ impl FullNode {
                 sync_manager.clone(),
                 &config,
             )
-            .with_ws_sessions(ws_sessions.clone()),
+            .with_ws_sessions(ws_sessions.clone())
+            .with_progress_manager(&sync_progress)
+            .with_paste_sync(&paste_sync),
         );
-        paste_pull_service.attach_progress_manager(&sync_progress);
-        paste_pull_service.attach_paste_sync(&paste_sync);
         paste_sync.attach_paste_pull(&paste_pull_service);
         ws_connector.attach_file_pull(&paste_pull_service);
-
-        let clock = system_clock();
-        let acceptance_window = Arc::new(PairingAcceptanceWindow::new(
-            MAX_ACCEPTOR_PROOF_FAILURES,
-            clock.clone(),
-        ));
-        let pairing_service = Arc::new(PairingProtocolV3Service::new(
-            app_info.clone(),
-            pairing_v3_client_api,
-            Arc::new(Spake2PakeProvider::new()),
-            Arc::new(PairingReceiptCache::with_defaults(clock.clone())),
-            Arc::new(PairingRateLimiter::new(
-                10,
-                DEFAULT_MAX_GLOBAL,
-                DEFAULT_WINDOW_MILLIS,
-                clock.clone(),
-            )),
-            secure_store.clone(),
-            Arc::new(PairingSessionStore::with_defaults(clock.clone())),
-            acceptance_window.clone(),
-            Arc::new(|| true),
-            PairingV3Timings::default(),
-            clock.clone(),
-        ));
-        sync_resolver.attach_pairing_v3(&pairing_service);
 
         let qr_token_service = {
             let svc = QrTokenService::new(
@@ -510,9 +510,9 @@ impl FullNode {
                 secure_store.secure_key_pair().clone(),
                 &config,
             )
-            .with_progress_manager(sync_progress),
+            .with_progress_manager(sync_progress)
+            .with_paste_sync(paste_sync.clone()),
         );
-        push_sessions.attach_paste_sync(&paste_sync);
         let paste_routing = Arc::new(
             PasteRouting::new(
                 id.to_owned(),

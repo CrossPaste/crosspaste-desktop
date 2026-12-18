@@ -21,12 +21,12 @@ use serde::Serialize;
 use crate::net::response::{
     AppInstanceId, fail_response, receive_json, success_json, success_response,
 };
-use crate::net::routing::sync::SyncRouting;
-use crate::net::server::ResponseFlushHandle;
 use crate::net::tls::TransportContext;
 use crate::pairing::error_mapping::to_standard_error_code;
 use crate::pairing::protocol_service::PairingProtocolV3Service;
 use crate::pairing::version_coordinator::PairingVersionCoordinator;
+use crate::routing::ResponseFlushHandle;
+use crate::routing::sync::SyncRouting;
 
 const MAX_SYNC_INFO_HEADER_BYTES: usize = 8192;
 

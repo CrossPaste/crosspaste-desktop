@@ -18,7 +18,11 @@ use super::network_interface::{NetworkInterfaceInfo, NetworkInterfaceService};
 use super::sync_info_factory::SyncInfoFactory;
 use crate::config::{AppConfig, ConfigManager};
 use crate::device::{is_same_app_instance_id, is_self_sync_info};
-use crate::sync::sync_manager::SyncManager;
+
+/// Downstream consumer notified whenever mDNS resolves or verifies peer endpoints.
+pub trait DiscoveryTarget: Send + Sync {
+    fn on_discovery_refresh(&self, info: SyncInfo, source_addresses: &[IpAddr]);
+}
 
 const SERVICE_TYPE: &str = "_crosspasteService._tcp.local.";
 const SERVICE_LABEL_LEN: u8 = "crosspasteService".len() as u8;
@@ -146,7 +150,11 @@ impl MdnsDiscovery {
     }
 
     /// Called after the paste server publishes its bound port.
-    pub fn start(&self, sync_manager: Arc<SyncManager>) {
+    pub fn start<T: DiscoveryTarget + 'static>(&self, target: Arc<T>) {
+        self.start_dyn(target);
+    }
+
+    fn start_dyn(&self, sync_manager: Arc<dyn DiscoveryTarget>) {
         let mut guard = self.task.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_some() {
             return;
@@ -208,7 +216,7 @@ async fn run(
     refresh_notify: Arc<Notify>,
     rebuild_notify: Arc<Notify>,
     mut target_refresh_rx: mpsc::Receiver<String>,
-    sync_manager: Arc<SyncManager>,
+    sync_manager: Arc<dyn DiscoveryTarget>,
     mut stopped: oneshot::Receiver<()>,
 ) {
     let mut scans = tokio::time::interval(INTERFACE_SCAN_INTERVAL);
@@ -343,7 +351,7 @@ async fn run(
                                 let _ = current.daemon.0.verify(fullname, ACTIVE_SCAN_TIMEOUT);
                             }
                             if let Some((merged, addrs)) = presence.refresh_payload(&target_peer) {
-                                sync_manager.refresh_from_discovery(merged, &addrs);
+                                sync_manager.on_discovery_refresh(merged, &addrs);
                             }
                         }
                     } else if last_target_scan.is_none_or(|last| {
@@ -389,7 +397,7 @@ async fn run(
             event = next_event(active.as_ref()) => {
                 match event {
                     Some(ServiceEvent::ServiceResolved(service)) => {
-                        presence.advertised(&sync_manager, &service.fullname, service.port,
+                        presence.advertised(sync_manager.as_ref(), &service.fullname, service.port,
                             &service.txt_properties, service.addresses.iter().map(|ip| ip.to_ip_addr()));
                     }
                     Some(event) => presence.handle(event),
@@ -622,7 +630,7 @@ struct Presence {
 impl Presence {
     fn advertised(
         &mut self,
-        manager: &SyncManager,
+        manager: &dyn DiscoveryTarget,
         name: &str,
         port: u16,
         properties: &TxtProperties,
@@ -634,7 +642,7 @@ impl Presence {
             && let Some((merged, source_addresses)) =
                 self.refresh_payload(&info.app_info.app_instance_id)
         {
-            manager.refresh_from_discovery(merged, &source_addresses);
+            manager.on_discovery_refresh(merged, &source_addresses);
         }
     }
 
@@ -951,7 +959,7 @@ mod tests {
             nearby,
         )
         .advertised(
-            &manager,
+            manager.as_ref(),
             service.get_fullname(),
             service.get_port(),
             service.get_properties(),

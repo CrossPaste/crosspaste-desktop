@@ -1,7 +1,7 @@
 //! Pulls one recent window for a connected peer and commits its receipts to local history.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::paste::PasteData;
@@ -11,13 +11,13 @@ use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::concurrency::lock;
 use crate::config::AppConfig;
 use crate::net::HostAndPort;
 use crate::net::client_api::pull::PullClientApi;
 use crate::net::sync_api::VersionRelation;
-use crate::net::ws::WsSessionManager;
-use crate::pairing::lock;
-use crate::paste::macos_pasteboard_service::MacosPasteboardService;
+use crate::net::ws::{WsLiveFilePasteHandler, WsReceiveFuture, WsSessionManager};
+use crate::ports::{OpenGraphSink, RemotePasteSink};
 use crate::striped_mutex::StripedMutex;
 use crate::sync::file_pull_service::{FilePullService, FileSource, whole_files};
 use crate::sync::file_receive_destination::FileReceiveDestination;
@@ -36,9 +36,9 @@ pub struct PastePullService {
     file_pull: Arc<FilePullService>,
     icon_pull: Arc<SourceIconPull>,
     sync_manager: Arc<SyncManager>,
-    pasteboard: Option<Arc<MacosPasteboardService>>,
+    pasteboard: Option<Arc<dyn RemotePasteSink>>,
     enable_auto_pull_write_clipboard: bool,
-    config_manager: std::sync::OnceLock<Arc<crate::config::ConfigManager>>,
+    config_manager: Option<Arc<crate::config::ConfigManager>>,
     max_non_file_paste_bytes: i64,
     pull_mutex: StripedMutex,
     live_slots: Arc<Semaphore>,
@@ -48,8 +48,8 @@ pub struct PastePullService {
     live_downloads: Mutex<Option<JoinSet<()>>>,
     /// Retry the ID route when a legacy peer changes version or endpoint.
     legacy_peers: Mutex<HashMap<String, (String, HostAndPort)>>,
-    open_graph: OnceLock<Weak<crate::rendering::OpenGraphScheduler>>,
-    paste_sync: OnceLock<Weak<PasteSyncService>>,
+    open_graph: Option<Arc<dyn OpenGraphSink>>,
+    paste_sync: Option<Weak<PasteSyncService>>,
 }
 
 impl PastePullService {
@@ -71,15 +71,15 @@ impl PastePullService {
             sync_manager,
             pasteboard: None,
             enable_auto_pull_write_clipboard: config.enable_auto_pull_write_clipboard,
-            config_manager: std::sync::OnceLock::new(),
+            config_manager: None,
             max_non_file_paste_bytes: non_file_limit_bytes(config.max_non_file_paste_size),
             pull_mutex: StripedMutex::default(),
             live_slots: Arc::new(Semaphore::new(MAX_LIVE_DOWNLOADS)),
             ws_sessions: None,
             live_downloads: Mutex::new(Some(JoinSet::new())),
             legacy_peers: Mutex::default(),
-            open_graph: OnceLock::new(),
-            paste_sync: OnceLock::new(),
+            open_graph: None,
+            paste_sync: None,
         }
     }
 
@@ -88,34 +88,38 @@ impl PastePullService {
         self
     }
 
-    pub fn with_pasteboard(mut self, pasteboard: Arc<MacosPasteboardService>) -> Self {
+    pub fn with_pasteboard<S: RemotePasteSink + 'static>(mut self, pasteboard: Arc<S>) -> Self {
         self.pasteboard = Some(pasteboard);
         self
     }
 
-    pub fn attach_config_manager(&self, manager: &Arc<crate::config::ConfigManager>) {
-        let _ = self.config_manager.set(manager.clone());
-        self.file_pull.attach_config_manager(manager);
+    pub fn with_config_manager(mut self, manager: Arc<crate::config::ConfigManager>) -> Self {
+        self.file_pull.attach_config_manager(&manager);
+        self.config_manager = Some(manager);
+        self
     }
 
-    pub fn attach_open_graph(&self, open_graph: &Arc<crate::rendering::OpenGraphScheduler>) {
-        let _ = self.open_graph.set(Arc::downgrade(open_graph));
+    pub fn with_open_graph<S: OpenGraphSink + 'static>(mut self, open_graph: Arc<S>) -> Self {
+        self.open_graph = Some(open_graph);
+        self
     }
 
-    pub fn attach_paste_sync(&self, paste_sync: &Arc<PasteSyncService>) {
-        let _ = self.paste_sync.set(Arc::downgrade(paste_sync));
+    pub fn with_paste_sync(mut self, paste_sync: &Arc<PasteSyncService>) -> Self {
+        self.paste_sync = Some(Arc::downgrade(paste_sync));
+        self
     }
 
-    pub fn attach_progress_manager(
-        &self,
+    pub fn with_progress_manager(
+        self,
         manager: &Arc<crate::sync::progress::PasteSyncProgressManager>,
-    ) {
+    ) -> Self {
         self.file_pull.attach_progress_manager(manager);
+        self
     }
 
     fn live_max_non_file_paste_bytes(&self) -> i64 {
         self.config_manager
-            .get()
+            .as_ref()
             .map_or(self.max_non_file_paste_bytes, |m| {
                 non_file_limit_bytes(m.current().max_non_file_paste_size)
             })
@@ -123,7 +127,7 @@ impl PastePullService {
 
     fn live_auto_pull_write_clipboard(&self) -> bool {
         self.config_manager
-            .get()
+            .as_ref()
             .map_or(self.enable_auto_pull_write_clipboard, |m| {
                 m.current().enable_auto_pull_write_clipboard
             })
@@ -216,7 +220,7 @@ impl PastePullService {
         let service = self.file_pull.clone();
         let icons = self.icon_pull.clone();
         let pasteboard = self.pasteboard.clone();
-        let paste_sync = self.paste_sync.get().cloned();
+        let paste_sync = self.paste_sync.clone();
         tasks.spawn(async move {
             let _slot = slot;
             match service.download_claimed(&source, claimed).await {
@@ -387,9 +391,9 @@ impl PastePullService {
                 return;
             }
         };
-        if let Some(open_graph) = self.open_graph.get().and_then(std::sync::Weak::upgrade) {
+        if let Some(open_graph) = &self.open_graph {
             for paste_id in received.url_paste_ids {
-                open_graph.enqueue(paste_id);
+                open_graph.enqueue_open_graph(paste_id);
             }
         }
         for icon_source in received.icon_sources {
@@ -518,6 +522,21 @@ fn receive_batch(
     })
 }
 
+impl WsLiveFilePasteHandler for PastePullService {
+    fn receive_live_file_paste<'a>(
+        &'a self,
+        peer: String,
+        mut paste: PasteData,
+        relay_seen: Vec<String>,
+    ) -> WsReceiveFuture<'a> {
+        Box::pin(async move {
+            crate::sync::paste_receive::bind_peer(&mut paste, &peer);
+            self.receive_live_file_with_seen(paste, relay_seen.into_iter().collect())
+                .await
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -544,7 +563,7 @@ mod tests {
     use crate::net::paste_client::PasteClient;
     use crate::net::plugin::server_encryption::receive_body;
     use crate::net::response::{fail_response, success_json};
-    use crate::net::routing::pull::{PullRouting, pull_routing};
+    use crate::routing::pull::{PullRouting, pull_routing};
     use crate::sync::files_index::CHUNK_SIZE;
     use crate::sync::paste_pull_trigger::PastePullTrigger;
     use crate::sync::push_session_manager::PushSessionManager;

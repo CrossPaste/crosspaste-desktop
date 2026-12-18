@@ -13,9 +13,7 @@ pub enum PasteDisposition {
     NeedsDownload,
 }
 
-pub fn non_file_limit_bytes(mebibytes: i64) -> i64 {
-    mebibytes.max(0).saturating_mul(1024 * 1024)
-}
+pub use crate::protocol::non_file_limit_bytes;
 
 pub fn classify(paste: &PasteData, max_non_file_bytes: i64) -> PasteDisposition {
     let mut files = paste

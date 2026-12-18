@@ -39,9 +39,6 @@ use crate::net::client_api::sync::SyncClientApi;
 use crate::net::paste_client::{
     DEFAULT_TIMEOUT, HEADER_APP_INSTANCE_ID, HEADER_SECURE, PasteClient, Target,
 };
-use crate::net::routing::paste::PasteRouting;
-use crate::net::routing::pull::PullRouting;
-use crate::net::server::{PasteServer, server_module};
 use crate::net::sync_api::{
     HEADER_MAX_TRANSPORT_VERSION, MAX_TRANSPORT_VERSION, VERSION, VersionRelation,
 };
@@ -51,7 +48,10 @@ use crate::net::tls::{
 };
 use crate::net::ws::{WsClientConnector, WsSessionManager};
 use crate::pairing::test_support::{Options, service};
+use crate::routing::paste::PasteRouting;
+use crate::routing::pull::PullRouting;
 use crate::secure::SecureStore;
+use crate::server::{PasteServer, server_module};
 use crate::sync::paste_sync_service::PasteSyncService;
 use crate::sync::push_session_manager::PushSessionManager;
 use crate::sync::test_support::{Device, LOOPBACK, serve, wait_until};
@@ -99,7 +99,7 @@ impl FullPeerServer {
             paste_client.clone(),
         ));
         let (pairing_service, _, _) = service(id, Options::default(), transport);
-        let mut sync = crate::net::routing::sync::test_support::fixture_with_pairing(
+        let mut sync = crate::routing::sync::test_support::fixture_with_pairing(
             id,
             secure_store.clone(),
             true,
@@ -109,7 +109,7 @@ impl FullPeerServer {
         if !enable_tls {
             let mut app_info = sync.routing.app_info.clone();
             app_info.max_transport_version = None;
-            sync.routing = Arc::new(crate::net::routing::sync::SyncRouting {
+            sync.routing = Arc::new(crate::routing::sync::SyncRouting {
                 app_info,
                 network_interface_service: sync.routing.network_interface_service.clone(),
                 secure_store: sync.routing.secure_store.clone(),

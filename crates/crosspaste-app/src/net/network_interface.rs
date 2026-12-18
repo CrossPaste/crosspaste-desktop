@@ -17,8 +17,8 @@ use crosspaste_core::dto::sync::HostInfo;
 use if_addrs::IfAddr;
 use tokio::sync::watch;
 
+use crate::concurrency::lock;
 use crate::config::{ConfigManager, ConfigValue};
-use crate::pairing::lock;
 
 /// Coarse physical/transport classification of a network interface, derived from OS adapter
 /// metadata (such as Win32 `GetAdaptersAddresses` `IfType`) or interface-name heuristics.

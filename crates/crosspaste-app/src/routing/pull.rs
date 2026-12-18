@@ -1267,7 +1267,7 @@ mod tests {
         use crate::net::HostAndPort;
         use crate::net::client_api::pull::PullClientApi;
         use crate::net::paste_client::PasteClient;
-        use crate::net::server::PasteServer;
+        use crate::server::PasteServer;
         use crosspaste_core::paste::create;
         use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -21,7 +21,7 @@ use rustls::{
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 
-use crate::pairing::lock;
+use crate::concurrency::lock;
 
 /// Error attached to `CertificateError::Other` when the server's SPKI SHA-256 does not match the
 /// pinned fingerprint for the target peer.

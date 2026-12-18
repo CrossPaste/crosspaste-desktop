@@ -26,14 +26,6 @@ tracing = { workspace = true }
 unic-langid = { workspace = true }
 uuid = { workspace = true }
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = [
-    "Win32_Foundation",
-    "Win32_System_Environment",
-    "Win32_System_Registry",
-    "Win32_UI_WindowsAndMessaging",
-] }
-
 [dev-dependencies]
 crosspaste-crypto = { path = "../crosspaste-crypto" }
 fluent-syntax = { workspace = true }

@@ -7,6 +7,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
 use super::*;
+use crate::sync::paste_pull_service::PastePullService;
+use crate::sync::paste_receive::bind_peer;
+use crate::sync::paste_sync_service::PasteSyncService;
 use crate::sync::sync_event::SyncEvent;
 use crate::sync::test_support::{Callback, Device, LOOPBACK, host, serve, wait_until};
 
@@ -669,7 +672,7 @@ async fn a_peer_without_websocket_stays_connected_and_serves_http() {
     use crate::config::PasteSyncConfig;
     use crate::net::client_api::pull::PullClientApi;
     use crate::net::paste_client::PasteClient;
-    use crate::net::routing::pull::{PullRouting, pull_routing};
+    use crate::routing::pull::{PullRouting, pull_routing};
 
     let client = Device::new("client");
     let server = Device::new("server");
@@ -1281,8 +1284,8 @@ async fn acknowledgements_cannot_cross_sessions_and_expire_without_a_reply() {
 async fn relays_only_new_live_pastes_to_unseen_compatible_peers() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use crate::net::routing::paste::{PasteRouting, paste_routing};
     use crate::net::sync_api::{VERSION, VersionRelation};
+    use crate::routing::paste::{PasteRouting, paste_routing};
     use crate::sync::push_session_manager::PushSessionManager;
     use crosspaste_storage::path::UserDataPathProvider;
 

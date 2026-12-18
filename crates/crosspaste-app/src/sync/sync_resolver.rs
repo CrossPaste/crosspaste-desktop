@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crosspaste_core::dto::sync::{HostInfo, SyncInfo};
@@ -50,7 +50,7 @@ struct PendingWsFallback {
 type PendingWsFallbackMap = Arc<Mutex<HashMap<String, PendingWsFallback>>>;
 
 fn cancel_ws_fallback_in(pending: &PendingWsFallbackMap, peer: &str) {
-    let abort = crate::pairing::lock(pending)
+    let abort = crate::concurrency::lock(pending)
         .remove(peer)
         .map(|entry| entry.abort_handle);
     if let Some(abort) = abort {
@@ -60,7 +60,7 @@ fn cancel_ws_fallback_in(pending: &PendingWsFallbackMap, peer: &str) {
 
 fn cancel_all_ws_fallbacks_in(pending: &PendingWsFallbackMap) {
     let aborts: Vec<_> = {
-        let mut map = crate::pairing::lock(pending);
+        let mut map = crate::concurrency::lock(pending);
         map.drain().map(|(_, entry)| entry.abort_handle).collect()
     };
     for abort in aborts {
@@ -76,7 +76,7 @@ struct FallbackEntryGuard {
 
 impl Drop for FallbackEntryGuard {
     fn drop(&mut self) {
-        let mut map = crate::pairing::lock(&self.pending);
+        let mut map = crate::concurrency::lock(&self.pending);
         if map
             .get(&self.peer)
             .is_some_and(|entry| entry.token == self.token)
@@ -138,8 +138,8 @@ pub struct SyncResolver {
     ws_fallback_grace: Duration,
     ws_fallback_seq: AtomicU64,
     pending_ws_fallbacks: PendingWsFallbackMap,
-    mdns: OnceLock<Weak<MdnsDiscovery>>,
-    pairing_v3: OnceLock<Weak<PairingProtocolV3Service>>,
+    mdns: Option<Arc<MdnsDiscovery>>,
+    pairing_v3: Option<Arc<PairingProtocolV3Service>>,
 }
 
 /// Grace window after accepting a Pairing v3 commit during which a premature heartbeat
@@ -151,32 +151,30 @@ const POST_PAIRING_HEARTBEAT_RETRY_DELAY: Duration = Duration::from_millis(250);
 const POST_PAIRING_HEARTBEAT_MAX_RETRIES: usize = 3;
 
 impl SyncResolver {
-    pub fn attach_mdns(&self, mdns: &Arc<MdnsDiscovery>) {
-        let _ = self.mdns.set(Arc::downgrade(mdns));
+    pub fn with_mdns(mut self, mdns: Arc<MdnsDiscovery>) -> Self {
+        self.mdns = Some(mdns);
+        self
     }
 
-    pub fn attach_pairing_v3(&self, service: &Arc<PairingProtocolV3Service>) {
-        let _ = self.pairing_v3.set(Arc::downgrade(service));
+    pub fn with_pairing_v3(mut self, service: Arc<PairingProtocolV3Service>) -> Self {
+        self.pairing_v3 = Some(service);
+        self
     }
 
     fn is_within_pairing_commit_grace(&self, app_instance_id: &str) -> bool {
-        self.pairing_v3
-            .get()
-            .and_then(Weak::upgrade)
-            .is_some_and(|svc| {
-                svc.is_within_commit_grace(app_instance_id, POST_PAIRING_COMMIT_GRACE_MILLIS)
-            })
+        self.pairing_v3.as_ref().is_some_and(|svc| {
+            svc.is_within_commit_grace(app_instance_id, POST_PAIRING_COMMIT_GRACE_MILLIS)
+        })
     }
 
     fn has_unconfirmed_pairing_commit(&self, app_instance_id: &str) -> bool {
         self.pairing_v3
-            .get()
-            .and_then(Weak::upgrade)
+            .as_ref()
             .is_some_and(|svc| svc.has_unconfirmed_commit(app_instance_id))
     }
 
     fn mark_peer_authenticated(&self, app_instance_id: &str) {
-        if let Some(svc) = self.pairing_v3.get().and_then(Weak::upgrade) {
+        if let Some(svc) = &self.pairing_v3 {
             svc.mark_peer_authenticated(app_instance_id);
         }
     }
@@ -299,7 +297,7 @@ impl SyncResolver {
                     alive = true;
                 }
                 if let Some(exited) = opened_exited.upgrade() {
-                    crate::pairing::lock(&exited).remove(peer);
+                    crate::concurrency::lock(&exited).remove(peer);
                     alive = true;
                 }
                 alive
@@ -324,8 +322,8 @@ impl SyncResolver {
             ws_fallback_grace: WS_FALLBACK_GRACE,
             ws_fallback_seq: AtomicU64::new(1),
             pending_ws_fallbacks,
-            mdns: OnceLock::new(),
-            pairing_v3: OnceLock::new(),
+            mdns: None,
+            pairing_v3: None,
         }
     }
 
@@ -337,7 +335,7 @@ impl SyncResolver {
 
     #[cfg(test)]
     pub(crate) fn pending_ws_fallback_address(&self, peer: &str) -> Option<HostAndPort> {
-        crate::pairing::lock(&self.pending_ws_fallbacks)
+        crate::concurrency::lock(&self.pending_ws_fallbacks)
             .get(peer)
             .map(|entry| entry.address.clone())
     }
@@ -349,11 +347,11 @@ impl SyncResolver {
     /// Marks `app_instance_id` as supporting Protocol v4 transport. Returns `true` if this is the
     /// first time v4 capability was observed for the peer.
     pub fn note_peer_v4_capable(&self, app_instance_id: &str) -> bool {
-        crate::pairing::lock(&self.v4_capable_peers).insert(app_instance_id.to_owned())
+        crate::concurrency::lock(&self.v4_capable_peers).insert(app_instance_id.to_owned())
     }
 
     fn is_peer_v4_capable(&self, app_instance_id: &str) -> bool {
-        crate::pairing::lock(&self.v4_capable_peers).contains(app_instance_id)
+        crate::concurrency::lock(&self.v4_capable_peers).contains(app_instance_id)
     }
 
     fn note_telnet_v4_capability(&self, peer: &str, result: &TelnetResult) {
@@ -424,7 +422,7 @@ impl SyncResolver {
 
     fn is_exited_ws_session(&self, peer: &str) -> bool {
         let current = self.ws_sessions().current_session_id(peer);
-        let mut exited = crate::pairing::lock(&self.exited_ws_sessions);
+        let mut exited = crate::concurrency::lock(&self.exited_ws_sessions);
         match (current, exited.get(peer).copied()) {
             (Some(current_id), Some(exited_id)) if current_id == exited_id => true,
             (_, Some(_)) => {
@@ -469,7 +467,7 @@ impl SyncResolver {
             return;
         }
         // Drop overlapping hints for this peer instead of occupying more probe slots.
-        if !crate::pairing::lock(&self.discovery_in_flight).insert(peer.clone()) {
+        if !crate::concurrency::lock(&self.discovery_in_flight).insert(peer.clone()) {
             return;
         }
         let _probe = DiscoveryProbe {
@@ -626,7 +624,7 @@ impl SyncResolver {
 
     fn take_discovery_attempt(&self, peer: &str, address: &HostAndPort) -> bool {
         let now = tokio::time::Instant::now();
-        let mut attempts = crate::pairing::lock(&self.discovery_attempts);
+        let mut attempts = crate::concurrency::lock(&self.discovery_attempts);
         attempts.retain(|_, until| *until > now);
         let key = (peer.to_owned(), address.clone());
         if attempts.contains_key(&key) || attempts.len() >= MAX_DISCOVERY_ATTEMPTS {
@@ -720,7 +718,7 @@ impl SyncResolver {
                 if let Some(exited_id) = *ws_session_id
                     && current_session == Some(exited_id)
                 {
-                    crate::pairing::lock(&self.exited_ws_sessions)
+                    crate::concurrency::lock(&self.exited_ws_sessions)
                         .insert(info.app_instance_id.clone(), exited_id);
                 }
                 self.forget_advertised(&info.app_instance_id);
@@ -728,8 +726,8 @@ impl SyncResolver {
             }
             SyncEvent::RemoveDevice { .. } => {
                 self.cancel_ws_fallback(&info.app_instance_id);
-                crate::pairing::lock(&self.exited_ws_sessions).remove(&info.app_instance_id);
-                crate::pairing::lock(&self.v4_capable_peers).remove(&info.app_instance_id);
+                crate::concurrency::lock(&self.exited_ws_sessions).remove(&info.app_instance_id);
+                crate::concurrency::lock(&self.v4_capable_peers).remove(&info.app_instance_id);
                 self.forget_advertised(&info.app_instance_id);
                 self.sync_device_manager.remove_device(&info).await?;
             }
@@ -1216,7 +1214,7 @@ impl SyncResolver {
             return;
         }
         let previous_abort = {
-            let mut map = crate::pairing::lock(&self.pending_ws_fallbacks);
+            let mut map = crate::concurrency::lock(&self.pending_ws_fallbacks);
             if let Some(existing) = map.get(peer)
                 && existing.address == address
                 && !existing.abort_handle.is_finished()
@@ -1238,7 +1236,7 @@ impl SyncResolver {
                 };
                 tokio::time::sleep(grace).await;
                 let is_still_latest = || {
-                    crate::pairing::lock(&pending)
+                    crate::concurrency::lock(&pending)
                         .get(&peer_owned)
                         .is_some_and(|entry| entry.token == token)
                 };
@@ -1627,7 +1625,7 @@ impl SyncResolver {
     }
 
     fn refresh_sync_info(&self, app_instance_id: &str, host_info_list: &[HostInfo]) {
-        if let Some(mdns) = self.mdns.get().and_then(Weak::upgrade) {
+        if let Some(mdns) = &self.mdns {
             mdns.refresh_target(app_instance_id, host_info_list);
         }
     }
@@ -1757,7 +1755,7 @@ struct DiscoveryProbe<'a> {
 
 impl Drop for DiscoveryProbe<'_> {
     fn drop(&mut self) {
-        crate::pairing::lock(self.in_flight).remove(self.peer);
+        crate::concurrency::lock(self.in_flight).remove(self.peer);
     }
 }
 
@@ -2930,8 +2928,7 @@ mod tests {
         )
         .await;
 
-        let resolver = desktop.resolver();
-        resolver.attach_pairing_v3(&pairing_v3);
+        let resolver = desktop.resolver().with_pairing_v3(pairing_v3.clone());
         desktop.know(
             &phone,
             peer.port,

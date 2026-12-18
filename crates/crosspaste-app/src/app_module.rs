@@ -13,7 +13,7 @@ use crosspaste_crypto::pairing::{PROTOCOL_VERSION, Spake2PakeProvider};
 
 use crate::app_info_factory::{PAIRING_VERSION, create_app_info};
 use crate::bootstrap::Bootstrap;
-use crate::clean::CleanScheduler;
+use crate::clean::{CleanScheduler, DelayedDeleteCoordinator};
 use crate::cli::{
     CliEndpointFile, CliPairingService, CliRouterState, CliServer, dev_cli_endpoint_pointer_path,
 };
@@ -30,11 +30,6 @@ use crate::net::mdns::MdnsDiscovery;
 use crate::net::network_interface::{DiscoverySelection, NetworkInterfaceService};
 use crate::net::paste_client::PasteClient;
 use crate::net::resources_client::DesktopResourcesClient;
-use crate::net::routing::control_challenge_store::ControlChallengeStore;
-use crate::net::routing::paste::PasteRouting;
-use crate::net::routing::pull::PullRouting;
-use crate::net::routing::sync::SyncRouting;
-use crate::net::server::{PasteServer, server_module};
 use crate::net::sync_info_advertiser::SyncInfoAdvertiser;
 use crate::net::sync_info_factory::SyncInfoFactory;
 use crate::net::telnet_helper::TelnetHelper;
@@ -63,8 +58,12 @@ use crate::pid_file::DesktopPidFileService;
 use crate::platform_utils::platform;
 use crate::plugin::{BundledPluginInstaller, PluginEnvironment, PluginRepository};
 use crate::rendering::{OpenGraphScheduler, OpenGraphService};
+use crate::routing::control_challenge_store::ControlChallengeStore;
+use crate::routing::paste::PasteRouting;
+use crate::routing::pull::PullRouting;
+use crate::routing::sync::SyncRouting;
 use crate::secure::SecureStore;
-use crate::service_host::LaunchMode;
+use crate::server::{PasteServer, server_module};
 use crate::sync::file_push_service::{FilePushService, FileSendOutcome};
 use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::paste_pull_trigger::PastePullTrigger;
@@ -102,6 +101,20 @@ use crosspaste_storage::secure::SqlSecureDao;
 use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, sync_state};
 use crosspaste_storage::task::SqlTaskDao;
 use crosspaste_storage::{DB_NAME, Database};
+
+/// How the service host is launched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchMode {
+    /// Interactive GUI session:
+    /// - Sync listener bind failure degrades to [`SyncStartupState::Unavailable`] while keeping
+    ///   local history and clipboard capture active.
+    /// - Applies the OS launch-at-login preference on startup (no-op in debug builds).
+    Gui,
+    /// Headless daemon (`crosspaste --headless`):
+    /// - Sync listener bind failure is fatal and aborts startup.
+    /// - Never modifies OS launch-at-login settings.
+    Headless,
+}
 
 /// Outcome of starting the sync listener and sync background services.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +187,7 @@ pub struct AppModule {
     /// `None` on platforms without a clipboard reader yet.
     pasteboard_service: Option<Arc<MacosPasteboardService>>,
     clean_scheduler: CleanScheduler,
+    delayed_delete: Arc<DelayedDeleteCoordinator>,
     pid_file: DesktopPidFileService,
 }
 
@@ -228,16 +242,6 @@ impl AppModule {
         // Paste component module: local clipboard capture
         let config = &bootstrap.config;
         let (oversized_paste_discarded_tx, _) = tokio::sync::watch::channel(0u64);
-        let paste_release_service = Arc::new(PasteReleaseService::new(
-            paste_dao.clone(),
-            user_data_path_provider.clone(),
-            process_plugins_with_hooks(
-                non_file_limit_bytes(config.max_non_file_paste_size),
-                Some(config_manager.clone()),
-                user_data_path_provider.clone(),
-                Some(oversized_paste_discarded_tx.clone()),
-            ),
-        ));
         let image_writer = system_image_writer();
         let open_graph_service = Arc::new(OpenGraphService::new(
             config_manager.clone(),
@@ -247,7 +251,19 @@ impl AppModule {
             Arc::new(DesktopResourcesClient::new(config_manager.clone())),
         ));
         let open_graph_scheduler = Arc::new(OpenGraphScheduler::new(open_graph_service));
-        paste_release_service.attach_open_graph(&open_graph_scheduler);
+        let paste_release_service = Arc::new(
+            PasteReleaseService::new(
+                paste_dao.clone(),
+                user_data_path_provider.clone(),
+                process_plugins_with_hooks(
+                    non_file_limit_bytes(config.max_non_file_paste_size),
+                    Some(config_manager.clone()),
+                    user_data_path_provider.clone(),
+                    Some(oversized_paste_discarded_tx.clone()),
+                ),
+            )
+            .with_open_graph(open_graph_scheduler.clone()),
+        );
         let plugins = type_plugins_with_config(
             FilePluginDependencies {
                 app_instance_id: app_info.app_instance_id.clone(),
@@ -285,7 +301,8 @@ impl AppModule {
                 .with_local_icon_cache(
                     app_info.app_instance_id.clone(),
                     user_data_path_provider.clone(),
-                ),
+                )
+                .with_config_manager(config_manager.clone()),
             )
         });
 
@@ -351,6 +368,11 @@ impl AppModule {
             sync_info_factory.clone(),
         ));
         let ws_sessions = Arc::new(WsSessionManager::default());
+        let sync_progress = Arc::new(PasteSyncProgressManager::new());
+        let file_push_service = Arc::new(
+            FilePushService::new(push_client_api, user_data_path_provider.clone())
+                .with_progress_manager(sync_progress.clone()),
+        );
         let (mut paste_sync, sync_queue) = PasteSyncService::new(
             app_info.app_instance_id.clone(),
             paste_dao.clone(),
@@ -359,76 +381,18 @@ impl AppModule {
             ws_sessions.clone(),
             &bootstrap.config,
         );
+        paste_sync = paste_sync
+            .with_config_manager(config_manager.clone())
+            .with_open_graph(open_graph_scheduler.clone())
+            .with_file_push(file_push_service.clone());
         if let Some(pasteboard) = &pasteboard_service {
             paste_sync = paste_sync.with_pasteboard(pasteboard.clone());
         }
         let paste_sync = Arc::new(paste_sync);
-        paste_sync.attach_config_manager(&config_manager);
-        paste_sync.attach_open_graph(&open_graph_scheduler);
         paste_release_service.attach_paste_sync(&paste_sync);
         let ws_connector =
             WsClientConnector::new(app_info.clone(), secure_store.clone(), ws_sessions.clone())
                 .with_paste_sync(paste_sync.clone());
-
-        // Sync module
-        let sync_device_manager = Arc::new(SyncDeviceManager::new(
-            paste_dao.clone(),
-            secure_store.clone(),
-            sync_client_api.clone(),
-            sync_runtime_info_dao.clone(),
-            ws_sessions.clone(),
-        ));
-        let sync_resolver = Arc::new(SyncResolver::new(
-            network_interface_service.clone(),
-            secure_store.clone(),
-            sync_client_api.clone(),
-            sync_device_manager,
-            sync_info_factory.clone(),
-            sync_runtime_info_dao.clone(),
-            telnet_helper,
-            ws_connector.clone(),
-        ));
-        if let Some(discovery) = &discovery {
-            sync_resolver.attach_mdns(discovery);
-        }
-        let sync_manager = Arc::new(SyncManager::new(
-            sync_resolver.clone(),
-            sync_runtime_info_dao.clone(),
-        ));
-        paste_sync.attach_sync_manager(&sync_manager);
-        if let Some(pasteboard) = &pasteboard_service {
-            pasteboard.attach_sync_manager(&sync_manager);
-            pasteboard.attach_config_manager(&config_manager);
-        }
-        let sync_progress = Arc::new(PasteSyncProgressManager::new());
-        let file_push_service = Arc::new(
-            FilePushService::new(push_client_api, user_data_path_provider.clone())
-                .with_progress_manager(sync_progress.clone()),
-        );
-        paste_sync.attach_file_push(file_push_service.clone());
-        let mut paste_pull_service = PastePullService::new(
-            paste_dao.clone(),
-            pull_client_api,
-            sync_manager.clone(),
-            &bootstrap.config,
-        )
-        .with_ws_sessions(ws_sessions.clone());
-        if let Some(pasteboard) = &pasteboard_service {
-            paste_pull_service = paste_pull_service.with_pasteboard(pasteboard.clone());
-        }
-        let paste_pull_service = Arc::new(paste_pull_service);
-        paste_pull_service.attach_config_manager(&config_manager);
-        paste_pull_service.attach_open_graph(&open_graph_scheduler);
-        paste_pull_service.attach_progress_manager(&sync_progress);
-        paste_pull_service.attach_paste_sync(&paste_sync);
-        paste_sync.attach_paste_pull(&paste_pull_service);
-        ws_connector.attach_file_pull(&paste_pull_service);
-        let paste_pull_trigger = PastePullTrigger::new(
-            sync_manager.clone(),
-            paste_pull_service.clone(),
-            bootstrap.config.enable_auto_paste_pull,
-        )
-        .with_config_manager(config_manager.clone());
 
         // Network module: pairing v3. Kotlin `PairingCapabilityFlag`: one immutable
         // snapshot for the process, derived from the advertised pairing version.
@@ -446,7 +410,62 @@ impl AppModule {
             PairingV3Timings::default(),
             clock.clone(),
         ));
-        sync_resolver.attach_pairing_v3(&pairing_protocol_v3_service);
+
+        // Sync module
+        let sync_device_manager = Arc::new(SyncDeviceManager::new(
+            paste_dao.clone(),
+            secure_store.clone(),
+            sync_client_api.clone(),
+            sync_runtime_info_dao.clone(),
+            ws_sessions.clone(),
+        ));
+        let mut sync_resolver = SyncResolver::new(
+            network_interface_service.clone(),
+            secure_store.clone(),
+            sync_client_api.clone(),
+            sync_device_manager,
+            sync_info_factory.clone(),
+            sync_runtime_info_dao.clone(),
+            telnet_helper,
+            ws_connector.clone(),
+        )
+        .with_pairing_v3(pairing_protocol_v3_service.clone());
+        if let Some(discovery) = &discovery {
+            sync_resolver = sync_resolver.with_mdns(discovery.clone());
+        }
+        let sync_resolver = Arc::new(sync_resolver);
+        let sync_manager = Arc::new(SyncManager::new(
+            sync_resolver.clone(),
+            sync_runtime_info_dao.clone(),
+        ));
+        paste_sync.attach_sync_manager(&sync_manager);
+        if let Some(pasteboard) = &pasteboard_service {
+            pasteboard.attach_sync_manager(&sync_manager);
+        }
+        let mut paste_pull_service = PastePullService::new(
+            paste_dao.clone(),
+            pull_client_api,
+            sync_manager.clone(),
+            &bootstrap.config,
+        )
+        .with_ws_sessions(ws_sessions.clone())
+        .with_config_manager(config_manager.clone())
+        .with_open_graph(open_graph_scheduler.clone())
+        .with_progress_manager(&sync_progress)
+        .with_paste_sync(&paste_sync);
+        if let Some(pasteboard) = &pasteboard_service {
+            paste_pull_service = paste_pull_service.with_pasteboard(pasteboard.clone());
+        }
+        let paste_pull_service = Arc::new(paste_pull_service);
+        paste_sync.attach_paste_pull(&paste_pull_service);
+        ws_connector.attach_file_pull(&paste_pull_service);
+        let paste_pull_trigger = PastePullTrigger::new(
+            sync_manager.clone(),
+            paste_pull_service.clone(),
+            bootstrap.config.enable_auto_paste_pull,
+        )
+        .with_config_manager(config_manager.clone());
+
         let qr_token_service = Arc::new(
             QrTokenService::new(
                 network_interface_service.clone(),
@@ -475,12 +494,12 @@ impl AppModule {
             &bootstrap.config,
         )
         .with_config_manager(config_manager.clone())
-        .with_progress_manager(sync_progress.clone());
+        .with_progress_manager(sync_progress.clone())
+        .with_paste_sync(paste_sync.clone());
         if let Some(pasteboard) = &pasteboard_service {
             push_sessions = push_sessions.with_pasteboard(pasteboard.clone());
         }
         let push_sessions = Arc::new(push_sessions);
-        push_sessions.attach_paste_sync(&paste_sync);
         let paste_routing = Arc::new(
             PasteRouting::new(
                 app_info.app_instance_id.clone(),
@@ -534,6 +553,10 @@ impl AppModule {
         };
 
         let task_dao = Arc::new(SqlTaskDao::new(database.clone()));
+        let delayed_delete = Arc::new(DelayedDeleteCoordinator::new(
+            paste_dao.clone(),
+            task_dao.clone(),
+        ));
         let clean_scheduler =
             CleanScheduler::new(paste_dao.clone(), task_dao, config_manager.clone());
         let mcp_image_writer = system_image_writer();
@@ -622,6 +645,7 @@ impl AppModule {
             open_graph_scheduler,
             pasteboard_service,
             clean_scheduler,
+            delayed_delete,
             pid_file: DesktopPidFileService::new(&bootstrap.user_dir),
         })
     }
@@ -794,6 +818,14 @@ impl AppModule {
 
     pub fn clean_delete_drain_notifier(&self) -> Arc<tokio::sync::Notify> {
         self.clean_scheduler.drain_notifier()
+    }
+
+    pub fn clear_untagged_pastes(&self) -> Result<u64, crosspaste_storage::Error> {
+        self.clean_scheduler.clear_untagged_pastes()
+    }
+
+    pub fn delayed_delete(&self) -> &Arc<DelayedDeleteCoordinator> {
+        &self.delayed_delete
     }
 
     #[cfg(test)]
@@ -1010,6 +1042,8 @@ impl AppModule {
         }
         self.open_graph_scheduler.start();
         self.clean_scheduler.start();
+        self.delayed_delete
+            .resume_pending(&tokio::runtime::Handle::current());
         let bundled_installer = self.bundled_plugin_installer.clone();
         let plugin_repository = self.plugin_repository.clone();
         self.plugin_init_task = Some(tokio::spawn(async move {
@@ -1036,6 +1070,7 @@ impl AppModule {
             let _ = task.await;
         }
         self.open_graph_scheduler.stop().await;
+        self.delayed_delete.abort_all();
         self.clean_scheduler.stop().await;
         self.qr_token_service.stop();
         self.pid_file.stop();
@@ -1408,7 +1443,7 @@ BEGIN SELECT RAISE(ABORT, 'injected startup cleanup failure'); END;",
         let server = receiver
             .serve_routes(
                 manager.clone(),
-                crate::net::routing::paste::paste_routing(Arc::new(PasteRouting::new(
+                crate::routing::paste::paste_routing(Arc::new(PasteRouting::new(
                     receiver.id().into(),
                     manager.clone(),
                     received.clone(),

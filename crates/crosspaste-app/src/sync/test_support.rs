@@ -20,9 +20,9 @@ use crate::net::network_interface::{
     DiscoverySelection, NetworkInterfaceInfo, NetworkInterfaceService,
 };
 use crate::net::plugin::server_encryption::server_encryption;
-use crate::net::routing::sync::{SyncRouting, sync_routing};
 use crate::net::sync_api::VersionRelation;
 use crate::net::sync_info_factory::SyncInfoFactory;
+use crate::routing::sync::{SyncRouting, sync_routing};
 use crate::secure::SecureStore;
 use crate::sync::sync_event::ResolveCallback;
 use crate::sync::sync_manager::SyncManager;

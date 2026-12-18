@@ -13,7 +13,7 @@ use crosspaste_core::net::ws::{WS_MAX_FRAME_SIZE, WS_MAX_PAYLOAD_SIZE};
 use crosspaste_core::paste::file_transfer_limits::{MAX_CHUNK_SIZE, MAX_ICON_SIZE};
 use crosspaste_crypto::SecureMessageProcessor;
 
-use crate::sync::files_index::CHUNK_SIZE;
+use crate::protocol::CHUNK_SIZE;
 
 /// One CBC padding block plus the IV.
 const MAX_CIPHER_OVERHEAD: i64 = 16 * 2;

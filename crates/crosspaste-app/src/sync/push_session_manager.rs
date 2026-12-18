@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock, RwLock, TryLockError, Weak};
+use std::sync::{Arc, Mutex, RwLock, TryLockError};
 use std::time::Duration;
 
 use base64::Engine;
@@ -21,8 +21,9 @@ use crosspaste_storage::path::UserDataPathProvider;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
+use crate::concurrency::lock;
 use crate::config::AppConfig;
-use crate::pairing::lock;
+use crate::ports::RemotePasteSink;
 use crate::sync::file_receive_destination::FileReceiveDestination;
 use crate::sync::files_index::{
     CHUNK_SIZE, FilesIndex, discard_file_receive, validate_file_transfer_metadata,
@@ -39,8 +40,8 @@ pub struct PushSessionManager {
     paths: Arc<UserDataPathProvider>,
     identity: Arc<SecureKeyPair>,
     destination: FileReceiveDestination,
-    pasteboard: Option<Arc<crate::paste::macos_pasteboard_service::MacosPasteboardService>>,
-    paste_sync: OnceLock<Weak<PasteSyncService>>,
+    pasteboard: Option<Arc<dyn RemotePasteSink>>,
+    paste_sync: Option<Arc<PasteSyncService>>,
     accepting: RwLock<bool>,
     slots: Arc<Semaphore>,
     sessions: Mutex<HashMap<i64, Arc<PushSession>>>,
@@ -90,7 +91,7 @@ impl PushSessionManager {
             identity,
             destination: FileReceiveDestination::new(config),
             pasteboard: None,
-            paste_sync: OnceLock::new(),
+            paste_sync: None,
             accepting: RwLock::new(true),
             slots: Arc::new(Semaphore::new(MAX_ACTIVE)),
             sessions: Mutex::default(),
@@ -104,16 +105,14 @@ impl PushSessionManager {
         self
     }
 
-    pub fn with_pasteboard(
-        mut self,
-        pasteboard: Arc<crate::paste::macos_pasteboard_service::MacosPasteboardService>,
-    ) -> Self {
+    pub fn with_pasteboard<S: RemotePasteSink + 'static>(mut self, pasteboard: Arc<S>) -> Self {
         self.pasteboard = Some(pasteboard);
         self
     }
 
-    pub fn attach_paste_sync(&self, sync: &Arc<PasteSyncService>) {
-        let _ = self.paste_sync.set(Arc::downgrade(sync));
+    pub fn with_paste_sync(mut self, sync: Arc<PasteSyncService>) -> Self {
+        self.paste_sync = Some(sync);
+        self
     }
 
     pub fn with_config_manager(
@@ -417,7 +416,7 @@ impl PushSessionManager {
         if let Some(pasteboard) = &self.pasteboard {
             pasteboard.enqueue_remote_paste(session.paste.clone());
         }
-        if let Some(paste_sync) = self.paste_sync.get().and_then(Weak::upgrade) {
+        if let Some(paste_sync) = &self.paste_sync {
             paste_sync.enqueue_relay(
                 session.paste.id,
                 session.paste.app_instance_id.clone(),

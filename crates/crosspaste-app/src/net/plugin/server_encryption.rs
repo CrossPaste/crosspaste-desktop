@@ -258,7 +258,7 @@ mod tests {
     use crate::net::paste_client::{
         DEFAULT_TIMEOUT, HEADER_TARGET_APP_INSTANCE_ID, PasteClient, Target,
     };
-    use crate::net::server::PasteServer;
+    use crate::server::PasteServer;
 
     const SERVER_ID: &str = "server-app";
     const CLIENT_ID: &str = "client-app";

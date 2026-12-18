@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 use tracing::{debug, error, info, warn};
 
-use crate::sync::sync_manager::SyncManager;
+use crate::ports::{RemotePasteSink, SyncPeerCatalog};
 
 use super::capture_policy::{
     APPLE_UNIVERSAL_CLIPBOARD_ID, ClipboardCaptureDecision, ClipboardCapturePolicy,
@@ -94,7 +94,7 @@ pub struct MacosPasteboardService {
     /// Conflated one-slot queue for incoming remote pastes (Kotlin `Channel.CONFLATED`).
     remote_write_slot: Mutex<Option<PasteData>>,
     remote_write_notify: Notify,
-    sync_manager: OnceLock<Weak<SyncManager>>,
+    peer_catalog: OnceLock<Weak<dyn SyncPeerCatalog>>,
     config_manager: OnceLock<Arc<crate::config::ConfigManager>>,
     /// When set, locally captured source applications have their icon cached under
     /// `icons/<local_app_instance_id>/<source>.png` (Kotlin `saveImagePathByApp`).
@@ -190,7 +190,7 @@ impl MacosPasteboardService {
             current_paste: Arc::new(Mutex::new(None)),
             remote_write_slot: Mutex::new(None),
             remote_write_notify: Notify::new(),
-            sync_manager: OnceLock::new(),
+            peer_catalog: OnceLock::new(),
             config_manager: OnceLock::new(),
             local_icon_cache: None,
             icon_save_queue: Arc::new(Mutex::new(IconSaveQueue::default())),
@@ -204,8 +204,14 @@ impl MacosPasteboardService {
         }
     }
 
-    pub fn attach_sync_manager(&self, manager: &Arc<SyncManager>) {
-        let _ = self.sync_manager.set(Arc::downgrade(manager));
+    pub fn attach_sync_manager<C: SyncPeerCatalog + 'static>(&self, manager: &Arc<C>) {
+        let weak: Weak<dyn SyncPeerCatalog> = Arc::downgrade(manager) as Weak<dyn SyncPeerCatalog>;
+        let _ = self.peer_catalog.set(weak);
+    }
+
+    pub fn with_config_manager(self, manager: Arc<crate::config::ConfigManager>) -> Self {
+        let _ = self.config_manager.set(manager);
+        self
     }
 
     pub fn attach_config_manager(&self, manager: &Arc<crate::config::ConfigManager>) {
@@ -685,15 +691,10 @@ impl MacosPasteboardService {
     }
 
     fn non_apple_sync_targets(&self) -> HashSet<String> {
-        let Some(manager) = self.sync_manager.get().and_then(Weak::upgrade) else {
+        let Some(catalog) = self.peer_catalog.get().and_then(Weak::upgrade) else {
             return HashSet::new();
         };
-        manager
-            .get_sync_handlers()
-            .into_iter()
-            .filter(|(_, handler)| !handler.current_sync_runtime_info().platform.is_apple())
-            .map(|(id, _)| id)
-            .collect()
+        catalog.non_apple_peer_ids()
     }
 
     async fn resolve_source(&self, first_change: bool) -> Option<ActiveApp> {
@@ -910,6 +911,12 @@ pub(crate) fn recording_pasteboard_service(
         },
     ));
     (service, writes)
+}
+
+impl RemotePasteSink for MacosPasteboardService {
+    fn enqueue_remote_paste(&self, paste: PasteData) {
+        self.enqueue_remote_paste(paste);
+    }
 }
 
 #[cfg(test)]
@@ -1380,10 +1387,10 @@ mod tests {
         use crate::endpoint_info_factory::EndpointInfoFactory;
         use crate::net::paste_client::PasteClient;
         use crate::net::response::success_response;
-        use crate::net::routing::sync::{SyncRouting, sync_routing};
         use crate::net::sync_info_factory::SyncInfoFactory;
         use crate::net::ws::WsSessionManager;
         use crate::paste::image_handler::tests::Recorder;
+        use crate::routing::sync::{SyncRouting, sync_routing};
         use crate::sync::paste_sync_service::PasteSyncService;
         use crate::sync::test_support::{Device, LOOPBACK, serve, wait_until};
 

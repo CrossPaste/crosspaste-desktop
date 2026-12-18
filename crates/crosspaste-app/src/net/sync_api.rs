@@ -4,8 +4,7 @@
 /// The sync protocol version, answered by `/sync/telnet` and the heartbeats.
 pub const VERSION: i32 = 3;
 
-/// Highest sync transport protocol version supported by this build (Protocol v4 TLS/mTLS).
-pub const MAX_TRANSPORT_VERSION: i32 = 4;
+pub use crate::protocol::MAX_TRANSPORT_VERSION;
 
 /// Response header carried by `/sync/telnet` to advertise [`MAX_TRANSPORT_VERSION`] while
 /// [`VERSION`] remains `3` during the dual-stack transition.

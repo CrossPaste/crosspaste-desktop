@@ -16,7 +16,7 @@ use crate::net::HostAndPort;
 use crate::net::paste_client::{DEFAULT_TIMEOUT, PasteClient, Target};
 use crate::net::plugin::encrypted_http_body::MAX_FILE_PULL_WIRE_BYTES;
 use crate::net::response::has_content_type;
-use crate::sync::files_index::CHUNK_SIZE;
+use crate::protocol::CHUNK_SIZE;
 
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(50);
 
@@ -55,11 +55,11 @@ impl PullClientApi {
         if self.paste_client.peer_uses_tls(peer) {
             return false;
         }
-        self.encrypt_sync() || crate::pairing::lock(&self.encrypted_peers).contains(peer)
+        self.encrypt_sync() || crate::concurrency::lock(&self.encrypted_peers).contains(peer)
     }
 
     fn remember_encrypted_peer(&self, peer: &str) {
-        crate::pairing::lock(&self.encrypted_peers).insert(peer.to_owned());
+        crate::concurrency::lock(&self.encrypted_peers).insert(peer.to_owned());
     }
 
     fn is_decrypt_fail(error: &ClientApiError) -> bool {

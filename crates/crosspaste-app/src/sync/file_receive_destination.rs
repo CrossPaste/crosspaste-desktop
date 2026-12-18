@@ -19,7 +19,7 @@ use crosspaste_storage::paste::files::{
 use crosspaste_storage::path::UserDataPathProvider;
 use serde_json::{Value, json};
 
-use crate::pairing::lock;
+use crate::concurrency::lock;
 use crate::sync::files_index::{FilesIndex, ensure_directory, path_identity};
 use crate::{config::AppConfig, paths::downloads_dir};
 

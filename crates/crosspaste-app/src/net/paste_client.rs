@@ -34,6 +34,7 @@ use reqwest::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{RequestBuilder, StatusCode};
 use serde::Serialize;
 
+use crate::concurrency::lock;
 use crate::net::HostAndPort;
 use crate::net::client_api::{ClientApiError, ClientApiResult, classify};
 use crate::net::plugin::encrypted_http_body::{
@@ -43,7 +44,6 @@ use crate::net::plugin::encrypted_http_body::{
 use crate::net::response::has_content_type;
 use crate::net::sync_api::{ENDPOINT_PROOF_PREFIX, MAX_TRANSPORT_VERSION};
 use crate::net::tls::{build_pinned_client_config, build_unpinned_client_config};
-use crate::pairing::lock;
 use crate::secure::SecureStore;
 
 /// Push responses contain session metadata, an error, or up to 16,384 missing indexes.

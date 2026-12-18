@@ -15,7 +15,7 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use super::{ClientApiError, ClientApiResult, request_json, request_unit};
 use crate::net::HostAndPort;
 use crate::net::paste_client::{DEFAULT_TIMEOUT, PasteClient, Target};
-use crate::sync::paste_sync_service::RELAY_SEEN_HEADER;
+use crate::protocol::RELAY_SEEN_HEADER;
 
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(50);
 const COMPLETE_TIMEOUT: Duration = Duration::from_secs(10);

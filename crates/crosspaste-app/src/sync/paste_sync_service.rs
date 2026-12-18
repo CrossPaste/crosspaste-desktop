@@ -14,13 +14,16 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+use crate::concurrency::lock;
 use crate::config::PasteSyncConfig;
 use crate::net::HostAndPort;
 use crate::net::client_api::{ClientApiError, ClientApiResult, request_unit};
 use crate::net::paste_client::{PasteClient, Target};
 use crate::net::sync_api::VersionRelation;
-use crate::net::ws::{WsSessionManager, is_ws_payload_too_large};
-use crate::pairing::lock;
+use crate::net::ws::{
+    WsLivePasteHandler, WsReceiveFuture, WsSessionManager, is_ws_payload_too_large,
+};
+use crate::ports::{LocalPasteSyncSink, OpenGraphSink, RemotePasteSink};
 use crate::striped_mutex::StripedMutex;
 
 use super::file_push_service::FilePushService;
@@ -28,7 +31,7 @@ use super::paste_pull_service::PastePullService;
 use super::paste_receive::{non_file_limit_bytes, store_live};
 use super::sync_manager::SyncManager;
 
-pub const RELAY_SEEN_HEADER: &str = "x-relay-seen";
+pub use crate::protocol::RELAY_SEEN_HEADER;
 const MAX_RELAY_IDS: usize = 256;
 const MAX_CONCURRENT_SYNCS: usize = 8;
 const MAX_SYNC_ATTEMPTS: usize = 3;
@@ -62,10 +65,10 @@ pub struct PasteSyncService {
     recent: Arc<Mutex<RecentReceipts>>,
     sync_manager: OnceLock<Weak<SyncManager>>,
     paste_pull: OnceLock<Weak<PastePullService>>,
-    file_push: OnceLock<Arc<FilePushService>>,
-    open_graph: OnceLock<Weak<crate::rendering::OpenGraphScheduler>>,
-    config_manager: OnceLock<Arc<crate::config::ConfigManager>>,
-    pasteboard: Option<Arc<crate::paste::macos_pasteboard_service::MacosPasteboardService>>,
+    file_push: Option<Arc<FilePushService>>,
+    open_graph: Option<Arc<dyn OpenGraphSink>>,
+    config_manager: Option<Arc<crate::config::ConfigManager>>,
+    pasteboard: Option<Arc<dyn RemotePasteSink>>,
     auto_sync_enabled: AtomicBool,
 }
 
@@ -152,9 +155,9 @@ impl PasteSyncService {
                 recent: Arc::default(),
                 sync_manager: OnceLock::new(),
                 paste_pull: OnceLock::new(),
-                file_push: OnceLock::new(),
-                open_graph: OnceLock::new(),
-                config_manager: OnceLock::new(),
+                file_push: None,
+                open_graph: None,
+                config_manager: None,
                 pasteboard: None,
                 auto_sync_enabled: AtomicBool::new(true),
             },
@@ -181,11 +184,23 @@ impl PasteSyncService {
             .map(|(address, _)| address.clone())
     }
 
-    pub fn with_pasteboard(
-        mut self,
-        pasteboard: Arc<crate::paste::macos_pasteboard_service::MacosPasteboardService>,
-    ) -> Self {
+    pub fn with_pasteboard<S: RemotePasteSink + 'static>(mut self, pasteboard: Arc<S>) -> Self {
         self.pasteboard = Some(pasteboard);
+        self
+    }
+
+    pub fn with_file_push(mut self, file_push: Arc<FilePushService>) -> Self {
+        self.file_push = Some(file_push);
+        self
+    }
+
+    pub fn with_open_graph<S: OpenGraphSink + 'static>(mut self, open_graph: Arc<S>) -> Self {
+        self.open_graph = Some(open_graph);
+        self
+    }
+
+    pub fn with_config_manager(mut self, manager: Arc<crate::config::ConfigManager>) -> Self {
+        self.config_manager = Some(manager);
         self
     }
 
@@ -197,33 +212,21 @@ impl PasteSyncService {
         let _ = self.paste_pull.set(Arc::downgrade(pull));
     }
 
-    pub fn attach_file_push(&self, file_push: Arc<FilePushService>) {
-        let _ = self.file_push.set(file_push);
-    }
-
-    pub fn attach_open_graph(&self, open_graph: &Arc<crate::rendering::OpenGraphScheduler>) {
-        let _ = self.open_graph.set(Arc::downgrade(open_graph));
-    }
-
-    pub fn attach_config_manager(&self, manager: &Arc<crate::config::ConfigManager>) {
-        let _ = self.config_manager.set(manager.clone());
-    }
-
     fn live_paste_sync_config(&self) -> PasteSyncConfig {
         self.config_manager
-            .get()
+            .as_ref()
             .map_or_else(|| self.config.clone(), |m| m.current().paste_sync)
     }
 
     fn live_encrypt(&self) -> bool {
         self.config_manager
-            .get()
+            .as_ref()
             .map_or(self.encrypt, |m| m.current().enable_encrypt_sync)
     }
 
     fn live_enable_relay(&self) -> bool {
         self.config_manager
-            .get()
+            .as_ref()
             .map_or(self.enable_relay, |m| m.current().enable_clipboard_relay)
     }
 
@@ -308,7 +311,7 @@ impl PasteSyncService {
         let peers = self.peers.clone();
         let max_non_file_bytes = self
             .config_manager
-            .get()
+            .as_ref()
             .map_or(self.max_non_file_bytes, |m| {
                 non_file_limit_bytes(m.current().max_non_file_paste_size)
             });
@@ -318,7 +321,7 @@ impl PasteSyncService {
         let locks = self.receive_locks.clone();
         let pasteboard = self.pasteboard.clone();
         let paste_pull = self.paste_pull.get().cloned();
-        let open_graph = self.open_graph.get().cloned();
+        let open_graph = self.open_graph.clone();
         // A dropped HTTP or WebSocket request can leave a blocking SQLite write
         // running. Keep the lock, receipt bookkeeping and relay handoff together.
         tokio::spawn(async move {
@@ -345,9 +348,8 @@ impl PasteSyncService {
                 lock(&recent).insert(receipt);
             }
             if let Some(local_paste_id) = local_id {
-                if has_url_item && let Some(open_graph) = open_graph.and_then(|weak| weak.upgrade())
-                {
-                    open_graph.enqueue(local_paste_id);
+                if has_url_item && let Some(open_graph) = open_graph {
+                    open_graph.enqueue_open_graph(local_paste_id);
                 }
                 if let Some(icon_source) = icon_source
                     && let Some(pull) = paste_pull.and_then(|weak| weak.upgrade())
@@ -693,7 +695,7 @@ impl PasteSyncService {
             let Some(address) = http_address(peer) else {
                 return Err(fail(Code::CANT_GET_SYNC_ADDRESS));
             };
-            let Some(file_push) = self.file_push.get() else {
+            let Some(file_push) = self.file_push.as_ref() else {
                 return Err(fail(Code::SYNC_PASTE_NOT_FOUND_RESOURCE));
             };
             file_push
@@ -1035,6 +1037,27 @@ fn fail(code: Code) -> ClientApiError {
 
 fn storage_error(error: impl std::fmt::Display) -> ClientApiError {
     ClientApiError::with_code(Code::SYNC_PASTE_ERROR, error.to_string())
+}
+
+impl LocalPasteSyncSink for PasteSyncService {
+    fn enqueue_local_sync(&self, paste_id: i64, target_app_instance_ids: Option<HashSet<String>>) {
+        self.enqueue_local_sync(paste_id, target_app_instance_ids);
+    }
+}
+
+impl WsLivePasteHandler for PasteSyncService {
+    fn receive_live_paste<'a>(
+        &'a self,
+        peer: String,
+        mut paste: PasteData,
+        relay_seen: Vec<String>,
+    ) -> WsReceiveFuture<'a> {
+        Box::pin(async move {
+            crate::sync::paste_receive::bind_peer(&mut paste, &peer);
+            self.receive_live(paste, relay_seen.iter().map(String::as_str))
+                .await
+        })
+    }
 }
 
 #[cfg(test)]
