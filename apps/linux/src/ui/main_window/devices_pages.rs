@@ -658,11 +658,31 @@ fn build_paired_device_row_card(
     primary.set_valign(gtk4::Align::Center);
 
     primary.append(&device_platform_badge(dev.platform_kind, visual.icon_argb));
-    primary.append(&device_name_and_os_column(
+    let info_col = device_name_and_os_column(
         &dev.display_name,
         None,
         &format_platform_os(&dev.platform_display_name, &dev.platform_version),
-    ));
+    );
+    if dev.is_legacy_transport {
+        let hint_text = ctrl.translate("legacy_transport_upgrade_hint");
+        let hint_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        hint_row.add_css_class("cp-device-legacy-hint");
+        hint_row.set_valign(gtk4::Align::Center);
+        hint_row.set_tooltip_text(Some(&hint_text));
+
+        let warn_ic = icon_image(CrossPasteIcon::Warning, 12);
+        hint_row.append(&warn_ic);
+
+        let hint_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(&hint_text)));
+        hint_lbl.set_xalign(0.0);
+        hint_lbl.set_single_line_mode(true);
+        hint_lbl.set_ellipsize(pango::EllipsizeMode::End);
+        hint_lbl.set_hexpand(true);
+        hint_row.append(&hint_lbl);
+
+        info_col.append(&hint_row);
+    }
+    primary.append(&info_col);
 
     // 1. Sync state tag (`SYNCED`, `DISCONNECTED`, etc.) is non-interactive and activates card details.
     primary.append(&build_sync_state_tag(ctrl, visual.tag, connecting));

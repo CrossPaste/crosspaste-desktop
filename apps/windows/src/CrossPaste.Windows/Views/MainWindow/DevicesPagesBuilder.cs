@@ -621,6 +621,37 @@ internal static class DevicesPagesBuilder
             TextTrimming = TextTrimming.CharacterEllipsis,
             MaxLines = 1,
         });
+        if (device.IsLegacyTransport)
+        {
+            var hintText = ctx.LocaleStore.T("legacy_transport_upgrade_hint");
+            var warningBrush = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Warning.Color);
+            var hintRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 4,
+                Margin = new Thickness(0, 2, 0, 0),
+            };
+            hintRow.Children.Add(new CrossPasteIconView
+            {
+                Icon = CrossPasteIcon.Warning,
+                IconSize = 12,
+                Foreground = warningBrush,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            hintRow.Children.Add(new TextBlock
+            {
+                Text = hintText,
+                FontFamily = fontFamily,
+                FontSize = 11,
+                FontWeight = FontWeights.Medium,
+                Foreground = warningBrush,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxLines = 1,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            ToolTipService.SetToolTip(hintRow, hintText);
+            infoStack.Children.Add(hintRow);
+        }
         Grid.SetColumn(infoStack, 1);
         grid.Children.Add(infoStack);
 

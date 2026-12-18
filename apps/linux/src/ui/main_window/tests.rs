@@ -477,6 +477,7 @@ pub(crate) fn assert_xvfb_main_window_in_place_updates() {
             allow_send: true,
             allow_receive: true,
             version_relation: DeviceVersionRelation::EqualTo,
+            is_legacy_transport: false,
         };
         let offline_dev = PairedDeviceViewModel {
             app_instance_id: "peer-offline".to_owned(),
@@ -496,10 +497,33 @@ pub(crate) fn assert_xvfb_main_window_in_place_updates() {
             allow_send: true,
             allow_receive: true,
             version_relation: DeviceVersionRelation::EqualTo,
+            is_legacy_transport: false,
         };
         let mut devices_snap = dummy_devices_snapshot(now + 30_000, now + 60_000);
         devices_snap.online_devices = vec![online_dev.clone()];
         devices_snap.offline_devices = vec![offline_dev];
+
+        // First verify a connected legacy v3 peer renders the inline upgrade hint row,
+        // and that upgrading to Protocol v4 (next snapshot revision) clears it.
+        {
+            let mut legacy_snap = devices_snap.clone();
+            legacy_snap.online_devices[0].is_legacy_transport = true;
+            ctrl.handle_devices_snapshot(legacy_snap);
+            ctrl.navigate_and_clear_stack(MainWindowRoute::Devices, None);
+            while ctx.iteration(false) {}
+            let mut legacy_boxes: Vec<gtk4::Box> = Vec::new();
+            collect_widgets(ctrl.content_container.upcast_ref(), &mut legacy_boxes);
+            assert_eq!(
+                legacy_boxes
+                    .iter()
+                    .filter(|b| b.has_css_class("cp-device-legacy-hint"))
+                    .count(),
+                1,
+                "connected legacy v3 device card must render upgrade hint row"
+            );
+        }
+
+        devices_snap.revision += 1;
         ctrl.handle_devices_snapshot(devices_snap.clone());
         ctrl.navigate_and_clear_stack(MainWindowRoute::Devices, None);
 
@@ -514,6 +538,15 @@ pub(crate) fn assert_xvfb_main_window_in_place_updates() {
             device_cards.len(),
             2,
             "expected 2 individual device cards (local + 1 online)"
+        );
+        // Protocol v4 online peer must not render the legacy transport upgrade hint.
+        assert_eq!(
+            boxes
+                .iter()
+                .filter(|b| b.has_css_class("cp-device-legacy-hint"))
+                .count(),
+            0,
+            "v4 device card must not show legacy transport upgrade hint"
         );
         let mut local_main_btns: Vec<gtk4::Button> = Vec::new();
         collect_widgets(device_cards[0].upcast_ref(), &mut local_main_btns);

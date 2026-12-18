@@ -203,3 +203,4 @@ redo = انجام دوباره
 select_all = انتخاب همه
 starting_crosspaste = در حال راه‌اندازی CrossPaste…
 undo = واگرد
+legacy_transport_upgrade_hint = پروتکل همگام‌سازی قدیمی است، این دستگاه را به‌روزرسانی کنید

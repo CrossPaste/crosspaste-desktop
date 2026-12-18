@@ -137,7 +137,7 @@ impl PullClientApi {
         Ok(response.body)
     }
 
-    pub(crate) async fn pull_icon(
+    pub async fn pull_icon(
         &self,
         source: &str,
         peer: &str,

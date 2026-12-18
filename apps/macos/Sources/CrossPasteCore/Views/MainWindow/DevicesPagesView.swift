@@ -534,6 +534,20 @@ private struct PairedDeviceRowCard: View {
                         .foregroundStyle(theme.onSurfaceVariant)
                         .lineLimit(1)
                         .truncationMode(.tail)
+
+                    if device.isLegacyTransport {
+                        let hintText = localeStore.t("legacy_transport_upgrade_hint")
+                        HStack(spacing: 4) {
+                            CrossPasteIconView(.warning, size: 12)
+                            Text(hintText)
+                                .font(theme.font(size: 11, weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .foregroundStyle(theme.warningColor)
+                        .padding(.top, 2)
+                        .help(hintText)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .layoutPriority(0)

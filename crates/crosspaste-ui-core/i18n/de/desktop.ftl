@@ -203,3 +203,4 @@ redo = Wiederholen
 select_all = Alles auswählen
 starting_crosspaste = CrossPaste wird gestartet…
 undo = Rückgängig
+legacy_transport_upgrade_hint = Älteres Synchronisationsprotokoll, dieses Gerät aktualisieren

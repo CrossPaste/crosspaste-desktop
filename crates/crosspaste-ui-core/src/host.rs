@@ -218,6 +218,7 @@ impl AppHost {
             app.server_port_receiver(),
             app.show_pairing_code_receiver(),
             app.sync_manager().clone(),
+            app.secure_store().clone(),
             app.discovery().cloned(),
             app.config_manager().clone(),
             app.sync_client_api.clone(),
@@ -4566,5 +4567,151 @@ mod tests {
         assert!(!after_shutdown.load(Ordering::SeqCst));
         assert!(!host.release_idle_memory_with_callback(|| {}));
         host.release_idle_memory();
+    }
+
+    #[test]
+    fn legacy_transport_flag_tracks_connect_state_and_live_v4_pin_upgrade() {
+        use crosspaste_core::app_info::AppInfo;
+        use crosspaste_core::dto::sync::{EndpointInfo, HostInfo, SyncInfo};
+        use crosspaste_core::platform::Platform;
+        use crosspaste_crypto::SecureKeyPair;
+        use crosspaste_storage::sync::ConnectInfo;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = start_test_host(dir.path(), 0);
+
+        let wait_for = |predicate: &dyn Fn(&DevicesSnapshot) -> bool| -> DevicesSnapshot {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let snap = host.current_devices().unwrap();
+                if predicate(&snap) {
+                    return snap;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for devices snapshot condition; last={snap:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        let make_sync_info = |id: &str| SyncInfo {
+            app_info: AppInfo {
+                app_instance_id: id.into(),
+                app_version: "3.0.0".into(),
+                app_revision: "dev".into(),
+                user_name: "tester".into(),
+                pairing_version: Some(3),
+                max_transport_version: None,
+                tls_cert_spki_sha256: None,
+            },
+            endpoint_info: EndpointInfo {
+                device_id: format!("dev-{id}"),
+                device_name: format!("Peer {id}"),
+                platform: Platform {
+                    name: Platform::MACOS.into(),
+                    arch: "aarch64".into(),
+                    bit_mode: 64,
+                    version: "15.0".into(),
+                },
+                host_info_list: vec![HostInfo {
+                    host_address: "127.0.0.1".into(),
+                    network_prefix_length: 8,
+                    last_seen: 0,
+                }],
+                port: 13129,
+            },
+        };
+
+        let peer_keys = SecureKeyPair::generate();
+        let online_info = make_sync_info("legacy-online");
+        let offline_info = make_sync_info("legacy-offline");
+        let connect_info = ConnectInfo {
+            host_address: "127.0.0.1".into(),
+            network_prefix_length: 8,
+        };
+        {
+            let guard = host.service_host.read().unwrap();
+            let app = guard.as_ref().unwrap().app().unwrap();
+            let dao = app.sync_runtime_info_dao();
+            let store = app.secure_store();
+            store
+                .save_crypt_public_key("legacy-online", &peer_keys.crypt_public_key_bytes())
+                .unwrap();
+            store
+                .save_crypt_public_key("legacy-offline", &peer_keys.crypt_public_key_bytes())
+                .unwrap();
+            // Insert both disconnected first so SyncManager creates their handlers cleanly,
+            // then transition `legacy-online` to Connected.
+            dao.insert_or_update_sync_info(&online_info, None).unwrap();
+            dao.insert_or_update_sync_info(&offline_info, None).unwrap();
+        }
+        wait_for(&|s| {
+            s.offline_devices
+                .iter()
+                .any(|d| d.app_instance_id == "legacy-online")
+                && s.offline_devices
+                    .iter()
+                    .any(|d| d.app_instance_id == "legacy-offline")
+        });
+        {
+            let guard = host.service_host.read().unwrap();
+            let app = guard.as_ref().unwrap().app().unwrap();
+            // Cancel the handler's background probe loop so an unreachable test port does not
+            // overwrite the synthetic Connected state back to Disconnected mid-assertion.
+            if let Some(handler) = app.sync_manager().get_sync_handler("legacy-online") {
+                handler.cancel_scope();
+            }
+            app.sync_runtime_info_dao()
+                .insert_or_update_sync_info(&online_info, Some(&connect_info))
+                .unwrap();
+        }
+
+        // Connected v3 peer -> is_legacy_transport == true; disconnected v3 peer -> false.
+        let snap = wait_for(&|s| {
+            s.online_devices
+                .iter()
+                .any(|d| d.app_instance_id == "legacy-online")
+                && s.offline_devices
+                    .iter()
+                    .any(|d| d.app_instance_id == "legacy-offline")
+        });
+        let online = snap
+            .online_devices
+            .iter()
+            .find(|d| d.app_instance_id == "legacy-online")
+            .unwrap();
+        let offline = snap
+            .offline_devices
+            .iter()
+            .find(|d| d.app_instance_id == "legacy-offline")
+            .unwrap();
+        assert!(online.is_legacy_transport);
+        assert!(!offline.is_legacy_transport);
+
+        // Saving a v4 TLS pin without changing connect_state must reactively clear the flag.
+        {
+            let guard = host.service_host.read().unwrap();
+            let app = guard.as_ref().unwrap().app().unwrap();
+            app.secure_store()
+                .save_peer_tls_pin("legacy-online", &[0xAB; 32], 4)
+                .unwrap();
+        }
+
+        let upgraded = wait_for(&|s| {
+            s.online_devices
+                .iter()
+                .find(|d| d.app_instance_id == "legacy-online")
+                .is_some_and(|d| !d.is_legacy_transport)
+        });
+        assert!(
+            !upgraded
+                .online_devices
+                .iter()
+                .find(|d| d.app_instance_id == "legacy-online")
+                .unwrap()
+                .is_legacy_transport
+        );
+        host.shutdown();
     }
 }

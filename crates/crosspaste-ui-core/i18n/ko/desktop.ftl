@@ -203,3 +203,4 @@ redo = 다시 실행
 select_all = 모두 선택
 starting_crosspaste = CrossPaste 시작 중…
 undo = 실행 취소
+legacy_transport_upgrade_hint = 구버전 동기화 프로토콜입니다. 이 기기를 업데이트하세요

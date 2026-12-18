@@ -2559,6 +2559,13 @@ button.cp-device-card-main:focus-visible {{
     font-weight: 400;
 }}
 
+.cp-device-legacy-hint {{
+    margin-top: 2px;
+    color: {warning_color};
+    font-size: 11px;
+    font-weight: 500;
+}}
+
 .cp-offline-toggle-lbl {{
     color: {on_surface_variant};
     font-size: 12px;

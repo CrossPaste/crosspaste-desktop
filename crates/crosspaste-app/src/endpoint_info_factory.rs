@@ -26,7 +26,6 @@ impl EndpointInfoFactory {
         }
     }
 
-    #[cfg(test)]
     pub fn with_device_id(self, device_id: impl Into<String>) -> Self {
         let _ = self.device_id.set(device_id.into());
         self

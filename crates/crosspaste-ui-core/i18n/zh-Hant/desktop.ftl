@@ -203,3 +203,4 @@ redo = 重做
 select_all = 全選
 starting_crosspaste = 正在啟動 CrossPaste…
 undo = 復原
+legacy_transport_upgrade_hint = 協定版本較舊，建議更新此裝置

@@ -11,6 +11,8 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::watch;
+
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_crypto::key_pair::decode_public_key;
 use crosspaste_crypto::{SecureKeyPair, SecureMessageProcessor, SpkiSha256, TlsIdentity};
@@ -121,6 +123,9 @@ pub struct SecureStore {
     /// Monotonically incremented on every peer TLS pin or deletion so outbound TLS client pools
     /// can detect pin invalidations cheaply.
     transport_revision: AtomicU64,
+    /// Watch broadcast mirroring [`Self::transport_revision`] so presentation services can react
+    /// immediately when a peer completes Protocol v4 TLS bootstrap or unpairs.
+    transport_revision_tx: watch::Sender<u64>,
     /// Kotlin keeps a concurrent map plus a striped per-peer mutex; one lock held across the
     /// key/pin read and cache update gives the same guarantee: neither message processors nor
     /// the bidirectional `appInstanceId <-> SpkiSha256` cache can drift out of sync with SQLite.
@@ -133,11 +138,13 @@ impl SecureStore {
         tls_identity: Arc<TlsIdentity>,
         secure_io: Arc<SqlSecureDao>,
     ) -> Self {
+        let (transport_revision_tx, _) = watch::channel(0u64);
         Self {
             secure_key_pair,
             tls_identity,
             secure_io,
             transport_revision: AtomicU64::new(0),
+            transport_revision_tx,
             cache: Mutex::default(),
         }
     }
@@ -152,6 +159,15 @@ impl SecureStore {
 
     pub fn transport_revision(&self) -> u64 {
         self.transport_revision.load(Ordering::Acquire)
+    }
+
+    pub fn subscribe_transport_revision(&self) -> watch::Receiver<u64> {
+        self.transport_revision_tx.subscribe()
+    }
+
+    fn bump_transport_revision(&self) {
+        let next = self.transport_revision.fetch_add(1, Ordering::Release) + 1;
+        let _ = self.transport_revision_tx.send(next);
     }
 
     pub fn save_crypt_public_key(
@@ -185,7 +201,7 @@ impl SecureStore {
         )?;
         cache.processors.remove(app_instance_id);
         cache.upsert_transport_if_loaded(saved.clone());
-        self.transport_revision.fetch_add(1, Ordering::Release);
+        self.bump_transport_revision();
         Ok(saved)
     }
 
@@ -207,7 +223,7 @@ impl SecureStore {
             return Err(err);
         }
         cache.remove_transport_if_loaded(app_instance_id);
-        self.transport_revision.fetch_add(1, Ordering::Release);
+        self.bump_transport_revision();
         Ok(())
     }
 
@@ -226,7 +242,7 @@ impl SecureStore {
             updated_at,
         )?;
         cache.upsert_transport_if_loaded(saved.clone());
-        self.transport_revision.fetch_add(1, Ordering::Release);
+        self.bump_transport_revision();
         Ok(saved)
     }
 
@@ -276,7 +292,7 @@ impl SecureStore {
             return Err(err);
         }
         cache.remove_transport_if_loaded(app_instance_id);
-        self.transport_revision.fetch_add(1, Ordering::Release);
+        self.bump_transport_revision();
         Ok(())
     }
 
@@ -504,11 +520,14 @@ mod tests {
         let store = store();
         let peer_keys = SecureKeyPair::generate();
         let spki = [0x55u8; 32];
+        let rev_rx = store.subscribe_transport_revision();
+        assert_eq!(*rev_rx.borrow(), 0);
 
         store
             .save_crypt_public_key(PEER, &peer_keys.crypt_public_key_bytes())
             .unwrap();
         store.save_peer_tls_pin(PEER, &spki, 4).unwrap();
+        assert_eq!(*rev_rx.borrow(), store.transport_revision());
         // Hydrate cache.
         assert_eq!(
             store.find_peer_by_spki_sha256(&spki).unwrap(),
@@ -519,6 +538,7 @@ mod tests {
         // Deleting the crypt key atomically clears the TLS pin and ratchet too.
         store.delete_crypt_public_key(PEER).unwrap();
         assert_eq!(store.transport_revision(), rev_after_pin + 1);
+        assert_eq!(*rev_rx.borrow(), rev_after_pin + 1);
         assert_eq!(store.get_peer_transport_security(PEER).unwrap(), None);
         assert_eq!(store.find_peer_by_spki_sha256(&spki).unwrap(), None);
         assert_eq!(

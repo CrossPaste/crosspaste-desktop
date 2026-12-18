@@ -135,6 +135,8 @@ pub struct AppModule {
     server_port_receiver: tokio::sync::watch::Receiver<u16>,
     show_pairing_code_receiver: tokio::sync::watch::Receiver<u64>,
     database: Arc<Database>,
+    secure_store: Arc<SecureStore>,
+    paste_client: Arc<PasteClient>,
     sync_manager: Arc<SyncManager>,
     paste_dao: Arc<SqlPasteDao>,
     paste_tag_dao: Arc<SqlPasteTagDao>,
@@ -353,7 +355,7 @@ impl AppModule {
             app_info.app_instance_id.clone(),
             paste_dao.clone(),
             sync_runtime_info_dao.clone(),
-            paste_client,
+            paste_client.clone(),
             ws_sessions.clone(),
             &bootstrap.config,
         );
@@ -521,7 +523,7 @@ impl AppModule {
             ),
             server_port,
         );
-        let paste_server = match paste_server.with_tls(secure_store) {
+        let paste_server = match paste_server.with_tls(secure_store.clone()) {
             Ok(server) => server,
             Err(e) => {
                 tracing::error!("failed to initialize PasteServer TLS config: {e}");
@@ -585,6 +587,8 @@ impl AppModule {
             server_port_receiver,
             show_pairing_code_receiver,
             database,
+            secure_store,
+            paste_client,
             sync_manager,
             paste_dao,
             paste_tag_dao,
@@ -624,6 +628,18 @@ impl AppModule {
 
     pub fn database(&self) -> &Arc<Database> {
         &self.database
+    }
+
+    pub fn secure_store(&self) -> &Arc<SecureStore> {
+        &self.secure_store
+    }
+
+    pub fn paste_client(&self) -> &Arc<PasteClient> {
+        &self.paste_client
+    }
+
+    pub fn paste_pull_service(&self) -> &Arc<PastePullService> {
+        &self.paste_pull_service
     }
 
     pub fn paste_dao(&self) -> &Arc<SqlPasteDao> {

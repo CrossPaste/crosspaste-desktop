@@ -203,3 +203,4 @@ redo = 重做
 select_all = 全选
 starting_crosspaste = 正在启动 CrossPaste…
 undo = 撤销
+legacy_transport_upgrade_hint = 协议版本较旧，建议更新该设备

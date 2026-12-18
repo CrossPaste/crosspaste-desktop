@@ -20,7 +20,7 @@ use crosspaste_app::device::{
 };
 use crosspaste_app::net::client_api::sync::SyncClientApi;
 use crosspaste_app::net::mdns::MdnsDiscovery;
-use crosspaste_app::net::sync_api::VersionRelation;
+use crosspaste_app::net::sync_api::{MAX_TRANSPORT_VERSION, VersionRelation};
 use crosspaste_app::net::{
     HostAndPort, MAX_HOSTNAME_LENGTH, is_valid_host as app_is_valid_host,
     is_valid_hostname as app_is_valid_hostname, is_valid_ip as app_is_valid_ip,
@@ -36,6 +36,7 @@ use crosspaste_app::pairing::qr_token_service::QrTokenService;
 use crosspaste_app::pairing::session::PairingSessionUiState;
 use crosspaste_app::pairing::session_state::PairingSessionState as AppPairingSessionState;
 use crosspaste_app::platform_utils::platform;
+use crosspaste_app::secure::SecureStore;
 use crosspaste_app::sync::sync_manager::{SyncManager, UpsertUnpairedOutcome};
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::dto::pairing_v3::PairingV3ErrorCode;
@@ -236,6 +237,9 @@ pub struct PairedDeviceViewModel {
     pub allow_send: bool,
     pub allow_receive: bool,
     pub version_relation: DeviceVersionRelation,
+    /// True when the device is actively connected over the legacy Protocol v3 plaintext transport
+    /// (`connect_state == Connected && min_transport_version < MAX_TRANSPORT_VERSION`).
+    pub is_legacy_transport: bool,
 }
 
 /// A discovered, unpaired nearby device shown under "Nearby Devices".
@@ -758,9 +762,19 @@ fn sync_info_to_nearby_vm(info: &SyncInfo) -> NearbyDeviceViewModel {
     }
 }
 
+/// Returns `true` only when a paired peer is currently `Connected` and still using a legacy
+/// transport version (`< MAX_TRANSPORT_VERSION`, i.e. Protocol v3 plaintext).
+pub fn is_legacy_transport_state(
+    connect_state: DeviceConnectState,
+    min_transport_version: i32,
+) -> bool {
+    connect_state == DeviceConnectState::Connected && min_transport_version < MAX_TRANSPORT_VERSION
+}
+
 fn runtime_info_to_paired_vm(
     info: &SyncRuntimeInfo,
     version_relation: VersionRelation,
+    min_transport_version: Option<i32>,
 ) -> PairedDeviceViewModel {
     let platform = &info.platform;
     let display_name = info
@@ -770,6 +784,9 @@ fn runtime_info_to_paired_vm(
         .filter(|s| !s.is_empty())
         .unwrap_or(&info.device_name)
         .to_owned();
+    let connect_state = DeviceConnectState::from_raw(info.connect_state);
+    let is_legacy_transport = min_transport_version
+        .is_some_and(|version| is_legacy_transport_state(connect_state, version));
     PairedDeviceViewModel {
         app_instance_id: info.app_instance_id.clone(),
         device_id: info.device_id.clone(),
@@ -784,10 +801,11 @@ fn runtime_info_to_paired_vm(
         arch: platform.arch.clone(),
         connect_host_address: info.connect_host_address.clone(),
         port: u16::try_from(info.port).unwrap_or(0),
-        connect_state: DeviceConnectState::from_raw(info.connect_state),
+        connect_state,
         allow_send: info.allow_send,
         allow_receive: info.allow_receive,
         version_relation: version_relation.into(),
+        is_legacy_transport,
     }
 }
 
@@ -798,6 +816,7 @@ pub struct DevicesService {
     server_port: watch::Receiver<u16>,
     show_pairing_code_rx: watch::Receiver<u64>,
     sync_manager: Arc<SyncManager>,
+    secure_store: Arc<SecureStore>,
     discovery: Option<Arc<MdnsDiscovery>>,
     config_manager: Arc<ConfigManager>,
     sync_client_api: Arc<SyncClientApi>,
@@ -822,6 +841,7 @@ impl DevicesService {
         server_port: watch::Receiver<u16>,
         show_pairing_code_rx: watch::Receiver<u64>,
         sync_manager: Arc<SyncManager>,
+        secure_store: Arc<SecureStore>,
         discovery: Option<Arc<MdnsDiscovery>>,
         config_manager: Arc<ConfigManager>,
         sync_client_api: Arc<SyncClientApi>,
@@ -861,6 +881,7 @@ impl DevicesService {
             server_port,
             show_pairing_code_rx,
             sync_manager,
+            secure_store,
             discovery,
             config_manager,
             sync_client_api,
@@ -908,6 +929,7 @@ impl DevicesService {
         let service = Arc::downgrade(self);
         let mut runtime_infos_rx = self.sync_manager.subscribe_real_time_sync_runtime_infos();
         let mut ignore_verify_rx = self.sync_manager.subscribe_ignore_verify();
+        let mut transport_rev_rx = self.secure_store.subscribe_transport_revision();
         let mut config_rx = self.config_manager.subscribe();
         let mut port_rx = self.server_port.clone();
         let mut show_pairing_code_rx = self.show_pairing_code_rx.clone();
@@ -924,6 +946,9 @@ impl DevicesService {
                         if res.is_err() { break; }
                     }
                     res = ignore_verify_rx.changed() => {
+                        if res.is_err() { break; }
+                    }
+                    res = transport_rev_rx.changed() => {
                         if res.is_err() { break; }
                     }
                     res = config_rx.changed() => {
@@ -1006,7 +1031,11 @@ impl DevicesService {
                     .get(&info.app_instance_id)
                     .map(|h| h.current_version_relation())
                     .unwrap_or(VersionRelation::EqualTo);
-                runtime_info_to_paired_vm(info, version_relation)
+                let min_transport_version = self
+                    .secure_store
+                    .peer_min_transport_version(&info.app_instance_id)
+                    .ok();
+                runtime_info_to_paired_vm(info, version_relation, min_transport_version)
             })
             .collect();
 
@@ -1820,6 +1849,7 @@ mod tests {
             allow_send: true,
             allow_receive: true,
             version_relation: DeviceVersionRelation::EqualTo,
+            is_legacy_transport: false,
         }
     }
 
@@ -2350,5 +2380,30 @@ mod tests {
         manual_gate.mark_consumed();
         assert!(manual_gate.consumed());
         assert!(!manual_gate.try_consume(true));
+    }
+
+    #[test]
+    fn is_legacy_transport_only_true_when_connected_and_below_v4() {
+        assert!(is_legacy_transport_state(DeviceConnectState::Connected, 3));
+        assert!(is_legacy_transport_state(DeviceConnectState::Connected, 2));
+        assert!(!is_legacy_transport_state(DeviceConnectState::Connected, 4));
+        assert!(!is_legacy_transport_state(DeviceConnectState::Connected, 5));
+
+        for state in [
+            DeviceConnectState::Disconnected,
+            DeviceConnectState::Connecting,
+            DeviceConnectState::Unverified,
+            DeviceConnectState::Unmatched,
+            DeviceConnectState::Incompatible,
+        ] {
+            assert!(
+                !is_legacy_transport_state(state, 3),
+                "non-connected state {state:?} must not flag legacy transport"
+            );
+            assert!(
+                !is_legacy_transport_state(state, 4),
+                "non-connected state {state:?} with v4 must not flag legacy transport"
+            );
+        }
     }
 }

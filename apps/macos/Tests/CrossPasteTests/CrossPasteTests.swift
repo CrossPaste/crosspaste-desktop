@@ -5511,7 +5511,12 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertTrue(notificationStore.activeToasts.isEmpty)
     }
 
-    private func makeTestPairedDevice(appInstanceId: String, name: String) -> PairedDeviceViewModel {
+    private func makeTestPairedDevice(
+        appInstanceId: String,
+        name: String,
+        connectState: DeviceConnectState = .unverified,
+        isLegacyTransport: Bool = false
+    ) -> PairedDeviceViewModel {
         PairedDeviceViewModel(
             appInstanceId: appInstanceId,
             deviceId: "dev-\(appInstanceId)",
@@ -5526,10 +5531,11 @@ final class CrossPasteTests: XCTestCase {
             arch: "aarch64",
             connectHostAddress: "127.0.0.1",
             port: 12345,
-            connectState: .unverified,
+            connectState: connectState,
             allowSend: true,
             allowReceive: true,
-            versionRelation: .equalTo
+            versionRelation: .equalTo,
+            isLegacyTransport: isLegacyTransport
         )
     }
 

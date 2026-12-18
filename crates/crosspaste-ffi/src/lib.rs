@@ -1465,6 +1465,7 @@ pub struct PairedDeviceViewModel {
     pub allow_send: bool,
     pub allow_receive: bool,
     pub version_relation: DeviceVersionRelation,
+    pub is_legacy_transport: bool,
 }
 
 impl From<ui::PairedDeviceViewModel> for PairedDeviceViewModel {
@@ -1487,6 +1488,7 @@ impl From<ui::PairedDeviceViewModel> for PairedDeviceViewModel {
             allow_send: d.allow_send,
             allow_receive: d.allow_receive,
             version_relation: d.version_relation.into(),
+            is_legacy_transport: d.is_legacy_transport,
         }
     }
 }

@@ -203,3 +203,4 @@ redo = やり直し
 select_all = すべて選択
 starting_crosspaste = CrossPaste を起動中…
 undo = 元に戻す
+legacy_transport_upgrade_hint = 同期プロトコルが古いため、このデバイスをアップデートしてください
