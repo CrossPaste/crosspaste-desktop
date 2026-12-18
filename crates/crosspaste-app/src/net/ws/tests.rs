@@ -2163,3 +2163,169 @@ async fn pending_requests_maps_temporary_ws_paste_errors_as_retriable_and_policy
         );
     }
 }
+
+#[tokio::test]
+async fn outbound_plaintext_handshake_rejects_business_frames_after_concurrent_v4_ratchet() {
+    use crosspaste_core::paste::{PasteData, PasteItem, PasteType, create};
+    use crosspaste_storage::paste::SqlPasteDao;
+    use crosspaste_storage::path::UserDataPathProvider;
+
+    use crate::config::AppConfig;
+    use crate::net::paste_client::PasteClient;
+    use crate::pairing::lock;
+    use crate::sync::paste_sync_service::PasteSyncService;
+
+    let client = Device::new("client-interleave");
+    let server = Device::new("server-interleave");
+    client.pair(&server);
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let paths = Arc::new(UserDataPathProvider::new(temp_dir.path().to_path_buf()));
+    let paste_dao = Arc::new(SqlPasteDao::new(
+        client.app_info.clone(),
+        client.database.clone(),
+        paths,
+    ));
+    let client_sessions = Arc::new(WsSessionManager::default());
+    let paste_client = Arc::new(PasteClient::new(
+        client.id().to_owned(),
+        client.secure_store.clone(),
+    ));
+    let (paste_sync, _sync_rx) = PasteSyncService::new(
+        client.id().to_owned(),
+        paste_dao.clone(),
+        client.dao.clone(),
+        paste_client,
+        client_sessions.clone(),
+        &AppConfig::default(),
+    );
+    let client_connector = WsClientConnector::new(
+        client.app_info.clone(),
+        client.secure_store.clone(),
+        client_sessions.clone(),
+    )
+    .with_paste_sync(Arc::new(paste_sync));
+    let server_connector = connector(&server);
+
+    // Deterministic synchronization: pause the mock acceptor right after receiving the client's
+    // initial HEARTBEAT so the main task can ratchet the client to Protocol v4 while the client's
+    // outbound plaintext handshake is parked waiting for HEARTBEAT_ACK.
+    let (heartbeat_seen_tx, heartbeat_seen_rx) = oneshot::channel::<()>();
+    let (ratchet_done_tx, ratchet_done_rx) = oneshot::channel::<()>();
+    let (server_done_tx, server_done_rx) = oneshot::channel::<()>();
+    let heartbeat_seen_tx = Arc::new(Mutex::new(Some(heartbeat_seen_tx)));
+    let ratchet_done_rx = Arc::new(tokio::sync::Mutex::new(Some(ratchet_done_rx)));
+    let server_done_tx = Arc::new(Mutex::new(Some(server_done_tx)));
+
+    let server_proc = server
+        .secure_store
+        .get_message_processor(client.id())
+        .unwrap();
+    let server_id = server.id().to_owned();
+    let client_id = client.id().to_owned();
+    let router = Router::new().route(
+        PATH,
+        get(move |ws: WebSocketUpgrade| {
+            let server_connector = server_connector.clone();
+            let server_proc = server_proc.clone();
+            let server_id = server_id.clone();
+            let client_id = client_id.clone();
+            let heartbeat_seen_tx = heartbeat_seen_tx.clone();
+            let ratchet_done_rx = ratchet_done_rx.clone();
+            let server_done_tx = server_done_tx.clone();
+            async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    let (session_id, _) = server_connector
+                        .authenticate_client(&mut socket, &client_id, &server_proc)
+                        .await
+                        .unwrap();
+                    let mut auth = WsAuthenticationContext::new(
+                        session_id,
+                        server_id.clone(),
+                        client_id.clone(),
+                        server_proc,
+                    );
+                    let (hb_header, hb_payload) = read_envelope(&mut socket, 1)
+                        .await
+                        .unwrap()
+                        .expect("client must send initial HEARTBEAT");
+                    assert_eq!(hb_header.kind, message_type::HEARTBEAT);
+                    assert!(auth.verify(&hb_header, &hb_payload));
+
+                    // Signal that the client is parked in the handshake heartbeat-wait loop, then
+                    // wait until the client has ratcheted this peer to Protocol v4.
+                    if let Some(tx) = lock(&heartbeat_seen_tx).take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = ratchet_done_rx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+
+                    // Push a signed plaintext PASTE_PUSH followed by HEARTBEAT_ACK on the still-
+                    // unregistered plaintext socket.
+                    let item = create::text(
+                        Vec::new(),
+                        "must-not-be-ingested-after-v4-ratchet".into(),
+                        None,
+                    );
+                    let paste = PasteData {
+                        id: 42,
+                        app_instance_id: server_id.clone(),
+                        hash: item.hash.clone(),
+                        size: item.size,
+                        paste_type: PasteType::TEXT.code,
+                        paste_appear_item: Some(PasteItem::Text(item)),
+                        ..PasteData::default()
+                    };
+                    let payload = serde_json::to_vec(&paste).unwrap();
+                    let mut push_header = WsEnvelopeHeader::new(message_type::PASTE_PUSH);
+                    push_header.request_id = Some("interleave-push-1".into());
+                    let _ =
+                        send_envelope(&mut socket, &mut auth, push_header, payload, false).await;
+                    let _ =
+                        send_heartbeat(&mut socket, &mut auth, message_type::HEARTBEAT_ACK).await;
+
+                    expect_close(&mut socket, close_code::POLICY).await;
+                    if let Some(tx) = lock(&server_done_tx).take() {
+                        let _ = tx.send(());
+                    }
+                })
+            }
+        }),
+    );
+    let listening = serve(router).await;
+
+    // Start outbound plaintext WebSocket dial while peer is still unratcheted (v3).
+    client_connector.connect_now(server.id(), HostAndPort::new(LOOPBACK, listening.port));
+    timeout(Duration::from_secs(5), heartbeat_seen_rx)
+        .await
+        .expect("timed out waiting for client initial heartbeat")
+        .unwrap();
+
+    // Concurrently ratchet peer to Protocol v4 and sweep any already-registered plaintext sessions
+    // (mirroring server-side `POST /sync/tls/bootstrap/confirm`).
+    client
+        .secure_store
+        .save_peer_tls_pin(
+            server.id(),
+            server.secure_store.tls_identity().spki_sha256(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+    client_sessions.close_plaintext_peer(server.id());
+    let _ = ratchet_done_tx.send(());
+
+    // The client must reject the plaintext PASTE_PUSH during handshake with POLICY close and never
+    // register the session or ingest the paste.
+    timeout(Duration::from_secs(5), server_done_rx)
+        .await
+        .expect("timed out waiting for policy close on ratcheted plaintext handshake")
+        .unwrap();
+    assert!(!client_sessions.is_connected(server.id()));
+    assert!(
+        paste_dao.get_latest_loaded_paste_data().unwrap().is_none(),
+        "PASTE_PUSH received on plaintext handshake after v4 ratchet must not be ingested"
+    );
+
+    client_sessions.stop().await;
+}

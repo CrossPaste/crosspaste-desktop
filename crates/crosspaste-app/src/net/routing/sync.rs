@@ -13,7 +13,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, Request, State};
-use axum::http::{Extensions, HeaderMap, HeaderValue, header};
+use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use crosspaste_core::app_info::AppInfo;
@@ -23,6 +23,8 @@ use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::net::sync_info_header;
 use crosspaste_crypto::key_pair::decode_public_key;
 use crosspaste_crypto::signature::{sign_pairing_response, verify_pairing_request};
+use crosspaste_crypto::tls_bootstrap::verify_qr_tls_binding;
+use crosspaste_crypto::tls_identity::SPKI_SHA256_LEN;
 use tokio::sync::watch;
 
 use crate::device::{is_same_app_instance_id, is_self_sync_info};
@@ -32,7 +34,7 @@ use crate::net::paste_client::{
 };
 use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
 use crate::net::response::{
-    AppInstanceId, fail_response, receive_json, success_json, success_response,
+    AppInstanceId, fail_response, fail_response_with, receive_json, success_json, success_response,
 };
 use crate::net::routing::control_challenge_store::ControlChallengeStore;
 use crate::net::sync_api;
@@ -194,8 +196,16 @@ pub fn sync_routing(routing: Arc<SyncRouting>) -> Router {
 }
 
 /// Kotlin `successResponse(call, syncApi.VERSION)`: the version as a JSON number.
-fn version() -> Response {
-    success_json(sync_api::VERSION)
+fn version_for(app_info: &AppInfo) -> Response {
+    let mut response = success_json(sync_api::VERSION);
+    if let Some(max_version) = app_info.max_transport_version
+        && let Ok(header_val) = HeaderValue::from_str(&max_version.to_string())
+    {
+        response
+            .headers_mut()
+            .insert(sync_api::HEADER_MAX_TRANSPORT_VERSION, header_val);
+    }
+    response
 }
 
 impl SyncRouting {
@@ -252,7 +262,7 @@ async fn heartbeat(
     headers: HeaderMap,
 ) -> Response {
     match routing.validate_heartbeat(&app_instance_id, &headers) {
-        Ok(()) => version(),
+        Ok(()) => version_for(&routing.app_info),
         Err(code) => fail_response(code),
     }
 }
@@ -303,7 +313,7 @@ async fn heartbeat_sync_info(
         .is_some_and(|ctx| ctx.authenticated_peer() == Some(app_instance_id.as_str()));
     if !authenticated_tls && headers.get(HEADER_SECURE).map(HeaderValue::as_bytes) != Some(b"1") {
         tracing::warn!("Ignoring unauthenticated SyncInfo heartbeat from {app_instance_id}");
-        return version();
+        return version_for(&routing.app_info);
     }
     let body = match receive_body(request).await {
         Ok(body) => body,
@@ -335,7 +345,7 @@ async fn heartbeat_sync_info(
         "{app_instance_id} heartbeat to {} success",
         routing.app_info.app_instance_id
     );
-    version()
+    version_for(&routing.app_info)
 }
 
 /// The unauthenticated notices of older peers. Anyone on the network could send them, so
@@ -558,6 +568,79 @@ async fn trust(
         return fail_response(StandardErrorCode::TRUST_FAIL);
     }
 
+    let bound_client_spki = match (
+        trust_request.client_tls_spki_sha256.as_deref(),
+        trust_request.client_tls_spki_signature.as_deref(),
+    ) {
+        (None, None) => None,
+        (Some(_), None) | (None, Some(_)) => {
+            tracing::warn!(
+                "trustRequest has incomplete TLS SPKI binding fields for {app_instance_id}"
+            );
+            return fail_response(StandardErrorCode::TRUST_FAIL);
+        }
+        (Some(claimed_spki), Some(spki_signature)) => {
+            let observed_client_spki = extensions
+                .get::<TransportContext>()
+                .and_then(|ctx| ctx.peer_spki_sha256().copied());
+            let Some(observed_spki) = observed_client_spki else {
+                tracing::warn!(
+                    "trustRequest carries clientTlsSpkiSha256 without a TLS client certificate for {app_instance_id}"
+                );
+                return fail_response_with(
+                    StatusCode::UNAUTHORIZED,
+                    StandardErrorCode::UNTRUSTED_IDENTITY,
+                    "Client TLS certificate required for QR TLS binding",
+                );
+            };
+            if claimed_spki.len() != SPKI_SHA256_LEN || claimed_spki != observed_spki.as_slice() {
+                tracing::warn!(
+                    "trustRequest clientTlsSpkiSha256 does not match TLS connection certificate for {app_instance_id}"
+                );
+                return fail_response_with(
+                    StatusCode::UNAUTHORIZED,
+                    StandardErrorCode::UNTRUSTED_IDENTITY,
+                    "Client TLS SPKI mismatch",
+                );
+            }
+            if !verify_qr_tls_binding(
+                &receive_sign_public_key,
+                trust_request.pairing_request.token,
+                trust_request.pairing_request.timestamp,
+                &observed_spki,
+                spki_signature,
+            ) {
+                tracing::warn!("trustRequest clientTlsSpkiSignature invalid for {app_instance_id}");
+                return fail_response(StandardErrorCode::SIGN_INVALID);
+            }
+            match routing
+                .secure_store
+                .find_peer_by_spki_sha256(&observed_spki)
+            {
+                Ok(Some(owner)) if owner != app_instance_id => {
+                    tracing::warn!(
+                        peer = %app_instance_id,
+                        owner = %owner,
+                        "trustRequest client TLS certificate already bound to another peer"
+                    );
+                    return fail_response_with(
+                        StatusCode::UNAUTHORIZED,
+                        StandardErrorCode::UNTRUSTED_IDENTITY,
+                        "Client TLS certificate already bound to another peer",
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::error!(
+                        "trustRequest failed checking reverse SPKI index for {app_instance_id}: {e}"
+                    );
+                    return fail_response(StandardErrorCode::TRUST_FAIL);
+                }
+            }
+            Some(observed_spki)
+        }
+    };
+
     let pre_registered = headers
         .get(sync_info_header::HEADER)
         .and_then(|value| value.to_str().ok())
@@ -568,12 +651,27 @@ async fn trust(
         return fail_response(StandardErrorCode::TRUST_FAIL);
     }
 
-    if let Err(e) = routing.secure_store.save_crypt_public_key(
-        &app_instance_id,
-        &trust_request.pairing_request.crypt_public_key,
-    ) {
+    let save_result = match bound_client_spki {
+        Some(spki) => routing
+            .secure_store
+            .save_crypt_public_key_with_tls_pin(
+                &app_instance_id,
+                &trust_request.pairing_request.crypt_public_key,
+                &spki,
+                sync_api::MAX_TRANSPORT_VERSION,
+            )
+            .map(drop),
+        None => routing.secure_store.save_crypt_public_key(
+            &app_instance_id,
+            &trust_request.pairing_request.crypt_public_key,
+        ),
+    };
+    if let Err(e) = save_result {
         tracing::error!("Trust request failed saving key for {app_instance_id}: {e}");
         return fail_response(StandardErrorCode::TRUST_FAIL);
+    }
+    if bound_client_spki.is_some() {
+        routing.sync_manager.close_plaintext_ws(&app_instance_id);
     }
 
     let current_timestamp = crosspaste_core::time::now_epoch_millis();
@@ -653,7 +751,7 @@ async fn telnet(State(routing): Routing, request: Request) -> Response {
             .sync_manager
             .refresh_from_discovery(info, &[source.0.ip()]);
     }
-    let mut response = version();
+    let mut response = version_for(&routing.app_info);
     if let Ok(app_instance_id) = HeaderValue::from_str(&routing.app_info.app_instance_id) {
         response
             .headers_mut()

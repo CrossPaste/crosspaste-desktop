@@ -552,6 +552,20 @@ impl WsClientConnector {
         finish_connection(&mut socket, peer, result).await;
     }
 
+    fn ensure_transport_allowed(&self, peer: &str, is_tls: bool) -> Result<()> {
+        if !is_tls
+            && self
+                .secure_store
+                .peer_min_transport_version(peer)
+                .is_ok_and(|v| v >= MAX_TRANSPORT_VERSION)
+        {
+            return Err(WsError::Policy(
+                "Plaintext WebSocket rejected for TLS-ratcheted peer",
+            ));
+        }
+        Ok(())
+    }
+
     async fn authenticate_and_run(
         &self,
         socket: &mut impl Socket,
@@ -561,6 +575,7 @@ impl WsClientConnector {
         connection: &Connection,
         role: Role,
     ) -> Result<()> {
+        self.ensure_transport_allowed(peer, is_tls)?;
         let (session_id, capabilities) = timeout(AUTH_TIMEOUT, async {
             match role {
                 Role::Acceptor => self.authenticate_client(socket, peer, &processor).await,
@@ -569,6 +584,7 @@ impl WsClientConnector {
         })
         .await
         .map_err(|_| WsError::Timeout)??;
+        self.ensure_transport_allowed(peer, is_tls)?;
         tracing::debug!(%peer, "Authenticated WebSocket connected");
         let mut auth = WsAuthenticationContext::new(
             session_id,
@@ -585,6 +601,7 @@ impl WsClientConnector {
                 while let Some((header, payload)) =
                     read_envelope(socket, WS_MAX_PAYLOAD_CHUNK_COUNT).await?
                 {
+                    self.ensure_transport_allowed(peer, is_tls)?;
                     let is_ack = header.kind == message_type::HEARTBEAT_ACK;
                     self.handle_envelope(
                         socket,
@@ -638,6 +655,8 @@ impl WsClientConnector {
         // while buffered handshake messages are being dispatched) is never missed.
         let mut probe_rx = self.sessions.subscribe_probe();
         probe_rx.borrow_and_update();
+        // Reject plaintext registration once the peer has ratcheted to Protocol v4 TLS.
+        self.ensure_transport_allowed(peer, start.is_tls)?;
         // Discovery must preserve a normal session that connected during its probe, and
         // simultaneous opposite-direction handshakes defer to the lexicographically larger ID.
         if !connection.register(
@@ -650,6 +669,16 @@ impl WsClientConnector {
             start.replace_existing,
         ) {
             return Ok(());
+        }
+        // Re-check after registration under mutual exclusion with `close_plaintext_peer`: if a
+        // concurrent TLS bootstrap ratcheted this peer and swept existing plaintext sessions just
+        // before `register` acquired the session lock, close this plaintext session immediately
+        // before exchanging any business frames.
+        if self.ensure_transport_allowed(peer, start.is_tls).is_err() {
+            self.sessions.close_session_if_id(peer, connection.id());
+            return Err(WsError::Policy(
+                "Plaintext WebSocket closed after concurrent Protocol v4 ratchet",
+            ));
         }
         let mut socket = KeepAlive::new(socket);
 

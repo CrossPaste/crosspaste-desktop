@@ -23,7 +23,6 @@ impl TransportContext {
         matches!(self, Self::Tls { .. })
     }
 
-    #[allow(dead_code)] // Consumed by upcoming pairing/bootstrap routes (Step 6).
     pub fn peer_spki_sha256(&self) -> Option<&SpkiSha256> {
         match self {
             Self::Plaintext => None,

@@ -140,6 +140,10 @@ impl PasteClient {
         &self.app_instance_id
     }
 
+    pub(crate) fn secure_store(&self) -> &Arc<SecureStore> {
+        &self.secure_store
+    }
+
     /// Resolves whether outbound requests to `peer_app_instance_id` must use pinned mTLS or
     /// legacy v3 plaintext. Fails closed if the peer is ratcheted to v4+ without a pinned SPKI or
     /// if the security database cannot be read.
@@ -491,6 +495,173 @@ impl PasteClient {
             .headers(headers)
             .timeout(timeout);
         self.send(request, None, None, true, None).await
+    }
+
+    /// Sends a one-shot unpinned mTLS GET (presenting this device's client certificate) and
+    /// returns the response together with the server certificate's observed SPKI SHA-256.
+    pub(crate) async fn get_recording_mtls(
+        &self,
+        target_app_instance_id: &str,
+        url: &str,
+        timeout: Duration,
+    ) -> ClientApiResult<(PasteResponse, SpkiSha256)> {
+        let (tls_config, recorder) =
+            build_unpinned_client_config(Some(self.secure_store.tls_identity())).map_err(|e| {
+                tracing::error!("Failed to build recording mTLS client config: {e}");
+                ClientApiError::UnknownError
+            })?;
+        let client = base_client_builder(true)
+            .tls_backend_preconfigured(tls_config)
+            .build()
+            .map_err(|e| {
+                tracing::error!("Failed to build recording mTLS HTTP client: {e}");
+                ClientApiError::UnknownError
+            })?;
+        let request = client
+            .get(ensure_https_url(url).as_ref())
+            .header(HEADER_APP_INSTANCE_ID, &self.app_instance_id)
+            .header(HEADER_TARGET_APP_INSTANCE_ID, target_app_instance_id)
+            .timeout(timeout);
+        let response = request.send().await.map_err(classify)?;
+        let observed_spki = recorder.observed_spki().ok_or_else(|| {
+            tracing::error!("Recording mTLS GET completed without observing server certificate");
+            ClientApiError::UnknownError
+        })?;
+        let url = response.url().to_string();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let remote_addr = response.remote_addr();
+        let body = response.bytes().await.map_err(classify)?.to_vec();
+        Ok((
+            PasteResponse {
+                url,
+                status,
+                headers,
+                body,
+                remote_addr,
+            },
+            observed_spki,
+        ))
+    }
+
+    /// Sends a one-shot unpinned mTLS JSON POST (presenting this device's client certificate),
+    /// returning the response and observed server SPKI SHA-256, or classifying whether a failure
+    /// is eligible for a legacy v3 plaintext fallback.
+    pub(crate) async fn post_recording_mtls<T: Serialize + ?Sized>(
+        &self,
+        message: &T,
+        headers: HeaderMap,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<(PasteResponse, SpkiSha256), TlsProbeError> {
+        let json = serde_json::to_vec(message).map_err(|e| {
+            tracing::error!("request body does not serialize: {e}");
+            TlsProbeError::Terminal(ClientApiError::UnknownError)
+        })?;
+        let (tls_config, recorder) =
+            build_unpinned_client_config(Some(self.secure_store.tls_identity())).map_err(|e| {
+                tracing::error!("Failed to build recording mTLS client config: {e}");
+                TlsProbeError::Terminal(ClientApiError::UnknownError)
+            })?;
+        let client = base_client_builder(true)
+            .tls_backend_preconfigured(tls_config)
+            .build()
+            .map_err(|e| {
+                tracing::error!("Failed to build recording mTLS HTTP client: {e}");
+                TlsProbeError::Terminal(ClientApiError::UnknownError)
+            })?;
+        let request = client
+            .post(ensure_https_url(url).as_ref())
+            .headers(headers)
+            .header(HEADER_APP_INSTANCE_ID, &self.app_instance_id)
+            .header(CONTENT_TYPE, "application/json")
+            .body(json)
+            .timeout(timeout);
+        let response = request.send().await.map_err(|error| {
+            let eligible = is_tls_fallback_eligible(&error);
+            let classified = classify(error);
+            if eligible {
+                TlsProbeError::FallbackEligible(classified)
+            } else {
+                TlsProbeError::Terminal(classified)
+            }
+        })?;
+        let observed_spki = recorder.observed_spki().ok_or_else(|| {
+            tracing::error!("Recording mTLS POST completed without observing server certificate");
+            TlsProbeError::Terminal(ClientApiError::UnknownError)
+        })?;
+        let url = response.url().to_string();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let remote_addr = response.remote_addr();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|error| TlsProbeError::Terminal(classify(error)))?
+            .to_vec();
+        Ok((
+            PasteResponse {
+                url,
+                status,
+                headers,
+                body,
+                remote_addr,
+            },
+            observed_spki,
+        ))
+    }
+
+    /// Sends a JSON POST over a TLS 1.3 mTLS client pinned to `expected_server_spki` (used for
+    /// bootstrap confirmation and Pairing v3 session-pinned `proof`/`commit`/`refresh`/`cancel`).
+    pub(crate) async fn post_session_pinned_mtls<T: Serialize + ?Sized>(
+        &self,
+        message: &T,
+        expected_server_spki: SpkiSha256,
+        target_app_instance_id: Option<&str>,
+        headers: HeaderMap,
+        url: &str,
+        timeout: Duration,
+    ) -> ClientApiResult<PasteResponse> {
+        let json = serde_json::to_vec(message).map_err(|e| {
+            tracing::error!("request body does not serialize: {e}");
+            ClientApiError::UnknownError
+        })?;
+        let tls_config =
+            build_pinned_client_config(expected_server_spki, self.secure_store.tls_identity())
+                .map_err(|e| {
+                    tracing::error!("Failed to build session-pinned mTLS client config: {e}");
+                    ClientApiError::UnknownError
+                })?;
+        let client = base_client_builder(true)
+            .tls_backend_preconfigured(tls_config)
+            .build()
+            .map_err(|e| {
+                tracing::error!("Failed to build session-pinned mTLS HTTP client: {e}");
+                ClientApiError::UnknownError
+            })?;
+        let mut request = client
+            .post(ensure_https_url(url).as_ref())
+            .headers(headers)
+            .header(HEADER_APP_INSTANCE_ID, &self.app_instance_id)
+            .header(CONTENT_TYPE, "application/json")
+            .body(json)
+            .timeout(timeout);
+        if let Some(target_id) = target_app_instance_id {
+            request = request.header(HEADER_TARGET_APP_INSTANCE_ID, target_id);
+        }
+        let response = request.send().await.map_err(classify)?;
+        let url = response.url().to_string();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let remote_addr = response.remote_addr();
+        let body = response.bytes().await.map_err(classify)?.to_vec();
+        Ok(PasteResponse {
+            url,
+            status,
+            headers,
+            body,
+            remote_addr,
+        })
     }
 
     /// Performs a TLS-First GET on a public dual-stack route (`https://` first, falling back to

@@ -41,6 +41,48 @@ impl SqlSecureDao {
         Ok(())
     }
 
+    /// Persists a peer's crypt public key together with its pinned TLS SPKI SHA-256 fingerprint
+    /// and anti-downgrade ratchet in one atomic SQLite transaction.
+    pub fn save_crypt_public_key_with_tls_pin(
+        &self,
+        app_instance_id: &str,
+        serialized: &[u8],
+        pinned_spki_sha256: &[u8; SPKI_SHA256_LEN],
+        min_transport_version: i32,
+        updated_at: i64,
+    ) -> Result<PeerTransportSecurity> {
+        let clamped_version = min_transport_version.max(DEFAULT_MIN_TRANSPORT_VERSION);
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO CryptPublicKey(appInstanceId, serialized)\nVALUES (?, ?)",
+            params![app_instance_id, serialized],
+        )?;
+        tx.execute(
+            "INSERT INTO PeerTransportSecurity(appInstanceId, pinnedSpkiSha256, minTransportVersion, updatedAt)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(appInstanceId) DO UPDATE SET
+                 pinnedSpkiSha256 = excluded.pinnedSpkiSha256,
+                 minTransportVersion = MAX(PeerTransportSecurity.minTransportVersion, excluded.minTransportVersion),
+                 updatedAt = excluded.updatedAt",
+            params![
+                app_instance_id,
+                &pinned_spki_sha256[..],
+                clamped_version,
+                updated_at
+            ],
+        )?;
+        let saved = tx.query_row(
+            "SELECT appInstanceId, pinnedSpkiSha256, minTransportVersion, updatedAt
+             FROM PeerTransportSecurity
+             WHERE appInstanceId = ?",
+            [app_instance_id],
+            parse_peer_transport_security,
+        )?;
+        tx.commit()?;
+        Ok(saved)
+    }
+
     pub fn exist_crypt_public_key(&self, app_instance_id: &str) -> Result<bool> {
         self.database.connection().query_row(
             "SELECT EXISTS(SELECT 1 FROM CryptPublicKey WHERE appInstanceId = ?) AS isExist",

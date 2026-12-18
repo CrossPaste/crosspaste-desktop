@@ -19,6 +19,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::device::{is_self_runtime_info, is_self_sync_info};
 use crate::net::normalize_routable_ipv4;
+use crate::net::sync_api::MAX_TRANSPORT_VERSION;
 use crate::sync::sync_event::{DiscoveryHint, SyncEvent};
 use crate::sync::sync_handler::{EventSender, SyncHandler};
 use crate::sync::sync_resolver::SyncResolver;
@@ -228,6 +229,12 @@ impl SyncManager {
         self.sync_resolver.local_device_id()
     }
 
+    pub(crate) fn close_plaintext_ws(&self, app_instance_id: &str) -> bool {
+        self.sync_resolver
+            .ws_sessions()
+            .close_plaintext_peer(app_instance_id)
+    }
+
     fn is_self_sync_info(&self, info: &SyncInfo) -> bool {
         is_self_sync_info(self.local_app_instance_id(), &self.local_device_id(), info)
     }
@@ -248,6 +255,23 @@ impl SyncManager {
             || !self.started.load(Ordering::SeqCst)
         {
             return;
+        }
+        if info
+            .app_info
+            .max_transport_version
+            .is_some_and(|v| v >= MAX_TRANSPORT_VERSION)
+            && let Some(handler) = self.get_sync_handler(&info.app_info.app_instance_id)
+        {
+            let newly_noted = self
+                .sync_resolver
+                .note_peer_v4_capable(&info.app_info.app_instance_id);
+            if newly_noted
+                && self
+                    .sync_resolver
+                    .needs_v4_bootstrap(&info.app_info.app_instance_id)
+            {
+                handler.fast_reconnect();
+            }
         }
         let mut seen = HashSet::new();
         let addresses = info
@@ -770,9 +794,15 @@ impl SyncManager {
                 }
             }
         };
+        let v4_capable = effective_sync_info
+            .app_info
+            .max_transport_version
+            .is_some_and(|v| v >= MAX_TRANSPORT_VERSION);
+        let newly_noted_v4 = v4_capable && self.sync_resolver.note_peer_v4_capable(app_instance_id);
         if written
-            && should_fast_reconnect
             && let Some(handler) = existing_handler
+            && (should_fast_reconnect
+                || (newly_noted_v4 && self.sync_resolver.needs_v4_bootstrap(app_instance_id)))
         {
             handler.fast_reconnect();
         }

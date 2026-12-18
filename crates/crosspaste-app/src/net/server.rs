@@ -37,6 +37,7 @@ use crate::net::routing::pairing_v3::pairing_v3_routing_with_sync;
 use crate::net::routing::paste::{PasteRouting, paste_routing};
 use crate::net::routing::pull::{PullRouting, pull_routing};
 use crate::net::routing::sync::{SyncRouting, sync_routing};
+use crate::net::routing::tls_bootstrap::tls_bootstrap_routing;
 use crate::net::tls::{
     AuthenticatedPeer, TransportContext, build_server_config, transport_policy_middleware,
 };
@@ -279,8 +280,14 @@ pub fn server_module(
         .version_coordinator
         .clone()
         .unwrap_or_else(|| Arc::new(PairingVersionCoordinator::new()));
+    let ws_sessions = ws_connector.sessions().clone();
     Router::new()
         .merge(sync_routing(sync.clone()))
+        .merge(tls_bootstrap_routing(
+            sync.app_info.app_instance_id.clone(),
+            secure_store.clone(),
+            ws_sessions,
+        ))
         .merge(pairing_v3_routing_with_sync(
             pairing_protocol_v3_service,
             version_coordinator,

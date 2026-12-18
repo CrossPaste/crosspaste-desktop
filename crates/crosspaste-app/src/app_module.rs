@@ -445,11 +445,14 @@ impl AppModule {
             clock.clone(),
         ));
         sync_resolver.attach_pairing_v3(&pairing_protocol_v3_service);
-        let qr_token_service = Arc::new(QrTokenService::new(
-            network_interface_service.clone(),
-            sync_info_factory.clone(),
-            clock.clone(),
-        ));
+        let qr_token_service = Arc::new(
+            QrTokenService::new(
+                network_interface_service.clone(),
+                sync_info_factory.clone(),
+                clock.clone(),
+            )
+            .with_tls_spki_sha256(*secure_store.tls_identity().spki_sha256()),
+        );
         let qr_rate_limiter = Arc::new(PairingRateLimiter::with_defaults(clock));
         let version_coordinator = Arc::new(PairingVersionCoordinator::new());
 

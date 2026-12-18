@@ -6,3 +6,4 @@ pub mod paste;
 pub mod pull;
 mod push;
 pub mod sync;
+pub mod tls_bootstrap;

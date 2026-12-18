@@ -99,13 +99,34 @@ impl FullPeerServer {
             paste_client.clone(),
         ));
         let (pairing_service, _, _) = service(id, Options::default(), transport);
-        let sync = crate::net::routing::sync::test_support::fixture_with_pairing(
+        let mut sync = crate::net::routing::sync::test_support::fixture_with_pairing(
             id,
             secure_store.clone(),
             true,
             true,
             pairing_service.acceptance_window().clone(),
         );
+        if !enable_tls {
+            let mut app_info = sync.routing.app_info.clone();
+            app_info.max_transport_version = None;
+            sync.routing = Arc::new(crate::net::routing::sync::SyncRouting {
+                app_info,
+                network_interface_service: sync.routing.network_interface_service.clone(),
+                secure_store: sync.routing.secure_store.clone(),
+                sync_info_factory: sync.routing.sync_info_factory.clone(),
+                sync_manager: sync.routing.sync_manager.clone(),
+                control_challenge_store: Default::default(),
+                enable_remote_show_pairing_code: sync.routing.enable_remote_show_pairing_code,
+                config_manager: sync.routing.config_manager.clone(),
+                acceptance_window: sync.routing.acceptance_window.clone(),
+                show_pairing_code_tx: sync.routing.show_pairing_code_tx.clone(),
+                qr_token_service: sync.routing.qr_token_service.clone(),
+                qr_rate_limiter: sync.routing.qr_rate_limiter.clone(),
+                version_coordinator: sync.routing.version_coordinator.clone(),
+                pairing_v3_service: sync.routing.pairing_v3_service.clone(),
+                nearby_devices: sync.routing.nearby_devices.clone(),
+            });
+        }
         let paths = Arc::new(UserDataPathProvider::new(temp_dir.path().to_path_buf()));
         let paste_dao = Arc::new(SqlPasteDao::new(
             sync.routing.app_info.clone(),
@@ -1100,7 +1121,7 @@ async fn telnet_parses_max_transport_version_and_evicts_plaintext_cache_on_upgra
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn telnet_plaintext_cache_does_not_extend_ttl_on_hit_and_reprobes_tls_after_expiry() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1169,7 +1190,9 @@ async fn telnet_plaintext_cache_does_not_extend_ttl_on_hit_and_reprobes_tls_afte
 
     // t = 35s: peer upgrades in place to dual-stack (no capability header yet). Poll hits cache
     // and succeeds over HTTP, but MUST NOT slide/extend the original 60s TTL.
+    tokio::time::pause();
     tokio::time::advance(std::time::Duration::from_secs(35)).await;
+    tokio::time::resume();
     accept_tls.store(true, Ordering::SeqCst);
     let second = telnet.telnet(LOOPBACK, port, FAST_TIMEOUT).await.unwrap();
     assert!(!second.used_tls);
@@ -1177,7 +1200,9 @@ async fn telnet_plaintext_cache_does_not_extend_ttl_on_hit_and_reprobes_tls_afte
 
     // t = 61s (26s after the cache hit, >60s after initial fallback): cache must have expired
     // so the probe retries TLS-First and discovers TLS immediately.
+    tokio::time::pause();
     tokio::time::advance(std::time::Duration::from_secs(26)).await;
+    tokio::time::resume();
     let third = telnet.telnet(LOOPBACK, port, FAST_TIMEOUT).await.unwrap();
     assert!(
         third.used_tls,

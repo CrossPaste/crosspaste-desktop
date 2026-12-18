@@ -763,6 +763,7 @@ mod tests {
                 peer_nonce: vec![0; NONCE_SIZE],
                 selected_ciphersuite: CIPHERSUITE_SPAKE2_P256.into(),
                 negotiated_capabilities: vec![],
+                peer_tls_spki_sha256: None,
                 intent_hash: Some(intent_hash),
                 offer_hash: Some(vec![3; 32]),
                 local_pake_share: Some(vec![4; 8]),

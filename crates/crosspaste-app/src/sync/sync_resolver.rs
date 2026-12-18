@@ -21,7 +21,7 @@ use crate::net::client_api::ClientApiError;
 use crate::net::client_api::sync::SyncClientApi;
 use crate::net::mdns::MdnsDiscovery;
 use crate::net::network_interface::{NetworkInterfaceInfo, NetworkInterfaceService};
-use crate::net::sync_api::VersionRelation;
+use crate::net::sync_api::{MAX_TRANSPORT_VERSION, VersionRelation};
 use crate::net::sync_info_factory::SyncInfoFactory;
 use crate::net::telnet_helper::{FAST_TIMEOUT, SLOW_TIMEOUT, TelnetHelper, TelnetResult};
 use crate::net::ws::{WsClientConnector, WsSessionManager};
@@ -132,6 +132,9 @@ pub struct SyncResolver {
     /// own dying WebSocket before the socket finishes closing. Cleared once a new WS session
     /// opens, outbound connection succeeds, or the device is removed.
     exited_ws_sessions: Arc<Mutex<HashMap<String, u64>>>,
+    /// Peers observed advertising Protocol v4 (`max_transport_version >= 4` or responding over
+    /// TLS), used to trigger seamless 2-Step TLS certificate bootstrap for already-paired peers.
+    v4_capable_peers: Mutex<HashSet<String>>,
     ws_fallback_grace: Duration,
     ws_fallback_seq: AtomicU64,
     pending_ws_fallbacks: PendingWsFallbackMap,
@@ -317,6 +320,7 @@ impl SyncResolver {
             observed_remote_ips: Mutex::default(),
             discovery_attempts: Mutex::default(),
             exited_ws_sessions,
+            v4_capable_peers: Mutex::default(),
             ws_fallback_grace: WS_FALLBACK_GRACE,
             ws_fallback_seq: AtomicU64::new(1),
             pending_ws_fallbacks,
@@ -340,6 +344,82 @@ impl SyncResolver {
 
     pub(crate) fn cancel_all_ws_fallbacks(&self) {
         cancel_all_ws_fallbacks_in(&self.pending_ws_fallbacks);
+    }
+
+    /// Marks `app_instance_id` as supporting Protocol v4 transport. Returns `true` if this is the
+    /// first time v4 capability was observed for the peer.
+    pub fn note_peer_v4_capable(&self, app_instance_id: &str) -> bool {
+        crate::pairing::lock(&self.v4_capable_peers).insert(app_instance_id.to_owned())
+    }
+
+    fn is_peer_v4_capable(&self, app_instance_id: &str) -> bool {
+        crate::pairing::lock(&self.v4_capable_peers).contains(app_instance_id)
+    }
+
+    fn note_telnet_v4_capability(&self, peer: &str, result: &TelnetResult) {
+        if result.used_tls
+            || result
+                .max_transport_version
+                .is_some_and(|v| v >= MAX_TRANSPORT_VERSION)
+        {
+            self.note_peer_v4_capable(peer);
+        }
+    }
+
+    /// Returns `true` when `app_instance_id` is an already-paired peer observed to support
+    /// Protocol v4 whose local transport ratchet is still below v4.
+    pub fn needs_v4_bootstrap(&self, app_instance_id: &str) -> bool {
+        self.is_peer_v4_capable(app_instance_id)
+            && self
+                .secure_store
+                .peer_min_transport_version(app_instance_id)
+                .is_ok_and(|v| v < MAX_TRANSPORT_VERSION)
+            && self
+                .secure_store
+                .exist_crypt_public_key(app_instance_id)
+                .unwrap_or(false)
+    }
+
+    async fn try_tls_bootstrap(
+        &self,
+        app_instance_id: &str,
+        host: &str,
+        port: u16,
+    ) -> TlsBootstrapOutcome {
+        if self
+            .secure_store
+            .peer_min_transport_version(app_instance_id)
+            .is_ok_and(|v| v >= MAX_TRANSPORT_VERSION)
+        {
+            return TlsBootstrapOutcome::AlreadyUpgraded;
+        }
+        let to = HostAndPort::new(host, port);
+        match self
+            .sync_client_api
+            .bootstrap_tls_pin(app_instance_id, &to)
+            .await
+        {
+            Ok(_) => {
+                tracing::info!(
+                    peer = %app_instance_id,
+                    endpoint = %to,
+                    "Upgraded paired peer to Protocol v4 mTLS via 2-Step bootstrap"
+                );
+                TlsBootstrapOutcome::Upgraded
+            }
+            Err(err) => {
+                // Never treat an unauthenticated bootstrap error (including `DECRYPT_FAIL` from
+                // an unpinned endpoint) as a confirmed pairing-key mismatch. Keep local pairing
+                // keys intact; when no WebSocket is active, the regular heartbeat path decides
+                // whether an unratcheted peer truly lost its key.
+                tracing::debug!(
+                    peer = %app_instance_id,
+                    endpoint = %to,
+                    "TLS bootstrap did not complete ({err:?}); keeping existing pairing state"
+                );
+                TlsBootstrapOutcome::FailedTransient
+            }
+        }
     }
 
     fn is_exited_ws_session(&self, peer: &str) -> bool {
@@ -481,6 +561,7 @@ impl SyncResolver {
             {
                 continue;
             }
+            self.note_telnet_v4_capability(peer, &version);
             // A live WebSocket can coexist with a stale HTTP address. Leave it
             // in place and verify the candidate over HTTP in that case.
             let socket = if self.ws_sessions().is_connected(peer) {
@@ -648,6 +729,7 @@ impl SyncResolver {
             SyncEvent::RemoveDevice { .. } => {
                 self.cancel_ws_fallback(&info.app_instance_id);
                 crate::pairing::lock(&self.exited_ws_sessions).remove(&info.app_instance_id);
+                crate::pairing::lock(&self.v4_capable_peers).remove(&info.app_instance_id);
                 self.forget_advertised(&info.app_instance_id);
                 self.sync_device_manager.remove_device(&info).await?;
             }
@@ -922,6 +1004,40 @@ impl SyncResolver {
             {
                 self.mark_peer_authenticated(&info.app_instance_id);
                 self.cancel_ws_fallback(&info.app_instance_id);
+                if self.ws_sessions().is_session_tls(&info.app_instance_id) == Some(false) {
+                    let already_ratcheted = self
+                        .secure_store
+                        .peer_min_transport_version(&info.app_instance_id)
+                        .is_ok_and(|v| v >= MAX_TRANSPORT_VERSION);
+                    if already_ratcheted {
+                        if self
+                            .ws_sessions()
+                            .close_plaintext_peer(&info.app_instance_id)
+                            && let Some(host) = &info.connect_host_address
+                            && !self.is_self_endpoint(host, port(info))
+                        {
+                            self.attempt_websocket_upgrade(info, host);
+                        }
+                        return Ok(info.connect_state);
+                    }
+                    if self.needs_v4_bootstrap(&info.app_instance_id)
+                        && let Some(host) = &info.connect_host_address
+                        && !self.is_self_endpoint(host, port(info))
+                        && matches!(
+                            self.try_tls_bootstrap(&info.app_instance_id, host, port(info))
+                                .await,
+                            TlsBootstrapOutcome::Upgraded | TlsBootstrapOutcome::AlreadyUpgraded
+                        )
+                    {
+                        if self
+                            .ws_sessions()
+                            .close_plaintext_peer(&info.app_instance_id)
+                        {
+                            self.attempt_websocket_upgrade(info, host);
+                        }
+                        return Ok(info.connect_state);
+                    }
+                }
                 if self.is_pending_heartbeat_advertise(&info.app_instance_id)
                     && let Some(host) = &info.connect_host_address
                 {
@@ -1048,6 +1164,7 @@ impl SyncResolver {
                 .await
             {
                 if self.telnet_identity_accepted(&result, app_instance_id) {
+                    self.note_telnet_v4_capability(app_instance_id, &result);
                     return Some((freshest.clone(), result.version_relation));
                 }
                 // The only sign that tells "reached the wrong device" from "unreachable"
@@ -1063,7 +1180,10 @@ impl SyncResolver {
         self.telnet_helper
             .switch_host(&ordered, port, Some(app_instance_id), SLOW_TIMEOUT)
             .await
-            .map(|(host_info, result)| (host_info, result.version_relation))
+            .map(|(host_info, result)| {
+                self.note_telnet_v4_capability(app_instance_id, &result);
+                (host_info, result.version_relation)
+            })
     }
 
     fn attempt_websocket_upgrade(&self, info: &SyncRuntimeInfo, host: &str) {
@@ -1225,10 +1345,100 @@ impl SyncResolver {
             None
         };
 
-        let result = self
+        let mut proactive_bootstrap_tried = false;
+        if self.needs_v4_bootstrap(target_app_instance_id) {
+            proactive_bootstrap_tried = true;
+            if matches!(
+                self.try_tls_bootstrap(target_app_instance_id, host, port)
+                    .await,
+                TlsBootstrapOutcome::Upgraded
+            ) {
+                self.ws_sessions()
+                    .close_plaintext_peer(target_app_instance_id);
+            }
+        }
+
+        let mut result = self
             .sync_client_api
-            .heartbeat_with_remote_addr(advertise_sync_info.as_ref(), target_app_instance_id, &to)
+            .heartbeat_with_details(advertise_sync_info.as_ref(), target_app_instance_id, &to)
             .await;
+
+        let should_reactive_bootstrap = match &result {
+            Err(ClientApiError::Failure(fail))
+                if fail.error_code == StandardErrorCode::TLS_BOOTSTRAP_REQUIRED.code() =>
+            {
+                true
+            }
+            Err(ClientApiError::Failure(fail))
+                if fail.error_code == StandardErrorCode::UNTRUSTED_IDENTITY.code()
+                    && self
+                        .secure_store
+                        .peer_min_transport_version(target_app_instance_id)
+                        .is_ok_and(|v| v < MAX_TRANSPORT_VERSION) =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if should_reactive_bootstrap {
+            let had_pinned_server_spki = self
+                .secure_store
+                .get_peer_transport_security(target_app_instance_id)
+                .ok()
+                .flatten()
+                .and_then(|entry| entry.pinned_spki_sha256)
+                .is_some();
+            self.note_peer_v4_capable(target_app_instance_id);
+            tracing::info!(
+                peer = %target_app_instance_id,
+                endpoint = %to,
+                "Peer requires TLS bootstrap before heartbeat; running 2-Step bootstrap"
+            );
+            match self
+                .sync_client_api
+                .bootstrap_tls_pin(target_app_instance_id, &to)
+                .await
+            {
+                Ok(_) => {
+                    self.ws_sessions()
+                        .close_plaintext_peer(target_app_instance_id);
+                    result = self
+                        .sync_client_api
+                        .heartbeat_with_details(
+                            advertise_sync_info.as_ref(),
+                            target_app_instance_id,
+                            &to,
+                        )
+                        .await;
+                }
+                Err(ClientApiError::Failure(fail))
+                    if had_pinned_server_spki
+                        && fail.error_code == StandardErrorCode::DECRYPT_FAIL.code() =>
+                {
+                    // `bootstrap_tls_pin` verified the server certificate against the local pin
+                    // before parsing the response, so `DECRYPT_FAIL` is authenticated by the
+                    // pinned peer itself.
+                    self.forget_last_advertised(target_app_instance_id);
+                    self.clear_observed_outbound_ip(target_app_instance_id);
+                    return sync_state::UNMATCHED;
+                }
+                Err(ClientApiError::EncryptFail) => {
+                    self.forget_last_advertised(target_app_instance_id);
+                    self.clear_observed_outbound_ip(target_app_instance_id);
+                    return sync_state::UNMATCHED;
+                }
+                Err(err) => {
+                    tracing::info!(
+                        peer = %target_app_instance_id,
+                        endpoint = %to,
+                        "Reactive TLS bootstrap failed transiently ({err:?}); preserving keys"
+                    );
+                    self.forget_last_advertised(target_app_instance_id);
+                    self.clear_observed_outbound_ip(target_app_instance_id);
+                    return sync_state::DISCONNECTED;
+                }
+            }
+        }
 
         {
             let mut advertised = self
@@ -1253,17 +1463,35 @@ impl SyncResolver {
         }
 
         match result {
-            Ok((Some(version_relation), remote_addr)) => {
+            Ok((Some(version_relation), remote_addr, max_transport_version)) => {
                 let remote_ip = remote_addr.map(|addr| addr.ip().to_string());
                 self.record_observed_outbound_ip(target_app_instance_id, &to, remote_ip.as_deref());
                 callback.update_version_relation(version_relation);
+                if max_transport_version.is_some_and(|v| v >= MAX_TRANSPORT_VERSION) {
+                    self.note_peer_v4_capable(target_app_instance_id);
+                    if !proactive_bootstrap_tried
+                        && version_relation == VersionRelation::EqualTo
+                        && self
+                            .secure_store
+                            .peer_min_transport_version(target_app_instance_id)
+                            .is_ok_and(|v| v < MAX_TRANSPORT_VERSION)
+                        && matches!(
+                            self.try_tls_bootstrap(target_app_instance_id, host, port)
+                                .await,
+                            TlsBootstrapOutcome::Upgraded
+                        )
+                    {
+                        self.ws_sessions()
+                            .close_plaintext_peer(target_app_instance_id);
+                    }
+                }
                 if version_relation == VersionRelation::EqualTo {
                     sync_state::CONNECTED
                 } else {
                     sync_state::INCOMPATIBLE
                 }
             }
-            Ok((None, _)) => {
+            Ok((None, _, _)) => {
                 self.clear_observed_outbound_ip(target_app_instance_id);
                 tracing::info!("heartbeat success but versionRelation is null {to}");
                 sync_state::DISCONNECTED
@@ -1367,11 +1595,14 @@ impl SyncResolver {
             return;
         };
         let to = HostAndPort::new(host, port);
-        if let Ok((relation, remote_addr)) = self
+        if let Ok((relation, remote_addr, max_transport_version)) = self
             .sync_client_api
-            .heartbeat_with_remote_addr(Some(&advertise_sync_info), target_app_instance_id, &to)
+            .heartbeat_with_details(Some(&advertise_sync_info), target_app_instance_id, &to)
             .await
         {
+            if max_transport_version.is_some_and(|v| v >= MAX_TRANSPORT_VERSION) {
+                self.note_peer_v4_capable(target_app_instance_id);
+            }
             self.mark_peer_authenticated(target_app_instance_id);
             if relation.is_some() {
                 let remote_ip = remote_addr.map(|addr| addr.ip().to_string());
@@ -1528,6 +1759,13 @@ impl Drop for DiscoveryProbe<'_> {
     fn drop(&mut self) {
         crate::pairing::lock(self.in_flight).remove(self.peer);
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TlsBootstrapOutcome {
+    AlreadyUpgraded,
+    Upgraded,
+    FailedTransient,
 }
 
 /// The device's server port. A stored port out of range can only fail to connect.

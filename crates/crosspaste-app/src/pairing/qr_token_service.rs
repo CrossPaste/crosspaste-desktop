@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crosspaste_core::net::qr_code;
+use crosspaste_crypto::SpkiSha256;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -40,6 +41,7 @@ struct Inner {
 pub struct QrTokenService {
     network_interface_service: Arc<NetworkInterfaceService>,
     sync_info_factory: Arc<SyncInfoFactory>,
+    local_tls_spki_sha256: Option<SpkiSha256>,
     lifetime_millis: i64,
     clock: Clock,
     inner: Mutex<Inner>,
@@ -70,11 +72,20 @@ impl QrTokenService {
         Self {
             network_interface_service,
             sync_info_factory,
+            local_tls_spki_sha256: None,
             lifetime_millis: lifetime_millis.max(1),
             clock,
             inner: Mutex::new(Inner::default()),
             state_tx,
         }
+    }
+
+    /// Attaches this device's TLS certificate SPKI SHA-256 fingerprint to generated QR payloads
+    /// (`SyncInfo.appInfo.tlsCertSpkiSha256`) so v4 scanners can pin the server certificate on
+    /// first contact.
+    pub fn with_tls_spki_sha256(mut self, spki_sha256: SpkiSha256) -> Self {
+        self.local_tls_spki_sha256 = Some(spki_sha256);
+        self
     }
 
     pub fn subscribe(&self) -> watch::Receiver<QrTokenState> {
@@ -131,10 +142,13 @@ impl QrTokenService {
                     .into_iter()
                     .map(|info| info.to_host_info())
                     .collect();
-                let sync_info = service
+                let mut sync_info = service
                     .sync_info_factory
                     .create_sync_info(host_info_list)
                     .await;
+                if let Some(spki) = service.local_tls_spki_sha256 {
+                    sync_info.app_info.tls_cert_spki_sha256 = Some(spki.to_vec());
+                }
                 let payload = match qr_code::encode(&sync_info, token) {
                     Ok(payload) => payload,
                     Err(e) => {

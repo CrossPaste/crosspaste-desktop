@@ -13,11 +13,13 @@ use crosspaste_core::dto::pairing_v3::{
     PairingProofResponseV3, PairingProofV3,
 };
 use crosspaste_core::net::sync_info_header;
+use crosspaste_crypto::SpkiSha256;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use super::{ClientApiResult, request_json, request_unit};
 use crate::net::HostAndPort;
-use crate::net::paste_client::{DEFAULT_TIMEOUT, PasteClient, PasteResponse};
+use crate::net::paste_client::{DEFAULT_TIMEOUT, PasteClient, PasteResponse, TlsProbeError};
+use crate::net::sync_api::MAX_TRANSPORT_VERSION;
 use crate::net::sync_info_advertiser::SyncInfoAdvertiser;
 
 /// Port of Kotlin `PairingV3ClientApi.COMMIT_ADVERTISE_TIMEOUT`.
@@ -25,8 +27,17 @@ const COMMIT_ADVERTISE_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Result of sending a Pairing v3 `intent`, carrying the acceptor's offer and the TLS server
+/// certificate SPKI SHA-256 observed on the underlying TLS 1.3 connection when TLS was used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingIntentResponse {
+    pub offer: PairingOfferV3,
+    pub observed_server_spki: Option<SpkiSha256>,
+}
+
 /// The initiator → acceptor calls of pairing v3. Implemented by [`PairingV3ClientApi`] over
-/// HTTP; tests route the calls straight into a peer service's `handle_*` methods.
+/// TLS-First / session-pinned mTLS HTTP; tests route the calls straight into a peer service's
+/// `handle_*` methods.
 pub trait PairingV3Transport: Send + Sync {
     fn send_intent<'a>(
         &'a self,
@@ -34,11 +45,35 @@ pub trait PairingV3Transport: Send + Sync {
         to: &'a HostAndPort,
     ) -> BoxFuture<'a, ClientApiResult<PairingOfferV3>>;
 
+    fn send_intent_with_tls<'a>(
+        &'a self,
+        intent: &'a PairingIntentV3,
+        to: &'a HostAndPort,
+        _pinned_server_spki: Option<SpkiSha256>,
+    ) -> BoxFuture<'a, ClientApiResult<PairingIntentResponse>> {
+        Box::pin(async move {
+            let offer = self.send_intent(intent, to).await?;
+            Ok(PairingIntentResponse {
+                offer,
+                observed_server_spki: None,
+            })
+        })
+    }
+
     fn send_proof<'a>(
         &'a self,
         proof: &'a PairingProofV3,
         to: &'a HostAndPort,
     ) -> BoxFuture<'a, ClientApiResult<PairingProofResponseV3>>;
+
+    fn send_proof_with_tls<'a>(
+        &'a self,
+        proof: &'a PairingProofV3,
+        to: &'a HostAndPort,
+        _pinned_server_spki: Option<SpkiSha256>,
+    ) -> BoxFuture<'a, ClientApiResult<PairingProofResponseV3>> {
+        self.send_proof(proof, to)
+    }
 
     fn send_commit<'a>(
         &'a self,
@@ -46,11 +81,29 @@ pub trait PairingV3Transport: Send + Sync {
         to: &'a HostAndPort,
     ) -> BoxFuture<'a, ClientApiResult<PairingCommitAckV3>>;
 
+    fn send_commit_with_tls<'a>(
+        &'a self,
+        commit: &'a PairingCommitV3,
+        to: &'a HostAndPort,
+        _pinned_server_spki: Option<SpkiSha256>,
+    ) -> BoxFuture<'a, ClientApiResult<PairingCommitAckV3>> {
+        self.send_commit(commit, to)
+    }
+
     fn send_cancel<'a>(
         &'a self,
         cancel: &'a PairingCancelV3,
         to: &'a HostAndPort,
     ) -> BoxFuture<'a, ClientApiResult<()>>;
+
+    fn send_cancel_with_tls<'a>(
+        &'a self,
+        cancel: &'a PairingCancelV3,
+        to: &'a HostAndPort,
+        _pinned_server_spki: Option<SpkiSha256>,
+    ) -> BoxFuture<'a, ClientApiResult<()>> {
+        self.send_cancel(cancel, to)
+    }
 }
 
 /// The HTTP transport. Attaches a `crosspaste-sync-info` header to the commit when a
@@ -134,6 +187,64 @@ impl PairingV3Transport for PairingV3ClientApi {
         Box::pin(async move { request_json(self.post(intent, to, "intent").await) })
     }
 
+    fn send_intent_with_tls<'a>(
+        &'a self,
+        intent: &'a PairingIntentV3,
+        to: &'a HostAndPort,
+        pinned_server_spki: Option<SpkiSha256>,
+    ) -> BoxFuture<'a, ClientApiResult<PairingIntentResponse>> {
+        Box::pin(async move {
+            let https_url = to.https_url("sync/pairing/v3/intent");
+            if let Some(spki) = pinned_server_spki {
+                let offer = request_json(
+                    self.paste_client
+                        .post_session_pinned_mtls(
+                            intent,
+                            spki,
+                            None,
+                            HeaderMap::new(),
+                            &https_url,
+                            DEFAULT_TIMEOUT,
+                        )
+                        .await,
+                )?;
+                return Ok(PairingIntentResponse {
+                    offer,
+                    observed_server_spki: Some(spki),
+                });
+            }
+            match self
+                .paste_client
+                .post_recording_mtls(intent, HeaderMap::new(), &https_url, DEFAULT_TIMEOUT)
+                .await
+            {
+                Ok((response, observed_spki)) => {
+                    let offer = request_json(Ok(response))?;
+                    Ok(PairingIntentResponse {
+                        offer,
+                        observed_server_spki: Some(observed_spki),
+                    })
+                }
+                Err(TlsProbeError::FallbackEligible(err)) => {
+                    if self
+                        .paste_client
+                        .secure_store()
+                        .peer_min_transport_version(&intent.target_app_instance_id)
+                        .is_ok_and(|v| v >= MAX_TRANSPORT_VERSION)
+                    {
+                        return Err(err);
+                    }
+                    let offer = request_json(self.post(intent, to, "intent").await)?;
+                    Ok(PairingIntentResponse {
+                        offer,
+                        observed_server_spki: None,
+                    })
+                }
+                Err(TlsProbeError::Terminal(err)) => Err(err),
+            }
+        })
+    }
+
     fn send_proof<'a>(
         &'a self,
         proof: &'a PairingProofV3,
@@ -142,10 +253,46 @@ impl PairingV3Transport for PairingV3ClientApi {
         Box::pin(async move { request_json(self.post(proof, to, "proof").await) })
     }
 
+    fn send_proof_with_tls<'a>(
+        &'a self,
+        proof: &'a PairingProofV3,
+        to: &'a HostAndPort,
+        pinned_server_spki: Option<SpkiSha256>,
+    ) -> BoxFuture<'a, ClientApiResult<PairingProofResponseV3>> {
+        Box::pin(async move {
+            if let Some(spki) = pinned_server_spki {
+                let url = to.https_url("sync/pairing/v3/proof");
+                request_json(
+                    self.paste_client
+                        .post_session_pinned_mtls(
+                            proof,
+                            spki,
+                            None,
+                            HeaderMap::new(),
+                            &url,
+                            DEFAULT_TIMEOUT,
+                        )
+                        .await,
+                )
+            } else {
+                request_json(self.post(proof, to, "proof").await)
+            }
+        })
+    }
+
     fn send_commit<'a>(
         &'a self,
         commit: &'a PairingCommitV3,
         to: &'a HostAndPort,
+    ) -> BoxFuture<'a, ClientApiResult<PairingCommitAckV3>> {
+        self.send_commit_with_tls(commit, to, None)
+    }
+
+    fn send_commit_with_tls<'a>(
+        &'a self,
+        commit: &'a PairingCommitV3,
+        to: &'a HostAndPort,
+        pinned_server_spki: Option<SpkiSha256>,
     ) -> BoxFuture<'a, ClientApiResult<PairingCommitAckV3>> {
         Box::pin(async move {
             let mut headers = HeaderMap::new();
@@ -154,7 +301,23 @@ impl PairingV3Transport for PairingV3ClientApi {
             {
                 headers.insert(HeaderName::from_static(sync_info_header::HEADER), value);
             }
-            request_json(self.post_with_headers(commit, to, "commit", headers).await)
+            if let Some(spki) = pinned_server_spki {
+                let url = to.https_url("sync/pairing/v3/commit");
+                request_json(
+                    self.paste_client
+                        .post_session_pinned_mtls(
+                            commit,
+                            spki,
+                            None,
+                            headers,
+                            &url,
+                            DEFAULT_TIMEOUT,
+                        )
+                        .await,
+                )
+            } else {
+                request_json(self.post_with_headers(commit, to, "commit", headers).await)
+            }
         })
     }
 
@@ -164,6 +327,33 @@ impl PairingV3Transport for PairingV3ClientApi {
         to: &'a HostAndPort,
     ) -> BoxFuture<'a, ClientApiResult<()>> {
         Box::pin(async move { request_unit(self.post(cancel, to, "cancel").await) })
+    }
+
+    fn send_cancel_with_tls<'a>(
+        &'a self,
+        cancel: &'a PairingCancelV3,
+        to: &'a HostAndPort,
+        pinned_server_spki: Option<SpkiSha256>,
+    ) -> BoxFuture<'a, ClientApiResult<()>> {
+        Box::pin(async move {
+            if let Some(spki) = pinned_server_spki {
+                let url = to.https_url("sync/pairing/v3/cancel");
+                request_unit(
+                    self.paste_client
+                        .post_session_pinned_mtls(
+                            cancel,
+                            spki,
+                            None,
+                            HeaderMap::new(),
+                            &url,
+                            DEFAULT_TIMEOUT,
+                        )
+                        .await,
+                )
+            } else {
+                request_unit(self.post(cancel, to, "cancel").await)
+            }
+        })
     }
 }
 

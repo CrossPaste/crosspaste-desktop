@@ -7,14 +7,23 @@ use std::sync::Arc;
 use crosspaste_core::dto::sync::{
     AuthenticatedControlRequest, ControlChallenge, ControlOperation, SyncInfo,
 };
+use crosspaste_core::dto::tls::{
+    TLS_BOOTSTRAP_CHALLENGE_PATH, TLS_BOOTSTRAP_CONFIRM_PATH, TlsBootstrapChallengeResponse,
+    TlsBootstrapConfirmRequest, TlsBootstrapConfirmResponse,
+};
 use crosspaste_core::exception::StandardErrorCode;
-use crosspaste_crypto::SecureMessageProcessor;
+use crosspaste_crypto::tls_bootstrap::{
+    TLS_BOOTSTRAP_CHALLENGE_ID_SIZE, TLS_BOOTSTRAP_NONCE_SIZE, TlsBootstrapTranscript,
+    compute_client_bootstrap_mac, verify_server_bootstrap_mac,
+};
+use crosspaste_crypto::{SecureMessageProcessor, SpkiSha256, random_bytes};
 
 use super::{ClientApiError, ClientApiResult, check_response, request_json, request_unit};
 use crate::net::HostAndPort;
 use crate::net::paste_client::{DEFAULT_TIMEOUT, PasteClient, Target};
 use crate::net::sync_api::{
-    ENDPOINT_PROOF_PREFIX, VersionRelation, endpoint_proof_message, parse_version_relation,
+    ENDPOINT_PROOF_PREFIX, HEADER_MAX_TRANSPORT_VERSION, MAX_TRANSPORT_VERSION, VersionRelation,
+    endpoint_proof_message, parse_version_relation,
 };
 
 pub struct SyncClientApi {
@@ -80,6 +89,19 @@ impl SyncClientApi {
         target_app_instance_id: &str,
         to: &HostAndPort,
     ) -> ClientApiResult<(Option<VersionRelation>, Option<SocketAddr>)> {
+        self.heartbeat_with_details(sync_info, target_app_instance_id, to)
+            .await
+            .map(|(relation, addr, _)| (relation, addr))
+    }
+
+    /// Same as [`Self::heartbeat_with_remote_addr`], also returning the peer's advertised
+    /// `X-CrossPaste-Max-Transport-Version` header value when present.
+    pub async fn heartbeat_with_details(
+        &self,
+        sync_info: Option<&SyncInfo>,
+        target_app_instance_id: &str,
+        to: &HostAndPort,
+    ) -> ClientApiResult<(Option<VersionRelation>, Option<SocketAddr>, Option<i32>)> {
         let use_tls = self.paste_client.peer_uses_tls(target_app_instance_id);
         let sent = match sync_info {
             Some(sync_info) => {
@@ -105,6 +127,11 @@ impl SyncClientApi {
         };
         let response = check_response(sent)?;
         let remote_addr = response.remote_addr;
+        let max_transport_version = response
+            .headers
+            .get(HEADER_MAX_TRANSPORT_VERSION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<i32>().ok());
         let version_relation = parse_version_relation(&response.body);
         if version_relation.is_none() {
             tracing::warn!(
@@ -112,7 +139,132 @@ impl SyncClientApi {
                 String::from_utf8_lossy(&response.body)
             );
         }
-        Ok((version_relation, remote_addr))
+        Ok((version_relation, remote_addr, max_transport_version))
+    }
+
+    /// Executes the Protocol v4 2-Step Challenge-Confirm TLS certificate bootstrap with an
+    /// existing paired peer, verifying mutual `PeerAuthenticator` HMACs over both real TLS
+    /// certificate SPKI fingerprints before atomically persisting the peer's pin and ratcheting
+    /// `min_transport_version` to `4`.
+    pub async fn bootstrap_tls_pin(
+        &self,
+        target_app_instance_id: &str,
+        to: &HostAndPort,
+    ) -> ClientApiResult<SpkiSha256> {
+        let secure_store = self.paste_client.secure_store();
+        let processor = secure_store
+            .get_message_processor(target_app_instance_id)
+            .map_err(|e| {
+                tracing::error!(
+                    peer = %target_app_instance_id,
+                    "TLS bootstrap failed loading message processor: {e}"
+                );
+                ClientApiError::EncryptFail
+            })?;
+
+        // Step 1: Unpinned mTLS GET `/sync/tls/bootstrap/challenge` capturing the server SPKI.
+        let existing_pin = secure_store
+            .get_peer_transport_security(target_app_instance_id)
+            .map_err(|_| ClientApiError::UnknownError)?
+            .and_then(|entry| entry.pinned_spki_sha256);
+        let challenge_url = to.https_url(TLS_BOOTSTRAP_CHALLENGE_PATH.trim_start_matches('/'));
+        let (challenge_resp, observed_server_spki) = self
+            .paste_client
+            .get_recording_mtls(target_app_instance_id, &challenge_url, DEFAULT_TIMEOUT)
+            .await?;
+
+        // Anti-overwrite & peer-identity guard BEFORE parsing any server response or error:
+        // if we already pinned a different certificate for this peer, refuse immediately so a
+        // rogue server or stale IP cannot inject spoofed errors (e.g., DECRYPT_FAIL).
+        if let Some(existing) = existing_pin
+            && existing != observed_server_spki
+        {
+            tracing::warn!(
+                peer = %target_app_instance_id,
+                "Refused TLS bootstrap: server certificate does not match existing local pin"
+            );
+            return Err(ClientApiError::with_code(
+                StandardErrorCode::UNTRUSTED_IDENTITY,
+                "Server certificate does not match existing peer pin",
+            ));
+        }
+
+        let challenge: TlsBootstrapChallengeResponse = request_json(Ok(challenge_resp))?;
+        if challenge.challenge_id.len() != TLS_BOOTSTRAP_CHALLENGE_ID_SIZE
+            || challenge.server_nonce.len() != TLS_BOOTSTRAP_NONCE_SIZE
+        {
+            return Err(ClientApiError::with_code(
+                StandardErrorCode::UNTRUSTED_IDENTITY,
+                "Malformed TLS bootstrap challenge",
+            ));
+        }
+
+        // Step 2: Session-pinned mTLS POST `/sync/tls/bootstrap/confirm` pinned strictly to
+        // `observed_server_spki`.
+        let client_nonce = random_bytes(TLS_BOOTSTRAP_NONCE_SIZE);
+        let local_spki = *secure_store.tls_identity().spki_sha256();
+        let transcript = TlsBootstrapTranscript {
+            initiator_app_instance_id: self.paste_client.app_instance_id(),
+            responder_app_instance_id: target_app_instance_id,
+            client_spki_sha256: &local_spki,
+            server_spki_sha256: &observed_server_spki,
+            challenge_id: &challenge.challenge_id,
+            client_nonce: &client_nonce,
+            server_nonce: &challenge.server_nonce,
+        };
+        let client_mac = compute_client_bootstrap_mac(&processor, &transcript);
+        let confirm_req = TlsBootstrapConfirmRequest {
+            challenge_id: challenge.challenge_id.clone(),
+            client_nonce: client_nonce.clone(),
+            client_spki_sha256: local_spki.to_vec(),
+            client_mac: client_mac.to_vec(),
+        };
+        let confirm_url = to.https_url(TLS_BOOTSTRAP_CONFIRM_PATH.trim_start_matches('/'));
+        let confirm_resp: TlsBootstrapConfirmResponse = request_json(
+            self.paste_client
+                .post_session_pinned_mtls(
+                    &confirm_req,
+                    observed_server_spki,
+                    Some(target_app_instance_id),
+                    reqwest::header::HeaderMap::new(),
+                    &confirm_url,
+                    DEFAULT_TIMEOUT,
+                )
+                .await,
+        )?;
+        if !verify_server_bootstrap_mac(&processor, &transcript, &confirm_resp.server_mac) {
+            tracing::warn!(
+                peer = %target_app_instance_id,
+                "Rejected TLS bootstrap confirm response with invalid serverMac"
+            );
+            return Err(ClientApiError::with_code(
+                StandardErrorCode::UNTRUSTED_IDENTITY,
+                "Invalid server TLS bootstrap MAC",
+            ));
+        }
+
+        secure_store
+            .save_peer_tls_pin(
+                target_app_instance_id,
+                &observed_server_spki,
+                MAX_TRANSPORT_VERSION,
+            )
+            .map_err(|e| {
+                tracing::error!(
+                    peer = %target_app_instance_id,
+                    "Failed to persist peer TLS pin after bootstrap: {e}"
+                );
+                ClientApiError::with_code(
+                    StandardErrorCode::UNTRUSTED_IDENTITY,
+                    "Failed to persist peer TLS pin",
+                )
+            })?;
+        tracing::info!(
+            peer = %target_app_instance_id,
+            min_transport_version = MAX_TRANSPORT_VERSION,
+            "Completed client TLS bootstrap and pinned peer certificate"
+        );
+        Ok(observed_server_spki)
     }
 
     /// Verify a fresh proof from an HTTP endpoint using the current pairing key.

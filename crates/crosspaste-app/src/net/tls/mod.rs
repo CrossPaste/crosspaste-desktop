@@ -7,6 +7,8 @@ pub mod server_config;
 pub mod verifier;
 
 #[cfg(test)]
+mod bootstrap_pairing_tests;
+#[cfg(test)]
 mod client_tests;
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,1883 @@
+//! Step 6 end-to-end and security tests covering:
+//! - Protocol v4 2-Step TLS Bootstrap (`GET /sync/tls/bootstrap/challenge`,
+//!   `POST /sync/tls/bootstrap/confirm`) and `SyncResolver` automatic migration:
+//!   - Scenario A: sequential upgrade from legacy v3 plaintext (`ws://`) to dual-stack v4 mTLS (`wss://`)
+//!   - Scenario B: simultaneous upgrade `TLS_BOOTSTRAP_REQUIRED` (`428`) recovery without deleting
+//!     keys, plus concurrent A→B / B→A bootstrap convergence
+//!   - Scenario C①: half-upgraded confirm packet-loss recovery (`426` -> idempotent replay)
+//!   - Scenario C②: single-side wipe-and-reinstall (`DECRYPT_FAIL` -> `UNVERIFIED`)
+//!   - Security: plaintext `426`, missing client cert, tampered `clientSpkiSha256`/`clientMac`/
+//!     `serverMac`, replay rejection, anti-overwrite protection, and reverse SPKI uniqueness
+//! - Pairing v3 TLS Channel Binding:
+//!   - Full v4↔v4 pairing over real dual-stack `PasteServer::with_tls` + `PairingV3ClientApi`
+//!     binding both SPKIs in `negotiated_capabilities`, atomically persisting `CryptPublicKey` +
+//!     `PeerTransportSecurity(spki, 4)`, and immediately connecting via mTLS + `wss://`
+//!   - PIN rotation + `refresh_offer` over session-pinned mTLS
+//!   - v4 initiator smooth fallback to legacy v3 plaintext acceptor
+//!   - MITM tampering rejection (mismatched `initiatorTlsSpkiSha256`, swapped cert on `proof`,
+//!     TLS stripping / mismatched `acceptorTlsSpkiSha256` on `offer`)
+//! - QR Pairing TLS Binding:
+//!   - `QrTokenService::with_tls_spki_sha256` embeds `tlsCertSpkiSha256` in QR `SyncInfo`
+//!   - `/sync/trust` verifies `clientTlsSpkiSha256` + `clientTlsSpkiSignature` against real mTLS
+//!     client cert and atomically persists `CryptPublicKey` + `PeerTransportSecurity(spki, 4)`
+//!   - Rejects forged signature, mismatched cert, half-specified fields, and plaintext TLS binding,
+//!     while preserving legacy v3 plaintext QR trust compatibility
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::routing::{get, post};
+use crosspaste_core::app_info::AppInfo;
+use crosspaste_core::dto::pairing_v3::{
+    PairingCancelV3, PairingCommitAckV3, PairingCommitV3, PairingIntentV3, PairingOfferV3,
+    PairingProofResponseV3, PairingProofV3, PairingV3ErrorCode,
+};
+use crosspaste_core::dto::secure::{PairingRequest, TrustRequest, TrustResponse};
+use crosspaste_core::dto::sync::{EndpointInfo, HostInfo, SyncInfo};
+use crosspaste_core::dto::tls::{
+    TLS_BOOTSTRAP_CHALLENGE_PATH, TLS_BOOTSTRAP_CONFIRM_PATH, TlsBootstrapChallengeResponse,
+    TlsBootstrapConfirmRequest, TlsBootstrapConfirmResponse,
+};
+use crosspaste_core::exception::StandardErrorCode;
+use crosspaste_core::net::fail::FailResponse;
+use crosspaste_core::net::qr_code;
+use crosspaste_core::platform::Platform;
+use crosspaste_crypto::key_pair::decode_public_key;
+use crosspaste_crypto::pairing::transcript_codec::encode_intent_signature_payload;
+use crosspaste_crypto::pairing::{NONCE_SIZE, REQUEST_ID_SIZE, Spake2PakeProvider};
+use crosspaste_crypto::signature::{sign_data, sign_pairing_request, verify_pairing_response};
+use crosspaste_crypto::tls_bootstrap::{
+    TLS_BOOTSTRAP_CHALLENGE_ID_SIZE, TLS_BOOTSTRAP_NONCE_SIZE, TlsBootstrapTranscript,
+    compute_client_bootstrap_mac, sign_qr_tls_binding,
+};
+use crosspaste_crypto::{SecureKeyPair, SpkiSha256, TlsIdentity, random_bytes};
+use crosspaste_storage::Database;
+use crosspaste_storage::paste::SqlPasteDao;
+use crosspaste_storage::path::UserDataPathProvider;
+use crosspaste_storage::secure::SqlSecureDao;
+use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, sync_state};
+use tokio::sync::watch;
+
+use crate::app_info_factory::create_app_info;
+use crate::config::{AppConfig, PasteSyncConfig};
+use crate::endpoint_info_factory::EndpointInfoFactory;
+use crate::net::HostAndPort;
+use crate::net::client_api::pairing_v3::{
+    BoxFuture, PairingIntentResponse, PairingV3ClientApi, PairingV3Transport,
+};
+use crate::net::client_api::sync::SyncClientApi;
+use crate::net::client_api::{ClientApiError, ClientApiResult};
+use crate::net::network_interface::{
+    DiscoverySelection, NetworkInterfaceInfo, NetworkInterfaceService,
+};
+use crate::net::paste_client::{
+    DEFAULT_TIMEOUT, HEADER_APP_INSTANCE_ID, HEADER_TARGET_APP_INSTANCE_ID, PasteClient,
+};
+use crate::net::routing::paste::PasteRouting;
+use crate::net::routing::pull::PullRouting;
+use crate::net::routing::sync::SyncRouting;
+use crate::net::server::{PasteServer, server_module};
+use crate::net::sync_api::{MAX_TRANSPORT_VERSION, VersionRelation};
+use crate::net::sync_info_factory::SyncInfoFactory;
+use crate::net::ws::{WsClientConnector, WsSessionManager};
+use crate::pairing::acceptance_window::{PairingAcceptanceWindow, WindowOpenSource};
+use crate::pairing::protocol_service::{
+    PairingProtocolV3Service, PairingV3PinResult, PairingV3RefreshResult, PairingV3StartResult,
+    PairingV3Timings,
+};
+use crate::pairing::qr_token_service::QrTokenService;
+use crate::pairing::rate_limiter::{DEFAULT_MAX_GLOBAL, DEFAULT_WINDOW_MILLIS, PairingRateLimiter};
+use crate::pairing::receipt_cache::PairingReceiptCache;
+use crate::pairing::session_store::PairingSessionStore;
+use crate::pairing::{MAX_ACCEPTOR_PROOF_FAILURES, system_clock};
+use crate::secure::SecureStore;
+use crate::sync::paste_sync_service::PasteSyncService;
+use crate::sync::push_session_manager::PushSessionManager;
+use crate::sync::sync_event::{ResolveCallback, SyncEvent};
+use crate::sync::sync_manager::SyncManager;
+use crate::sync::sync_polling_manager::SyncPollingManager;
+use crate::sync::sync_resolver::SyncResolver;
+use crate::sync::test_support::{LOOPBACK, wait_until};
+
+fn pinned_spki(store: &SecureStore, peer: &str) -> Option<SpkiSha256> {
+    store
+        .get_peer_transport_security(peer)
+        .unwrap()
+        .and_then(|entry| entry.pinned_spki_sha256)
+}
+
+/// Full peer node with real `PasteServer` (TLS or legacy plaintext), `SyncResolver`,
+/// `PairingProtocolV3Service`, `QrTokenService`, and `WsSessionManager`.
+struct Step6Peer {
+    id: String,
+    app_info: AppInfo,
+    secure_store: Arc<SecureStore>,
+    paste_client: Arc<PasteClient>,
+    sync_client_api: Arc<SyncClientApi>,
+    pairing_service: Arc<PairingProtocolV3Service>,
+    qr_token_service: Arc<QrTokenService>,
+    sync_runtime_dao: Arc<SqlSyncRuntimeInfoDao>,
+    sync_resolver: Arc<SyncResolver>,
+    sync_manager: Arc<SyncManager>,
+    ws_connector: WsClientConnector,
+    ws_sessions: Arc<WsSessionManager>,
+    server: Option<PasteServer>,
+    port: u16,
+    _temp_dir: tempfile::TempDir,
+}
+
+impl Step6Peer {
+    async fn start(id: &str, enable_tls: bool) -> Self {
+        let key_pair = Arc::new(SecureKeyPair::generate());
+        let tls_identity = Arc::new(TlsIdentity::generate());
+        Self::start_with_identity(id, enable_tls, key_pair, tls_identity, None).await
+    }
+
+    async fn start_with_identity(
+        id: &str,
+        enable_tls: bool,
+        key_pair: Arc<SecureKeyPair>,
+        tls_identity: Arc<TlsIdentity>,
+        existing_db: Option<Arc<Database>>,
+    ) -> Self {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = existing_db.unwrap_or_else(|| Arc::new(Database::open_in_memory().unwrap()));
+        let secure_io = Arc::new(SqlSecureDao::new(db.clone()));
+        let secure_store = Arc::new(SecureStore::with_tls_identity(
+            key_pair,
+            tls_identity,
+            secure_io,
+        ));
+
+        let mut app_info = create_app_info(id.to_owned());
+        if !enable_tls {
+            app_info.max_transport_version = None;
+        }
+
+        let (port_tx, port_rx) = watch::channel(0u16);
+        let interfaces = vec![NetworkInterfaceInfo {
+            name: "lo-step6".into(),
+            network_prefix_length: 8,
+            host_address: LOOPBACK.into(),
+            is_likely_virtual: false,
+            kind: Default::default(),
+        }];
+        let network_interface_service = Arc::new(NetworkInterfaceService::with_enumerate(
+            DiscoverySelection {
+                enable_discovery: true,
+                use_network_interfaces: "[]".into(),
+            },
+            Box::new(move || interfaces.clone()),
+        ));
+        let endpoint_info_factory =
+            EndpointInfoFactory::new(port_rx, crate::platform_utils::platform().clone())
+                .with_device_id(format!("dev-{id}"));
+        let sync_info_factory = Arc::new(SyncInfoFactory::new(
+            app_info.clone(),
+            endpoint_info_factory,
+        ));
+
+        let paste_client = Arc::new(PasteClient::new(id.to_owned(), secure_store.clone()));
+        let sync_client_api = Arc::new(SyncClientApi::new(paste_client.clone()));
+        let pairing_transport = Arc::new(PairingV3ClientApi::new(paste_client.clone()));
+
+        let clock = system_clock();
+        let acceptance_window = Arc::new(PairingAcceptanceWindow::new(
+            MAX_ACCEPTOR_PROOF_FAILURES,
+            clock.clone(),
+        ));
+        acceptance_window.open(WindowOpenSource::Local, 60_000);
+        let pairing_service = Arc::new(PairingProtocolV3Service::new(
+            app_info.clone(),
+            pairing_transport,
+            Arc::new(Spake2PakeProvider::new()),
+            Arc::new(PairingReceiptCache::with_defaults(clock.clone())),
+            Arc::new(PairingRateLimiter::new(
+                10,
+                DEFAULT_MAX_GLOBAL,
+                DEFAULT_WINDOW_MILLIS,
+                clock.clone(),
+            )),
+            secure_store.clone(),
+            Arc::new(PairingSessionStore::with_defaults(clock.clone())),
+            acceptance_window.clone(),
+            Arc::new(|| true),
+            PairingV3Timings::default(),
+            clock.clone(),
+        ));
+
+        let qr_token_service = {
+            let svc = QrTokenService::new(
+                network_interface_service.clone(),
+                sync_info_factory.clone(),
+                clock,
+            );
+            let svc = if enable_tls {
+                svc.with_tls_spki_sha256(*secure_store.tls_identity().spki_sha256())
+            } else {
+                svc
+            };
+            Arc::new(svc)
+        };
+
+        let sync_runtime_dao = Arc::new(SqlSyncRuntimeInfoDao::new(db.clone()));
+        let paths = Arc::new(UserDataPathProvider::new(temp_dir.path().to_path_buf()));
+        let paste_dao = Arc::new(SqlPasteDao::new(
+            app_info.clone(),
+            db.clone(),
+            paths.clone(),
+        ));
+        let ws_sessions = Arc::new(WsSessionManager::default());
+        let app_config = AppConfig::default();
+        let (paste_sync, _rx) = PasteSyncService::new(
+            id.to_owned(),
+            paste_dao.clone(),
+            sync_runtime_dao.clone(),
+            paste_client.clone(),
+            ws_sessions.clone(),
+            &app_config,
+        );
+        let paste_sync = Arc::new(paste_sync);
+        let ws_connector =
+            WsClientConnector::new(app_info.clone(), secure_store.clone(), ws_sessions.clone())
+                .with_paste_sync(paste_sync.clone());
+
+        let sync_resolver = Arc::new(
+            crate::sync::sync_resolver::test_support::sync_resolver_with_websocket(
+                id,
+                sync_runtime_dao.clone(),
+                secure_store.clone(),
+                network_interface_service.clone(),
+                sync_info_factory.clone(),
+                ws_connector.clone(),
+            )
+            .with_ws_fallback_grace(Duration::from_millis(50)),
+        );
+        sync_resolver.attach_pairing_v3(&pairing_service);
+        let sync_manager = Arc::new(SyncManager::new(
+            sync_resolver.clone(),
+            sync_runtime_dao.clone(),
+        ));
+
+        let sync_routing = Arc::new(SyncRouting {
+            app_info: app_info.clone(),
+            network_interface_service,
+            secure_store: secure_store.clone(),
+            sync_info_factory,
+            sync_manager: sync_manager.clone(),
+            control_challenge_store: Default::default(),
+            enable_remote_show_pairing_code: true,
+            config_manager: None,
+            acceptance_window,
+            show_pairing_code_tx: None,
+            qr_token_service: Some(qr_token_service.clone()),
+            qr_rate_limiter: None,
+            version_coordinator: None,
+            pairing_v3_service: Some(pairing_service.clone()),
+            nearby_devices: None,
+        });
+        let pull = Arc::new(PullRouting::new(
+            id.to_owned(),
+            paste_dao.clone(),
+            sync_manager.clone(),
+            PasteSyncConfig::default(),
+        ));
+        let paste = Arc::new(
+            PasteRouting::new(
+                id.to_owned(),
+                sync_manager.clone(),
+                paste_dao,
+                8,
+                Arc::new(PushSessionManager::new(
+                    Arc::new(SqlPasteDao::new(
+                        app_info.clone(),
+                        db.clone(),
+                        paths.clone(),
+                    )),
+                    paths,
+                    secure_store.secure_key_pair().clone(),
+                    &app_config,
+                )),
+            )
+            .with_paste_sync(paste_sync),
+        );
+
+        let router = server_module(
+            pairing_service.clone(),
+            secure_store.clone(),
+            sync_routing,
+            pull,
+            paste,
+            ws_connector.clone(),
+        );
+        let server = PasteServer::new(0, router, port_tx);
+        let server = if enable_tls {
+            server.with_tls(secure_store.clone()).unwrap()
+        } else {
+            server
+        };
+        let port = server.start().await.unwrap();
+
+        Self {
+            id: id.to_owned(),
+            app_info,
+            secure_store,
+            paste_client,
+            sync_client_api,
+            pairing_service,
+            qr_token_service,
+            sync_runtime_dao,
+            sync_resolver,
+            sync_manager,
+            ws_connector,
+            ws_sessions,
+            server: Some(server),
+            port,
+            _temp_dir: temp_dir,
+        }
+    }
+
+    fn endpoint(&self) -> HostAndPort {
+        HostAndPort::new(LOOPBACK, self.port)
+    }
+
+    fn spki(&self) -> SpkiSha256 {
+        *self.secure_store.tls_identity().spki_sha256()
+    }
+
+    fn displayed_pin_for(&self, peer_id: &str) -> Option<(String, i64)> {
+        self.pairing_service
+            .session_store()
+            .subscribe_ui_sessions()
+            .borrow()
+            .iter()
+            .find(|card| card.peer_app_instance_id == peer_id && !card.state.is_terminal())
+            .and_then(|card| card.pin.clone().map(|pin| (pin, card.token_generation)))
+    }
+
+    fn sync_info_for_peer(&self) -> SyncInfo {
+        SyncInfo {
+            app_info: self.app_info.clone(),
+            endpoint_info: EndpointInfo {
+                device_id: format!("dev-{}", self.id),
+                device_name: self.id.clone(),
+                host_info_list: vec![HostInfo {
+                    network_prefix_length: 8,
+                    host_address: LOOPBACK.into(),
+                    last_seen: 1,
+                }],
+                port: i32::from(self.port),
+                platform: Platform {
+                    name: Platform::MACOS.to_owned(),
+                    arch: "aarch64".to_owned(),
+                    bit_mode: 64,
+                    version: "15.0".to_owned(),
+                },
+            },
+        }
+    }
+
+    /// Saves a legacy v3 pairing key (`CryptPublicKey` only, no TLS pin, `min_transport_version = 3`)
+    /// and inserts a runtime row pointing to `peer`.
+    fn pair_v3_with(&self, peer: &Step6Peer) {
+        self.secure_store
+            .save_crypt_public_key(
+                &peer.id,
+                &peer.secure_store.secure_key_pair().crypt_public_key_bytes(),
+            )
+            .unwrap();
+        self.sync_runtime_dao
+            .insert_or_update_sync_info(&peer.sync_info_for_peer(), None)
+            .unwrap();
+    }
+
+    async fn resolve_peer(&self, peer_id: &str, force: bool) -> i32 {
+        let info = self
+            .sync_runtime_dao
+            .get_sync_runtime_info(peer_id)
+            .unwrap()
+            .expect("peer runtime info must exist");
+        let polling = Arc::new(SyncPollingManager::new());
+        let (version_tx, _version_rx) = watch::channel(VersionRelation::EqualTo);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let callback = ResolveCallback::new(Arc::new(version_tx), Some(polling), Some(tx));
+        let event = if force {
+            SyncEvent::ForceResolve {
+                sync_runtime_info: info,
+                callback,
+            }
+        } else {
+            SyncEvent::Resolve {
+                sync_runtime_info: info,
+                callback,
+            }
+        };
+        self.sync_resolver.emit_event(event).await;
+        rx.await.unwrap()
+    }
+
+    async fn stop(mut self) {
+        self.qr_token_service.stop();
+        self.sync_manager.stop();
+        self.ws_sessions.stop().await;
+        if let Some(server) = self.server.take() {
+            server.stop().await;
+        }
+    }
+}
+
+fn pair_v3_mutually(a: &Step6Peer, b: &Step6Peer) {
+    a.pair_v3_with(b);
+    b.pair_v3_with(a);
+}
+
+#[tokio::test]
+async fn scenario_a_sequential_upgrade_from_v3_plaintext_to_v4_mtls_and_wss() {
+    // Peer A is already v4; Peer B starts as a legacy v3 plaintext-only server.
+    // Give A a lexicographically larger ID so A is the preferred WS initiator.
+    let peer_a = Step6Peer::start("peer-z-v4", true).await;
+    let peer_b_key = Arc::new(SecureKeyPair::generate());
+    let peer_b_tls = Arc::new(TlsIdentity::generate());
+    let peer_b_db = Arc::new(Database::open_in_memory().unwrap());
+    let peer_b_v3 = Step6Peer::start_with_identity(
+        "peer-a-upgrading",
+        false,
+        peer_b_key.clone(),
+        peer_b_tls.clone(),
+        Some(peer_b_db.clone()),
+    )
+    .await;
+
+    pair_v3_mutually(&peer_a, &peer_b_v3);
+
+    // Phase 1: A resolves legacy v3 peer B -> connects over plaintext HTTP + ws:// without deleting key.
+    let state_v3 = peer_a.resolve_peer(&peer_b_v3.id, false).await;
+    assert_eq!(state_v3, sync_state::CONNECTED);
+    assert!(
+        peer_a
+            .secure_store
+            .exist_crypt_public_key(&peer_b_v3.id)
+            .unwrap()
+    );
+    assert_eq!(
+        peer_a
+            .secure_store
+            .peer_min_transport_version(&peer_b_v3.id)
+            .unwrap(),
+        3
+    );
+    assert_eq!(pinned_spki(&peer_a.secure_store, &peer_b_v3.id), None);
+    wait_until(|| peer_a.ws_sessions.is_session_tls(&peer_b_v3.id) == Some(false)).await;
+
+    // Phase 2: Peer B upgrades in place to dual-stack v4 (same identity + same DB with A's v3 key).
+    let b_id = peer_b_v3.id.clone();
+    peer_b_v3.stop().await;
+    wait_until(|| !peer_a.ws_sessions.is_connected(&b_id)).await;
+
+    let peer_b_v4 =
+        Step6Peer::start_with_identity(&b_id, true, peer_b_key, peer_b_tls, Some(peer_b_db)).await;
+    // Update B's new listening port in A's runtime info (as mDNS / reconnect discovery would).
+    peer_a
+        .sync_runtime_dao
+        .insert_or_update_sync_info(&peer_b_v4.sync_info_for_peer(), None)
+        .unwrap();
+
+    // ForceResolve discovers v4 via telnet, runs 2-Step Bootstrap automatically, pins both sides
+    // at min_transport_version = 4, heartbeats over mTLS, and establishes wss://.
+    let state_v4 = peer_a.resolve_peer(&peer_b_v4.id, true).await;
+    assert_eq!(state_v4, sync_state::CONNECTED);
+    assert_eq!(
+        pinned_spki(&peer_a.secure_store, &peer_b_v4.id),
+        Some(peer_b_v4.spki())
+    );
+    assert_eq!(
+        peer_a
+            .secure_store
+            .peer_min_transport_version(&peer_b_v4.id)
+            .unwrap(),
+        MAX_TRANSPORT_VERSION
+    );
+    assert_eq!(
+        pinned_spki(&peer_b_v4.secure_store, &peer_a.id),
+        Some(peer_a.spki())
+    );
+    assert_eq!(
+        peer_b_v4
+            .secure_store
+            .peer_min_transport_version(&peer_a.id)
+            .unwrap(),
+        MAX_TRANSPORT_VERSION
+    );
+    wait_until(|| {
+        peer_a.ws_sessions.is_session_tls(&peer_b_v4.id) == Some(true)
+            && peer_b_v4.ws_sessions.is_session_tls(&peer_a.id) == Some(true)
+    })
+    .await;
+
+    peer_a.stop().await;
+    peer_b_v4.stop().await;
+}
+
+#[tokio::test]
+async fn scenario_b_simultaneous_upgrade_tls_bootstrap_required_recovery_and_concurrent_race() {
+    // Subcase B1: A already pinned B (v4), while B still has min_transport_version = 3 for A.
+    let peer_a = Step6Peer::start("peer-z-b1", true).await;
+    let peer_b = Step6Peer::start("peer-a-b1", true).await;
+    pair_v3_mutually(&peer_a, &peer_b);
+
+    // Pre-pin B on A, and set A's cached connect address so `authenticate` sends an mTLS heartbeat
+    // directly to B (bypassing proactive bootstrap since A is already at v4).
+    peer_a
+        .secure_store
+        .save_peer_tls_pin(&peer_b.id, &peer_b.spki(), MAX_TRANSPORT_VERSION)
+        .unwrap();
+    let mut b_runtime = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(&peer_b.id)
+        .unwrap()
+        .unwrap();
+    b_runtime.connect_state = sync_state::CONNECTING;
+    b_runtime.connect_host_address = Some(LOOPBACK.into());
+    b_runtime.connect_network_prefix_length = Some(8);
+    peer_a
+        .sync_runtime_dao
+        .update_connect_info(&b_runtime)
+        .unwrap();
+
+    // B returns 428 TLS_BOOTSTRAP_REQUIRED -> A MUST NOT delete keys or go UNVERIFIED;
+    // A runs idempotent Bootstrap so B pins A, then retries mTLS heartbeat -> CONNECTED + wss://.
+    let final_state = peer_a.resolve_peer(&peer_b.id, false).await;
+    assert_eq!(final_state, sync_state::CONNECTED);
+    assert!(
+        peer_a
+            .secure_store
+            .exist_crypt_public_key(&peer_b.id)
+            .unwrap()
+    );
+    assert_eq!(
+        pinned_spki(&peer_b.secure_store, &peer_a.id),
+        Some(peer_a.spki())
+    );
+    assert_eq!(
+        peer_b
+            .secure_store
+            .peer_min_transport_version(&peer_a.id)
+            .unwrap(),
+        MAX_TRANSPORT_VERSION
+    );
+    wait_until(|| peer_a.ws_sessions.is_session_tls(&peer_b.id) == Some(true)).await;
+
+    peer_a.stop().await;
+    peer_b.stop().await;
+
+    // Subcase B2: Simultaneous A->B and B->A bootstrap race converges cleanly on both sides.
+    let race_a = Step6Peer::start("peer-race-a", true).await;
+    let race_b = Step6Peer::start("peer-race-b", true).await;
+    pair_v3_mutually(&race_a, &race_b);
+
+    let ep_a = race_a.endpoint();
+    let ep_b = race_b.endpoint();
+    let (res_ab, res_ba) = tokio::join!(
+        race_a.sync_client_api.bootstrap_tls_pin(&race_b.id, &ep_b),
+        race_b.sync_client_api.bootstrap_tls_pin(&race_a.id, &ep_a),
+    );
+    assert_eq!(res_ab.unwrap(), race_b.spki());
+    assert_eq!(res_ba.unwrap(), race_a.spki());
+    assert_eq!(
+        race_a
+            .secure_store
+            .peer_min_transport_version(&race_b.id)
+            .unwrap(),
+        MAX_TRANSPORT_VERSION
+    );
+    assert_eq!(
+        race_b
+            .secure_store
+            .peer_min_transport_version(&race_a.id)
+            .unwrap(),
+        MAX_TRANSPORT_VERSION
+    );
+    // Both directions now pass mTLS heartbeat cleanly.
+    assert_eq!(
+        race_a
+            .sync_client_api
+            .heartbeat(None, &race_b.id, &race_b.endpoint())
+            .await
+            .unwrap(),
+        Some(VersionRelation::EqualTo)
+    );
+    assert_eq!(
+        race_b
+            .sync_client_api
+            .heartbeat(None, &race_a.id, &race_a.endpoint())
+            .await
+            .unwrap(),
+        Some(VersionRelation::EqualTo)
+    );
+
+    race_a.stop().await;
+    race_b.stop().await;
+}
+
+#[tokio::test]
+async fn scenario_c1_half_upgraded_confirm_packet_loss_recovers_via_idempotent_replay() {
+    let client = Step6Peer::start("peer-c1-client", true).await;
+    let server = Step6Peer::start("peer-c1-server", true).await;
+    pair_v3_mutually(&client, &server);
+
+    // Server already persisted client's pin during confirm, while confirm response was lost so
+    // client still has min_transport_version = 3 and a cached endpoint pointing to server.
+    server
+        .secure_store
+        .save_peer_tls_pin(&client.id, &client.spki(), MAX_TRANSPORT_VERSION)
+        .unwrap();
+    let mut server_runtime = client
+        .sync_runtime_dao
+        .get_sync_runtime_info(&server.id)
+        .unwrap()
+        .unwrap();
+    server_runtime.connect_state = sync_state::CONNECTING;
+    server_runtime.connect_host_address = Some(LOOPBACK.into());
+    server_runtime.connect_network_prefix_length = Some(8);
+    client
+        .sync_runtime_dao
+        .update_connect_info(&server_runtime)
+        .unwrap();
+
+    // Client's plaintext heartbeat hits server -> 426 Upgrade Required -> client runs idempotent
+    // 2-Step Bootstrap -> server allows same-cert replay -> client converges to v4 + CONNECTED.
+    let state = client.resolve_peer(&server.id, false).await;
+    assert_eq!(state, sync_state::CONNECTED);
+    assert_eq!(
+        pinned_spki(&client.secure_store, &server.id),
+        Some(server.spki())
+    );
+    assert_eq!(
+        client
+            .secure_store
+            .peer_min_transport_version(&server.id)
+            .unwrap(),
+        MAX_TRANSPORT_VERSION
+    );
+
+    client.stop().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn scenario_c2_single_side_wipe_reinstall_bootstrap_decrypt_fail_transitions_to_unverified() {
+    let client = Step6Peer::start("peer-c2-client", true).await;
+    let wiped_server = Step6Peer::start("peer-c2-wiped", true).await;
+
+    // Client still has a stale CryptPublicKey for wiped_server, while wiped_server has NO key for client.
+    client.pair_v3_with(&wiped_server);
+
+    // Resolve discovers v4 via telnet -> runs Bootstrap -> server returns DECRYPT_FAIL ->
+    // client deletes stale pairing key and transitions cleanly to UNVERIFIED.
+    let state = client.resolve_peer(&wiped_server.id, false).await;
+    assert_eq!(state, sync_state::UNVERIFIED);
+    assert!(
+        !client
+            .secure_store
+            .exist_crypt_public_key(&wiped_server.id)
+            .unwrap()
+    );
+    assert_eq!(pinned_spki(&client.secure_store, &wiped_server.id), None);
+
+    client.stop().await;
+    wiped_server.stop().await;
+}
+
+#[tokio::test]
+async fn bootstrap_security_rejects_plaintext_tampering_overwrite_and_cross_peer_cert() {
+    let server = Step6Peer::start("sec-server", true).await;
+    let peer_a = Step6Peer::start("sec-peer-a", true).await;
+    let peer_c = Step6Peer::start("sec-peer-c", true).await;
+    pair_v3_mutually(&peer_a, &server);
+    pair_v3_mutually(&peer_c, &server);
+
+    // 1. Plaintext GET /challenge and POST /confirm MUST be rejected with 426 Upgrade Required.
+    let plain_http = reqwest::Client::new();
+    let plain_challenge = plain_http
+        .get(
+            server
+                .endpoint()
+                .url(TLS_BOOTSTRAP_CHALLENGE_PATH.trim_start_matches('/')),
+        )
+        .header(HEADER_APP_INSTANCE_ID, &peer_a.id)
+        .header(HEADER_TARGET_APP_INSTANCE_ID, &server.id)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        plain_challenge.status(),
+        reqwest::StatusCode::UPGRADE_REQUIRED
+    );
+
+    let plain_confirm = plain_http
+        .post(
+            server
+                .endpoint()
+                .url(TLS_BOOTSTRAP_CONFIRM_PATH.trim_start_matches('/')),
+        )
+        .header(HEADER_APP_INSTANCE_ID, &peer_a.id)
+        .header(HEADER_TARGET_APP_INSTANCE_ID, &server.id)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        plain_confirm.status(),
+        reqwest::StatusCode::UPGRADE_REQUIRED
+    );
+
+    // 2. TLS without a client certificate is rejected with 401 UNTRUSTED_IDENTITY.
+    let no_cert_client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    let no_cert_resp = no_cert_client
+        .get(
+            server
+                .endpoint()
+                .https_url(TLS_BOOTSTRAP_CHALLENGE_PATH.trim_start_matches('/')),
+        )
+        .header(HEADER_APP_INSTANCE_ID, &peer_a.id)
+        .header(HEADER_TARGET_APP_INSTANCE_ID, &server.id)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_cert_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let fail: FailResponse = no_cert_resp.json().await.unwrap();
+    assert_eq!(
+        fail.error_code,
+        StandardErrorCode::UNTRUSTED_IDENTITY.code()
+    );
+
+    // 3. Mismatched `clientSpkiSha256` on confirm is rejected and does not persist pin.
+    let challenge_url = server
+        .endpoint()
+        .https_url(TLS_BOOTSTRAP_CHALLENGE_PATH.trim_start_matches('/'));
+    let confirm_url = server
+        .endpoint()
+        .https_url(TLS_BOOTSTRAP_CONFIRM_PATH.trim_start_matches('/'));
+    let (resp, observed_server_spki) = peer_a
+        .paste_client
+        .get_recording_mtls(&server.id, &challenge_url, DEFAULT_TIMEOUT)
+        .await
+        .unwrap();
+    let challenge: TlsBootstrapChallengeResponse = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(observed_server_spki, server.spki());
+
+    let processor_a = peer_a
+        .secure_store
+        .get_message_processor(&server.id)
+        .unwrap();
+    let client_nonce = random_bytes(TLS_BOOTSTRAP_NONCE_SIZE);
+    let wrong_spki = [0xABu8; 32];
+    let bad_spki_req = TlsBootstrapConfirmRequest {
+        challenge_id: challenge.challenge_id.clone(),
+        client_nonce: client_nonce.clone(),
+        client_spki_sha256: wrong_spki.to_vec(),
+        client_mac: vec![0x11u8; 32],
+    };
+    let bad_spki_resp = peer_a
+        .paste_client
+        .post_session_pinned_mtls(
+            &bad_spki_req,
+            observed_server_spki,
+            Some(&server.id),
+            reqwest::header::HeaderMap::new(),
+            &confirm_url,
+            DEFAULT_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_spki_resp.status, reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(pinned_spki(&server.secure_store, &peer_a.id), None);
+
+    // 4. Tampered `clientMac` is rejected and consumes the challenge (replay also rejected).
+    let (resp2, _) = peer_a
+        .paste_client
+        .get_recording_mtls(&server.id, &challenge_url, DEFAULT_TIMEOUT)
+        .await
+        .unwrap();
+    let challenge2: TlsBootstrapChallengeResponse = serde_json::from_slice(&resp2.body).unwrap();
+    let transcript = TlsBootstrapTranscript {
+        initiator_app_instance_id: &peer_a.id,
+        responder_app_instance_id: &server.id,
+        client_spki_sha256: &peer_a.spki(),
+        server_spki_sha256: &server.spki(),
+        challenge_id: &challenge2.challenge_id,
+        client_nonce: &client_nonce,
+        server_nonce: &challenge2.server_nonce,
+    };
+    let mut tampered_mac = compute_client_bootstrap_mac(&processor_a, &transcript).to_vec();
+    tampered_mac[0] ^= 0xFF;
+    let bad_mac_req = TlsBootstrapConfirmRequest {
+        challenge_id: challenge2.challenge_id.clone(),
+        client_nonce: client_nonce.clone(),
+        client_spki_sha256: peer_a.spki().to_vec(),
+        client_mac: tampered_mac,
+    };
+    let bad_mac_resp = peer_a
+        .paste_client
+        .post_session_pinned_mtls(
+            &bad_mac_req,
+            observed_server_spki,
+            Some(&server.id),
+            reqwest::header::HeaderMap::new(),
+            &confirm_url,
+            DEFAULT_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_mac_resp.status, reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(pinned_spki(&server.secure_store, &peer_a.id), None);
+
+    // Replaying the same challenge_id with a VALID MAC now fails because the challenge was consumed.
+    let valid_mac = compute_client_bootstrap_mac(&processor_a, &transcript).to_vec();
+    let replay_req = TlsBootstrapConfirmRequest {
+        challenge_id: challenge2.challenge_id,
+        client_nonce,
+        client_spki_sha256: peer_a.spki().to_vec(),
+        client_mac: valid_mac,
+    };
+    let replay_resp = peer_a
+        .paste_client
+        .post_session_pinned_mtls(
+            &replay_req,
+            observed_server_spki,
+            Some(&server.id),
+            reqwest::header::HeaderMap::new(),
+            &confirm_url,
+            DEFAULT_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status, reqwest::StatusCode::UNAUTHORIZED);
+
+    // 5. Genuine bootstrap succeeds and pins peer_a's SPKI on server.
+    assert_eq!(
+        peer_a
+            .sync_client_api
+            .bootstrap_tls_pin(&server.id, &server.endpoint())
+            .await
+            .unwrap(),
+        server.spki()
+    );
+    assert_eq!(
+        pinned_spki(&server.secure_store, &peer_a.id),
+        Some(peer_a.spki())
+    );
+
+    // 6. Anti-overwrite: a fresh TLS identity claiming to be peer_a is rejected at challenge stage.
+    let spoofed_a_store = Arc::new(SecureStore::with_tls_identity(
+        peer_a.secure_store.secure_key_pair().clone(),
+        Arc::new(TlsIdentity::generate()),
+        Arc::new(SqlSecureDao::new(Arc::new(
+            Database::open_in_memory().unwrap(),
+        ))),
+    ));
+    spoofed_a_store
+        .save_crypt_public_key(
+            &server.id,
+            &server
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+        )
+        .unwrap();
+    let spoofed_a_api = SyncClientApi::new(Arc::new(PasteClient::new(
+        peer_a.id.clone(),
+        spoofed_a_store,
+    )));
+    let overwrite_err = spoofed_a_api
+        .bootstrap_tls_pin(&server.id, &server.endpoint())
+        .await
+        .unwrap_err();
+    match overwrite_err {
+        ClientApiError::Failure(fail) => {
+            assert_eq!(
+                fail.error_code,
+                StandardErrorCode::UNTRUSTED_IDENTITY.code()
+            );
+        }
+        other => panic!("expected UNTRUSTED_IDENTITY for overwrite attempt, got {other:?}"),
+    }
+    assert_eq!(
+        pinned_spki(&server.secure_store, &peer_a.id),
+        Some(peer_a.spki())
+    );
+
+    // 7. Reverse SPKI uniqueness: peer_c presenting peer_a's already-pinned TLS identity is rejected.
+    let hijacker_c_store = Arc::new(SecureStore::with_tls_identity(
+        peer_c.secure_store.secure_key_pair().clone(),
+        peer_a.secure_store.tls_identity().clone(),
+        Arc::new(SqlSecureDao::new(Arc::new(
+            Database::open_in_memory().unwrap(),
+        ))),
+    ));
+    hijacker_c_store
+        .save_crypt_public_key(
+            &server.id,
+            &server
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+        )
+        .unwrap();
+    let hijacker_c_api = SyncClientApi::new(Arc::new(PasteClient::new(
+        peer_c.id.clone(),
+        hijacker_c_store,
+    )));
+    let hijack_err = hijacker_c_api
+        .bootstrap_tls_pin(&server.id, &server.endpoint())
+        .await
+        .unwrap_err();
+    match hijack_err {
+        ClientApiError::Failure(fail) => {
+            assert_eq!(
+                fail.error_code,
+                StandardErrorCode::UNTRUSTED_IDENTITY.code()
+            );
+        }
+        other => panic!("expected UNTRUSTED_IDENTITY for cross-peer SPKI hijack, got {other:?}"),
+    }
+    assert_eq!(pinned_spki(&server.secure_store, &peer_c.id), None);
+
+    // 8. Rogue server returning tampered `serverMac` is rejected by client and never pinned.
+    let rogue_store = Arc::new(SecureStore::in_memory());
+    let rogue_router = Router::new()
+        .route(
+            TLS_BOOTSTRAP_CHALLENGE_PATH,
+            get(|| async {
+                axum::Json(TlsBootstrapChallengeResponse {
+                    challenge_id: random_bytes(TLS_BOOTSTRAP_CHALLENGE_ID_SIZE),
+                    server_nonce: random_bytes(TLS_BOOTSTRAP_NONCE_SIZE),
+                })
+            }),
+        )
+        .route(
+            TLS_BOOTSTRAP_CONFIRM_PATH,
+            post(|| async {
+                axum::Json(TlsBootstrapConfirmResponse {
+                    server_mac: vec![0xEEu8; 32],
+                })
+            }),
+        );
+    let (rogue_port_tx, _rogue_port_rx) = watch::channel(0u16);
+    let rogue_server = PasteServer::new(0, rogue_router, rogue_port_tx)
+        .with_tls(rogue_store.clone())
+        .unwrap();
+    let rogue_port = rogue_server.start().await.unwrap();
+    let rogue_id = "rogue-server";
+    peer_c
+        .secure_store
+        .save_crypt_public_key(
+            rogue_id,
+            &rogue_store.secure_key_pair().crypt_public_key_bytes(),
+        )
+        .unwrap();
+    let rogue_err = peer_c
+        .sync_client_api
+        .bootstrap_tls_pin(rogue_id, &HostAndPort::new(LOOPBACK, rogue_port))
+        .await
+        .unwrap_err();
+    match rogue_err {
+        ClientApiError::Failure(fail) => {
+            assert_eq!(
+                fail.error_code,
+                StandardErrorCode::UNTRUSTED_IDENTITY.code()
+            );
+        }
+        other => panic!("expected UNTRUSTED_IDENTITY for invalid serverMac, got {other:?}"),
+    }
+    assert_eq!(pinned_spki(&peer_c.secure_store, rogue_id), None);
+    assert_eq!(
+        peer_c
+            .secure_store
+            .peer_min_transport_version(rogue_id)
+            .unwrap(),
+        3
+    );
+
+    rogue_server.stop().await;
+    peer_a.stop().await;
+    peer_c.stop().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn pairing_v3_v4_to_v4_binds_both_spkis_atomically_persists_pins_and_connects_mtls_wss() {
+    let initiator = Step6Peer::start("pair-z-init", true).await;
+    let acceptor = Step6Peer::start("pair-a-acc", true).await;
+
+    // Neither side has keys or pins yet.
+    assert!(
+        !initiator
+            .secure_store
+            .exist_crypt_public_key(&acceptor.id)
+            .unwrap()
+    );
+    assert!(
+        !acceptor
+            .secure_store
+            .exist_crypt_public_key(&initiator.id)
+            .unwrap()
+    );
+
+    let session_id = match initiator
+        .pairing_service
+        .start_pairing(&acceptor.id, &acceptor.id, &acceptor.endpoint())
+        .await
+    {
+        PairingV3StartResult::Started { session_id, .. } => session_id,
+        other => panic!("expected Started, got {other:?}"),
+    };
+
+    let (pin, _) = acceptor
+        .displayed_pin_for(&initiator.id)
+        .expect("acceptor must display a pairing PIN");
+    let submitted = initiator
+        .pairing_service
+        .submit_pin(&session_id, &pin, &acceptor.endpoint())
+        .await;
+    assert!(
+        matches!(submitted, PairingV3PinResult::Paired { .. }),
+        "got {submitted:?}"
+    );
+
+    // Both sides atomically persisted CryptPublicKey AND PeerTransportSecurity(spki, 4).
+    assert!(
+        initiator
+            .secure_store
+            .exist_crypt_public_key(&acceptor.id)
+            .unwrap()
+    );
+    assert!(
+        acceptor
+            .secure_store
+            .exist_crypt_public_key(&initiator.id)
+            .unwrap()
+    );
+    assert_eq!(
+        pinned_spki(&initiator.secure_store, &acceptor.id),
+        Some(acceptor.spki())
+    );
+    assert_eq!(
+        initiator
+            .secure_store
+            .peer_min_transport_version(&acceptor.id)
+            .unwrap(),
+        MAX_TRANSPORT_VERSION
+    );
+    assert_eq!(
+        pinned_spki(&acceptor.secure_store, &initiator.id),
+        Some(initiator.spki())
+    );
+    assert_eq!(
+        acceptor
+            .secure_store
+            .peer_min_transport_version(&initiator.id)
+            .unwrap(),
+        MAX_TRANSPORT_VERSION
+    );
+
+    // Immediately connect via SyncResolver: mTLS heartbeat + wss:// work with zero bootstrap!
+    initiator
+        .sync_runtime_dao
+        .insert_or_update_sync_info(&acceptor.sync_info_for_peer(), None)
+        .unwrap();
+    let state = initiator.resolve_peer(&acceptor.id, false).await;
+    assert_eq!(state, sync_state::CONNECTED);
+    wait_until(|| {
+        initiator.ws_sessions.is_session_tls(&acceptor.id) == Some(true)
+            && acceptor.ws_sessions.is_session_tls(&initiator.id) == Some(true)
+    })
+    .await;
+
+    initiator.stop().await;
+    acceptor.stop().await;
+}
+
+#[tokio::test]
+async fn pairing_v3_pin_rotation_and_refresh_offer_preserve_tls_channel_binding() {
+    let initiator = Step6Peer::start("pair-rot-init", true).await;
+    let acceptor = Step6Peer::start("pair-rot-acc", true).await;
+
+    let session_id = match initiator
+        .pairing_service
+        .start_pairing(&acceptor.id, &acceptor.id, &acceptor.endpoint())
+        .await
+    {
+        PairingV3StartResult::Started { session_id, .. } => session_id,
+        other => panic!("expected Started, got {other:?}"),
+    };
+    let (pin1, gen1) = acceptor
+        .displayed_pin_for(&initiator.id)
+        .expect("initial PIN");
+
+    // Submit a wrong PIN to trigger immediate acceptor PIN rotation to generation 2.
+    let wrong_pin = if pin1 == "000000" { "000001" } else { "000000" };
+    let wrong_res = initiator
+        .pairing_service
+        .submit_pin(&session_id, wrong_pin, &acceptor.endpoint())
+        .await;
+    assert!(matches!(
+        wrong_res,
+        PairingV3PinResult::Refused(PairingV3ErrorCode::PairingProofInvalid)
+    ));
+
+    // Wait for acceptor to rotate to generation 2.
+    wait_until(|| {
+        acceptor
+            .displayed_pin_for(&initiator.id)
+            .is_some_and(|(_, generation)| generation > gen1)
+    })
+    .await;
+
+    // Refresh the offer over session-pinned mTLS and complete with the rotated PIN.
+    let refreshed = initiator
+        .pairing_service
+        .refresh_offer(&session_id, &acceptor.endpoint())
+        .await;
+    assert!(
+        matches!(refreshed, PairingV3RefreshResult::Refreshed { token_generation, .. } if token_generation > gen1),
+        "got {refreshed:?}"
+    );
+
+    let (pin2, _) = acceptor.displayed_pin_for(&initiator.id).unwrap();
+    assert_ne!(pin1, pin2);
+    let completed = initiator
+        .pairing_service
+        .submit_pin(&session_id, &pin2, &acceptor.endpoint())
+        .await;
+    assert!(
+        matches!(completed, PairingV3PinResult::Paired { .. }),
+        "got {completed:?}"
+    );
+    assert_eq!(
+        pinned_spki(&initiator.secure_store, &acceptor.id),
+        Some(acceptor.spki())
+    );
+    assert_eq!(
+        pinned_spki(&acceptor.secure_store, &initiator.id),
+        Some(initiator.spki())
+    );
+
+    initiator.stop().await;
+    acceptor.stop().await;
+}
+
+#[tokio::test]
+async fn pairing_v3_v4_initiator_pairs_smoothly_with_legacy_v3_plaintext_acceptor() {
+    let initiator = Step6Peer::start("pair-v4-init", true).await;
+    let legacy_acceptor = Step6Peer::start("pair-v3-acc", false).await;
+
+    let session_id = match initiator
+        .pairing_service
+        .start_pairing(
+            &legacy_acceptor.id,
+            &legacy_acceptor.id,
+            &legacy_acceptor.endpoint(),
+        )
+        .await
+    {
+        PairingV3StartResult::Started { session_id, .. } => session_id,
+        other => panic!("expected Started, got {other:?}"),
+    };
+
+    let (pin, _) = legacy_acceptor
+        .displayed_pin_for(&initiator.id)
+        .expect("legacy acceptor PIN");
+    let completed = initiator
+        .pairing_service
+        .submit_pin(&session_id, &pin, &legacy_acceptor.endpoint())
+        .await;
+    assert!(
+        matches!(completed, PairingV3PinResult::Paired { .. }),
+        "got {completed:?}"
+    );
+
+    // Paired over v3 plaintext: CryptPublicKey persisted, no TLS pin, min_transport_version = 3.
+    assert!(
+        initiator
+            .secure_store
+            .exist_crypt_public_key(&legacy_acceptor.id)
+            .unwrap()
+    );
+    assert!(
+        legacy_acceptor
+            .secure_store
+            .exist_crypt_public_key(&initiator.id)
+            .unwrap()
+    );
+    assert_eq!(
+        pinned_spki(&initiator.secure_store, &legacy_acceptor.id),
+        None
+    );
+    assert_eq!(
+        initiator
+            .secure_store
+            .peer_min_transport_version(&legacy_acceptor.id)
+            .unwrap(),
+        3
+    );
+
+    initiator.stop().await;
+    legacy_acceptor.stop().await;
+}
+
+#[tokio::test]
+async fn pairing_v3_tls_channel_binding_rejects_mitm_and_downgrade_tampering() {
+    let acceptor = Step6Peer::start("mitm-acc", true).await;
+    let init_keys = SecureKeyPair::generate();
+    let init_spki = [0x11u8; 32];
+    let wrong_spki = [0x22u8; 32];
+    let ciphersuite = Spake2PakeProvider::new().ciphersuite().to_owned();
+
+    let make_signed_intent = |caller_id: &str, tls_spki: Option<Vec<u8>>| {
+        let mut intent = PairingIntentV3 {
+            protocol_version: 3,
+            request_id: random_bytes(REQUEST_ID_SIZE),
+            initiator_app_instance_id: caller_id.into(),
+            target_app_instance_id: acceptor.id.clone(),
+            initiator_display_name: "MITM".into(),
+            initiator_sign_public_key: init_keys.sign_public_key_bytes(),
+            initiator_crypt_public_key: init_keys.crypt_public_key_bytes(),
+            initiator_nonce: random_bytes(NONCE_SIZE),
+            supported_ciphersuites: vec![ciphersuite.clone()],
+            signature: Vec::new(),
+            initiator_tls_spki_sha256: tls_spki,
+        };
+        intent.signature = sign_data(
+            &init_keys.sign.secret,
+            &encode_intent_signature_payload(&intent),
+        );
+        intent
+    };
+
+    // 1. Acceptor rejects `intent` over TLS when `initiatorTlsSpkiSha256` != actual client cert.
+    let bad_intent = make_signed_intent("mitm-init", Some(wrong_spki.to_vec()));
+    let intent_err = acceptor
+        .pairing_service
+        .handle_intent_with_tls(
+            &bad_intent,
+            "mitm-init",
+            Some("127.0.0.1"),
+            Some(init_spki),
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(intent_err, PairingV3ErrorCode::PairingIdentityInvalid);
+
+    // 2. Acceptor rejects `proof` when client switches to a different TLS client cert mid-session.
+    let good_intent = make_signed_intent("mitm-init-2", Some(init_spki.to_vec()));
+    let offer = acceptor
+        .pairing_service
+        .handle_intent_with_tls(
+            &good_intent,
+            "mitm-init-2",
+            Some("127.0.0.1"),
+            Some(init_spki),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        offer.acceptor_tls_spki_sha256.as_deref(),
+        Some(acceptor.spki().as_slice())
+    );
+
+    let mut pake_share = vec![0u8; 65];
+    pake_share[0] = 0x04;
+    let dummy_proof = PairingProofV3 {
+        session_id: offer.session_id.clone(),
+        token_generation: offer.token_generation,
+        initiator_pake_share: pake_share,
+        transcript_hash: vec![0u8; 32],
+        initiator_key_confirmation: vec![0u8; 32],
+        initiator_identity_signature: vec![0u8; 64],
+    };
+    let swapped_cert_err = acceptor
+        .pairing_service
+        .handle_proof_with_tls(
+            &dummy_proof,
+            "mitm-init-2",
+            Some("127.0.0.1"),
+            Some(wrong_spki),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(swapped_cert_err, PairingV3ErrorCode::PairingIdentityInvalid);
+
+    // 3. Initiator rejects TLS stripping (`acceptorTlsSpkiSha256: None` on TLS) and SPKI mismatch.
+    // Construct a mock transport that forwards the real signed intent to the acceptor, then
+    // tampers with `acceptor_tls_spki_sha256` or `observed_server_spki`.
+    let stripped_transport = Arc::new(DynamicTamperingOfferTransport {
+        acceptor: acceptor.pairing_service.clone(),
+        observed_server_spki: acceptor.spki(),
+        strip_acceptor_spki: true,
+    });
+    let (stripped_init, _, _) = crate::pairing::test_support::service(
+        "stripped-init",
+        crate::pairing::test_support::Options::default(),
+        stripped_transport,
+    );
+    let stripped_res = stripped_init
+        .start_pairing(&acceptor.id, "Acceptor", &HostAndPort::new(LOOPBACK, 12345))
+        .await;
+    assert!(
+        matches!(
+            stripped_res,
+            PairingV3StartResult::Refused(PairingV3ErrorCode::PairingTranscriptMismatch)
+        ),
+        "expected PairingTranscriptMismatch for stripped TLS offer, got {stripped_res:?}"
+    );
+
+    let mismatch_transport = Arc::new(DynamicTamperingOfferTransport {
+        acceptor: acceptor.pairing_service.clone(),
+        observed_server_spki: wrong_spki,
+        strip_acceptor_spki: false,
+    });
+    let (mismatch_init, _, _) = crate::pairing::test_support::service(
+        "mismatch-init",
+        crate::pairing::test_support::Options::default(),
+        mismatch_transport,
+    );
+    let mismatch_res = mismatch_init
+        .start_pairing(&acceptor.id, "Acceptor", &HostAndPort::new(LOOPBACK, 12345))
+        .await;
+    assert!(
+        matches!(
+            mismatch_res,
+            PairingV3StartResult::Refused(PairingV3ErrorCode::PairingIdentityInvalid)
+        ),
+        "expected PairingIdentityInvalid for mismatched server SPKI, got {mismatch_res:?}"
+    );
+
+    acceptor.stop().await;
+}
+
+/// Forwards the initiator's real signed intent to a real acceptor to get a cryptographically valid
+/// `PairingOfferV3`, then tampers with `acceptor_tls_spki_sha256` or `observed_server_spki`.
+struct DynamicTamperingOfferTransport {
+    acceptor: Arc<PairingProtocolV3Service>,
+    observed_server_spki: SpkiSha256,
+    strip_acceptor_spki: bool,
+}
+
+impl PairingV3Transport for DynamicTamperingOfferTransport {
+    fn send_intent<'a>(
+        &'a self,
+        _intent: &'a PairingIntentV3,
+        _to: &'a HostAndPort,
+    ) -> BoxFuture<'a, ClientApiResult<PairingOfferV3>> {
+        Box::pin(async { Err(ClientApiError::UnknownError) })
+    }
+
+    fn send_intent_with_tls<'a>(
+        &'a self,
+        intent: &'a PairingIntentV3,
+        _to: &'a HostAndPort,
+        _pinned_server_spki: Option<SpkiSha256>,
+    ) -> BoxFuture<'a, ClientApiResult<PairingIntentResponse>> {
+        let acceptor = self.acceptor.clone();
+        let observed = self.observed_server_spki;
+        let strip = self.strip_acceptor_spki;
+        let intent = intent.clone();
+        Box::pin(async move {
+            let client_spki: SpkiSha256 = intent
+                .initiator_tls_spki_sha256
+                .as_deref()
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let mut offer = acceptor
+                .handle_intent_with_tls(
+                    &intent,
+                    &intent.initiator_app_instance_id,
+                    Some("127.0.0.1"),
+                    Some(client_spki),
+                    true,
+                )
+                .await
+                .unwrap();
+            if strip {
+                offer.acceptor_tls_spki_sha256 = None;
+            }
+            Ok(PairingIntentResponse {
+                offer,
+                observed_server_spki: Some(observed),
+            })
+        })
+    }
+
+    fn send_proof<'a>(
+        &'a self,
+        _proof: &'a PairingProofV3,
+        _to: &'a HostAndPort,
+    ) -> BoxFuture<'a, ClientApiResult<PairingProofResponseV3>> {
+        Box::pin(async { Err(ClientApiError::UnknownError) })
+    }
+
+    fn send_commit<'a>(
+        &'a self,
+        _commit: &'a PairingCommitV3,
+        _to: &'a HostAndPort,
+    ) -> BoxFuture<'a, ClientApiResult<PairingCommitAckV3>> {
+        Box::pin(async { Err(ClientApiError::UnknownError) })
+    }
+
+    fn send_cancel<'a>(
+        &'a self,
+        _cancel: &'a PairingCancelV3,
+        _to: &'a HostAndPort,
+    ) -> BoxFuture<'a, ClientApiResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn qr_token_service_embeds_tls_spki_and_trust_route_enforces_qr_tls_binding() {
+    let desktop = Step6Peer::start("qr-desktop", true).await;
+    let mut qr_rx = desktop.qr_token_service.subscribe();
+    desktop
+        .qr_token_service
+        .start(&tokio::runtime::Handle::current());
+
+    // 1. Decoded QR payload embeds desktop's `tlsCertSpkiSha256`.
+    let qr_state = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let current = qr_rx.borrow_and_update().clone();
+            if current.payload.is_some() {
+                return current;
+            }
+            qr_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("QR payload emitted");
+    assert!(qr_state.active);
+    let payload = qr_state.payload.expect("active QR must have payload");
+    let (decoded_sync_info, live_token) = qr_code::decode(&payload).expect("valid QR sync info");
+    assert_eq!(
+        decoded_sync_info.app_info.tls_cert_spki_sha256.as_deref(),
+        Some(desktop.spki().as_slice())
+    );
+    assert_eq!(
+        decoded_sync_info.app_info.max_transport_version,
+        Some(MAX_TRANSPORT_VERSION)
+    );
+
+    let mobile_keys = Arc::new(SecureKeyPair::generate());
+    let mobile_tls = Arc::new(TlsIdentity::generate());
+    let mobile_spki = *mobile_tls.spki_sha256();
+    let mobile_store = Arc::new(SecureStore::with_tls_identity(
+        mobile_keys.clone(),
+        mobile_tls,
+        Arc::new(SqlSecureDao::new(Arc::new(
+            Database::open_in_memory().unwrap(),
+        ))),
+    ));
+    let trust_https_url = desktop.endpoint().https_url("sync/trust");
+    let trust_http_url = desktop.endpoint().url("sync/trust");
+
+    let build_trust_request = |timestamp: i64,
+                               client_spki: Option<Vec<u8>>,
+                               client_sig: Option<Vec<u8>>|
+     -> TrustRequest {
+        let pairing_request = PairingRequest {
+            sign_public_key: mobile_keys.sign_public_key_bytes(),
+            crypt_public_key: mobile_keys.crypt_public_key_bytes(),
+            token: live_token,
+            timestamp,
+        };
+        let signature = sign_pairing_request(&mobile_keys.sign.secret, &pairing_request);
+        TrustRequest {
+            pairing_request,
+            signature,
+            client_tls_spki_sha256: client_spki,
+            client_tls_spki_signature: client_sig,
+        }
+    };
+
+    let send_mtls_trust = |peer_id: &str, req: &TrustRequest| {
+        let client = PasteClient::new(peer_id.to_owned(), mobile_store.clone());
+        let url = trust_https_url.clone();
+        let desktop_spki = desktop.spki();
+        let req = req.clone();
+        async move {
+            client
+                .post_session_pinned_mtls(
+                    &req,
+                    desktop_spki,
+                    None,
+                    reqwest::header::HeaderMap::new(),
+                    &url,
+                    DEFAULT_TIMEOUT,
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    let now = crosspaste_core::time::now_epoch_millis();
+
+    // 2. Forged `clientTlsSpkiSignature` -> SIGN_INVALID, neither key nor pin persisted.
+    let bad_sig_req = build_trust_request(now, Some(mobile_spki.to_vec()), Some(vec![0xAAu8; 64]));
+    let bad_sig_resp = send_mtls_trust("qr-bad-sig", &bad_sig_req).await;
+    let fail: FailResponse = serde_json::from_slice(&bad_sig_resp.body).unwrap();
+    assert_eq!(fail.error_code, StandardErrorCode::SIGN_INVALID.code());
+    assert!(
+        !desktop
+            .secure_store
+            .exist_crypt_public_key("qr-bad-sig")
+            .unwrap()
+    );
+    assert_eq!(pinned_spki(&desktop.secure_store, "qr-bad-sig"), None);
+
+    // 3. Mismatched `clientTlsSpkiSha256` != actual mTLS client cert -> UNTRUSTED_IDENTITY.
+    let other_spki = [0x99u8; 32];
+    let other_sig = sign_qr_tls_binding(&mobile_keys.sign.secret, live_token, now, &other_spki);
+    let wrong_spki_req = build_trust_request(now, Some(other_spki.to_vec()), Some(other_sig));
+    let wrong_spki_resp = send_mtls_trust("qr-wrong-spki", &wrong_spki_req).await;
+    let fail: FailResponse = serde_json::from_slice(&wrong_spki_resp.body).unwrap();
+    assert_eq!(
+        fail.error_code,
+        StandardErrorCode::UNTRUSTED_IDENTITY.code()
+    );
+    assert!(
+        !desktop
+            .secure_store
+            .exist_crypt_public_key("qr-wrong-spki")
+            .unwrap()
+    );
+
+    // 4. Half-specified (SPKI without signature) -> TRUST_FAIL.
+    let half_req = build_trust_request(now, Some(mobile_spki.to_vec()), None);
+    let half_resp = send_mtls_trust("qr-half", &half_req).await;
+    let fail: FailResponse = serde_json::from_slice(&half_resp.body).unwrap();
+    assert_eq!(fail.error_code, StandardErrorCode::TRUST_FAIL.code());
+    assert!(
+        !desktop
+            .secure_store
+            .exist_crypt_public_key("qr-half")
+            .unwrap()
+    );
+
+    // 5. Plaintext request carrying `clientTlsSpkiSha256` -> UNTRUSTED_IDENTITY.
+    let valid_sig_plain =
+        sign_qr_tls_binding(&mobile_keys.sign.secret, live_token, now, &mobile_spki);
+    let plain_tls_req = build_trust_request(now, Some(mobile_spki.to_vec()), Some(valid_sig_plain));
+    let plain_resp = reqwest::Client::new()
+        .post(&trust_http_url)
+        .header(HEADER_APP_INSTANCE_ID, "qr-plain-tls")
+        .json(&plain_tls_req)
+        .send()
+        .await
+        .unwrap();
+    let fail: FailResponse = plain_resp.json().await.unwrap();
+    assert_eq!(
+        fail.error_code,
+        StandardErrorCode::UNTRUSTED_IDENTITY.code()
+    );
+    assert!(
+        !desktop
+            .secure_store
+            .exist_crypt_public_key("qr-plain-tls")
+            .unwrap()
+    );
+
+    // 6. Valid v4 QR trust over mTLS -> 200 OK + atomic CryptPublicKey & PeerTransportSecurity(spki, 4).
+    let valid_sig = sign_qr_tls_binding(&mobile_keys.sign.secret, live_token, now, &mobile_spki);
+    let valid_req = build_trust_request(now, Some(mobile_spki.to_vec()), Some(valid_sig));
+    let ok_resp = send_mtls_trust("qr-mobile", &valid_req).await;
+    assert_eq!(ok_resp.status, reqwest::StatusCode::OK);
+    let trust_resp: TrustResponse = serde_json::from_slice(&ok_resp.body).unwrap();
+    let desktop_sign_pub = decode_public_key(&trust_resp.pairing_response.sign_public_key).unwrap();
+    assert!(verify_pairing_response(
+        &desktop_sign_pub,
+        &trust_resp.pairing_response,
+        &trust_resp.signature
+    ));
+    assert!(
+        desktop
+            .secure_store
+            .exist_crypt_public_key("qr-mobile")
+            .unwrap()
+    );
+    assert_eq!(
+        pinned_spki(&desktop.secure_store, "qr-mobile"),
+        Some(mobile_spki)
+    );
+    assert_eq!(
+        desktop
+            .secure_store
+            .peer_min_transport_version("qr-mobile")
+            .unwrap(),
+        MAX_TRANSPORT_VERSION
+    );
+
+    // 7. Legacy v3 QR trust (both TLS fields None) over plaintext still succeeds without TLS pin.
+    let legacy_req = build_trust_request(now, None, None);
+    let legacy_resp = reqwest::Client::new()
+        .post(&trust_http_url)
+        .header(HEADER_APP_INSTANCE_ID, "qr-legacy-v3")
+        .json(&legacy_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy_resp.status(), reqwest::StatusCode::OK);
+    assert!(
+        desktop
+            .secure_store
+            .exist_crypt_public_key("qr-legacy-v3")
+            .unwrap()
+    );
+    assert_eq!(pinned_spki(&desktop.secure_store, "qr-legacy-v3"), None);
+    assert_eq!(
+        desktop
+            .secure_store
+            .peer_min_transport_version("qr-legacy-v3")
+            .unwrap(),
+        3
+    );
+
+    desktop.stop().await;
+}
+
+#[tokio::test]
+async fn unauthenticated_bootstrap_decrypt_fail_preserves_live_ws_and_pinned_keys() {
+    // Subcase 1: Peer A has a live authenticated plaintext WS to legacy Peer B, while A's cached
+    // endpoint points to a rogue/stale v4 server returning DECRYPT_FAIL on bootstrap challenge.
+    let peer_a = Step6Peer::start("peer-z-guard", true).await;
+    let peer_b = Step6Peer::start("peer-a-guard", false).await;
+    pair_v3_mutually(&peer_a, &peer_b);
+
+    let state = peer_a.resolve_peer(&peer_b.id, false).await;
+    assert_eq!(state, sync_state::CONNECTED);
+    wait_until(|| peer_a.ws_sessions.is_session_tls(&peer_b.id) == Some(false)).await;
+
+    // Spin up a rogue TLS server returning `DECRYPT_FAIL` on `/sync/tls/bootstrap/challenge`.
+    let rogue_store = Arc::new(SecureStore::in_memory());
+    let rogue_router = Router::new().route(
+        TLS_BOOTSTRAP_CHALLENGE_PATH,
+        get(|| async { crate::net::response::fail_response(StandardErrorCode::DECRYPT_FAIL) }),
+    );
+    let (rogue_port_tx, _rogue_port_rx) = watch::channel(0u16);
+    let rogue_server = PasteServer::new(0, rogue_router, rogue_port_tx)
+        .with_tls(rogue_store)
+        .unwrap();
+    let rogue_port = rogue_server.start().await.unwrap();
+
+    // Point A's stored port for B at the rogue server (simulating a stale endpoint while the
+    // existing authenticated WS to real B is still alive) and mark B as v4-capable.
+    let mut stale_info = peer_b.sync_info_for_peer();
+    stale_info.endpoint_info.port = i32::from(rogue_port);
+    peer_a
+        .sync_runtime_dao
+        .insert_or_update_sync_info(&stale_info, None)
+        .unwrap();
+    peer_a.sync_resolver.note_peer_v4_capable(&peer_b.id);
+
+    // `verify_connection` tries bootstrap -> receives unauthenticated DECRYPT_FAIL -> MUST keep
+    // the live authenticated WS open and MUST NOT delete the pairing key!
+    let verified_state = peer_a.resolve_peer(&peer_b.id, false).await;
+    assert_eq!(verified_state, sync_state::CONNECTED);
+    assert!(
+        peer_a.ws_sessions.is_connected(&peer_b.id),
+        "live authenticated WS must stay open after unauthenticated bootstrap DECRYPT_FAIL"
+    );
+    assert!(
+        peer_a
+            .secure_store
+            .exist_crypt_public_key(&peer_b.id)
+            .unwrap(),
+        "valid pairing key must not be deleted on unauthenticated bootstrap DECRYPT_FAIL"
+    );
+
+    // Subcase 2: When Peer A ALREADY pinned Peer B's SPKI, hitting a rogue server presenting a
+    // different certificate that returns DECRYPT_FAIL must fail with UNTRUSTED_IDENTITY BEFORE
+    // parsing the error body, preserving the pairing key and TLS pin.
+    peer_a
+        .secure_store
+        .save_peer_tls_pin(&peer_b.id, &peer_b.spki(), MAX_TRANSPORT_VERSION)
+        .unwrap();
+    let rogue_err = peer_a
+        .sync_client_api
+        .bootstrap_tls_pin(&peer_b.id, &HostAndPort::new(LOOPBACK, rogue_port))
+        .await
+        .unwrap_err();
+    match rogue_err {
+        ClientApiError::Failure(fail) => {
+            assert_eq!(
+                fail.error_code,
+                StandardErrorCode::UNTRUSTED_IDENTITY.code(),
+                "mismatched server cert must be rejected as UNTRUSTED_IDENTITY before parsing DECRYPT_FAIL"
+            );
+        }
+        other => panic!("expected UNTRUSTED_IDENTITY, got {other:?}"),
+    }
+    assert!(
+        peer_a
+            .secure_store
+            .exist_crypt_public_key(&peer_b.id)
+            .unwrap()
+    );
+    assert_eq!(
+        pinned_spki(&peer_a.secure_store, &peer_b.id),
+        Some(peer_b.spki())
+    );
+
+    rogue_server.stop().await;
+    peer_a.stop().await;
+    peer_b.stop().await;
+}
+
+#[tokio::test]
+async fn server_confirm_closes_existing_plaintext_ws_after_v4_ratchet() {
+    let client = Step6Peer::start("ws-close-client", true).await;
+    let server = Step6Peer::start("ws-close-server", true).await;
+    pair_v3_mutually(&client, &server);
+
+    // Open a legacy plaintext ws:// session before either side ratchets to v4.
+    client
+        .ws_connector
+        .connect_now(&server.id, server.endpoint());
+    wait_until(|| {
+        client.ws_sessions.is_session_tls(&server.id) == Some(false)
+            && server.ws_sessions.is_session_tls(&client.id) == Some(false)
+    })
+    .await;
+
+    // Execute raw Step 1 + Step 2 directly against server without closing client's WS (simulating
+    // confirm response loss where only server persisted min_transport_version = 4).
+    let challenge_url = server
+        .endpoint()
+        .https_url(TLS_BOOTSTRAP_CHALLENGE_PATH.trim_start_matches('/'));
+    let confirm_url = server
+        .endpoint()
+        .https_url(TLS_BOOTSTRAP_CONFIRM_PATH.trim_start_matches('/'));
+    let (challenge_resp, observed_server_spki) = client
+        .paste_client
+        .get_recording_mtls(&server.id, &challenge_url, DEFAULT_TIMEOUT)
+        .await
+        .unwrap();
+    let challenge: TlsBootstrapChallengeResponse =
+        serde_json::from_slice(&challenge_resp.body).unwrap();
+    let processor = client
+        .secure_store
+        .get_message_processor(&server.id)
+        .unwrap();
+    let client_nonce = random_bytes(TLS_BOOTSTRAP_NONCE_SIZE);
+    let transcript = TlsBootstrapTranscript {
+        initiator_app_instance_id: &client.id,
+        responder_app_instance_id: &server.id,
+        client_spki_sha256: &client.spki(),
+        server_spki_sha256: &observed_server_spki,
+        challenge_id: &challenge.challenge_id,
+        client_nonce: &client_nonce,
+        server_nonce: &challenge.server_nonce,
+    };
+    let client_mac = compute_client_bootstrap_mac(&processor, &transcript).to_vec();
+    let confirm_req = TlsBootstrapConfirmRequest {
+        challenge_id: challenge.challenge_id,
+        client_nonce,
+        client_spki_sha256: client.spki().to_vec(),
+        client_mac,
+    };
+    let confirm_resp = client
+        .paste_client
+        .post_session_pinned_mtls(
+            &confirm_req,
+            observed_server_spki,
+            Some(&server.id),
+            reqwest::header::HeaderMap::new(),
+            &confirm_url,
+            DEFAULT_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert_eq!(confirm_resp.status, reqwest::StatusCode::OK);
+    assert_eq!(
+        server
+            .secure_store
+            .peer_min_transport_version(&client.id)
+            .unwrap(),
+        MAX_TRANSPORT_VERSION
+    );
+
+    // Server must immediately close the pre-existing plaintext ws:// session upon ratcheting to v4.
+    wait_until(|| !server.ws_sessions.is_connected(&client.id)).await;
+    wait_until(|| !client.ws_sessions.is_connected(&server.id)).await;
+
+    client.stop().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn v4_acceptor_rejects_plaintext_intent_carrying_initiator_tls_spki_while_allowing_legacy_v3()
+{
+    let acceptor = Step6Peer::start("v4-acc-downgrade", true).await;
+    let init_keys = SecureKeyPair::generate();
+    let ciphersuite = Spake2PakeProvider::new().ciphersuite().to_owned();
+
+    let make_intent = |caller_id: &str, spki: Option<Vec<u8>>| {
+        let mut intent = PairingIntentV3 {
+            protocol_version: 3,
+            request_id: random_bytes(REQUEST_ID_SIZE),
+            initiator_app_instance_id: caller_id.into(),
+            target_app_instance_id: acceptor.id.clone(),
+            initiator_display_name: "Peer".into(),
+            initiator_sign_public_key: init_keys.sign_public_key_bytes(),
+            initiator_crypt_public_key: init_keys.crypt_public_key_bytes(),
+            initiator_nonce: random_bytes(NONCE_SIZE),
+            supported_ciphersuites: vec![ciphersuite.clone()],
+            signature: Vec::new(),
+            initiator_tls_spki_sha256: spki,
+        };
+        intent.signature = sign_data(
+            &init_keys.sign.secret,
+            &encode_intent_signature_payload(&intent),
+        );
+        intent
+    };
+
+    // 1. A v4 initiator intent carrying `initiatorTlsSpkiSha256` arriving over plaintext HTTP on
+    // a v4 acceptor must be rejected instead of silently downgrading to unpinned v3 pairing.
+    let v4_plain_intent = make_intent("v4-plain-init", Some([0x33u8; 32].to_vec()));
+    let err = acceptor
+        .pairing_service
+        .handle_intent_with_tls(
+            &v4_plain_intent,
+            "v4-plain-init",
+            Some("127.0.0.1"),
+            None,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, PairingV3ErrorCode::PairingIdentityInvalid);
+
+    // 2. A legacy v3 initiator intent (no `initiatorTlsSpkiSha256`) over plaintext HTTP still
+    // succeeds cleanly without TLS binding.
+    let legacy_intent = make_intent("legacy-v3-init", None);
+    let offer = acceptor
+        .pairing_service
+        .handle_intent_with_tls(
+            &legacy_intent,
+            "legacy-v3-init",
+            Some("127.0.0.1"),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(offer.acceptor_tls_spki_sha256, None);
+
+    acceptor.stop().await;
+}

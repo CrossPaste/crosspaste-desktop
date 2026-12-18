@@ -315,6 +315,38 @@ impl WsSessionManager {
         }
     }
 
+    /// Closes the active session for `peer` only if it is a plaintext (`ws://`) session.
+    /// Returns `true` if a plaintext session was closed.
+    pub(crate) fn close_plaintext_peer(&self, peer: &str) -> bool {
+        let mut state = lock(&self.state);
+        if !state
+            .current
+            .get(peer)
+            .is_some_and(|session| !session.is_tls)
+        {
+            return false;
+        }
+        let Some(current) = state.current.remove(peer) else {
+            return false;
+        };
+        if let Some(stop) = state
+            .connections
+            .get_mut(&current.id)
+            .and_then(Option::take)
+        {
+            let _ = stop.send(());
+        }
+        let _ = self.changes.send(SessionChange::Closed(peer.to_owned()));
+        true
+    }
+
+    pub(crate) fn is_session_tls(&self, peer: &str) -> Option<bool> {
+        lock(&self.state)
+            .current
+            .get(peer)
+            .map(|session| session.is_tls)
+    }
+
     #[cfg(test)]
     pub(super) fn connection_counts(&self) -> (usize, usize) {
         let state = lock(&self.state);
@@ -327,14 +359,6 @@ impl WsSessionManager {
             .current
             .get(peer)
             .map(|session| session.handshake_session_id.clone())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_session_tls(&self, peer: &str) -> Option<bool> {
-        lock(&self.state)
-            .current
-            .get(peer)
-            .map(|session| session.is_tls)
     }
 }
 

@@ -165,6 +165,30 @@ impl SecureStore {
             .save_crypt_public_key(app_instance_id, crypt_public_key)
     }
 
+    /// Atomically persists both the peer's crypt public key and its Protocol v4 TLS SPKI pin /
+    /// anti-downgrade ratchet, refreshing in-memory caches and bumping `transport_revision`.
+    pub fn save_crypt_public_key_with_tls_pin(
+        &self,
+        app_instance_id: &str,
+        crypt_public_key: &[u8],
+        spki_sha256: &SpkiSha256,
+        min_transport_version: i32,
+    ) -> Result<PeerTransportSecurity, crosspaste_storage::Error> {
+        let updated_at = now_epoch_millis();
+        let mut cache = lock(&self.cache);
+        let saved = self.secure_io.save_crypt_public_key_with_tls_pin(
+            app_instance_id,
+            crypt_public_key,
+            spki_sha256,
+            min_transport_version,
+            updated_at,
+        )?;
+        cache.processors.remove(app_instance_id);
+        cache.upsert_transport_if_loaded(saved.clone());
+        self.transport_revision.fetch_add(1, Ordering::Release);
+        Ok(saved)
+    }
+
     pub fn exist_crypt_public_key(
         &self,
         app_instance_id: &str,
@@ -187,7 +211,6 @@ impl SecureStore {
         Ok(())
     }
 
-    #[allow(dead_code)] // Consumed by upcoming Protocol v4 pairing/bootstrap steps (Step 6).
     pub fn save_peer_tls_pin(
         &self,
         app_instance_id: &str,

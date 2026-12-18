@@ -23,6 +23,7 @@ use crate::net::response::{
 };
 use crate::net::routing::sync::SyncRouting;
 use crate::net::server::ResponseFlushHandle;
+use crate::net::tls::TransportContext;
 use crate::pairing::error_mapping::to_standard_error_code;
 use crate::pairing::protocol_service::PairingProtocolV3Service;
 use crate::pairing::version_coordinator::PairingVersionCoordinator;
@@ -67,6 +68,7 @@ async fn intent(
     State(state): State<RoutingState>,
     ConnectInfo(peer): Peer,
     AppInstanceId(caller): AppInstanceId,
+    extensions: Extensions,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -81,13 +83,20 @@ async fn intent(
         tracing::warn!("Rejecting pairing v3 intent from same-machine peer {caller}");
         return refused(PairingV3ErrorCode::PairingIdentityInvalid);
     }
+    let (is_tls, observed_client_spki) = extract_tls_peer(&extensions);
     // The IP only: Kotlin uses `origin.remoteAddress`, never a reverse lookup.
     let remote_address = peer.ip().to_string();
     let _peer_guard = state.version_coordinator.lock_peer(&caller).await;
     respond(
         state
             .service
-            .handle_intent(&intent, &caller, Some(&remote_address))
+            .handle_intent_with_tls(
+                &intent,
+                &caller,
+                Some(&remote_address),
+                observed_client_spki,
+                is_tls,
+            )
             .await,
     )
 }
@@ -96,17 +105,19 @@ async fn proof(
     State(state): State<RoutingState>,
     ConnectInfo(peer): Peer,
     AppInstanceId(caller): AppInstanceId,
+    extensions: Extensions,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let Some(proof) = receive_json::<PairingProofV3>(&headers, &body) else {
         return refused(PairingV3ErrorCode::PairingProofInvalid);
     };
+    let (_, observed_client_spki) = extract_tls_peer(&extensions);
     let remote_address = peer.ip().to_string();
     respond(
         state
             .service
-            .handle_proof(&proof, &caller, Some(&remote_address))
+            .handle_proof_with_tls(&proof, &caller, Some(&remote_address), observed_client_spki)
             .await,
     )
 }
@@ -147,11 +158,18 @@ async fn commit(
             .await;
         return refused(PairingV3ErrorCode::PairingIdentityInvalid);
     }
-    let result = state.service.handle_commit(&commit, &caller).await;
+    let (_, observed_client_spki) = extract_tls_peer(&extensions);
+    let result = state
+        .service
+        .handle_commit_with_tls(&commit, &caller, observed_client_spki)
+        .await;
     match result {
         Ok(ack) => {
             tracing::info!("pairing v3 commit accepted, trusting {caller}");
             if let Some(sync_routing) = state.sync_routing.clone() {
+                if observed_client_spki.is_some() {
+                    sync_routing.sync_manager.close_plaintext_ws(&caller);
+                }
                 let remote_address = extensions
                     .get::<ConnectInfo<SocketAddr>>()
                     .map(|peer| peer.0.ip().to_string());
@@ -196,6 +214,15 @@ async fn cancel(
     match state.service.handle_cancel(&cancel, &caller).await {
         Ok(()) => success_response(),
         Err(code) => refused(code),
+    }
+}
+
+fn extract_tls_peer(extensions: &Extensions) -> (bool, Option<crosspaste_crypto::SpkiSha256>) {
+    match extensions.get::<TransportContext>() {
+        Some(TransportContext::Tls {
+            peer_spki_sha256, ..
+        }) => (true, *peer_spki_sha256),
+        _ => (false, None),
     }
 }
 

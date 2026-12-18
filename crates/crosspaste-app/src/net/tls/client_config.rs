@@ -124,7 +124,6 @@ impl RecordingSpkiServerVerifier {
     }
 
     /// Returns the SPKI SHA-256 observed during the most recent TLS handshake on this verifier.
-    #[allow(dead_code)] // Consumed by upcoming bootstrap and pairing channel binding (Step 6).
     pub fn observed_spki(&self) -> Option<SpkiSha256> {
         *lock(&self.observed_spki)
     }

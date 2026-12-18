@@ -12,6 +12,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use crosspaste_crypto::SpkiSha256;
 use crosspaste_crypto::pairing::{PairingSessionKeys, PakeRole, Spake2Session, key_fingerprint};
 use zeroize::Zeroizing;
 
@@ -33,6 +34,8 @@ pub struct PairingSession {
     pub peer_nonce: Vec<u8>,
     pub selected_ciphersuite: String,
     pub negotiated_capabilities: Vec<String>,
+    /// Peer TLS certificate SPKI SHA-256 bound to this session when pairing over Protocol v4 TLS.
+    pub peer_tls_spki_sha256: Option<SpkiSha256>,
     /// Hash of the complete signed intent (`transcript_codec::intent_hash`).
     pub intent_hash: Option<Vec<u8>>,
     /// Hash of the complete signed offer (`transcript_codec::offer_hash`).

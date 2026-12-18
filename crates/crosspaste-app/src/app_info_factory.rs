@@ -2,6 +2,7 @@
 
 use crosspaste_core::app_info::AppInfo;
 
+use crate::net::sync_api::MAX_TRANSPORT_VERSION;
 use crate::paths;
 
 /// Kotlin `SyncApi.PAIRING_VERSION`. Kotlin falls back to 2 when its OpenSSL backend is
@@ -15,8 +16,7 @@ pub fn create_app_info(app_instance_id: String) -> AppInfo {
         app_revision: "Unknown".into(),
         user_name: user_name(),
         pairing_version: Some(PAIRING_VERSION),
-        // Kept `None` until the server listener accepts TLS and serves the bootstrap flow.
-        max_transport_version: None,
+        max_transport_version: Some(MAX_TRANSPORT_VERSION),
         tls_cert_spki_sha256: None,
     }
 }
@@ -44,11 +44,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn create_app_info_advertises_pairing_v3_without_premature_v4_transport() {
+    fn create_app_info_advertises_pairing_v3_and_v4_transport() {
         let info = create_app_info("instance-1".into());
         assert_eq!(info.app_instance_id, "instance-1");
         assert_eq!(info.pairing_version, Some(PAIRING_VERSION));
-        assert_eq!(info.max_transport_version, None);
+        assert_eq!(info.max_transport_version, Some(MAX_TRANSPORT_VERSION));
         assert_eq!(info.tls_cert_spki_sha256, None);
     }
 }
