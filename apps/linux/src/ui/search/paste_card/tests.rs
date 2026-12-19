@@ -5,6 +5,7 @@ use super::body::{
     MULTI_FILE_BACK_MARGIN_BOTTOM, MULTI_FILE_PRIMARY_MARGIN_TOP, file_icon_pixel_sizes,
     rich_text_doc_to_pango, truncate_card_preview_lines,
 };
+use super::drag::format_url_uri_list;
 use super::header::{build_source_icon_canvas, source_icon_slot_dimensions};
 use super::*;
 
@@ -284,4 +285,150 @@ fn source_icon_slot_fills_header_height_and_caps_wide_icons() {
         assert_eq!(wide_h, m.card_title_height);
         assert!(wide_display_h < f64::from(m.card_title_height));
     }
+}
+
+fn sample_drag_card(kind: PasteKind, preview: &str) -> PasteCardViewModel {
+    PasteCardViewModel {
+        id: 1,
+        created_at_ms: 1_000,
+        kind,
+        preview: preview.to_owned(),
+        title: None,
+        source_app: Some("Chrome".into()),
+        source_icon_path: None,
+        thumbnail_path: None,
+        color_argb: None,
+        file_count: None,
+        char_count: Some(preview.chars().count() as u32),
+        url_title: None,
+        url_raw: (kind == PasteKind::Url).then(|| preview.to_owned()),
+        primary_file_name: None,
+        primary_file_path: None,
+        external_folder_name: None,
+        is_ref_files: false,
+        image_width: None,
+        image_height: None,
+        rich_background_argb: None,
+        rich_preview_html: None,
+        rich_preview_rtf: None,
+        size_bytes: preview.len() as i64,
+        favorite: false,
+        is_remote: false,
+        is_loading: false,
+    }
+}
+
+fn sample_drag_detail(kind: PasteKind) -> PasteDetailViewModel {
+    PasteDetailViewModel {
+        id: 1,
+        created_at_ms: 1_000,
+        kind,
+        title: None,
+        source_app: Some("Chrome".into()),
+        source_icon_path: None,
+        full_text: None,
+        html: None,
+        rtf: None,
+        url: None,
+        url_title: None,
+        color_argb: None,
+        image_path: None,
+        image_width: None,
+        image_height: None,
+        file_paths: Vec::new(),
+        size_bytes: 0,
+        favorite: false,
+        is_remote: false,
+        tag_ids: Vec::new(),
+    }
+}
+
+#[test]
+fn format_url_uri_list_accepts_http_https_and_rejects_unsafe_or_multiline() {
+    assert_eq!(
+        format_url_uri_list("  https://www.google.com/search?q=crosspaste  ").as_deref(),
+        Some("https://www.google.com/search?q=crosspaste\r\n")
+    );
+    assert_eq!(
+        format_url_uri_list("HTTP://example.com").as_deref(),
+        Some("HTTP://example.com\r\n")
+    );
+    assert_eq!(format_url_uri_list("file:///etc/passwd"), None);
+    assert_eq!(format_url_uri_list("javascript:alert(1)"), None);
+    assert_eq!(
+        format_url_uri_list("https://example.com\nhttps://evil.com"),
+        None
+    );
+    assert_eq!(format_url_uri_list("https://example.com/with space"), None);
+    assert_eq!(format_url_uri_list("   "), None);
+}
+
+#[test]
+fn drag_content_provider_advertises_utf8_mimes_for_text_html_and_url() {
+    let text_card = sample_drag_card(PasteKind::Text, "测试拖入 Google 搜索");
+    let text_provider = build_drag_content_provider(&text_card, None).expect("text provider");
+    let text_mimes: Vec<String> = text_provider
+        .formats()
+        .mime_types()
+        .into_iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(
+        text_mimes,
+        vec!["UTF8_STRING", "text/plain;charset=utf-8", "text/plain"]
+    );
+
+    let html_card = sample_drag_card(PasteKind::Html, "中文富文本");
+    let mut html_detail = sample_drag_detail(PasteKind::Html);
+    html_detail.html = Some("<p>中文富文本</p>".into());
+    html_detail.full_text = Some("中文富文本".into());
+    let html_provider =
+        build_drag_content_provider(&html_card, Some(&html_detail)).expect("html provider");
+    let html_mimes: Vec<String> = html_provider
+        .formats()
+        .mime_types()
+        .into_iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(
+        html_mimes,
+        vec![
+            "text/html",
+            "UTF8_STRING",
+            "text/plain;charset=utf-8",
+            "text/plain"
+        ]
+    );
+
+    let url_card = sample_drag_card(PasteKind::Url, "https://www.google.com/");
+    let url_provider = build_drag_content_provider(&url_card, None).expect("url provider");
+    let url_mimes: Vec<String> = url_provider
+        .formats()
+        .mime_types()
+        .into_iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(
+        url_mimes,
+        vec![
+            "text/uri-list",
+            "UTF8_STRING",
+            "text/plain;charset=utf-8",
+            "text/plain"
+        ]
+    );
+
+    let file_url_card = sample_drag_card(PasteKind::Url, "file:///tmp/not-a-web-url");
+    let file_url_provider =
+        build_drag_content_provider(&file_url_card, None).expect("non-http url provider");
+    let file_url_mimes: Vec<String> = file_url_provider
+        .formats()
+        .mime_types()
+        .into_iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(
+        file_url_mimes,
+        vec!["UTF8_STRING", "text/plain;charset=utf-8", "text/plain"]
+    );
 }

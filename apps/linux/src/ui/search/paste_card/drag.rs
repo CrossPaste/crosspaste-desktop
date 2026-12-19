@@ -109,6 +109,39 @@ pub(crate) fn build_card_drag_preview_paintable(
         .upcast()
 }
 
+/// X11 XDND text MIME targets advertised for dragged plain text.
+///
+/// GTK4's X11 drag backend (`gdkdrag-x11.c`) advertises only the MIME types directly present on
+/// the `GdkContentProvider`, unlike its X11 clipboard path which synthesizes `UTF8_STRING`
+/// automatically. Using `ContentProvider::for_value(&str)` causes GTK4 to omit `UTF8_STRING` and
+/// serialize `text/plain` with ASCII `\XX` fallback escapes; Chromium on X11 prefers `UTF8_STRING`
+/// first and otherwise falls back to `text/plain` (decoded as Latin-1) ahead of
+/// `text/plain;charset=utf-8`, producing `\E6\B5\8B...` mojibake for non-ASCII text.
+const DRAG_PLAIN_TEXT_MIMES: &[&str] = &["UTF8_STRING", "text/plain;charset=utf-8", "text/plain"];
+
+fn push_plain_text_drag_providers(providers: &mut Vec<gdk::ContentProvider>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let bytes = glib::Bytes::from_owned(text.as_bytes().to_vec());
+    for &mime in DRAG_PLAIN_TEXT_MIMES {
+        providers.push(gdk::ContentProvider::for_bytes(mime, &bytes));
+    }
+}
+
+pub(super) fn format_url_uri_list(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        Some(format!("{trimmed}\r\n"))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn build_drag_content_provider(
     card: &PasteCardViewModel,
     detail: Option<&PasteDetailViewModel>,
@@ -144,9 +177,7 @@ pub(crate) fn build_drag_content_provider(
                 .and_then(|d| d.full_text.as_deref())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&card.preview);
-            if !plain.is_empty() {
-                providers.push(gdk::ContentProvider::for_value(&plain.to_value()));
-            }
+            push_plain_text_drag_providers(&mut providers, plain);
             combine_content_providers(providers)
         }
         PasteKind::Rtf => {
@@ -162,24 +193,31 @@ pub(crate) fn build_drag_content_provider(
                 .and_then(|d| d.full_text.as_deref())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&card.preview);
-            if !plain.is_empty() {
-                providers.push(gdk::ContentProvider::for_value(&plain.to_value()));
-            }
+            push_plain_text_drag_providers(&mut providers, plain);
             combine_content_providers(providers)
         }
         PasteKind::Url => {
             let text = detail
                 .and_then(|d| d.url.as_deref())
-                .or(card.url_raw.as_deref())
+                .filter(|s| !s.is_empty())
+                .or_else(|| card.url_raw.as_deref().filter(|s| !s.is_empty()))
                 .unwrap_or(&card.preview);
-            (!text.is_empty()).then(|| gdk::ContentProvider::for_value(&text.to_value()))
+            let mut providers = Vec::new();
+            if let Some(uri_list) = format_url_uri_list(text) {
+                let bytes = glib::Bytes::from_owned(uri_list.into_bytes());
+                providers.push(gdk::ContentProvider::for_bytes("text/uri-list", &bytes));
+            }
+            push_plain_text_drag_providers(&mut providers, text);
+            combine_content_providers(providers)
         }
         _ => {
             let text = detail
                 .and_then(|d| d.full_text.as_deref())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&card.preview);
-            (!text.is_empty()).then(|| gdk::ContentProvider::for_value(&text.to_value()))
+            let mut providers = Vec::new();
+            push_plain_text_drag_providers(&mut providers, text);
+            combine_content_providers(providers)
         }
     }
 }

@@ -78,6 +78,60 @@ impl HorizontalCardStrip {
         }
     }
 
+    pub(super) fn stop_xdnd_heartbeat(&self) {
+        self.xdnd_heartbeat_epoch
+            .set(self.xdnd_heartbeat_epoch.get().wrapping_add(1));
+        if let Some(source_id) = self.xdnd_heartbeat_source.borrow_mut().take() {
+            source_id.remove();
+        }
+    }
+
+    fn stop_xdnd_heartbeat_for_epoch(&self, epoch: u64) {
+        if self.xdnd_heartbeat_epoch.get() == epoch {
+            self.stop_xdnd_heartbeat();
+        }
+    }
+
+    fn start_x11_xdnd_heartbeat(self: &Rc<Self>, drag: &gdk::Drag) -> Option<u64> {
+        self.stop_xdnd_heartbeat();
+        if drag.display().type_().name() != "GdkX11Display" {
+            return None;
+        }
+        // Sync GDK's X11 socket so the X server has processed `XSetSelectionOwner(XdndSelection)`
+        // before `x11rb` queries the active `ipc_window`.
+        drag.display().sync();
+        let mut heartbeat = X11XdndHeartbeat::capture_active_drag(std::process::id())?;
+        let epoch = self.xdnd_heartbeat_epoch.get().wrapping_add(1);
+        self.xdnd_heartbeat_epoch.set(epoch);
+
+        let strip_weak = Rc::downgrade(self);
+        let drag_weak = drag.downgrade();
+        let source_id = glib::timeout_add_local(X11_XDND_HEARTBEAT_INTERVAL, move || {
+            let Some(strip) = strip_weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if strip.xdnd_heartbeat_epoch.get() != epoch {
+                return glib::ControlFlow::Break;
+            }
+            let Some(drag) = drag_weak.upgrade() else {
+                strip.xdnd_heartbeat_source.borrow_mut().take();
+                return glib::ControlFlow::Break;
+            };
+            if !drag.actions().contains(gdk::DragAction::COPY) || !drag.selected_action().is_empty()
+            {
+                heartbeat.reset_stationary();
+                return glib::ControlFlow::Continue;
+            }
+            if !heartbeat.tick() {
+                strip.xdnd_heartbeat_source.borrow_mut().take();
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+        *self.xdnd_heartbeat_source.borrow_mut() = Some(source_id);
+        Some(epoch)
+    }
+
     pub(super) fn open_card_context_menu_for_index(
         self: &Rc<Self>,
         idx: usize,
@@ -137,6 +191,7 @@ impl HorizontalCardStrip {
                 let Some(strip) = strip_weak.upgrade() else {
                     return;
                 };
+                strip.stop_xdnd_heartbeat();
                 strip.clear_dragging_visual();
                 let Some((idx, _, _)) = strip.hit_test_card(x, y) else {
                     strip.last_click_paste_id.set(None);
@@ -179,6 +234,7 @@ impl HorizontalCardStrip {
                 let Some(strip) = strip_weak.upgrade() else {
                     return;
                 };
+                strip.stop_xdnd_heartbeat();
                 strip.clear_dragging_visual();
                 let Some((idx, local_x, local_y)) = strip.hit_test_card(x, y) else {
                     return;
@@ -196,6 +252,7 @@ impl HorizontalCardStrip {
             let click_weak = click.downgrade();
             drag_source.connect_prepare(move |_, x, y| {
                 let strip = strip_weak.upgrade()?;
+                strip.stop_xdnd_heartbeat();
                 strip.clear_dragging_visual();
                 strip.pending_drag.borrow_mut().take();
                 if strip.is_text_entry_at(x, y) {
@@ -241,61 +298,71 @@ impl HorizontalCardStrip {
                     return;
                 };
                 strip.clear_dragging_visual();
-                let Some(pending) = strip.pending_drag.borrow_mut().take() else {
-                    return;
-                };
-                let Some(outer) = pending.outer.upgrade() else {
-                    return;
-                };
-                // Snapshot `inner_card` (without `.cp-selected` 3px border on `outer`),
-                // matching Kotlin `SidePasteItemView`, macOS `dragSnapshotView`, and Windows `_cardContainer`.
-                let preview_target: gtk4::Widget = pending
-                    .inner_card
-                    .upgrade()
-                    .map(|w| w.upcast())
-                    .unwrap_or_else(|| outer.clone().upcast());
-                let card_w = preview_target.width();
-                let card_h = preview_target.height();
-                if let Some((preview_w, preview_h)) = compute_card_drag_preview_size(card_w, card_h)
-                {
-                    let (grab_x, grab_y) = outer
-                        .translate_coordinates(&preview_target, pending.local_x, pending.local_y)
-                        .map(|(ix, iy)| (Some(ix), Some(iy)))
-                        .unwrap_or((Some(pending.local_x), Some(pending.local_y)));
-                    let (hot_x, hot_y) = compute_card_drag_hotspot(
-                        grab_x, grab_y, card_w, card_h, preview_w, preview_h,
-                    );
-                    // Capture static snapshot before dimming the source card so the ghost
-                    // stays at full preview opacity rather than inheriting `.cp-dragging`.
-                    let preview = build_card_drag_preview_paintable(
-                        &preview_target,
-                        preview_w,
-                        preview_h,
-                        CARD_DRAG_PREVIEW_OPACITY,
-                    );
-                    source.set_icon(Some(&preview), hot_x, hot_y);
-                }
+                let heartbeat_epoch = strip.start_x11_xdnd_heartbeat(drag);
+                let outer_weak = strip.pending_drag.borrow_mut().take().and_then(|pending| {
+                    let outer = pending.outer.upgrade()?;
+                    // Snapshot `inner_card` (without `.cp-selected` 3px border on `outer`),
+                    // matching Kotlin `SidePasteItemView`, macOS `dragSnapshotView`, and Windows `_cardContainer`.
+                    let preview_target: gtk4::Widget = pending
+                        .inner_card
+                        .upgrade()
+                        .map(|w| w.upcast())
+                        .unwrap_or_else(|| outer.clone().upcast());
+                    let card_w = preview_target.width();
+                    let card_h = preview_target.height();
+                    if let Some((preview_w, preview_h)) =
+                        compute_card_drag_preview_size(card_w, card_h)
+                    {
+                        let (grab_x, grab_y) = outer
+                            .translate_coordinates(
+                                &preview_target,
+                                pending.local_x,
+                                pending.local_y,
+                            )
+                            .map(|(ix, iy)| (Some(ix), Some(iy)))
+                            .unwrap_or((Some(pending.local_x), Some(pending.local_y)));
+                        let (hot_x, hot_y) = compute_card_drag_hotspot(
+                            grab_x, grab_y, card_w, card_h, preview_w, preview_h,
+                        );
+                        // Capture static snapshot before dimming the source card so the ghost
+                        // stays at full preview opacity rather than inheriting `.cp-dragging`.
+                        let preview = build_card_drag_preview_paintable(
+                            &preview_target,
+                            preview_w,
+                            preview_h,
+                            CARD_DRAG_PREVIEW_OPACITY,
+                        );
+                        source.set_icon(Some(&preview), hot_x, hot_y);
+                    }
 
-                outer.add_css_class("cp-dragging");
-                let outer_weak = outer.downgrade();
-                *strip.active_drag_widget.borrow_mut() = Some(outer_weak.clone());
+                    outer.add_css_class("cp-dragging");
+                    let weak = outer.downgrade();
+                    *strip.active_drag_widget.borrow_mut() = Some(weak.clone());
+                    Some(weak)
+                });
 
                 // Wayland / XWayland drop targets often emit `drop-performed` without ever
                 // sending `dnd-finished`, in which case GTK4 never emits `GtkDragSource::drag-end`.
-                // Restore `.cp-dragging` on every drag termination signal so the card never sticks dimmed.
+                // Restore `.cp-dragging` and stop any X11 XDND heartbeat on every drag termination
+                // signal so the card never sticks dimmed and no timer lingers.
                 let restore_outer = {
                     let strip_weak = Rc::downgrade(&strip);
-                    let outer_weak = outer_weak.clone();
                     Rc::new(move || {
-                        if let Some(w) = outer_weak.upgrade() {
+                        let upgraded_outer = outer_weak.as_ref().and_then(glib::WeakRef::upgrade);
+                        if let Some(w) = upgraded_outer.as_ref() {
                             w.remove_css_class("cp-dragging");
                         }
                         if let Some(s) = strip_weak.upgrade() {
-                            let mut slot = s.active_drag_widget.borrow_mut();
-                            if slot.as_ref().and_then(glib::WeakRef::upgrade)
-                                == outer_weak.upgrade()
-                            {
-                                *slot = None;
+                            if let Some(epoch) = heartbeat_epoch {
+                                s.stop_xdnd_heartbeat_for_epoch(epoch);
+                            }
+                            if let Some(expected) = upgraded_outer {
+                                let mut slot = s.active_drag_widget.borrow_mut();
+                                if slot.as_ref().and_then(glib::WeakRef::upgrade).as_ref()
+                                    == Some(&expected)
+                                {
+                                    *slot = None;
+                                }
                             }
                         }
                     })
@@ -320,6 +387,7 @@ impl HorizontalCardStrip {
                 source.set_icon(None::<&gdk::Paintable>, 0, 0);
                 if let Some(strip) = strip_weak.upgrade() {
                     strip.pending_drag.borrow_mut().take();
+                    strip.stop_xdnd_heartbeat();
                     strip.clear_dragging_visual();
                 }
             });
@@ -333,6 +401,7 @@ impl HorizontalCardStrip {
                     .contains(gdk::ModifierType::BUTTON1_MASK)
                     && let Some(strip) = strip_weak.upgrade()
                 {
+                    strip.stop_xdnd_heartbeat();
                     strip.clear_dragging_visual();
                 }
             });
@@ -343,6 +412,7 @@ impl HorizontalCardStrip {
             self.cards_row.connect_unmap(move |_| {
                 if let Some(strip) = strip_weak.upgrade() {
                     strip.pending_drag.borrow_mut().take();
+                    strip.stop_xdnd_heartbeat();
                     strip.clear_dragging_visual();
                 }
             });

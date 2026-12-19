@@ -6,12 +6,13 @@
 //! `_NET_MOVERESIZE_WINDOW`. Wayland sessions without global positioning skip this cleanly and
 //! keep the normal-window fallback.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt, EventMask, KEY_PRESS_EVENT,
-    KEY_RELEASE_EVENT, PropMode, StackMode, Window,
+    KEY_RELEASE_EVENT, KeyButMask, MapState, PropMode, StackMode, Window, WindowClass,
 };
 use x11rb::protocol::xtest::ConnectionExt as XTestConnectionExt;
 use x11rb::rust_connection::RustConnection;
@@ -30,6 +31,12 @@ const X11_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const X11_KEY_HOLD: Duration = Duration::from_millis(100);
 /// Default timeout waiting for physically held shortcut modifiers (e.g. `Ctrl+1..9`) to release.
 pub const X11_MODIFIER_RELEASE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Interval between X11 XDND `XdndPosition` heartbeat checks while no drop target has accepted yet.
+pub const X11_XDND_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(35);
+/// Minimum XDND protocol version required for `XdndPosition` nudges.
+const MIN_XDND_VERSION: u32 = 3;
+/// Maximum number of synthetic `XdndPosition` nudges sent per stationary pointer stop.
+const MAX_STATIONARY_NUDGES: u8 = 3;
 
 /// An external X11 application window captured before CrossPaste takes focus.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -834,6 +841,381 @@ pub fn is_x11_fullscreen_over(target_bounds: WindowBounds, own_pid: u32) -> bool
     is_fullscreen_on_top(&windows)
 }
 
+#[derive(Debug, Default)]
+struct StationaryNudgeTracker {
+    last_pos: Option<(i16, i16)>,
+    nudges_at_pos: u8,
+}
+
+impl StationaryNudgeTracker {
+    fn reset(&mut self) {
+        self.last_pos = None;
+        self.nudges_at_pos = 0;
+    }
+
+    /// Records the latest pointer position and returns `true` when the pointer has stayed
+    /// stationary at the same coordinates within the per-stop nudge budget.
+    fn observe(&mut self, pos: (i16, i16)) -> bool {
+        if self.last_pos == Some(pos) {
+            if self.nudges_at_pos < MAX_STATIONARY_NUDGES {
+                self.nudges_at_pos += 1;
+                true
+            } else {
+                false
+            }
+        } else {
+            self.last_pos = Some(pos);
+            self.nudges_at_pos = 0;
+            false
+        }
+    }
+}
+
+fn pack_xdnd_position_coords(x: i16, y: i16) -> Option<u32> {
+    let ux = u16::try_from(x).ok()?;
+    let uy = u16::try_from(y).ok()?;
+    Some((u32::from(ux) << 16) | u32::from(uy))
+}
+
+enum TopLevelHit {
+    ExternalXdnd(Window, Window),
+    Occluded,
+    PassThrough,
+}
+
+/// Lightweight X11 XDND `XdndPosition` heartbeat for active GTK4 drags.
+///
+/// Works around a GTK4 X11 + Chromium/Electron interaction where GTK4 drops intermediate
+/// `MotionNotify` events during `GDK_DRAG_STATUS_MOTION_WAIT` without flushing the final pointer
+/// position, and Chromium's `WebContentsViewAura` evaluates HTML `<input>` / `<textarea>` drop
+/// eligibility asynchronously via Blink IPC so the first `XdndPosition` returns a stale
+/// `action = None` and Blink's subsequent `UpdateDragOperation(kCopy)` never pushes a follow-up
+/// `XdndStatus` until another `XdndPosition` arrives.
+///
+/// When the pointer stops moving and GTK4 still reports no accepted drag action, this heartbeat
+/// sends up to [`MAX_STATIONARY_NUDGES`] standard `XdndPosition` client messages from GTK4's
+/// `XdndSelection` owner (`ipc_window`) to the topmost external `XdndAware` window under the
+/// pointer so the target replies with its updated `XdndStatus`.
+pub struct X11XdndHeartbeat {
+    conn: RustConnection,
+    root: Window,
+    own_pid: u32,
+    ipc_window: Window,
+    xdnd_selection: u32,
+    xdnd_aware: u32,
+    xdnd_proxy: u32,
+    xdnd_position: u32,
+    xdnd_action_copy: u32,
+    net_wm_pid: Option<u32>,
+    wm_state: Option<u32>,
+    tracker: StationaryNudgeTracker,
+}
+
+impl X11XdndHeartbeat {
+    /// Captures the active GTK4 X11 drag session by reading the current `XdndSelection` owner.
+    ///
+    /// Callers should call `drag.display().sync()` first so GTK4's `XSetSelectionOwner` request
+    /// has been processed by the X server before this separate `x11rb` connection queries it.
+    pub fn capture_active_drag(own_pid: u32) -> Option<Self> {
+        let (conn, screen_num) = RustConnection::connect(None).ok()?;
+        let root = conn.setup().roots.get(screen_num)?.root;
+
+        let xdnd_selection = intern_atom(&conn, b"XdndSelection")?;
+        let xdnd_aware = intern_atom(&conn, b"XdndAware")?;
+        let xdnd_proxy = intern_atom(&conn, b"XdndProxy")?;
+        let xdnd_position = intern_atom(&conn, b"XdndPosition")?;
+        let xdnd_action_copy = intern_atom(&conn, b"XdndActionCopy")?;
+        let net_wm_pid = intern_atom(&conn, b"_NET_WM_PID");
+        let wm_state = intern_atom(&conn, b"WM_STATE");
+
+        let ipc_window = conn
+            .get_selection_owner(xdnd_selection)
+            .ok()?
+            .reply()
+            .ok()?
+            .owner;
+        if ipc_window == x11rb::NONE {
+            return None;
+        }
+
+        Some(Self {
+            conn,
+            root,
+            own_pid,
+            ipc_window,
+            xdnd_selection,
+            xdnd_aware,
+            xdnd_proxy,
+            xdnd_position,
+            xdnd_action_copy,
+            net_wm_pid,
+            wm_state,
+            tracker: StationaryNudgeTracker::default(),
+        })
+    }
+
+    /// Resets the per-stop stationary nudge budget (called whenever GTK4 already has an accepted
+    /// drag action so hovering out and back starts fresh).
+    pub fn reset_stationary(&mut self) {
+        self.tracker.reset();
+    }
+
+    /// Polls pointer state and sends a bounded `XdndPosition` nudge when stationary over an
+    /// external `XdndAware` window.
+    ///
+    /// Returns `true` while the captured drag session is still active, or `false` once
+    /// `XdndSelection` ownership changes, pointer buttons are released, or the X11 connection
+    /// drops (signaling the caller to stop the timer).
+    pub fn tick(&mut self) -> bool {
+        let Some(owner) = self
+            .conn
+            .get_selection_owner(self.xdnd_selection)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.owner)
+        else {
+            return false;
+        };
+        if owner != self.ipc_window {
+            return false;
+        }
+
+        let Some(pointer) = self
+            .conn
+            .query_pointer(self.root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        else {
+            return false;
+        };
+        let drag_buttons = KeyButMask::BUTTON1 | KeyButMask::BUTTON2 | KeyButMask::BUTTON3;
+        if !pointer.mask.intersects(drag_buttons) {
+            return false;
+        }
+
+        let pos = (pointer.root_x, pointer.root_y);
+        if !self.tracker.observe(pos) {
+            return true;
+        }
+
+        let Some(packed_coords) = pack_xdnd_position_coords(pos.0, pos.1) else {
+            return true;
+        };
+        let Some((target_window, send_to)) = self.find_external_xdnd_target_at(pos.0, pos.1) else {
+            return true;
+        };
+
+        let msg = ClientMessageEvent::new(
+            32,
+            target_window,
+            self.xdnd_position,
+            [
+                self.ipc_window,
+                0,
+                packed_coords,
+                x11rb::CURRENT_TIME,
+                self.xdnd_action_copy,
+            ],
+        );
+        let _ = self
+            .conn
+            .send_event(false, send_to, EventMask::NO_EVENT, msg);
+        let _ = self.conn.flush();
+        true
+    }
+
+    fn find_external_xdnd_target_at(&self, root_x: i16, root_y: i16) -> Option<(Window, Window)> {
+        let tree = self.conn.query_tree(self.root).ok()?.reply().ok()?;
+        let px = i32::from(root_x);
+        let py = i32::from(root_y);
+
+        // `tree.children` is stacked bottom-to-top; inspect topmost viewable windows first.
+        for &top in tree.children.iter().rev() {
+            let Some(attrs) = self
+                .conn
+                .get_window_attributes(top)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            else {
+                continue;
+            };
+            if attrs.map_state != MapState::VIEWABLE || attrs.class != WindowClass::INPUT_OUTPUT {
+                continue;
+            }
+            let Some(geom) = self
+                .conn
+                .get_geometry(top)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            else {
+                continue;
+            };
+            let gx = i32::from(geom.x);
+            let gy = i32::from(geom.y);
+            let border = i32::from(geom.border_width);
+            let gw = i32::from(geom.width) + border * 2;
+            let gh = i32::from(geom.height) + border * 2;
+            if px < gx || px >= gx + gw || py < gy || py >= gy + gh {
+                continue;
+            }
+
+            let rel_x = px - gx - border;
+            let rel_y = py - gy - border;
+            match self.inspect_top_level_window(top, attrs.override_redirect, rel_x, rel_y) {
+                TopLevelHit::ExternalXdnd(target, send_to) => return Some((target, send_to)),
+                TopLevelHit::Occluded => return None,
+                TopLevelHit::PassThrough => continue,
+            }
+        }
+        None
+    }
+
+    fn inspect_top_level_window(
+        &self,
+        top: Window,
+        top_override_redirect: bool,
+        rel_x: i32,
+        rel_y: i32,
+    ) -> TopLevelHit {
+        if top_override_redirect {
+            // Override-redirect top-level windows owned by our own process (such as GTK4's
+            // floating `GtkDragIcon` directly under the cursor) must pass through without
+            // occluding the real drop target beneath them.
+            if self.is_own_process_window(top) {
+                return TopLevelHit::PassThrough;
+            }
+            // Other override-redirect top-level windows may be reparenting WM frames (e.g. i3,
+            // AwesomeWM, Mutter/Openbox frames) hosting a managed client child, or unmanaged
+            // popups/tooltips. Never treat the override-redirect shell itself as a drop target
+            // or occluder; descend into its children to check for a managed client window.
+        } else {
+            if self.is_own_process_window(top) {
+                return TopLevelHit::Occluded;
+            }
+            if let Some((target, send_to)) = self.resolve_xdnd_target(top) {
+                return TopLevelHit::ExternalXdnd(target, send_to);
+            }
+            if self.has_wm_state(top) {
+                return TopLevelHit::Occluded;
+            }
+        }
+
+        // Reparenting WMs (Mutter, KWin X11, Openbox, Xfwm4, i3, AwesomeWM) host the real client
+        // window inside a frame window; BFS viewable children top-to-bottom containing
+        // `(rel_x, rel_y)` so direct client windows at depth 1 are found before deeper subwindows.
+        let mut queue = VecDeque::from([(top, rel_x, rel_y, 0u8)]);
+        let mut visited = 0usize;
+        let mut saw_client = false;
+
+        while let Some((parent, px, py, depth)) = queue.pop_front() {
+            if depth >= 4 || visited >= 64 {
+                continue;
+            }
+            let Some(tree) = self
+                .conn
+                .query_tree(parent)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            else {
+                continue;
+            };
+            // `tree.children` is stacked bottom-to-top; inspect topmost children first.
+            for &child in tree.children.iter().rev() {
+                visited += 1;
+                if visited > 64 {
+                    break;
+                }
+                let Some(attrs) = self
+                    .conn
+                    .get_window_attributes(child)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                else {
+                    continue;
+                };
+                if attrs.map_state != MapState::VIEWABLE || attrs.class != WindowClass::INPUT_OUTPUT
+                {
+                    continue;
+                }
+                let Some(geom) = self
+                    .conn
+                    .get_geometry(child)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                else {
+                    continue;
+                };
+                let cx = i32::from(geom.x);
+                let cy = i32::from(geom.y);
+                let cborder = i32::from(geom.border_width);
+                let cw = i32::from(geom.width) + cborder * 2;
+                let ch = i32::from(geom.height) + cborder * 2;
+                if px < cx || px >= cx + cw || py < cy || py >= cy + ch {
+                    continue;
+                }
+                if !attrs.override_redirect {
+                    if self.is_own_process_window(child) {
+                        return TopLevelHit::Occluded;
+                    }
+                    if let Some((target, send_to)) = self.resolve_xdnd_target(child) {
+                        return TopLevelHit::ExternalXdnd(target, send_to);
+                    }
+                    if self.has_wm_state(child) {
+                        saw_client = true;
+                        continue;
+                    }
+                } else if self.is_own_process_window(child) {
+                    continue;
+                }
+                queue.push_back((child, px - cx - cborder, py - cy - cborder, depth + 1));
+            }
+        }
+
+        if saw_client {
+            TopLevelHit::Occluded
+        } else {
+            TopLevelHit::PassThrough
+        }
+    }
+
+    fn resolve_xdnd_target(&self, win: Window) -> Option<(Window, Window)> {
+        if let Some(proxy) = read_u32_prop(&self.conn, win, self.xdnd_proxy, AtomEnum::WINDOW)
+            && proxy != x11rb::NONE
+            && read_u32_prop(&self.conn, proxy, self.xdnd_proxy, AtomEnum::WINDOW) == Some(proxy)
+            && self
+                .xdnd_aware_version(proxy)
+                .is_some_and(|v| v >= MIN_XDND_VERSION)
+        {
+            return Some((win, proxy));
+        }
+        self.xdnd_aware_version(win)
+            .filter(|&v| v >= MIN_XDND_VERSION)
+            .map(|_| (win, win))
+    }
+
+    fn xdnd_aware_version(&self, win: Window) -> Option<u32> {
+        read_u32_prop(&self.conn, win, self.xdnd_aware, AtomEnum::ANY)
+    }
+
+    fn is_own_process_window(&self, win: Window) -> bool {
+        self.net_wm_pid
+            .and_then(|atom| read_u32_prop(&self.conn, win, atom, AtomEnum::CARDINAL))
+            .is_some_and(|pid| pid == self.own_pid)
+    }
+
+    fn has_wm_state(&self, win: Window) -> bool {
+        self.wm_state
+            .and_then(|atom| {
+                self.conn
+                    .get_property(false, win, atom, AtomEnum::ANY, 0, 1)
+                    .ok()?
+                    .reply()
+                    .ok()
+            })
+            .is_some_and(|r| r.value_len > 0)
+    }
+}
+
 fn apply_non_activating_hints(conn: &RustConnection, win: Window) {
     // 1. ICCCM WM_HINTS: InputHint flag (bit 0) = 1, input = False (0).
     let mut hints = [0u32; 9];
@@ -1055,6 +1437,43 @@ mod tests {
         assert!(any_keycode_pressed(&keymap, &[50, 37]));
         assert!(!any_keycode_pressed(&keymap, &[50, 64, 105]));
         assert!(!any_keycode_pressed(&keymap, &[]));
+    }
+
+    #[test]
+    fn pack_xdnd_position_coords_encodes_non_negative_root_xy() {
+        assert_eq!(pack_xdnd_position_coords(0, 0), Some(0));
+        assert_eq!(
+            pack_xdnd_position_coords(1280, 720),
+            Some((1280u32 << 16) | 720u32)
+        );
+        assert_eq!(
+            pack_xdnd_position_coords(3840, 2160),
+            Some((3840u32 << 16) | 2160u32)
+        );
+        assert_eq!(pack_xdnd_position_coords(-1, 100), None);
+        assert_eq!(pack_xdnd_position_coords(100, -1), None);
+    }
+
+    #[test]
+    fn stationary_nudge_tracker_bounds_nudges_per_stop_and_resets_on_move() {
+        let mut tracker = StationaryNudgeTracker::default();
+        // First observation at a position never nudges immediately while moving.
+        assert!(!tracker.observe((400, 300)));
+        for _ in 0..MAX_STATIONARY_NUDGES {
+            assert!(tracker.observe((400, 300)));
+        }
+        // Budget exhausted at the same coordinates until the pointer moves.
+        assert!(!tracker.observe((400, 300)));
+        assert!(!tracker.observe((400, 300)));
+
+        // Moving to new coordinates resets the budget.
+        assert!(!tracker.observe((405, 300)));
+        assert!(tracker.observe((405, 300)));
+
+        // Explicit reset (e.g. target accepted drag) clears history so the next stop starts fresh.
+        tracker.reset();
+        assert!(!tracker.observe((405, 300)));
+        assert!(tracker.observe((405, 300)));
     }
 
     #[test]

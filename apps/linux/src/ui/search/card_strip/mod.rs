@@ -23,6 +23,7 @@ use crate::card_helpers::{
 };
 use crate::icons::CrossPasteIcon;
 use crate::layout_metrics::SearchWindowMetrics;
+use crate::platform::x11_window::{X11_XDND_HEARTBEAT_INTERVAL, X11XdndHeartbeat};
 use crate::ui::icons::icon_image;
 use crate::ui::media_cache::{CachedCardImage, CachedSourceIcon, FileCardMeta, MediaCache};
 use crate::ui::search::horizontal_scrollbar::{
@@ -103,6 +104,8 @@ pub struct HorizontalCardStrip {
     last_click_paste_id: Cell<Option<i64>>,
     pending_drag: RefCell<Option<PendingCardDrag>>,
     active_drag_widget: RefCell<Option<glib::WeakRef<gtk4::Box>>>,
+    xdnd_heartbeat_source: RefCell<Option<glib::SourceId>>,
+    xdnd_heartbeat_epoch: Cell<u64>,
     open_context_popover: RefCell<Option<glib::WeakRef<gtk4::Popover>>>,
     pending_scroll_anchor: RefCell<Option<ScrollAnchor>>,
     scroll_restore_scheduled: Cell<bool>,
@@ -278,6 +281,8 @@ impl HorizontalCardStrip {
             last_click_paste_id: Cell::new(None),
             pending_drag: RefCell::new(None),
             active_drag_widget: RefCell::new(None),
+            xdnd_heartbeat_source: RefCell::new(None),
+            xdnd_heartbeat_epoch: Cell::new(0),
             open_context_popover: RefCell::new(None),
             pending_scroll_anchor: RefCell::new(None),
             scroll_restore_scheduled: Cell::new(false),
@@ -433,6 +438,7 @@ impl HorizontalCardStrip {
         self.smooth_wheel.cancel();
         self.removal_anim_epoch
             .set(self.removal_anim_epoch.get().wrapping_add(1));
+        self.stop_xdnd_heartbeat();
         self.clear_dragging_visual();
         self.pending_drag.borrow_mut().take();
         self.pending_scroll_anchor.borrow_mut().take();
@@ -524,5 +530,11 @@ impl HorizontalCardStrip {
         if self.to_start_button.is_visible() {
             self.to_start_button.set_visible(false);
         }
+    }
+}
+
+impl Drop for HorizontalCardStrip {
+    fn drop(&mut self) {
+        self.stop_xdnd_heartbeat();
     }
 }
