@@ -1,6 +1,7 @@
 use std::fmt;
 
 use crosspaste_app::ServiceHostError;
+use crosspaste_app::paste::paste_service::PasteServiceError;
 
 /// Errors returned by the shared desktop presentation API.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,8 +68,15 @@ impl From<ServiceHostError> for UiError {
     }
 }
 
-impl From<crosspaste_storage::Error> for UiError {
-    fn from(error: crosspaste_storage::Error) -> Self {
-        Self::Database(error.to_string())
+impl From<PasteServiceError> for UiError {
+    fn from(error: PasteServiceError) -> Self {
+        match error {
+            PasteServiceError::Database(msg) => Self::Database(msg),
+            PasteServiceError::PasteNotFound { paste_id } => Self::PasteNotFound { paste_id },
+            PasteServiceError::TagNotFound { tag_id } => Self::TagNotFound { tag_id },
+            PasteServiceError::InvalidInput(msg) => Self::InvalidInput(msg),
+            PasteServiceError::PasteboardUnavailable => Self::PasteboardUnavailable,
+            PasteServiceError::ClipboardWriteFailed(msg) => Self::ClipboardWriteFailed(msg),
+        }
     }
 }

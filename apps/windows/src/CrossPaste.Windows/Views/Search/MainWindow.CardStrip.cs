@@ -585,7 +585,7 @@ public sealed partial class MainWindow
 
     private void OnSmoothWheelRendering(object? sender, object e)
     {
-        if (!_isSmoothWheelAnimating || !_isPanelVisible || _isQuitting)
+        if (!_isSmoothWheelAnimating || !_isPanelVisible || IsQuitting)
         {
             StopSmoothWheelAnimation();
             return;

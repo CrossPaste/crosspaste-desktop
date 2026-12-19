@@ -204,26 +204,27 @@ impl ShellController {
     // ========================================================================
 
     pub(super) fn trigger_load_more(&self) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             return;
-        };
+        }
         let action = self.store.borrow_mut().request_load_more();
         match action {
             LoadMoreAction::None
             | LoadMoreAction::SubscriptionExpanded
             | LoadMoreAction::QueuedForNextTailFetch => {}
             LoadMoreAction::FetchTail(req) => {
-                self.spawn_tail_fetch(host, req);
+                self.spawn_tail_fetch(req);
             }
         }
     }
 
-    pub(super) fn spawn_tail_fetch(&self, host: Arc<AppHost>, req: TailFetchRequest) {
+    pub(super) fn spawn_tail_fetch(&self, req: TailFetchRequest) {
+        let coordinator = self.shell_coordinator.clone();
         let events = self.events.clone();
         std::thread::Builder::new()
             .name("crosspaste-tail-fetch".into())
             .spawn(move || {
-                let result = execute_tail_fetch(host.as_ref(), &req);
+                let result = coordinator.execute_tail_fetch(&req);
                 events.post(UiEvent::TailFetched {
                     request_id: req.request_id,
                     generation: req.generation,
@@ -251,9 +252,9 @@ impl ShellController {
         mode: PasteWriteMode,
         wait_release_keycodes: Vec<u8>,
     ) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             return;
-        };
+        }
         let (paste_keycodes, paste_shortcut_label) =
             extract_paste_shortcut(self.stores.shortcuts.borrow().snapshot());
         let plan = PasteExecutionPlan {
@@ -267,7 +268,7 @@ impl ShellController {
         let events_hide = self.events.clone();
         let events_done = self.events.clone();
         self.paste_controller.perform_paste_with_plan(
-            host,
+            self.shell_coordinator.clone(),
             paste_ids,
             mode,
             plan,
@@ -282,14 +283,15 @@ impl ShellController {
 
     /// Context-menu `Copy`: copies to clipboard without synthesizing paste or dismissing focus.
     pub(super) fn spawn_copy_only(&self, paste_id: i64) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             return;
-        };
+        }
+        let coordinator = self.shell_coordinator.clone();
         let events = self.events.clone();
         let title_ok = self.translate("copy_successful");
         let title_fail = self.translate("copy_failed");
         std::thread::spawn(move || {
-            match host.copy_paste(paste_id, PasteWriteMode::Default, true) {
+            match coordinator.copy_paste(paste_id, PasteWriteMode::Default, true) {
                 Ok(_) => {
                     events.post(UiEvent::LocalNotification(UiNotification {
                         id: 0,
@@ -451,14 +453,14 @@ impl ShellController {
                     ShortcutAction::PasteRemoteLast => ShortcutPasteKind::RemoteLast,
                     _ => return,
                 };
-                let Some(host) = self.lifecycle.active_host() else {
+                if !self.shell_coordinator.is_host_running() {
                     return;
-                };
+                }
                 let (paste_keycodes, paste_shortcut_label) =
                     extract_paste_shortcut(self.stores.shortcuts.borrow().snapshot());
                 let events = self.events.clone();
                 self.paste_controller.perform_shortcut_paste(
-                    host,
+                    self.shell_coordinator.clone(),
                     ShortcutPastePlan {
                         kind,
                         is_wayland_session: self.capabilities.display_server
@@ -482,7 +484,7 @@ impl ShellController {
     }
 
     pub(super) fn enqueue_setting_toggle(&self, toggle: ShortcutSettingToggle) {
-        if self.lifecycle.active_host().is_none() {
+        if !self.shell_coordinator.is_host_running() {
             return;
         }
         self.pending_setting_toggles.borrow_mut().push_back(toggle);
@@ -496,14 +498,15 @@ impl ShellController {
         let Some(toggle) = self.pending_setting_toggles.borrow_mut().pop_front() else {
             return;
         };
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             self.pending_setting_toggles.borrow_mut().clear();
             return;
-        };
+        }
         self.setting_toggle_in_flight.set(true);
+        let coordinator = self.shell_coordinator.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let result = host.current_settings().and_then(|current| {
+            let result = coordinator.current_settings().and_then(|current| {
                 let (next_val, patch) = match toggle {
                     ShortcutSettingToggle::PastePanelButton => {
                         let next = !current.show_paste_panel_button;
@@ -536,7 +539,7 @@ impl ShellController {
                         )
                     }
                 };
-                let updated = host.update_settings(patch)?;
+                let updated = coordinator.update_settings(patch)?;
                 Ok((Box::new(updated), next_val))
             });
             events.post(UiEvent::SettingToggleFinished { toggle, result });
@@ -559,9 +562,9 @@ impl ShellController {
     }
 
     pub(super) fn spawn_extract_text(&self, paste_id: i64) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             return;
-        };
+        }
         let configured_langs = self
             .stores
             .settings
@@ -569,11 +572,12 @@ impl ShellController {
             .snapshot()
             .map(|s| s.ocr_language.clone())
             .unwrap_or_default();
+        let coordinator = self.shell_coordinator.clone();
         let events = self.events.clone();
         std::thread::Builder::new()
             .name("crosspaste-linux-ocr".into())
             .spawn(move || {
-                let detail = match host.get_paste_detail(paste_id) {
+                let detail = match coordinator.get_paste_detail(paste_id) {
                     Ok(d) => d,
                     Err(err) => {
                         events.post(UiEvent::OcrFinished(Err(OcrFailure::ExecutionFailed(
@@ -594,7 +598,7 @@ impl ShellController {
                     events.post(UiEvent::OcrFinished(Ok(None)));
                     return;
                 }
-                match host.record_extracted_text(extracted) {
+                match coordinator.record_extracted_text(extracted) {
                     Ok(Some(outcome)) => events.post(UiEvent::OcrFinished(Ok(Some(OcrOutcome {
                         written_to_clipboard: outcome.written_to_clipboard,
                     })))),
@@ -613,26 +617,28 @@ impl ShellController {
         paste_id: i64,
         action_id: Option<String>,
     ) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             return;
-        };
+        }
+        let coordinator = self.shell_coordinator.clone();
         let events = self.events.clone();
         std::thread::Builder::new()
             .name("crosspaste-plugin-run".into())
             .spawn(move || {
-                let res = host.run_plugin_on_paste(directory_path, paste_id, action_id);
+                let res = coordinator.run_plugin_on_paste(directory_path, paste_id, action_id);
                 events.post(UiEvent::PluginFinished(res));
             })
             .ok();
     }
 
     pub(super) fn spawn_cut_paste(&self, paste_id: i64) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             return;
-        };
+        }
+        let coordinator = self.shell_coordinator.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let res = host.cut_paste(paste_id, CUT_UNDO_DELAY_MS).map(|_| ());
+            let res = coordinator.cut_paste(paste_id, CUT_UNDO_DELAY_MS);
             events.post(UiEvent::CutScheduled {
                 paste_id,
                 result: res,
@@ -671,85 +677,92 @@ impl ShellController {
         let Some(paste_id) = self.pending_cut_paste_id.get() else {
             return;
         };
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             return;
-        };
+        }
+        let coordinator = self.shell_coordinator.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let res = host.cancel_cut(paste_id);
+            let res = coordinator.cancel_cut(paste_id);
             events.post(UiEvent::CutCancelled { result: res });
         });
     }
 
     pub(super) fn spawn_delete_paste(&self, paste_id: i64) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             return;
-        };
+        }
+        let coordinator = self.shell_coordinator.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            if let Err(err) = host.delete_paste(paste_id) {
+            if let Err(err) = coordinator.delete_paste(paste_id) {
                 events.post(UiEvent::SimpleError(format!("Delete failed: {err}")));
             }
         });
     }
 
     pub(super) fn spawn_update_paste_title(&self, paste_id: i64, title: String) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             return;
-        };
+        }
+        let coordinator = self.shell_coordinator.clone();
         let events = self.events.clone();
         let fail_msg = self.translate("save_failed");
         std::thread::spawn(move || {
-            if let Err(err) = host.update_paste_title(paste_id, title) {
+            if let Err(err) = coordinator.update_paste_title(paste_id, title) {
                 events.post(UiEvent::SimpleError(format!("{fail_msg}: {err}")));
             }
         });
     }
 
     pub(super) fn spawn_toggle_paste_tag(&self, paste_id: i64, tag_id: i64) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             return;
-        };
+        }
+        let coordinator = self.shell_coordinator.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            if let Err(err) = host.toggle_paste_tag(paste_id, tag_id) {
+            if let Err(err) = coordinator.toggle_paste_tag(paste_id, tag_id) {
                 events.post(UiEvent::SimpleError(format!("Tag update failed: {err}")));
             }
         });
     }
 
     pub(super) fn spawn_sync_paste_to_device(&self, paste_id: i64, device_id: String) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             return;
-        };
+        }
+        let coordinator = self.shell_coordinator.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            if let Err(err) = host.sync_paste_to_device(paste_id, device_id) {
+            if let Err(err) = coordinator.sync_paste_to_device(paste_id, device_id) {
                 events.post(UiEvent::SimpleError(format!("Sync failed: {err}")));
             }
         });
     }
 
     pub(super) fn spawn_refresh_tags(&self) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             return;
-        };
+        }
+        let coordinator = self.shell_coordinator.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            if let Ok(tags) = host.list_tags() {
+            if let Ok(tags) = coordinator.list_tags() {
                 events.post(UiEvent::TagsLoaded(tags));
             }
         });
     }
 
     pub(super) fn spawn_create_tag(&self, name: String, color: i64) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             return;
-        };
+        }
+        let coordinator = self.shell_coordinator.clone();
         let events = self.events.clone();
-        std::thread::spawn(move || match host.create_tag(name, color) {
+        std::thread::spawn(move || match coordinator.create_tag(name, color) {
             Ok(_) => {
-                if let Ok(tags) = host.list_tags() {
+                if let Ok(tags) = coordinator.list_tags() {
                     events.post(UiEvent::TagsLoaded(tags));
                 }
             }
@@ -758,13 +771,14 @@ impl ShellController {
     }
 
     pub(super) fn spawn_rename_tag(&self, tag_id: i64, name: String) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             return;
-        };
+        }
+        let coordinator = self.shell_coordinator.clone();
         let events = self.events.clone();
-        std::thread::spawn(move || match host.rename_tag(tag_id, name) {
+        std::thread::spawn(move || match coordinator.rename_tag(tag_id, name) {
             Ok(()) => {
-                if let Ok(tags) = host.list_tags() {
+                if let Ok(tags) = coordinator.list_tags() {
                     events.post(UiEvent::TagsLoaded(tags));
                 }
             }
@@ -773,13 +787,14 @@ impl ShellController {
     }
 
     pub(super) fn spawn_update_tag_color(&self, tag_id: i64, color: i64) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             return;
-        };
+        }
+        let coordinator = self.shell_coordinator.clone();
         let events = self.events.clone();
-        std::thread::spawn(move || match host.update_tag_color(tag_id, color) {
+        std::thread::spawn(move || match coordinator.update_tag_color(tag_id, color) {
             Ok(()) => {
-                if let Ok(tags) = host.list_tags() {
+                if let Ok(tags) = coordinator.list_tags() {
                     events.post(UiEvent::TagsLoaded(tags));
                 }
             }
@@ -793,13 +808,14 @@ impl ShellController {
         if self.store.borrow().tag_filter() == Some(tag_id) {
             self.store.borrow_mut().set_tag_filter(None);
         }
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             return;
-        };
+        }
+        let coordinator = self.shell_coordinator.clone();
         let events = self.events.clone();
-        std::thread::spawn(move || match host.delete_tag(tag_id) {
+        std::thread::spawn(move || match coordinator.delete_tag(tag_id) {
             Ok(()) => {
-                if let Ok(tags) = host.list_tags() {
+                if let Ok(tags) = coordinator.list_tags() {
                     events.post(UiEvent::TagsLoaded(tags));
                 }
             }
@@ -808,13 +824,14 @@ impl ShellController {
     }
 
     pub(super) fn spawn_reorder_tags(&self, ordered_ids: Vec<i64>) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             return;
-        };
+        }
+        let coordinator = self.shell_coordinator.clone();
         let events = self.events.clone();
-        std::thread::spawn(move || match host.reorder_tags(ordered_ids) {
+        std::thread::spawn(move || match coordinator.reorder_tags(ordered_ids) {
             Ok(()) => {
-                if let Ok(tags) = host.list_tags() {
+                if let Ok(tags) = coordinator.list_tags() {
                     events.post(UiEvent::TagsLoaded(tags));
                 }
             }
@@ -860,9 +877,10 @@ impl ShellController {
                 }
             }
             PasteKind::Rtf => {
-                if let Some(host) = self.lifecycle.active_host() {
+                if self.shell_coordinator.is_host_running() {
+                    let coordinator = self.shell_coordinator.clone();
                     let events = self.events.clone();
-                    std::thread::spawn(move || match host.prepare_rtf_temp_file(paste_id) {
+                    std::thread::spawn(move || match coordinator.prepare_rtf_temp_file(paste_id) {
                         Ok(path) => events.post(UiEvent::OpenExternal(path)),
                         Err(err) => {
                             events.post(UiEvent::SimpleError(format!("Open RTF failed: {err}")))
@@ -908,9 +926,9 @@ impl ShellController {
     }
 
     pub(super) fn open_color_picker(self: &Rc<Self>, paste_id: i64, initial_argb: i32) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             return;
-        };
+        }
         self.close_detail_dialog();
         let dialog_id = self.next_dialog_id();
 
@@ -923,13 +941,13 @@ impl ShellController {
         });
 
         let events = self.events.clone();
-        let host_save = host.clone();
+        let coordinator_save = self.shell_coordinator.clone();
         let on_save: Rc<dyn Fn(u64, i64, i32, i32)> =
             Rc::new(move |dlg_id, pid, argb, orig_argb| {
                 let events = events.clone();
-                let host = host_save.clone();
+                let coordinator = coordinator_save.clone();
                 std::thread::spawn(move || {
-                    let outcome = host.update_paste_color(pid, argb, orig_argb);
+                    let outcome = coordinator.update_paste_color(pid, argb, orig_argb);
                     events.post(UiEvent::EditSaved {
                         dialog_id: dlg_id,
                         result: outcome,
@@ -962,10 +980,10 @@ impl ShellController {
     }
 
     pub(super) fn open_bubble_editor(self: &Rc<Self>, paste_id: i64) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             return;
-        };
-        let session = match host.load_paste_for_edit(paste_id) {
+        }
+        let session = match self.shell_coordinator.load_paste_for_edit(paste_id) {
             Ok(s) => s,
             Err(err) => {
                 self.show_toast(
@@ -987,10 +1005,10 @@ impl ShellController {
         let item_center_x = self.card_strip.card_center_x_in_viewport(paste_id);
 
         let events_text = self.events.clone();
-        let host_text = host.clone();
+        let coordinator_text = self.shell_coordinator.clone();
         let shell_save_text = Rc::downgrade(self);
         let events_rich = self.events.clone();
-        let host_rich = host.clone();
+        let coordinator_rich = self.shell_coordinator.clone();
         let shell_save_rich = Rc::downgrade(self);
         let shell_closed = Rc::downgrade(self);
         let shell_external = Rc::downgrade(self);
@@ -1004,9 +1022,9 @@ impl ShellController {
                     return;
                 }
                 let events = events_text.clone();
-                let host = host_text.clone();
+                let coordinator = coordinator_text.clone();
                 std::thread::spawn(move || {
-                    let outcome = host.update_paste_text_content(pid, text, orig_hash);
+                    let outcome = coordinator.update_paste_text_content(pid, text, orig_hash);
                     events.post(UiEvent::EditSaved {
                         dialog_id: dlg_id,
                         result: outcome,
@@ -1020,9 +1038,9 @@ impl ShellController {
                     return;
                 }
                 let events = events_rich.clone();
-                let host = host_rich.clone();
+                let coordinator = coordinator_rich.clone();
                 std::thread::spawn(move || {
-                    let outcome = host.update_paste_rich_text_content(pid, doc, orig_hash);
+                    let outcome = coordinator.update_paste_rich_text_content(pid, doc, orig_hash);
                     events.post(UiEvent::EditSaved {
                         dialog_id: dlg_id,
                         result: outcome,
@@ -1094,17 +1112,15 @@ impl ShellController {
     }
 
     pub(super) fn open_detail_dialog(self: &Rc<Self>, paste_id: i64) {
-        let Some(host) = self.lifecycle.active_host() else {
-            return;
-        };
-        let Ok(detail) = host.get_paste_detail(paste_id) else {
+        let Ok(detail) = self.shell_coordinator.get_paste_detail(paste_id) else {
             return;
         };
 
         self.close_detail_dialog();
         let dialog_id = self.next_dialog_id();
 
-        let relative_time = host
+        let relative_time = self
+            .shell_coordinator
             .format_relative_times(&[detail.created_at_ms])
             .into_iter()
             .next()
@@ -1260,19 +1276,14 @@ impl ShellController {
     }
 
     pub(super) fn translate(&self, key: &str) -> String {
-        if let Some(host) = self.lifecycle.active_host() {
-            host.translate(key, &[])
-        } else {
-            self.stores.locale.borrow().translate(key)
-        }
+        self.shell_coordinator
+            .translate(key, || self.stores.locale.borrow().translate(key))
     }
 
     pub(super) fn translate_with_arg(&self, key: &str, arg_name: &str, arg_val: &str) -> String {
         let args = [TextArg::new(arg_name, arg_val)];
-        if let Some(host) = self.lifecycle.active_host() {
-            host.translate(key, &args)
-        } else {
+        self.shell_coordinator.translate_args(key, &args, || {
             self.stores.locale.borrow().translate_args(key, &args)
-        }
+        })
     }
 }

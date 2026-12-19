@@ -17,11 +17,7 @@ pub fn build_plugins_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
         .as_ref()
         .map(|s| s.plugins_directory.clone())
         .filter(|p| !p.is_empty())
-        .or_else(|| {
-            ctrl.lifecycle
-                .active_host()
-                .and_then(|h| h.plugins_directory().ok())
-        })
+        .or_else(|| ctrl.plugins_directory())
         .unwrap_or_default();
     let dir_display = if dir_path.is_empty() {
         "—".to_owned()

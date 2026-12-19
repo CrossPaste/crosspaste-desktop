@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_mcp::DesktopMcpServer;
-use crosspaste_plugin::PluginRepository;
+use crosspaste_plugin::{PluginRepository, ProcessPluginRunner};
 use crosspaste_storage::Database;
 use crosspaste_storage::paste::{SourceIcon, SqlPasteDao, SqlPasteTagDao};
 use crosspaste_storage::path::UserDataPathProvider;
@@ -38,6 +38,7 @@ use crate::pairing::protocol_service::PairingProtocolV3Service;
 use crate::pairing::qr_token_service::QrTokenService;
 use crate::paste::DroppedPastePayload;
 use crate::paste::paste_release_service::PasteReleaseService;
+use crate::paste::paste_service::{PasteService, PasteServiceError};
 use crate::paste::pasteboard_service::PasteboardService;
 use crate::paste::transferable_consumer::TransferableConsumer;
 use crate::paste::{system_image_writer, system_pasteboard};
@@ -199,12 +200,20 @@ impl AppModule {
         &self.paste.paste_release_service
     }
 
+    pub fn paste_service(&self) -> &Arc<PasteService> {
+        &self.paste.paste_service
+    }
+
     pub fn sync_progress(&self) -> &Arc<PasteSyncProgressManager> {
         &self.sync.sync_progress
     }
 
     pub fn plugin_repository(&self) -> &Arc<PluginRepository> {
         &self.control.plugin_repository
+    }
+
+    pub fn plugin_runner(&self) -> &Arc<ProcessPluginRunner> {
+        &self.control.plugin_runner
     }
 
     pub fn config_manager(&self) -> &Arc<ConfigManager> {
@@ -293,8 +302,8 @@ impl AppModule {
     pub fn consume_dropped_content(
         &self,
         payload: DroppedPastePayload,
-    ) -> Result<Option<i64>, crosspaste_storage::Error> {
-        self.paste.consume_dropped_content(payload)
+    ) -> Result<Option<i64>, PasteServiceError> {
+        Ok(self.paste.consume_dropped_content(payload)?)
     }
 
     pub fn subscribe_oversized_paste_discarded(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -317,8 +326,8 @@ impl AppModule {
         self.paste.clean_scheduler.drain_notifier()
     }
 
-    pub fn clear_untagged_pastes(&self) -> Result<u64, crosspaste_storage::Error> {
-        self.paste.clean_scheduler.clear_untagged_pastes()
+    pub fn clear_untagged_pastes(&self) -> Result<u64, PasteServiceError> {
+        Ok(self.paste.clean_scheduler.clear_untagged_pastes()?)
     }
 
     pub fn delayed_delete(&self) -> &Arc<DelayedDeleteCoordinator> {

@@ -16,35 +16,26 @@ namespace CrossPaste.Windows;
 
 public sealed partial class MainWindow : Window
 {
-    private readonly LaunchOptions _launchOptions;
+    private readonly ISearchWindowShell _shell;
     private readonly IUiDispatcher _dispatcher;
     private readonly WindowsSystemThemeMonitor _systemThemeMonitor;
 
-    private readonly WindowsNetworkStateMonitor _networkMonitor = new();
-    private readonly AppLifecycleController _lifecycle;
     private readonly HistoryStore _historyStore;
     private readonly LocaleStore _localeStore;
     private readonly SettingsStore _settingsStore;
-    private readonly DevicesStore _devicesStore;
-    private readonly NetworkProfileStore _networkProfileStore;
     private readonly ShortcutsStore _shortcutsStore;
-    private readonly StorageStore _storageStore;
     private readonly NotificationStore _notificationStore;
     private readonly UpdateCheckStore _updateStore;
     private readonly PluginsStore _pluginsStore;
-    private readonly PasteActionController _pasteController;
+    private readonly BubbleEditorStore _bubbleStore;
     private readonly PasteCardCallbacks _cardCallbacks;
     private readonly NotificationToastOverlay _searchToastOverlay;
-    private readonly WindowsGlobalHotKeyManager _hotKeyManager;
-    private readonly PastePanelWindowController _pastePanelController;
-    private readonly BubbleEditorStore _bubbleStore;
 
     private readonly nint _hwnd;
 
     private nint _previousForegroundHwnd;
     private string? _previousForegroundAppName;
 
-    private readonly PreviousAppFocusTracker _focusTracker = new();
     private long _panelSessionId;
     private bool _isPanelVisible;
 
@@ -60,63 +51,34 @@ public sealed partial class MainWindow : Window
 
     private ThemePalette _palette;
 
-    public MainWindow(LaunchOptions launchOptions)
+    internal MainWindow(
+        ISearchWindowShell shell,
+        IUiDispatcher dispatcher,
+        WindowsSystemThemeMonitor systemThemeMonitor,
+        HistoryStore historyStore,
+        LocaleStore localeStore,
+        SettingsStore settingsStore,
+        ShortcutsStore shortcutsStore,
+        NotificationStore notificationStore,
+        UpdateCheckStore updateStore,
+        PluginsStore pluginsStore,
+        BubbleEditorStore bubbleStore)
     {
-        _launchOptions = launchOptions;
+        _shell = shell;
+        _dispatcher = dispatcher;
+        _systemThemeMonitor = systemThemeMonitor;
+        _historyStore = historyStore;
+        _localeStore = localeStore;
+        _settingsStore = settingsStore;
+        _shortcutsStore = shortcutsStore;
+        _notificationStore = notificationStore;
+        _updateStore = updateStore;
+        _pluginsStore = pluginsStore;
+        _bubbleStore = bubbleStore;
+
         InitializeComponent();
 
-        _dispatcher = new DispatcherQueueUiDispatcher(DispatcherQueue);
-        _systemThemeMonitor = new WindowsSystemThemeMonitor(_dispatcher);
-        _lifecycle = new AppLifecycleController(_dispatcher);
-        _historyStore = new HistoryStore(_dispatcher);
-        _localeStore = new LocaleStore(_dispatcher);
-        _settingsStore = new SettingsStore(_dispatcher, localeStore: _localeStore);
-        _devicesStore = new DevicesStore(_dispatcher);
-        _networkProfileStore = new NetworkProfileStore(_dispatcher);
-        _shortcutsStore = new ShortcutsStore(_dispatcher, localeStore: _localeStore);
-        _storageStore = new StorageStore(_dispatcher);
-        _notificationStore = new NotificationStore(_dispatcher)
-        {
-            IsSoundEnabled = () => _settingsStore.Snapshot.EnableSoundEffect,
-            SoundPlayer = Win32Interop.PlayNotificationSound,
-            IsInAppOverlayVisible = () =>
-                _isPanelVisible
-                || _pastePanelController.IsPanelVisible
-                || (_managementWindow is { IsWindowVisible: true, IsMinimized: false } mgmt
-                    && (mgmt.IsAlwaysOnTop || Win32Interop.GetForegroundWindow() == mgmt.Hwnd)),
-            SystemNotifier = notification =>
-            {
-                if (!_trayIconAdded)
-                {
-                    return false;
-                }
-
-                var body = string.IsNullOrWhiteSpace(notification.Message)
-                    ? notification.Title
-                    : $"{notification.Title}\n{notification.Message}";
-                return Win32Interop.ShowTrayBalloonNotification(
-                    _hwnd,
-                    TrayIconId,
-                    "CrossPaste",
-                    body,
-                    isError: notification.MessageType == NotificationMessageType.Error);
-            },
-        };
-        _updateStore = new UpdateCheckStore(_dispatcher, Win32Interop.OpenShellTarget);
-        _pluginsStore = new PluginsStore(_dispatcher, url => Win32Interop.OpenShellTarget(url));
-        _pasteController = new PasteActionController(_dispatcher, new WindowsPasteKeystrokeDispatcher());
-        _bubbleStore = new BubbleEditorStore(_dispatcher);
         _bubbleStore.EditOutcomeReported += OnBubbleEditOutcome;
-        _devicesStore.RequestShowMainWindow += OnDevicesRequestShowMainWindow;
-        _storageStore.CanStartMigration = () => !_isQuitting && !_isExitingForUpdate;
-        _storageStore.OnRequestRelaunchAfterMigration = RelaunchApplicationAfterMigration;
-        _storageStore.OnRecoverAfterMigrationFailure = RecoverFromMigrationFailure;
-        _updateStore.OnRequestShowMainWindowForUpdate = OnUpdateRequestShowMainWindow;
-        _updateStore.OnUserCheckUpToDate = OnUserCheckUpToDate;
-        _updateStore.OnUserCheckError = OnUserCheckError;
-        _updateStore.TryBeginExitForUpdateAsync = TryBeginExitForUpdateAsync;
-        _updateStore.OnAbortExitForUpdate = () => _dispatcher.TryEnqueue(() => _isExitingForUpdate = false);
-        _updateStore.OnRequestExitApplicationForUpdate = RequestExitForUpdateAsync;
 
         _cardCallbacks = new PasteCardCallbacks(
             OnSelect: (pasteId, isShiftPressed) => _historyStore.ClickCard(pasteId, isShiftPressed),
@@ -152,7 +114,7 @@ public sealed partial class MainWindow : Window
         _tutorialButton = new TutorialButtonControl(
             text: _localeStore.T("getting_started"),
             palette: _palette,
-            onClick: OpenTutorialAndDismiss,
+            onClick: () => _shell.OpenTutorialAndDismiss(),
             fontFamilyUri: _settingsStore.Snapshot.Font);
         _tutorialButton.SetShown(false);
         TutorialButtonHost.Content = _tutorialButton;
@@ -170,53 +132,6 @@ public sealed partial class MainWindow : Window
         _updateStore.StateChanged += OnUpdateStateChanged;
 
         _hwnd = WindowNative.GetWindowHandle(this);
-        _taskbarCreatedMsg = Win32Interop.RegisterWindowMessage("TaskbarCreated");
-        _hotKeyManager = new WindowsGlobalHotKeyManager(_hwnd, (action, foregroundHwnd) =>
-            _dispatcher.TryEnqueue(() => HandleGlobalShortcutAction(action, foregroundHwnd)));
-        _hotKeyManager.RegistrationStateChanged += OnHotKeyRegistrationStateChanged;
-        _shortcutsStore.CanRegisterGlobalShortcut = ProbeGlobalShortcutAvailability;
-        _shortcutsStore.ShortcutsChanged += OnShortcutsChanged;
-        _shortcutsStore.EditingModeChanged += OnShortcutEditingModeChanged;
-
-        _pastePanelController = new PastePanelWindowController(
-            dispatcherQueue: DispatcherQueue,
-            dispatcher: _dispatcher,
-            menuOwnerHwnd: _hwnd,
-            getActiveHost: () => _lifecycle.ActiveHost,
-            localeStore: _localeStore,
-            shortcutsStore: _shortcutsStore,
-            storageStore: _storageStore,
-            notificationStore: _notificationStore,
-            keystrokeDispatcher: new WindowsPasteKeystrokeDispatcher(),
-            initialPalette: _palette,
-            initialFontUri: _settingsStore.Snapshot.Font,
-            onBeforeSendKeystroke: () => _hotKeyManager.SuppressTemporarily(),
-            onShowMainWindow: () =>
-            {
-                if (_isPanelVisible)
-                {
-                    HidePanel(restorePreviousFocus: false);
-                }
-                OpenManagementWindow(route: null, trigger: MainWindowTrigger.User);
-            },
-            onOpenSettings: () =>
-            {
-                if (_isPanelVisible)
-                {
-                    HidePanel(restorePreviousFocus: false);
-                }
-                OpenManagementWindow(MainWindowRoute.Settings);
-            },
-            onOpenShortcutKeys: () =>
-            {
-                if (_isPanelVisible)
-                {
-                    HidePanel(restorePreviousFocus: false);
-                }
-                OpenManagementWindow(MainWindowRoute.ShortcutKeys);
-            },
-            onHideButtonRequested: () => _settingsStore.Update(new SettingsPatch(ShowPastePanelButton: false)),
-            onQuitApplication: QuitApplication);
 
         CardStripScrollViewer.AddHandler(
             UIElement.PointerWheelChangedEvent,
@@ -254,6 +169,105 @@ public sealed partial class MainWindow : Window
         Win32Interop.InstallWindowMessageHook(_hwnd, HandleWindowMessage);
     }
 
+    internal nint Hwnd => _hwnd;
+    internal bool IsPanelVisible => _isPanelVisible;
+    internal nint BubbleWindowHwnd => _bubbleWindow?.Hwnd ?? 0;
+
+    private bool IsQuitting => _shell.IsQuitting;
+
+    internal void SetSyncUnavailableReason(string? reason)
+    {
+        _syncUnavailableReason = reason;
+        UpdateSyncUnavailableIndicator();
+    }
+
+    internal void RefreshThemeAndLocaleVisuals() => ApplyThemeAndLocaleVisuals();
+
+    internal void RefreshEmptyStateVisuals() => UpdateEmptyStateVisuals();
+
+    internal void RefreshTutorialButtonVisibility() => UpdateTutorialButtonVisibility();
+
+    internal void RepositionIfVisible(bool useWindowMonitor = true)
+    {
+        if (_isPanelVisible || _isShowingHeightPreview)
+        {
+            PositionBottomDockedOnActiveMonitor(useWindowMonitor: useWindowMonitor);
+        }
+    }
+
+    internal bool TryDismissModalOverlayForHideShortcut()
+    {
+        if (_bubbleWindow is { IsWindowVisible: true })
+        {
+            _bubbleWindow.HideBubble(restoreSearchFocus: true);
+            return true;
+        }
+
+        if (_isPanelVisible && _historyStore.IsTypeMenuOpen)
+        {
+            CloseTypeFilterPopup(restoreSearchFocus: true);
+            return true;
+        }
+
+        return false;
+    }
+
+    internal void HideBubbleForRecovery()
+    {
+        _bubbleWindow?.HideBubble(restoreSearchFocus: false);
+    }
+
+    internal void CancelActiveTagDragForShutdown() => CancelActiveTagDrag();
+
+    internal void StopPanelSlideInAnimationForShutdown() => StopPanelSlideInAnimation();
+
+    internal void RemoveWindowMessageHook() => Win32Interop.RemoveWindowMessageHook(_hwnd);
+
+    internal void DetachUiForShutdown()
+    {
+        Activated -= MainWindow_Activated;
+        if (_bubbleWindow is not null)
+        {
+            _bubbleWindow.ClosedBubble -= OnBubbleClosed;
+            _bubbleWindow.FocusLostToExternalApp -= OnBubbleFocusLostToExternalApp;
+            _bubbleWindow.CloseForShutdown();
+            _bubbleWindow = null;
+        }
+
+        _searchToastOverlay.Detach();
+        CardStripScrollbar.Detach();
+    }
+
+    internal void UnsubscribeStoresForShutdown()
+    {
+        _bubbleStore.EditOutcomeReported -= OnBubbleEditOutcome;
+        _historyStore.StateChanged -= OnHistoryStateChanged;
+        _historyStore.RelativeTimesChanged -= OnRelativeTimesChanged;
+        _historyStore.SettingsChanged -= OnSettingsChanged;
+        _historyStore.SyncProgressChanged -= OnSyncProgressChanged;
+        _settingsStore.SettingsChanged -= OnSharedSettingsChanged;
+        _localeStore.LocaleChanged -= OnLocaleChanged;
+        _systemThemeMonitor.SystemThemeChanged -= OnSystemThemeChanged;
+        _updateStore.StateChanged -= OnUpdateStateChanged;
+    }
+
+    private bool HandleWindowMessage(uint msg, nuint wParam, nint lParam)
+    {
+        if (msg == Win32Interop.WmActivate)
+        {
+            var activationState = (ushort)(wParam.ToUInt64() & 0xFFFF);
+            if (activationState == Win32Interop.WaInactive)
+            {
+                var sessionId = Volatile.Read(ref _panelSessionId);
+                var nextHwnd = lParam;
+                _dispatcher.TryEnqueue(() => HandleSearchWindowDeactivated(sessionId, nextHwnd));
+            }
+            return false;
+        }
+
+        return _shell.HandleShellWindowMessage(msg, wParam, lParam);
+    }
+
     private double EffectiveSearchWindowHeight =>
         _previewWindowHeight
         ?? (_settingsStore.IsAttached
@@ -278,7 +292,7 @@ public sealed partial class MainWindow : Window
 
     private void OnSystemThemeChanged(bool _)
     {
-        if (!_isQuitting && EffectiveThemeMode == ThemeMode.System)
+        if (!IsQuitting && EffectiveThemeMode == ThemeMode.System)
         {
             ApplyThemeAndLocaleVisuals();
         }
@@ -389,15 +403,10 @@ public sealed partial class MainWindow : Window
         ThemeBrushHelper.ApplyFontFamily(ClearFiltersButton, fontUri);
         _searchToastOverlay.UpdateAppearance(_palette, fontUri);
         CardStripScrollbar.UpdateTheme(_palette);
-        _pastePanelController.ApplyAppearance(_palette, fontUri);
         _bubbleWindow?.ApplyAppearance(_palette, fontUri);
         if (_bubbleWindow is { IsWindowVisible: true })
         {
             SyncBubbleAnchor();
-        }
-        if (_trayGuideWindow is { IsWindowVisible: true })
-        {
-            _trayGuideWindow.ApplyAppearance(_palette, fontUri);
         }
 
         SearchBox.PlaceholderText = _localeStore.T("search_clipboard");
@@ -506,36 +515,45 @@ public sealed partial class MainWindow : Window
     {
         PositionBottomDockedOnActiveMonitor(useWindowMonitor: _isPanelVisible || _isShowingHeightPreview);
         ApplyThemeAndLocaleVisuals();
-        SyncPastePanelSettings();
     }
 
     private void OnSharedSettingsChanged(SettingsSnapshot _)
     {
         PositionBottomDockedOnActiveMonitor(useWindowMonitor: _isPanelVisible || _isShowingHeightPreview);
         ApplyThemeAndLocaleVisuals();
-        SyncPastePanelSettings();
-    }
-
-    private void SyncPastePanelSettings()
-    {
-        if (_isQuitting || !_settingsStore.IsAttached)
-        {
-            return;
-        }
-
-        var snap = _settingsStore.Snapshot;
-        _pastePanelController.ApplySettings(
-            showButton: snap.ShowPastePanelButton,
-            buttonSize: snap.PastePanelButtonSize,
-            palette: _palette,
-            fontUri: snap.Font);
     }
 
     private void OnLocaleChanged(LocaleSnapshot snapshot)
     {
         ApplyThemeAndLocaleVisuals();
-        _historyStore.RefreshRelativeTimes();
-        _notificationStore.RefreshSavedNotificationsLocalizationAndTimes();
+    }
+
+    private void UpdateTutorialButtonVisibility()
+    {
+        var shouldShow = FirstLaunchHandler.ShouldShowTutorialButton(
+            _shell.IsFirstLaunchCompleted,
+            _settingsStore.Snapshot.ShowTutorial);
+        _tutorialButton?.SetShown(shouldShow);
+    }
+
+    private void UpdatePortableUpdateButtonVisibility()
+    {
+        PortableUpdateButton.Visibility = _updateStore.HasPortableZipUpdateAvailable
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private void OnUpdateStateChanged()
+    {
+        if (!IsQuitting)
+        {
+            UpdatePortableUpdateButtonVisibility();
+        }
+    }
+
+    private void PortableUpdateButton_Click(object sender, RoutedEventArgs e)
+    {
+        _shell.TriggerPortableUpdateFlow();
     }
 
     private void OnRelativeTimesChanged()
@@ -548,7 +566,7 @@ public sealed partial class MainWindow : Window
 
     private void OnHistoryStateChanged()
     {
-        if (_isQuitting)
+        if (IsQuitting)
         {
             return;
         }
@@ -592,7 +610,7 @@ public sealed partial class MainWindow : Window
 
     private void UpdateEmptyStateVisuals()
     {
-        if (_lifecycle.ActiveHost is null)
+        if (!_shell.IsHostRunning)
         {
             EmptyStateIcon.Visibility = Visibility.Collapsed;
             ClearFiltersButton.Visibility = Visibility.Collapsed;
@@ -739,6 +757,6 @@ public sealed partial class MainWindow : Window
         {
             HidePanel(restorePreviousFocus: false);
         }
-        OpenManagementWindow(MainWindowRoute.Settings);
+        _shell.OpenManagementWindow(MainWindowRoute.Settings);
     }
 }

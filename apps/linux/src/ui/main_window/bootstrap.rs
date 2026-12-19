@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use crosspaste_ui_core::{AppHost, ThemePalette};
+use crosspaste_ui_core::ThemePalette;
 use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
@@ -16,7 +16,7 @@ impl MainWindowController {
     pub fn new(
         app: &gtk4::Application,
         display_server: DisplayServer,
-        lifecycle: Arc<AppLifecycleController<AppHost>>,
+        shell: Arc<AppShellCoordinator>,
         stores: Rc<AppStores>,
         initial_palette: ThemePalette,
         callbacks: MainWindowCallbacks,
@@ -228,7 +228,7 @@ impl MainWindowController {
             devices_modal_host,
             token_overlay_host,
             display_server,
-            lifecycle,
+            shell,
             stores,
             callbacks,
             events,

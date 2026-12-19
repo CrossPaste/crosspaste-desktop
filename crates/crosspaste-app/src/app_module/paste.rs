@@ -10,6 +10,7 @@ use crate::config::AppConfig;
 use crate::net::resources_client::DesktopResourcesClient;
 use crate::paste::image_handler::DesktopImageHandler;
 use crate::paste::paste_release_service::PasteReleaseService;
+use crate::paste::paste_service::PasteService;
 use crate::paste::pasteboard_service::{PasteboardConfig, PasteboardService};
 use crate::paste::plugin::process_plugin::process_plugins_with_hooks;
 use crate::paste::plugin::type_plugin::{
@@ -36,6 +37,7 @@ pub(super) struct PasteSubsystem {
     pub(super) pasteboard_service: Option<Arc<PasteboardService>>,
     pub(super) clean_scheduler: CleanScheduler,
     pub(super) delayed_delete: Arc<DelayedDeleteCoordinator>,
+    pub(super) paste_service: Arc<PasteService>,
 }
 
 impl PasteSubsystem {
@@ -122,6 +124,16 @@ impl PasteSubsystem {
             storage.task_dao.clone(),
             storage.config_manager.clone(),
         );
+        let paste_service = Arc::new(PasteService::new(
+            app_info.app_instance_id.clone(),
+            storage.paste_dao.clone(),
+            storage.paste_tag_dao.clone(),
+            storage.user_data_path_provider.clone(),
+            paste_release_service.clone(),
+            pasteboard_service.clone(),
+            delayed_delete.clone(),
+            clean_scheduler.drain_notifier(),
+        ));
 
         Self {
             paste_release_service,
@@ -131,6 +143,7 @@ impl PasteSubsystem {
             pasteboard_service,
             clean_scheduler,
             delayed_delete,
+            paste_service,
         }
     }
 

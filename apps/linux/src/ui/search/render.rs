@@ -314,17 +314,11 @@ impl ShellController {
 
     fn format_single_relative_time(&self, created_at_ms: i64) -> Option<String> {
         let timestamps = [created_at_ms];
-        if let Some(host) = self.lifecycle.active_host() {
-            host.format_relative_times(&timestamps)
-                .into_iter()
-                .next()
-                .map(|rt| rt.label)
-        } else {
-            crosspaste_ui_core::format_relative_times_now(&timestamps)
-                .into_iter()
-                .next()
-                .map(|rt| rt.label)
-        }
+        self.shell_coordinator
+            .format_relative_times(&timestamps)
+            .into_iter()
+            .next()
+            .map(|rt| rt.label)
     }
 
     fn build_virtual_card_builder(self: &Rc<Self>, card_callbacks: CardCallbacks) -> CardBuilderFn {
@@ -524,24 +518,16 @@ impl ShellController {
             }),
             get_paste_detail: Rc::new(move |paste_id| {
                 shell_gdetail
-                    .lifecycle
-                    .active_host()
-                    .and_then(|h| h.get_paste_detail(paste_id).ok())
+                    .shell_coordinator
+                    .get_paste_detail(paste_id)
+                    .ok()
             }),
             get_paste_tags: Rc::new(move |paste_id| {
-                shell_gptags
-                    .lifecycle
-                    .active_host()
-                    .and_then(|h| h.get_paste_tags(paste_id).ok())
-                    .unwrap_or_default()
+                shell_gptags.shell_coordinator.get_paste_tags(paste_id)
             }),
             get_all_tags: Rc::new(move || shell_atags.tags.borrow().clone()),
             get_connected_devices: Rc::new(move || {
-                shell_devs
-                    .lifecycle
-                    .active_host()
-                    .and_then(|h| h.list_connected_devices().ok())
-                    .unwrap_or_default()
+                shell_devs.shell_coordinator.list_connected_devices()
             }),
             get_runnable_plugins: Rc::new(move |kind| {
                 shell_gplugins.runnable_plugins_for_kind(kind)

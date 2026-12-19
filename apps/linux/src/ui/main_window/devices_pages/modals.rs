@@ -220,26 +220,15 @@ impl ActivePairingV3Modal {
     }
 
     pub fn cancel_pairing(self: &Rc<Self>, ctrl: &Rc<MainWindowController>) {
-        if self.disposed.get() || self.is_loading.get() {
+        if self.disposed.get() || self.is_loading.get() || !ctrl.is_host_running() {
             return;
         }
-        let Some(host) = ctrl.lifecycle.active_host() else {
-            return;
-        };
         self.is_loading.set(true);
         self.sync_visuals(ctrl);
-        let session = self.current_session(ctrl);
-        let peer_id = self.peer_app_instance_id.clone();
-        std::thread::spawn(move || {
-            if let Some(s) = session {
-                if s.state.is_terminal() {
-                    let _ = host.pairing_v3_dismiss(&s.session_id);
-                } else {
-                    let _ = host.pairing_v3_cancel(&s.session_id);
-                }
-            }
-            let _ = host.ignore_verify_device(&peer_id);
-        });
+        let session = self
+            .current_session(ctrl)
+            .map(|s| (s.session_id, s.state.is_terminal()));
+        ctrl.spawn_cancel_pairing_modal_session(session, self.peer_app_instance_id.clone());
     }
 
     pub fn dispose(&self, ctrl: &MainWindowController, cancel_active: bool) {
@@ -252,12 +241,8 @@ impl ActivePairingV3Modal {
                 &snap.pairing_sessions,
                 &self.peer_app_instance_id,
             )
-            && let Some(host) = ctrl.lifecycle.active_host()
         {
-            let sid = active.session_id;
-            std::thread::spawn(move || {
-                let _ = host.pairing_v3_cancel(&sid);
-            });
+            ctrl.spawn_pairing_v3_cancel(active.session_id);
         }
     }
 
@@ -817,12 +802,7 @@ pub fn build_edit_note_modal(
             if trimmed.is_empty() {
                 return;
             }
-            if let Some(h) = c.lifecycle.active_host() {
-                let id_c = id.clone();
-                std::thread::spawn(move || {
-                    let _ = h.update_device_note_name(&id_c, &trimmed);
-                });
-            }
+            c.spawn_update_device_note_name(id.clone(), trimmed);
             c.close_devices_dialog();
         })
     };
@@ -893,12 +873,7 @@ pub fn build_remove_device_modal(
         let c = ctrl.clone();
         let id = dev.app_instance_id.clone();
         remove_btn.connect_clicked(move |_| {
-            if let Some(h) = c.lifecycle.active_host() {
-                let id_c = id.clone();
-                std::thread::spawn(move || {
-                    let _ = h.remove_device(&id_c);
-                });
-            }
+            c.spawn_remove_device(id.clone());
             c.close_devices_dialog();
         });
     }

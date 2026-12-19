@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, TryLockError};
 use std::time::Instant;
 
+use crosspaste_app::paste::paste_service::PasteService;
 use crosspaste_app::{LaunchMode, ServiceHost, ServiceHostOptions, SingleInstanceBootstrap};
 pub use crosspaste_platform::desktop_entry::parse_linux_desktop_source_name;
 
@@ -104,7 +105,7 @@ impl AppHost {
         let apply_launch_at_login = service_host.apply_launch_at_login();
         let app = service_host.app().ok_or(UiError::HostStopped)?;
         let runtime = service_host.runtime_handle().ok_or(UiError::HostStopped)?;
-        let paste_dao = app.paste_dao().clone();
+        let paste_service = app.paste_service().clone();
         let initial_language = app.initial_language();
         let localization = Arc::new(LocalizationService::new(
             initial_language.as_deref(),
@@ -114,7 +115,7 @@ impl AppHost {
             app_instance_id.clone(),
             first_launch,
             localization.clone(),
-            paste_dao.clone(),
+            paste_service.clone(),
         ));
         guide.init_data();
         let notifications = Arc::new(NotificationService::new(runtime.clone()));
@@ -170,18 +171,14 @@ impl AppHost {
             runtime.clone(),
         );
         let plugins = PluginsService::new(
-            app_instance_id.clone(),
             app.plugin_repository().clone(),
-            paste_dao.clone(),
-            app.paste_tag_dao().clone(),
-            app.paste_release_service().clone(),
-            app.pasteboard_service().cloned(),
-            app.user_data_path_provider().clone(),
+            app.plugin_runner().clone(),
+            paste_service.clone(),
             localization.clone(),
             notifications.clone(),
             runtime.clone(),
         );
-        let history = Arc::new(HistoryService::new(paste_dao.clone(), runtime.clone()));
+        let history = Arc::new(HistoryService::new(paste_service, runtime.clone()));
         let storage_transfer = Arc::new(StorageTransferCoordinator::new(
             localization.clone(),
             notifications.clone(),
@@ -333,22 +330,14 @@ impl AppHost {
             .is_some_and(ServiceHost::is_running)
     }
 
-    fn daos(
-        &self,
-    ) -> Result<
-        (
-            Arc<crosspaste_storage::paste::SqlPasteDao>,
-            Arc<crosspaste_storage::paste::SqlPasteTagDao>,
-        ),
-        UiError,
-    > {
+    fn paste_service(&self) -> Result<Arc<PasteService>, UiError> {
         let guard = self
             .service_host
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let host = guard.as_ref().ok_or(UiError::HostStopped)?;
         let app = host.app().ok_or(UiError::HostStopped)?;
-        Ok((app.paste_dao().clone(), app.paste_tag_dao().clone()))
+        Ok(app.paste_service().clone())
     }
 
     fn stop_presentation_services(&self) {

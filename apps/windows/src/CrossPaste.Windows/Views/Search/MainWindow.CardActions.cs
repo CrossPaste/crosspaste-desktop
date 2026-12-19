@@ -30,21 +30,13 @@ public sealed partial class MainWindow
             return;
         }
 
-        var host = _lifecycle.ActiveHost;
-        if (host is null)
-        {
-            ShowNotice("CrossPaste host is not running.", InfoBarSeverity.Warning);
-            return;
-        }
-
         var targetHwnd = _previousForegroundHwnd;
         var sessionId = Volatile.Read(ref _panelSessionId);
         var preparedHideForSession = false;
 
-        var started = _pasteController.PerformSequentialPaste(
+        var startStatus = _shell.PerformSequentialPaste(
             pasteIds,
             mode,
-            host,
             onBeforeFocusRestore: () =>
             {
                 if (Volatile.Read(ref _panelSessionId) == sessionId && _isPanelVisible)
@@ -74,13 +66,15 @@ public sealed partial class MainWindow
             isTargetForeground: () =>
                 Volatile.Read(ref _panelSessionId) == sessionId
                 && Win32Interop.IsTargetWindowForeground(targetHwnd),
-            onComplete: OnPasteCompleted,
-            pasteSpec: _shortcutsStore.PasteKeySpec,
-            onBeforeSendKeystroke: () => _hotKeyManager.SuppressTemporarily(),
-            updateCreateTime: true,
-            areShortcutModifiersDown: Win32Interop.AreAnyShortcutModifiersDown);
+            onComplete: OnPasteCompleted);
 
-        if (!started)
+        if (startStatus == SequentialPasteStartStatus.HostNotRunning)
+        {
+            ShowNotice("CrossPaste host is not running.", InfoBarSeverity.Warning);
+            return;
+        }
+
+        if (startStatus == SequentialPasteStartStatus.AlreadyInProgress)
         {
             ShowNotice("Paste already in progress…", InfoBarSeverity.Informational);
             return;
@@ -111,7 +105,7 @@ public sealed partial class MainWindow
                 }
                 else
                 {
-                    ShowGlobalShortcutFeedback(message, isError: false);
+                    _shell.ShowGlobalShortcutFeedback(message, isError: false);
                 }
                 break;
             }
@@ -123,7 +117,7 @@ public sealed partial class MainWindow
                 }
                 else
                 {
-                    ShowGlobalShortcutFeedback(failed.Message, isError: true);
+                    _shell.ShowGlobalShortcutFeedback(failed.Message, isError: true);
                 }
                 break;
         }
@@ -167,7 +161,7 @@ public sealed partial class MainWindow
 
     private void HandleEditPaste(long pasteId)
     {
-        if (_isQuitting || !_isPanelVisible || _lifecycle.ActiveHost is not ICrossPasteHost host)
+        if (IsQuitting || !_isPanelVisible || !_bubbleStore.IsAttached)
         {
             return;
         }
@@ -180,7 +174,6 @@ public sealed partial class MainWindow
         BubbleModalBarrier.Visibility = Visibility.Visible;
         bubble.ShowForPaste(
             pasteId: pasteId,
-            host: host,
             searchWindowPixelRect: searchRect,
             dpiScale: dpiScale,
             itemCenterXDip: itemCenterX,
@@ -201,7 +194,7 @@ public sealed partial class MainWindow
             localeStore: _localeStore,
             dispatcher: _dispatcher,
             ownerSearchHwnd: _hwnd,
-            getManagementHwnd: () => _managementWindow?.Hwnd ?? 0,
+            getManagementHwnd: () => _shell.ManagementWindowHwnd,
             initialPalette: _palette,
             initialFontUri: _settingsStore.Snapshot.Font);
         bubble.ClosedBubble += OnBubbleClosed;
@@ -277,7 +270,7 @@ public sealed partial class MainWindow
     {
         _activeBubblePasteId = null;
         BubbleModalBarrier.Visibility = Visibility.Collapsed;
-        if (restoreSearchFocus && _isPanelVisible && !_isQuitting)
+        if (restoreSearchFocus && _isPanelVisible && !IsQuitting)
         {
             Activate();
             Win32Interop.SetForegroundWindow(_hwnd);
@@ -287,7 +280,7 @@ public sealed partial class MainWindow
 
     private void OnBubbleFocusLostToExternalApp()
     {
-        if (_isPanelVisible && !_isQuitting)
+        if (_isPanelVisible && !IsQuitting)
         {
             HidePanel(restorePreviousFocus: false);
         }
@@ -295,7 +288,7 @@ public sealed partial class MainWindow
 
     private void OnBubbleEditOutcome(bool saved)
     {
-        if (_isQuitting)
+        if (IsQuitting)
         {
             return;
         }
@@ -386,7 +379,7 @@ public sealed partial class MainWindow
 
     private async Task HandleOpenColorPickerAsync(long pasteId, int originalArgb)
     {
-        if (!_isPanelVisible || _isQuitting || _isColorPickerOpen || _isDetailDialogOpen || RootGrid.XamlRoot is null)
+        if (!_isPanelVisible || IsQuitting || _isColorPickerOpen || _isDetailDialogOpen || RootGrid.XamlRoot is null)
         {
             return;
         }
@@ -408,13 +401,13 @@ public sealed partial class MainWindow
             _isColorPickerOpen = false;
         }
 
-        if (pickedArgb is not int nextArgb || _isQuitting || Volatile.Read(ref _panelSessionId) != sessionId)
+        if (pickedArgb is not int nextArgb || IsQuitting || Volatile.Read(ref _panelSessionId) != sessionId)
         {
             return;
         }
 
         var outcome = await _historyStore.UpdatePasteColorAsync(pasteId, nextArgb, originalArgb);
-        if (_isQuitting)
+        if (IsQuitting)
         {
             return;
         }
@@ -428,7 +421,7 @@ public sealed partial class MainWindow
     private async Task HandleOpenRtfExternalAsync(long pasteId)
     {
         var path = await _historyStore.PrepareRtfTempFileAsync(pasteId);
-        if (_isQuitting)
+        if (IsQuitting)
         {
             return;
         }
@@ -465,18 +458,7 @@ public sealed partial class MainWindow
         var needsDetailLookup = (card.FileCount ?? 1) > 1 || fallbackPaths.Length == 0;
         if (needsDetailLookup)
         {
-            var detail = await _historyStore.GetPasteDetailAsync(pasteId);
-            if (detail is null && _lifecycle.ActiveHost is ICrossPasteHost activeHost)
-            {
-                try
-                {
-                    detail = await Task.Run(() => activeHost.GetPasteDetail(pasteId));
-                }
-                catch
-                {
-                    detail = null;
-                }
-            }
+            var detail = await _shell.GetPasteDetailWithHostFallbackAsync(pasteId);
 
             if (detail is not null && detail.FilePaths.Length > 0)
             {
@@ -485,14 +467,14 @@ public sealed partial class MainWindow
             }
         }
 
-        if (paths.Count == 0 || _isQuitting)
+        if (paths.Count == 0 || IsQuitting)
         {
             return;
         }
 
         var legacyOcrLanguage = _settingsStore.Snapshot.OcrLanguage;
         var outcome = await WindowsOcrService.RecognizeTextAsync(paths, legacyOcrLanguage);
-        if (_isQuitting)
+        if (IsQuitting)
         {
             return;
         }
@@ -508,7 +490,7 @@ public sealed partial class MainWindow
                 {
                     HidePanel(restorePreviousFocus: false);
                 }
-                OpenManagementWindow(MainWindowRoute.OcrSettings, MainWindowTrigger.System);
+                _shell.OpenManagementWindow(MainWindowRoute.OcrSettings, MainWindowTrigger.System);
                 break;
 
             case WindowsOcrStatus.Failed:
@@ -526,10 +508,8 @@ public sealed partial class MainWindow
                     break;
                 }
 
-                var writeOutcome = await _historyStore.RecordExtractedTextAsync(
-                    outcome.Text,
-                    hostOverride: _lifecycle.ActiveHost);
-                if (_isQuitting || writeOutcome is null)
+                var writeOutcome = await _shell.RecordExtractedTextAsync(outcome.Text);
+                if (IsQuitting || writeOutcome is null)
                 {
                     break;
                 }
@@ -545,7 +525,7 @@ public sealed partial class MainWindow
 
     private async Task HandleOpenDetailAsync(long pasteId)
     {
-        if (!_isPanelVisible || _isQuitting || _isDetailDialogOpen)
+        if (!_isPanelVisible || IsQuitting || _isDetailDialogOpen)
         {
             return;
         }
@@ -555,7 +535,7 @@ public sealed partial class MainWindow
         if (detail is null
             || RootGrid.XamlRoot is null
             || !_isPanelVisible
-            || _isQuitting
+            || IsQuitting
             || _isDetailDialogOpen
             || Volatile.Read(ref _panelSessionId) != sessionId)
         {

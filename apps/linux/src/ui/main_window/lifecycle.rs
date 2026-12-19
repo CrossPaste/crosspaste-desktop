@@ -261,7 +261,7 @@ impl MainWindowController {
         clear_box(&self.sidebar_box);
         clear_box(&self.decoration_bar);
         self.has_rendered_ui.set(false);
-        crate::ui::memory::reclaim_idle_memory(self.lifecycle.active_host().as_deref());
+        self.shell.reclaim_idle_memory();
     }
 
     pub fn hide_window(&self) {
@@ -300,14 +300,13 @@ impl MainWindowController {
             {
                 return;
             }
-            if let Some(host) = ctrl.lifecycle.active_host() {
-                let refreshed = host.current_saved_notifications();
-                if ctrl.apply_saved_notifications_snapshot(refreshed) {
-                    // Update relative-time labels in place so keyboard focus on buttons (such as
-                    // "Clear all") is preserved across 1s/30s ticks.
-                    if !ctrl.sync_notification_relative_times_in_place() {
-                        ctrl.render_content();
-                    }
+            if let Some(refreshed) = ctrl.shell.current_saved_notifications()
+                && ctrl.apply_saved_notifications_snapshot(refreshed)
+            {
+                // Update relative-time labels in place so keyboard focus on buttons (such as
+                // "Clear all") is preserved across 1s/30s ticks.
+                if !ctrl.sync_notification_relative_times_in_place() {
+                    ctrl.render_content();
                 }
             }
             ctrl.reschedule_notification_time_refresh();
@@ -601,13 +600,13 @@ impl MainWindowController {
     // ========================================================================
 
     pub(super) fn start_pairing_code_session(self: &Rc<Self>, trigger: MainWindowTrigger) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             return;
-        };
+        }
         self.pairing_code_active.set(true);
-        let _ = host.pairing_qr_start();
+        let _ = self.shell.pairing_qr_start();
         if trigger == MainWindowTrigger::User {
-            let _ = host.pairing_v3_open_acceptance_window();
+            let _ = self.shell.pairing_v3_open_acceptance_window();
             self.start_acceptance_renew_timer();
         }
         self.ensure_pairing_countdown_timer();
@@ -631,9 +630,10 @@ impl MainWindowController {
                     ctrl.acceptance_renew_source.borrow_mut().take();
                     return glib::ControlFlow::Break;
                 }
-                if let Some(h) = ctrl.lifecycle.active_host() {
+                if ctrl.shell.is_host_running() {
+                    let shell = ctrl.shell.clone();
                     std::thread::spawn(move || {
-                        let _ = h.pairing_v3_renew_acceptance_window();
+                        let _ = shell.pairing_v3_renew_acceptance_window();
                     });
                 }
                 glib::ControlFlow::Continue
@@ -649,9 +649,9 @@ impl MainWindowController {
         if !self.pairing_code_active.replace(false) {
             return;
         }
-        if let Some(host) = self.lifecycle.active_host() {
-            let _ = host.pairing_qr_stop();
-            let _ = host.pairing_v3_close_acceptance_window();
+        if self.shell.is_host_running() {
+            let _ = self.shell.pairing_qr_stop();
+            let _ = self.shell.pairing_v3_close_acceptance_window();
         }
     }
 

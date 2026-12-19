@@ -31,7 +31,7 @@ internal sealed class FloatingPastePanelWindow : Window
     private readonly NotificationStore _notificationStore;
     private readonly Action<PasteCardViewModel> _onRowClick;
     private readonly Action _onWindowHideRequested;
-    private readonly Func<ICrossPasteHost?>? _getActiveHost;
+    private readonly Action? _onReclaimMemory;
 
     private readonly nint _hwnd;
     private readonly bool _useAcrylicSurface;
@@ -72,7 +72,7 @@ internal sealed class FloatingPastePanelWindow : Window
         string? initialFontUri,
         Action<PasteCardViewModel> onRowClick,
         Action onWindowHideRequested,
-        Func<ICrossPasteHost?>? getActiveHost = null)
+        Action? onReclaimMemory = null)
     {
         _store = store;
         _localeStore = localeStore;
@@ -81,7 +81,7 @@ internal sealed class FloatingPastePanelWindow : Window
         _fontUri = initialFontUri;
         _onRowClick = onRowClick;
         _onWindowHideRequested = onWindowHideRequested;
-        _getActiveHost = getActiveHost;
+        _onReclaimMemory = onReclaimMemory;
 
         Title = PastePanelMetrics.PanelWindowTitle;
 
@@ -227,7 +227,7 @@ internal sealed class FloatingPastePanelWindow : Window
         Win32Interop.ShowWindow(_hwnd, Win32Interop.SwHide);
         if (wasVisible)
         {
-            MemoryPressureReleaser.TryReclaimOnHide(_getActiveHost?.Invoke(), MemoryReclaimScope.SecondaryWindow);
+            _onReclaimMemory?.Invoke();
         }
     }
 

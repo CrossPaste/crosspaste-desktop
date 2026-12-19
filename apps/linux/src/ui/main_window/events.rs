@@ -93,13 +93,11 @@ impl MainWindowController {
 
     pub fn on_devices_updated(self: &Rc<Self>, outcome: DevicesDrainOutcome) {
         // Auto-dismiss `TRUSTED` and `CANCELLED` acceptor sessions (Kotlin `PairingV3SelfDismissEffect`).
-        if !outcome.self_dismiss_ids.is_empty()
-            && let Some(host) = self.lifecycle.active_host()
-        {
+        if !outcome.self_dismiss_ids.is_empty() && self.shell.is_host_running() {
             for sid in outcome.self_dismiss_ids {
-                let h = host.clone();
+                let shell = self.shell.clone();
                 std::thread::spawn(move || {
-                    let _ = h.pairing_v3_dismiss(&sid);
+                    let _ = shell.pairing_v3_dismiss(&sid);
                 });
             }
         }

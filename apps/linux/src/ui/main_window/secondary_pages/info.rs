@@ -38,13 +38,7 @@ pub fn build_changelog_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
         root.append(&banner);
     }
 
-    let entries = ctrl
-        .lifecycle
-        .active_host()
-        .map(|h| h.load_changelog_entries())
-        .unwrap_or_else(|| {
-            crosspaste_ui_core::load_changelog_entries(ctrl.stores.locale.borrow().locale_code())
-        });
+    let entries = ctrl.load_changelog_entries();
     let current_ver = ctrl
         .stores
         .settings
@@ -211,11 +205,7 @@ pub fn build_about_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let version = settings
         .as_ref()
         .map(|s| s.app_version.clone())
-        .or_else(|| {
-            ctrl.lifecycle
-                .active_host()
-                .map(|h| h.app_version().to_owned())
-        })
+        .or_else(|| ctrl.app_version())
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
 
     // Brand section

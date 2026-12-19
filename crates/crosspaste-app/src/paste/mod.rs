@@ -13,10 +13,12 @@
 //! [`PasteReleaseService`]: paste_release_service::PasteReleaseService
 
 pub mod capture_policy;
+pub mod content_editor;
 pub mod export_import;
 pub mod image_handler;
 pub mod paste_collector;
 pub mod paste_release_service;
+pub mod paste_service;
 pub mod pasteboard_service;
 pub mod plugin;
 pub mod source_exclusion;

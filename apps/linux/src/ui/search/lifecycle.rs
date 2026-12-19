@@ -462,7 +462,7 @@ impl ShellController {
 
     pub(super) fn reopen_window(self: &Rc<Self>) {
         self.present();
-        if self.lifecycle.active_host().is_some() {
+        if self.shell_coordinator.is_host_running() {
             if !self.store.borrow().is_attached() {
                 self.attach_history();
             }
@@ -503,7 +503,7 @@ impl ShellController {
         self.store.borrow_mut().detach_and_clear();
         self.media_cache.borrow_mut().clear_transient();
         clear_rich_text_doc_cache();
-        reclaim_idle_memory(self.lifecycle.active_host().as_deref());
+        self.shell_coordinator.reclaim_idle_memory();
     }
 
     pub(super) fn close_or_hide_window(&self) {
@@ -578,7 +578,7 @@ impl ShellController {
         self.reapply_theme_and_metrics_inner(false);
         if !self.window.is_visible() {
             self.set_window_visible(true);
-            if self.lifecycle.active_host().is_some() && !self.store.borrow().is_attached() {
+            if self.shell_coordinator.is_host_running() && !self.store.borrow().is_attached() {
                 self.attach_history();
             }
             if wayland_layer_shell::is_layer_window(&self.window) {
@@ -697,11 +697,7 @@ impl ShellController {
             .borrow()
             .snapshot()
             .map(|s| s.app_version.clone())
-            .or_else(|| {
-                self.lifecycle
-                    .active_host()
-                    .map(|h| h.app_version().to_owned())
-            })
+            .or_else(|| self.shell_coordinator.app_version())
             .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
 
         let proxy_arg = self.stores.settings.borrow().snapshot().and_then(|s| {

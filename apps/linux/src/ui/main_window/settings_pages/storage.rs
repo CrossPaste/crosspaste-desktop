@@ -176,11 +176,7 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
                 &c.translate("confirm"),
                 &c.translate("cancel"),
                 Box::new(move |target_path| {
-                    let check_err = c2
-                        .lifecycle
-                        .active_host()
-                        .and_then(|h| h.check_storage_migration_path(target_path.clone()).ok())
-                        .flatten();
+                    let check_err = c2.check_storage_migration_path(target_path.clone());
                     if let Some(err_key) = check_err {
                         c2.show_toast(
                             &c2.translate(&err_key),
@@ -285,11 +281,7 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
                 &c.translate("confirm"),
                 &c.translate("cancel"),
                 Box::new(move |dir| {
-                    let err = c2
-                        .lifecycle
-                        .active_host()
-                        .and_then(|h| h.validate_large_file_destination(dir.clone()).ok())
-                        .flatten();
+                    let err = c2.validate_large_file_destination(dir.clone());
                     if let Some(err_key) = err {
                         c2.show_toast(
                             &c2.translate(&err_key),

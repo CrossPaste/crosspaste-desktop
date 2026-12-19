@@ -12,7 +12,6 @@ crosspaste-app = { path = "../crosspaste-app" }
 crosspaste-core = { path = "../crosspaste-core" }
 crosspaste-crypto = { path = "../crosspaste-crypto" }
 crosspaste-platform = { path = "../crosspaste-platform" }
-crosspaste-storage = { path = "../crosspaste-storage" }
 encoding_rs = { workspace = true }
 fluent-bundle = { workspace = true }
 fluent-syntax = { workspace = true }
@@ -28,6 +27,7 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 crosspaste-crypto = { path = "../crosspaste-crypto" }
+crosspaste-storage = { path = "../crosspaste-storage" }
 fluent-syntax = { workspace = true }
 indexmap = { workspace = true }
 tempfile = { workspace = true }

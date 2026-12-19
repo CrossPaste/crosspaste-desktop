@@ -544,9 +544,7 @@ fn build_source_app_icon_widget(
     size: i32,
 ) -> gtk4::Widget {
     let icon_path = ctrl
-        .lifecycle
-        .active_host()
-        .and_then(|h| h.resolve_source_icon_path(source).ok().flatten())
+        .resolve_source_icon_path(source)
         .map(std::path::PathBuf::from);
     if let Some(path) = icon_path
         && path.is_file()
@@ -611,10 +609,8 @@ pub fn build_exclude_app_picker_modal(ctrl: &Rc<MainWindowController>) -> gtk4::
     for s in crate::platform::x11_window::list_running_x11_app_names(std::process::id()) {
         candidate_set.insert(s);
     }
-    if let Some(host) = ctrl.lifecycle.active_host() {
-        for s in host.list_running_app_names() {
-            candidate_set.insert(s);
-        }
+    for s in ctrl.list_running_app_names() {
+        candidate_set.insert(s);
     }
     let candidates: Vec<String> = candidate_set
         .into_iter()
@@ -700,18 +696,14 @@ pub fn build_exclude_app_picker_modal(ctrl: &Rc<MainWindowController>) -> gtk4::
                 Some(std::path::Path::new("/usr/share/applications")),
                 Box::new(move |path| {
                     let path_ref = std::path::Path::new(&path);
-                    let resolved = c2
-                        .lifecycle
-                        .active_host()
-                        .and_then(|host| host.resolve_linux_desktop_source(path_ref))
-                        .or_else(|| {
-                            let file_name = path_ref.file_name()?.to_str()?;
-                            let content = std::fs::read_to_string(path_ref).ok()?;
-                            let name = crosspaste_ui_core::parse_linux_desktop_source_name(
-                                &content, file_name,
-                            );
-                            (!name.trim().is_empty()).then_some(name)
-                        });
+                    let resolved = c2.resolve_linux_desktop_source(path_ref).or_else(|| {
+                        let file_name = path_ref.file_name()?.to_str()?;
+                        let content = std::fs::read_to_string(path_ref).ok()?;
+                        let name = crosspaste_ui_core::parse_linux_desktop_source_name(
+                            &content, file_name,
+                        );
+                        (!name.trim().is_empty()).then_some(name)
+                    });
                     if let Some(app_name) = resolved {
                         if !next.iter().any(|x| x == &app_name) {
                             next.push(app_name);

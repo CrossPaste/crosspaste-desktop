@@ -7,12 +7,16 @@ use std::sync::atomic::AtomicBool;
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_mcp::DesktopMcpServer;
 use crosspaste_platform::image::ImageWriter;
-use crosspaste_plugin::{BundledPluginInstaller, PluginEnvironment, PluginRepository};
+use crosspaste_plugin::{
+    BundledPluginInstaller, PluginEnvironment, PluginRepository, ProcessPluginExecutor,
+    ProcessPluginRunner, plugin_extra_path_dirs,
+};
 
 use crate::bootstrap::Bootstrap;
 use crate::cli::{
     CliEndpointFile, CliPairingService, CliRouterState, CliServer, dev_cli_endpoint_pointer_path,
 };
+use crate::paste::AppPluginPasteSink;
 use crate::pid_file::DesktopPidFileService;
 use crate::platform_utils::platform;
 
@@ -26,6 +30,7 @@ pub(super) struct ControlSubsystem {
     pub(super) cli_server: Arc<CliServer>,
     pub(super) mcp_server: Arc<DesktopMcpServer>,
     pub(super) plugin_repository: Arc<PluginRepository>,
+    pub(super) plugin_runner: Arc<ProcessPluginRunner>,
     bundled_plugin_installer: Arc<BundledPluginInstaller>,
     plugin_init_task: Option<tokio::task::JoinHandle<()>>,
     pid_file: DesktopPidFileService,
@@ -45,6 +50,20 @@ impl ControlSubsystem {
         let plugin_repository = Arc::new(PluginRepository::new(
             plugin_environment,
             storage.plugin_state_dao.clone(),
+            storage.user_data_path_provider.clone(),
+        ));
+        let extra_dirs = plugin_extra_path_dirs(&plugin_repository.environment().platform);
+        let plugin_executor = ProcessPluginExecutor::new(extra_dirs);
+        let plugin_paste_sink = Arc::new(AppPluginPasteSink::new(
+            paste.paste_release_service.clone(),
+            paste.pasteboard_service.clone(),
+        ));
+        let plugin_runner = Arc::new(ProcessPluginRunner::new(
+            app_info.app_instance_id.clone(),
+            plugin_repository.environment().clone(),
+            plugin_executor,
+            plugin_paste_sink,
+            storage.paste_tag_dao.clone(),
             storage.user_data_path_provider.clone(),
         ));
         let bundled_plugin_installer = Arc::new(BundledPluginInstaller::new(
@@ -98,6 +117,7 @@ impl ControlSubsystem {
             cli_server,
             mcp_server,
             plugin_repository,
+            plugin_runner,
             bundled_plugin_installer,
             plugin_init_task: None,
             pid_file: DesktopPidFileService::new(&bootstrap.user_dir),

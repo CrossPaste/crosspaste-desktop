@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
+use crosspaste_app::sync::sync_state;
 use crosspaste_core::paste::PasteType;
-use crosspaste_storage::sync::sync_state;
 
 use crate::devices::{
     AddDeviceOutcome, DevicesListener, DevicesService, DevicesSnapshot, DevicesSubscriptionHandle,
@@ -231,8 +231,8 @@ impl AppHost {
         let host = guard.as_ref().ok_or(UiError::HostStopped)?;
         let app = host.app().ok_or(UiError::HostStopped)?;
         let paste = app
-            .paste_dao()
-            .get_loaded_paste_data(paste_id)?
+            .paste_service()
+            .get_loaded_paste(paste_id)?
             .ok_or(UiError::PasteNotFound { paste_id })?;
         if paste.remote {
             return Err(UiError::InvalidInput(

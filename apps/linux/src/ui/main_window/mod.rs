@@ -29,18 +29,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crosspaste_ui_core::{
-    AddDeviceOutcome, AppHost, CliInstallResult, CliToolStatus, DroppedPastePayload, ExportRequest,
-    ExportResult, ImportResult, LocaleInfo, NotificationCenterSnapshot, NotificationMessageType,
-    PairingSessionState, PairingV3UiError, PairingV3UiResult, PasteKind, PluginEnableApproval,
-    PluginItemViewModel, SettingsPatch, SettingsSnapshot, ShortcutAction, ShortcutKeyViewModel,
-    ShortcutUpdateResult, StorageStatisticsViewModel, TextArg, ThemePalette, UiError,
-    inspect_cli_tool, install_cli_tool,
+    AddDeviceOutcome, ChangelogEntry, CliInstallResult, CliToolStatus, DroppedPastePayload,
+    ExportRequest, ExportResult, ImportResult, LocaleInfo, NotificationCenterSnapshot,
+    NotificationMessageType, PairingSessionState, PairingV3UiError, PairingV3UiResult, PasteKind,
+    PluginEnableApproval, PluginItemViewModel, SettingsPatch, SettingsSnapshot, ShortcutAction,
+    ShortcutKeyViewModel, ShortcutUpdateResult, StorageStatisticsViewModel, TextArg, ThemePalette,
+    UiError, inspect_cli_tool, install_cli_tool,
 };
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 
-use crate::controllers::lifecycle::AppLifecycleController;
+use crate::controllers::app_shell::AppShellCoordinator;
 use crate::controllers::session::DisplayServer;
 use crate::icons::CrossPasteIcon;
 use crate::layout_metrics::{MonitorGeometry, select_active_monitor};
@@ -245,7 +245,7 @@ pub struct MainWindowController {
     token_overlay_host: gtk4::Box,
 
     display_server: DisplayServer,
-    pub lifecycle: Arc<AppLifecycleController<AppHost>>,
+    shell: Arc<AppShellCoordinator>,
     pub stores: Rc<AppStores>,
     pub callbacks: MainWindowCallbacks,
     events: Arc<MainEventBridge>,

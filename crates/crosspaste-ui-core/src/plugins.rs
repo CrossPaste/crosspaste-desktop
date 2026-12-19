@@ -10,14 +10,12 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use crosspaste_app::paste::paste_service::PasteService;
 use crosspaste_app::plugin::{
     LocalPlugin, PluginEnableApproval, PluginExecutionOutcome, PluginFailureKind, PluginProblem,
-    PluginRepository, PluginRunContext, ProcessPluginExecutor, ProcessPluginRunner,
-    plugin_extra_path_dirs,
+    PluginRepository, PluginRunContext, ProcessPluginRunner,
 };
 use crosspaste_core::paste::PasteType;
-use crosspaste_storage::paste::{SqlPasteDao, SqlPasteTagDao};
-use crosspaste_storage::path::UserDataPathProvider;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -116,7 +114,7 @@ impl Drop for PluginsSubscriptionHandle {
 pub struct PluginsService {
     repository: Arc<PluginRepository>,
     runner: Arc<ProcessPluginRunner>,
-    paste_dao: Arc<SqlPasteDao>,
+    paste_service: Arc<PasteService>,
     localization: Arc<LocalizationService>,
     notifications: Arc<NotificationService>,
     runtime: Handle,
@@ -131,37 +129,14 @@ pub struct PluginsService {
 }
 
 impl PluginsService {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        app_instance_id: String,
         repository: Arc<PluginRepository>,
-        paste_dao: Arc<SqlPasteDao>,
-        paste_tag_dao: Arc<SqlPasteTagDao>,
-        paste_release_service: Arc<
-            crosspaste_app::paste::paste_release_service::PasteReleaseService,
-        >,
-        pasteboard_service: Option<
-            Arc<crosspaste_app::paste::pasteboard_service::PasteboardService>,
-        >,
-        user_data_path_provider: Arc<UserDataPathProvider>,
+        runner: Arc<ProcessPluginRunner>,
+        paste_service: Arc<PasteService>,
         localization: Arc<LocalizationService>,
         notifications: Arc<NotificationService>,
         runtime: Handle,
     ) -> Arc<Self> {
-        let extra_dirs = plugin_extra_path_dirs(&repository.environment().platform);
-        let executor = ProcessPluginExecutor::new(extra_dirs);
-        let paste_sink = Arc::new(crosspaste_app::paste::AppPluginPasteSink::new(
-            paste_release_service,
-            pasteboard_service,
-        ));
-        let runner = Arc::new(ProcessPluginRunner::new(
-            app_instance_id,
-            repository.environment().clone(),
-            executor,
-            paste_sink,
-            paste_tag_dao,
-            user_data_path_provider,
-        ));
         let next_revision = Arc::new(AtomicU64::new(1));
         let initial = build_snapshot(
             next_revision.fetch_add(1, Ordering::Relaxed),
@@ -175,7 +150,7 @@ impl PluginsService {
         let service = Arc::new(Self {
             repository,
             runner,
-            paste_dao,
+            paste_service,
             localization,
             notifications,
             runtime: runtime.clone(),
@@ -359,8 +334,8 @@ impl PluginsService {
         }
 
         let paste_data = self
-            .paste_dao
-            .get_loaded_paste_data(paste_id)?
+            .paste_service
+            .get_loaded_paste(paste_id)?
             .ok_or(UiError::PasteNotFound { paste_id })?;
 
         let locale = self.localization.current_locale();
@@ -768,10 +743,14 @@ mod tests {
 
         use crosspaste_app::paste::paste_release_service::PasteReleaseService;
         use crosspaste_app::paste::plugin::process_plugin::process_plugins;
-        use crosspaste_app::plugin::MANIFEST_FILE_NAME;
+        use crosspaste_app::plugin::{
+            MANIFEST_FILE_NAME, ProcessPluginExecutor, plugin_extra_path_dirs,
+        };
         use crosspaste_core::app_info::AppInfo;
         use crosspaste_core::paste::{PasteCollection, PasteData, PasteItem, create, paste_state};
         use crosspaste_storage::Database;
+        use crosspaste_storage::paste::{SqlPasteDao, SqlPasteTagDao};
+        use crosspaste_storage::path::UserDataPathProvider;
         use crosspaste_storage::plugin::PluginStateDao;
 
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -815,12 +794,14 @@ mod tests {
             provider.clone(),
         ));
         let tag_dao = Arc::new(SqlPasteTagDao::new(database.clone()));
-        let state_dao = Arc::new(PluginStateDao::new(database));
+        let state_dao = Arc::new(PluginStateDao::new(database.clone()));
         let release = Arc::new(PasteReleaseService::new(
             paste_dao.clone(),
             provider.clone(),
             process_plugins(1 << 20, provider.clone()),
         ));
+        let paste_service =
+            crate::build_test_paste_service("app", database, paste_dao.clone(), provider.clone());
 
         let item = PasteItem::Text(create::text(
             vec!["Unicode String".into()],
@@ -853,16 +834,25 @@ mod tests {
             provider.clone(),
             Arc::new(|_| Vec::new()),
         ));
+        let extra_dirs = plugin_extra_path_dirs(&repo.environment().platform);
+        let executor = ProcessPluginExecutor::new(extra_dirs);
+        let paste_sink = Arc::new(crosspaste_app::paste::AppPluginPasteSink::new(
+            release, None,
+        ));
+        let runner = Arc::new(ProcessPluginRunner::new(
+            "app".into(),
+            repo.environment().clone(),
+            executor,
+            paste_sink,
+            tag_dao,
+            provider,
+        ));
         let localization = Arc::new(LocalizationService::new(Some("en"), rt.handle().clone()));
         let notifications = Arc::new(NotificationService::new(rt.handle().clone()));
         let service = PluginsService::new(
-            "app".into(),
             repo,
-            paste_dao,
-            tag_dao,
-            release,
-            None,
-            provider,
+            runner,
+            paste_service,
             localization,
             notifications,
             rt.handle().clone(),

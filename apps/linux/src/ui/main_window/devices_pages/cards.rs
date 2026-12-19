@@ -214,13 +214,9 @@ pub(super) fn build_nearby_refresh_button(
     }
     btn.set_child(Some(&ic));
 
-    let host = ctrl.lifecycle.active_host();
+    let c = ctrl.clone();
     btn.connect_clicked(move |_| {
-        if let Some(h) = host.clone() {
-            std::thread::spawn(move || {
-                let _ = h.refresh_nearby_devices();
-            });
-        }
+        c.spawn_refresh_nearby_devices();
     });
     btn
 }
@@ -503,21 +499,14 @@ fn build_device_action_button(
             ))
         }
         DeviceConnectState::Unverified => {
-            let host = ctrl.lifecycle.active_host();
+            let c = ctrl.clone();
             let id = dev.app_instance_id.clone();
             Some(circle_icon_action_button(
                 CrossPasteIcon::Link,
                 "cp-circle-primary",
                 &ctrl.translate("pair"),
                 false,
-                Box::new(move || {
-                    if let Some(h) = host.clone() {
-                        let id_c = id.clone();
-                        std::thread::spawn(move || {
-                            let _ = h.to_verify_device(&id_c);
-                        });
-                    }
-                }),
+                Box::new(move || c.spawn_to_verify_device(id.clone())),
             ))
         }
         DeviceConnectState::Incompatible
@@ -674,41 +663,27 @@ pub(super) fn build_nearby_device_row_card(
 
     // Block circular button
     {
-        let host = ctrl.lifecycle.active_host();
+        let c = ctrl.clone();
         let id = dev.app_instance_id.clone();
         actions.append(&circle_icon_action_button(
             CrossPasteIcon::Block,
             "cp-circle-error",
             &ctrl.translate("block"),
             false,
-            Box::new(move || {
-                if let Some(h) = host.clone() {
-                    let id_c = id.clone();
-                    std::thread::spawn(move || {
-                        let _ = h.block_nearby_device(&id_c);
-                    });
-                }
-            }),
+            Box::new(move || c.spawn_block_nearby_device(id.clone())),
         ));
     }
 
     // Pair circular button (triggers `pair_nearby_device` -> `unverified_device` -> PairingV3 modal)
     {
-        let host = ctrl.lifecycle.active_host();
+        let c = ctrl.clone();
         let id = dev.app_instance_id.clone();
         actions.append(&circle_icon_action_button(
             CrossPasteIcon::Link,
             "cp-circle-primary",
             &ctrl.translate("pair"),
             false,
-            Box::new(move || {
-                if let Some(h) = host.clone() {
-                    let id_c = id.clone();
-                    std::thread::spawn(move || {
-                        let _ = h.pair_nearby_device(&id_c);
-                    });
-                }
-            }),
+            Box::new(move || c.spawn_pair_nearby_device(id.clone())),
         ));
     }
 
@@ -1011,40 +986,26 @@ pub(super) fn build_sync_control_section(
     card.add_css_class("cp-sync-control-card");
 
     {
-        let host = ctrl.lifecycle.active_host();
+        let c = ctrl.clone();
         let id = dev.app_instance_id.clone();
         card.append(&build_sync_control_row(
             &ctrl.translate("allow_send_to"),
             &dev.display_name,
             CrossPasteIcon::ArrowForward,
             dev.allow_send,
-            Box::new(move |val| {
-                if let Some(h) = host.clone() {
-                    let id_c = id.clone();
-                    std::thread::spawn(move || {
-                        let _ = h.update_device_allow_send(&id_c, val);
-                    });
-                }
-            }),
+            Box::new(move |val| c.spawn_update_device_allow_send(id.clone(), val)),
         ));
     }
 
     {
-        let host = ctrl.lifecycle.active_host();
+        let c = ctrl.clone();
         let id = dev.app_instance_id.clone();
         card.append(&build_sync_control_row(
             &ctrl.translate("allow_receive_from"),
             &dev.display_name,
             CrossPasteIcon::ArrowBack,
             dev.allow_receive,
-            Box::new(move |val| {
-                if let Some(h) = host.clone() {
-                    let id_c = id.clone();
-                    std::thread::spawn(move || {
-                        let _ = h.update_device_allow_receive(&id_c, val);
-                    });
-                }
-            }),
+            Box::new(move |val| c.spawn_update_device_allow_receive(id.clone(), val)),
         ));
     }
 

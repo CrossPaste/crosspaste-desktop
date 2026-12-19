@@ -15,9 +15,6 @@ public sealed partial class MainWindow
     private bool _isShowingHeightPreview;
 
     private double? _previewWindowHeight;
-    private long _lastTaskbarDeactivateHideTickMs;
-    private bool _trayDownDismissedPanel;
-    private const long TrayDeactivateSuppressWindowMs = 350;
 
     private readonly SearchWindowSlideInStepper _panelSlideInStepper = new();
 
@@ -43,34 +40,22 @@ public sealed partial class MainWindow
 
     public void ShowPanel()
     {
-        DismissFirstLaunchTrayGuide();
-        _pasteController.CancelPendingSequence();
+        _shell.OnBeforeShowSearchPanel();
         CancelActiveTagDrag();
         _isCardDragActive = false;
 
         Interlocked.Increment(ref _panelSessionId);
         _isShowingHeightPreview = false;
         _previewWindowHeight = null;
-        _trayDownDismissedPanel = false;
-        _lastTaskbarDeactivateHideTickMs = 0;
 
         var currentForeground = Win32Interop.GetForegroundWindow();
-        var resolvedTarget = _focusTracker.ResolveTargetForPanelOpen(
-            Win32Interop.InspectForegroundWindow(currentForeground),
-            Win32Interop.InspectForegroundWindow);
+        var resolvedTarget = _shell.ResolveTargetHwndForPanelOpen(currentForeground);
         _previousForegroundHwnd = resolvedTarget;
         _previousForegroundAppName = resolvedTarget != 0
             ? Win32Interop.GetWindowAppName(resolvedTarget)
             : null;
 
-        if (_lifecycle.ActiveHost is ICrossPasteHost host)
-        {
-            if (!_historyStore.IsAttached)
-            {
-                _historyStore.Attach(host);
-            }
-            _historyStore.ResetForWindowOpen();
-        }
+        _shell.EnsureHistoryAttachedForPanelOpen();
 
         // Apply saved height and theme after HistoryStore.Attach loads initial settings.
         CloseTypeFilterPopup(updateStore: false);
@@ -200,7 +185,7 @@ public sealed partial class MainWindow
 
     private void OnPanelSlideInRendering(object? sender, object e)
     {
-        if (!_panelSlideInActive || !_isPanelVisible || _isQuitting)
+        if (!_panelSlideInActive || !_isPanelVisible || IsQuitting)
         {
             StopPanelSlideInAnimation();
             return;
@@ -287,7 +272,7 @@ public sealed partial class MainWindow
         _historyStore.DetachAndClear();
         CardMediaServices.ClearTransientCaches();
         CardImageCache.ClearTransientCaches();
-        MemoryPressureReleaser.TryReclaimOnHide(_lifecycle.ActiveHost, MemoryReclaimScope.SearchPanel);
+        _shell.ReclaimSearchPanelMemory();
     }
 
     /// <summary>
@@ -385,7 +370,7 @@ public sealed partial class MainWindow
 
         appWindow.Closing += (_, args) =>
         {
-            if (!_isQuitting)
+            if (!IsQuitting)
             {
                 args.Cancel = true;
                 HidePanel(restorePreviousFocus: true);
@@ -428,10 +413,10 @@ public sealed partial class MainWindow
 
         var foreground = Win32Interop.GetForegroundWindow();
         var effectiveTarget = foreground != 0 ? foreground : nextActiveHwnd;
-        var managementHwnd = _managementWindow?.Hwnd ?? 0;
+        var managementHwnd = _shell.ManagementWindowHwnd;
         var shouldDismiss = SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
             isPanelVisible: _isPanelVisible,
-            isQuitting: _isQuitting,
+            isQuitting: IsQuitting,
             isBubbleVisible: _bubbleWindow is { IsWindowVisible: true },
             isDetailDialogOpen: _isDetailDialogOpen,
             searchHwnd: _hwnd,
@@ -448,7 +433,7 @@ public sealed partial class MainWindow
 
         if (Win32Interop.IsTaskbarOrTrayWindow(effectiveTarget))
         {
-            _lastTaskbarDeactivateHideTickMs = Environment.TickCount64;
+            _shell.RecordTaskbarDeactivateHide();
         }
 
         HidePanel(restorePreviousFocus: false);
@@ -463,7 +448,7 @@ public sealed partial class MainWindow
         return Win32Interop.SetForegroundWindow(targetHwnd);
     }
 
-    private void PreviewSearchWindowHeight(double height)
+    internal void PreviewSearchWindowHeight(double height)
     {
         var clamped = Math.Clamp(height, SearchWindowMetrics.MinHeight, SearchWindowMetrics.MaxHeight);
         _previewWindowHeight = clamped;
@@ -471,10 +456,7 @@ public sealed partial class MainWindow
         if (!_isPanelVisible && !_isShowingHeightPreview)
         {
             _isShowingHeightPreview = true;
-            if (_lifecycle.ActiveHost is ICrossPasteHost host && !_historyStore.IsAttached)
-            {
-                _historyStore.Attach(host);
-            }
+            _shell.EnsureHistoryAttachedForHeightPreview();
             PositionBottomDockedOnActiveMonitor();
             ApplyThemeAndLocaleVisuals();
             Win32Interop.ShowWindow(_hwnd, Win32Interop.SwShowNoActivate);
@@ -490,7 +472,7 @@ public sealed partial class MainWindow
         }
     }
 
-    private void EndSearchWindowHeightPreview()
+    internal void EndSearchWindowHeightPreview()
     {
         var wasPreviewing = _isShowingHeightPreview;
         _previewWindowHeight = null;

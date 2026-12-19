@@ -38,13 +38,13 @@ use crosspaste_app::pairing::session_state::PairingSessionState as AppPairingSes
 use crosspaste_app::platform_utils::platform;
 use crosspaste_app::secure::SecureStore;
 use crosspaste_app::sync::sync_manager::{SyncManager, UpsertUnpairedOutcome};
+use crosspaste_app::sync::{SyncRuntimeInfo, sync_state};
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::dto::pairing_v3::PairingV3ErrorCode;
 use crosspaste_core::dto::sync::{HostInfo, SyncInfo};
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::platform::Platform;
 use crosspaste_crypto::pairing::PakeRole as CryptoPakeRole;
-use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
@@ -103,7 +103,7 @@ impl DevicePlatformKind {
     }
 }
 
-/// Sync connection state mapped from `crosspaste_storage::sync::sync_state`.
+/// Sync connection state mapped from `crosspaste_app::sync::sync_state`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceConnectState {
     Connecting,

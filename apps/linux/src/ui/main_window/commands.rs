@@ -22,11 +22,8 @@ impl MainWindowController {
     // ========================================================================
 
     pub fn translate(&self, key: &str) -> String {
-        if let Some(host) = self.lifecycle.active_host() {
-            host.translate(key, &[])
-        } else {
-            self.stores.locale.borrow().translate(key)
-        }
+        self.shell
+            .translate(key, || self.stores.locale.borrow().translate(key))
     }
 
     pub fn translate_arg(&self, key: &str, name: &str, value: &str) -> String {
@@ -35,28 +32,64 @@ impl MainWindowController {
     }
 
     pub fn translate_args(&self, key: &str, args: &[TextArg]) -> String {
-        if let Some(host) = self.lifecycle.active_host() {
-            host.translate(key, args)
-        } else {
+        self.shell.translate_args(key, args, || {
             self.stores.locale.borrow().translate_args(key, args)
-        }
+        })
     }
 
     pub fn supported_locales(&self) -> Vec<LocaleInfo> {
-        if let Some(host) = self.lifecycle.active_host() {
-            host.supported_locales()
-        } else {
-            crosspaste_ui_core::supported_locales()
-        }
+        self.shell.supported_locales()
+    }
+
+    pub fn is_host_running(&self) -> bool {
+        self.shell.is_host_running()
+    }
+
+    pub fn app_version(&self) -> Option<String> {
+        self.shell.app_version()
+    }
+
+    pub fn load_changelog_entries(&self) -> Vec<ChangelogEntry> {
+        let locale = self.stores.locale.borrow().locale_code().to_owned();
+        self.shell.load_changelog_entries(&locale)
+    }
+
+    pub fn plugins_directory(&self) -> Option<String> {
+        self.shell.plugins_directory()
+    }
+
+    pub fn shortcut_key_catalog(&self) -> Vec<ShortcutKeyViewModel> {
+        self.shell.shortcut_key_catalog()
+    }
+
+    pub fn resolve_source_icon_path(&self, source: &str) -> Option<String> {
+        self.shell.resolve_source_icon_path(source)
+    }
+
+    pub fn list_running_app_names(&self) -> Vec<String> {
+        self.shell.list_running_app_names()
+    }
+
+    pub fn resolve_linux_desktop_source(&self, path: &std::path::Path) -> Option<String> {
+        self.shell.resolve_linux_desktop_source(path)
+    }
+
+    pub fn check_storage_migration_path(&self, target_path: String) -> Option<String> {
+        self.shell.check_storage_migration_path(target_path)
+    }
+
+    pub fn validate_large_file_destination(&self, dir: String) -> Option<String> {
+        self.shell.validate_large_file_destination(dir)
     }
 
     pub fn set_locale(&self, locale: String) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             return;
-        };
+        }
+        let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            if let Err(err) = host.set_locale(&locale) {
+            if let Err(err) = shell.set_locale(&locale) {
                 events.post(MainEvent::ActionError(format!(
                     "Failed to switch language: {err}"
                 )));
@@ -65,13 +98,14 @@ impl MainWindowController {
     }
 
     pub fn update_settings_patch(&self, patch: SettingsPatch) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             return;
-        };
+        }
+        let shell = self.shell.clone();
         let events = self.events.clone();
         let err_title = self.translate("failed_to_save_config");
         std::thread::spawn(move || {
-            if let Err(err) = host.update_settings(patch) {
+            if let Err(err) = shell.update_settings(patch) {
                 events.post(MainEvent::Toast {
                     title: err_title,
                     message: Some(err.to_string()),
@@ -99,7 +133,7 @@ impl MainWindowController {
         if let Some(settings) = self.stores.settings.borrow().snapshot().cloned() {
             let _ = self.sync_mcp_page_in_place(&settings, false);
         }
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             {
                 let mut store = self.stores.settings.borrow_mut();
                 store.set_mcp_updating(false);
@@ -109,10 +143,11 @@ impl MainWindowController {
                 let _ = self.sync_mcp_page_in_place(&settings, false);
             }
             return;
-        };
+        }
+        let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let res = host
+            let res = shell
                 .update_settings(patch)
                 .map(Box::new)
                 .map_err(|e| e.to_string());
@@ -203,17 +238,18 @@ impl MainWindowController {
     }
 
     pub(super) fn dispatch_ocr_language_save(&self, ocr_language: String) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             self.stores
                 .settings
                 .borrow_mut()
                 .ocr_save_queue_mut()
                 .finish(false);
             return;
-        };
+        }
+        let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let res = host
+            let res = shell
                 .update_settings(SettingsPatch {
                     ocr_language: Some(ocr_language),
                     ..Default::default()
@@ -354,9 +390,9 @@ impl MainWindowController {
     }
 
     pub(super) fn spawn_load_storage_stats_inner(&self, is_periodic: bool) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             return;
-        };
+        }
         let (tagged_only, token) = {
             let mut store = self.stores.storage.borrow_mut();
             let tagged_only = store.storage_stats_tagged_only();
@@ -365,41 +401,41 @@ impl MainWindowController {
             };
             (tagged_only, token)
         };
+        let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
             events.post(MainEvent::StorageStats {
                 token,
-                result: Box::new(host.get_storage_statistics(tagged_only)),
+                result: Box::new(shell.get_storage_statistics(tagged_only)),
             });
         });
     }
 
     pub fn spawn_clear_untagged(&self) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             return;
-        };
+        }
+        let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
             events.post(MainEvent::ClearUntaggedFinished(
-                host.clear_untagged_pastes(),
+                shell.clear_untagged_pastes(),
             ));
         });
     }
 
     pub fn spawn_migrate_storage(self: &Rc<Self>, target_path: String) {
-        if self.stores.storage.borrow().is_migrating() {
+        if self.stores.storage.borrow().is_migrating() || !self.shell.is_host_running() {
             return;
         }
-        let Some(host) = self.lifecycle.active_host() else {
-            return;
-        };
         self.stores.storage.borrow_mut().set_migrating(true);
         self.render_sidebar();
         self.render_content();
+        let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
             events.post(MainEvent::MigrateFinished(
-                host.migrate_storage_and_shutdown(target_path),
+                shell.migrate_storage_and_shutdown(target_path),
             ));
         });
     }
@@ -482,9 +518,9 @@ impl MainWindowController {
     }
 
     pub fn spawn_export_pastes(self: &Rc<Self>, request: ExportRequest) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             return;
-        };
+        }
         let listener = {
             let mut store = self.stores.storage.borrow_mut();
             store.export_state_mut().begin_export();
@@ -496,9 +532,10 @@ impl MainWindowController {
             self.render_content();
         }
 
+        let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let res = host.export_pastes(request, Some(listener));
+            let res = shell.export_pastes(request, Some(listener));
             events.post(MainEvent::ExportFinished(res));
         });
     }
@@ -543,9 +580,9 @@ impl MainWindowController {
     }
 
     pub fn start_selected_import(self: &Rc<Self>) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             return;
-        };
+        }
         let (archive_path, file_name, listener) = {
             let mut store = self.stores.storage.borrow_mut();
             let Some((archive_path, file_name)) = store.import_state_mut().begin_import() else {
@@ -560,17 +597,19 @@ impl MainWindowController {
             self.render_content();
         }
 
+        let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let result = host.import_pastes(archive_path, Some(listener));
+            let result = shell.import_pastes(archive_path, Some(listener));
             events.post(MainEvent::ImportFinished { file_name, result });
         });
     }
 
     pub(super) fn spawn_consume_dropped_files(&self, file_paths: Vec<PathBuf>) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             return;
-        };
+        }
+        let shell = self.shell.clone();
         let events = self.events.clone();
         let ok_title = self.translate("copy_successful");
         std::thread::spawn(move || {
@@ -578,7 +617,7 @@ impl MainWindowController {
                 file_paths,
                 ..Default::default()
             };
-            match host.consume_dropped_content(payload) {
+            match shell.consume_dropped_content(payload) {
                 Ok(_) => events.post(MainEvent::Toast {
                     title: ok_title,
                     message: None,
@@ -591,12 +630,13 @@ impl MainWindowController {
     }
 
     pub fn spawn_load_distinct_sources(&self) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             return;
-        };
+        }
+        let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            if let Ok(sources) = host.distinct_paste_sources() {
+            if let Ok(sources) = shell.distinct_paste_sources() {
                 events.post(MainEvent::SourcesLoaded(sources));
             }
         });
@@ -638,16 +678,17 @@ impl MainWindowController {
         if self.router.borrow().current_route() == MainWindowRoute::Plugins {
             self.render_content();
         }
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             self.stores.plugins.borrow_mut().set_reloading(false);
             if self.router.borrow().current_route() == MainWindowRoute::Plugins {
                 self.render_content();
             }
             return;
-        };
+        }
+        let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let res = host.reload_plugins().map(|_| ());
+            let res = shell.reload_plugins();
             events.post(MainEvent::PluginsReloadFinished(res));
         });
     }
@@ -658,23 +699,160 @@ impl MainWindowController {
         enabled: bool,
         approval: Option<PluginEnableApproval>,
     ) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             return;
-        };
+        }
+        let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            if let Err(err) = host.set_plugin_enabled(directory_path, enabled, approval) {
+            if let Err(err) = shell.set_plugin_enabled(directory_path, enabled, approval) {
                 events.post(MainEvent::ActionError(err.to_string()));
             }
         });
     }
 
     pub fn spawn_refresh_all_devices(&self) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             return;
-        };
+        }
+        let shell = self.shell.clone();
         std::thread::spawn(move || {
-            let _ = host.refresh_all_devices();
+            let _ = shell.refresh_all_devices();
+        });
+    }
+
+    pub fn spawn_refresh_nearby_devices(&self) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            let _ = shell.refresh_nearby_devices();
+        });
+    }
+
+    pub fn spawn_pair_nearby_device(&self, app_instance_id: String) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            let _ = shell.pair_nearby_device(&app_instance_id);
+        });
+    }
+
+    pub fn spawn_block_nearby_device(&self, app_instance_id: String) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            let _ = shell.block_nearby_device(&app_instance_id);
+        });
+    }
+
+    pub fn spawn_unblock_device(&self, app_instance_id: String) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            let _ = shell.unblock_device(&app_instance_id);
+        });
+    }
+
+    pub fn spawn_remove_device(&self, app_instance_id: String) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            let _ = shell.remove_device(&app_instance_id);
+        });
+    }
+
+    pub fn spawn_to_verify_device(&self, app_instance_id: String) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            let _ = shell.to_verify_device(&app_instance_id);
+        });
+    }
+
+    pub fn spawn_update_device_allow_send(&self, app_instance_id: String, allow_send: bool) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            let _ = shell.update_device_allow_send(&app_instance_id, allow_send);
+        });
+    }
+
+    pub fn spawn_update_device_allow_receive(&self, app_instance_id: String, allow_receive: bool) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            let _ = shell.update_device_allow_receive(&app_instance_id, allow_receive);
+        });
+    }
+
+    pub fn spawn_update_device_note_name(&self, app_instance_id: String, note_name: String) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            let _ = shell.update_device_note_name(&app_instance_id, &note_name);
+        });
+    }
+
+    pub fn spawn_cancel_pairing_modal_session(
+        &self,
+        session_id: Option<(String, bool)>,
+        peer_app_instance_id: String,
+    ) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            if let Some((sid, is_terminal)) = session_id {
+                if is_terminal {
+                    let _ = shell.pairing_v3_dismiss(&sid);
+                } else {
+                    let _ = shell.pairing_v3_cancel(&sid);
+                }
+            }
+            let _ = shell.ignore_verify_device(&peer_app_instance_id);
+        });
+    }
+
+    pub fn spawn_pairing_v3_cancel(&self, session_id: String) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            let _ = shell.pairing_v3_cancel(&session_id);
+        });
+    }
+
+    pub fn spawn_pairing_v3_dismiss_or_reject(&self, session_id: String, is_terminal: bool) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            if is_terminal {
+                let _ = shell.pairing_v3_dismiss(&session_id);
+            } else {
+                let _ = shell.pairing_v3_reject(&session_id);
+            }
         });
     }
 
@@ -689,13 +867,14 @@ impl MainWindowController {
         }
         self.render_content();
         let started_at_ms = now_epoch_ms();
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             self.finish_device_manual_refresh(&app_instance_id);
             return;
-        };
+        }
+        let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let _ = host.refresh_device(&app_instance_id);
+            let _ = shell.refresh_device(&app_instance_id);
             events.post(MainEvent::DeviceRefreshFinished {
                 app_instance_id,
                 started_at_ms,
@@ -721,7 +900,7 @@ impl MainWindowController {
     pub fn spawn_add_device_manually(&self, ip: String, port: u16) {
         let dialog_seq = self.add_device_dialog_seq.get();
         self.in_flight_add_device_seq.set(Some(dialog_seq));
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             self.events.post(MainEvent::AddDeviceFinished {
                 dialog_seq,
                 ip,
@@ -729,10 +908,11 @@ impl MainWindowController {
                 result: Err(UiError::HostStopped),
             });
             return;
-        };
+        }
+        let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let result = host.add_device_manually(&ip, port);
+            let result = shell.add_device_manually(&ip, port);
             events.post(MainEvent::AddDeviceFinished {
                 dialog_seq,
                 ip,
@@ -743,16 +923,17 @@ impl MainWindowController {
     }
 
     pub fn spawn_pairing_v3_start(&self, peer_app_instance_id: String) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             self.events.post(MainEvent::PairingStartFinished {
                 peer_app_instance_id,
                 result: Err(UiError::HostStopped),
             });
             return;
-        };
+        }
+        let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let result = host.pairing_v3_start(&peer_app_instance_id);
+            let result = shell.pairing_v3_start(&peer_app_instance_id);
             events.post(MainEvent::PairingStartFinished {
                 peer_app_instance_id,
                 result,
@@ -766,7 +947,7 @@ impl MainWindowController {
         session_id: String,
         pin: String,
     ) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             self.events.post(MainEvent::PairingStepFinished {
                 peer_app_instance_id,
                 session_id,
@@ -774,10 +955,11 @@ impl MainWindowController {
                 result: Err(UiError::HostStopped),
             });
             return;
-        };
+        }
+        let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let result = host.pairing_v3_submit_pin(&session_id, &pin);
+            let result = shell.pairing_v3_submit_pin(&session_id, &pin);
             events.post(MainEvent::PairingStepFinished {
                 peer_app_instance_id,
                 session_id,
@@ -788,7 +970,7 @@ impl MainWindowController {
     }
 
     pub fn spawn_pairing_v3_recover(&self, peer_app_instance_id: String, session_id: String) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             self.events.post(MainEvent::PairingStepFinished {
                 peer_app_instance_id,
                 session_id,
@@ -796,10 +978,11 @@ impl MainWindowController {
                 result: Err(UiError::HostStopped),
             });
             return;
-        };
+        }
+        let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let result = host.pairing_v3_recover(&session_id);
+            let result = shell.pairing_v3_recover(&session_id);
             events.post(MainEvent::PairingStepFinished {
                 peer_app_instance_id,
                 session_id,
@@ -810,7 +993,7 @@ impl MainWindowController {
     }
 
     pub fn spawn_pairing_v3_restart(&self, peer_app_instance_id: String, session_id: String) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             self.events.post(MainEvent::PairingStepFinished {
                 peer_app_instance_id,
                 session_id,
@@ -818,10 +1001,11 @@ impl MainWindowController {
                 result: Err(UiError::HostStopped),
             });
             return;
-        };
+        }
+        let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let result = host.pairing_v3_restart(&session_id, &peer_app_instance_id);
+            let result = shell.pairing_v3_restart(&session_id, &peer_app_instance_id);
             events.post(MainEvent::PairingStepFinished {
                 peer_app_instance_id,
                 session_id,
@@ -837,13 +1021,14 @@ impl MainWindowController {
         keys: Vec<ShortcutKeyViewModel>,
         modal_seq: u64,
     ) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             return;
-        };
+        }
         let codes: Vec<i32> = keys.into_iter().map(|k| k.code).collect();
+        let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let result = host.update_shortcut(action, codes);
+            let result = shell.update_shortcut(action, codes);
             events.post(MainEvent::ShortcutUpdated {
                 action,
                 modal_seq,
@@ -857,12 +1042,13 @@ impl MainWindowController {
             .notifications
             .borrow_mut()
             .set_load_failed(false);
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             return;
-        };
+        }
+        let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let res = host.load_saved_notifications();
+            let res = shell.load_saved_notifications();
             events.post(MainEvent::SavedNotificationsLoadResult(res));
         });
     }
@@ -878,16 +1064,17 @@ impl MainWindowController {
         if self.router.borrow().current_route() == MainWindowRoute::NotificationCenter {
             self.render_content();
         }
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell.is_host_running() {
             self.stores.notifications.borrow_mut().set_clearing(false);
             if self.router.borrow().current_route() == MainWindowRoute::NotificationCenter {
                 self.render_content();
             }
             return;
-        };
+        }
+        let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let res = host.clear_saved_notifications();
+            let res = shell.clear_saved_notifications();
             events.post(MainEvent::SavedNotificationsClearResult(res));
         });
     }

@@ -22,11 +22,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crosspaste_ui_core::{
-    AppHost, DEFAULT_HISTORY_LIMIT, DEFAULT_NOTIFICATION_DURATION_MS, LayoutDirection,
-    LocaleSnapshot, NotificationMessageType, PasteCardViewModel, PasteEditOutcome, PasteKind,
-    PasteTagViewModel, PasteWriteMode, PluginItemViewModel, PluginRunResult, SettingsPatch,
-    SettingsSnapshot, ShortcutAction, ShortcutPasteKind, ShortcutsSnapshot, TextArg, ThemeMode,
-    ThemePalette, UiError, UiNotification, UpdateCheckEvaluation, load_search_window_startup_prefs,
+    DEFAULT_HISTORY_LIMIT, DEFAULT_NOTIFICATION_DURATION_MS, LayoutDirection, LocaleSnapshot,
+    NotificationMessageType, PasteCardViewModel, PasteEditOutcome, PasteKind, PasteTagViewModel,
+    PasteWriteMode, PluginItemViewModel, PluginRunResult, SettingsPatch, SettingsSnapshot,
+    ShortcutAction, ShortcutPasteKind, ShortcutsSnapshot, TextArg, ThemeMode, ThemePalette,
+    UiError, UiNotification, UpdateCheckEvaluation, load_search_window_startup_prefs,
     resolve_theme_palette, translate_for_locale,
 };
 use gtk4::gdk;
@@ -35,8 +35,9 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use tracing::{debug, info, warn};
 
+use crate::controllers::app_shell::{AppShellCoordinator, AppStoreWakeups};
 use crate::controllers::launch::LaunchOptions;
-use crate::controllers::lifecycle::{AppLifecycleController, HostLifecycleState};
+use crate::controllers::lifecycle::HostLifecycleState;
 use crate::controllers::paste_action::{
     PasteActionController, PasteDispatchResult, PasteExecutionPlan, ShortcutPastePlan,
 };
@@ -50,7 +51,7 @@ use crate::platform::ocr::{OcrFailure, extract_text_from_images};
 use crate::platform::portal_settings::{self, PortalColorSchemeHandle};
 use crate::platform::sound::{SoundEffect, play_sound_if_enabled};
 use crate::platform::wayland_layer_shell;
-use crate::platform::wayland_portal::{RemoteDesktopPortalKeyboard, RestoreTokenStore};
+use crate::platform::wayland_portal::RemoteDesktopPortalKeyboard;
 use crate::platform::wayland_shortcuts::{
     WaylandGlobalShortcutsListener, WaylandShortcutBackend, WaylandShortcutsSnapshot,
 };
@@ -67,7 +68,7 @@ use crate::source_icon_cropper::side_card_request_size;
 use crate::stores::AppStores;
 use crate::stores::bubble_editor_store::{BubbleEditorStore, BubbleSaveCompletion};
 use crate::stores::history_store::{
-    HistoryStore, LoadMoreAction, TailFetchRequest, TailFetchResult, execute_tail_fetch,
+    HistoryStore, LoadMoreAction, TailFetchRequest, TailFetchResult,
 };
 use crate::stores::update_check_store::{
     PERIODIC_UPDATE_CHECK_INTERVAL, STARTUP_UPDATE_CHECK_DELAY, UpdateCheckMode,
@@ -80,7 +81,6 @@ use crate::ui::icons;
 use crate::ui::main_window::{CrossPasteWebUrl, MainWindowRoute, MainWindowTrigger};
 use crate::ui::main_window::{MainWindowCallbacks, MainWindowController};
 use crate::ui::media_cache::{MediaCache, MediaRequest, MediaResult, MediaWorker};
-use crate::ui::memory::reclaim_idle_memory;
 use crate::ui::paste_panel::{PastePanelCallbacks, PastePanelController};
 use crate::ui::search::card_strip::{CardBuilderFn, CardStripCallbacks, HorizontalCardStrip};
 use crate::ui::search::paste_card::{
@@ -90,29 +90,6 @@ use crate::ui::search::paste_card::{
 use crate::ui::search::top_bar::{SearchTopBar, TopBarCallbacks};
 use crate::ui::theme_css::build_search_window_css;
 use crate::ui::tray;
-
-struct LifecycleRestoreTokenStore(Arc<AppLifecycleController<AppHost>>);
-
-impl RestoreTokenStore for LifecycleRestoreTokenStore {
-    fn load(&self) -> String {
-        self.0
-            .active_host()
-            .and_then(|host| host.current_settings().ok())
-            .map(|s| s.linux_remote_desktop_restore_token)
-            .unwrap_or_default()
-    }
-
-    fn save(&self, token: String) {
-        if let Some(host) = self.0.active_host()
-            && let Err(err) = host.update_settings(SettingsPatch {
-                linux_remote_desktop_restore_token: Some(token),
-                ..Default::default()
-            })
-        {
-            warn!("Failed to persist linuxRemoteDesktopRestoreToken: {err}");
-        }
-    }
-}
 
 const APPLICATION_ID: &str = "com.crosspaste.desktop";
 const CUT_UNDO_DELAY_MS: i64 = 60_000;
@@ -415,11 +392,11 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
         .build();
 
     let capabilities = Rc::new(capabilities);
-    let lifecycle = Arc::new(AppLifecycleController::<AppHost>::new());
+    let shell_coordinator = AppShellCoordinator::new();
     let hold_guard: Rc<RefCell<Option<gio::ApplicationHoldGuard>>> = Rc::new(RefCell::new(None));
 
     let caps_for_cmd = capabilities.clone();
-    let lifecycle_for_cmd = lifecycle.clone();
+    let coordinator_for_cmd = shell_coordinator.clone();
     let hold_for_cmd = hold_guard.clone();
     app.connect_command_line(move |app, cmd_line| {
         let arg_strings: Vec<String> = cmd_line
@@ -454,7 +431,7 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
         let shell = ShellController::new(
             app,
             (*caps_for_cmd).clone(),
-            lifecycle_for_cmd.clone(),
+            coordinator_for_cmd.clone(),
             hold_for_cmd.clone(),
             plan.start_minimized,
         );
@@ -534,7 +511,7 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
         signal_sources.push(slot);
     }
 
-    let lifecycle_for_shutdown = lifecycle.clone();
+    let coordinator_for_shutdown = shell_coordinator.clone();
     let hold_for_shutdown = hold_guard.clone();
     app.connect_shutdown(move |_| {
         for slot in &signal_sources {
@@ -551,7 +528,7 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
             }
         });
         hold_for_shutdown.borrow_mut().take();
-        lifecycle_for_shutdown.shutdown_synchronously();
+        coordinator_for_shutdown.shutdown_synchronously();
     });
 
     app.run_with_args(raw_args)
@@ -568,7 +545,7 @@ struct ShellController {
     detail_dialog: RefCell<Option<(u64, gtk4::Window)>>,
     bubble_editor: RefCell<Option<Rc<BubbleEditorWindow>>>,
     capabilities: SessionCapabilities,
-    lifecycle: Arc<AppLifecycleController<AppHost>>,
+    shell_coordinator: Arc<AppShellCoordinator>,
     hold_guard: Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
     tray_handle: RefCell<Option<tray::TrayHandle>>,
     hotkey_service: RefCell<Option<Arc<X11HotkeyService>>>,

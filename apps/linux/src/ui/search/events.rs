@@ -6,7 +6,7 @@ use super::*;
 impl ShellController {
     pub(super) fn start_host(&self) {
         let events = self.events.clone();
-        self.lifecycle.start(move |state| {
+        self.shell_coordinator.start(move |state| {
             events.post(UiEvent::Lifecycle(state));
         });
     }
@@ -25,74 +25,48 @@ impl ShellController {
     }
 
     fn attach_host_subscriptions(&self) {
-        let Some(host) = self.lifecycle.active_host() else {
-            return;
-        };
-
-        // Seed changelog baseline & kick off initial saved notifications load (matches Kotlin `MainMenuView.kt`).
-        let _ = host.seed_changelog_version_if_needed();
-        let _ = host.load_saved_notifications();
-
         // Use `glib::idle_add_once` rather than `MainContext::invoke` for every store wakeup so
         // subscriptions that emit an initial snapshot synchronously on the GTK main thread (such
         // as `PluginsService::subscribe`) defer draining until after `attach` installs its mailbox
         // and releases the outer `RefCell` mutable borrow.
-        let _ = self
-            .stores
-            .settings
-            .borrow_mut()
-            .attach_settings(host.as_ref(), || {
-                glib::idle_add_once(drain_settings_mailbox_on_main_thread);
-            });
-        let _ = self
-            .stores
-            .settings
-            .borrow_mut()
-            .attach_network_interfaces(host.as_ref(), || {
-                glib::idle_add_once(drain_network_interfaces_mailbox_on_main_thread);
-            });
-        let _ = self.stores.locale.borrow_mut().attach(host.as_ref(), || {
-            glib::idle_add_once(drain_locale_mailbox_on_main_thread);
-        });
-        let _ = self
-            .store
-            .borrow_mut()
-            .attach_sync_progress(host.as_ref(), || {
-                glib::idle_add_once(drain_sync_progress_mailbox_on_main_thread);
-            });
-        let _ = self
-            .stores
-            .notifications
-            .borrow_mut()
-            .attach_live(host.as_ref(), || {
-                glib::idle_add_once(drain_live_notifications_on_main_thread);
-            });
-        let _ = self
-            .stores
-            .notifications
-            .borrow_mut()
-            .attach_saved(host.as_ref(), || {
-                glib::idle_add_once(drain_saved_notifications_mailbox_on_main_thread);
-            });
-        let _ = self
-            .stores
-            .shortcuts
-            .borrow_mut()
-            .attach(host.as_ref(), || {
-                glib::idle_add_once(drain_shortcuts_mailbox_on_main_thread);
-            });
-        let _ = self.stores.plugins.borrow_mut().attach(host.as_ref(), || {
-            glib::idle_add_once(drain_plugins_mailbox_on_main_thread);
-        });
-        let _ = self.stores.devices.borrow_mut().attach(host.as_ref(), || {
-            glib::idle_add_once(drain_devices_mailbox_on_main_thread);
-        });
+        let Some(shortcuts_snapshot) = self.shell_coordinator.attach_app_stores(
+            &self.stores,
+            &mut self.store.borrow_mut(),
+            AppStoreWakeups {
+                settings: Box::new(|| {
+                    glib::idle_add_once(drain_settings_mailbox_on_main_thread);
+                }),
+                network_interfaces: Box::new(|| {
+                    glib::idle_add_once(drain_network_interfaces_mailbox_on_main_thread);
+                }),
+                locale: Box::new(|| {
+                    glib::idle_add_once(drain_locale_mailbox_on_main_thread);
+                }),
+                sync_progress: Box::new(|| {
+                    glib::idle_add_once(drain_sync_progress_mailbox_on_main_thread);
+                }),
+                live_notifications: Box::new(|| {
+                    glib::idle_add_once(drain_live_notifications_on_main_thread);
+                }),
+                saved_notifications: Box::new(|| {
+                    glib::idle_add_once(drain_saved_notifications_mailbox_on_main_thread);
+                }),
+                shortcuts: Box::new(|| {
+                    glib::idle_add_once(drain_shortcuts_mailbox_on_main_thread);
+                }),
+                plugins: Box::new(|| {
+                    glib::idle_add_once(drain_plugins_mailbox_on_main_thread);
+                }),
+                devices: Box::new(|| {
+                    glib::idle_add_once(drain_devices_mailbox_on_main_thread);
+                }),
+            },
+        ) else {
+            return;
+        };
         if self.capabilities.display_server == DisplayServer::Wayland
             && let Some(sup) = self.wayland_suppression.clone()
         {
-            let snapshot = host
-                .current_shortcuts()
-                .unwrap_or_else(|_| self.stores.shortcuts.borrow().snapshot().clone());
             if self.capabilities.desktop_environment == DesktopEnvironment::KdePlasma
                 && self.kde_shortcuts.borrow().is_none()
             {
@@ -101,7 +75,7 @@ impl ShellController {
                 let events_for_ready = self.events.clone();
                 let events_for_keymap = self.events.clone();
                 let kde = KdeGlobalShortcutsService::start(
-                    &snapshot,
+                    &shortcuts_snapshot,
                     sup,
                     move |trigger| {
                         events_for_trigger.post(UiEvent::GlobalHotkey(trigger));
@@ -118,24 +92,12 @@ impl ShellController {
                 );
                 *self.kde_shortcuts.borrow_mut() = Some(kde);
             } else if self.wayland_shortcuts.borrow().is_none() {
-                self.start_wayland_portal_shortcuts(snapshot, sup);
+                self.start_wayland_portal_shortcuts(shortcuts_snapshot, sup);
             }
         }
-        if self.network_monitor.borrow().is_none() {
-            let host_net = host.clone();
-            let host_wake = host.clone();
-            let mon = LinuxNetworkWakeMonitor::start(
-                move || {
-                    if let Err(err) = host_net.notify_network_changed() {
-                        warn!("notify_network_changed failed: {err}");
-                    }
-                },
-                move || {
-                    if let Err(err) = host_wake.notify_system_wake() {
-                        warn!("notify_system_wake failed: {err}");
-                    }
-                },
-            );
+        if self.network_monitor.borrow().is_none()
+            && let Some(mon) = self.shell_coordinator.start_network_monitor()
+        {
             *self.network_monitor.borrow_mut() = Some(mon);
         }
         self.spawn_refresh_tags();
@@ -162,12 +124,14 @@ impl ShellController {
     }
 
     pub(super) fn attach_history(&self) {
-        let Some(host) = self.lifecycle.active_host() else {
+        if !self.shell_coordinator.is_host_running() {
             return;
-        };
-        let attach_result = self.store.borrow_mut().attach(host.as_ref(), || {
-            glib::idle_add_once(drain_history_mailbox_on_main_thread);
-        });
+        }
+        let attach_result =
+            self.shell_coordinator
+                .attach_history_store(&mut self.store.borrow_mut(), || {
+                    glib::idle_add_once(drain_history_mailbox_on_main_thread);
+                });
         if let Err(err) = attach_result {
             self.show_toast(
                 &format!("History subscription error: {err}"),
@@ -199,9 +163,9 @@ impl ShellController {
                         (changed, follow_up)
                     };
                     if let Some(req) = follow_up
-                        && let Some(host) = self.lifecycle.active_host()
+                        && self.shell_coordinator.is_host_running()
                     {
-                        self.spawn_tail_fetch(host, req);
+                        self.spawn_tail_fetch(req);
                     }
                     if changed {
                         self.render_history();
@@ -637,9 +601,9 @@ impl ShellController {
             (changed, tail_fetch)
         };
         if let Some(req) = tail_fetch
-            && let Some(host) = self.lifecycle.active_host()
+            && self.shell_coordinator.is_host_running()
         {
-            self.spawn_tail_fetch(host, req);
+            self.spawn_tail_fetch(req);
         }
         if changed {
             self.render_history();
@@ -761,10 +725,7 @@ impl ShellController {
                     handle.update_labels(self.build_tray_labels());
                 }
                 // First-launch onboarding: open Main Window once on brand-new installs.
-                let is_first_launch = self
-                    .lifecycle
-                    .active_host()
-                    .is_some_and(|h| h.is_first_launch());
+                let is_first_launch = self.shell_coordinator.is_first_launch();
                 if is_first_launch
                     && !self.first_launch_completed.replace(true)
                     && let Some(mw) = self.main_window.borrow().as_ref().cloned()
@@ -843,7 +804,7 @@ impl ShellController {
 
     pub(super) fn dispatch_or_queue_cli_trigger(self: &Rc<Self>, trigger: GlobalHotkeyTrigger) {
         if action_requires_host_ready(trigger.action)
-            && (self.lifecycle.active_host().is_none()
+            && (!self.shell_coordinator.is_host_running()
                 || !self.stores.settings.borrow().has_initial_settings()
                 || !self.stores.shortcuts.borrow().has_initial_shortcuts())
         {
@@ -854,7 +815,7 @@ impl ShellController {
     }
 
     fn flush_pending_cli_trigger_if_ready(self: &Rc<Self>) {
-        if self.lifecycle.active_host().is_none()
+        if !self.shell_coordinator.is_host_running()
             || !self.stores.settings.borrow().has_initial_settings()
             || !self.stores.shortcuts.borrow().has_initial_shortcuts()
         {

@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crosspaste_app::clean::CLEAN_TIME_OPTIONS;
 use crosspaste_app::paste::export_import::{
-    PasteExportOutcome, PasteExportRequest, PasteImportOutcome, export_pastes, import_pastes,
+    PasteExportOutcome, PasteExportRequest, PasteImportOutcome,
 };
+use crosspaste_app::paste::paste_service::{PasteService, StorageStatistics};
 use crosspaste_core::file_utils::format_bytes;
 use crosspaste_core::paste::PasteType;
-use crosspaste_storage::paste::{PasteResourceInfo, SqlPasteDao};
 
 use crate::error::UiError;
 use crate::i18n::LocalizationService;
@@ -76,8 +76,8 @@ pub struct StorageStatisticsViewModel {
     pub file_size_formatted: String,
 }
 
-impl From<PasteResourceInfo> for StorageStatisticsViewModel {
-    fn from(info: PasteResourceInfo) -> Self {
+impl From<StorageStatistics> for StorageStatisticsViewModel {
+    fn from(info: StorageStatistics) -> Self {
         Self {
             paste_count: info.paste_count,
             paste_size_bytes: info.paste_size,
@@ -173,7 +173,7 @@ impl StorageTransferCoordinator {
 
     pub fn run_export(
         &self,
-        paste_dao: &SqlPasteDao,
+        paste_service: &PasteService,
         request: ExportRequest,
         listener: Option<Arc<dyn TransferProgressListener>>,
     ) -> Result<ExportResult, UiError> {
@@ -203,7 +203,7 @@ impl StorageTransferCoordinator {
             export_dir: PathBuf::from(request.export_dir),
         };
 
-        let outcome = export_pastes(paste_dao, &core_request, |progress| {
+        let outcome = paste_service.export_pastes(&core_request, |progress| {
             if let Some(ref cb) = listener {
                 cb.on_progress(progress);
             }
@@ -267,7 +267,7 @@ impl StorageTransferCoordinator {
 
     pub fn run_import(
         &self,
-        paste_dao: &SqlPasteDao,
+        paste_service: &PasteService,
         archive_path: &str,
         listener: Option<Arc<dyn TransferProgressListener>>,
     ) -> Result<ImportResult, UiError> {
@@ -282,15 +282,12 @@ impl StorageTransferCoordinator {
         }
         let _guard = FlagReset(&self.import_running);
 
-        let outcome = import_pastes(
-            paste_dao,
-            PathBuf::from(archive_path).as_path(),
-            |progress| {
+        let outcome =
+            paste_service.import_pastes(PathBuf::from(archive_path).as_path(), |progress| {
                 if let Some(ref cb) = listener {
                     cb.on_progress(progress);
                 }
-            },
-        );
+            });
 
         match outcome {
             PasteImportOutcome::Completed {

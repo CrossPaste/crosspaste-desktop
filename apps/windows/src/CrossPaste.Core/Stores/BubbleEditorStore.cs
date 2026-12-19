@@ -25,6 +25,7 @@ public sealed class BubbleEditorStore : IDisposable
         _dispatcher = dispatcher;
     }
 
+    public bool IsAttached => _activeHost is not null;
     public bool IsOpen { get; private set; }
     public long PasteId { get; private set; }
     public bool IsLoading { get; private set; }
@@ -35,6 +36,32 @@ public sealed class BubbleEditorStore : IDisposable
 
     public event Action? StateChanged;
     public event Action<bool>? EditOutcomeReported;
+
+    public void Attach(ICrossPasteHost host)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _activeHost = host;
+    }
+
+    public void Detach()
+    {
+        _activeHost = null;
+        Close();
+    }
+
+    public void Open(long pasteId)
+    {
+        if (_disposed || _activeHost is not ICrossPasteHost host)
+        {
+            return;
+        }
+
+        Open(pasteId, host);
+    }
 
     public void Open(long pasteId, ICrossPasteHost host)
     {

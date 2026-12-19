@@ -21,17 +21,8 @@ use crate::*;
 
 impl AppHost {
     fn schedule_cut_deletion(&self, paste_id: i64, delay_ms: i64) -> Result<(), UiError> {
-        let (delayed_delete, runtime) = {
-            let guard = self
-                .service_host
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let host = guard.as_ref().ok_or(UiError::HostStopped)?;
-            let app = host.app().ok_or(UiError::HostStopped)?;
-            let runtime = host.runtime_handle().ok_or(UiError::HostStopped)?;
-            (app.delayed_delete().clone(), runtime)
-        };
-        delayed_delete.schedule_cut(paste_id, delay_ms, &runtime)?;
+        let (paste_service, runtime) = self.paste_service_and_runtime()?;
+        paste_service.schedule_cut(paste_id, delay_ms, &runtime)?;
         Ok(())
     }
 
@@ -1825,7 +1816,7 @@ fn startup_installs_crosspaste_source_icon_and_supports_color_rtf_and_ocr_record
 
     // 3. Seed a Color paste and an RTF paste, then verify `update_paste_color` and `prepare_rtf_temp_file`.
     let (color_id, rtf_id) = {
-        let (paste_dao, _) = host.daos().unwrap();
+        let (paste_dao, _) = host.paste_and_task_daos().unwrap();
         let old_argb = 0xFF33_6699_u32 as i32;
         let color_item =
             PasteItem::Color(create::color(vec!["Unicode String".into()], old_argb, None));
@@ -1884,7 +1875,7 @@ fn startup_installs_crosspaste_source_icon_and_supports_color_rtf_and_ocr_record
     // Editing the stored RTF content must refresh the exported temp file on the next open.
     let updated_rtf_body = r"{\rtf1\ansi Updated RTF Content}";
     {
-        let (paste_dao, _) = host.daos().unwrap();
+        let (paste_dao, _) = host.paste_and_task_daos().unwrap();
         let snapshot = paste_dao
             .get_no_delete_paste_snapshot(rtf_id)
             .unwrap()
@@ -1915,7 +1906,7 @@ fn startup_installs_crosspaste_source_icon_and_supports_color_rtf_and_ocr_record
 
     // Physically deleting the paste removes its exported `<temp>/<id>.rtf` copy.
     {
-        let (paste_dao, _) = host.daos().unwrap();
+        let (paste_dao, _) = host.paste_and_task_daos().unwrap();
         paste_dao.mark_delete_paste_data(rtf_id).unwrap();
         paste_dao.delete_paste_data(rtf_id).unwrap();
     }

@@ -256,3 +256,35 @@ pub use virtual_strip::{
     compute_virtual_strip_content_width, compute_virtual_strip_window,
     should_trigger_virtual_pagination,
 };
+
+#[cfg(test)]
+pub(crate) fn build_test_paste_service(
+    app_instance_id: &str,
+    db: std::sync::Arc<crosspaste_storage::Database>,
+    paste_dao: std::sync::Arc<crosspaste_storage::paste::SqlPasteDao>,
+    paths: std::sync::Arc<crosspaste_storage::path::UserDataPathProvider>,
+) -> std::sync::Arc<crosspaste_app::paste::paste_service::PasteService> {
+    let tag_dao = std::sync::Arc::new(crosspaste_storage::paste::SqlPasteTagDao::new(db.clone()));
+    let task_dao = std::sync::Arc::new(crosspaste_storage::task::SqlTaskDao::new(db));
+    let release = std::sync::Arc::new(
+        crosspaste_app::paste::paste_release_service::PasteReleaseService::new(
+            paste_dao.clone(),
+            paths.clone(),
+            crosspaste_app::paste::plugin::process_plugin::process_plugins(1 << 20, paths.clone()),
+        ),
+    );
+    let delayed_delete = std::sync::Arc::new(crosspaste_app::clean::DelayedDeleteCoordinator::new(
+        paste_dao.clone(),
+        task_dao,
+    ));
+    std::sync::Arc::new(crosspaste_app::paste::paste_service::PasteService::new(
+        app_instance_id,
+        paste_dao,
+        tag_dao,
+        paths,
+        release,
+        None,
+        delayed_delete,
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+    ))
+}

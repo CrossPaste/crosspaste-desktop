@@ -18,7 +18,7 @@ impl ShellController {
     pub(super) fn new(
         app: &gtk4::Application,
         capabilities: SessionCapabilities,
-        lifecycle: Arc<AppLifecycleController<AppHost>>,
+        shell_coordinator: Arc<AppShellCoordinator>,
         hold_guard: Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
         start_minimized: bool,
     ) -> Rc<Self> {
@@ -127,12 +127,10 @@ impl ShellController {
                         let locale = shell.stores.locale.borrow().locale_code().to_owned();
                         shell.open_external_target(&CrossPasteWebUrl::tutorial_url(&locale));
                         shell.top_bar.set_tutorial_visible(false);
-                        if let Some(host) = shell.lifecycle.active_host() {
-                            let _ = host.update_settings(SettingsPatch {
-                                show_tutorial: Some(false),
-                                ..Default::default()
-                            });
-                        }
+                        let _ = shell.shell_coordinator.update_settings(SettingsPatch {
+                            show_tutorial: Some(false),
+                            ..Default::default()
+                        });
                     }
                 })
             },
@@ -369,8 +367,8 @@ impl ShellController {
         let paste_controller = match hotkey_service.as_ref() {
             Some(svc) => Arc::new(PasteActionController::with_suppression(svc.suppression())),
             None if capabilities.display_server == DisplayServer::Wayland => {
-                let token_store = Arc::new(LifecycleRestoreTokenStore(lifecycle.clone()));
-                let portal = RemoteDesktopPortalKeyboard::new(token_store).map(Arc::new);
+                let portal =
+                    RemoteDesktopPortalKeyboard::new(shell_coordinator.clone()).map(Arc::new);
                 Arc::new(PasteActionController::with_portal_and_suppression(
                     portal,
                     wayland_suppression.clone(),
@@ -395,7 +393,7 @@ impl ShellController {
             detail_dialog: RefCell::new(None),
             bubble_editor: RefCell::new(None),
             capabilities,
-            lifecycle,
+            shell_coordinator,
             hold_guard,
             tray_handle: RefCell::new(tray_handle),
             hotkey_service: RefCell::new(hotkey_service),
@@ -456,7 +454,6 @@ impl ShellController {
     }
 
     fn init_paste_panel(self: &Rc<Self>) {
-        let shell_host = Rc::downgrade(self);
         let shell_route = Rc::downgrade(self);
         let shell_hide = Rc::downgrade(self);
         let shell_quit = Rc::downgrade(self);
@@ -466,9 +463,7 @@ impl ShellController {
         let shell_tr_arg = Rc::downgrade(self);
 
         let callbacks = PastePanelCallbacks {
-            active_host: Rc::new(move || {
-                shell_host.upgrade().and_then(|s| s.lifecycle.active_host())
-            }),
+            shell: self.shell_coordinator.clone(),
             on_open_main_route: Rc::new(move |route| {
                 if let Some(shell) = shell_route.upgrade() {
                     shell.open_main_window(route, MainWindowTrigger::User, None);
@@ -476,15 +471,16 @@ impl ShellController {
             }),
             on_hide_button_setting: Rc::new(move || {
                 if let Some(shell) = shell_hide.upgrade()
-                    && let Some(host) = shell.lifecycle.active_host()
+                    && shell.shell_coordinator.is_host_running()
                 {
+                    let coordinator = shell.shell_coordinator.clone();
                     let events = shell.events.clone();
                     std::thread::spawn(move || {
                         let patch = SettingsPatch {
                             show_paste_panel_button: Some(false),
                             ..Default::default()
                         };
-                        if let Err(err) = host.update_settings(patch) {
+                        if let Err(err) = coordinator.update_settings(patch) {
                             events.post(UiEvent::SimpleError(format!(
                                 "Failed to hide floating button: {err}"
                             )));
@@ -608,7 +604,7 @@ impl ShellController {
         let mw = MainWindowController::new(
             &self.app,
             self.capabilities.display_server,
-            self.lifecycle.clone(),
+            self.shell_coordinator.clone(),
             self.stores.clone(),
             self.palette.get(),
             callbacks,

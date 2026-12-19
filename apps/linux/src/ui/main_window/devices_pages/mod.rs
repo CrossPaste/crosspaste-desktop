@@ -287,21 +287,14 @@ pub fn build_blocked_device_row_card(
         &format_platform_os(&dev.platform_display_name, &dev.platform_version),
     ));
 
-    let host = ctrl.lifecycle.active_host();
+    let c = ctrl.clone();
     let id = dev.app_instance_id.clone();
     let unblock_btn = circle_icon_action_button(
         CrossPasteIcon::Remove,
         "cp-circle-error",
         &ctrl.translate("remove_blacklist"),
         false,
-        Box::new(move || {
-            if let Some(h) = host.clone() {
-                let id_c = id.clone();
-                std::thread::spawn(move || {
-                    let _ = h.unblock_device(&id_c);
-                });
-            }
-        }),
+        Box::new(move || c.spawn_unblock_device(id.clone())),
     );
 
     device_card_container(primary.upcast(), Some(unblock_btn.upcast()), false, None).upcast()

@@ -307,7 +307,9 @@ internal sealed class PastePanelWindowController : IDisposable
             initialFontUri: _fontUri,
             onRowClick: OnPanelRowClicked,
             onWindowHideRequested: HidePanel,
-            getActiveHost: _getActiveHost);
+            onReclaimMemory: () => MemoryPressureReleaser.TryReclaimOnHide(
+                _getActiveHost(),
+                MemoryReclaimScope.SecondaryWindow));
     }
 
     private void ShowButtonWindow()

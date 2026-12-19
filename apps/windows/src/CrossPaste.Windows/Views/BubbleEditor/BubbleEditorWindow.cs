@@ -197,7 +197,6 @@ internal sealed partial class BubbleEditorWindow : Window
 
     public void ShowForPaste(
         long pasteId,
-        ICrossPasteHost host,
         PixelRect searchWindowPixelRect,
         double dpiScale,
         double? itemCenterXDip,
@@ -220,7 +219,7 @@ internal sealed partial class BubbleEditorWindow : Window
 
         BeginFocusLossGracePeriod();
         _isVisible = true;
-        _store.Open(pasteId, host);
+        _store.Open(pasteId);
     }
 
     public void UpdateAnchor(

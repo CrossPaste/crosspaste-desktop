@@ -57,7 +57,7 @@ public sealed partial class MainWindow
         {
             _historyStore.IsTypeMenuOpen = false;
         }
-        if (restoreSearchFocus && _isPanelVisible && !_isQuitting)
+        if (restoreSearchFocus && _isPanelVisible && !IsQuitting)
         {
             FocusSearchInput();
         }
@@ -67,7 +67,7 @@ public sealed partial class MainWindow
     {
         CloseTypeFilterPopup(updateStore: false, restoreSearchFocus: false);
         _historyStore.SetSelectedKind(choice);
-        if (_isPanelVisible && !_isQuitting)
+        if (_isPanelVisible && !IsQuitting)
         {
             FocusSearchInput();
         }
@@ -458,7 +458,7 @@ public sealed partial class MainWindow
                 isWin,
                 _shortcutsStore.KeyCatalog))
         {
-            HandleGlobalShortcutAction(ShortcutAction.HideWindow, 0);
+            _shell.HandleGlobalShortcutAction(ShortcutAction.HideWindow, 0);
             e.Handled = true;
             return;
         }

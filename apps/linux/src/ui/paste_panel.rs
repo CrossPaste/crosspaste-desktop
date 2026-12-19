@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crosspaste_ui_core::{
-    AppHost, FullscreenState, NotificationMessageType, PasteCardViewModel, PasteKind,
-    PastePanelButtonSize, PasteWriteMode, ThemePalette, UiError,
+    FullscreenState, NotificationMessageType, PasteCardViewModel, PasteKind, PastePanelButtonSize,
+    PasteWriteMode, ThemePalette, UiError,
 };
 use gtk4::cairo;
 use gtk4::gdk;
@@ -34,6 +34,7 @@ const MAX_PASTE_PANEL_ICON_CACHE: usize = 64;
 const PASTE_PANEL_ICON_DECODE_PX: i32 = 48;
 
 use crate::color::ArgbColor;
+use crate::controllers::app_shell::AppShellCoordinator;
 use crate::controllers::paste_action::{
     PasteActionController, PasteDispatchResult, PasteExecutionPlan,
 };
@@ -43,9 +44,7 @@ use crate::layout_metrics::{MonitorGeometry, WindowBounds};
 use crate::platform::sound::SoundEffect;
 use crate::platform::wayland_layer_shell;
 use crate::platform::x11_window;
-use crate::stores::history_store::{
-    LoadMoreAction, TailFetchRequest, TailFetchResult, execute_tail_fetch,
-};
+use crate::stores::history_store::{LoadMoreAction, TailFetchRequest, TailFetchResult};
 use crate::stores::paste_panel_store::{
     BRAND_GRADIENT_BOTTOM_RGB, BRAND_GRADIENT_MID_RGB, BRAND_GRADIENT_TOP_RGB, BUTTON_DRAG_SLOP_PX,
     BUTTON_GLYPH_FRACTION, BUTTON_IDLE_ALPHA, BUTTON_WINDOW_TITLE, FULLSCREEN_POLL_INTERVAL_MS,
@@ -105,7 +104,7 @@ pub type PasteShortcutProviderFn = Rc<dyn Fn() -> (Vec<u8>, String)>;
 /// Callbacks connecting the Floating Paste Panel subsystem back to [`ShellController`].
 #[derive(Clone)]
 pub struct PastePanelCallbacks {
-    pub active_host: Rc<dyn Fn() -> Option<Arc<AppHost>>>,
+    pub shell: Arc<AppShellCoordinator>,
     pub on_open_main_route: Rc<dyn Fn(MainWindowRoute)>,
     pub on_hide_button_setting: Rc<dyn Fn()>,
     pub on_quit: Rc<dyn Fn()>,
@@ -833,15 +832,18 @@ impl PastePanelController {
                         if ctrl.fullscreen_check_in_flight.swap(true, Ordering::AcqRel) {
                             return glib::ControlFlow::Continue;
                         }
-                        let Some(host) = (ctrl.callbacks.active_host)() else {
+                        if !ctrl.callbacks.shell.is_host_running() {
                             ctrl.fullscreen_check_in_flight
                                 .store(false, Ordering::Release);
                             return glib::ControlFlow::Continue;
-                        };
+                        }
+                        let shell = ctrl.callbacks.shell.clone();
                         let queue = ctrl.queue.clone();
                         let in_flight = ctrl.fullscreen_check_in_flight.clone();
                         std::thread::spawn(move || {
-                            let result = host.platform_fullscreen_state();
+                            let result = shell
+                                .platform_fullscreen_state()
+                                .unwrap_or(FullscreenState::Unsupported);
                             in_flight.store(false, Ordering::Release);
                             queue.push(PanelAsyncEvent::FullscreenChecked(result));
                             glib::MainContext::default()
@@ -1274,7 +1276,7 @@ impl PastePanelController {
             order.clear();
             order.shrink_to_fit();
         }
-        crate::ui::memory::reclaim_idle_memory((self.callbacks.active_host)().as_deref());
+        self.callbacks.shell.reclaim_idle_memory();
     }
 
     fn reposition_panel(&self) {
@@ -1321,13 +1323,16 @@ impl PastePanelController {
 
     fn attach_history(&self) {
         self.detach_history();
-        let Some(host) = (self.callbacks.active_host)() else {
+        if !self.callbacks.shell.is_host_running() {
             return;
-        };
+        }
         self.store.borrow_mut().reset_for_window_open();
-        let _ = self.store.borrow_mut().attach(host.as_ref(), || {
-            glib::idle_add_once(drain_paste_panel_history_on_main_thread);
-        });
+        let _ = self
+            .callbacks
+            .shell
+            .attach_paste_panel_store(&mut self.store.borrow_mut(), || {
+                glib::idle_add_once(drain_paste_panel_history_on_main_thread);
+            });
     }
 
     fn detach_history(&self) {
@@ -1342,9 +1347,9 @@ impl PastePanelController {
             (changed, tail_fetch)
         };
         if let Some(req) = tail_fetch
-            && let Some(host) = (self.callbacks.active_host)()
+            && self.callbacks.shell.is_host_running()
         {
-            self.spawn_tail_fetch(host, req);
+            self.spawn_tail_fetch(req);
         }
         if changed && self.store.borrow().panel_open() {
             self.render_panel_rows();
@@ -1352,25 +1357,26 @@ impl PastePanelController {
     }
 
     fn maybe_load_more(&self) {
-        let Some(host) = (self.callbacks.active_host)() else {
+        if !self.callbacks.shell.is_host_running() {
             return;
-        };
+        }
         match self.store.borrow_mut().request_load_more() {
             LoadMoreAction::None
             | LoadMoreAction::SubscriptionExpanded
             | LoadMoreAction::QueuedForNextTailFetch => {}
             LoadMoreAction::FetchTail(req) => {
-                self.spawn_tail_fetch(host, req);
+                self.spawn_tail_fetch(req);
             }
         }
     }
 
-    fn spawn_tail_fetch(&self, host: Arc<AppHost>, req: TailFetchRequest) {
+    fn spawn_tail_fetch(&self, req: TailFetchRequest) {
+        let shell = self.callbacks.shell.clone();
         let queue = self.queue.clone();
         std::thread::Builder::new()
             .name("crosspaste-panel-tail".into())
             .spawn(move || {
-                let result = execute_tail_fetch(host.as_ref(), &req);
+                let result = shell.execute_tail_fetch(&req);
                 queue.push(PanelAsyncEvent::TailFetched {
                     request_id: req.request_id,
                     generation: req.generation,
@@ -1396,9 +1402,9 @@ impl PastePanelController {
                         (changed, follow_up)
                     };
                     if let Some(req) = follow_up
-                        && let Some(host) = (self.callbacks.active_host)()
+                        && self.callbacks.shell.is_host_running()
                     {
-                        self.spawn_tail_fetch(host, req);
+                        self.spawn_tail_fetch(req);
                     }
                     if changed && self.store.borrow().panel_open() {
                         self.render_panel_rows();
@@ -1619,9 +1625,9 @@ impl PastePanelController {
         self.highlighted_id.set(Some(paste_id));
         self.sync_row_highlight();
 
-        let Some(host) = (self.callbacks.active_host)() else {
+        if !self.callbacks.shell.is_host_running() {
             return;
-        };
+        }
         let (paste_keycodes, paste_shortcut_label) = (self.callbacks.get_paste_shortcut)();
         let plan = PasteExecutionPlan {
             is_search_window: false,
@@ -1633,7 +1639,7 @@ impl PastePanelController {
         };
         let queue = self.queue.clone();
         let started = self.paste_controller.perform_paste_with_plan(
-            host,
+            self.callbacks.shell.clone(),
             vec![paste_id],
             PasteWriteMode::Default,
             plan,

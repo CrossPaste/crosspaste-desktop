@@ -18,9 +18,7 @@ impl AppHost {
             .storage_lifecycle_lock
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (paste_dao, _) = self.daos()?;
-        let filter = if tagged_only { Some(true) } else { None };
-        let info = paste_dao.get_paste_resource_info(filter)?;
+        let info = self.paste_service()?.storage_statistics(tagged_only)?;
         Ok(StorageStatisticsViewModel::from(info))
     }
 
@@ -128,9 +126,9 @@ impl AppHost {
             .storage_lifecycle_lock
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (paste_dao, _) = self.daos()?;
+        let paste_service = self.paste_service()?;
         self.storage_transfer
-            .run_export(&paste_dao, request, listener)
+            .run_export(&paste_service, request, listener)
     }
 
     /// Imports clipboard history from a Kotlin-compatible `.data` archive into managed storage.
@@ -143,20 +141,8 @@ impl AppHost {
             .storage_lifecycle_lock
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (paste_dao, drain_notifier) = {
-            let guard = self
-                .service_host
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let host = guard.as_ref().ok_or(UiError::HostStopped)?;
-            let app = host.app().ok_or(UiError::HostStopped)?;
-            (app.paste_dao().clone(), app.clean_delete_drain_notifier())
-        };
-        let result = self
-            .storage_transfer
-            .run_import(&paste_dao, &archive_path, listener);
-        // Reclaim any rows that failed mid-import and were marked deleted.
-        drain_notifier.notify_one();
-        result
+        let paste_service = self.paste_service()?;
+        self.storage_transfer
+            .run_import(&paste_service, &archive_path, listener)
     }
 }

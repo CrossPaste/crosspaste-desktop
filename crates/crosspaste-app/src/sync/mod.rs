@@ -19,5 +19,7 @@ pub mod sync_manager;
 pub mod sync_polling_manager;
 pub mod sync_resolver;
 
+pub use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
+
 #[cfg(test)]
 pub(crate) mod test_support;

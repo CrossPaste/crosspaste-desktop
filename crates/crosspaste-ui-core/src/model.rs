@@ -1,13 +1,9 @@
 use crosspaste_app::SyncStartupState;
+use crosspaste_app::paste::paste_service::{PasteAssetResolver, PastePageCursor, PastePageQuery};
 use crosspaste_core::paste::{
     PasteCoordinate, PasteData, PasteItem, PasteTag, PasteType, paste_state, properties, reader,
     search_content,
 };
-use crosspaste_storage::paste::files::{
-    external_folder_name, get_file_paths, url_rendering_file_path,
-};
-use crosspaste_storage::paste::{PasteCursor, PasteSearch, SourceIcon};
-use crosspaste_storage::path::UserDataPathProvider;
 
 use crate::image_size::read_image_size;
 
@@ -128,7 +124,7 @@ pub struct PasteCardViewModel {
 }
 
 impl PasteCardViewModel {
-    pub fn from_paste_data(paste: &PasteData, paths: &UserDataPathProvider) -> Self {
+    pub fn from_paste_data(paste: &PasteData, assets: &PasteAssetResolver) -> Self {
         let kind = PasteKind::from_paste_type(paste.paste_type());
         let appear = paste.paste_appear_item.as_ref();
 
@@ -151,16 +147,16 @@ impl PasteCardViewModel {
             .filter(|name| !name.trim().is_empty());
 
         let source_icon_path = paste.source.as_deref().and_then(|source| {
-            SourceIcon::find_cached_path(paths, &paste.app_instance_id, source)
+            assets
+                .find_source_icon_path(&paste.app_instance_id, source)
                 .map(|path| path.to_string_lossy().into_owned())
         });
 
         let first_existing_file = match appear {
-            Some(item @ (PasteItem::Images(_) | PasteItem::Files(_))) => {
-                get_file_paths(item, paths)
-                    .into_iter()
-                    .find(|path| path.exists())
-            }
+            Some(item @ (PasteItem::Images(_) | PasteItem::Files(_))) => assets
+                .resolve_file_paths(item)
+                .into_iter()
+                .find(|path| path.exists()),
             _ => None,
         };
 
@@ -186,13 +182,14 @@ impl PasteCardViewModel {
                     app_instance_id: paste.app_instance_id.clone(),
                     create_time: paste.create_time,
                 };
-                url_rendering_file_path(item, &coordinate, paths)
+                assets
+                    .url_rendering_file_path(item, &coordinate)
                     .map(|path| path.to_string_lossy().into_owned())
             }
             _ => None,
         };
 
-        let ext_folder_name = appear.and_then(|item| external_folder_name(item, paths));
+        let ext_folder_name = appear.and_then(|item| assets.external_folder_name(item));
 
         let is_ref_files = matches!(
             appear,
@@ -358,7 +355,7 @@ impl PasteDetailViewModel {
     pub fn from_paste_data(
         paste: &PasteData,
         tag_ids: Vec<i64>,
-        paths: &UserDataPathProvider,
+        assets: &PasteAssetResolver,
     ) -> Self {
         let kind = PasteKind::from_paste_type(paste.paste_type());
         let appear = paste.paste_appear_item.as_ref();
@@ -368,7 +365,8 @@ impl PasteDetailViewModel {
             .filter(|name| !name.trim().is_empty());
 
         let source_icon_path = paste.source.as_deref().and_then(|source| {
-            SourceIcon::find_cached_path(paths, &paste.app_instance_id, source)
+            assets
+                .find_source_icon_path(&paste.app_instance_id, source)
                 .map(|path| path.to_string_lossy().into_owned())
         });
 
@@ -431,7 +429,7 @@ impl PasteDetailViewModel {
             }
             PasteItem::Images(_) => {
                 if image_path.is_none() {
-                    let resolved = get_file_paths(item, paths);
+                    let resolved = assets.resolve_file_paths(item);
                     if let Some(first) = resolved.iter().find(|p| p.is_file()) {
                         if let Some((w, h)) = read_image_size(first) {
                             image_width = Some(w);
@@ -449,7 +447,8 @@ impl PasteDetailViewModel {
             }
             PasteItem::Files(_) => {
                 if file_paths.is_empty() {
-                    file_paths = get_file_paths(item, paths)
+                    file_paths = assets
+                        .resolve_file_paths(item)
                         .into_iter()
                         .map(|p| p.to_string_lossy().into_owned())
                         .collect();
@@ -496,8 +495,8 @@ pub struct HistoryCursor {
     pub id: i64,
 }
 
-impl From<PasteCursor> for HistoryCursor {
-    fn from(cursor: PasteCursor) -> Self {
+impl From<PastePageCursor> for HistoryCursor {
+    fn from(cursor: PastePageCursor) -> Self {
         Self {
             created_at_ms: cursor.created_at_ms,
             id: cursor.id,
@@ -505,7 +504,7 @@ impl From<PasteCursor> for HistoryCursor {
     }
 }
 
-impl From<HistoryCursor> for PasteCursor {
+impl From<HistoryCursor> for PastePageCursor {
     fn from(cursor: HistoryCursor) -> Self {
         Self {
             created_at_ms: cursor.created_at_ms,
@@ -566,26 +565,26 @@ impl HistoryQuery {
             && self.tag_id.is_none()
     }
 
-    pub fn to_paste_search(&self) -> PasteSearch {
+    pub fn to_paste_page_query(&self) -> PastePageQuery {
         let search_terms = if self.search_text.trim().is_empty() {
             Vec::new()
         } else {
             search_content::create_search_terms(&self.search_text)
         };
-        let paste_type_list: Vec<i32> = self
+        let paste_type_codes: Vec<i32> = self
             .kind_filter
             .iter()
             .filter_map(|kind| kind.to_paste_type_code())
             .collect();
         let include_unknown_paste_type = self.kind_filter.contains(&PasteKind::Unknown);
-        PasteSearch {
+        PastePageQuery {
             search_terms,
             local: self.local_only,
-            paste_type_list,
+            paste_type_codes,
             include_unknown_paste_type,
-            sort: true,
-            tag: self.tag_id,
+            tag_id: self.tag_id,
             limit: self.effective_limit(),
+            after: self.after.map(PastePageCursor::from),
         }
     }
 }
@@ -676,7 +675,7 @@ mod tests {
         use indexmap::IndexMap;
 
         let dir = tempfile::tempdir().unwrap();
-        let paths = UserDataPathProvider::new(dir.path().to_path_buf());
+        let paths = PasteAssetResolver::from_root(dir.path().to_path_buf());
 
         let mut nested = IndexMap::new();
         for i in 0..12 {
@@ -735,7 +734,7 @@ mod tests {
         use crosspaste_core::paste::{PasteCollection, create};
 
         let dir = tempfile::tempdir().unwrap();
-        let paths = UserDataPathProvider::new(dir.path().to_path_buf());
+        let paths = PasteAssetResolver::from_root(dir.path().to_path_buf());
 
         let mut large_html = String::from("<html><body style=\"background-color:#1E1E1E;\">");
         for i in 0..250 {
@@ -786,7 +785,7 @@ mod tests {
             search_text: "富文本同步".into(),
             ..HistoryQuery::default()
         };
-        let search = query.to_paste_search();
+        let search = query.to_paste_page_query();
         assert_eq!(
             search.search_terms,
             search_content::create_search_terms("富文本同步")
@@ -802,7 +801,7 @@ mod tests {
         use crosspaste_core::paste::{PasteCollection, create};
 
         let dir = tempfile::tempdir().unwrap();
-        let paths = UserDataPathProvider::new(dir.path().to_path_buf());
+        let paths = PasteAssetResolver::from_root(dir.path().to_path_buf());
         let files_item = create::files(
             vec!["application/x-file-list".into()],
             None,
@@ -847,7 +846,7 @@ mod tests {
         use crosspaste_core::paste::{PasteCollection, create};
 
         let dir = tempfile::tempdir().unwrap();
-        let paths = UserDataPathProvider::new(dir.path().to_path_buf());
+        let paths = PasteAssetResolver::from_root(dir.path().to_path_buf());
         let files_item = create::files(
             vec!["application/x-file-list".into()],
             Some("/tmp/downloads".into()),
@@ -887,7 +886,7 @@ mod tests {
         use serde_json::Value;
 
         let dir = tempfile::tempdir().unwrap();
-        let paths = UserDataPathProvider::new(dir.path().to_path_buf());
+        let paths = PasteAssetResolver::from_root(dir.path().to_path_buf());
 
         let huge_url_title = "标".repeat(MAX_URL_TITLE_CHARS + 5_000);
         let long_user_name = "名".repeat(MAX_URL_TITLE_CHARS + 200);

@@ -163,11 +163,11 @@ pub(crate) fn assert_xvfb_main_window_in_place_updates() {
         .build();
     app.register(gio::Cancellable::NONE)
         .expect("register test gtk4::Application");
-    let lifecycle = Arc::new(AppLifecycleController::<AppHost>::new());
+    let shell = AppShellCoordinator::new();
     let ctrl = MainWindowController::new(
         &app,
         DisplayServer::X11,
-        lifecycle,
+        shell,
         Rc::new(AppStores::new("en")),
         theme_palette(false),
         dummy_callbacks(),
@@ -2424,7 +2424,7 @@ pub(crate) fn assert_xvfb_main_window_in_place_updates() {
     let wayland_ctrl = MainWindowController::new(
         &app,
         DisplayServer::Wayland,
-        Arc::new(AppLifecycleController::<AppHost>::new()),
+        AppShellCoordinator::new(),
         Rc::new(AppStores::new("en")),
         palette,
         dummy_callbacks(),

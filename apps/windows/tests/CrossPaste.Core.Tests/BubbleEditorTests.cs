@@ -686,6 +686,33 @@ public sealed class BubbleEditorTests
     }
 
     [Fact]
+    public async Task AttachAndDetach_AllowViewsToOpenBubbleWithoutPassingHost()
+    {
+        var dispatcher = new ImmediateDispatcher();
+        using var store = new BubbleEditorStore(dispatcher);
+        using var host = new FakeHost();
+
+        Assert.False(store.IsAttached);
+
+        // Opening before Attach is a safe no-op.
+        store.Open(42);
+        Assert.False(store.IsOpen);
+
+        store.Attach(host);
+        Assert.True(store.IsAttached);
+
+        store.Open(42);
+        await WaitUntilAsync(() => store.Session?.PasteId == 42);
+        Assert.True(store.IsOpen);
+        Assert.Equal(42, store.Session!.PasteId);
+
+        store.Detach();
+        Assert.False(store.IsAttached);
+        Assert.False(store.IsOpen);
+        Assert.Null(store.Session);
+    }
+
+    [Fact]
     public void RichTextRtfCodec_AutoForegroundRgb_RendersUncoloredRunsAndPreservesExplicitThemeColor()
     {
         const uint darkInkArgb = 0xFFE6_E1E5u;

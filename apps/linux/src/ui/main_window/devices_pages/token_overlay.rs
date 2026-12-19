@@ -173,20 +173,11 @@ fn build_acceptor_token_card(
     close_btn.set_tooltip_text(Some(&close_tooltip));
     close_btn.set_child(Some(&icon_image(CrossPasteIcon::Close, 16)));
     {
-        let host = ctrl.lifecycle.active_host();
+        let c = ctrl.clone();
         let sid = session.session_id.clone();
         let is_terminal = session.state.is_terminal();
         close_btn.connect_clicked(move |_| {
-            if let Some(h) = host.clone() {
-                let sid_c = sid.clone();
-                std::thread::spawn(move || {
-                    if is_terminal {
-                        let _ = h.pairing_v3_dismiss(&sid_c);
-                    } else {
-                        let _ = h.pairing_v3_reject(&sid_c);
-                    }
-                });
-            }
+            c.spawn_pairing_v3_dismiss_or_reject(sid.clone(), is_terminal);
         });
     }
     header.add_overlay(&close_btn);

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use crosspaste_ui_core::{
     CliSymlinkState, NotificationMessageType, PluginEnableApproval, PluginItemViewModel,
     SavedNotificationViewModel, SettingsPatch, SettingsSnapshot, ShortcutAction,
-    ShortcutKeyViewModel, current_platform_key_catalog, normalize_proxy_type,
+    ShortcutKeyViewModel, normalize_proxy_type,
 };
 use gtk4::gdk;
 use gtk4::glib;

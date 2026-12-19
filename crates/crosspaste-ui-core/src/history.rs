@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use crosspaste_storage::paste::{PasteCursor, SqlPasteDao};
+use crosspaste_app::paste::paste_service::PasteService;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -32,31 +32,24 @@ pub(crate) trait HistoryDataSource: Send + Sync {
     fn subscribe_changes(&self) -> watch::Receiver<u64>;
 }
 
-pub(crate) struct DaoHistoryDataSource {
-    dao: Arc<SqlPasteDao>,
+pub(crate) struct PasteServiceHistoryDataSource {
+    service: Arc<PasteService>,
 }
 
-impl DaoHistoryDataSource {
-    pub(crate) fn new(dao: Arc<SqlPasteDao>) -> Self {
-        Self { dao }
+impl PasteServiceHistoryDataSource {
+    pub(crate) fn new(service: Arc<PasteService>) -> Self {
+        Self { service }
     }
 }
 
-impl HistoryDataSource for DaoHistoryDataSource {
+impl HistoryDataSource for PasteServiceHistoryDataSource {
     fn query_page(&self, query: &HistoryQuery) -> Result<HistoryPageResult, UiError> {
-        let after = query.after.map(PasteCursor::from);
-        let page = if query.is_unfiltered_recent() {
-            self.dao
-                .get_paste_data_page(query.effective_limit(), after)?
-        } else {
-            self.dao
-                .search_paste_data_page(&query.to_paste_search(), after)?
-        };
-        let paths = self.dao.user_data_path_provider();
+        let page = self.service.query_page(&query.to_paste_page_query())?;
+        let assets = self.service.asset_resolver();
         let items = page
             .items
             .iter()
-            .map(|paste| PasteCardViewModel::from_paste_data(paste, paths))
+            .map(|paste| PasteCardViewModel::from_paste_data(paste, assets))
             .collect();
         Ok(HistoryPageResult {
             items,
@@ -65,7 +58,7 @@ impl HistoryDataSource for DaoHistoryDataSource {
     }
 
     fn subscribe_changes(&self) -> watch::Receiver<u64> {
-        self.dao.subscribe_changes()
+        self.service.subscribe_changes()
     }
 }
 
@@ -235,8 +228,11 @@ pub(crate) struct HistoryService {
 }
 
 impl HistoryService {
-    pub(crate) fn new(dao: Arc<SqlPasteDao>, runtime: Handle) -> Self {
-        Self::with_data_source(Arc::new(DaoHistoryDataSource::new(dao)), runtime)
+    pub(crate) fn new(service: Arc<PasteService>, runtime: Handle) -> Self {
+        Self::with_data_source(
+            Arc::new(PasteServiceHistoryDataSource::new(service)),
+            runtime,
+        )
     }
 
     pub(crate) fn with_data_source(
@@ -604,7 +600,12 @@ mod tests {
 
     use super::*;
 
-    fn test_dao() -> (Arc<Database>, Arc<SqlPasteDao>, tempfile::TempDir) {
+    fn test_dao() -> (
+        Arc<Database>,
+        Arc<SqlPasteDao>,
+        Arc<PasteService>,
+        tempfile::TempDir,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(Database::open_in_memory().unwrap());
         let paths = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
@@ -619,9 +620,11 @@ mod tests {
                 tls_cert_spki_sha256: None,
             },
             db.clone(),
-            paths,
+            paths.clone(),
         ));
-        (db, dao, dir)
+        let paste_service =
+            crate::build_test_paste_service("local-app", db.clone(), dao.clone(), paths);
+        (db, dao, paste_service, dir)
     }
 
     fn insert_text(dao: &SqlPasteDao, text: &str, create_time: i64) -> i64 {
@@ -698,7 +701,7 @@ mod tests {
     #[test]
     fn slow_query_out_of_order_result_is_discarded() {
         struct GatedSlowGen1Source {
-            inner: DaoHistoryDataSource,
+            inner: PasteServiceHistoryDataSource,
             gen1_started: (Mutex<bool>, Condvar),
             release_gen1: (Mutex<bool>, Condvar),
             gen1_finished: (Mutex<bool>, Condvar),
@@ -732,12 +735,12 @@ mod tests {
             }
         }
 
-        let (_db, dao, _dir) = test_dao();
+        let (_db, dao, paste_service, _dir) = test_dao();
         insert_text(&dao, "alpha item", 100);
         insert_text(&dao, "beta item", 200);
 
         let source = Arc::new(GatedSlowGen1Source {
-            inner: DaoHistoryDataSource::new(dao),
+            inner: PasteServiceHistoryDataSource::new(paste_service),
             gen1_started: (Mutex::new(false), Condvar::new()),
             release_gen1: (Mutex::new(false), Condvar::new()),
             gen1_finished: (Mutex::new(false), Condvar::new()),
@@ -821,9 +824,9 @@ mod tests {
     /// receives far fewer snapshots than captures, while always converging to the latest state.
     #[test]
     fn high_frequency_captures_coalesce_to_latest_snapshot() {
-        let (_db, dao, _dir) = test_dao();
+        let (_db, dao, paste_service, _dir) = test_dao();
         let runtime = Runtime::new().unwrap();
-        let service = HistoryService::new(dao.clone(), runtime.handle().clone());
+        let service = HistoryService::new(paste_service, runtime.handle().clone());
 
         // Simulate a UI listener taking 25ms per snapshot update.
         let listener = Arc::new(RecordingListener::new(Duration::from_millis(25), None));
@@ -894,9 +897,9 @@ mod tests {
     /// release the `Arc<dyn HistoryListener>`.
     #[test]
     fn unsubscribe_and_drop_release_listener_and_stop_delivery() {
-        let (_db, dao, _dir) = test_dao();
+        let (_db, dao, paste_service, _dir) = test_dao();
         let runtime = Runtime::new().unwrap();
-        let service = HistoryService::new(dao.clone(), runtime.handle().clone());
+        let service = HistoryService::new(paste_service, runtime.handle().clone());
 
         let sentinel = Arc::new(());
         let weak_sentinel = Arc::downgrade(&sentinel);
@@ -950,7 +953,7 @@ mod tests {
     /// multiple items sharing the exact same timestamp.
     #[test]
     fn cursor_pagination_walks_all_pages_stably() {
-        let (_db, dao, _dir) = test_dao();
+        let (_db, dao, paste_service, _dir) = test_dao();
         let id1 = insert_text(&dao, "same-ts-1", 1_000);
         let id2 = insert_text(&dao, "same-ts-2", 1_000);
         let id3 = insert_text(&dao, "same-ts-3", 1_000);
@@ -958,7 +961,7 @@ mod tests {
         let id5 = insert_text(&dao, "oldest-5", 500);
 
         let runtime = Runtime::new().unwrap();
-        let service = HistoryService::new(dao, runtime.handle().clone());
+        let service = HistoryService::new(paste_service, runtime.handle().clone());
 
         let mut collected_ids = Vec::new();
         let mut cursor = None;
@@ -1030,7 +1033,7 @@ mod tests {
     /// the newer query rather than the stale initial query.
     #[test]
     fn set_query_before_producer_first_poll_uses_latest_query() {
-        let (_db, dao, _dir) = test_dao();
+        let (_db, dao, paste_service, _dir) = test_dao();
         insert_text(&dao, "alpha item", 100);
         insert_text(&dao, "beta item", 200);
 
@@ -1055,7 +1058,8 @@ mod tests {
 
         let runtime = Runtime::new().unwrap();
         let listener = Arc::new(RecordingListener::new(Duration::ZERO, None));
-        let data_source: Arc<dyn HistoryDataSource> = Arc::new(DaoHistoryDataSource::new(dao));
+        let data_source: Arc<dyn HistoryDataSource> =
+            Arc::new(PasteServiceHistoryDataSource::new(paste_service));
         let db_changes_rx = data_source.subscribe_changes();
 
         let producer = runtime.spawn(run_producer(
@@ -1090,7 +1094,7 @@ mod tests {
     #[test]
     fn equal_generation_slow_query_does_not_overwrite_newer_result() {
         struct GatedAlphaSource {
-            inner: DaoHistoryDataSource,
+            inner: PasteServiceHistoryDataSource,
             alpha_started: (Mutex<bool>, Condvar),
             release_alpha: (Mutex<bool>, Condvar),
             alpha_finished: (Mutex<bool>, Condvar),
@@ -1124,12 +1128,12 @@ mod tests {
             }
         }
 
-        let (_db, dao, _dir) = test_dao();
+        let (_db, dao, paste_service, _dir) = test_dao();
         insert_text(&dao, "alpha item", 100);
         insert_text(&dao, "beta item", 200);
 
         let source = Arc::new(GatedAlphaSource {
-            inner: DaoHistoryDataSource::new(dao),
+            inner: PasteServiceHistoryDataSource::new(paste_service),
             alpha_started: (Mutex::new(false), Condvar::new()),
             release_alpha: (Mutex::new(false), Condvar::new()),
             alpha_finished: (Mutex::new(false), Condvar::new()),
@@ -1408,9 +1412,9 @@ mod tests {
     /// once the host shuts down.
     #[test]
     fn handle_reports_cancelled_after_host_shutdown() {
-        let (_db, dao, _dir) = test_dao();
+        let (_db, _dao, paste_service, _dir) = test_dao();
         let runtime = Runtime::new().unwrap();
-        let service = HistoryService::new(dao, runtime.handle().clone());
+        let service = HistoryService::new(paste_service, runtime.handle().clone());
         let listener = Arc::new(RecordingListener::new(Duration::ZERO, None));
 
         let handle = service
@@ -1426,7 +1430,7 @@ mod tests {
     /// stored type codes rather than falling back to matching all rows.
     #[test]
     fn unknown_kind_filter_matches_unrecognized_types_stably() {
-        let (db, dao, _dir) = test_dao();
+        let (db, dao, paste_service, _dir) = test_dao();
         let text_id = insert_text(&dao, "known text", 1_000);
         // Insert a row with an unrecognized future pasteType code (99).
         db.connection()
@@ -1440,7 +1444,7 @@ mod tests {
         let unknown_id = db.connection().last_insert_rowid();
 
         let runtime = Runtime::new().unwrap();
-        let service = HistoryService::new(dao, runtime.handle().clone());
+        let service = HistoryService::new(paste_service, runtime.handle().clone());
 
         let unknown_only = service
             .query_page(HistoryQuery {

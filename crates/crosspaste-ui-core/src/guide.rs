@@ -6,13 +6,14 @@
 
 use std::sync::Arc;
 
+use crosspaste_app::paste::content_editor::GUIDE_INDEX_KEY;
+use crosspaste_app::paste::paste_service::PasteService;
 use crosspaste_core::codec;
 use crosspaste_core::paste::search_content::create_search_content;
 use crosspaste_core::paste::{
     ExtraInfo, PasteCollection, PasteData, PasteItem, PasteType, create, paste_state, reader,
 };
 use crosspaste_core::time::now_epoch_millis;
-use crosspaste_storage::paste::SqlPasteDao;
 use serde_json::Value;
 
 use crate::error::UiError;
@@ -27,7 +28,6 @@ pub const DESKTOP_GUIDE_KEY_PREFIX: &str = "desktop_guide_";
 /// Repository URL used by guide card index 5 (Kotlin `GuidePasteDataService.getGuidePasteItem`).
 pub const GUIDE_GITHUB_URL: &str = "https://github.com/CrossPaste/crosspaste-desktop";
 
-const GUIDE_INDEX_KEY: &str = "guideIndex";
 const GUIDE_MAX_INDEX: usize = 5;
 
 /// Seeds and localizes CrossPaste's built-in desktop onboarding cards.
@@ -35,7 +35,7 @@ pub struct DesktopGuidePasteDataService {
     app_instance_id: String,
     first_launch: bool,
     localization: Arc<LocalizationService>,
-    paste_dao: Arc<SqlPasteDao>,
+    paste_service: Arc<PasteService>,
 }
 
 impl DesktopGuidePasteDataService {
@@ -43,13 +43,13 @@ impl DesktopGuidePasteDataService {
         app_instance_id: impl Into<String>,
         first_launch: bool,
         localization: Arc<LocalizationService>,
-        paste_dao: Arc<SqlPasteDao>,
+        paste_service: Arc<PasteService>,
     ) -> Self {
         Self {
             app_instance_id: app_instance_id.into(),
             first_launch,
             localization,
-            paste_dao,
+            paste_service,
         }
     }
 
@@ -65,7 +65,7 @@ impl DesktopGuidePasteDataService {
         if !self.first_launch {
             return;
         }
-        match self.paste_dao.get_size(true) {
+        match self.paste_service.active_paste_size_bytes() {
             Ok(0) => {
                 if let Err(error) = self.save_data() {
                     tracing::error!(%error, "Failed to seed guide paste data");
@@ -83,8 +83,7 @@ impl DesktopGuidePasteDataService {
         let timestamp = now_epoch_millis();
         for index in (0..=GUIDE_MAX_INDEX).rev() {
             let paste_data = self.build_guide_paste_data(index, timestamp);
-            self.paste_dao
-                .create_paste_data(&paste_data, Some(paste_state::LOADED))?;
+            self.paste_service.insert_loaded_paste(&paste_data)?;
         }
         Ok(())
     }
@@ -92,7 +91,7 @@ impl DesktopGuidePasteDataService {
     /// Refreshes unmodified guide cards in the active UI language (matching Kotlin
     /// `GuidePasteDataService.updateData` + `SwitchLanguageTaskExecutor`).
     pub fn update_data(&self) -> Result<usize, UiError> {
-        let paste_data_list = self.paste_dao.search_by_source(CROSSPASTE_GUIDE)?;
+        let paste_data_list = self.paste_service.search_by_source(CROSSPASTE_GUIDE)?;
         let mut updated_count = 0usize;
         for paste_data in &paste_data_list {
             let Some(old_item) = &paste_data.paste_appear_item else {
@@ -117,7 +116,7 @@ impl DesktopGuidePasteDataService {
                 reader::get_search_content(&new_item).as_deref(),
             );
             let added_size = new_item.size() - old_size;
-            if self.paste_dao.update_paste_appear_item_if_unchanged(
+            if self.paste_service.update_appear_item_if_unchanged(
                 paste_data,
                 &new_item,
                 &search_content,
@@ -214,43 +213,16 @@ fn is_builtin_guide_item(item: &PasteItem, index: usize) -> bool {
     })
 }
 
-/// Returns a cloned `ExtraInfo` with `guideIndex` stripped so user-edited guide cards are never
-/// overwritten by subsequent locale refreshes.
-pub(crate) fn strip_guide_index(extra_info: Option<&ExtraInfo>) -> Option<ExtraInfo> {
-    let mut map = extra_info?.clone();
-    map.remove(GUIDE_INDEX_KEY);
-    (!map.is_empty()).then_some(map)
-}
-
-/// Removes `guideIndex` in-place from a `PasteItem`'s `extraInfo` (clearing `extra_info` to `None`
-/// if no other keys remain).
-pub(crate) fn strip_guide_index_from_item(item: &mut PasteItem) {
-    let slot = match item {
-        PasteItem::Color(i) => &mut i.extra_info,
-        PasteItem::Files(i) | PasteItem::Images(i) => &mut i.extra_info,
-        PasteItem::Html(i) => &mut i.extra_info,
-        PasteItem::Rtf(i) => &mut i.extra_info,
-        PasteItem::Text(i) => &mut i.extra_info,
-        PasteItem::Url(i) => &mut i.extra_info,
-    };
-    if let Some(map) = slot.as_mut() {
-        map.remove(GUIDE_INDEX_KEY);
-        if map.is_empty() {
-            *slot = None;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crosspaste_core::app_info::AppInfo;
     use crosspaste_storage::Database;
-    use crosspaste_storage::paste::PasteSearch;
+    use crosspaste_storage::paste::{PasteSearch, SqlPasteDao};
     use crosspaste_storage::path::UserDataPathProvider;
 
     use super::*;
 
-    fn test_dao(dir: &std::path::Path) -> Arc<SqlPasteDao> {
+    fn test_paste_service_and_dao(dir: &std::path::Path) -> (Arc<PasteService>, Arc<SqlPasteDao>) {
         let db = Arc::new(Database::open_in_memory().unwrap());
         let paths = Arc::new(UserDataPathProvider::new(dir.to_path_buf()));
         let app_info = AppInfo {
@@ -262,17 +234,20 @@ mod tests {
             max_transport_version: None,
             tls_cert_spki_sha256: None,
         };
-        Arc::new(SqlPasteDao::new(app_info, db, paths))
+        let dao = Arc::new(SqlPasteDao::new(app_info, db.clone(), paths.clone()));
+        let paste_service =
+            crate::build_test_paste_service("guide-test-instance", db, dao.clone(), paths);
+        (paste_service, dao)
     }
 
     #[test]
     fn init_data_skips_seeding_when_not_first_launch() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let dao = test_dao(dir.path());
+        let (paste_service, dao) = test_paste_service_and_dao(dir.path());
         let i18n = Arc::new(LocalizationService::new(Some("en"), rt.handle().clone()));
         let service =
-            DesktopGuidePasteDataService::new("guide-test-instance", false, i18n, dao.clone());
+            DesktopGuidePasteDataService::new("guide-test-instance", false, i18n, paste_service);
 
         assert!(!service.is_first_launch());
         service.init_data();
@@ -284,7 +259,7 @@ mod tests {
     fn init_data_does_not_seed_over_existing_history_on_first_launch() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let dao = test_dao(dir.path());
+        let (paste_service, dao) = test_paste_service_and_dao(dir.path());
         let existing = PasteData {
             app_instance_id: "guide-test-instance".into(),
             paste_type: PasteType::TEXT.code,
@@ -304,7 +279,7 @@ mod tests {
 
         let i18n = Arc::new(LocalizationService::new(Some("en"), rt.handle().clone()));
         let service =
-            DesktopGuidePasteDataService::new("guide-test-instance", true, i18n, dao.clone());
+            DesktopGuidePasteDataService::new("guide-test-instance", true, i18n, paste_service);
         service.init_data();
 
         assert_eq!(dao.get_size(true).unwrap(), 13);
@@ -319,13 +294,13 @@ mod tests {
     fn init_data_seeds_six_cards_in_order_and_update_data_localizes_unmodified_cards() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let dao = test_dao(dir.path());
+        let (paste_service, dao) = test_paste_service_and_dao(dir.path());
         let i18n = Arc::new(LocalizationService::new(Some("en"), rt.handle().clone()));
         let service = DesktopGuidePasteDataService::new(
             "guide-test-instance",
             true,
             i18n.clone(),
-            dao.clone(),
+            paste_service,
         );
 
         service.init_data();
@@ -406,13 +381,13 @@ mod tests {
     fn update_data_preserves_legacy_edited_guide_cards_that_retained_guide_index() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let dao = test_dao(dir.path());
+        let (paste_service, dao) = test_paste_service_and_dao(dir.path());
         let i18n = Arc::new(LocalizationService::new(Some("en"), rt.handle().clone()));
         let service = DesktopGuidePasteDataService::new(
             "guide-test-instance",
             true,
             i18n.clone(),
-            dao.clone(),
+            paste_service,
         );
 
         service.init_data();

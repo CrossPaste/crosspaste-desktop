@@ -5,7 +5,7 @@ namespace CrossPaste.Windows;
 
 public partial class App : Application
 {
-    private MainWindow? _mainWindow;
+    private AppShellCoordinator? _shellCoordinator;
     private LaunchOptions _launchOptions = new(StartMinimized: false);
 
     public App()
@@ -19,12 +19,12 @@ public partial class App : Application
         var cliArgs = Environment.GetCommandLineArgs().Skip(1);
         _launchOptions = LaunchOptions.Parse(cliArgs);
 
-        _mainWindow = new MainWindow(_launchOptions);
-        _mainWindow.InitializeHost();
+        _shellCoordinator = new AppShellCoordinator(_launchOptions);
+        _shellCoordinator.InitializeHost();
     }
 
     private void OnProcessExit(object? sender, EventArgs e)
     {
-        _mainWindow?.ShutdownHostSynchronously();
+        _shellCoordinator?.ShutdownHostSynchronously();
     }
 }

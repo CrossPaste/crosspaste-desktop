@@ -274,11 +274,7 @@ pub fn build_set_shortcut_modal(
 
     // Window-level Capture key controller so Space/Enter/Tab/arrows are recorded directly instead
     // of activating focused dialog buttons or cycling focus; removed deterministically by cleanup.
-    let catalog = ctrl
-        .lifecycle
-        .active_host()
-        .map(|h| h.shortcut_key_catalog())
-        .unwrap_or_else(current_platform_key_catalog);
+    let catalog = ctrl.shortcut_key_catalog();
     let key_ctrl = gtk4::EventControllerKey::new();
     key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
     {
