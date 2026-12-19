@@ -4,7 +4,7 @@ Guidance for AI agents working in this repository.
 
 ## What this is
 
-A native Rust rewrite of CrossPaste Desktop. The Kotlin original lives at `~/crosspaste-desktop` (GitHub: CrossPaste/crosspaste-desktop) and is the source of truth for behavior. Read `docs/REWRITE.md` first: it has the ground rules and the first release scope, and links to the rest of `docs/rewrite/` (the Kotlin → Rust map, golden fixtures, divergences, steps, and verification log).
+CrossPaste Desktop — a native Rust core with SwiftUI + AppKit (macOS), WinUI 3 (Windows), and GTK4 (Linux) shells. The legacy Kotlin / Compose Desktop 2.x codebase (archived on `archive/kotlin-v2` after cutover, or at `~/crosspaste-desktop` locally) remains the source of truth for legacy wire compatibility and 2.x data migration. Read `docs/REWRITE.md` for architecture and compatibility ground rules, `docs/release.md` for the release/cutover workflow, and `docs/rewrite/` for the port map, golden fixtures, divergences, UI patterns, and verification log.
 
 ## Rules
 

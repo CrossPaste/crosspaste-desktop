@@ -1,10 +1,13 @@
-# [3.0.0] - 2026-12-07
+# [3.0.0] - 2026-12-19
 
-## ⚡ Native desktop architecture
-CrossPaste Desktop has been rebuilt on a native Rust core with SwiftUI + AppKit on macOS, WinUI 3 on Windows, and GTK4 on Linux (Wayland & X11) — delivering dramatically faster startup, lower idle memory, and crisp native keyboard, IME, drag-and-drop, and focus handling while staying 100% compatible with your existing history, settings, and paired devices.
+## ⚡ Native desktop architecture & performance
+Rebuilt CrossPaste Desktop on a shared Rust core with native SwiftUI + AppKit (macOS), WinUI 3 (Windows x64 & ARM64), and GTK4 (Linux Wayland & X11) shells. Virtualized card strips, bounded media caches, and idle memory reclamation bring faster startup, lower memory usage, and crisp native keyboard, IME, and drag-and-drop handling — while staying 100% compatible with existing 2.x history, settings, and paired devices.
 
-## 🔔 Notification center, extensions & storage management
-Saved notices are now collected in the Notification Center from the main window title bar. Storage management adds live usage statistics, expiration and threshold auto-cleanup, safe storage migration, and Kotlin-compatible import/export. Extensions provide manual HTTP/SOCKS proxy settings, native OCR language priority, and `crosspaste` CLI tool integration with shell completions.
+## 🔒 Sync Protocol v4 (TLS 1.3 / mTLS) & connectivity
+Added single-port TLS 1.3 mutual authentication with SPKI pinning and seamless automatic migration for existing paired devices, while remaining backward-compatible with v3 peers. Also reuses the initiator WebSocket as a reverse sync channel, supports adding devices by hostname, auto-confirms 6-digit Pairing v3 PINs, and adds a search window animation toggle.
+
+## 🔔 Notification center, storage & extensions
+Includes the persistent Notification Center, live storage statistics, expiration/threshold auto-cleanup, safe storage migration, Kotlin-compatible import/export, manual HTTP/SOCKS proxy settings, native OCR language priority, Streamable HTTP MCP server, and the native `crosspaste` CLI with shell completions.
 
 # [2.3.2] - 2026-12-04
 

@@ -14,9 +14,10 @@ While `crosspaste-native-desktop` is developed alongside the active Kotlin `Cros
 | `production` *(cutover only)* | `oss://crosspaste-desktop/<ver>/` | `oss://crosspaste-desktop/site-staging/<ver>/` | `oss://crosspaste-desktop/site/` | Only on explicit typed confirmation |
 
 Guardrails built into the workflows and [tools/release/assemble_release.py](../tools/release/assemble_release.py):
-- `stage-release.yml` and `publish-release.yml` never trigger automatically on `push`, `pull_request`, `tags`, or `release`.
+- `stage-release.yml`, `publish-release.yml`, and `github-release.yml` never trigger automatically on `push`, `pull_request`, `tags`, or `release`.
 - Staging to `production` requires all 3 platform run IDs (`macos_run_id`, `windows_run_id`, `linux_run_id`), signed `appcast-macos.xml` + `appcast-windows.xml` + `appcast-windows-portable.xml`, signed Linux APT/DNF repositories, matching enclosure URL prefixes (`https://oss.crosspaste.com/<full_version>/`), and typing `STAGE-PRODUCTION` into `confirm_production`.
 - Publishing `production` requires typing `PUBLISH-PRODUCTION-SITE` into `confirm_production` and verifying `staging-complete`, `meta/metadata.properties`, and `meta/manifest.json` (`channel == "production"`, all 3 platforms present).
+- Publishing a GitHub Release (`github-release.yml`) downloads the already-staged OSS artifacts, verifies every file's SHA-256 and byte size against both `meta/manifest.json` and `checksum.txt`, creates a Draft by default (`draft: true`), forces `--prerelease` + a non-bare tag on `native-preview`, and requires `confirm_production: PUBLISH-GITHUB-RELEASE`, exact tag `<version>.<revision>`, and all 3 platforms on `production`.
 
 ## End-to-End Release Flow
 
@@ -66,7 +67,17 @@ Dispatch `.github/workflows/publish-release.yml`:
   - Rolling back to an earlier native staged version: re-dispatch `publish-release.yml` with the earlier `full_version`.
   - Rolling back `production` to a **pre-cutover Kotlin staged snapshot** (under `site-staging/<kotlin_ver>/`, which predates `meta/manifest.json`): set `channel: production`, `confirm_production: PUBLISH-PRODUCTION-SITE`, and `allow_legacy_rollback: true`.
 
-### 4. Testing `native-preview` Updates on Desktop Clients
+### 4. Publish GitHub Release (Beta Pre-release or Production)
+
+After `stage-release.yml` finishes with `upload_to_oss: true`, dispatch `.github/workflows/github-release.yml` to mirror the exact verified OSS `release/` binaries and `checksum.txt` onto GitHub Releases without rebuilding:
+
+- **Beta / Pre-release (`channel: native-preview`, default)**:
+  - Pass `full_version` (e.g. `3.0.0.1`), `channel: native-preview`, optional `tag` (e.g. `v3.0.0-beta.1`; defaults to `<full_version>-preview`, and refuses bare `<full_version>` so preview builds never squat a production tag), and keep `draft: true` to review before publishing (or set `draft: false` to publish immediately as a Pre-release with `--latest=false`).
+- **Production release (`channel: production`)**:
+  - Pass `full_version` (e.g. `3.0.0.1`), `channel: production`, leave `tag` empty (enforced to equal `<full_version>` so GitHub download URLs match `crosspaste-web`), and type `PUBLISH-GITHUB-RELEASE` into `confirm_production`.
+  - The workflow refuses to reuse an existing tag or existing release (published or draft), verifies `staging-complete`, `meta/manifest.json` (all 3 platforms present), and every downloaded binary against `checksum.txt`, and renders release notes from the `# [<version>]` section of `CHANGELOG.md`.
+
+### 5. Testing `native-preview` Updates on Desktop Clients
 
 Because `download_base_url` only configures the enclosure URLs inside the generated appcast, desktop clients still default to checking the production `site/` feed unless overridden for preview testing:
 
@@ -124,18 +135,37 @@ python3 tools/release/assemble_release.py verify-staging \
   --version 3.0.0 --revision 1 \
   --channel native-preview \
   --require-all-platforms
+
+# Dry-run GitHub Release artifact verification and release-notes rendering locally
+python3 tools/release/assemble_release.py verify-release-downloads \
+  --release-dir /tmp/crosspaste-staged/release \
+  --manifest /tmp/crosspaste-staged/site-staging/meta/manifest.json \
+  --full-version 3.0.0.1 \
+  --channel native-preview
+
+python3 tools/release/assemble_release.py render-release-notes \
+  --changelog CHANGELOG.md \
+  --version 3.0.0 --full-version 3.0.0.1 \
+  --channel native-preview --prerelease \
+  --manifest /tmp/crosspaste-staged/site-staging/meta/manifest.json
 ```
 
-## Secret Compatibility Checklist for `CrossPaste/crosspaste-desktop` Cutover
+## Secret & Repository Cutover Checklist for `CrossPaste/crosspaste-desktop`
 
 When migrating this repository into `CrossPaste/crosspaste-desktop` to replace the legacy Kotlin build:
-- **Reused as-is**: `ALIYUN_ACCESSKEY_ID`, `ALIYUN_ACCESSKEY_SECRET`, `DEVELOPER_ID_APPLICATION`, `APPLE_ASP`, `AUTH_KEY`, `KEY_ID`, `ISSUER_ID`, `RPM_SIGNING_KEY`, `WINDOWS_STORE_ID`.
-- **Renamed from legacy Kotlin Microsoft Store secrets** (`.github/workflows/windows-msstore-publish.yml` expects `MSSTORE_*` names instead of legacy `WINDOWS_*`):
+- **Reused as-is**: `ALIYUN_ACCESSKEY_ID`, `ALIYUN_ACCESSKEY_SECRET`, `DEVELOPER_ID_APPLICATION`, `APPLE_ASP`, `AUTH_KEY`, `KEY_ID`, `ISSUER_ID`, `RPM_SIGNING_KEY`, `WINDOWS_STORE_ID`, `SPONSORS_TOKEN`.
+- **Renamed / added Microsoft Store secrets** (`.github/workflows/windows-msstore-publish.yml` expects `MSSTORE_*` names instead of legacy `WINDOWS_*`):
   - `WINDOWS_TENANT_ID` → `MSSTORE_TENANT_ID`
-  - `WINDOWS_SELLER_ID` → `MSSTORE_SELLER_ID`
   - `WINDOWS_CLIENT_ID` → `MSSTORE_CLIENT_ID`
   - `WINDOWS_CLIENT_SECRET` → `MSSTORE_CLIENT_SECRET`
+  - **New**: `MSSTORE_SELLER_ID` (Partner Center Seller ID; not present in the legacy Kotlin repo secrets)
 - **Additional native release secrets to configure**:
   - `MACOS_SPARKLE_PRIVATE_ED_KEY` (+ optional `MACOS_SPARKLE_PUBLIC_ED_KEY`, and `LEGACY_CONVEYOR_SPARKLE_PRIVATE_ED_KEY` exported from Conveyor's root mnemonic via `conveyor keys export` so existing macOS 2.x installs upgrade cleanly)
   - `WINDOWS_SPARKLE_PRIVATE_ED_KEY` (+ `WINDOWS_SPARKLE_PUBLIC_ED_KEY`, Authenticode signing via either Certum SimplySign Cloud `WINDOWS_CERTUM_EMAIL` + `WINDOWS_CERTUM_TOTP_SECRET` (+ optional `WINDOWS_CERTUM_CARD` / `WINDOWS_CERTUM_ALIAS`) or PFX `WINDOWS_SIGN_PFX_BASE64` + `WINDOWS_SIGN_CERT_PASSWORD`, optional `WINDOWS_TIMESTAMP_URL`)
-  - `APT_SIGNING_KEY` (GPG signing key for Debian/Ubuntu APT repository)
+  - `APT_SIGNING_KEY` (GPG signing key for Debian/Ubuntu APT repository) and `LEGACY_CONVEYOR_APT_SIGNING_KEY` (exported Conveyor `gpg.key` for the flat APT upgrade bridge from Kotlin 2.x)
+- **Repository variables & GitHub settings to configure**:
+  - Repository Variables: `LEGACY_CONVEYOR_SPARKLE_PUBLIC_ED_KEY` and `LEGACY_CONVEYOR_APT_KEY_FINGERPRINT` (fail-fast guards pinning legacy upgrade keys)
+  - GitHub Environment: create `msstore-publish` (restrict deployment branches to `main`) for `.github/workflows/windows-msstore-publish.yml`
+  - Branch protection: update required status checks to match `.github/workflows/ci.yml` (`check`)
+- **Coordinated website update (`CrossPaste/crosspaste-web`)**:
+  - Sync `public/api/desktop.json` and download URL mappings on production cutover (native macOS ships `CrossPaste-<ver>-macos-universal.dmg` / `.zip` instead of legacy per-arch `crosspaste-<ver>-<rev>-mac-{aarch64,amd64}.zip`, and Windows adds Inno Setup `x64`/`arm64` installers + `arm64` Portable ZIP).

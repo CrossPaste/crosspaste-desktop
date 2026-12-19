@@ -70,13 +70,13 @@ Configure secrets on `CrossPaste/crosspaste-native-desktop` in two tiers (verify
 
 ### Deferred Until Formal Cutover (Do NOT Trigger During Drill)
 
-Used only by `.github/workflows/windows-msstore-publish.yml`:
+Used only by `.github/workflows/windows-msstore-publish.yml` (requires GitHub Environment `msstore-publish` restricted to `main`):
 - Reused as-is from `CrossPaste/crosspaste-desktop`: `WINDOWS_STORE_ID`
-- Renamed from legacy Kotlin secret names (must be mapped on cutover):
+- Renamed / added Microsoft Store secrets (must be configured on cutover):
   - `WINDOWS_TENANT_ID` → `MSSTORE_TENANT_ID`
-  - `WINDOWS_SELLER_ID` → `MSSTORE_SELLER_ID`
   - `WINDOWS_CLIENT_ID` → `MSSTORE_CLIENT_ID`
   - `WINDOWS_CLIENT_SECRET` → `MSSTORE_CLIENT_SECRET`
+  - **New**: `MSSTORE_SELLER_ID` (Partner Center Seller ID; not present in the legacy Kotlin repo secrets)
 
 ---
 

@@ -808,6 +808,24 @@ class TestReleaseWorkflowSafetyPolicies(unittest.TestCase):
         self.assertIn("dist-windows/appcast-windows-portable.xml", win_text)
         self.assertIn('^(0|[1-9][0-9]*)$', win_text)
 
+        gh_rel_path = REPO_ROOT / ".github" / "workflows" / "github-release.yml"
+        self.assertTrue(gh_rel_path.is_file(), f"Missing workflow {gh_rel_path}")
+        gh_rel_text = gh_rel_path.read_text(encoding="utf-8")
+        gh_rel_on = gh_rel_text.split("\njobs:", 1)[0]
+        self.assertIn("workflow_dispatch:", gh_rel_on)
+        self.assertNotRegex(gh_rel_on, r"(?m)^\s*(push|pull_request|release):")
+        self.assertIn("default: native-preview", gh_rel_text)
+        self.assertIn("default: true", gh_rel_text)
+        self.assertIn("PUBLISH-GITHUB-RELEASE", gh_rel_text)
+        self.assertIn("concurrency:", gh_rel_text)
+        self.assertIn("plan-github-release", gh_rel_text)
+        self.assertIn("verify-release-downloads", gh_rel_text)
+        self.assertIn("render-release-notes", gh_rel_text)
+        self.assertIn("staging-complete", gh_rel_text)
+        self.assertIn("git ls-remote --tags origin", gh_rel_text)
+        self.assertIn('gh api --paginate "repos/${REPO}/releases"', gh_rel_text)
+        self.assertNotIn("ossutil stat", gh_rel_text)
+
     def test_stage_includes_windows_store_msixbundle_and_checksum(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cp-stage-bundle-") as tmp:
             tmp_dir = Path(tmp)
@@ -858,6 +876,265 @@ class TestReleaseWorkflowSafetyPolicies(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc, 0)
+
+
+class TestGitHubReleaseHelpers(unittest.TestCase):
+    def test_plan_github_release_enforces_channel_tags_and_guards(self) -> None:
+        preview_default = ar.plan_github_release(full_version="3.0.0.1", channel="native-preview")
+        self.assertEqual(preview_default.tag, "3.0.0.1-preview")
+        self.assertEqual(preview_default.title, "3.0.0.1-preview")
+        self.assertTrue(preview_default.prerelease)
+        self.assertTrue(preview_default.draft)
+        self.assertFalse(preview_default.require_all_platforms)
+        self.assertEqual(preview_default.oss.release_prefix, "native-releases/3.0.0.1")
+
+        beta = ar.plan_github_release(
+            full_version="3.0.0.1",
+            channel="native-preview",
+            tag="v3.0.0-beta.1",
+            title="CrossPaste 3.0.0 Beta 1",
+            draft=False,
+        )
+        self.assertEqual(beta.tag, "v3.0.0-beta.1")
+        self.assertEqual(beta.title, "CrossPaste 3.0.0 Beta 1")
+        self.assertTrue(beta.prerelease)
+        self.assertFalse(beta.draft)
+
+        beta_no_v = ar.plan_github_release(
+            full_version="3.0.0.1",
+            channel="native-preview",
+            tag="3.0.0-beta.1",
+        )
+        self.assertEqual(beta_no_v.tag, "3.0.0-beta.1")
+        self.assertTrue(beta_no_v.prerelease)
+
+        # Preview must not squat any bare production version tag (same or different revision/version).
+        for prod_tag in ("3.0.0.1", "3.0.0.2", "3.0.1.0"):
+            with self.assertRaises(ValueError):
+                ar.plan_github_release(
+                    full_version="3.0.0.1",
+                    channel="native-preview",
+                    tag=prod_tag,
+                )
+
+        # Invalid git tags and multiline titles must be rejected.
+        for bad_tag in ("../evil", "v3..0", "v3.0.", "v3.0.lock", "-leading-dash", "has space"):
+            with self.assertRaises(ValueError):
+                ar.plan_github_release(
+                    full_version="3.0.0.1",
+                    channel="native-preview",
+                    tag=bad_tag,
+                )
+        with self.assertRaises(ValueError):
+            ar.plan_github_release(
+                full_version="3.0.0.1",
+                channel="native-preview",
+                title="line1\nline2",
+            )
+
+        # Production requires explicit confirmation and exact full_version tag.
+        with self.assertRaises(ValueError):
+            ar.plan_github_release(full_version="3.0.0.1", channel="production")
+        with self.assertRaises(ValueError):
+            ar.plan_github_release(
+                full_version="3.0.0.1",
+                channel="production",
+                tag="v3.0.0.1",
+                confirm_production="PUBLISH-GITHUB-RELEASE",
+            )
+
+        prod = ar.plan_github_release(
+            full_version="3.0.0.1",
+            channel="production",
+            draft=False,
+            confirm_production="PUBLISH-GITHUB-RELEASE",
+        )
+        self.assertEqual(prod.tag, "3.0.0.1")
+        self.assertFalse(prod.prerelease)
+        self.assertFalse(prod.draft)
+        self.assertTrue(prod.require_all_platforms)
+        self.assertEqual(prod.oss.release_prefix, "3.0.0.1")
+
+    def test_verify_release_downloads_checks_manifest_checksum_and_tampering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            base_url = "https://oss.crosspaste.com/3.0.0.1"
+            mac = _make_macos_bundle(tmp / "mac", version="3.0.0", revision=1, base_url=base_url)
+            win = _make_windows_bundle(tmp / "win", version="3.0.0", revision=1, base_url=base_url)
+            lin = _make_linux_bundle(tmp / "lin", version="3.0.0", revision=1)
+            out = tmp / "staged"
+
+            self.assertEqual(
+                ar.main(
+                    [
+                        "stage",
+                        "--version",
+                        "3.0.0",
+                        "--revision",
+                        "1",
+                        "--channel",
+                        "production",
+                        "--macos-dir",
+                        str(mac),
+                        "--windows-dir",
+                        str(win),
+                        "--linux-dir",
+                        str(lin),
+                        "--require-all-platforms",
+                        "--output-dir",
+                        str(out),
+                    ]
+                ),
+                0,
+            )
+
+            files_out = tmp / "verified-files.txt"
+            manifest_path = out / "site-staging" / "meta" / "manifest.json"
+            release_dir = out / "release"
+            self.assertEqual(
+                ar.main(
+                    [
+                        "verify-release-downloads",
+                        "--release-dir",
+                        str(release_dir),
+                        "--manifest",
+                        str(manifest_path),
+                        "--full-version",
+                        "3.0.0.1",
+                        "--channel",
+                        "production",
+                        "--bucket",
+                        "crosspaste-desktop",
+                        "--require-all-platforms",
+                        "--files-out",
+                        str(files_out),
+                    ]
+                ),
+                0,
+            )
+            listed = files_out.read_text(encoding="utf-8").splitlines()
+            self.assertIn("checksum.txt", listed)
+            self.assertIn("CrossPaste-3.0.0-macos-universal.dmg", listed)
+            self.assertIn("crosspaste-3.0.0-1-windows-amd64.zip", listed)
+
+            # Channel mismatch must fail.
+            self.assertNotEqual(
+                ar.main(
+                    [
+                        "verify-release-downloads",
+                        "--release-dir",
+                        str(release_dir),
+                        "--manifest",
+                        str(manifest_path),
+                        "--full-version",
+                        "3.0.0.1",
+                        "--channel",
+                        "native-preview",
+                    ]
+                ),
+                0,
+            )
+
+            # Extra stray file must fail.
+            extra = release_dir / "unexpected.bin"
+            extra.write_bytes(b"stray")
+            self.assertNotEqual(
+                ar.main(
+                    [
+                        "verify-release-downloads",
+                        "--release-dir",
+                        str(release_dir),
+                        "--manifest",
+                        str(manifest_path),
+                        "--full-version",
+                        "3.0.0.1",
+                        "--channel",
+                        "production",
+                    ]
+                ),
+                0,
+            )
+            extra.unlink()
+
+            # Tampered artifact bytes must fail.
+            dmg = release_dir / "CrossPaste-3.0.0-macos-universal.dmg"
+            dmg.write_bytes(b"tampered-dmg-bytes")
+            self.assertNotEqual(
+                ar.main(
+                    [
+                        "verify-release-downloads",
+                        "--release-dir",
+                        str(release_dir),
+                        "--manifest",
+                        str(manifest_path),
+                        "--full-version",
+                        "3.0.0.1",
+                        "--channel",
+                        "production",
+                    ]
+                ),
+                0,
+            )
+
+    def test_render_github_release_notes_extracts_changelog_and_preview_banner(self) -> None:
+        repo_changelog = REPO_ROOT / "CHANGELOG.md"
+        prod_notes = ar.render_github_release_notes(
+            changelog_path=repo_changelog,
+            version="3.0.0",
+            full_version="3.0.0.1",
+            channel="production",
+            prerelease=False,
+        )
+        self.assertNotIn("Pre-release preview", prod_notes)
+        self.assertIn("# Highlights", prod_notes)
+        self.assertNotIn("# [2.3.2]", prod_notes)
+        self.assertIn("checksum.txt", prod_notes)
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            manifest_path = tmp / "manifest.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "platforms": ["linux", "macos", "windows"],
+                        "release": {
+                            "checksum.txt": {"size": 10, "sha256": "0" * 64},
+                            "a.dmg": {"size": 20, "sha256": "1" * 64},
+                            "b.exe": {"size": 30, "sha256": "2" * 64},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_md = tmp / "notes.md"
+            self.assertEqual(
+                ar.main(
+                    [
+                        "render-release-notes",
+                        "--changelog",
+                        str(repo_changelog),
+                        "--version",
+                        "3.0.0",
+                        "--full-version",
+                        "3.0.0.1",
+                        "--channel",
+                        "native-preview",
+                        "--prerelease",
+                        "--manifest",
+                        str(manifest_path),
+                        "--output",
+                        str(out_md),
+                    ]
+                ),
+                0,
+            )
+            preview_notes = out_md.read_text(encoding="utf-8")
+            self.assertIn("Pre-release preview (`3.0.0.1`)", preview_notes)
+            self.assertIn("`linux, macos, windows` (2 downloadable artifact(s) + `checksum.txt`)", preview_notes)
+
+            # Missing changelog section must fail.
+            with self.assertRaises(ValueError):
+                ar.extract_changelog_section(repo_changelog.read_text(encoding="utf-8"), "9.9.9")
 
 
 if __name__ == "__main__":

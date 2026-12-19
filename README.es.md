@@ -39,7 +39,7 @@
 
    <a href="https://trendshift.io/repositories/15491?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-15491" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/15491" alt="CrossPaste%2Fcrosspaste-desktop | Trendshift" width="250" height="55"/></a>
 
-   [![CI](https://github.com/CrossPaste/crosspaste-native-desktop/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CrossPaste/crosspaste-native-desktop/actions/workflows/ci.yml)
+   [![CI](https://github.com/CrossPaste/crosspaste-desktop/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CrossPaste/crosspaste-desktop/actions/workflows/ci.yml)
    ![Dependabot](https://img.shields.io/badge/Dependabot-enabled-2cbe4e.svg?logo=dependabot&logoColor=white)
    ![Rust](https://img.shields.io/badge/Core-Rust-dea584.svg?logo=rust&logoColor=white)
    ![Native UI](https://img.shields.io/badge/UI-SwiftUI%20%7C%20WinUI%203%20%7C%20GTK4-3a7af2)
@@ -75,8 +75,8 @@ Requiere Rust `1.89+` (a través de [rustup](https://rustup.rs/)).
 1. Clona el repositorio
 
    ```bash
-   git clone https://github.com/CrossPaste/crosspaste-native-desktop.git
-   cd crosspaste-native-desktop
+   git clone https://github.com/CrossPaste/crosspaste-desktop.git
+   cd crosspaste-desktop
    ```
 
 2. Compila, prueba y analiza el núcleo compartido en Rust y la CLI

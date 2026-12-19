@@ -42,6 +42,9 @@ SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$")
 REVISION_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 FULL_VERSION_RE = re.compile(r"^(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)\.(0|[1-9][0-9]*)$")
+PRODUCTION_RELEASE_TAG_RE = re.compile(r"^\d+\.\d+\.\d+\.(?:0|[1-9][0-9]*)$")
+RELEASE_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+CHANGELOG_HEADING_RE = re.compile(r"^#\s+\[([^\]]+)\](?:\s*-\s*(.+))?$")
 
 CHANNELS = ("native-preview", "production")
 
@@ -78,6 +81,18 @@ class OssPaths:
     live_prefix: str
     download_base_url: str
     cdn_refresh_url: str
+
+
+@dataclass(frozen=True)
+class GitHubReleasePlan:
+    oss: OssPaths
+    version: str
+    revision: int
+    tag: str
+    title: str
+    prerelease: bool
+    draft: bool
+    require_all_platforms: bool
 
 
 def validate_version(version: str) -> str:
@@ -915,6 +930,333 @@ def cmd_plan_package_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def validate_release_tag(tag: str, *, channel: str, full_version: str) -> str:
+    clean = tag.strip()
+    if not clean:
+        raise ValueError("GitHub Release tag must not be empty.")
+    if (
+        not RELEASE_TAG_RE.match(clean)
+        or ".." in clean
+        or clean.endswith(".")
+        or clean.endswith(".lock")
+    ):
+        raise ValueError(
+            f"Invalid GitHub Release tag '{tag}' (expected 1..64 safe git tag characters without '..', trailing '.', or '.lock')."
+        )
+    if channel == "production" and clean != full_version:
+        raise ValueError(
+            f"Production GitHub Release tag must match full_version '{full_version}' "
+            f"(got '{clean}') so website and mirror download URLs resolve consistently."
+        )
+    if channel == "native-preview" and (
+        clean == full_version or PRODUCTION_RELEASE_TAG_RE.fullmatch(clean)
+    ):
+        raise ValueError(
+            f"Preview GitHub Release tag '{clean}' must not use a bare production version tag "
+            f"(use e.g. '{full_version}-preview' or 'v{full_version.rsplit('.', 1)[0]}-beta.1')."
+        )
+    return clean
+
+
+def plan_github_release(
+    *,
+    full_version: str,
+    channel: str,
+    tag: str = "",
+    title: str = "",
+    draft: bool = True,
+    confirm_production: str = "",
+    bucket: str = "crosspaste-desktop",
+    public_origin: str = "https://oss.crosspaste.com",
+) -> GitHubReleasePlan:
+    version, revision = parse_full_version(full_version)
+    oss = resolve_oss_paths(
+        channel=channel,
+        full_version=full_version,
+        bucket=bucket,
+        public_origin=public_origin,
+    )
+
+    if channel == "production":
+        if confirm_production != "PUBLISH-GITHUB-RELEASE":
+            raise ValueError(
+                "Creating a production GitHub Release requires confirm_production='PUBLISH-GITHUB-RELEASE'."
+            )
+        prerelease = False
+        resolved_tag = validate_release_tag(
+            tag or full_version, channel=channel, full_version=full_version
+        )
+        require_all_platforms = True
+    else:
+        prerelease = True
+        resolved_tag = validate_release_tag(
+            tag or f"{full_version}-preview", channel=channel, full_version=full_version
+        )
+        require_all_platforms = False
+
+    resolved_title = title.strip() or resolved_tag
+    if "\n" in resolved_title or "\r" in resolved_title:
+        raise ValueError("GitHub Release title must be a single line.")
+
+    return GitHubReleasePlan(
+        oss=oss,
+        version=version,
+        revision=revision,
+        tag=resolved_tag,
+        title=resolved_title,
+        prerelease=prerelease,
+        draft=draft,
+        require_all_platforms=require_all_platforms,
+    )
+
+
+def verify_release_downloads(
+    *,
+    release_dir: Path,
+    manifest_path: Path,
+    expected_full_version: str,
+    expected_channel: str,
+    expected_bucket: str | None = None,
+    require_all_platforms: bool = False,
+) -> list[str]:
+    """Verify OSS-downloaded flat release artifacts against staged manifest.json and checksum.txt."""
+    if not release_dir.is_dir():
+        raise NotADirectoryError(f"Release downloads directory not found: {release_dir}")
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Staged manifest.json not found: {manifest_path}")
+
+    parse_full_version(expected_full_version)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("full_version") != expected_full_version:
+        raise ValueError(
+            f"manifest.json full_version '{manifest.get('full_version')}' != expected '{expected_full_version}'."
+        )
+    if manifest.get("channel") != expected_channel:
+        raise ValueError(
+            f"manifest.json channel '{manifest.get('channel')}' != expected '{expected_channel}'."
+        )
+    if expected_bucket is not None and manifest.get("oss", {}).get("bucket") != expected_bucket:
+        raise ValueError(
+            f"manifest.json bucket '{manifest.get('oss', {}).get('bucket')}' != expected '{expected_bucket}'."
+        )
+
+    platforms = set(manifest.get("platforms") or [])
+    if (require_all_platforms or expected_channel == "production") and platforms != {
+        "macos",
+        "windows",
+        "linux",
+    }:
+        raise ValueError(
+            f"Release requires all 3 platforms (macos, windows, linux), got {sorted(platforms)}."
+        )
+
+    manifest_release = manifest.get("release")
+    if not isinstance(manifest_release, dict) or not manifest_release:
+        raise ValueError("manifest.json is missing a non-empty 'release' file inventory.")
+    if "checksum.txt" not in manifest_release:
+        raise ValueError("manifest.json 'release' inventory is missing checksum.txt.")
+
+    verified_checksums = verify_checksum_file(release_dir / "checksum.txt", release_dir)
+    actual_release = _collect_tree_hashes(release_dir)
+
+    for rel_name in actual_release:
+        if "/" in rel_name or "\\" in rel_name or "#" in rel_name:
+            raise ValueError(
+                f"Unsupported release artifact path '{rel_name}' (must be a flat filename without '#')."
+            )
+
+    if actual_release != manifest_release:
+        expected_names = set(manifest_release.keys())
+        actual_names = set(actual_release.keys())
+        missing = sorted(expected_names - actual_names)
+        extra = sorted(actual_names - expected_names)
+        mismatched = sorted(
+            name
+            for name in (expected_names & actual_names)
+            if actual_release[name] != manifest_release[name]
+        )
+        details: list[str] = []
+        if missing:
+            details.append(f"missing={missing}")
+        if extra:
+            details.append(f"unexpected={extra}")
+        if mismatched:
+            details.append(f"digest/size mismatch={mismatched}")
+        raise ValueError(
+            f"Downloaded release directory does not match manifest.json ({'; '.join(details)})."
+        )
+
+    non_checksum_files = set(actual_release.keys()) - {"checksum.txt"}
+    if not non_checksum_files:
+        raise ValueError("Release contains only checksum.txt and no downloadable artifacts.")
+    if set(verified_checksums.keys()) != non_checksum_files:
+        raise ValueError(
+            "checksum.txt entries do not match the downloaded release artifact set."
+        )
+
+    return sorted(actual_release.keys())
+
+
+def extract_changelog_section(changelog_text: str, version: str) -> tuple[str, str]:
+    """Extract the `# [<version>]` section body and optional date from CHANGELOG.md."""
+    clean_version = validate_version(version)
+    lines = changelog_text.splitlines()
+    found_date: str | None = None
+    body_lines: list[str] = []
+    capturing = False
+
+    for line in lines:
+        match = CHANGELOG_HEADING_RE.match(line.strip())
+        if match:
+            heading_ver = match.group(1).strip()
+            if capturing:
+                break
+            if heading_ver == clean_version:
+                capturing = True
+                found_date = (match.group(2) or "").strip()
+            continue
+        if capturing:
+            body_lines.append(line)
+
+    if not capturing:
+        raise ValueError(f"No '# [{clean_version}]' section found in CHANGELOG.md.")
+
+    body = "\n".join(body_lines).strip()
+    if not body:
+        raise ValueError(f"CHANGELOG.md section '# [{clean_version}]' is empty.")
+    return found_date or "", body
+
+
+def render_github_release_notes(
+    *,
+    changelog_path: Path,
+    version: str,
+    full_version: str,
+    channel: str,
+    prerelease: bool,
+    manifest_path: Path | None = None,
+) -> str:
+    """Render GitHub Release notes from CHANGELOG.md plus preview/verification metadata."""
+    if not changelog_path.is_file():
+        raise FileNotFoundError(f"Changelog file not found: {changelog_path}")
+    parse_full_version(full_version)
+    _date, body = extract_changelog_section(changelog_path.read_text(encoding="utf-8"), version)
+
+    sections: list[str] = []
+    if prerelease or channel == "native-preview":
+        sections.append(
+            "\n".join(
+                [
+                    "> [!NOTE]",
+                    f"> **Pre-release preview (`{full_version}`)** — published from the isolated `native-preview` channel (`https://oss.crosspaste.com/site-native/`).",
+                    "> Existing Kotlin 2.x production users on `site/` are unaffected.",
+                ]
+            )
+        )
+
+    sections.append(body)
+
+    verification_lines = [
+        "## Verification",
+        "",
+        f"- Build version: `{full_version}` (`{channel}`)",
+        "- Integrity: verify downloaded packages against `checksum.txt` (SHA-256).",
+    ]
+    if manifest_path is not None:
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"Staged manifest.json not found: {manifest_path}")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        platforms = ", ".join(manifest.get("platforms") or [])
+        release_files = manifest.get("release") or {}
+        artifact_count = sum(1 for name in release_files if name != "checksum.txt")
+        if platforms:
+            verification_lines.append(
+                f"- Platforms included: `{platforms}` ({artifact_count} downloadable artifact(s) + `checksum.txt`)."
+            )
+    sections.append("\n".join(verification_lines))
+
+    return "\n\n".join(sections).rstrip() + "\n"
+
+
+def _parse_bool_arg(raw: str) -> bool:
+    lowered = raw.strip().lower()
+    if lowered in ("true", "1", "yes"):
+        return True
+    if lowered in ("false", "0", "no"):
+        return False
+    raise ValueError(f"Invalid boolean value '{raw}' (expected true or false).")
+
+
+def cmd_plan_github_release(args: argparse.Namespace) -> int:
+    plan = plan_github_release(
+        full_version=args.full_version,
+        channel=args.channel,
+        tag=args.tag or "",
+        title=args.title or "",
+        draft=_parse_bool_arg(args.draft),
+        confirm_production=args.confirm_production or "",
+        bucket=args.bucket,
+        public_origin=args.public_origin,
+    )
+    payload = {
+        "channel": plan.oss.channel,
+        "bucket": plan.oss.bucket,
+        "full_version": plan.oss.full_version,
+        "version": plan.version,
+        "revision": str(plan.revision),
+        "release_prefix": plan.oss.release_prefix,
+        "staging_prefix": plan.oss.staging_prefix,
+        "live_prefix": plan.oss.live_prefix,
+        "download_base_url": plan.oss.download_base_url,
+        "cdn_refresh_url": plan.oss.cdn_refresh_url,
+        "tag": plan.tag,
+        "title": plan.title,
+        "prerelease": "true" if plan.prerelease else "false",
+        "draft": "true" if plan.draft else "false",
+        "require_all_platforms": "true" if plan.require_all_platforms else "false",
+    }
+    if args.format == "github-output":
+        for key, value in payload.items():
+            print(f"{key}={value}")
+    else:
+        print(json.dumps(payload, indent=2))
+    return 0
+
+
+def cmd_verify_release_downloads(args: argparse.Namespace) -> int:
+    files = verify_release_downloads(
+        release_dir=Path(args.release_dir),
+        manifest_path=Path(args.manifest),
+        expected_full_version=args.full_version,
+        expected_channel=args.channel,
+        expected_bucket=args.bucket,
+        require_all_platforms=args.require_all_platforms,
+    )
+    if args.files_out:
+        Path(args.files_out).write_text("".join(f"{name}\n" for name in files), encoding="utf-8")
+    print(
+        f"Verified {len(files)} downloaded release file(s) for {args.full_version} "
+        f"(channel={args.channel})."
+    )
+    return 0
+
+
+def cmd_render_release_notes(args: argparse.Namespace) -> int:
+    rendered = render_github_release_notes(
+        changelog_path=Path(args.changelog),
+        version=args.version,
+        full_version=args.full_version,
+        channel=args.channel,
+        prerelease=args.prerelease,
+        manifest_path=Path(args.manifest) if args.manifest else None,
+    )
+    if args.output:
+        Path(args.output).write_text(rendered, encoding="utf-8")
+    else:
+        sys.stdout.write(rendered)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Assemble, verify, and resolve OSS staging/publish layouts for CrossPaste Desktop."
@@ -983,6 +1325,51 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output newline-delimited file (<packages_relpath>) for local fallback uploads.",
     )
     p_plan.set_defaults(func=cmd_plan_package_sync)
+
+    p_gh_plan = sub.add_parser(
+        "plan-github-release",
+        help="Validate inputs and resolve OSS paths, tag, and safety flags for GitHub Release publishing.",
+    )
+    p_gh_plan.add_argument("--full-version", required=True, help="Full version x.y.z.<revision>.")
+    p_gh_plan.add_argument("--channel", required=True, choices=CHANNELS)
+    p_gh_plan.add_argument("--tag", default="", help="Optional GitHub tag override (preview only).")
+    p_gh_plan.add_argument("--title", default="", help="Optional release title override.")
+    p_gh_plan.add_argument("--draft", default="true", help="Create as draft (true/false).")
+    p_gh_plan.add_argument(
+        "--confirm-production",
+        default="",
+        help="Must equal PUBLISH-GITHUB-RELEASE when --channel=production.",
+    )
+    p_gh_plan.add_argument("--bucket", default="crosspaste-desktop")
+    p_gh_plan.add_argument("--public-origin", default="https://oss.crosspaste.com")
+    p_gh_plan.add_argument("--format", choices=("json", "github-output"), default="json")
+    p_gh_plan.set_defaults(func=cmd_plan_github_release)
+
+    p_ver_dl = sub.add_parser(
+        "verify-release-downloads",
+        help="Verify OSS-downloaded release binaries against staged manifest.json and checksum.txt.",
+    )
+    p_ver_dl.add_argument("--release-dir", required=True, help="Directory of downloaded release files.")
+    p_ver_dl.add_argument("--manifest", required=True, help="Path to staged meta/manifest.json.")
+    p_ver_dl.add_argument("--full-version", required=True, help="Expected full version x.y.z.<revision>.")
+    p_ver_dl.add_argument("--channel", required=True, choices=CHANNELS)
+    p_ver_dl.add_argument("--bucket", help="Expected OSS bucket recorded in manifest.json.")
+    p_ver_dl.add_argument("--require-all-platforms", action="store_true")
+    p_ver_dl.add_argument("--files-out", help="Optional output file listing verified filenames (one per line).")
+    p_ver_dl.set_defaults(func=cmd_verify_release_downloads)
+
+    p_notes = sub.add_parser(
+        "render-release-notes",
+        help="Render GitHub Release markdown notes from CHANGELOG.md and optional manifest.json.",
+    )
+    p_notes.add_argument("--changelog", required=True, help="Path to CHANGELOG.md.")
+    p_notes.add_argument("--version", required=True, help="SemVer version matching a '# [<ver>]' heading.")
+    p_notes.add_argument("--full-version", required=True, help="Full version x.y.z.<revision>.")
+    p_notes.add_argument("--channel", required=True, choices=CHANNELS)
+    p_notes.add_argument("--prerelease", action="store_true")
+    p_notes.add_argument("--manifest", help="Optional staged meta/manifest.json for platform/artifact summary.")
+    p_notes.add_argument("--output", help="Optional output markdown path (prints to stdout if omitted).")
+    p_notes.set_defaults(func=cmd_render_release_notes)
 
     return parser
 
