@@ -19,7 +19,7 @@ use crosspaste_ui_core::{
     UiError,
 };
 
-use crate::mailbox::LatestValueMailbox;
+use crate::mailbox::{CoalescedSubscription, LatestValueMailbox};
 use crate::stores::CancelableSubscription;
 
 /// Abstract host seam for [`DevicesStore`].
@@ -95,8 +95,7 @@ pub struct DevicesStore {
     dismissing_session_ids: HashSet<String>,
     has_observed_initial_devices: bool,
     manual_refreshing_devices: HashSet<String>,
-    subscription: Option<Box<dyn CancelableSubscription>>,
-    mailbox: Option<Arc<LatestValueMailbox<DevicesSnapshot>>>,
+    subscription: CoalescedSubscription<DevicesSnapshot>,
     first_delivered_seq: Option<Arc<Mutex<Option<u64>>>>,
 }
 
@@ -116,8 +115,7 @@ impl DevicesStore {
             dismissing_session_ids: HashSet::new(),
             has_observed_initial_devices: false,
             manual_refreshing_devices: HashSet::new(),
-            subscription: None,
-            mailbox: None,
+            subscription: CoalescedSubscription::new(),
             first_delivered_seq: None,
         }
     }
@@ -134,27 +132,28 @@ impl DevicesStore {
             first_delivered_seq: first_delivered_seq.clone(),
             schedule_wakeup,
         });
-        let sub = host.subscribe_devices(listener)?;
-        self.mailbox = Some(mailbox);
-        self.first_delivered_seq = Some(first_delivered_seq);
-        self.subscription = Some(sub);
-        Ok(())
+        match host.subscribe_devices(listener) {
+            Ok(sub) => {
+                self.subscription.install(mailbox, sub);
+                self.first_delivered_seq = Some(first_delivered_seq);
+                Ok(())
+            }
+            Err(err) => {
+                mailbox.close();
+                Err(err)
+            }
+        }
     }
 
     pub fn detach(&mut self) {
-        if let Some(mailbox) = self.mailbox.take() {
-            mailbox.close();
-        }
+        self.subscription.detach();
         self.first_delivered_seq = None;
-        if let Some(sub) = self.subscription.take() {
-            sub.cancel();
-        }
     }
 
     /// Drains the latest coalesced [`DevicesSnapshot`] from the mailbox and computes wake/dismiss
     /// actions for the UI shell.
     pub fn drain_mailbox(&mut self) -> Option<DevicesDrainOutcome> {
-        let snapshot = self.mailbox.as_ref()?.take_latest()?;
+        let snapshot = self.subscription.take_latest()?;
         if self.last_show_pairing_code_seq.is_none()
             && let Some(baseline) = self.first_delivered_seq.as_ref()
             && let Some(first_seq) = *baseline

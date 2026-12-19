@@ -54,8 +54,8 @@ public sealed class PluginsStore : IDisposable
     private readonly SemaphoreSlim _managementGate = new(1, 1);
 
     private ICrossPasteHost? _host;
-    private IPluginsSubscriptionHandle? _subscription;
-    private PluginsListenerBridge? _listenerBridge;
+    private readonly ManagedSubscription<IPluginsSubscriptionHandle> _subscription =
+        new(static handle => handle.Cancel());
     private int _attachEpoch;
     private ulong _appliedRevision;
     private string _pluginsDirectory = string.Empty;
@@ -112,7 +112,7 @@ public sealed class PluginsStore : IDisposable
             // Ignore initial query failure; subscription will still deliver updates if attached.
         }
 
-        _listenerBridge = new PluginsListenerBridge(_dispatcher, snapshot =>
+        var bridge = new PluginsListenerBridge(_dispatcher, snapshot =>
         {
             if (epoch != Volatile.Read(ref _attachEpoch))
             {
@@ -127,11 +127,11 @@ public sealed class PluginsStore : IDisposable
 
         try
         {
-            _subscription = host.SubscribePlugins(_listenerBridge);
+            _subscription.Attach(bridge, () => host.SubscribePlugins(bridge));
         }
         catch
         {
-            _subscription = null;
+            // Ignore subscription failure; retain initial snapshot if loaded.
         }
 
         PluginsChanged?.Invoke();
@@ -140,19 +140,7 @@ public sealed class PluginsStore : IDisposable
     public void Detach()
     {
         Interlocked.Increment(ref _attachEpoch);
-        _listenerBridge?.Invalidate();
-        _listenerBridge = null;
-        try
-        {
-            _subscription?.Cancel();
-        }
-        catch
-        {
-            // Ignore cancel errors during detach/shutdown.
-        }
-
-        (_subscription as IDisposable)?.Dispose();
-        _subscription = null;
+        _subscription.Detach();
         _host = null;
         _appliedRevision = 0;
         _isReloading = false;

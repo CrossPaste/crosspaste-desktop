@@ -11,7 +11,7 @@ use crosspaste_ui_core::{
     AppHost, PluginItemViewModel, PluginListSnapshot, PluginsListener, UiError,
 };
 
-use crate::mailbox::LatestValueMailbox;
+use crate::mailbox::CoalescedSubscription;
 use crate::stores::CancelableSubscription;
 
 /// Abstract host seam for [`PluginsStore`].
@@ -32,31 +32,11 @@ impl PluginsHost for AppHost {
     }
 }
 
-struct MailboxPluginsListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    mailbox: Arc<LatestValueMailbox<PluginListSnapshot>>,
-    schedule_wakeup: W,
-}
-
-impl<W> PluginsListener for MailboxPluginsListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    fn on_plugins_changed(&self, snapshot: PluginListSnapshot) {
-        if self.mailbox.push(snapshot) {
-            (self.schedule_wakeup)();
-        }
-    }
-}
-
 /// App-scoped GTK-free store for installed plugins and reload state.
 pub struct PluginsStore {
     snapshot: Option<PluginListSnapshot>,
     reloading: bool,
-    subscription: Option<Box<dyn CancelableSubscription>>,
-    mailbox: Option<Arc<LatestValueMailbox<PluginListSnapshot>>>,
+    subscription: CoalescedSubscription<PluginListSnapshot>,
 }
 
 impl Default for PluginsStore {
@@ -70,8 +50,7 @@ impl PluginsStore {
         Self {
             snapshot: None,
             reloading: false,
-            subscription: None,
-            mailbox: None,
+            subscription: CoalescedSubscription::new(),
         }
     }
 
@@ -79,30 +58,17 @@ impl PluginsStore {
     where
         W: Fn() + Send + Sync + 'static,
     {
-        self.detach();
-        let mailbox = LatestValueMailbox::new();
-        let listener: Arc<dyn PluginsListener> = Arc::new(MailboxPluginsListener {
-            mailbox: mailbox.clone(),
-            schedule_wakeup,
-        });
-        let sub = host.subscribe_plugins(listener)?;
-        self.mailbox = Some(mailbox);
-        self.subscription = Some(sub);
-        Ok(())
+        self.subscription
+            .attach(schedule_wakeup, |listener| host.subscribe_plugins(listener))
     }
 
     pub fn detach(&mut self) {
-        if let Some(mailbox) = self.mailbox.take() {
-            mailbox.close();
-        }
-        if let Some(sub) = self.subscription.take() {
-            sub.cancel();
-        }
+        self.subscription.detach();
     }
 
     /// Drains the latest coalesced plugin catalog snapshot. Returns `true` if a new snapshot arrived.
     pub fn drain_mailbox(&mut self) -> bool {
-        let Some(snapshot) = self.mailbox.as_ref().and_then(|m| m.take_latest()) else {
+        let Some(snapshot) = self.subscription.take_latest() else {
             return false;
         };
         self.snapshot = Some(snapshot);

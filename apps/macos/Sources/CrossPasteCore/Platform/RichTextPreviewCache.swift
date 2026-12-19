@@ -1,7 +1,6 @@
 import AppKit
 import CrossPasteFFI
 import Foundation
-import SwiftUI
 
 // MARK: - Rich Text (HTML / RTF) Preview Cache (WebKit-Free)
 

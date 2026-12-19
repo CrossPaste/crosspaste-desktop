@@ -165,13 +165,20 @@ public final class MainActorEventQueue<Event: Sendable>: @unchecked Sendable {
     }
 }
 
-// MARK: - Thin FFI Listener Bridges
+// MARK: - Managed Subscription Slot & Thin FFI Listener Bridges
 
-/// Coalescing bridge for `HistoryListener`.
-final class HistoryListenerBridge: HistoryListener, @unchecked Sendable {
-    private let mailbox: MainActorCoalescingMailbox<HistorySnapshot>
+/// Common invalidation contract for FFI callback bridges backed by a coalescing mailbox or FIFO
+/// event queue.
+protocol InvalidatableBridge: AnyObject, Sendable {
+    func invalidate()
+}
 
-    init(onDeliver: @escaping @MainActor (HistorySnapshot) -> Void) {
+/// Shared base class for replaceable-snapshot FFI listener bridges backed by
+/// `MainActorCoalescingMailbox<Value>`.
+class CoalescingListenerBridge<Value: Sendable>: InvalidatableBridge, @unchecked Sendable {
+    private let mailbox: MainActorCoalescingMailbox<Value>
+
+    init(onDeliver: @escaping @MainActor (Value) -> Void) {
         self.mailbox = MainActorCoalescingMailbox(onDeliver: onDeliver)
     }
 
@@ -179,167 +186,162 @@ final class HistoryListenerBridge: HistoryListener, @unchecked Sendable {
         mailbox.invalidate()
     }
 
+    func push(_ value: Value) {
+        mailbox.push(value)
+    }
+}
+
+/// Owns a paired `(listenerBridge, subscriptionHandle)` on `@MainActor`, enforcing uniform
+/// `invalidate() -> cancel()` teardown ordering for both synchronous and async-attached
+/// subscriptions (isomorphic with Windows `ManagedSubscription<THandle>` and Linux
+/// `CoalescedSubscription<T, S>`).
+@MainActor
+final class ManagedSubscription<Handle: Sendable> {
+    private let cancelHandle: @Sendable (Handle) -> Void
+    private var bridge: (any InvalidatableBridge)?
+    private(set) var handle: Handle?
+
+    init(cancel: @escaping @Sendable (Handle) -> Void) {
+        self.cancelHandle = cancel
+    }
+
+    var isAttached: Bool {
+        handle != nil
+    }
+
+    /// Synchronously replaces any existing subscription with `bridge` and the handle returned by
+    /// `subscribe`. If `subscribe` throws, the newly installed bridge is invalidated immediately.
+    func attach(
+        bridge: any InvalidatableBridge,
+        subscribe: () throws -> Handle
+    ) rethrows {
+        detach()
+        self.bridge = bridge
+        do {
+            self.handle = try subscribe()
+        } catch {
+            bridge.invalidate()
+            if self.bridge === bridge {
+                self.bridge = nil
+            }
+            throw error
+        }
+    }
+
+    /// Installs `bridge` as the active pending listener before an asynchronous background
+    /// `subscribe*` call completes, detaching any prior subscription first.
+    func beginAsync(bridge: any InvalidatableBridge, cancelPreviousOn queue: DispatchQueue? = nil) {
+        detach(cancelOn: queue)
+        self.bridge = bridge
+    }
+
+    /// Commits an asynchronously created `handle` only if `bridge` is still the active bridge.
+    /// Otherwise cancels `handle` immediately so detached or superseded stores never leak streams.
+    @discardableResult
+    func commitAsync(_ handle: Handle, for bridge: any InvalidatableBridge) -> Bool {
+        guard self.bridge === bridge else {
+            cancelHandle(handle)
+            return false
+        }
+        self.handle = handle
+        return true
+    }
+
+    /// Synchronously invalidates the listener bridge and cancels any active subscription handle.
+    func detach(cancelOn queue: DispatchQueue? = nil) {
+        bridge?.invalidate()
+        bridge = nil
+        let oldHandle = handle
+        handle = nil
+        guard let oldHandle else { return }
+        let cancel = cancelHandle
+        if let queue {
+            queue.async {
+                cancel(oldHandle)
+            }
+        } else {
+            cancel(oldHandle)
+        }
+    }
+}
+
+/// Coalescing bridge for `HistoryListener`.
+final class HistoryListenerBridge: CoalescingListenerBridge<HistorySnapshot>, HistoryListener, @unchecked Sendable {
     func onSnapshot(snapshot: HistorySnapshot) {
-        mailbox.push(snapshot)
+        push(snapshot)
     }
 }
 
 /// Coalescing bridge for `SyncProgressListener`.
-final class SyncProgressListenerBridge: SyncProgressListener, @unchecked Sendable {
-    private let mailbox: MainActorCoalescingMailbox<SyncProgressSnapshot>
-
-    init(onDeliver: @escaping @MainActor (SyncProgressSnapshot) -> Void) {
-        self.mailbox = MainActorCoalescingMailbox(onDeliver: onDeliver)
-    }
-
-    func invalidate() {
-        mailbox.invalidate()
-    }
-
+final class SyncProgressListenerBridge: CoalescingListenerBridge<SyncProgressSnapshot>, SyncProgressListener, @unchecked Sendable {
     func onSnapshot(snapshot: SyncProgressSnapshot) {
-        mailbox.push(snapshot)
+        push(snapshot)
     }
 }
 
 /// Coalescing bridge for `DevicesListener`.
-final class DevicesListenerBridge: DevicesListener, @unchecked Sendable {
-    private let mailbox: MainActorCoalescingMailbox<DevicesSnapshot>
-
-    init(onDeliver: @escaping @MainActor (DevicesSnapshot) -> Void) {
-        self.mailbox = MainActorCoalescingMailbox(onDeliver: onDeliver)
-    }
-
-    func invalidate() {
-        mailbox.invalidate()
-    }
-
+final class DevicesListenerBridge: CoalescingListenerBridge<DevicesSnapshot>, DevicesListener, @unchecked Sendable {
     func onDevicesChanged(snapshot: DevicesSnapshot) {
-        mailbox.push(snapshot)
+        push(snapshot)
     }
 }
 
 /// Coalescing bridge for `SettingsListener`.
-final class SettingsListenerBridge: SettingsListener, @unchecked Sendable {
-    private let mailbox: MainActorCoalescingMailbox<SettingsSnapshot>
-
-    init(onDeliver: @escaping @MainActor (SettingsSnapshot) -> Void) {
-        self.mailbox = MainActorCoalescingMailbox(onDeliver: onDeliver)
-    }
-
-    func invalidate() {
-        mailbox.invalidate()
-    }
-
+final class SettingsListenerBridge: CoalescingListenerBridge<SettingsSnapshot>, SettingsListener, @unchecked Sendable {
     func onSnapshot(snapshot: SettingsSnapshot) {
-        mailbox.push(snapshot)
+        push(snapshot)
     }
 }
 
 /// Coalescing bridge for `NetworkInterfacesListener`.
-final class NetworkInterfacesListenerBridge: NetworkInterfacesListener, @unchecked Sendable {
-    private let mailbox: MainActorCoalescingMailbox<NetworkInterfacesSnapshot>
-
-    init(onDeliver: @escaping @MainActor (NetworkInterfacesSnapshot) -> Void) {
-        self.mailbox = MainActorCoalescingMailbox(onDeliver: onDeliver)
-    }
-
-    func invalidate() {
-        mailbox.invalidate()
-    }
-
+final class NetworkInterfacesListenerBridge: CoalescingListenerBridge<NetworkInterfacesSnapshot>, NetworkInterfacesListener, @unchecked Sendable {
     func onSnapshot(snapshot: NetworkInterfacesSnapshot) {
-        mailbox.push(snapshot)
+        push(snapshot)
     }
 }
 
 /// Coalescing bridge for `LocaleListener`.
-final class LocaleListenerBridge: LocaleListener, @unchecked Sendable {
-    private let mailbox: MainActorCoalescingMailbox<LocaleSnapshot>
-
-    init(onDeliver: @escaping @MainActor (LocaleSnapshot) -> Void) {
-        self.mailbox = MainActorCoalescingMailbox(onDeliver: onDeliver)
-    }
-
-    func invalidate() {
-        mailbox.invalidate()
-    }
-
+final class LocaleListenerBridge: CoalescingListenerBridge<LocaleSnapshot>, LocaleListener, @unchecked Sendable {
     func onLocaleChanged(snapshot: LocaleSnapshot) {
-        mailbox.push(snapshot)
+        push(snapshot)
     }
 }
 
 /// Coalescing bridge for `ShortcutsListener`.
-final class ShortcutsListenerBridge: ShortcutsListener, @unchecked Sendable {
-    private let mailbox: MainActorCoalescingMailbox<ShortcutsSnapshot>
-
-    init(onDeliver: @escaping @MainActor (ShortcutsSnapshot) -> Void) {
-        self.mailbox = MainActorCoalescingMailbox(onDeliver: onDeliver)
-    }
-
-    func invalidate() {
-        mailbox.invalidate()
-    }
-
+final class ShortcutsListenerBridge: CoalescingListenerBridge<ShortcutsSnapshot>, ShortcutsListener, @unchecked Sendable {
     func onSnapshot(snapshot: ShortcutsSnapshot) {
-        mailbox.push(snapshot)
+        push(snapshot)
     }
 }
 
 /// Coalescing bridge for `NotificationCenterListener`.
-final class NotificationCenterListenerBridge: NotificationCenterListener, @unchecked Sendable {
-    private let mailbox: MainActorCoalescingMailbox<NotificationCenterSnapshot>
-
-    init(onDeliver: @escaping @MainActor (NotificationCenterSnapshot) -> Void) {
-        self.mailbox = MainActorCoalescingMailbox(onDeliver: onDeliver)
-    }
-
-    func invalidate() {
-        mailbox.invalidate()
-    }
-
+final class NotificationCenterListenerBridge: CoalescingListenerBridge<NotificationCenterSnapshot>, NotificationCenterListener, @unchecked Sendable {
     func onSnapshot(snapshot: NotificationCenterSnapshot) {
-        mailbox.push(snapshot)
+        push(snapshot)
     }
 }
 
 /// Coalescing bridge for `PluginsListener`.
-final class PluginsListenerBridge: PluginsListener, @unchecked Sendable {
-    private let mailbox: MainActorCoalescingMailbox<PluginListSnapshot>
-
-    init(onDeliver: @escaping @MainActor (PluginListSnapshot) -> Void) {
-        self.mailbox = MainActorCoalescingMailbox(onDeliver: onDeliver)
-    }
-
-    func invalidate() {
-        mailbox.invalidate()
-    }
-
+final class PluginsListenerBridge: CoalescingListenerBridge<PluginListSnapshot>, PluginsListener, @unchecked Sendable {
     func onPluginsChanged(snapshot: PluginListSnapshot) {
-        mailbox.push(snapshot)
+        push(snapshot)
     }
 }
 
 /// Coalescing bridge for `TransferProgressListener`.
-final class TransferProgressListenerBridge: TransferProgressListener, @unchecked Sendable {
-    private let mailbox: MainActorCoalescingMailbox<Double>
-
+final class TransferProgressListenerBridge: CoalescingListenerBridge<Double>, TransferProgressListener, @unchecked Sendable {
     init(onUpdate: @escaping @MainActor (Double) -> Void) {
-        self.mailbox = MainActorCoalescingMailbox(onDeliver: onUpdate)
-    }
-
-    func invalidate() {
-        mailbox.invalidate()
+        super.init(onDeliver: onUpdate)
     }
 
     func onProgress(progress: Float) {
         let clamped = progress.isFinite ? Double(min(max(progress, 0), 1)) : 0.0
-        mailbox.push(clamped)
+        push(clamped)
     }
 }
 
 /// Ordered FIFO event bridge for discrete `NotificationListener` events.
-final class NotificationListenerBridge: NotificationListener, @unchecked Sendable {
+final class NotificationListenerBridge: NotificationListener, InvalidatableBridge, @unchecked Sendable {
     private let queue: MainActorEventQueue<UiNotification>
 
     init(onDeliver: @escaping @MainActor (UiNotification) -> Void) {

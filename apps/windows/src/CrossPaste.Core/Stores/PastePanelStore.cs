@@ -33,8 +33,8 @@ public sealed class PastePanelStore : IDisposable
     private readonly TimeSpan _repeatPressGuard;
 
     private ICrossPasteHost? _host;
-    private ISubscriptionHandle? _subscriptionHandle;
-    private HistoryListenerBridge? _listenerBridge;
+    private readonly ManagedSubscription<ISubscriptionHandle> _historySubscription =
+        new(static handle => handle.Cancel());
 
     private long _subscriptionEpoch;
     private bool _isSubscribed;
@@ -128,7 +128,7 @@ public sealed class PastePanelStore : IDisposable
         var epoch = Interlocked.Read(ref _subscriptionEpoch);
         var query = MakeQuery(after: null, limit: _pageSize);
         var bridge = new HistoryListenerBridge(_dispatcher, ApplySnapshot);
-        _listenerBridge = bridge;
+        _historySubscription.BeginAsync(bridge, cancelPreviousInBackground: true);
 
         RaiseStateChanged();
 
@@ -141,16 +141,15 @@ public sealed class PastePanelStore : IDisposable
                 {
                     if (IsDisposed
                         || !_isSubscribed
-                        || Interlocked.Read(ref _subscriptionEpoch) != epoch
-                        || !ReferenceEquals(_listenerBridge, bridge))
+                        || Interlocked.Read(ref _subscriptionEpoch) != epoch)
                     {
-                        SafeCancel(handle);
+                        _historySubscription.CancelAndDispose(handle);
                         return;
                     }
-                    _subscriptionHandle = handle;
+                    _historySubscription.TryCommitAsync(bridge, handle);
                 }))
                 {
-                    SafeCancel(handle);
+                    _historySubscription.CancelAndDispose(handle);
                 }
             }
             catch
@@ -175,17 +174,8 @@ public sealed class PastePanelStore : IDisposable
         _nextCursor = null;
         _hasMore = false;
 
-        _listenerBridge?.Invalidate();
-        _listenerBridge = null;
-
-        var oldHandle = _subscriptionHandle;
-        _subscriptionHandle = null;
+        _historySubscription.Detach(cancelInBackground: true);
         _host = null;
-
-        if (oldHandle is not null)
-        {
-            _ = Task.Run(() => SafeCancel(oldHandle));
-        }
     }
 
     /// <summary>
@@ -662,16 +652,4 @@ public sealed class PastePanelStore : IDisposable
     }
 
     private void RaiseStateChanged() => StateChanged?.Invoke();
-
-    private static void SafeCancel(ISubscriptionHandle handle)
-    {
-        try
-        {
-            handle.Cancel();
-        }
-        catch
-        {
-            // Ignore shutdown races.
-        }
-    }
 }

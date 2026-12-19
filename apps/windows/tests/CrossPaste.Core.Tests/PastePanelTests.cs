@@ -441,6 +441,95 @@ public sealed class PastePanelTests
         Assert.Null(store.HighlightedPasteId);
     }
 
+    private sealed class DisposableTrackingSubscriptionHandle : ISubscriptionHandle, IDisposable
+    {
+        private int _cancelCount;
+        private int _disposeCount;
+
+        public int CancelCount => Volatile.Read(ref _cancelCount);
+        public int DisposeCount => Volatile.Read(ref _disposeCount);
+
+        public void SetQuery(HistoryQuery query)
+        {
+        }
+
+        public void Cancel() => Interlocked.Increment(ref _cancelCount);
+
+        public bool IsCancelled() => CancelCount > 0;
+
+        public void Dispose() => Interlocked.Increment(ref _disposeCount);
+    }
+
+    private sealed class ToggleableUiDispatcher : IUiDispatcher
+    {
+        private readonly ManualUiDispatcher _inner = new();
+        public bool AcceptEnqueue { get; set; } = true;
+
+        public bool TryEnqueue(Action action) => AcceptEnqueue && _inner.TryEnqueue(action);
+
+        public void DrainAll() => _inner.DrainAll();
+    }
+
+    [Fact]
+    public async Task PastePanelStore_LateSubscriptionAfterHideAndRejectedEnqueue_CancelsAndDisposesHandleOnce()
+    {
+        // Case 1: panel hides while SubscribeHistory is still running in the background.
+        var dispatcher = new ManualUiDispatcher();
+        var locale = new LocaleStore(dispatcher);
+        var keystrokes = new RecordingKeystrokeDispatcher();
+        var subscribeEntered = new ManualResetEventSlim(false);
+        var releaseSubscribe = new ManualResetEventSlim(false);
+        var lateHandle = new DisposableTrackingSubscriptionHandle();
+        var host = new FakeHost
+        {
+            OnSubscribeHistory = (_, _) =>
+            {
+                subscribeEntered.Set();
+                releaseSubscribe.Wait(TimeSpan.FromSeconds(2));
+                return lateHandle;
+            },
+        };
+
+        using (var store = new PastePanelStore(dispatcher, locale, notificationStore: null, keystrokes))
+        {
+            store.OnShown(host);
+            Assert.True(subscribeEntered.Wait(TimeSpan.FromSeconds(2)));
+            store.OnHidden();
+            releaseSubscribe.Set();
+
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(2);
+            while ((lateHandle.CancelCount == 0 || lateHandle.DisposeCount == 0) && DateTime.UtcNow < deadline)
+            {
+                dispatcher.DrainAll();
+                await Task.Delay(10);
+            }
+        }
+
+        Assert.Equal(1, lateHandle.CancelCount);
+        Assert.Equal(1, lateHandle.DisposeCount);
+
+        // Case 2: UI dispatcher rejects TryEnqueue when SubscribeHistory finishes.
+        var rejectingDispatcher = new ToggleableUiDispatcher { AcceptEnqueue = false };
+        var rejectedHandle = new DisposableTrackingSubscriptionHandle();
+        var host2 = new FakeHost
+        {
+            OnSubscribeHistory = (_, _) => rejectedHandle,
+        };
+
+        using (var store2 = new PastePanelStore(rejectingDispatcher, locale, notificationStore: null, keystrokes))
+        {
+            store2.OnShown(host2);
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(2);
+            while ((rejectedHandle.CancelCount == 0 || rejectedHandle.DisposeCount == 0) && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+        }
+
+        Assert.Equal(1, rejectedHandle.CancelCount);
+        Assert.Equal(1, rejectedHandle.DisposeCount);
+    }
+
     [Fact]
     public async Task PastePanelStore_ReportsFailureWithoutKeystrokeOrHighlightWhenWriteFails()
     {

@@ -29,10 +29,8 @@ public final class SettingsStore: ObservableObject {
 
     private weak var localeStore: LocaleStore?
     private var host: AppHostProtocol?
-    private var subscription: SettingsSubscriptionHandle?
-    private var listenerBridge: SettingsListenerBridge?
-    private var networkInterfacesSubscription: NetworkInterfacesSubscriptionHandle?
-    private var networkInterfacesBridge: NetworkInterfacesListenerBridge?
+    private let settingsSubscription = ManagedSubscription<SettingsSubscriptionHandle> { $0.cancel() }
+    private let networkInterfacesSubscription = ManagedSubscription<NetworkInterfacesSubscriptionHandle> { $0.cancel() }
     private var appliedHostRevision: UInt64 = 0
     private var appliedNetworkInterfacesRevision: UInt64 = 0
     private var hasStartedCliStartupProbe: Bool = false
@@ -135,9 +133,10 @@ public final class SettingsStore: ObservableObject {
         let bridge = SettingsListenerBridge { [weak self] next in
             self?.applySnapshot(next, enforceMonotonicRevision: true)
         }
-        self.listenerBridge = bridge
         do {
-            self.subscription = try host.subscribeSettings(listener: bridge)
+            try settingsSubscription.attach(bridge: bridge) {
+                try host.subscribeSettings(listener: bridge)
+            }
         } catch {
             // Host may already be shutting down; keep the last known snapshot.
         }
@@ -147,23 +146,18 @@ public final class SettingsStore: ObservableObject {
         let netBridge = NetworkInterfacesListenerBridge { [weak self] next in
             self?.applyNetworkInterfacesSnapshot(next)
         }
-        self.networkInterfacesBridge = netBridge
         do {
-            self.networkInterfacesSubscription = try host.subscribeNetworkInterfaces(listener: netBridge)
+            try networkInterfacesSubscription.attach(bridge: netBridge) {
+                try host.subscribeNetworkInterfaces(listener: netBridge)
+            }
         } catch {
             self.isLoadingNetworkInterfaces = false
         }
     }
 
     public func detach() {
-        listenerBridge?.invalidate()
-        listenerBridge = nil
-        subscription?.cancel()
-        subscription = nil
-        networkInterfacesBridge?.invalidate()
-        networkInterfacesBridge = nil
-        networkInterfacesSubscription?.cancel()
-        networkInterfacesSubscription = nil
+        settingsSubscription.detach()
+        networkInterfacesSubscription.detach()
         host = nil
         isAttached = false
         appliedHostRevision = 0
@@ -332,11 +326,8 @@ public final class SettingsStore: ObservableObject {
             lastErrorMessage = nil
             applySnapshot(next, enforceMonotonicRevision: true)
             return true
-        } catch let error as CrossPasteError {
-            lastErrorMessage = AppLifecycleController.describe(error)
-            return false
         } catch {
-            lastErrorMessage = error.localizedDescription
+            lastErrorMessage = CrossPasteErrorFormatter.describe(error)
             return false
         }
     }
@@ -365,14 +356,8 @@ public final class SettingsStore: ObservableObject {
                     self?.applySnapshot(next, enforceMonotonicRevision: true)
                     completion(true)
                 }
-            } catch let error as CrossPasteError {
-                let message = AppLifecycleController.describe(error)
-                Task { @MainActor [weak self] in
-                    self?.lastErrorMessage = message
-                    completion(false)
-                }
             } catch {
-                let message = error.localizedDescription
+                let message = CrossPasteErrorFormatter.describe(error)
                 Task { @MainActor [weak self] in
                     self?.lastErrorMessage = message
                     completion(false)

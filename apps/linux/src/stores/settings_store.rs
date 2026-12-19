@@ -11,7 +11,7 @@ use crosspaste_ui_core::{
     SettingsSnapshot, UiError,
 };
 
-use crate::mailbox::LatestValueMailbox;
+use crate::mailbox::CoalescedSubscription;
 use crate::stores::CancelableSubscription;
 
 /// Abstract host seam for [`SettingsStore`].
@@ -45,44 +45,6 @@ impl SettingsHost for AppHost {
     }
 }
 
-struct MailboxSettingsListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    mailbox: Arc<LatestValueMailbox<SettingsSnapshot>>,
-    schedule_wakeup: W,
-}
-
-impl<W> SettingsListener for MailboxSettingsListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    fn on_snapshot(&self, snapshot: SettingsSnapshot) {
-        if self.mailbox.push(snapshot) {
-            (self.schedule_wakeup)();
-        }
-    }
-}
-
-struct MailboxNetworkInterfacesListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    mailbox: Arc<LatestValueMailbox<NetworkInterfacesSnapshot>>,
-    schedule_wakeup: W,
-}
-
-impl<W> NetworkInterfacesListener for MailboxNetworkInterfacesListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    fn on_snapshot(&self, snapshot: NetworkInterfacesSnapshot) {
-        if self.mailbox.push(snapshot) {
-            (self.schedule_wakeup)();
-        }
-    }
-}
-
 /// App-scoped GTK-free store for persisted settings, network interfaces, source filter list,
 /// OCR language save queue, and MCP update coordination.
 pub struct SettingsStore {
@@ -96,10 +58,8 @@ pub struct SettingsStore {
     pending_mcp_toggle: Option<bool>,
     pending_mcp_copy: bool,
 
-    settings_sub: Option<Box<dyn CancelableSubscription>>,
-    settings_mailbox: Option<Arc<LatestValueMailbox<SettingsSnapshot>>>,
-    net_if_sub: Option<Box<dyn CancelableSubscription>>,
-    net_if_mailbox: Option<Arc<LatestValueMailbox<NetworkInterfacesSnapshot>>>,
+    settings_sub: CoalescedSubscription<SettingsSnapshot>,
+    net_if_sub: CoalescedSubscription<NetworkInterfacesSnapshot>,
 }
 
 impl Default for SettingsStore {
@@ -120,10 +80,8 @@ impl SettingsStore {
             in_flight_mcp_toggle: None,
             pending_mcp_toggle: None,
             pending_mcp_copy: false,
-            settings_sub: None,
-            settings_mailbox: None,
-            net_if_sub: None,
-            net_if_mailbox: None,
+            settings_sub: CoalescedSubscription::new(),
+            net_if_sub: CoalescedSubscription::new(),
         }
     }
 
@@ -135,16 +93,9 @@ impl SettingsStore {
     where
         W: Fn() + Send + Sync + 'static,
     {
-        self.detach_settings();
-        let mailbox = LatestValueMailbox::new();
-        let listener: Arc<dyn SettingsListener> = Arc::new(MailboxSettingsListener {
-            mailbox: mailbox.clone(),
-            schedule_wakeup,
-        });
-        let sub = host.subscribe_settings(listener)?;
-        self.settings_mailbox = Some(mailbox);
-        self.settings_sub = Some(sub);
-        Ok(())
+        self.settings_sub.attach(schedule_wakeup, |listener| {
+            host.subscribe_settings(listener)
+        })
     }
 
     pub fn attach_network_interfaces<W>(
@@ -155,35 +106,17 @@ impl SettingsStore {
     where
         W: Fn() + Send + Sync + 'static,
     {
-        self.detach_network_interfaces();
-        let mailbox = LatestValueMailbox::new();
-        let listener: Arc<dyn NetworkInterfacesListener> =
-            Arc::new(MailboxNetworkInterfacesListener {
-                mailbox: mailbox.clone(),
-                schedule_wakeup,
-            });
-        let sub = host.subscribe_network_interfaces(listener)?;
-        self.net_if_mailbox = Some(mailbox);
-        self.net_if_sub = Some(sub);
-        Ok(())
+        self.net_if_sub.attach(schedule_wakeup, |listener| {
+            host.subscribe_network_interfaces(listener)
+        })
     }
 
     pub fn detach_settings(&mut self) {
-        if let Some(mailbox) = self.settings_mailbox.take() {
-            mailbox.close();
-        }
-        if let Some(sub) = self.settings_sub.take() {
-            sub.cancel();
-        }
+        self.settings_sub.detach();
     }
 
     pub fn detach_network_interfaces(&mut self) {
-        if let Some(mailbox) = self.net_if_mailbox.take() {
-            mailbox.close();
-        }
-        if let Some(sub) = self.net_if_sub.take() {
-            sub.cancel();
-        }
+        self.net_if_sub.detach();
     }
 
     pub fn detach(&mut self) {
@@ -194,7 +127,7 @@ impl SettingsStore {
     /// Drains the latest coalesced settings snapshot and applies it if its revision does not
     /// regress. Returns the accepted snapshot when updated.
     pub fn drain_settings_mailbox(&mut self) -> Option<SettingsSnapshot> {
-        let snapshot = self.settings_mailbox.as_ref()?.take_latest()?;
+        let snapshot = self.settings_sub.take_latest()?;
         if self.apply_settings_snapshot(snapshot.clone()) {
             Some(snapshot)
         } else {
@@ -204,7 +137,7 @@ impl SettingsStore {
 
     /// Drains the latest coalesced network-interfaces snapshot. Returns `true` if updated.
     pub fn drain_network_interfaces_mailbox(&mut self) -> bool {
-        let Some(snapshot) = self.net_if_mailbox.as_ref().and_then(|m| m.take_latest()) else {
+        let Some(snapshot) = self.net_if_sub.take_latest() else {
             return false;
         };
         self.network_interfaces = Some(snapshot);

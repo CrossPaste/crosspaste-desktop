@@ -13,10 +13,10 @@ public sealed class SettingsStore : IDisposable
     private readonly LocaleStore? _localeStore;
 
     private ICrossPasteHost? _host;
-    private ISettingsSubscriptionHandle? _subscription;
-    private SettingsListenerBridge? _listenerBridge;
-    private INetworkInterfacesSubscriptionHandle? _networkInterfacesSubscription;
-    private NetworkInterfacesListenerBridge? _networkInterfacesBridge;
+    private readonly ManagedSubscription<ISettingsSubscriptionHandle> _settingsSubscription =
+        new(static handle => handle.Cancel());
+    private readonly ManagedSubscription<INetworkInterfacesSubscriptionHandle> _networkInterfacesSubscription =
+        new(static handle => handle.Cancel());
     private SettingsSnapshot _snapshot;
     private ulong _appliedHostRevision;
     private NetworkInterfaceViewModel[] _networkInterfaces = Array.Empty<NetworkInterfaceViewModel>();
@@ -147,10 +147,9 @@ public sealed class SettingsStore : IDisposable
         var bridge = new SettingsListenerBridge(
             _dispatcher,
             next => ApplySnapshot(next, enforceMonotonicRevision: true));
-        _listenerBridge = bridge;
         try
         {
-            _subscription = host.SubscribeSettings(bridge);
+            _settingsSubscription.Attach(bridge, () => host.SubscribeSettings(bridge));
         }
         catch
         {
@@ -163,10 +162,9 @@ public sealed class SettingsStore : IDisposable
         var netBridge = new NetworkInterfacesListenerBridge(
             _dispatcher,
             ApplyNetworkInterfacesSnapshot);
-        _networkInterfacesBridge = netBridge;
         try
         {
-            _networkInterfacesSubscription = host.SubscribeNetworkInterfaces(netBridge);
+            _networkInterfacesSubscription.Attach(netBridge, () => host.SubscribeNetworkInterfaces(netBridge));
         }
         catch
         {
@@ -177,47 +175,8 @@ public sealed class SettingsStore : IDisposable
 
     public void Detach()
     {
-        _listenerBridge?.Invalidate();
-        _listenerBridge = null;
-
-        if (_subscription is not null)
-        {
-            try
-            {
-                _subscription.Cancel();
-            }
-            catch
-            {
-                // Best-effort cancellation during teardown.
-            }
-
-            if (_subscription is IDisposable disposable)
-            {
-                disposable.Dispose();
-            }
-            _subscription = null;
-        }
-
-        _networkInterfacesBridge?.Invalidate();
-        _networkInterfacesBridge = null;
-
-        if (_networkInterfacesSubscription is not null)
-        {
-            try
-            {
-                _networkInterfacesSubscription.Cancel();
-            }
-            catch
-            {
-                // Best-effort cancellation during teardown.
-            }
-
-            if (_networkInterfacesSubscription is IDisposable netDisposable)
-            {
-                netDisposable.Dispose();
-            }
-            _networkInterfacesSubscription = null;
-        }
+        _settingsSubscription.Detach();
+        _networkInterfacesSubscription.Detach();
 
         _host = null;
         _appliedHostRevision = 0;

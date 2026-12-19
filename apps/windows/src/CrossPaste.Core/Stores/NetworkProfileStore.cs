@@ -10,8 +10,8 @@ public sealed class NetworkProfileStore : IDisposable
 {
     private readonly IUiDispatcher _dispatcher;
     private ICrossPasteHost? _host;
-    private INetworkProfileSubscriptionHandle? _subscription;
-    private NetworkProfileListenerBridge? _listenerBridge;
+    private readonly ManagedSubscription<INetworkProfileSubscriptionHandle> _subscription =
+        new(static handle => handle.Cancel());
     private NetworkProfileSnapshot _snapshot;
     private ulong _appliedRevision;
     private bool _hasAppliedHostSnapshot;
@@ -52,8 +52,7 @@ public sealed class NetworkProfileStore : IDisposable
             ApplySnapshot(initial);
 
             var bridge = new NetworkProfileListenerBridge(_dispatcher, ApplySnapshot);
-            _listenerBridge = bridge;
-            _subscription = host.SubscribeNetworkProfile(bridge);
+            _subscription.Attach(bridge, () => host.SubscribeNetworkProfile(bridge));
 
             if (_isMainWindowVisible)
             {
@@ -68,34 +67,7 @@ public sealed class NetworkProfileStore : IDisposable
 
     public void Detach()
     {
-        _listenerBridge?.Invalidate();
-        _listenerBridge = null;
-
-        if (_subscription is not null)
-        {
-            try
-            {
-                _subscription.Cancel();
-            }
-            catch
-            {
-                // Ignore teardown cancellation errors.
-            }
-
-            if (_subscription is IDisposable disposable)
-            {
-                try
-                {
-                    disposable.Dispose();
-                }
-                catch
-                {
-                    // Ignore teardown dispose errors.
-                }
-            }
-
-            _subscription = null;
-        }
+        _subscription.Detach();
 
         if (_host is not null && _isMainWindowVisible)
         {

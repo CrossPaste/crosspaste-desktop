@@ -3,7 +3,7 @@
 //! Owns transient view state (search text, kind filter, monotonic query generation, stable-ID
 //! selection, expanded live subscription window, and unified cursor-loaded tail pages beyond
 //! `MAX_HISTORY_LIMIT`) while delegating querying and live updates to `crosspaste-ui-core`
-//! through [`LatestValueMailbox`].
+//! through [`CoalescedSubscription`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,13 +15,19 @@ use crosspaste_ui_core::{
     move_history_selection, reconcile_history_selection, resolve_primary_selected_index,
 };
 
-use crate::mailbox::LatestValueMailbox;
+use crate::mailbox::{CancelableHandle, CoalescedSubscription, CoalescingListener};
 use crate::stores::CancelableSubscription;
 
 /// Abstract subscription handle so [`HistoryStore`] can be unit-tested without a real runtime.
 pub trait HistorySubscription: Send + Sync {
     fn set_query(&self, query: HistoryQuery);
     fn cancel(&self);
+}
+
+impl CancelableHandle for Box<dyn HistorySubscription> {
+    fn cancel_handle(&self) {
+        self.as_ref().cancel();
+    }
 }
 
 impl HistorySubscription for SubscriptionHandle {
@@ -78,57 +84,9 @@ impl SyncProgressHost for AppHost {
     }
 }
 
-struct MailboxSyncProgressListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    mailbox: Arc<LatestValueMailbox<SyncProgressSnapshot>>,
-    schedule_wakeup: W,
-}
-
-impl<W> SyncProgressListener for MailboxSyncProgressListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    fn on_snapshot(&self, snapshot: SyncProgressSnapshot) {
-        if self.mailbox.push(snapshot) {
-            (self.schedule_wakeup)();
-        }
-    }
-}
-
-/// [`HistoryListener`] adapter that pushes snapshots into a [`LatestValueMailbox`] and triggers a
-/// single UI wakeup callback whenever the mailbox transitions from idle to scheduled.
-pub struct MailboxHistoryListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    mailbox: Arc<LatestValueMailbox<HistorySnapshot>>,
-    schedule_wakeup: W,
-}
-
-impl<W> MailboxHistoryListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    pub fn new(mailbox: Arc<LatestValueMailbox<HistorySnapshot>>, schedule_wakeup: W) -> Self {
-        Self {
-            mailbox,
-            schedule_wakeup,
-        }
-    }
-}
-
-impl<W> HistoryListener for MailboxHistoryListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    fn on_snapshot(&self, snapshot: HistorySnapshot) {
-        if self.mailbox.push(snapshot) {
-            (self.schedule_wakeup)();
-        }
-    }
-}
+/// [`HistoryListener`] adapter forwarding snapshots into a
+/// [`LatestValueMailbox`](crate::mailbox::LatestValueMailbox) with single-wakeup coalescing.
+pub type MailboxHistoryListener<W> = CoalescingListener<HistorySnapshot, W>;
 
 /// Unified request to fetch `pages` sequential cursor pages starting from the current live-head
 /// boundary (`base_query.after`). Used for both Load more beyond `MAX_HISTORY_LIMIT` and live
@@ -213,6 +171,127 @@ pub enum LoadMoreAction {
     FetchTail(TailFetchRequest),
 }
 
+struct CompletedTailFetch {
+    was_load_more: bool,
+    queued_load_more: bool,
+    fetched_boundary: Option<HistoryCursor>,
+    was_dirty: bool,
+}
+
+/// Encapsulates cursor-paginated tail rows beyond `MAX_HISTORY_LIMIT` together with single-worker
+/// in-flight request coordination and deferred selection reconciliation state.
+#[derive(Default)]
+struct TailPaginationState {
+    /// Additional rows loaded via cursor pagination beyond `MAX_HISTORY_LIMIT`.
+    items: Vec<PasteCardViewModel>,
+    next_cursor: Option<HistoryCursor>,
+    has_more: bool,
+    /// Target number of cursor pages beyond `MAX_HISTORY_LIMIT` (incremented immediately when
+    /// Load more starts so any live boundary shift rebases the in-flight request cleanly).
+    target_pages: usize,
+    next_request_id: u64,
+    /// Single active tail fetch ID shared by Load more and live boundary-shift refreshes.
+    active_request_id: Option<u64>,
+    /// Live-head boundary cursor used by the currently in-flight tail fetch.
+    active_boundary: Option<HistoryCursor>,
+    /// True when the active tail fetch was initiated by Load more (shows "Loading…").
+    active_is_load_more: bool,
+    /// True when the user clicked Load more while a background tail refresh was already in flight,
+    /// queuing an increased `target_pages` for the next coalesced fetch.
+    pending_load_more_queued: bool,
+    /// Coalesces live database invalidations that arrive while a tail fetch is already in flight
+    /// so at most one tail worker runs at a time.
+    dirty: bool,
+    pending_fetch: Option<TailFetchRequest>,
+    /// Remembers the primary selected item's pre-removal index across deferred tail refreshes
+    /// (including catch-up fetches) so deleting a selected card while paged past
+    /// `MAX_HISTORY_LIMIT` still selects the adjacent neighbor instead of jumping to index 0.
+    pending_reconcile_primary_idx: Option<usize>,
+}
+
+impl TailPaginationState {
+    fn is_in_flight(&self) -> bool {
+        self.active_request_id.is_some()
+    }
+
+    fn is_loading_more(&self) -> bool {
+        self.active_is_load_more || self.pending_load_more_queued
+    }
+
+    fn has_more(&self, head_has_more: bool) -> bool {
+        if self.target_pages == 0 || self.items.is_empty() {
+            head_has_more
+        } else {
+            self.has_more
+        }
+    }
+
+    fn clear_in_flight_flags(&mut self) {
+        self.active_request_id = None;
+        self.active_boundary = None;
+        self.active_is_load_more = false;
+        self.pending_load_more_queued = false;
+        self.dirty = false;
+        self.pending_fetch = None;
+    }
+
+    fn clear_pages_preserving_target(&mut self) {
+        self.items.clear();
+        self.next_cursor = None;
+        self.has_more = false;
+        self.clear_in_flight_flags();
+    }
+
+    fn reset(&mut self) {
+        self.target_pages = 0;
+        self.clear_pages_preserving_target();
+        self.pending_reconcile_primary_idx = None;
+    }
+
+    fn clear_and_free(&mut self) {
+        self.reset();
+        self.items = Vec::new();
+    }
+
+    fn issue_fetch(
+        &mut self,
+        generation: u64,
+        base_query: HistoryQuery,
+        cursor: HistoryCursor,
+        is_load_more: bool,
+    ) -> TailFetchRequest {
+        self.next_request_id = self.next_request_id.saturating_add(1);
+        let request_id = self.next_request_id;
+        self.active_request_id = Some(request_id);
+        self.active_boundary = Some(cursor);
+        self.active_is_load_more = is_load_more;
+        self.dirty = false;
+        TailFetchRequest {
+            request_id,
+            generation,
+            base_query,
+            pages: self.target_pages,
+        }
+    }
+
+    fn complete_active_fetch(&mut self, request_id: u64) -> Option<CompletedTailFetch> {
+        if self.active_request_id != Some(request_id) {
+            return None;
+        }
+        let completed = CompletedTailFetch {
+            was_load_more: self.active_is_load_more,
+            queued_load_more: self.pending_load_more_queued,
+            fetched_boundary: self.active_boundary.take(),
+            was_dirty: self.dirty,
+        };
+        self.active_request_id = None;
+        self.active_is_load_more = false;
+        self.pending_load_more_queued = false;
+        self.dirty = false;
+        Some(completed)
+    }
+}
+
 /// Presentation-layer state for the history list view.
 pub struct HistoryStore {
     search_text: String,
@@ -235,43 +314,18 @@ pub struct HistoryStore {
     head_items: Vec<PasteCardViewModel>,
     head_next_cursor: Option<HistoryCursor>,
     head_has_more: bool,
-    /// Additional rows loaded via cursor pagination beyond `MAX_HISTORY_LIMIT`.
-    tail_items: Vec<PasteCardViewModel>,
-    tail_next_cursor: Option<HistoryCursor>,
-    tail_has_more: bool,
-    /// Target number of cursor pages beyond `MAX_HISTORY_LIMIT` (incremented immediately when
-    /// Load more starts so any live boundary shift rebases the in-flight request cleanly).
-    tail_target_pages: usize,
-    /// Combined deduplicated view of `head_items` followed by `tail_items`.
+    /// Cursor-paginated tail state beyond `MAX_HISTORY_LIMIT`.
+    tail: TailPaginationState,
+    /// Combined deduplicated view of `head_items` followed by `tail.items`.
     items: Vec<PasteCardViewModel>,
     /// Ordered selection (supports Shift+click multi-selection; first/primary item is anchor).
     selected_ids: Vec<i64>,
-    /// Remembers the primary selected item's pre-removal index across deferred tail refreshes
-    /// (including catch-up fetches) so deleting a selected card while paged past
-    /// `MAX_HISTORY_LIMIT` still selects the adjacent neighbor instead of jumping to index 0.
-    pending_reconcile_primary_idx: Option<usize>,
     is_loading: bool,
     is_expanding_window: bool,
-    next_tail_request_id: u64,
-    /// Single active tail fetch ID shared by Load more and live boundary-shift refreshes.
-    active_tail_request_id: Option<u64>,
-    /// Live-head boundary cursor used by the currently in-flight tail fetch.
-    active_tail_boundary: Option<HistoryCursor>,
-    /// True when the active tail fetch was initiated by Load more (shows "Loading…").
-    active_tail_is_load_more: bool,
-    /// True when the user clicked Load more while a background tail refresh was already in flight,
-    /// queuing an increased `tail_target_pages` for the next coalesced fetch.
-    pending_load_more_queued: bool,
-    /// Coalesces live database invalidations that arrive while a tail fetch is already in flight
-    /// so at most one tail worker runs at a time.
-    tail_dirty: bool,
-    pending_tail_fetch: Option<TailFetchRequest>,
     error_message: Option<String>,
-    subscription: Option<Box<dyn HistorySubscription>>,
-    mailbox: Option<Arc<LatestValueMailbox<HistorySnapshot>>>,
+    subscription: CoalescedSubscription<HistorySnapshot, Box<dyn HistorySubscription>>,
     sync_progress: HashMap<i64, f32>,
-    sync_progress_sub: Option<Box<dyn CancelableSubscription>>,
-    sync_progress_mailbox: Option<Arc<LatestValueMailbox<SyncProgressSnapshot>>>,
+    sync_progress_sub: CoalescedSubscription<SyncProgressSnapshot>,
 }
 
 impl Default for HistoryStore {
@@ -301,28 +355,15 @@ impl HistoryStore {
             head_items: Vec::new(),
             head_next_cursor: None,
             head_has_more: false,
-            tail_items: Vec::new(),
-            tail_next_cursor: None,
-            tail_has_more: false,
-            tail_target_pages: 0,
+            tail: TailPaginationState::default(),
             items: Vec::new(),
             selected_ids: Vec::new(),
-            pending_reconcile_primary_idx: None,
             is_loading: false,
             is_expanding_window: false,
-            next_tail_request_id: 0,
-            active_tail_request_id: None,
-            active_tail_boundary: None,
-            active_tail_is_load_more: false,
-            pending_load_more_queued: false,
-            tail_dirty: false,
-            pending_tail_fetch: None,
             error_message: None,
-            subscription: None,
-            mailbox: None,
+            subscription: CoalescedSubscription::new(),
             sync_progress: HashMap::new(),
-            sync_progress_sub: None,
-            sync_progress_mailbox: None,
+            sync_progress_sub: CoalescedSubscription::new(),
         }
     }
 
@@ -445,11 +486,7 @@ impl HistoryStore {
         if self.head_next_cursor.is_none() {
             return false;
         }
-        if self.tail_target_pages == 0 || self.tail_items.is_empty() {
-            self.head_has_more
-        } else {
-            self.tail_has_more
-        }
+        self.tail.has_more(self.head_has_more)
     }
 
     pub fn is_loading(&self) -> bool {
@@ -459,7 +496,7 @@ impl HistoryStore {
     /// Returns `true` only for user-initiated pagination (window expansion or Load more),
     /// not for background tail refreshes triggered by live database updates.
     pub fn is_loading_more(&self) -> bool {
-        self.is_expanding_window || self.active_tail_is_load_more || self.pending_load_more_queued
+        self.is_expanding_window || self.tail.is_loading_more()
     }
 
     pub fn error_message(&self) -> Option<&str> {
@@ -467,7 +504,7 @@ impl HistoryStore {
     }
 
     pub fn is_attached(&self) -> bool {
-        self.subscription.is_some()
+        self.subscription.is_attached()
     }
 
     /// Records the immediate text shown in the search input before GTK's `search-changed` debounce
@@ -479,10 +516,10 @@ impl HistoryStore {
     /// Takes a pending tail-fetch request scheduled after a live head refresh shifted the
     /// `MAX_HISTORY_LIMIT` boundary while tail pages were loaded or in flight.
     pub fn take_tail_fetch_request(&mut self) -> Option<TailFetchRequest> {
-        self.pending_tail_fetch.take()
+        self.tail.pending_fetch.take()
     }
 
-    /// Attaches a live history subscription backed by a fresh [`LatestValueMailbox`].
+    /// Attaches a live history subscription backed by a fresh coalesced mailbox.
     pub fn attach<W>(&mut self, host: &dyn HistoryHost, schedule_wakeup: W) -> Result<(), UiError>
     where
         W: Fn() + Send + Sync + 'static,
@@ -494,45 +531,24 @@ impl HistoryStore {
         self.is_loading = true;
         self.error_message = None;
 
-        let mailbox = LatestValueMailbox::new();
-        let listener = Arc::new(MailboxHistoryListener::new(
-            mailbox.clone(),
-            schedule_wakeup,
-        ));
         let query = self.build_query(None, self.window_limit);
-
-        match host.subscribe_history(query, listener) {
-            Ok(subscription) => {
-                self.mailbox = Some(mailbox);
-                self.subscription = Some(subscription);
-                Ok(())
-            }
-            Err(err) => {
-                mailbox.close();
-                self.is_loading = false;
-                self.error_message = Some(err.to_string());
-                Err(err)
-            }
+        if let Err(err) = self.subscription.attach(schedule_wakeup, |listener| {
+            host.subscribe_history(query, listener)
+        }) {
+            self.is_loading = false;
+            self.error_message = Some(err.to_string());
+            return Err(err);
         }
+        Ok(())
     }
 
     /// Cancels the active subscription and closes the mailbox so queued updates are discarded.
     pub fn detach(&mut self) {
-        if let Some(mailbox) = self.mailbox.take() {
-            mailbox.close();
-        }
-        if let Some(subscription) = self.subscription.take() {
-            subscription.cancel();
-        }
+        self.subscription.detach();
         self.is_loading = false;
         self.is_expanding_window = false;
-        self.active_tail_request_id = None;
-        self.active_tail_boundary = None;
-        self.active_tail_is_load_more = false;
-        self.pending_load_more_queued = false;
-        self.tail_dirty = false;
-        self.pending_tail_fetch = None;
-        self.pending_reconcile_primary_idx = None;
+        self.tail.clear_in_flight_flags();
+        self.tail.pending_reconcile_primary_idx = None;
     }
 
     /// Cancels the active subscription AND releases all cached history items, pagination buffers,
@@ -543,10 +559,7 @@ impl HistoryStore {
         self.head_items = Vec::new();
         self.head_next_cursor = None;
         self.head_has_more = false;
-        self.tail_items = Vec::new();
-        self.tail_next_cursor = None;
-        self.tail_has_more = false;
-        self.tail_target_pages = 0;
+        self.tail.clear_and_free();
         self.items = Vec::new();
         self.selected_ids = Vec::new();
         self.window_limit = self.page_size;
@@ -557,10 +570,7 @@ impl HistoryStore {
     ///
     /// Returns `true` if view state changed and the GTK list should re-render.
     pub fn drain_mailbox(&mut self) -> bool {
-        let Some(mailbox) = self.mailbox.as_ref() else {
-            return false;
-        };
-        let Some(snapshot) = mailbox.take_latest() else {
+        let Some(snapshot) = self.subscription.take_latest() else {
             return false;
         };
         self.apply_snapshot(snapshot)
@@ -575,36 +585,20 @@ impl HistoryStore {
     where
         W: Fn() + Send + Sync + 'static,
     {
-        self.detach_sync_progress();
-        let mailbox = LatestValueMailbox::new();
-        let listener: Arc<dyn SyncProgressListener> = Arc::new(MailboxSyncProgressListener {
-            mailbox: mailbox.clone(),
-            schedule_wakeup,
-        });
-        let sub = host.subscribe_sync_progress(listener)?;
-        self.sync_progress_mailbox = Some(mailbox);
-        self.sync_progress_sub = Some(sub);
-        Ok(())
+        self.sync_progress_sub.attach(schedule_wakeup, |listener| {
+            host.subscribe_sync_progress(listener)
+        })
     }
 
     /// Cancels the active sync-progress subscription and closes its mailbox immediately.
     pub fn detach_sync_progress(&mut self) {
-        if let Some(mailbox) = self.sync_progress_mailbox.take() {
-            mailbox.close();
-        }
-        if let Some(sub) = self.sync_progress_sub.take() {
-            sub.cancel();
-        }
+        self.sync_progress_sub.detach();
     }
 
     /// Drains the latest coalesced sync-progress snapshot, updating the per-paste progress map.
     /// Returns `true` if a snapshot arrived.
     pub fn drain_sync_progress_mailbox(&mut self) -> bool {
-        let Some(snapshot) = self
-            .sync_progress_mailbox
-            .as_ref()
-            .and_then(|m| m.take_latest())
-        else {
+        let Some(snapshot) = self.sync_progress_sub.take_latest() else {
             return false;
         };
         self.sync_progress.clear();
@@ -671,7 +665,7 @@ impl HistoryStore {
     /// Selects the first card if available.
     pub fn select_first(&mut self) {
         self.selected_ids.clear();
-        self.pending_reconcile_primary_idx = None;
+        self.tail.pending_reconcile_primary_idx = None;
         if let Some(first) = self.items.first() {
             self.selected_ids.push(first.id);
         }
@@ -681,18 +675,8 @@ impl HistoryStore {
         self.window_limit = self.page_size;
         self.head_next_cursor = None;
         self.head_has_more = false;
-        self.tail_items.clear();
-        self.tail_next_cursor = None;
-        self.tail_has_more = false;
-        self.tail_target_pages = 0;
         self.is_expanding_window = false;
-        self.active_tail_request_id = None;
-        self.active_tail_boundary = None;
-        self.active_tail_is_load_more = false;
-        self.pending_load_more_queued = false;
-        self.tail_dirty = false;
-        self.pending_tail_fetch = None;
-        self.pending_reconcile_primary_idx = None;
+        self.tail.reset();
     }
 
     fn submit_updated_query(&mut self) {
@@ -700,16 +684,19 @@ impl HistoryStore {
         self.filter_generation = self.generation;
         self.reset_pagination_state();
         self.error_message = None;
-        if let Some(subscription) = self.subscription.as_ref() {
+        if self.subscription.is_attached() {
             self.is_loading = true;
-            subscription.set_query(self.build_query(None, self.window_limit));
+            let query = self.build_query(None, self.window_limit);
+            if let Some(subscription) = self.subscription.handle() {
+                subscription.set_query(query);
+            }
         }
     }
 
     /// Applies a revisioned live snapshot if it matches the current generation and is not older
     /// than the last applied revision.
     ///
-    /// When `tail_target_pages > 0` (either already loaded or an in-flight first Load more),
+    /// When `tail.target_pages > 0` (either already loaded or an in-flight first Load more),
     /// schedules a rebased [`TailFetchRequest`] from the updated `head_next_cursor` that
     /// supersedes any older in-flight tail fetch, preserving `selected_id` until it completes.
     pub fn apply_snapshot(&mut self, snapshot: HistorySnapshot) -> bool {
@@ -730,60 +717,43 @@ impl HistoryStore {
         self.head_has_more = snapshot.has_more;
 
         if is_new_filter {
-            self.tail_items.clear();
-            self.tail_next_cursor = None;
-            self.tail_has_more = false;
-            self.tail_target_pages = 0;
-            self.active_tail_request_id = None;
-            self.active_tail_boundary = None;
-            self.active_tail_is_load_more = false;
-            self.pending_load_more_queued = false;
-            self.tail_dirty = false;
-            self.pending_tail_fetch = None;
-        } else if self.tail_target_pages > 0 {
+            self.tail.reset();
+        } else if self.tail.target_pages > 0 {
             if let Some(cursor) = self.head_next_cursor {
-                if self.active_tail_request_id.is_some() {
+                if self.tail.is_in_flight() {
                     // Coalesce invalidations while one tail worker is already in flight so
                     // bursts of live snapshots never spawn redundant concurrent SQLite queries.
-                    self.tail_dirty = true;
+                    self.tail.dirty = true;
                 } else {
                     let req = self.issue_tail_fetch(cursor, false);
-                    self.pending_tail_fetch = Some(req);
+                    self.tail.pending_fetch = Some(req);
                 }
             } else {
                 // Result set currently fits inside the live head window; clear stale tail rows
-                // while retaining `tail_target_pages` so if the same query grows again later,
+                // while retaining `target_pages` so if the same query grows again later,
                 // the previously paged depth is rebuilt automatically.
-                self.tail_items.clear();
-                self.tail_next_cursor = None;
-                self.tail_has_more = false;
-                self.active_tail_request_id = None;
-                self.active_tail_boundary = None;
-                self.active_tail_is_load_more = false;
-                self.pending_load_more_queued = false;
-                self.tail_dirty = false;
-                self.pending_tail_fetch = None;
+                self.tail.clear_pages_preserving_target();
             }
         }
 
         let prev_primary_idx = if is_new_filter {
-            self.pending_reconcile_primary_idx = None;
+            self.tail.pending_reconcile_primary_idx = None;
             None
         } else {
             let item_ids: Vec<i64> = self.items.iter().map(|item| item.id).collect();
             resolve_primary_selected_index(&item_ids, &self.selected_ids)
                 .map(|idx| idx as usize)
-                .or(self.pending_reconcile_primary_idx)
+                .or(self.tail.pending_reconcile_primary_idx)
         };
         self.is_loading = false;
         self.is_expanding_window = false;
         self.error_message = None;
         self.rebuild_combined_items();
-        if self.active_tail_request_id.is_none() {
-            self.pending_reconcile_primary_idx = None;
+        if !self.tail.is_in_flight() {
+            self.tail.pending_reconcile_primary_idx = None;
             self.reconcile_selection(prev_primary_idx);
         } else {
-            self.pending_reconcile_primary_idx = prev_primary_idx;
+            self.tail.pending_reconcile_primary_idx = prev_primary_idx;
         }
         true
     }
@@ -794,7 +764,7 @@ impl HistoryStore {
     ///   the current generation and visible search text are settled.
     /// - While `window_limit < MAX_HISTORY_LIMIT` and a live subscription is active, advances
     ///   `generation` and expands `window_limit` via `set_query`.
-    /// - Beyond `MAX_HISTORY_LIMIT`, increments `tail_target_pages` immediately and issues a
+    /// - Beyond `MAX_HISTORY_LIMIT`, increments `tail.target_pages` immediately and issues a
     ///   unified [`TailFetchRequest`] from `head_next_cursor` so any concurrent live refresh
     ///   rebases it cleanly without races or dropped pages.
     pub fn request_load_more(&mut self) -> LoadMoreAction {
@@ -804,34 +774,30 @@ impl HistoryStore {
         let Some(cursor) = self.head_next_cursor else {
             return LoadMoreAction::None;
         };
-        let has_more = if self.tail_target_pages == 0 || self.tail_items.is_empty() {
-            self.head_has_more
-        } else {
-            self.tail_has_more
-        };
-        if !has_more {
+        if !self.tail.has_more(self.head_has_more) {
             return LoadMoreAction::None;
         }
 
-        if let Some(subscription) = self.subscription.as_ref()
-            && self.window_limit < MAX_HISTORY_LIMIT
-        {
+        if self.subscription.is_attached() && self.window_limit < MAX_HISTORY_LIMIT {
             self.generation = self.generation.saturating_add(1);
             self.window_limit = self
                 .window_limit
                 .saturating_add(self.page_size)
                 .min(MAX_HISTORY_LIMIT);
             self.is_expanding_window = true;
-            subscription.set_query(self.build_query(None, self.window_limit));
+            let query = self.build_query(None, self.window_limit);
+            if let Some(subscription) = self.subscription.handle() {
+                subscription.set_query(query);
+            }
             return LoadMoreAction::SubscriptionExpanded;
         }
 
-        self.tail_target_pages = self.tail_target_pages.saturating_add(1);
-        if self.active_tail_request_id.is_some() {
+        self.tail.target_pages = self.tail.target_pages.saturating_add(1);
+        if self.tail.is_in_flight() {
             // A background tail refresh is already running; increase the target depth and mark
             // it queued so the single worker immediately runs a follow-up fetch upon completion.
-            self.tail_dirty = true;
-            self.pending_load_more_queued = true;
+            self.tail.dirty = true;
+            self.tail.pending_load_more_queued = true;
             return LoadMoreAction::QueuedForNextTailFetch;
         }
 
@@ -850,25 +816,20 @@ impl HistoryStore {
         result: Result<TailFetchResult, UiError>,
         generation: u64,
     ) -> bool {
-        if generation != self.generation || self.active_tail_request_id != Some(request_id) {
+        if generation != self.generation {
             return false;
         }
-        let was_load_more = self.active_tail_is_load_more;
-        let queued_load_more = self.pending_load_more_queued;
-        let fetched_boundary = self.active_tail_boundary.take();
-        let was_dirty = self.tail_dirty;
-        self.active_tail_request_id = None;
-        self.active_tail_is_load_more = false;
-        self.pending_load_more_queued = false;
-        self.tail_dirty = false;
+        let Some(completed) = self.tail.complete_active_fetch(request_id) else {
+            return false;
+        };
 
         let latest_head_cursor = self.head_next_cursor;
-        let boundary_moved = fetched_boundary != latest_head_cursor;
+        let boundary_moved = completed.fetched_boundary != latest_head_cursor;
 
         let item_ids: Vec<i64> = self.items.iter().map(|item| item.id).collect();
         let prev_primary_idx = resolve_primary_selected_index(&item_ids, &self.selected_ids)
             .map(|idx| idx as usize)
-            .or(self.pending_reconcile_primary_idx);
+            .or(self.tail.pending_reconcile_primary_idx);
 
         match result {
             Ok(fetched) => {
@@ -880,33 +841,33 @@ impl HistoryStore {
                     self.head_next_cursor = fetched.head_next_cursor;
                     self.head_has_more = fetched.head_has_more;
                 }
-                self.tail_items = fetched.items;
-                self.tail_next_cursor = fetched.next_cursor;
-                self.tail_has_more = fetched.has_more;
+                self.tail.items = fetched.items;
+                self.tail.next_cursor = fetched.next_cursor;
+                self.tail.has_more = fetched.has_more;
                 self.rebuild_combined_items();
             }
             Err(err) => {
-                if was_load_more && !boundary_moved {
-                    self.tail_target_pages = self.tail_target_pages.saturating_sub(1);
+                if completed.was_load_more && !boundary_moved {
+                    self.tail.target_pages = self.tail.target_pages.saturating_sub(1);
                 }
                 self.error_message = Some(err.to_string());
             }
         }
 
-        if (was_dirty || boundary_moved || queued_load_more)
-            && self.tail_target_pages > 0
+        if (completed.was_dirty || boundary_moved || completed.queued_load_more)
+            && self.tail.target_pages > 0
             && let Some(cursor) = latest_head_cursor.or(self.head_next_cursor)
         {
             // Keep `selected_id` and its pre-removal index intact while a catch-up fetch is
             // pending (so a newly selected row temporarily absent from an older worker head is
             // restored once catch-up lands, and a deleted row falls back to its adjacent neighbor).
-            self.pending_reconcile_primary_idx = prev_primary_idx;
-            let follow_up = self.issue_tail_fetch(cursor, queued_load_more);
-            self.pending_tail_fetch = Some(follow_up);
+            self.tail.pending_reconcile_primary_idx = prev_primary_idx;
+            let follow_up = self.issue_tail_fetch(cursor, completed.queued_load_more);
+            self.tail.pending_fetch = Some(follow_up);
             return true;
         }
 
-        self.pending_reconcile_primary_idx = None;
+        self.tail.pending_reconcile_primary_idx = None;
         self.reconcile_selection(prev_primary_idx);
         true
     }
@@ -918,7 +879,7 @@ impl HistoryStore {
         {
             self.selected_ids.clear();
             self.selected_ids.push(paste_id);
-            self.pending_reconcile_primary_idx = None;
+            self.tail.pending_reconcile_primary_idx = None;
             true
         } else {
             false
@@ -936,17 +897,17 @@ impl HistoryStore {
         // those pending IDs instead of falling back to `items[0]` so Shift-clicking a visible card
         // never selects or pastes an unrelated first card; `apply_tail_fetch` will reconcile once
         // the refresh completes.
-        if shift_pressed && self.active_tail_request_id.is_some() && !self.selected_ids.is_empty() {
+        if shift_pressed && self.tail.is_in_flight() && !self.selected_ids.is_empty() {
             if let Some(pos) = self.selected_ids.iter().position(|&id| id == paste_id) {
                 if self.selected_ids.len() > 1 {
                     self.selected_ids.remove(pos);
-                    self.pending_reconcile_primary_idx = None;
+                    self.tail.pending_reconcile_primary_idx = None;
                     return true;
                 }
                 return false;
             }
             self.selected_ids.push(paste_id);
-            self.pending_reconcile_primary_idx = None;
+            self.tail.pending_reconcile_primary_idx = None;
             return true;
         }
 
@@ -955,7 +916,7 @@ impl HistoryStore {
             click_select_history_item(&item_ids, &self.selected_ids, paste_id, shift_pressed);
         if result.changed {
             self.selected_ids = result.selected_ids;
-            self.pending_reconcile_primary_idx = None;
+            self.tail.pending_reconcile_primary_idx = None;
             true
         } else {
             false
@@ -966,7 +927,7 @@ impl HistoryStore {
     /// stepping from the min/max multi-selected index and collapsing to the newly highlighted card
     /// (matching Kotlin `selectPrev` / `selectNext`).
     pub fn move_selection(&mut self, delta: isize) -> bool {
-        self.pending_reconcile_primary_idx = None;
+        self.tail.pending_reconcile_primary_idx = None;
         let item_ids: Vec<i64> = self.items.iter().map(|item| item.id).collect();
         let clamped_delta =
             i32::try_from(delta).unwrap_or(if delta < 0 { i32::MIN } else { i32::MAX });
@@ -976,18 +937,9 @@ impl HistoryStore {
     }
 
     fn issue_tail_fetch(&mut self, cursor: HistoryCursor, is_load_more: bool) -> TailFetchRequest {
-        self.next_tail_request_id = self.next_tail_request_id.saturating_add(1);
-        let request_id = self.next_tail_request_id;
-        self.active_tail_request_id = Some(request_id);
-        self.active_tail_boundary = Some(cursor);
-        self.active_tail_is_load_more = is_load_more;
-        self.tail_dirty = false;
-        TailFetchRequest {
-            request_id,
-            generation: self.generation,
-            base_query: self.build_query(Some(cursor), self.page_size),
-            pages: self.tail_target_pages,
-        }
+        let base_query = self.build_query(Some(cursor), self.page_size);
+        self.tail
+            .issue_fetch(self.generation, base_query, cursor, is_load_more)
     }
 
     fn build_query(&self, after: Option<HistoryCursor>, limit: u32) -> HistoryQuery {
@@ -1004,7 +956,7 @@ impl HistoryStore {
 
     fn rebuild_combined_items(&mut self) {
         let head_ids: Vec<i64> = self.head_items.iter().map(|item| item.id).collect();
-        let tail_ids: Vec<i64> = self.tail_items.iter().map(|item| item.id).collect();
+        let tail_ids: Vec<i64> = self.tail.items.iter().map(|item| item.id).collect();
         let indices = dedupe_head_and_tail_indices(&head_ids, &tail_ids);
         let mut combined =
             Vec::with_capacity(indices.head_indices.len() + indices.tail_indices.len());
@@ -1012,7 +964,7 @@ impl HistoryStore {
             combined.push(self.head_items[idx as usize].clone());
         }
         for idx in indices.tail_indices {
-            combined.push(self.tail_items[idx as usize].clone());
+            combined.push(self.tail.items[idx as usize].clone());
         }
         self.items = combined;
     }
@@ -2415,7 +2367,7 @@ mod tests {
         assert!(store.selected_ids().is_empty());
         assert_eq!(store.items.capacity(), 0);
         assert_eq!(store.head_items.capacity(), 0);
-        assert_eq!(store.tail_items.capacity(), 0);
+        assert_eq!(store.tail.items.capacity(), 0);
         assert!(!store.has_more());
     }
 }

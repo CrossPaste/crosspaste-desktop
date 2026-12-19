@@ -15,26 +15,7 @@ use crosspaste_ui_core::{
     ImportResult, StorageStatisticsViewModel, TransferProgressListener, UiError,
 };
 
-use crate::mailbox::LatestValueMailbox;
-
-struct MailboxTransferProgressListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    mailbox: Arc<LatestValueMailbox<f32>>,
-    schedule_wakeup: W,
-}
-
-impl<W> TransferProgressListener for MailboxTransferProgressListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    fn on_progress(&self, progress: f32) {
-        if self.mailbox.push(progress) {
-            (self.schedule_wakeup)();
-        }
-    }
-}
+use crate::mailbox::{CoalescingListener, LatestValueMailbox};
 
 /// Snapshot of active transfer UI state returned when draining coalesced transfer progress.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -168,10 +149,7 @@ impl StorageStore {
         }
         let mailbox = LatestValueMailbox::new();
         self.export_progress_mailbox = Some(mailbox.clone());
-        Arc::new(MailboxTransferProgressListener {
-            mailbox,
-            schedule_wakeup,
-        })
+        Arc::new(CoalescingListener::new(mailbox, schedule_wakeup))
     }
 
     /// Creates a fresh coalescing [`TransferProgressListener`] for an import job, closing any
@@ -188,10 +166,7 @@ impl StorageStore {
         }
         let mailbox = LatestValueMailbox::new();
         self.import_progress_mailbox = Some(mailbox.clone());
-        Arc::new(MailboxTransferProgressListener {
-            mailbox,
-            schedule_wakeup,
-        })
+        Arc::new(CoalescingListener::new(mailbox, schedule_wakeup))
     }
 
     /// Drains the latest coalesced export progress update into `export_state`.

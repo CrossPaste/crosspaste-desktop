@@ -3,23 +3,29 @@ using CrossPaste.FFI;
 namespace CrossPaste.Core;
 
 /// <summary>
-/// Thread-safe latest-value coalescing mailbox bridging background Rust callbacks onto
-/// <see cref="IUiDispatcher"/>. Rapid pushes overwrite any undrained older value and schedule at
-/// most one UI wakeup. Calling <see cref="Invalidate"/> synchronously marks the mailbox inactive
-/// and drops any buffered value so a detached store or closed window never receives stale updates.
+/// Common invalidation contract for FFI callback bridges backed by a coalescing mailbox or FIFO
+/// event queue.
 /// </summary>
-public sealed class UiCoalescingMailbox<T>
+public interface IInvalidatableBridge
 {
-    private readonly object _gate = new();
+    void Invalidate();
+}
+
+/// <summary>
+/// Shared thread-safe wakeup-coalescing drain scheduler for <see cref="UiCoalescingMailbox{T}"/>
+/// and <see cref="UiEventQueue{T}"/>, guaranteeing single-wakeup scheduling, safe rollback on
+/// rejected UI enqueue, and synchronous cancellation via <see cref="Invalidate"/>.
+/// </summary>
+public abstract class UiDrainScheduler<T>
+{
+    protected readonly object Gate = new();
     private readonly IUiDispatcher _dispatcher;
     private readonly Action<T> _onDeliver;
 
-    private T _pending = default!;
-    private bool _hasPending;
     private bool _drainScheduled;
     private bool _isActive = true;
 
-    public UiCoalescingMailbox(IUiDispatcher dispatcher, Action<T> onDeliver)
+    protected UiDrainScheduler(IUiDispatcher dispatcher, Action<T> onDeliver)
     {
         _dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
         _onDeliver = onDeliver ?? throw new ArgumentNullException(nameof(onDeliver));
@@ -29,7 +35,7 @@ public sealed class UiCoalescingMailbox<T>
     {
         get
         {
-            lock (_gate)
+            lock (Gate)
             {
                 return _isActive;
             }
@@ -39,15 +45,14 @@ public sealed class UiCoalescingMailbox<T>
     public void Push(T value)
     {
         bool shouldSchedule;
-        lock (_gate)
+        lock (Gate)
         {
             if (!_isActive)
             {
                 return;
             }
 
-            _pending = value;
-            _hasPending = true;
+            StoreLocked(value);
             if (_drainScheduled)
             {
                 return;
@@ -71,7 +76,7 @@ public sealed class UiCoalescingMailbox<T>
         {
             if (!enqueued)
             {
-                lock (_gate)
+                lock (Gate)
                 {
                     _drainScheduled = false;
                 }
@@ -81,13 +86,18 @@ public sealed class UiCoalescingMailbox<T>
 
     public void Invalidate()
     {
-        lock (_gate)
+        lock (Gate)
         {
             _isActive = false;
-            _hasPending = false;
-            _pending = default!;
+            ClearLocked();
         }
     }
+
+    protected abstract void StoreLocked(T value);
+
+    protected abstract bool TryTakeLocked(out T value);
+
+    protected abstract void ClearLocked();
 
     private void DrainOnUiThread()
     {
@@ -96,23 +106,16 @@ public sealed class UiCoalescingMailbox<T>
             while (true)
             {
                 T next;
-                lock (_gate)
+                lock (Gate)
                 {
                     if (!_isActive)
                     {
-                        _hasPending = false;
-                        _pending = default!;
+                        ClearLocked();
                         _drainScheduled = false;
                         return;
                     }
 
-                    if (_hasPending)
-                    {
-                        next = _pending;
-                        _pending = default!;
-                        _hasPending = false;
-                    }
-                    else
+                    if (!TryTakeLocked(out next))
                     {
                         _drainScheduled = false;
                         return;
@@ -124,7 +127,7 @@ public sealed class UiCoalescingMailbox<T>
         }
         catch
         {
-            lock (_gate)
+            lock (Gate)
             {
                 _drainScheduled = false;
             }
@@ -134,127 +137,208 @@ public sealed class UiCoalescingMailbox<T>
 }
 
 /// <summary>
+/// Thread-safe latest-value coalescing mailbox bridging background Rust callbacks onto
+/// <see cref="IUiDispatcher"/>. Rapid pushes overwrite any undrained older value and schedule at
+/// most one UI wakeup. Calling <see cref="UiDrainScheduler{T}.Invalidate"/> synchronously marks
+/// the mailbox inactive and drops any buffered value so a detached store or closed window never
+/// receives stale updates.
+/// </summary>
+public sealed class UiCoalescingMailbox<T> : UiDrainScheduler<T>
+{
+    private T _pending = default!;
+    private bool _hasPending;
+
+    public UiCoalescingMailbox(IUiDispatcher dispatcher, Action<T> onDeliver)
+        : base(dispatcher, onDeliver)
+    {
+    }
+
+    protected override void StoreLocked(T value)
+    {
+        _pending = value;
+        _hasPending = true;
+    }
+
+    protected override bool TryTakeLocked(out T value)
+    {
+        if (_hasPending)
+        {
+            value = _pending;
+            _pending = default!;
+            _hasPending = false;
+            return true;
+        }
+
+        value = default!;
+        return false;
+    }
+
+    protected override void ClearLocked()
+    {
+        _hasPending = false;
+        _pending = default!;
+    }
+}
+
+/// <summary>
 /// Thread-safe FIFO event queue with single-wakeup coalescing bridging discrete background Rust
 /// event streams (such as <see cref="NotificationListener"/>) onto <see cref="IUiDispatcher"/>.
 /// Unlike <see cref="UiCoalescingMailbox{T}"/>, pushing a new event never overwrites earlier
-/// undrained events. Calling <see cref="Invalidate"/> synchronously clears buffered events and
-/// stops delivery even if triggered inside an <c>onDeliver</c> callback.
+/// undrained events. Calling <see cref="UiDrainScheduler{T}.Invalidate"/> synchronously clears
+/// buffered events and stops delivery even if triggered inside an <c>onDeliver</c> callback.
 /// </summary>
-public sealed class UiEventQueue<T>
+public sealed class UiEventQueue<T> : UiDrainScheduler<T>
 {
-    private readonly object _gate = new();
-    private readonly IUiDispatcher _dispatcher;
-    private readonly Action<T> _onDeliver;
     private readonly Queue<T> _queue = new();
 
-    private bool _drainScheduled;
-    private bool _isActive = true;
-
     public UiEventQueue(IUiDispatcher dispatcher, Action<T> onDeliver)
+        : base(dispatcher, onDeliver)
     {
-        _dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
-        _onDeliver = onDeliver ?? throw new ArgumentNullException(nameof(onDeliver));
     }
 
-    public bool IsActive
+    protected override void StoreLocked(T value) => _queue.Enqueue(value);
+
+    protected override bool TryTakeLocked(out T value)
     {
-        get
+        if (_queue.Count > 0)
         {
-            lock (_gate)
+            value = _queue.Dequeue();
+            return true;
+        }
+
+        value = default!;
+        return false;
+    }
+
+    protected override void ClearLocked() => _queue.Clear();
+}
+
+/// <summary>
+/// Owns a paired <c>(IInvalidatableBridge, THandle)</c> subscription slot, enforcing uniform
+/// <c>Invalidate() -&gt; Cancel() -&gt; Dispose()</c> teardown ordering for both synchronous and
+/// async-attached stores (isomorphic with macOS <c>ManagedSubscription&lt;Handle&gt;</c> and
+/// Linux <c>CoalescedSubscription&lt;T, S&gt;</c>).
+/// </summary>
+public sealed class ManagedSubscription<THandle> : IDisposable
+    where THandle : class
+{
+    private readonly Action<THandle> _cancel;
+    private IInvalidatableBridge? _bridge;
+    private THandle? _handle;
+
+    public ManagedSubscription(Action<THandle> cancel)
+    {
+        _cancel = cancel ?? throw new ArgumentNullException(nameof(cancel));
+    }
+
+    public THandle? Handle => _handle;
+    public bool IsAttached => _handle is not null;
+
+    /// <summary>
+    /// Synchronously replaces any active subscription with <paramref name="bridge"/> and the handle
+    /// returned by <paramref name="subscribe"/>. If <paramref name="subscribe"/> throws, the newly
+    /// installed bridge is invalidated immediately before rethrowing.
+    /// </summary>
+    public void Attach(IInvalidatableBridge bridge, Func<THandle> subscribe)
+    {
+        Detach();
+        _bridge = bridge;
+        try
+        {
+            _handle = subscribe();
+        }
+        catch
+        {
+            bridge.Invalidate();
+            if (ReferenceEquals(_bridge, bridge))
             {
-                return _isActive;
+                _bridge = null;
             }
+            throw;
         }
     }
 
-    public void Push(T item)
+    /// <summary>
+    /// Installs <paramref name="bridge"/> as the pending listener before an async background
+    /// subscription completes, detaching any prior subscription first.
+    /// </summary>
+    public void BeginAsync(IInvalidatableBridge bridge, bool cancelPreviousInBackground = false)
     {
-        bool shouldSchedule;
-        lock (_gate)
+        Detach(cancelInBackground: cancelPreviousInBackground);
+        _bridge = bridge;
+    }
+
+    /// <summary>
+    /// Commits an asynchronously created <paramref name="handle"/> only when
+    /// <paramref name="bridge"/> is still the active pending bridge; otherwise cancels and
+    /// disposes <paramref name="handle"/> immediately.
+    /// </summary>
+    public bool TryCommitAsync(IInvalidatableBridge bridge, THandle handle)
+    {
+        if (!ReferenceEquals(_bridge, bridge))
         {
-            if (!_isActive)
-            {
-                return;
-            }
-
-            _queue.Enqueue(item);
-            if (_drainScheduled)
-            {
-                return;
-            }
-
-            _drainScheduled = true;
-            shouldSchedule = true;
+            SafeCancelAndDispose(handle);
+            return false;
         }
 
-        if (!shouldSchedule)
+        _handle = handle;
+        return true;
+    }
+
+    /// <summary>
+    /// Synchronously invalidates the listener bridge and cancels + disposes any active handle.
+    /// </summary>
+    public void Detach(bool cancelInBackground = false)
+    {
+        _bridge?.Invalidate();
+        _bridge = null;
+
+        var oldHandle = _handle;
+        _handle = null;
+        if (oldHandle is null)
         {
             return;
         }
 
-        var enqueued = false;
-        try
+        if (cancelInBackground)
         {
-            enqueued = _dispatcher.TryEnqueue(DrainOnUiThread);
+            _ = Task.Run(() => SafeCancelAndDispose(oldHandle));
         }
-        finally
+        else
         {
-            if (!enqueued)
-            {
-                lock (_gate)
-                {
-                    _drainScheduled = false;
-                }
-            }
+            SafeCancelAndDispose(oldHandle);
         }
     }
 
-    public void Invalidate()
-    {
-        lock (_gate)
-        {
-            _isActive = false;
-            _queue.Clear();
-        }
-    }
+    public void Dispose() => Detach();
 
-    private void DrainOnUiThread()
+    /// <summary>
+    /// Best-effort cancels and disposes a detached or uncommitted subscription handle using the
+    /// same teardown path as <see cref="Detach"/> and <see cref="TryCommitAsync"/>.
+    /// </summary>
+    public void CancelAndDispose(THandle handle) => SafeCancelAndDispose(handle);
+
+    private void SafeCancelAndDispose(THandle handle)
     {
         try
         {
-            while (true)
-            {
-                T next;
-                lock (_gate)
-                {
-                    if (!_isActive)
-                    {
-                        _queue.Clear();
-                        _drainScheduled = false;
-                        return;
-                    }
-
-                    if (_queue.Count > 0)
-                    {
-                        next = _queue.Dequeue();
-                    }
-                    else
-                    {
-                        _drainScheduled = false;
-                        return;
-                    }
-                }
-
-                _onDeliver(next);
-            }
+            _cancel(handle);
         }
         catch
         {
-            lock (_gate)
+            // Best-effort cancellation during teardown.
+        }
+
+        if (handle is IDisposable disposable)
+        {
+            try
             {
-                _drainScheduled = false;
+                disposable.Dispose();
             }
-            throw;
+            catch
+            {
+                // Best-effort disposal during teardown.
+            }
         }
     }
 }
@@ -264,40 +348,50 @@ public sealed class UiEventQueue<T>
 // =========================================================================
 
 /// <summary>
-/// Latest-value coalescing bridge for <see cref="HistoryListener"/>.
+/// Shared base class for replaceable-snapshot FFI listener bridges backed by
+/// <see cref="UiCoalescingMailbox{T}"/>.
 /// </summary>
-public sealed class HistoryListenerBridge : HistoryListener
+public abstract class CoalescingListenerBridge<T> : IInvalidatableBridge
 {
-    private readonly UiCoalescingMailbox<HistorySnapshot> _mailbox;
+    private readonly UiCoalescingMailbox<T> _mailbox;
 
-    public HistoryListenerBridge(IUiDispatcher dispatcher, Action<HistorySnapshot> onDeliver)
+    protected CoalescingListenerBridge(IUiDispatcher dispatcher, Action<T> onDeliver)
     {
-        _mailbox = new UiCoalescingMailbox<HistorySnapshot>(dispatcher, onDeliver);
+        _mailbox = new UiCoalescingMailbox<T>(dispatcher, onDeliver);
     }
 
     public void Invalidate() => _mailbox.Invalidate();
 
-    public void OnSnapshot(HistorySnapshot snapshot) => _mailbox.Push(snapshot);
+    protected void Push(T value) => _mailbox.Push(value);
+}
+
+/// <summary>
+/// Latest-value coalescing bridge for <see cref="HistoryListener"/>.
+/// </summary>
+public sealed class HistoryListenerBridge : CoalescingListenerBridge<HistorySnapshot>, HistoryListener
+{
+    public HistoryListenerBridge(IUiDispatcher dispatcher, Action<HistorySnapshot> onDeliver)
+        : base(dispatcher, onDeliver)
+    {
+    }
+
+    public void OnSnapshot(HistorySnapshot snapshot) => Push(snapshot);
 }
 
 /// <summary>
 /// Latest-value coalescing bridge for <see cref="SyncProgressListener"/>, matching macOS
 /// <c>SyncProgressListenerBridge</c> and Kotlin <c>PasteSyncProgressManager</c>.
 /// </summary>
-public sealed class SyncProgressListenerBridge : SyncProgressListener
+public sealed class SyncProgressListenerBridge : CoalescingListenerBridge<SyncProgressSnapshot>, SyncProgressListener
 {
     public const uint ProgressFillArgb = 0xFFC3_FF93u;
 
-    private readonly UiCoalescingMailbox<SyncProgressSnapshot> _mailbox;
-
     public SyncProgressListenerBridge(IUiDispatcher dispatcher, Action<SyncProgressSnapshot> onDeliver)
+        : base(dispatcher, onDeliver)
     {
-        _mailbox = new UiCoalescingMailbox<SyncProgressSnapshot>(dispatcher, onDeliver);
     }
 
-    public void Invalidate() => _mailbox.Invalidate();
-
-    public void OnSnapshot(SyncProgressSnapshot snapshot) => _mailbox.Push(snapshot);
+    public void OnSnapshot(SyncProgressSnapshot snapshot) => Push(snapshot);
 
     public static double? ComputeProgressFraction(PasteSyncProgressItem? item)
     {
@@ -309,148 +403,115 @@ public sealed class SyncProgressListenerBridge : SyncProgressListener
     }
 }
 
-internal sealed class DevicesListenerBridge : DevicesListener
+internal sealed class DevicesListenerBridge : CoalescingListenerBridge<DevicesSnapshot>, DevicesListener
 {
-    private readonly UiCoalescingMailbox<DevicesSnapshot> _mailbox;
-
     public DevicesListenerBridge(IUiDispatcher dispatcher, Action<DevicesSnapshot> onDeliver)
+        : base(dispatcher, onDeliver)
     {
-        _mailbox = new UiCoalescingMailbox<DevicesSnapshot>(dispatcher, onDeliver);
     }
 
-    public void Invalidate() => _mailbox.Invalidate();
-
-    public void OnDevicesChanged(DevicesSnapshot snapshot) => _mailbox.Push(snapshot);
+    public void OnDevicesChanged(DevicesSnapshot snapshot) => Push(snapshot);
 }
 
-internal sealed class SettingsListenerBridge : SettingsListener
+internal sealed class SettingsListenerBridge : CoalescingListenerBridge<SettingsSnapshot>, SettingsListener
 {
-    private readonly UiCoalescingMailbox<SettingsSnapshot> _mailbox;
-
     public SettingsListenerBridge(IUiDispatcher dispatcher, Action<SettingsSnapshot> onDeliver)
+        : base(dispatcher, onDeliver)
     {
-        _mailbox = new UiCoalescingMailbox<SettingsSnapshot>(dispatcher, onDeliver);
     }
 
-    public void Invalidate() => _mailbox.Invalidate();
-
-    public void OnSnapshot(SettingsSnapshot snapshot) => _mailbox.Push(snapshot);
+    public void OnSnapshot(SettingsSnapshot snapshot) => Push(snapshot);
 }
 
-internal sealed class NetworkInterfacesListenerBridge : NetworkInterfacesListener
+internal sealed class NetworkInterfacesListenerBridge
+    : CoalescingListenerBridge<NetworkInterfacesSnapshot>, NetworkInterfacesListener
 {
-    private readonly UiCoalescingMailbox<NetworkInterfacesSnapshot> _mailbox;
-
     public NetworkInterfacesListenerBridge(
         IUiDispatcher dispatcher,
         Action<NetworkInterfacesSnapshot> onDeliver)
+        : base(dispatcher, onDeliver)
     {
-        _mailbox = new UiCoalescingMailbox<NetworkInterfacesSnapshot>(dispatcher, onDeliver);
     }
 
-    public void Invalidate() => _mailbox.Invalidate();
-
-    public void OnSnapshot(NetworkInterfacesSnapshot snapshot) => _mailbox.Push(snapshot);
+    public void OnSnapshot(NetworkInterfacesSnapshot snapshot) => Push(snapshot);
 }
 
-internal sealed class NetworkProfileListenerBridge : NetworkProfileListener
+internal sealed class NetworkProfileListenerBridge
+    : CoalescingListenerBridge<NetworkProfileSnapshot>, NetworkProfileListener
 {
-    private readonly UiCoalescingMailbox<NetworkProfileSnapshot> _mailbox;
-
     public NetworkProfileListenerBridge(
         IUiDispatcher dispatcher,
         Action<NetworkProfileSnapshot> onDeliver)
+        : base(dispatcher, onDeliver)
     {
-        _mailbox = new UiCoalescingMailbox<NetworkProfileSnapshot>(dispatcher, onDeliver);
     }
 
-    public void Invalidate() => _mailbox.Invalidate();
-
-    public void OnSnapshot(NetworkProfileSnapshot snapshot) => _mailbox.Push(snapshot);
+    public void OnSnapshot(NetworkProfileSnapshot snapshot) => Push(snapshot);
 }
 
-internal sealed class LocaleListenerBridge : LocaleListener
+internal sealed class LocaleListenerBridge : CoalescingListenerBridge<LocaleSnapshot>, LocaleListener
 {
-    private readonly UiCoalescingMailbox<LocaleSnapshot> _mailbox;
-
     public LocaleListenerBridge(IUiDispatcher dispatcher, Action<LocaleSnapshot> onDeliver)
+        : base(dispatcher, onDeliver)
     {
-        _mailbox = new UiCoalescingMailbox<LocaleSnapshot>(dispatcher, onDeliver);
     }
 
-    public void Invalidate() => _mailbox.Invalidate();
-
-    public void OnLocaleChanged(LocaleSnapshot snapshot) => _mailbox.Push(snapshot);
+    public void OnLocaleChanged(LocaleSnapshot snapshot) => Push(snapshot);
 }
 
-internal sealed class ShortcutsListenerBridge : ShortcutsListener
+internal sealed class ShortcutsListenerBridge : CoalescingListenerBridge<ShortcutsSnapshot>, ShortcutsListener
 {
-    private readonly UiCoalescingMailbox<ShortcutsSnapshot> _mailbox;
-
     public ShortcutsListenerBridge(IUiDispatcher dispatcher, Action<ShortcutsSnapshot> onDeliver)
+        : base(dispatcher, onDeliver)
     {
-        _mailbox = new UiCoalescingMailbox<ShortcutsSnapshot>(dispatcher, onDeliver);
     }
 
-    public void Invalidate() => _mailbox.Invalidate();
-
-    public void OnSnapshot(ShortcutsSnapshot snapshot) => _mailbox.Push(snapshot);
+    public void OnSnapshot(ShortcutsSnapshot snapshot) => Push(snapshot);
 }
 
-internal sealed class NotificationCenterListenerBridge : NotificationCenterListener
+internal sealed class NotificationCenterListenerBridge
+    : CoalescingListenerBridge<NotificationCenterSnapshot>, NotificationCenterListener
 {
-    private readonly UiCoalescingMailbox<NotificationCenterSnapshot> _mailbox;
-
     public NotificationCenterListenerBridge(
         IUiDispatcher dispatcher,
         Action<NotificationCenterSnapshot> onDeliver)
+        : base(dispatcher, onDeliver)
     {
-        _mailbox = new UiCoalescingMailbox<NotificationCenterSnapshot>(dispatcher, onDeliver);
     }
 
-    public void Invalidate() => _mailbox.Invalidate();
-
-    public void OnSnapshot(NotificationCenterSnapshot snapshot) => _mailbox.Push(snapshot);
+    public void OnSnapshot(NotificationCenterSnapshot snapshot) => Push(snapshot);
 }
 
-internal sealed class PluginsListenerBridge : PluginsListener
+internal sealed class PluginsListenerBridge : CoalescingListenerBridge<PluginListSnapshot>, PluginsListener
 {
-    private readonly UiCoalescingMailbox<PluginListSnapshot> _mailbox;
-
     public PluginsListenerBridge(IUiDispatcher dispatcher, Action<PluginListSnapshot> onDeliver)
+        : base(dispatcher, onDeliver)
     {
-        _mailbox = new UiCoalescingMailbox<PluginListSnapshot>(dispatcher, onDeliver);
     }
 
-    public void Invalidate() => _mailbox.Invalidate();
-
-    public void OnPluginsChanged(PluginListSnapshot snapshot) => _mailbox.Push(snapshot);
+    public void OnPluginsChanged(PluginListSnapshot snapshot) => Push(snapshot);
 }
 
-internal sealed class TransferProgressListenerBridge : TransferProgressListener
+internal sealed class TransferProgressListenerBridge : CoalescingListenerBridge<double>, TransferProgressListener
 {
-    private readonly UiCoalescingMailbox<double> _mailbox;
-
     public TransferProgressListenerBridge(IUiDispatcher dispatcher, Action<double> onUpdate)
+        : base(dispatcher, onUpdate)
     {
-        _mailbox = new UiCoalescingMailbox<double>(dispatcher, onUpdate);
     }
-
-    public void Invalidate() => _mailbox.Invalidate();
 
     public void OnProgress(float progress)
     {
         var clamped = float.IsFinite(progress)
             ? Math.Clamp((double)progress, 0.0, 1.0)
             : 0.0;
-        _mailbox.Push(clamped);
+        Push(clamped);
     }
 }
 
 /// <summary>
 /// Ordered FIFO event bridge for discrete <see cref="NotificationListener"/> events.
 /// </summary>
-internal sealed class NotificationListenerBridge : NotificationListener
+internal sealed class NotificationListenerBridge : NotificationListener, IInvalidatableBridge
 {
     private readonly UiEventQueue<UiNotification> _queue;
 

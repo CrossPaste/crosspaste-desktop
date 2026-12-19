@@ -72,11 +72,7 @@ public final class BubbleEditorStore: ObservableObject {
                     self.loadError = nil
                 case let .failure(error):
                     self.session = nil
-                    if let cpError = error as? CrossPasteError {
-                        self.loadError = AppLifecycleController.describe(cpError)
-                    } else {
-                        self.loadError = error.localizedDescription
-                    }
+                    self.loadError = CrossPasteErrorFormatter.describe(error)
                 }
             }
         }

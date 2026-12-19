@@ -9,7 +9,7 @@ use crosspaste_ui_core::{
     translate_for_locale,
 };
 
-use crate::mailbox::LatestValueMailbox;
+use crate::mailbox::CoalescedSubscription;
 use crate::stores::CancelableSubscription;
 
 /// Abstract host seam for [`LocaleStore`] so it can be unit-tested without a live [`AppHost`].
@@ -30,31 +30,11 @@ impl LocaleHost for AppHost {
     }
 }
 
-struct MailboxLocaleListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    mailbox: Arc<LatestValueMailbox<LocaleSnapshot>>,
-    schedule_wakeup: W,
-}
-
-impl<W> LocaleListener for MailboxLocaleListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    fn on_locale_changed(&self, snapshot: LocaleSnapshot) {
-        if self.mailbox.push(snapshot) {
-            (self.schedule_wakeup)();
-        }
-    }
-}
-
 /// App-scoped GTK-free store owning active locale, RTL layout direction, and translation lookup.
 pub struct LocaleStore {
     locale_code: String,
     layout_direction: LayoutDirection,
-    subscription: Option<Box<dyn CancelableSubscription>>,
-    mailbox: Option<Arc<LatestValueMailbox<LocaleSnapshot>>>,
+    subscription: CoalescedSubscription<LocaleSnapshot>,
 }
 
 impl Default for LocaleStore {
@@ -68,8 +48,7 @@ impl LocaleStore {
         Self {
             locale_code: initial_locale.into(),
             layout_direction: LayoutDirection::LeftToRight,
-            subscription: None,
-            mailbox: None,
+            subscription: CoalescedSubscription::new(),
         }
     }
 
@@ -78,31 +57,18 @@ impl LocaleStore {
     where
         W: Fn() + Send + Sync + 'static,
     {
-        self.detach();
-        let mailbox = LatestValueMailbox::new();
-        let listener: Arc<dyn LocaleListener> = Arc::new(MailboxLocaleListener {
-            mailbox: mailbox.clone(),
-            schedule_wakeup,
-        });
-        let sub = host.subscribe_locale(listener)?;
-        self.mailbox = Some(mailbox);
-        self.subscription = Some(sub);
-        Ok(())
+        self.subscription
+            .attach(schedule_wakeup, |listener| host.subscribe_locale(listener))
     }
 
     /// Cancels the active subscription and closes the mailbox immediately.
     pub fn detach(&mut self) {
-        if let Some(mailbox) = self.mailbox.take() {
-            mailbox.close();
-        }
-        if let Some(sub) = self.subscription.take() {
-            sub.cancel();
-        }
+        self.subscription.detach();
     }
 
     /// Drains the latest coalesced locale snapshot, updating local state if present.
     pub fn drain_mailbox(&mut self) -> Option<LocaleSnapshot> {
-        let snapshot = self.mailbox.as_ref()?.take_latest()?;
+        let snapshot = self.subscription.take_latest()?;
         self.apply_snapshot(&snapshot);
         Some(snapshot)
     }

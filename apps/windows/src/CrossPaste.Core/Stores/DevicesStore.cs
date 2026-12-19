@@ -236,8 +236,8 @@ public sealed class DevicesStore : IDisposable
     private readonly object _queueLock = new();
 
     private ICrossPasteHost? _host;
-    private IDevicesSubscriptionHandle? _subscription;
-    private DevicesListenerBridge? _listenerBridge;
+    private readonly ManagedSubscription<IDevicesSubscriptionHandle> _subscription =
+        new(static handle => handle.Cancel());
     private DevicesSnapshot _snapshot;
     private DevicesDialog? _activeDialog;
     private bool _offlineExpanded;
@@ -346,10 +346,9 @@ public sealed class DevicesStore : IDisposable
         }
 
         var bridge = new DevicesListenerBridge(_dispatcher, ApplySnapshot);
-        _listenerBridge = bridge;
         try
         {
-            _subscription = host.SubscribeDevices(bridge);
+            _subscription.Attach(bridge, () => host.SubscribeDevices(bridge));
         }
         catch
         {
@@ -362,27 +361,7 @@ public sealed class DevicesStore : IDisposable
 
     public void Detach()
     {
-        _listenerBridge?.Invalidate();
-        _listenerBridge = null;
-
-        if (_subscription is not null)
-        {
-            try
-            {
-                _subscription.Cancel();
-            }
-            catch
-            {
-                // Best-effort cancellation during teardown.
-            }
-
-            if (_subscription is IDisposable disposable)
-            {
-                disposable.Dispose();
-            }
-
-            _subscription = null;
-        }
+        _subscription.Detach();
 
         CancelRenewTimer();
         _appliedLocalPairingAcceptanceActive = false;

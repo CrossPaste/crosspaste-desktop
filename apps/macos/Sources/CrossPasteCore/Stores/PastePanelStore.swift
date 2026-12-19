@@ -46,8 +46,7 @@ public final class PastePanelStore: ObservableObject {
         attributes: .concurrent
     )
     private var host: AppHostProtocol?
-    private var subscriptionHandle: SubscriptionHandleProtocol?
-    private var listenerBridge: HistoryListenerBridge?
+    private let subscription = ManagedSubscription<any SubscriptionHandleProtocol> { $0.cancel() }
     private var subscriptionEpoch: UInt64 = 0
     private var isSubscribed: Bool = false
     private var lastAppliedRevision: UInt64 = 0
@@ -119,21 +118,17 @@ public final class PastePanelStore: ObservableObject {
         let bridge = HistoryListenerBridge { [weak self] snapshot in
             self?.applySnapshot(snapshot)
         }
-        self.listenerBridge = bridge
+        self.subscription.beginAsync(bridge: bridge, cancelPreviousOn: workQueue)
 
         workQueue.async { [weak self] in
             do {
                 let handle = try host.subscribeHistory(initialQuery: query, listener: bridge)
                 Task { @MainActor [weak self] in
-                    guard let self else {
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else {
                         handle.cancel()
                         return
                     }
-                    guard self.isSubscribed, self.subscriptionEpoch == epoch, self.listenerBridge === bridge else {
-                        handle.cancel()
-                        return
-                    }
-                    self.subscriptionHandle = handle
+                    self.subscription.commitAsync(handle, for: bridge)
                 }
             } catch {
                 // Keep store idle if host is shutting down.
@@ -148,16 +143,8 @@ public final class PastePanelStore: ObservableObject {
         isRefreshingTail = false
         pendingLoadMore = false
         loadedExtraLimit = 0
-        listenerBridge?.invalidate()
-        listenerBridge = nil
-        let oldHandle = subscriptionHandle
-        subscriptionHandle = nil
+        subscription.detach(cancelOn: workQueue)
         host = nil
-        if let oldHandle {
-            workQueue.async {
-                oldHandle.cancel()
-            }
-        }
     }
 
     /// Loads the next page of history items when the tail comes into view.
@@ -282,15 +269,10 @@ public final class PastePanelStore: ObservableObject {
                     }
                     self.isPasteInFlight = false
                 }
-            } catch let error as CrossPasteError {
-                Task { @MainActor [weak self] in
-                    self?.isPasteInFlight = false
-                    onComplete?(.failed(message: AppLifecycleController.describe(error)))
-                }
             } catch {
                 Task { @MainActor [weak self] in
                     self?.isPasteInFlight = false
-                    onComplete?(.failed(message: error.localizedDescription))
+                    onComplete?(.failed(message: CrossPasteErrorFormatter.describe(error)))
                 }
             }
         }

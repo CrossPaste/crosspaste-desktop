@@ -229,4 +229,88 @@ public sealed class UiMailboxesTests
         dispatcher.DrainAll();
         Assert.Single(delivered);
     }
+
+    private sealed class RecordingBridge(string name, List<string> log) : IInvalidatableBridge
+    {
+        public bool Invalidated { get; private set; }
+
+        public void Invalidate()
+        {
+            Invalidated = true;
+            log.Add($"invalidate:{name}");
+        }
+    }
+
+    private sealed class RecordingHandle(string name, List<string> log) : IDisposable
+    {
+        public bool Cancelled { get; private set; }
+        public bool Disposed { get; private set; }
+
+        public void Cancel()
+        {
+            Cancelled = true;
+            log.Add($"cancel:{name}");
+        }
+
+        public void Dispose()
+        {
+            Disposed = true;
+            log.Add($"dispose:{name}");
+        }
+    }
+
+    [Fact]
+    public void ManagedSubscription_EnforcesInvalidateCancelDisposeOrderAndCleansUpOnThrow()
+    {
+        var log = new List<string>();
+        using var sub = new ManagedSubscription<RecordingHandle>(static h => h.Cancel());
+
+        var b1 = new RecordingBridge("1", log);
+        sub.Attach(b1, () => new RecordingHandle("1", log));
+        Assert.True(sub.IsAttached);
+
+        // Replacing invalidates, cancels, and disposes the prior subscription first.
+        var b2 = new RecordingBridge("2", log);
+        sub.Attach(b2, () => new RecordingHandle("2", log));
+        Assert.Equal(["invalidate:1", "cancel:1", "dispose:1"], log);
+
+        // Throwing subscribe invalidates the failed bridge immediately.
+        var b3 = new RecordingBridge("3", log);
+        Assert.Throws<InvalidOperationException>(() =>
+            sub.Attach(b3, () => throw new InvalidOperationException("boom")));
+        Assert.True(b3.Invalidated);
+        Assert.False(sub.IsAttached);
+        Assert.Equal(
+            ["invalidate:1", "cancel:1", "dispose:1", "invalidate:2", "cancel:2", "dispose:2", "invalidate:3"],
+            log);
+    }
+
+    [Fact]
+    public void ManagedSubscription_AsyncCommitCancelsStaleHandleAfterDetach()
+    {
+        var log = new List<string>();
+        using var sub = new ManagedSubscription<RecordingHandle>(static h => h.Cancel());
+
+        var b1 = new RecordingBridge("1", log);
+        sub.BeginAsync(b1);
+        sub.Detach();
+
+        var stale = new RecordingHandle("stale", log);
+        Assert.False(sub.TryCommitAsync(b1, stale));
+        Assert.True(stale.Cancelled);
+        Assert.True(stale.Disposed);
+        Assert.False(sub.IsAttached);
+
+        var b2 = new RecordingBridge("2", log);
+        sub.BeginAsync(b2);
+        var active = new RecordingHandle("active", log);
+        Assert.True(sub.TryCommitAsync(b2, active));
+        Assert.False(active.Cancelled);
+        Assert.True(sub.IsAttached);
+
+        sub.Detach();
+        Assert.True(active.Cancelled);
+        Assert.True(active.Disposed);
+        Assert.False(sub.IsAttached);
+    }
 }

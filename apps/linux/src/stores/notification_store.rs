@@ -13,7 +13,7 @@ use crosspaste_ui_core::{
     UiNotification,
 };
 
-use crate::mailbox::{LatestValueMailbox, OrderedEventQueue};
+use crate::mailbox::{CoalescedSubscription, QueuedSubscription};
 use crate::stores::CancelableSubscription;
 
 /// Abstract host seam for [`NotificationStore`].
@@ -47,44 +47,6 @@ impl NotificationHost for AppHost {
     }
 }
 
-struct QueueNotificationListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    queue: Arc<OrderedEventQueue<UiNotification>>,
-    schedule_wakeup: W,
-}
-
-impl<W> NotificationListener for QueueNotificationListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    fn on_notification(&self, notification: UiNotification) {
-        if self.queue.push(notification) {
-            (self.schedule_wakeup)();
-        }
-    }
-}
-
-struct MailboxSavedNotificationsListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    mailbox: Arc<LatestValueMailbox<NotificationCenterSnapshot>>,
-    schedule_wakeup: W,
-}
-
-impl<W> NotificationCenterListener for MailboxSavedNotificationsListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    fn on_snapshot(&self, snapshot: NotificationCenterSnapshot) {
-        if self.mailbox.push(snapshot) {
-            (self.schedule_wakeup)();
-        }
-    }
-}
-
 /// Outcome returned by [`NotificationStore::apply_load_result`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotificationLoadOutcome {
@@ -103,11 +65,8 @@ pub struct NotificationClearOutcome {
 
 /// App-scoped GTK-free store for live discrete notifications and Notification Center history.
 pub struct NotificationStore {
-    live_queue: Option<Arc<OrderedEventQueue<UiNotification>>>,
-    live_sub: Option<Box<dyn CancelableSubscription>>,
-
-    saved_mailbox: Option<Arc<LatestValueMailbox<NotificationCenterSnapshot>>>,
-    saved_sub: Option<Box<dyn CancelableSubscription>>,
+    live_sub: QueuedSubscription<UiNotification>,
+    saved_sub: CoalescedSubscription<NotificationCenterSnapshot>,
 
     saved_notifications: Option<NotificationCenterSnapshot>,
     loaded: bool,
@@ -125,10 +84,8 @@ impl Default for NotificationStore {
 impl NotificationStore {
     pub fn new() -> Self {
         Self {
-            live_queue: None,
-            live_sub: None,
-            saved_mailbox: None,
-            saved_sub: None,
+            live_sub: QueuedSubscription::new(),
+            saved_sub: CoalescedSubscription::new(),
             saved_notifications: None,
             loaded: false,
             load_failed: false,
@@ -145,16 +102,9 @@ impl NotificationStore {
     where
         W: Fn() + Send + Sync + 'static,
     {
-        self.detach_live();
-        let queue = OrderedEventQueue::new();
-        let listener: Arc<dyn NotificationListener> = Arc::new(QueueNotificationListener {
-            queue: queue.clone(),
-            schedule_wakeup,
-        });
-        let sub = host.subscribe_notifications(listener)?;
-        self.live_queue = Some(queue);
-        self.live_sub = Some(sub);
-        Ok(())
+        self.live_sub.attach(schedule_wakeup, |listener| {
+            host.subscribe_notifications(listener)
+        })
     }
 
     pub fn attach_saved<W>(
@@ -165,35 +115,17 @@ impl NotificationStore {
     where
         W: Fn() + Send + Sync + 'static,
     {
-        self.detach_saved();
-        let mailbox = LatestValueMailbox::new();
-        let listener: Arc<dyn NotificationCenterListener> =
-            Arc::new(MailboxSavedNotificationsListener {
-                mailbox: mailbox.clone(),
-                schedule_wakeup,
-            });
-        let sub = host.subscribe_saved_notifications(listener)?;
-        self.saved_mailbox = Some(mailbox);
-        self.saved_sub = Some(sub);
-        Ok(())
+        self.saved_sub.attach(schedule_wakeup, |listener| {
+            host.subscribe_saved_notifications(listener)
+        })
     }
 
     pub fn detach_live(&mut self) {
-        if let Some(queue) = self.live_queue.take() {
-            queue.close();
-        }
-        if let Some(sub) = self.live_sub.take() {
-            sub.cancel();
-        }
+        self.live_sub.detach();
     }
 
     pub fn detach_saved(&mut self) {
-        if let Some(mailbox) = self.saved_mailbox.take() {
-            mailbox.close();
-        }
-        if let Some(sub) = self.saved_sub.take() {
-            sub.cancel();
-        }
+        self.saved_sub.detach();
     }
 
     pub fn detach(&mut self) {
@@ -206,13 +138,13 @@ impl NotificationStore {
     /// Using `pop_next` in a drain loop ensures that if handling a notification closes/detaches
     /// the store, any remaining queued notifications are dropped immediately.
     pub fn pop_next_live_notification(&self) -> Option<UiNotification> {
-        self.live_queue.as_ref()?.pop_next()
+        self.live_sub.pop_next()
     }
 
     /// Drains the latest coalesced Notification Center snapshot and applies it if its revision
     /// does not regress. Returns `true` when `saved_notifications` changed.
     pub fn drain_saved_mailbox(&mut self) -> bool {
-        let Some(snapshot) = self.saved_mailbox.as_ref().and_then(|m| m.take_latest()) else {
+        let Some(snapshot) = self.saved_sub.take_latest() else {
             return false;
         };
         self.apply_saved_snapshot(snapshot)

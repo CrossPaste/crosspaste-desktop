@@ -77,8 +77,7 @@ public final class ShortcutsStore: ObservableObject {
 
     private weak var localeStore: LocaleStore?
     private var host: AppHostProtocol?
-    private var subscription: ShortcutsSubscriptionHandle?
-    private var listenerBridge: ShortcutsListenerBridge?
+    private let subscription = ManagedSubscription<ShortcutsSubscriptionHandle> { $0.cancel() }
     private var appliedHostRevision: UInt64 = 0
 
     public init(
@@ -134,19 +133,17 @@ public final class ShortcutsStore: ObservableObject {
         let bridge = ShortcutsListenerBridge { [weak self] next in
             self?.applySnapshot(next, enforceMonotonicRevision: true)
         }
-        self.listenerBridge = bridge
         do {
-            self.subscription = try host.subscribeShortcuts(listener: bridge)
+            try subscription.attach(bridge: bridge) {
+                try host.subscribeShortcuts(listener: bridge)
+            }
         } catch {
             // Host may already be shutting down; retain the last known snapshot.
         }
     }
 
     public func detach() {
-        listenerBridge?.invalidate()
-        listenerBridge = nil
-        subscription?.cancel()
-        subscription = nil
+        subscription.detach()
         host = nil
         isAttached = false
         appliedHostRevision = 0
@@ -179,11 +176,8 @@ public final class ShortcutsStore: ObservableObject {
                 applySnapshot(next, enforceMonotonicRevision: true)
             }
             return result
-        } catch let error as CrossPasteError {
-            lastErrorMessage = AppLifecycleController.describe(error)
-            return nil
         } catch {
-            lastErrorMessage = error.localizedDescription
+            lastErrorMessage = CrossPasteErrorFormatter.describe(error)
             return nil
         }
     }

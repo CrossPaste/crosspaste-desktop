@@ -34,8 +34,7 @@ public final class PluginsStore: ObservableObject {
     }
 
     private var host: AppHostProtocol?
-    private var subscription: PluginsSubscriptionHandle?
-    private var listenerBridge: PluginsListenerBridge?
+    private let subscription = ManagedSubscription<PluginsSubscriptionHandle> { $0.cancel() }
     private var lastRevision: UInt64 = 0
 
     private let managementQueue = DispatchQueue(
@@ -68,15 +67,13 @@ public final class PluginsStore: ObservableObject {
         let listener = PluginsListenerBridge { [weak self] snapshot in
             self?.apply(snapshot: snapshot)
         }
-        listenerBridge = listener
-        subscription = try? host.subscribePlugins(listener: listener)
+        try? subscription.attach(bridge: listener) {
+            try host.subscribePlugins(listener: listener)
+        }
     }
 
     public func detach() {
-        listenerBridge?.invalidate()
-        listenerBridge = nil
-        subscription?.cancel()
-        subscription = nil
+        subscription.detach()
         host = nil
         lastRevision = 0
         isReloading = false

@@ -17,10 +17,10 @@ public sealed class NotificationStore : IDisposable
     private readonly Dictionary<ulong, CancellationTokenSource> _expiryTokens = new();
 
     private ICrossPasteHost? _host;
-    private INotificationSubscriptionHandle? _subscription;
-    private NotificationListenerBridge? _listenerBridge;
-    private INotificationCenterSubscriptionHandle? _centerSubscription;
-    private NotificationCenterListenerBridge? _centerListenerBridge;
+    private readonly ManagedSubscription<INotificationSubscriptionHandle> _notificationSubscription =
+        new(static handle => handle.Cancel());
+    private readonly ManagedSubscription<INotificationCenterSubscriptionHandle> _centerSubscription =
+        new(static handle => handle.Cancel());
     private ulong _localIdSeed = 1_000_000;
     private ulong _appliedCenterRevision;
     private int _attachGeneration;
@@ -94,10 +94,9 @@ public sealed class NotificationStore : IDisposable
         var generation = Interlocked.Increment(ref _attachGeneration);
 
         var bridge = new NotificationListenerBridge(_dispatcher, Enqueue);
-        _listenerBridge = bridge;
         try
         {
-            _subscription = host.SubscribeNotifications(bridge);
+            _notificationSubscription.Attach(bridge, () => host.SubscribeNotifications(bridge));
         }
         catch
         {
@@ -111,10 +110,9 @@ public sealed class NotificationStore : IDisposable
                 ApplyCenterSnapshot(snapshot);
             }
         });
-        _centerListenerBridge = centerBridge;
         try
         {
-            _centerSubscription = host.SubscribeSavedNotifications(centerBridge);
+            _centerSubscription.Attach(centerBridge, () => host.SubscribeSavedNotifications(centerBridge));
         }
         catch
         {
@@ -128,47 +126,8 @@ public sealed class NotificationStore : IDisposable
     {
         Interlocked.Increment(ref _attachGeneration);
 
-        _listenerBridge?.Invalidate();
-        _listenerBridge = null;
-
-        if (_subscription is not null)
-        {
-            try
-            {
-                _subscription.Cancel();
-            }
-            catch
-            {
-                // Best-effort cancellation during teardown.
-            }
-
-            if (_subscription is IDisposable disposable)
-            {
-                disposable.Dispose();
-            }
-            _subscription = null;
-        }
-
-        _centerListenerBridge?.Invalidate();
-        _centerListenerBridge = null;
-
-        if (_centerSubscription is not null)
-        {
-            try
-            {
-                _centerSubscription.Cancel();
-            }
-            catch
-            {
-                // Best-effort cancellation during teardown.
-            }
-
-            if (_centerSubscription is IDisposable centerDisposable)
-            {
-                centerDisposable.Dispose();
-            }
-            _centerSubscription = null;
-        }
+        _notificationSubscription.Detach();
+        _centerSubscription.Detach();
 
         CancelAllExpiryTimers();
         _host = null;

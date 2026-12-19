@@ -552,8 +552,8 @@ public sealed class ShortcutsStore : IDisposable
     private readonly LocaleStore? _localeStore;
 
     private ICrossPasteHost? _host;
-    private IShortcutsSubscriptionHandle? _subscription;
-    private ShortcutsListenerBridge? _listenerBridge;
+    private readonly ManagedSubscription<IShortcutsSubscriptionHandle> _subscription =
+        new(static handle => handle.Cancel());
     private ShortcutsSnapshot _snapshot;
     private ShortcutKeyViewModel[] _keyCatalog;
     private ulong _appliedHostRevision;
@@ -692,10 +692,9 @@ public sealed class ShortcutsStore : IDisposable
         var bridge = new ShortcutsListenerBridge(
             _dispatcher,
             next => ApplySnapshot(next, enforceMonotonicRevision: true));
-        _listenerBridge = bridge;
         try
         {
-            _subscription = host.SubscribeShortcuts(bridge);
+            _subscription.Attach(bridge, () => host.SubscribeShortcuts(bridge));
         }
         catch
         {
@@ -705,27 +704,7 @@ public sealed class ShortcutsStore : IDisposable
 
     public void Detach()
     {
-        _listenerBridge?.Invalidate();
-        _listenerBridge = null;
-
-        if (_subscription is not null)
-        {
-            try
-            {
-                _subscription.Cancel();
-            }
-            catch
-            {
-                // Best-effort cancellation during teardown.
-            }
-
-            if (_subscription is IDisposable disposable)
-            {
-                disposable.Dispose();
-            }
-            _subscription = null;
-        }
-
+        _subscription.Detach();
         _host = null;
         _appliedHostRevision = 0;
     }

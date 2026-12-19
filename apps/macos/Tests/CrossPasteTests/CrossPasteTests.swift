@@ -50,6 +50,18 @@ private final class NoOpSubscriptionHandle: SubscriptionHandle, @unchecked Senda
     override func isCancelled() -> Bool { false }
 }
 
+private final class NoOpDevicesSubscriptionHandle: DevicesSubscriptionHandle, @unchecked Sendable {
+    init() {
+        super.init(noHandle: .init())
+    }
+
+    required init(unsafeFromHandle handle: UInt64) {
+        super.init(unsafeFromHandle: handle)
+    }
+
+    override func cancel() {}
+}
+
 private final class FakeSubscriptionHandle: SubscriptionHandleProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var _queries: [HistoryQuery] = []
@@ -557,7 +569,7 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         lock.lock()
         lastDevicesListener = listener
         lock.unlock()
-        throw CrossPasteError.HostStopped
+        return NoOpDevicesSubscriptionHandle()
     }
 
     func refreshAllDevices() throws {}

@@ -441,9 +441,6 @@ public final class StorageStore: ObservableObject {
     }
 
     private static func describeError(_ error: Error) -> String {
-        if let cpError = error as? CrossPasteError {
-            return AppLifecycleController.describe(cpError)
-        }
-        return error.localizedDescription
+        CrossPasteErrorFormatter.describe(error)
     }
 }

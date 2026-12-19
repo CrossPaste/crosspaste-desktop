@@ -17,8 +17,7 @@ public final class LocaleStore: ObservableObject {
     public var onLocaleChanged: ((LocaleSnapshot) -> Void)?
 
     private var host: AppHostProtocol?
-    private var subscription: LocaleSubscriptionHandle?
-    private var listenerBridge: LocaleListenerBridge?
+    private let subscription = ManagedSubscription<LocaleSubscriptionHandle> { $0.cancel() }
 
     public init(initialLocale: String = "en") {
         let all = CrossPasteFFI.supportedLocales()
@@ -57,19 +56,17 @@ public final class LocaleStore: ObservableObject {
         let bridge = LocaleListenerBridge { [weak self] next in
             self?.applySnapshot(next)
         }
-        self.listenerBridge = bridge
         do {
-            self.subscription = try host.subscribeLocale(listener: bridge)
+            try subscription.attach(bridge: bridge) {
+                try host.subscribeLocale(listener: bridge)
+            }
         } catch {
             // Host may already be shutting down; retain the last known snapshot.
         }
     }
 
     public func detach() {
-        listenerBridge?.invalidate()
-        listenerBridge = nil
-        subscription?.cancel()
-        subscription = nil
+        subscription.detach()
         host = nil
     }
 

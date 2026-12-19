@@ -105,8 +105,7 @@ public final class DevicesStore: ObservableObject {
     public var onRequestShowMainWindow: (() -> Void)?
 
     private var host: AppHostProtocol?
-    private var subscription: DevicesSubscriptionHandle?
-    private var listenerBridge: DevicesListenerBridge?
+    private let subscription = ManagedSubscription<DevicesSubscriptionHandle> { $0.cancel() }
     private var appliedRevision: UInt64 = 0
     private var lastShowPairingCodeSeq: UInt64 = 0
     private var hasObservedInitialSnapshot = false
@@ -180,9 +179,10 @@ public final class DevicesStore: ObservableObject {
         let bridge = DevicesListenerBridge { [weak self] next in
             self?.applySnapshot(next)
         }
-        self.listenerBridge = bridge
         do {
-            self.subscription = try host.subscribeDevices(listener: bridge)
+            try subscription.attach(bridge: bridge) {
+                try host.subscribeDevices(listener: bridge)
+            }
         } catch {
             // Keep current snapshot if live subscription fails.
         }
@@ -192,10 +192,7 @@ public final class DevicesStore: ObservableObject {
     }
 
     public func detach() {
-        listenerBridge?.invalidate()
-        listenerBridge = nil
-        subscription?.cancel()
-        subscription = nil
+        subscription.detach()
         localPairingRenewTask?.cancel()
         localPairingRenewTask = nil
         appliedLocalPairingAcceptanceActive = false

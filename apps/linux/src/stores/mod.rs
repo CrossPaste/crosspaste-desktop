@@ -78,9 +78,7 @@ impl AppStores {
 
 /// Abstract cancelable subscription handle implemented by all `crosspaste-ui-core` subscription
 /// handles so Linux L2 stores can be unit-tested without a live `AppHost` runtime.
-pub trait CancelableSubscription: Send + Sync {
-    fn cancel(&self);
-}
+pub use crate::mailbox::CancelableSubscription;
 
 macro_rules! impl_cancelable_subscription {
     ($($ty:ty),+ $(,)?) => {

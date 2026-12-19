@@ -19,8 +19,8 @@ public sealed class LocaleStore : IDisposable
     private readonly Func<string, string, TextArg[], string>? _fallbackTranslator;
 
     private ICrossPasteHost? _host;
-    private ILocaleSubscriptionHandle? _subscription;
-    private LocaleListenerBridge? _listenerBridge;
+    private readonly ManagedSubscription<ILocaleSubscriptionHandle> _subscription =
+        new(static handle => handle.Cancel());
 
     private LocaleSnapshot _snapshot;
     private LocaleInfo[] _supportedLocales;
@@ -59,8 +59,7 @@ public sealed class LocaleStore : IDisposable
             ApplySnapshot(host.CurrentLocale());
 
             var bridge = new LocaleListenerBridge(_dispatcher, ApplySnapshot);
-            _listenerBridge = bridge;
-            _subscription = host.SubscribeLocale(bridge);
+            _subscription.Attach(bridge, () => host.SubscribeLocale(bridge));
         }
         catch
         {
@@ -70,27 +69,7 @@ public sealed class LocaleStore : IDisposable
 
     public void Detach()
     {
-        _listenerBridge?.Invalidate();
-        _listenerBridge = null;
-
-        if (_subscription is not null)
-        {
-            try
-            {
-                _subscription.Cancel();
-            }
-            catch
-            {
-                // Best-effort cancellation during teardown.
-            }
-
-            if (_subscription is IDisposable disposable)
-            {
-                disposable.Dispose();
-            }
-            _subscription = null;
-        }
-
+        _subscription.Detach();
         _host = null;
     }
 

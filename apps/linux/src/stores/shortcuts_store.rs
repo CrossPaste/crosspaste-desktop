@@ -13,7 +13,7 @@ use crosspaste_ui_core::{
     default_shortcuts_snapshot,
 };
 
-use crate::mailbox::LatestValueMailbox;
+use crate::mailbox::CoalescedSubscription;
 use crate::platform::wayland_shortcuts::WaylandShortcutsSnapshot;
 use crate::stores::CancelableSubscription;
 
@@ -35,25 +35,6 @@ impl ShortcutsHost for AppHost {
     }
 }
 
-struct MailboxShortcutsListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    mailbox: Arc<LatestValueMailbox<ShortcutsSnapshot>>,
-    schedule_wakeup: W,
-}
-
-impl<W> ShortcutsListener for MailboxShortcutsListener<W>
-where
-    W: Fn() + Send + Sync + 'static,
-{
-    fn on_snapshot(&self, snapshot: ShortcutsSnapshot) {
-        if self.mailbox.push(snapshot) {
-            (self.schedule_wakeup)();
-        }
-    }
-}
-
 /// App-scoped GTK-free store for shortcut bindings, registration conflicts, and Wayland portal
 /// shortcut state.
 pub struct ShortcutsStore {
@@ -61,8 +42,7 @@ pub struct ShortcutsStore {
     has_initial_shortcuts: bool,
     hotkey_conflicts: HashSet<ShortcutAction>,
     wayland_shortcuts: WaylandShortcutsSnapshot,
-    subscription: Option<Box<dyn CancelableSubscription>>,
-    mailbox: Option<Arc<LatestValueMailbox<ShortcutsSnapshot>>>,
+    subscription: CoalescedSubscription<ShortcutsSnapshot>,
 }
 
 impl Default for ShortcutsStore {
@@ -78,8 +58,7 @@ impl ShortcutsStore {
             has_initial_shortcuts: false,
             hotkey_conflicts: HashSet::new(),
             wayland_shortcuts: WaylandShortcutsSnapshot::default(),
-            subscription: None,
-            mailbox: None,
+            subscription: CoalescedSubscription::new(),
         }
     }
 
@@ -87,30 +66,18 @@ impl ShortcutsStore {
     where
         W: Fn() + Send + Sync + 'static,
     {
-        self.detach();
-        let mailbox = LatestValueMailbox::new();
-        let listener: Arc<dyn ShortcutsListener> = Arc::new(MailboxShortcutsListener {
-            mailbox: mailbox.clone(),
-            schedule_wakeup,
-        });
-        let sub = host.subscribe_shortcuts(listener)?;
-        self.mailbox = Some(mailbox);
-        self.subscription = Some(sub);
-        Ok(())
+        self.subscription.attach(schedule_wakeup, |listener| {
+            host.subscribe_shortcuts(listener)
+        })
     }
 
     pub fn detach(&mut self) {
-        if let Some(mailbox) = self.mailbox.take() {
-            mailbox.close();
-        }
-        if let Some(sub) = self.subscription.take() {
-            sub.cancel();
-        }
+        self.subscription.detach();
     }
 
     /// Drains the latest coalesced shortcuts snapshot, returning a clone when updated.
     pub fn drain_mailbox(&mut self) -> Option<ShortcutsSnapshot> {
-        let snapshot = self.mailbox.as_ref()?.take_latest()?;
+        let snapshot = self.subscription.take_latest()?;
         self.apply_snapshot(snapshot.clone());
         Some(snapshot)
     }

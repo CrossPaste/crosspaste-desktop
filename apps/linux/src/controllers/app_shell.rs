@@ -794,4 +794,37 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn stores_and_mailbox_never_import_gtk_or_glib() {
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src_dir.join("mailbox.rs")];
+        collect_rs_files(&src_dir.join("stores"), &mut files);
+        assert!(
+            files.len() >= 10,
+            "expected Linux L2 store and mailbox files"
+        );
+
+        let forbidden = [
+            "gtk4::", "gdk4::", "gio::", "glib::", "use gtk4", "use gdk4", "use gio", "use glib",
+        ];
+        for file in files {
+            let source = std::fs::read_to_string(&file).expect("read L2 source");
+            for (idx, line) in source.lines().enumerate() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                for token in forbidden {
+                    assert!(
+                        !trimmed.contains(token),
+                        "L2 store/mailbox GUI toolkit violation in {}:{}: {}",
+                        file.display(),
+                        idx + 1,
+                        trimmed
+                    );
+                }
+            }
+        }
+    }
 }

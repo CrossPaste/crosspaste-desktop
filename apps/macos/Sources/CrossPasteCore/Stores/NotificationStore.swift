@@ -102,10 +102,8 @@ public final class NotificationStore: ObservableObject {
         MacOSUserNotifier.post
 
     private var host: AppHostProtocol?
-    private var subscription: NotificationSubscriptionHandle?
-    private var listenerBridge: NotificationListenerBridge?
-    private var centerSubscription: NotificationCenterSubscriptionHandle?
-    private var centerListenerBridge: NotificationCenterListenerBridge?
+    private let notificationSubscription = ManagedSubscription<NotificationSubscriptionHandle> { $0.cancel() }
+    private let centerSubscription = ManagedSubscription<NotificationCenterSubscriptionHandle> { $0.cancel() }
     private var expiryTasks: [UInt64: Task<Void, Never>] = [:]
     private var localIdSeed: UInt64 = 1_000_000
     private var appliedCenterRevision: UInt64 = 0
@@ -124,9 +122,10 @@ public final class NotificationStore: ObservableObject {
         let bridge = NotificationListenerBridge { [weak self] notification in
             self?.enqueue(notification)
         }
-        self.listenerBridge = bridge
         do {
-            self.subscription = try host.subscribeNotifications(listener: bridge)
+            try notificationSubscription.attach(bridge: bridge) {
+                try host.subscribeNotifications(listener: bridge)
+            }
         } catch {
             // Keep store operational for local fallback notices even if host subscription fails.
         }
@@ -134,9 +133,10 @@ public final class NotificationStore: ObservableObject {
         let centerBridge = NotificationCenterListenerBridge { [weak self] snapshot in
             self?.applyCenterSnapshot(snapshot)
         }
-        self.centerListenerBridge = centerBridge
         do {
-            self.centerSubscription = try host.subscribeSavedNotifications(listener: centerBridge)
+            try centerSubscription.attach(bridge: centerBridge) {
+                try host.subscribeSavedNotifications(listener: centerBridge)
+            }
         } catch {
             // Keep operational if subscription fails.
         }
@@ -145,14 +145,8 @@ public final class NotificationStore: ObservableObject {
     }
 
     public func detach() {
-        listenerBridge?.invalidate()
-        listenerBridge = nil
-        subscription?.cancel()
-        subscription = nil
-        centerListenerBridge?.invalidate()
-        centerListenerBridge = nil
-        centerSubscription?.cancel()
-        centerSubscription = nil
+        notificationSubscription.detach()
+        centerSubscription.detach()
         host = nil
         appliedCenterRevision = 0
         for task in expiryTasks.values {

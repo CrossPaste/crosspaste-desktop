@@ -167,6 +167,7 @@ internal sealed class FakeHost : ICrossPasteHost
     public List<UiNotification> SentNotifications { get; } = new();
     public List<(long PasteId, string Title)> UpdatedPasteTitles { get; } = new();
     public Func<HistoryQuery, HistorySnapshot>? OnQueryPage { get; set; }
+    public Func<HistoryQuery, HistoryListener, ISubscriptionHandle>? OnSubscribeHistory { get; set; }
     public Func<long, PasteWriteMode, PasteWriteOutcome>? OnPasteSelected { get; set; }
     public Func<long, PasteEditSession>? OnLoadPasteForEdit { get; set; }
     public Func<long, string, string, PasteEditOutcome>? OnUpdatePasteTextContent { get; set; }
@@ -195,6 +196,10 @@ internal sealed class FakeHost : ICrossPasteHost
     public ISubscriptionHandle SubscribeHistory(HistoryQuery initialQuery, HistoryListener listener)
     {
         LastListener = listener;
+        if (OnSubscribeHistory is not null)
+        {
+            return OnSubscribeHistory(initialQuery, listener);
+        }
         var handle = new FakeSubscriptionHandle();
         handle.Queries.Add(initialQuery);
         LastSubscription = handle;
