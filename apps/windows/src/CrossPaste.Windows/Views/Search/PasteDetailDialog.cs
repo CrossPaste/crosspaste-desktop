@@ -558,28 +558,32 @@ internal static class PasteDetailDialog
             fontUri,
             localeStore.T("copy"),
             CrossPasteDialogButtonType.Text,
-            () => CompleteWith(DetailDialogAction.Copy));
+            () => CompleteWith(DetailDialogAction.Copy),
+            compact: true);
 
         var pastePrimaryButton = DialogComponents.CreateDialogButton(
             palette,
             fontUri,
             localeStore.T("paste_primary_type"),
             CrossPasteDialogButtonType.Tonal,
-            () => CompleteWith(DetailDialogAction.PastePrimary));
+            () => CompleteWith(DetailDialogAction.PastePrimary),
+            compact: true);
 
         var pasteButton = DialogComponents.CreateDialogButton(
             palette,
             fontUri,
             localeStore.T("paste"),
             CrossPasteDialogButtonType.Filled,
-            () => CompleteWith(DetailDialogAction.PasteDefault));
+            () => CompleteWith(DetailDialogAction.PasteDefault),
+            compact: true);
 
         var cancelButton = DialogComponents.CreateDialogButton(
             palette,
             fontUri,
             localeStore.T("cancel"),
             CrossPasteDialogButtonType.Text,
-            () => CompleteWith(DetailDialogAction.None));
+            () => CompleteWith(DetailDialogAction.None),
+            compact: true);
 
         var rightActions = new StackPanel
         {

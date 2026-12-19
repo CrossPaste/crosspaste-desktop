@@ -2,22 +2,122 @@
 
 use super::*;
 
-/// Wraps modal card content inside a centered `cp-devices-modal-card` container of `width` px
+mod fixed_width_imp {
+    use std::cell::Cell;
+
+    use gtk4::glib;
+    use gtk4::prelude::*;
+    use gtk4::subclass::prelude::*;
+
+    #[derive(Default)]
+    pub struct FixedWidthLayout {
+        pub(super) width: Cell<i32>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for FixedWidthLayout {
+        const NAME: &'static str = "CrossPasteFixedWidthLayout";
+        type Type = super::FixedWidthLayout;
+        type ParentType = gtk4::LayoutManager;
+    }
+
+    impl ObjectImpl for FixedWidthLayout {}
+
+    impl LayoutManagerImpl for FixedWidthLayout {
+        fn request_mode(&self, _widget: &gtk4::Widget) -> gtk4::SizeRequestMode {
+            gtk4::SizeRequestMode::HeightForWidth
+        }
+
+        fn measure(
+            &self,
+            widget: &gtk4::Widget,
+            orientation: gtk4::Orientation,
+            for_size: i32,
+        ) -> (i32, i32, i32, i32) {
+            let target_w = self.width.get().max(1);
+            let Some(child) = widget.first_child().filter(|c| c.should_layout()) else {
+                return match orientation {
+                    gtk4::Orientation::Horizontal => (target_w, target_w, -1, -1),
+                    _ => (0, 0, -1, -1),
+                };
+            };
+
+            let (child_min_w, _, _, _) = child.measure(gtk4::Orientation::Horizontal, -1);
+            let clamped_w = target_w.max(child_min_w);
+
+            match orientation {
+                gtk4::Orientation::Horizontal => (clamped_w, clamped_w, -1, -1),
+                gtk4::Orientation::Vertical => {
+                    let measure_w = if for_size > 0 {
+                        for_size.min(clamped_w).max(child_min_w)
+                    } else {
+                        clamped_w
+                    };
+                    child.measure(gtk4::Orientation::Vertical, measure_w)
+                }
+                _ => (0, 0, -1, -1),
+            }
+        }
+
+        fn allocate(&self, widget: &gtk4::Widget, width: i32, height: i32, baseline: i32) {
+            if let Some(child) = widget.first_child().filter(|c| c.should_layout()) {
+                child.size_allocate(&gtk4::Allocation::new(0, 0, width, height), baseline);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    /// Single-child `GtkLayoutManager` that clamps outer width to an exact logical width
+    /// (matching Compose `Modifier.width(dp)`, SwiftUI `.frame(width:)`, and WinUI `Width`) so
+    /// wrapping `GtkLabel` children never stretch centered modal cards to their unwrapped width.
+    pub struct FixedWidthLayout(ObjectSubclass<fixed_width_imp::FixedWidthLayout>)
+        @extends gtk4::LayoutManager;
+}
+
+impl FixedWidthLayout {
+    fn new(width: i32) -> Self {
+        let obj: Self = glib::Object::new();
+        let imp = gtk4::subclass::prelude::ObjectSubclassIsExt::imp(&obj);
+        imp.width.set(width.max(1));
+        obj
+    }
+}
+
+/// Wraps modal card content inside a centered `cp-devices-modal-card` container of exact `width` px
 /// so backdrop scrim hit-testing (`is_inside_devices_modal_card`) works consistently across all
 /// Main Window modals.
 pub fn wrap_centered_modal_card(content: &gtk4::Widget, width: i32) -> gtk4::Box {
+    wrap_centered_modal_card_with_classes(content, width, &[])
+}
+
+/// Same as [`wrap_centered_modal_card`] with optional extra CSS modifier classes on the card box.
+pub fn wrap_centered_modal_card_with_classes(
+    content: &gtk4::Widget,
+    width: i32,
+    extra_classes: &[&str],
+) -> gtk4::Box {
     let center = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     center.set_halign(gtk4::Align::Center);
     center.set_valign(gtk4::Align::Center);
     center.set_hexpand(true);
     center.set_vexpand(true);
 
+    let frame = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    frame.set_halign(gtk4::Align::Center);
+    frame.set_valign(gtk4::Align::Center);
+
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     card.add_css_class("cp-devices-modal-card");
-    card.set_size_request(width, -1);
+    for cls in extra_classes {
+        card.add_css_class(cls);
+    }
     card.append(content);
 
-    center.append(&card);
+    frame.append(&card);
+    frame.set_layout_manager(Some(FixedWidthLayout::new(width)));
+
+    center.append(&frame);
     center
 }
 

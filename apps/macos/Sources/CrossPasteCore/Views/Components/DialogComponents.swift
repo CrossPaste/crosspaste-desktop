@@ -48,7 +48,7 @@ public struct CrossPasteDialogButton: View {
         Button(action: action) {
             ZStack {
                 Text(title)
-                    .font(theme.font(size: 13, weight: type == .text ? .medium : .semibold))
+                    .font(theme.font(size: 14, weight: .medium))
                     .foregroundStyle(foregroundColor)
                     .lineLimit(1)
                     .opacity(isLoading ? 0 : 1)
@@ -59,8 +59,8 @@ public struct CrossPasteDialogButton: View {
                         .tint(foregroundColor)
                 }
             }
-            .padding(.horizontal, type == .text ? 14 : 18)
-            .frame(minWidth: type == .text ? 56 : 72, minHeight: 34)
+            .padding(.horizontal, type == .text ? 12 : 24)
+            .frame(minWidth: type == .text ? 56 : 72, minHeight: 40)
             .background(
                 Capsule()
                     .fill(backgroundColor)

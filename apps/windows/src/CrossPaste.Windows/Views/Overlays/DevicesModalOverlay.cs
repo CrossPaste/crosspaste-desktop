@@ -975,12 +975,15 @@ internal sealed partial class DevicesModalOverlay : Grid
 
         private readonly TextBlock _titleText;
         private readonly TextBlock _descText;
+        private readonly Border _peerBadge;
         private readonly TextBlock _peerNameText;
         private readonly TextBlock _peerOsText;
         private readonly TextBlock _fingerprintText;
         private readonly Grid _pinRowHost;
         private readonly Border[] _digitBorders = new Border[DevicesInputValidation.PinLength];
         private readonly TextBlock[] _digitTexts = new TextBlock[DevicesInputValidation.PinLength];
+        private readonly Border[] _digitCarets = new Border[DevicesInputValidation.PinLength];
+        private readonly DispatcherTimer _caretBlinkTimer;
         private readonly TextBox _hiddenPinInput;
         private readonly TextBlock _errorText;
         private readonly TextBlock _terminalStateText;
@@ -995,6 +998,8 @@ internal sealed partial class DevicesModalOverlay : Grid
         private PairingV3Recovery _recovery = PairingV3Recovery.None;
         private readonly TokenAutoConfirmGate _autoConfirmGate = new();
         private bool _pinFocused;
+        private bool _needsAutoFocus = true;
+        private bool _caretVisible = true;
         private bool _suppressPinChange;
         private long? _lastTokenGeneration;
         private bool _disposed;
@@ -1014,48 +1019,60 @@ internal sealed partial class DevicesModalOverlay : Grid
 
             var fontFamily = ThemeBrushHelper.ResolveFontFamily(fontUri);
 
-            // Title row
-            var header = new StackPanel
+            // Title row (`PairingV3DialogTitle`: headlineSmall 24px Regular, 16px icon spacing)
+            // Use a 2-column Grid with wrapping so long translations (e.g. French/Spanish) wrap
+            // cleanly inside the 360px dialog width instead of overflowing a horizontal StackPanel.
+            var header = new Grid
             {
-                Orientation = Orientation.Horizontal,
-                Spacing = 12,
+                ColumnSpacing = 16,
+                Margin = new Thickness(0, 4, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
             };
-            header.Children.Add(new CrossPasteIconView
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var keyIcon = new CrossPasteIconView
             {
                 Icon = CrossPasteIcon.Key,
                 IconSize = 24,
                 Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Primary),
-            });
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            Grid.SetColumn(keyIcon, 0);
+            header.Children.Add(keyIcon);
             _titleText = new TextBlock
             {
                 Text = localeStore.T("pairing_v3_enter_pin_title"),
                 FontFamily = fontFamily,
-                FontSize = 20,
-                FontWeight = FontWeights.SemiBold,
+                FontSize = 24,
+                FontWeight = FontWeights.Normal,
                 Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnSurface),
+                TextWrapping = TextWrapping.Wrap,
+                VerticalAlignment = VerticalAlignment.Center,
             };
+            Grid.SetColumn(_titleText, 1);
             header.Children.Add(_titleText);
 
-            // Description
+            // Description (`bodyMedium`: 14px Regular)
             _descText = new TextBlock
             {
                 Text = localeStore.T("pairing_v3_enter_pin_desc", ("device", device.DisplayName)),
                 FontFamily = fontFamily,
-                FontSize = 13,
+                FontSize = 14,
                 Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnSurfaceVariant),
                 TextWrapping = TextWrapping.Wrap,
             };
 
-            // Peer identity card with key fingerprint
-            var peerGrid = new Grid { ColumnSpacing = 12 };
+            // Peer identity row (`DeviceRowContent(style = tokenDeviceStyle)`: flat on dialog bg,
+            // `background`-filled 48×48 platform badge, 16px spacing, trailing monospace fingerprint)
+            var peerGrid = new Grid { ColumnSpacing = 16 };
             peerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             peerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             peerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var peerBadge = DevicesPagesBuilder.CreateDevicePlatformBadge(palette, device.PlatformKind, palette.Info.Color);
-            Grid.SetColumn(peerBadge, 0);
-            peerGrid.Children.Add(peerBadge);
+            _peerBadge = DevicesPagesBuilder.CreateDevicePlatformBadge(palette, device.PlatformKind, palette.Info.Color);
+            _peerBadge.Background = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Background);
+            Grid.SetColumn(_peerBadge, 0);
+            peerGrid.Children.Add(_peerBadge);
 
             var peerInfoStack = new StackPanel
             {
@@ -1100,14 +1117,6 @@ internal sealed partial class DevicesModalOverlay : Grid
             Grid.SetColumn(_fingerprintText, 2);
             peerGrid.Children.Add(_fingerprintText);
 
-            var peerCard = new Border
-            {
-                Padding = new Thickness(12),
-                CornerRadius = new CornerRadius(12),
-                Background = ThemeBrushHelper.BrushFromArgb(palette.Scheme.SurfaceContainerHigh),
-                Child = peerGrid,
-            };
-
             // 6-digit PIN input row (`36x48`, `12` radius, SpaceBetween — 1:1 Kotlin `TokenInputRow.kt`)
             // Always LeftToRight so RTL locales (e.g. Persian) never reverse the 6-digit PIN boxes.
             var boxesGrid = new Grid
@@ -1129,6 +1138,20 @@ internal sealed partial class DevicesModalOverlay : Grid
                     HorizontalAlignment = HorizontalAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Center,
                 };
+                var caret = new Border
+                {
+                    Width = 1.5,
+                    Height = 28,
+                    CornerRadius = new CornerRadius(0.75),
+                    Background = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Primary),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    IsHitTestVisible = false,
+                    Visibility = Visibility.Collapsed,
+                };
+                var boxContent = new Grid();
+                boxContent.Children.Add(digitText);
+                boxContent.Children.Add(caret);
                 var box = new Border
                 {
                     Width = TokenViewMetrics.DigitBoxWidth,
@@ -1136,13 +1159,27 @@ internal sealed partial class DevicesModalOverlay : Grid
                     CornerRadius = new CornerRadius(TokenViewMetrics.DigitBoxCornerRadius),
                     Background = ThemeBrushHelper.BrushFromArgb(palette.Scheme.SurfaceContainerHighest),
                     BorderThickness = new Thickness(1),
-                    Child = digitText,
+                    Child = boxContent,
                 };
                 Grid.SetColumn(box, i * 2);
                 boxesGrid.Children.Add(box);
                 _digitBorders[i] = box;
                 _digitTexts[i] = digitText;
+                _digitCarets[i] = caret;
             }
+
+            _caretBlinkTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(530) };
+            _caretBlinkTimer.Tick += (_, _) =>
+            {
+                if (_disposed)
+                {
+                    _caretBlinkTimer.Stop();
+                    return;
+                }
+
+                _caretVisible = !_caretVisible;
+                SyncPinBoxesVisuals();
+            };
 
             _hiddenPinInput = new TextBox
             {
@@ -1161,11 +1198,14 @@ internal sealed partial class DevicesModalOverlay : Grid
             _hiddenPinInput.GotFocus += (_, _) =>
             {
                 _pinFocused = true;
+                _needsAutoFocus = false;
+                _caretVisible = true;
                 SyncPinBoxesVisuals();
             };
             _hiddenPinInput.LostFocus += (_, _) =>
             {
                 _pinFocused = false;
+                _caretVisible = true;
                 SyncPinBoxesVisuals();
             };
             _hiddenPinInput.TextChanged += OnHiddenPinTextChanged;
@@ -1195,13 +1235,13 @@ internal sealed partial class DevicesModalOverlay : Grid
             _terminalStateText = new TextBlock
             {
                 FontFamily = fontFamily,
-                FontSize = 13,
+                FontSize = 14,
                 Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnSurfaceVariant),
                 TextWrapping = TextWrapping.Wrap,
                 Visibility = Visibility.Collapsed,
             };
 
-            // Action buttons
+            // Action buttons (M3 AlertDialog `28px` below body)
             _cancelHandle = DialogComponents.CreateDialogButton(
                 palette,
                 fontUri,
@@ -1220,21 +1260,37 @@ internal sealed partial class DevicesModalOverlay : Grid
             {
                 Orientation = Orientation.Horizontal,
                 Spacing = 8,
+                Margin = new Thickness(0, 28, 0, 0),
                 HorizontalAlignment = HorizontalAlignment.Right,
             };
             _actionsPanel.Children.Add(_cancelHandle.Button);
             _actionsPanel.Children.Add(_primaryHandle.Button);
 
-            var stack = new StackPanel { Orientation = Orientation.Vertical, Spacing = 20 };
+            var bodyStack = new StackPanel
+            {
+                Orientation = Orientation.Vertical,
+                Spacing = 24,
+                Margin = new Thickness(0, 20, 0, 0),
+            };
+            bodyStack.Children.Add(_descText);
+            bodyStack.Children.Add(peerGrid);
+            bodyStack.Children.Add(_pinRowHost);
+            bodyStack.Children.Add(_errorText);
+            bodyStack.Children.Add(_terminalStateText);
+
+            var stack = new StackPanel { Orientation = Orientation.Vertical, Spacing = 0 };
             stack.Children.Add(header);
-            stack.Children.Add(_descText);
-            stack.Children.Add(peerCard);
-            stack.Children.Add(_pinRowHost);
-            stack.Children.Add(_errorText);
-            stack.Children.Add(_terminalStateText);
+            stack.Children.Add(bodyStack);
             stack.Children.Add(_actionsPanel);
 
-            Root = DialogComponents.CreateModalCard(palette, stack);
+            Root = DialogComponents.CreateModalCard(
+                palette,
+                stack,
+                width: 360.0,
+                backgroundArgb: palette.Scheme.SurfaceContainerHigh,
+                cornerRadius: 28.0,
+                padding: 24.0,
+                showBorder: palette.IsDark);
             Root.Loaded += OnLoaded;
 
             _lastTokenGeneration = CurrentSession?.TokenGeneration;
@@ -1271,6 +1327,7 @@ internal sealed partial class DevicesModalOverlay : Grid
                 ClearPinInput();
                 _uiError = null;
                 _recovery = PairingV3Recovery.None;
+                _needsAutoFocus = true;
                 FocusPinInput();
             }
 
@@ -1294,8 +1351,10 @@ internal sealed partial class DevicesModalOverlay : Grid
             _peerOsText.FontFamily = fontFamily;
             _errorText.FontFamily = fontFamily;
             _terminalStateText.FontFamily = fontFamily;
-            Root.Background = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Surface);
+            Root.Background = ThemeBrushHelper.BrushFromArgb(palette.Scheme.SurfaceContainerHigh);
             Root.BorderBrush = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OutlineVariant, palette.IsDark ? 0.6 : 0.35);
+            Root.BorderThickness = new Thickness(palette.IsDark ? 1 : 0);
+            _peerBadge.Background = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Background);
             SyncAllVisuals();
         }
 
@@ -1321,6 +1380,7 @@ internal sealed partial class DevicesModalOverlay : Grid
             }
 
             _disposed = true;
+            _caretBlinkTimer.Stop();
             Root.Loaded -= OnLoaded;
             if (cancelActiveSession
                 && _devicesStore.LatestActiveInitiatorSession(_device.AppInstanceId) is { } active)
@@ -1368,6 +1428,11 @@ internal sealed partial class DevicesModalOverlay : Grid
             }
 
             _pinInput = sanitized;
+            _caretVisible = true;
+            if (_caretBlinkTimer.IsEnabled)
+            {
+                _caretBlinkTimer.Stop();
+            }
             SyncAllVisuals();
             TryAutoSubmit();
         }
@@ -1449,6 +1514,7 @@ internal sealed partial class DevicesModalOverlay : Grid
 
             _isLoading = true;
             _uiError = null;
+            _needsAutoFocus = true;
             SyncAllVisuals();
 
             var result = await _devicesStore.PairingV3StartAsync(_device.AppInstanceId);
@@ -1515,6 +1581,7 @@ internal sealed partial class DevicesModalOverlay : Grid
                 }
 
                 ClearPinInput();
+                _needsAutoFocus = true;
                 ApplyResult(refreshed);
                 FocusPinInput();
             }
@@ -1547,6 +1614,7 @@ internal sealed partial class DevicesModalOverlay : Grid
 
                     _isLoading = true;
                     _uiError = null;
+                    _needsAutoFocus = true;
                     SyncAllVisuals();
                     var recovered = await _devicesStore.PairingV3RecoverAsync(currentSessionId);
                     if (!_disposed)
@@ -1564,6 +1632,7 @@ internal sealed partial class DevicesModalOverlay : Grid
 
                     _isLoading = true;
                     _uiError = null;
+                    _needsAutoFocus = true;
                     SyncAllVisuals();
                     var restarted = await _devicesStore.PairingV3RestartAsync(currentSessionId, _device.AppInstanceId);
                     if (!_disposed)
@@ -1687,21 +1756,39 @@ internal sealed partial class DevicesModalOverlay : Grid
             {
                 _primaryHandle.Button.Visibility = Visibility.Collapsed;
             }
+
+            if (!InputLocked && !IsTerminal && _needsAutoFocus)
+            {
+                FocusPinInput();
+            }
         }
 
         private void SyncPinBoxesVisuals()
         {
             var hasError = _uiError is not null;
             var activeIndex = Math.Min(_pinInput.Length, DevicesInputValidation.PinLength - 1);
+            var primaryBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
+            var anyCaretActive = false;
 
             for (var i = 0; i < DevicesInputValidation.PinLength; i++)
             {
                 var ch = i < _pinInput.Length ? _pinInput[i].ToString() : string.Empty;
                 var isActive = _pinFocused && i == activeIndex && !InputLocked;
+                var showCaretSlot = isActive && ch.Length == 0 && !hasError;
+                if (showCaretSlot)
+                {
+                    anyCaretActive = true;
+                }
 
                 _digitTexts[i].Text = ch;
-                _digitTexts[i].Foreground = ThemeBrushHelper.BrushFromArgb(
-                    hasError ? _palette.Scheme.Error : _palette.Scheme.Primary);
+                _digitTexts[i].Foreground = hasError
+                    ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Error)
+                    : primaryBrush;
+
+                _digitCarets[i].Background = primaryBrush;
+                _digitCarets[i].Visibility = showCaretSlot && _caretVisible
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
 
                 _digitBorders[i].Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SurfaceContainerHighest);
                 _digitBorders[i].BorderBrush = ThemeBrushHelper.BrushFromArgb(
@@ -1709,6 +1796,18 @@ internal sealed partial class DevicesModalOverlay : Grid
                         ? _palette.Scheme.Error
                         : (isActive ? _palette.Scheme.Primary : _palette.Scheme.OutlineVariant));
                 _digitBorders[i].BorderThickness = new Thickness(isActive || hasError ? 2 : 1);
+            }
+
+            if (anyCaretActive)
+            {
+                if (!_caretBlinkTimer.IsEnabled)
+                {
+                    _caretBlinkTimer.Start();
+                }
+            }
+            else if (_caretBlinkTimer.IsEnabled)
+            {
+                _caretBlinkTimer.Stop();
             }
         }
     }

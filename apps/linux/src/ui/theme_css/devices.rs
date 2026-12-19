@@ -6,12 +6,15 @@ use super::CssTokens;
 
 pub(super) fn append_css(out: &mut String, tokens: &CssTokens) {
     let CssTokens {
+        background,
         card_bg,
         card_border,
         content_bg,
         device_card_hover_bg,
         device_card_hover_shadow,
         devices_scrim_bg,
+        dialog_disabled_bg,
+        dialog_disabled_fg,
         error,
         error_bg,
         error_fg,
@@ -39,6 +42,7 @@ pub(super) fn append_css(out: &mut String, tokens: &CssTokens) {
         outline_variant_half,
         overflow_btn_bg,
         overflow_btn_hover_bg,
+        pairing_modal_border,
         primary,
         primary_container,
         primary_half,
@@ -568,15 +572,35 @@ button.cp-pairing-remote-row:hover {{
     box-shadow: {modal_card_shadow};
 }}
 
+/* Pairing v3 Material 3 AlertDialog surface (`PairingV3TrustDeviceDialog.kt`: surfaceContainerHigh, 28px radius, 24px padding) */
+.cp-devices-modal-card.cp-pairing-modal-card {{
+    background-color: {surface_container_high};
+    border: 1px solid {pairing_modal_border};
+    border-radius: 28px;
+    padding: 24px;
+}}
+
 .cp-dialog-title {{
     color: {on_surface};
     font-size: 20px;
     font-weight: 600;
 }}
 
+.cp-pairing-dialog-title {{
+    color: {on_surface};
+    font-size: 24px;
+    font-weight: 400;
+}}
+
 .cp-dialog-desc {{
     color: {on_surface_variant};
     font-size: 13px;
+    font-weight: 400;
+}}
+
+.cp-pairing-dialog-desc {{
+    color: {on_surface_variant};
+    font-size: 14px;
     font-weight: 400;
 }}
 
@@ -626,8 +650,8 @@ button.cp-dialog-close-btn:hover {{
 }}
 
 button.cp-dialog-text-btn {{
-    min-height: 36px;
-    padding: 0 14px;
+    min-height: 40px;
+    padding: 0 12px;
     border-radius: 999px;
     background-image: none;
     background-color: transparent;
@@ -635,21 +659,23 @@ button.cp-dialog-text-btn {{
     border: none;
     box-shadow: none;
     outline: none;
-    font-size: 13px;
-    font-weight: 600;
+    font-size: 14px;
+    font-weight: 500;
 }}
 
 button.cp-dialog-text-btn:hover {{
-    background-color: alpha({primary}, 0.10);
+    background-color: alpha({primary}, 0.08);
 }}
 
-button.cp-dialog-text-btn:disabled {{
-    opacity: 0.42;
+button.cp-dialog-text-btn:disabled,
+button.cp-dialog-text-btn:disabled label {{
+    color: {dialog_disabled_fg};
+    opacity: 1.0;
 }}
 
 button.cp-dialog-filled-btn {{
-    min-height: 36px;
-    padding: 0 18px;
+    min-height: 40px;
+    padding: 0 24px;
     border-radius: 999px;
     background-image: none;
     background-color: {primary};
@@ -657,8 +683,8 @@ button.cp-dialog-filled-btn {{
     border: none;
     box-shadow: none;
     outline: none;
-    font-size: 13px;
-    font-weight: 600;
+    font-size: 14px;
+    font-weight: 500;
 }}
 
 button.cp-dialog-filled-btn:hover {{
@@ -666,12 +692,19 @@ button.cp-dialog-filled-btn:hover {{
 }}
 
 button.cp-dialog-filled-btn:disabled {{
-    opacity: 0.42;
+    background-color: {dialog_disabled_bg};
+    color: {dialog_disabled_fg};
+    opacity: 1.0;
+}}
+
+button.cp-dialog-filled-btn:disabled label {{
+    color: {dialog_disabled_fg};
+    opacity: 1.0;
 }}
 
 button.cp-dialog-error-btn {{
-    min-height: 36px;
-    padding: 0 18px;
+    min-height: 40px;
+    padding: 0 24px;
     border-radius: 999px;
     background-image: none;
     background-color: {error};
@@ -679,8 +712,8 @@ button.cp-dialog-error-btn {{
     border: none;
     box-shadow: none;
     outline: none;
-    font-size: 13px;
-    font-weight: 600;
+    font-size: 14px;
+    font-weight: 500;
 }}
 
 button.cp-dialog-error-btn:hover {{
@@ -688,29 +721,49 @@ button.cp-dialog-error-btn:hover {{
 }}
 
 button.cp-dialog-error-btn:disabled {{
-    opacity: 0.42;
+    background-color: {dialog_disabled_bg};
+    color: {dialog_disabled_fg};
+    opacity: 1.0;
+}}
+
+button.cp-dialog-error-btn:disabled label {{
+    color: {dialog_disabled_fg};
+    opacity: 1.0;
 }}
 
 button.cp-dialog-tonal-btn {{
-    min-height: 36px;
-    padding: 0 18px;
+    min-height: 40px;
+    padding: 0 24px;
     border-radius: 999px;
     background-image: none;
-    background-color: {primary_container};
-    color: {on_primary_container};
+    background-color: {secondary_container};
+    color: {on_secondary_container};
     border: none;
     box-shadow: none;
     outline: none;
-    font-size: 13px;
-    font-weight: 600;
+    font-size: 14px;
+    font-weight: 500;
 }}
 
 button.cp-dialog-tonal-btn:hover {{
-    background-color: alpha({primary_container}, 0.85);
+    background-color: alpha({secondary_container}, 0.85);
 }}
 
 button.cp-dialog-tonal-btn:disabled {{
-    opacity: 0.42;
+    background-color: {dialog_disabled_bg};
+    color: {dialog_disabled_fg};
+    opacity: 1.0;
+}}
+
+button.cp-dialog-tonal-btn:disabled label {{
+    color: {dialog_disabled_fg};
+    opacity: 1.0;
+}}
+
+spinner.cp-dialog-btn-spinner {{
+    min-width: 16px;
+    min-height: 16px;
+    color: currentColor;
 }}
 
 .cp-dialog-title-sm {{
@@ -1044,11 +1097,14 @@ button.cp-share-tile-btn:focus-visible {{
     color: {section_title};
 }}
 
-/* Pairing v3 Peer Card & 6-Digit PIN Boxes (`TokenInputRow.kt`, `TokenView.kt`) */
-.cp-pairing-peer-card {{
-    background-color: {surface_container_high};
-    border-radius: 12px;
-    padding: 12px;
+/* Pairing v3 Peer Identity Row & 6-Digit PIN Boxes (`PlatformScope.kt#tokenDeviceStyle`, `TokenInputRow.kt`, `TokenView.kt`) */
+.cp-pairing-peer-row {{
+    background-color: transparent;
+    padding: 0;
+}}
+
+.cp-device-platform-badge.cp-token-device-badge {{
+    background-color: {background};
 }}
 
 .cp-pairing-fingerprint {{
@@ -1063,23 +1119,43 @@ button.cp-share-tile-btn:focus-visible {{
 }}
 
 .cp-pin-digit-box {{
-    min-width: 36px;
-    min-height: 48px;
+    min-width: 32px;
+    min-height: 44px;
+    padding: 1px;
     border-radius: 12px;
     background-color: {surface_highest};
     border: 1px solid {outline_variant};
 }}
 
 .cp-pin-digit-box.cp-active {{
+    padding: 0;
     border: 2px solid {primary};
 }}
 
 .cp-pin-digit-box.cp-error {{
+    padding: 0;
     border: 2px solid {error};
 }}
 
 .cp-pin-digit-box.cp-token-display {{
+    padding: 1px;
     border: 1px solid {primary_half};
+}}
+
+@keyframes cp-caret-blink {{
+    0% {{ opacity: 1.0; }}
+    49% {{ opacity: 1.0; }}
+    50% {{ opacity: 0.0; }}
+    99% {{ opacity: 0.0; }}
+    100% {{ opacity: 1.0; }}
+}}
+
+.cp-pin-caret {{
+    min-width: 2px;
+    min-height: 28px;
+    border-radius: 1px;
+    background-color: {primary};
+    animation: cp-caret-blink 1.06s linear infinite;
 }}
 
 .cp-pin-digit-lbl {{

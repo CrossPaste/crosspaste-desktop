@@ -2,6 +2,9 @@
 
 use super::cards::{build_device_info_card, format_platform_os};
 use super::*;
+use crate::ui::main_window::widgets::{
+    wrap_centered_modal_card, wrap_centered_modal_card_with_classes,
+};
 
 // ============================================================================
 // In-Window Devices Modal Overlay (`DevicesModalOverlay.cs` / `DevicesPagesView.swift` 1:1)
@@ -55,6 +58,8 @@ pub struct ActivePairingV3Modal {
     recovery: Cell<PairingV3Recovery>,
     auto_confirm_gate: Cell<crosspaste_ui_core::TokenAutoConfirmGate>,
     pin_focused: Cell<bool>,
+    needs_auto_focus: Cell<bool>,
+    focus_request_pending: Cell<bool>,
     last_token_generation: Cell<Option<i64>>,
     disposed: Cell<bool>,
     auto_refresh_seq: Cell<u64>,
@@ -65,10 +70,13 @@ pub struct ActivePairingV3Modal {
     pin_row: glib::WeakRef<gtk4::Box>,
     digit_boxes: [glib::WeakRef<gtk4::Box>; DevicesInputValidation::PIN_LENGTH],
     digit_labels: [glib::WeakRef<gtk4::Label>; DevicesInputValidation::PIN_LENGTH],
+    digit_carets: [glib::WeakRef<gtk4::Box>; DevicesInputValidation::PIN_LENGTH],
     error_lbl: glib::WeakRef<gtk4::Label>,
     terminal_lbl: glib::WeakRef<gtk4::Label>,
     cancel_btn: glib::WeakRef<gtk4::Button>,
     primary_btn: glib::WeakRef<gtk4::Button>,
+    primary_label: glib::WeakRef<gtk4::Label>,
+    primary_spinner: glib::WeakRef<gtk4::Spinner>,
 }
 
 impl ActivePairingV3Modal {
@@ -127,6 +135,7 @@ impl ActivePairingV3Modal {
             self.pin_input.borrow_mut().clear();
             self.ui_error.set(None);
             self.recovery.set(PairingV3Recovery::None);
+            self.needs_auto_focus.set(true);
             self.focus_pin_row(ctrl);
         }
         self.sync_visuals(ctrl);
@@ -141,6 +150,7 @@ impl ActivePairingV3Modal {
         if self.disposed.get() {
             return;
         }
+        self.needs_auto_focus.set(true);
         self.apply_result(ctrl, result);
         self.focus_pin_row(ctrl);
         self.maybe_auto_submit(ctrl);
@@ -183,6 +193,7 @@ impl ActivePairingV3Modal {
                 }
                 modal.ui_error.set(None);
                 modal.pin_input.borrow_mut().clear();
+                modal.needs_auto_focus.set(true);
                 modal.sync_visuals(&c);
                 c.spawn_pairing_v3_recover(modal.peer_app_instance_id.clone(), sid);
             });
@@ -191,14 +202,15 @@ impl ActivePairingV3Modal {
 
         if matches!(result, Ok(PairingV3UiResult::SessionReady { .. })) {
             self.pin_input.borrow_mut().clear();
+            self.needs_auto_focus.set(true);
         }
         self.apply_result(ctrl, result);
         self.focus_pin_row(ctrl);
     }
 
     fn apply_result(
-        &self,
-        ctrl: &MainWindowController,
+        self: &Rc<Self>,
+        ctrl: &Rc<MainWindowController>,
         result: Result<PairingV3UiResult, crosspaste_ui_core::UiError>,
     ) {
         self.is_loading.set(false);
@@ -246,16 +258,35 @@ impl ActivePairingV3Modal {
         }
     }
 
-    fn focus_pin_row(&self, ctrl: &MainWindowController) {
-        if self.disposed.get() || self.is_input_locked(ctrl) {
+    fn focus_pin_row(self: &Rc<Self>, ctrl: &Rc<MainWindowController>) {
+        if self.disposed.get() || self.is_input_locked(ctrl) || self.focus_request_pending.get() {
             return;
         }
+        self.focus_request_pending.set(true);
+        let modal_weak = Rc::downgrade(self);
+        let ctrl_weak = Rc::downgrade(ctrl);
         let row_weak = self.pin_row.clone();
         glib::idle_add_local_once(move || {
-            if let Some(row) = row_weak.upgrade()
-                && row.is_visible()
+            let Some(modal) = modal_weak.upgrade() else {
+                return;
+            };
+            modal.focus_request_pending.set(false);
+            let (Some(ctrl), Some(row)) = (ctrl_weak.upgrade(), row_weak.upgrade()) else {
+                return;
+            };
+            if modal.disposed.get()
+                || modal.is_input_locked(&ctrl)
+                || !row.is_visible()
+                || !row.is_mapped()
             {
-                row.grab_focus();
+                return;
+            }
+            if row.grab_focus() {
+                modal.needs_auto_focus.set(false);
+                if row.has_focus() {
+                    modal.pin_focused.set(true);
+                }
+                modal.sync_visuals(&ctrl);
             }
         });
     }
@@ -266,6 +297,7 @@ impl ActivePairingV3Modal {
         }
         self.is_loading.set(true);
         self.ui_error.set(None);
+        self.needs_auto_focus.set(true);
         self.sync_visuals(ctrl);
         ctrl.spawn_pairing_v3_start(self.peer_app_instance_id.clone());
     }
@@ -305,6 +337,7 @@ impl ActivePairingV3Modal {
                 if let Some(sid) = session_id {
                     self.is_loading.set(true);
                     self.ui_error.set(None);
+                    self.needs_auto_focus.set(true);
                     self.sync_visuals(ctrl);
                     ctrl.spawn_pairing_v3_recover(self.peer_app_instance_id.clone(), sid);
                 }
@@ -313,6 +346,7 @@ impl ActivePairingV3Modal {
                 if let Some(sid) = session_id {
                     self.is_loading.set(true);
                     self.ui_error.set(None);
+                    self.needs_auto_focus.set(true);
                     self.pin_input.borrow_mut().clear();
                     self.sync_visuals(ctrl);
                     ctrl.spawn_pairing_v3_restart(self.peer_app_instance_id.clone(), sid);
@@ -322,7 +356,7 @@ impl ActivePairingV3Modal {
         }
     }
 
-    fn sync_visuals(&self, ctrl: &MainWindowController) {
+    fn sync_visuals(self: &Rc<Self>, ctrl: &Rc<MainWindowController>) {
         let dev = self.device.borrow();
         let session = self.current_session(ctrl);
         let has_session = session.is_some();
@@ -374,17 +408,19 @@ impl ActivePairingV3Modal {
             }
         }
 
-        let focused = self.pin_focused.get();
+        let focused =
+            self.pin_focused.get() || self.pin_row.upgrade().is_some_and(|r| r.has_focus());
         let active_idx = pin.len().min(DevicesInputValidation::PIN_LENGTH - 1);
         let chars: Vec<char> = pin.chars().collect();
         for i in 0..DevicesInputValidation::PIN_LENGTH {
+            let is_active = ui_error.is_none() && focused && !locked && i == active_idx;
             if let Some(b) = self.digit_boxes[i].upgrade() {
                 if ui_error.is_some() {
                     b.add_css_class("cp-error");
                     b.remove_css_class("cp-active");
                 } else {
                     b.remove_css_class("cp-error");
-                    if focused && !locked && i == active_idx {
+                    if is_active {
                         b.add_css_class("cp-active");
                     } else {
                         b.remove_css_class("cp-active");
@@ -398,6 +434,9 @@ impl ActivePairingV3Modal {
                 } else {
                     lbl.set_text("");
                 }
+            }
+            if let Some(caret) = self.digit_carets[i].upgrade() {
+                caret.set_visible(is_active && chars.get(i).is_none());
             }
         }
 
@@ -430,36 +469,48 @@ impl ActivePairingV3Modal {
             cancel.set_sensitive(!loading);
         }
 
+        let show_primary = can_retry || show_confirm;
+        let show_spinner = loading && show_primary;
         if let Some(primary) = self.primary_btn.upgrade() {
             if can_retry {
-                primary.set_label(&ctrl.translate("retry"));
+                if let Some(lbl) = self.primary_label.upgrade() {
+                    lbl.set_text(&ctrl.translate("retry"));
+                }
                 primary.set_visible(true);
                 primary.set_sensitive(!loading);
             } else if show_confirm {
-                primary.set_label(&ctrl.translate("confirm"));
+                if let Some(lbl) = self.primary_label.upgrade() {
+                    lbl.set_text(&ctrl.translate("confirm"));
+                }
                 primary.set_visible(true);
                 primary.set_sensitive(!loading && can_submit);
             } else {
                 primary.set_visible(false);
             }
         }
+        if let Some(lbl) = self.primary_label.upgrade() {
+            lbl.set_opacity(if show_spinner { 0.0 } else { 1.0 });
+        }
+        if let Some(sp) = self.primary_spinner.upgrade() {
+            sp.set_visible(show_spinner);
+            if show_spinner {
+                sp.start();
+            } else {
+                sp.stop();
+            }
+        }
+
+        // Release borrow before scheduling focus request when the PIN input becomes unlocked.
+        drop(pin);
+        drop(dev);
+        if !locked && !is_terminal && self.needs_auto_focus.get() {
+            self.focus_pin_row(ctrl);
+        }
     }
 }
 
 fn wrap_modal_card(content: &gtk4::Widget) -> gtk4::Box {
-    let center = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    center.set_halign(gtk4::Align::Center);
-    center.set_valign(gtk4::Align::Center);
-    center.set_hexpand(true);
-    center.set_vexpand(true);
-
-    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    card.add_css_class("cp-devices-modal-card");
-    card.set_size_request(380, -1);
-    card.append(content);
-
-    center.append(&card);
-    center
+    wrap_centered_modal_card(content, 360)
 }
 
 fn dialog_header_row(
@@ -893,42 +944,65 @@ pub fn build_remove_device_modal(
 }
 
 /// Builds the centered in-window `PairingV3TrustDeviceDialog` (`PairingV3TrustDeviceDialog.kt` 1:1)
-/// with peer identity card, 6-digit `36×48` OTP input boxes, key fingerprint, and recovery actions.
+/// with flat `tokenDeviceStyle` peer identity row, 6-digit `36×48` OTP input boxes with active
+/// blinking caret, key fingerprint, and recovery actions.
 pub fn build_pairing_v3_trust_modal(
     ctrl: &Rc<MainWindowController>,
     dev: &PairedDeviceViewModel,
 ) -> (gtk4::Widget, Rc<ActivePairingV3Modal>) {
     let palette = ctrl.palette.get();
-    let stack = gtk4::Box::new(gtk4::Orientation::Vertical, 20);
+    let stack = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
 
-    // 1. Header
-    let (header_row, _) = dialog_header_row(
-        CrossPasteIcon::Key,
-        palette.scheme.primary,
-        &ctrl.translate("pairing_v3_enter_pin_title"),
-        None,
+    // 1. Header (`PairingV3DialogTitle`: top 4px, 24px key icon + 16px gap + headlineSmall 24px Regular)
+    let header_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
+    header_row.set_valign(gtk4::Align::Center);
+    header_row.set_margin_top(4);
+    let key_ic = icon_image(CrossPasteIcon::Key, 24);
+    key_ic.set_valign(gtk4::Align::Center);
+    apply_inline_css(
+        &key_ic,
+        &format!(
+            "image {{ color: {}; }}",
+            format_css_u32(palette.scheme.primary)
+        ),
     );
+    header_row.append(&key_ic);
+    let title_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(
+        &ctrl.translate("pairing_v3_enter_pin_title"),
+    )));
+    title_lbl.add_css_class("cp-pairing-dialog-title");
+    title_lbl.set_xalign(0.0);
+    title_lbl.set_hexpand(true);
+    title_lbl.set_valign(gtk4::Align::Center);
+    title_lbl.set_wrap(true);
+    title_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+    header_row.append(&title_lbl);
     stack.append(&header_row);
 
-    // 2. Description
+    // Body container matching M3 AlertDialog body (`20px` below title, `24px` item spacing)
+    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 24);
+    body.set_margin_top(20);
+
+    // 2. Description (`bodyMedium`: 14px Regular, wrapped inside 312px content width)
     let desc = gtk4::Label::new(Some(&ctrl.translate_arg(
         "pairing_v3_enter_pin_desc",
         "device",
         &dev.display_name,
     )));
-    desc.add_css_class("cp-dialog-desc");
+    desc.add_css_class("cp-pairing-dialog-desc");
     desc.set_xalign(0.0);
     desc.set_wrap(true);
-    stack.append(&desc);
+    desc.set_wrap_mode(pango::WrapMode::WordChar);
+    body.append(&desc);
 
-    // 3. Peer identity card with platform badge + name/OS + key fingerprint
-    let peer_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-    peer_card.add_css_class("cp-pairing-peer-card");
-    peer_card.set_valign(gtk4::Align::Center);
-    peer_card.append(&device_platform_badge(
-        dev.platform_kind,
-        palette.info.color,
-    ));
+    // 3. Peer identity row (`DeviceRowContent(style = tokenDeviceStyle)`: flat on dialog bg,
+    // `background`-filled 48×48 platform badge, 16px spacing, trailing monospace fingerprint)
+    let peer_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
+    peer_row.add_css_class("cp-pairing-peer-row");
+    peer_row.set_valign(gtk4::Align::Center);
+    let badge = device_platform_badge(dev.platform_kind, palette.info.color);
+    badge.add_css_class("cp-token-device-badge");
+    peer_row.append(&badge);
 
     let peer_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     peer_col.set_hexpand(true);
@@ -948,15 +1022,15 @@ pub fn build_pairing_v3_trust_modal(
     peer_os_lbl.set_ellipsize(pango::EllipsizeMode::End);
     peer_col.append(&peer_name_lbl);
     peer_col.append(&peer_os_lbl);
-    peer_card.append(&peer_col);
+    peer_row.append(&peer_col);
 
     let fingerprint_lbl = gtk4::Label::new(None);
     fingerprint_lbl.add_css_class("cp-pairing-fingerprint");
     fingerprint_lbl.set_direction(gtk4::TextDirection::Ltr);
     fingerprint_lbl.set_valign(gtk4::Align::Center);
     fingerprint_lbl.set_visible(false);
-    peer_card.append(&fingerprint_lbl);
-    stack.append(&peer_card);
+    peer_row.append(&fingerprint_lbl);
+    body.append(&peer_row);
 
     // 4. 6-digit PIN input boxes (`36×48`, `12px` radius, evenly distributed, always LTR)
     let pin_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -969,6 +1043,7 @@ pub fn build_pairing_v3_trust_modal(
 
     let mut boxes_vec = Vec::with_capacity(DevicesInputValidation::PIN_LENGTH);
     let mut labels_vec = Vec::with_capacity(DevicesInputValidation::PIN_LENGTH);
+    let mut carets_vec = Vec::with_capacity(DevicesInputValidation::PIN_LENGTH);
     for idx in 0..DevicesInputValidation::PIN_LENGTH {
         if idx > 0 {
             let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -985,19 +1060,35 @@ pub fn build_pairing_v3_trust_modal(
         digit_box.set_vexpand(false);
         digit_box.set_valign(gtk4::Align::Center);
 
+        let digit_overlay = gtk4::Overlay::new();
+        digit_overlay.set_hexpand(true);
+        digit_overlay.set_vexpand(true);
+
         let digit_lbl = gtk4::Label::new(None);
         digit_lbl.add_css_class("cp-pin-digit-lbl");
         digit_lbl.set_halign(gtk4::Align::Center);
         digit_lbl.set_valign(gtk4::Align::Center);
         digit_lbl.set_hexpand(true);
         digit_lbl.set_vexpand(true);
-        digit_box.append(&digit_lbl);
+        digit_overlay.set_child(Some(&digit_lbl));
+
+        let caret = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        caret.add_css_class("cp-pin-caret");
+        caret.set_size_request(2, 28);
+        caret.set_halign(gtk4::Align::Center);
+        caret.set_valign(gtk4::Align::Center);
+        caret.set_can_target(false);
+        caret.set_visible(false);
+        digit_overlay.add_overlay(&caret);
+
+        digit_box.append(&digit_overlay);
 
         pin_row.append(&digit_box);
         boxes_vec.push(digit_box.downgrade());
         labels_vec.push(digit_lbl.downgrade());
+        carets_vec.push(caret.downgrade());
     }
-    stack.append(&pin_row);
+    body.append(&pin_row);
 
     // 5. Error & terminal state feedback
     let error_lbl = gtk4::Label::new(None);
@@ -1005,24 +1096,40 @@ pub fn build_pairing_v3_trust_modal(
     error_lbl.set_xalign(0.0);
     error_lbl.set_wrap(true);
     error_lbl.set_visible(false);
-    stack.append(&error_lbl);
+    body.append(&error_lbl);
 
     let terminal_lbl = gtk4::Label::new(None);
-    terminal_lbl.add_css_class("cp-dialog-desc");
+    terminal_lbl.add_css_class("cp-pairing-dialog-desc");
     terminal_lbl.set_xalign(0.0);
     terminal_lbl.set_wrap(true);
     terminal_lbl.set_visible(false);
-    stack.append(&terminal_lbl);
+    body.append(&terminal_lbl);
 
-    // 6. Action buttons
+    stack.append(&body);
+
+    // 6. Action buttons (M3 AlertDialog `28px` below body, `8px` gap)
     let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     actions.set_halign(gtk4::Align::End);
+    actions.set_margin_top(28);
 
     let cancel_btn = gtk4::Button::with_label(&ctrl.translate("cancel"));
     cancel_btn.add_css_class("cp-dialog-text-btn");
-    let primary_btn = gtk4::Button::with_label(&ctrl.translate("confirm"));
+
+    let primary_btn = gtk4::Button::new();
     primary_btn.add_css_class("cp-dialog-filled-btn");
     primary_btn.set_sensitive(false);
+    let primary_overlay = gtk4::Overlay::new();
+    let primary_label = gtk4::Label::new(Some(&ctrl.translate("confirm")));
+    primary_label.set_halign(gtk4::Align::Center);
+    primary_label.set_valign(gtk4::Align::Center);
+    primary_overlay.set_child(Some(&primary_label));
+    let primary_spinner = gtk4::Spinner::new();
+    primary_spinner.add_css_class("cp-dialog-btn-spinner");
+    primary_spinner.set_halign(gtk4::Align::Center);
+    primary_spinner.set_valign(gtk4::Align::Center);
+    primary_spinner.set_visible(false);
+    primary_overlay.add_overlay(&primary_spinner);
+    primary_btn.set_child(Some(&primary_overlay));
 
     actions.append(&cancel_btn);
     actions.append(&primary_btn);
@@ -1032,6 +1139,8 @@ pub fn build_pairing_v3_trust_modal(
         boxes_vec.try_into().expect("exact 6 digit boxes");
     let digit_labels: [glib::WeakRef<gtk4::Label>; DevicesInputValidation::PIN_LENGTH] =
         labels_vec.try_into().expect("exact 6 digit labels");
+    let digit_carets: [glib::WeakRef<gtk4::Box>; DevicesInputValidation::PIN_LENGTH] =
+        carets_vec.try_into().expect("exact 6 digit carets");
 
     let initial_gen = ctrl
         .stores
@@ -1055,6 +1164,8 @@ pub fn build_pairing_v3_trust_modal(
         recovery: Cell::new(PairingV3Recovery::None),
         auto_confirm_gate: Cell::new(crosspaste_ui_core::TokenAutoConfirmGate::new()),
         pin_focused: Cell::new(false),
+        needs_auto_focus: Cell::new(true),
+        focus_request_pending: Cell::new(false),
         last_token_generation: Cell::new(initial_gen),
         disposed: Cell::new(false),
         auto_refresh_seq: Cell::new(0),
@@ -1064,11 +1175,29 @@ pub fn build_pairing_v3_trust_modal(
         pin_row: pin_row.downgrade(),
         digit_boxes,
         digit_labels,
+        digit_carets,
         error_lbl: error_lbl.downgrade(),
         terminal_lbl: terminal_lbl.downgrade(),
         cancel_btn: cancel_btn.downgrade(),
         primary_btn: primary_btn.downgrade(),
+        primary_label: primary_label.downgrade(),
+        primary_spinner: primary_spinner.downgrade(),
     });
+
+    // Focus PIN row automatically as soon as it is mapped and unlocked (1:1 Kotlin `TokenInputRow.kt`).
+    {
+        let m = Rc::downgrade(&modal);
+        let c = Rc::downgrade(ctrl);
+        pin_row.connect_map(move |_| {
+            if let (Some(modal), Some(ctrl)) = (m.upgrade(), c.upgrade())
+                && !modal.disposed.get()
+                && !modal.is_input_locked(&ctrl)
+                && modal.needs_auto_focus.get()
+            {
+                modal.focus_pin_row(&ctrl);
+            }
+        });
+    }
 
     // Click on PIN row focuses it
     {
@@ -1210,17 +1339,15 @@ pub fn build_pairing_v3_trust_modal(
         .is_none_or(|s| s.state.is_terminal());
     if needs_start {
         modal.start_pairing(ctrl);
-        let cancel_weak = cancel_btn.downgrade();
-        glib::idle_add_local_once(move || {
-            if let Some(b) = cancel_weak.upgrade() {
-                b.grab_focus();
-            }
-        });
     } else {
         modal.focus_pin_row(ctrl);
     }
 
-    (wrap_modal_card(stack.upcast_ref()).upcast(), modal)
+    (
+        wrap_centered_modal_card_with_classes(stack.upcast_ref(), 360, &["cp-pairing-modal-card"])
+            .upcast(),
+        modal,
+    )
 }
 
 fn gdk_key_to_ascii_digit(key: gdk::Key) -> Option<char> {

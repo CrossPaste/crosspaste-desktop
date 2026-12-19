@@ -44,11 +44,15 @@ pub(super) struct CssTokens {
     pub(super) tertiary_container: String,
     pub(super) on_tertiary_container: String,
     pub(super) surface: String,
+    pub(super) background: String,
     pub(super) on_background: String,
     pub(super) outline: String,
     pub(super) outline_variant: String,
     pub(super) outline_variant_half: String,
     pub(super) modal_border: String,
+    pub(super) pairing_modal_border: String,
+    pub(super) dialog_disabled_bg: String,
+    pub(super) dialog_disabled_fg: String,
     pub(super) token_card_border: String,
     pub(super) error: String,
     pub(super) on_error: String,
@@ -177,6 +181,7 @@ pub fn build_search_window_css(
     let tertiary_container = format_css_u32(palette.scheme.tertiary_container);
     let on_tertiary_container = format_css_u32(palette.scheme.on_tertiary_container);
     let surface = format_css_u32(palette.scheme.surface);
+    let background = format_css_u32(palette.scheme.background);
     let on_background = format_css_u32(palette.scheme.on_background);
     let outline = format_css_u32(palette.scheme.outline);
     let outline_variant = format_css_u32(palette.scheme.outline_variant);
@@ -185,6 +190,13 @@ pub fn build_search_window_css(
         palette.scheme.outline_variant,
         if palette.is_dark { 0.60 } else { 0.35 },
     ));
+    let pairing_modal_border = if palette.is_dark {
+        modal_border.clone()
+    } else {
+        "transparent".to_owned()
+    };
+    let dialog_disabled_bg = format_css_u32(with_alpha(palette.scheme.on_surface, 0.12));
+    let dialog_disabled_fg = format_css_u32(with_alpha(palette.scheme.on_surface, 0.38));
     let token_card_border = format_css_u32(with_alpha(
         palette.scheme.outline_variant,
         if palette.is_dark { 0.55 } else { 0.35 },
@@ -374,11 +386,15 @@ pub fn build_search_window_css(
         tertiary_container,
         on_tertiary_container,
         surface,
+        background,
         on_background,
         outline,
         outline_variant,
         outline_variant_half,
         modal_border,
+        pairing_modal_border,
+        dialog_disabled_bg,
+        dialog_disabled_fg,
         token_card_border,
         error,
         on_error,

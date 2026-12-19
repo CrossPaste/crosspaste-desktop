@@ -22,6 +22,8 @@ public struct DevicesModalOverlay: View {
         if let unverified = devicesStore.snapshot.unverifiedDevice {
             modalContainer(
                 dismissOnClickOutside: true,
+                cornerRadius: 28,
+                showBorder: theme.isDark,
                 onDismiss: {
                     pairingDismissNonce &+= 1
                 }
@@ -73,6 +75,8 @@ public struct DevicesModalOverlay: View {
 
     private func modalContainer<Content: View>(
         dismissOnClickOutside: Bool,
+        cornerRadius: CGFloat = CrossPasteUISize.xLarge,
+        showBorder: Bool = true,
         onDismiss: @escaping () -> Void,
         @ViewBuilder content: () -> Content
     ) -> some View {
@@ -87,10 +91,15 @@ public struct DevicesModalOverlay: View {
                 }
 
             content()
-                .clipShape(RoundedRectangle(cornerRadius: CrossPasteUISize.xLarge, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: CrossPasteUISize.xLarge, style: .continuous)
-                        .stroke(theme.outlineVariant.opacity(theme.isDark ? 0.6 : 0.35), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .stroke(
+                            showBorder
+                                ? theme.outlineVariant.opacity(theme.isDark ? 0.6 : 0.35)
+                                : Color.clear,
+                            lineWidth: showBorder ? 1 : 0
+                        )
                 )
                 .shadow(color: Color.black.opacity(theme.isDark ? 0.55 : 0.18), radius: 24, x: 0, y: 10)
         }
@@ -436,61 +445,72 @@ struct PairingV3TrustDeviceSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: CrossPasteUISize.xLarge) {
-            // Title
+        VStack(alignment: .leading, spacing: 0) {
+            // Title (`PairingV3DialogTitle`: headlineSmall 24pt Regular)
             HStack(spacing: CrossPasteUISize.medium) {
                 CrossPasteIconView(.key, size: CrossPasteUISize.xLarge)
                     .foregroundStyle(theme.primary)
                 Text(localeStore.t("pairing_v3_enter_pin_title"))
-                    .font(theme.font(size: 20, weight: .semibold))
+                    .font(theme.font(size: 24, weight: .regular))
                     .foregroundStyle(theme.onSurface)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            .padding(.top, 4)
 
-            // Description
-            Text(localeStore.t("pairing_v3_enter_pin_desc", ["device": device.displayName]))
-                .font(theme.font(size: 13, weight: .regular))
-                .foregroundStyle(theme.onSurfaceVariant)
-                .fixedSize(horizontal: false, vertical: true)
+            // Body (`PairingV3DialogBody`: 20pt below title, 24pt item spacing)
+            VStack(alignment: .leading, spacing: CrossPasteUISize.xLarge) {
+                // Description (`bodyMedium`: 14pt Regular)
+                Text(localeStore.t("pairing_v3_enter_pin_desc", ["device": device.displayName]))
+                    .font(theme.font(size: 14, weight: .regular))
+                    .foregroundStyle(theme.onSurfaceVariant)
+                    .fixedSize(horizontal: false, vertical: true)
 
-            // Peer identity card with key fingerprint
-            HStack(spacing: CrossPasteUISize.medium) {
-                DevicePlatformBadge(icon: device.platformKind.icon, tint: theme.infoColor)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(device.displayName)
-                        .font(theme.font(size: 15, weight: .semibold))
-                        .foregroundStyle(theme.onBackground)
-                        .lineLimit(1)
-                    Text("\(device.platformDisplayName) \(device.platformVersion)")
-                        .font(theme.font(size: 12, weight: .regular))
-                        .foregroundStyle(theme.onSurfaceVariant)
-                        .lineLimit(1)
+                // Peer identity row (`DeviceRowContent(style = tokenDeviceStyle)`: flat on dialog bg,
+                // `background`-filled 48×48 platform badge, 16pt spacing, trailing monospace fingerprint)
+                HStack(spacing: CrossPasteUISize.medium) {
+                    DevicePlatformBadge(
+                        icon: device.platformKind.icon,
+                        tint: theme.infoColor,
+                        backgroundColor: theme.background
+                    )
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(device.displayName)
+                            .font(theme.font(size: 15, weight: .semibold))
+                            .foregroundStyle(theme.onBackground)
+                            .lineLimit(1)
+                        Text("\(device.platformDisplayName) \(device.platformVersion)")
+                            .font(theme.font(size: 12, weight: .regular))
+                            .foregroundStyle(theme.onSurfaceVariant)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if let fingerprint = session?.peerKeyFingerprintDisplay, !fingerprint.isEmpty {
+                        Text(fingerprint)
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            .foregroundStyle(theme.onSurfaceVariant)
+                    }
                 }
-                Spacer(minLength: 4)
-                if let fingerprint = session?.peerKeyFingerprintDisplay, !fingerprint.isEmpty {
-                    Text(fingerprint)
-                        .font(.system(size: 12, weight: .medium, design: .monospaced))
-                        .foregroundStyle(theme.onSurfaceVariant)
-                }
-            }
-            .padding(CrossPasteUISize.small2X)
-            .background(theme.surfaceContainerHigh)
-            .clipShape(RoundedRectangle(cornerRadius: CrossPasteUISize.small2X, style: .continuous))
 
-            // 6-digit PIN input boxes (1:1 port of Kotlin `TokenInputRow.kt`: 36×48 pt, 12 pt radius, SpaceBetween)
-            if !isTerminal {
-                HStack(spacing: 0) {
-                    ForEach(0..<6, id: \.self) { index in
-                        let char = index < pinInput.count
-                            ? String(pinInput[pinInput.index(pinInput.startIndex, offsetBy: index)])
-                            : ""
-                        let isActive = pinFieldFocused && index == min(pinInput.count, 5) && !inputLocked
-                        let boxShape = RoundedRectangle(
-                            cornerRadius: TokenViewMetrics.digitBoxCornerRadius,
-                            style: .continuous
-                        )
-                        Text(char)
-                            .font(.system(size: 28, weight: .regular, design: .monospaced))
-                            .foregroundStyle(uiError != nil ? theme.error : theme.primary)
+                // 6-digit PIN input boxes (1:1 port of Kotlin `TokenInputRow.kt`: 36×48 pt, 12 pt radius, SpaceBetween)
+                if !isTerminal {
+                    HStack(spacing: 0) {
+                        ForEach(0..<6, id: \.self) { index in
+                            let char = index < pinInput.count
+                                ? String(pinInput[pinInput.index(pinInput.startIndex, offsetBy: index)])
+                                : ""
+                            let isActive = pinFieldFocused && index == min(pinInput.count, 5) && !inputLocked
+                            let boxShape = RoundedRectangle(
+                                cornerRadius: TokenViewMetrics.digitBoxCornerRadius,
+                                style: .continuous
+                            )
+                            ZStack {
+                                Text(char)
+                                    .font(.system(size: 28, weight: .regular, design: .monospaced))
+                                    .foregroundStyle(uiError != nil ? theme.error : theme.primary)
+                                if isActive && char.isEmpty && uiError == nil {
+                                    PinBoxCaretView(color: theme.primary)
+                                }
+                            }
                             .frame(
                                 width: TokenViewMetrics.digitBoxWidth,
                                 height: TokenViewMetrics.digitBoxHeight
@@ -507,50 +527,52 @@ struct PairingV3TrustDeviceSheet: View {
                                         : CrossPasteUISize.tiny5X
                                 )
                             )
-                        if index < 5 {
-                            Spacer(minLength: 0)
+                            if index < 5 {
+                                Spacer(minLength: 0)
+                            }
+                        }
+                    }
+                    .opacity(inputLocked ? 0.5 : 1.0)
+                    .background(alignment: .topLeading) {
+                        TextField("", text: pinBinding)
+                            .textFieldStyle(.plain)
+                            .focusEffectDisabled()
+                            .foregroundStyle(.clear)
+                            .tint(.clear)
+                            .focused($pinFieldFocused)
+                            .frame(width: 1, height: 1)
+                            .clipped()
+                            .opacity(0.001)
+                            .allowsHitTesting(false)
+                            .disabled(inputLocked)
+                            .onSubmit {
+                                if canSubmit { submitPin() }
+                            }
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if !inputLocked {
+                            pinFieldFocused = true
                         }
                     }
                 }
-                .opacity(inputLocked ? 0.5 : 1.0)
-                .background(alignment: .topLeading) {
-                    TextField("", text: pinBinding)
-                        .textFieldStyle(.plain)
-                        .focusEffectDisabled()
-                        .foregroundStyle(.clear)
-                        .tint(.clear)
-                        .focused($pinFieldFocused)
-                        .frame(width: 1, height: 1)
-                        .clipped()
-                        .opacity(0.001)
-                        .allowsHitTesting(false)
-                        .disabled(inputLocked)
-                        .onSubmit {
-                            if canSubmit { submitPin() }
-                        }
+
+                // Error / terminal state feedback
+                if let uiError {
+                    Text(localeStore.t(uiError.copyKey))
+                        .font(theme.font(size: 12, weight: .regular))
+                        .foregroundStyle(theme.error)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    if !inputLocked {
-                        pinFieldFocused = true
-                    }
+                if let state = session?.state, state.isTerminal {
+                    Text(localeStore.t(state.copyKey))
+                        .font(theme.font(size: 14, weight: .regular))
+                        .foregroundStyle(theme.onSurfaceVariant)
                 }
             }
+            .padding(.top, 20)
 
-            // Error / terminal state feedback
-            if let uiError {
-                Text(localeStore.t(uiError.copyKey))
-                    .font(theme.font(size: 12, weight: .regular))
-                    .foregroundStyle(theme.error)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let state = session?.state, state.isTerminal {
-                Text(localeStore.t(state.copyKey))
-                    .font(theme.font(size: 13, weight: .regular))
-                    .foregroundStyle(theme.onSurfaceVariant)
-            }
-
-            // Actions
+            // Actions (M3 AlertDialog `28pt` below body)
             HStack(spacing: CrossPasteUISize.tiny) {
                 Spacer()
                 CrossPasteDialogButton(
@@ -578,21 +600,31 @@ struct PairingV3TrustDeviceSheet: View {
                     )
                 }
             }
+            .padding(.top, 28)
         }
-        .padding(CrossPasteUISize.large2X)
-        .frame(width: 380)
-        .background(theme.surface)
+        .padding(CrossPasteUISize.xLarge)
+        .frame(width: 360)
+        .background(theme.surfaceContainerHigh)
         .onAppear {
             if session == nil || session?.state.isTerminal == true {
                 startPairing()
             }
-            pinFieldFocused = true
+            if !inputLocked && !isTerminal {
+                pinFieldFocused = true
+            }
+        }
+        .onChange(of: inputLocked) { _, locked in
+            if !locked && !isTerminal {
+                pinFieldFocused = true
+            }
         }
         .onChange(of: session?.tokenGeneration) {
             pinInput = ""
             uiError = nil
             recovery = .none
-            pinFieldFocused = true
+            if !inputLocked && !isTerminal {
+                pinFieldFocused = true
+            }
         }
         .onChange(of: canAutoSubmit) { _, ready in
             if ready, autoConfirmGate.tryConsume(canAutoConfirm: canAutoSubmit) {
@@ -709,5 +741,25 @@ struct PairingV3TrustDeviceSheet: View {
             uiError = reason
             recovery = rec
         }
+    }
+}
+
+private struct PinBoxCaretView: View {
+    let color: Color
+    @State private var visible = true
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 1, style: .continuous)
+            .fill(color)
+            .frame(width: 1.5, height: 28)
+            .opacity(visible ? 1 : 0)
+            .task {
+                visible = true
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 530_000_000)
+                    guard !Task.isCancelled else { break }
+                    visible.toggle()
+                }
+            }
     }
 }

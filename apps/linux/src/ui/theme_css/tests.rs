@@ -130,7 +130,10 @@ fn main_window_undecorated_and_settings_css_rules_present() {
         assert!(css.contains(".cp-device-info-card"));
         assert!(css.contains(".cp-pairing-page-card"));
         assert!(css.contains(".cp-devices-modal-card"));
+        assert!(css.contains(".cp-pairing-modal-card"));
+        assert!(css.contains(".cp-token-device-badge"));
         assert!(css.contains(".cp-pin-digit-box"));
+        assert!(css.contains(".cp-pin-caret"));
         assert!(css.contains(".cp-token-popup-card"));
         assert!(css.contains(".cp-animated-segmented"));
         assert!(css.contains("button.cp-animated-segmented-item"));

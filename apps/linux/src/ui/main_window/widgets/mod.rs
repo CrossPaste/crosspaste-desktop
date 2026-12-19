@@ -31,6 +31,7 @@ pub use counter::{
 pub use dialogs::{
     build_in_window_confirm_modal, has_active_native_file_chooser, open_file_chooser,
     open_file_chooser_in_dir, open_folder_chooser, show_confirm_dialog, wrap_centered_modal_card,
+    wrap_centered_modal_card_with_classes,
 };
 #[cfg(test)]
 pub(crate) use wrap_flow::tests;

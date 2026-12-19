@@ -293,12 +293,13 @@ struct NearbyDeviceRowCard: View {
 struct DevicePlatformBadge: View {
     let icon: CrossPasteIcon
     let tint: Color
+    var backgroundColor: Color? = nil
     @Environment(\.crossPasteTheme) private var theme
 
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: CrossPasteUISize.small2X, style: .continuous)
-                .fill(theme.contentBackground)
+                .fill(backgroundColor ?? theme.contentBackground)
                 .frame(width: CrossPasteUISize.xxxxLarge, height: CrossPasteUISize.xxxxLarge)
 
             CrossPasteIconView(icon, size: CrossPasteUISize.xLarge)

@@ -791,20 +791,75 @@ pub(crate) fn assert_xvfb_main_window_in_place_updates() {
 
         let mut modal_boxes: Vec<gtk4::Box> = Vec::new();
         collect_widgets(ctrl.devices_modal_host.upcast_ref(), &mut modal_boxes);
+        let pairing_card = modal_boxes
+            .iter()
+            .find(|b| b.has_css_class("cp-pairing-modal-card"))
+            .expect("expected PairingV3 modal card with cp-pairing-modal-card");
+        let pairing_frame = pairing_card
+            .parent()
+            .expect("expected fixed-width frame around PairingV3 modal card");
+        let (frame_min_w, frame_nat_w, _, _) =
+            pairing_frame.measure(gtk4::Orientation::Horizontal, -1);
+        assert_eq!(
+            (frame_min_w, frame_nat_w),
+            (360, 360),
+            "PairingV3 modal frame must clamp outer width to Kotlin dialogWidth = 360px"
+        );
+        let pin_row = modal_boxes
+            .iter()
+            .find(|b| b.has_css_class("cp-pin-row"))
+            .expect("expected .cp-pin-row in PairingV3 modal")
+            .clone();
         let pin_boxes: Vec<gtk4::Box> = modal_boxes
-            .into_iter()
+            .iter()
             .filter(|b| b.has_css_class("cp-pin-digit-box"))
+            .cloned()
+            .collect();
+        let pin_carets: Vec<gtk4::Box> = modal_boxes
+            .into_iter()
+            .filter(|b| b.has_css_class("cp-pin-caret"))
             .collect();
         assert_eq!(pin_boxes.len(), 6, "expected 6 PIN input boxes");
+        assert_eq!(pin_carets.len(), 6, "expected 6 PIN box carets");
         let first_pin_weak = pin_boxes[0].downgrade();
 
-        // Background snapshot update preserves the Pairing v3 modal widgets in place
+        // Background snapshot update preserves the Pairing v3 modal widgets in place, and once
+        // the initiator session is ready + unlocked the PIN row automatically grabs focus.
         snap_unverified.revision += 1;
+        snap_unverified.pairing_sessions = vec![PairingSessionViewModel {
+            session_id: "init-1".to_owned(),
+            role: PairingRole::Initiator,
+            peer_display_name: unverified_dev.display_name.clone(),
+            peer_app_instance_id: unverified_dev.app_instance_id.clone(),
+            peer_key_fingerprint_display: "3d3efb8f".to_owned(),
+            pin: None,
+            pin_expires_at: now + 30_000,
+            token_generation: 1,
+            state: PairingSessionState::PinAvailable,
+            created_at: now,
+        }];
         ctrl.handle_devices_snapshot(snap_unverified);
+        ctrl.events.post(MainEvent::PairingStartFinished {
+            peer_app_instance_id: unverified_dev.app_instance_id.clone(),
+            result: Ok(PairingV3UiResult::SessionReady {
+                session_id: "init-1".to_owned(),
+                token_generation: 1,
+                pin_expires_at: now + 30_000,
+                peer_key_fingerprint_display: "3d3efb8f".to_owned(),
+            }),
+        });
+        ctrl.drain_events();
+        while ctx.iteration(false) {}
         assert!(
             first_pin_weak.upgrade().is_some(),
             "DevicesSnapshot update must update Pairing v3 modal in place"
         );
+        if pin_row.is_mapped() {
+            assert!(
+                pin_row.is_focus(),
+                "PIN row must automatically grab focus once session is unlocked"
+            );
+        }
 
         // Clearing unverified_device must close the modal overlay completely (no stale AddDevice form).
         // Also verify remote `show_pairing_code_seq` + incoming acceptor token keeps the current
