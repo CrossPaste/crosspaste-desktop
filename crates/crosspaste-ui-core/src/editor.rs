@@ -17,6 +17,7 @@ use crosspaste_app::paste::content_editor::PasteEditTarget;
 use crosspaste_app::paste::paste_service::PasteService;
 
 use crate::error::UiError;
+use crate::layout_metrics::BUBBLE_MAX_EDIT_HISTORY_SIZE;
 use crate::model::PasteKind;
 use crate::rich_text::{
     RichTextDocument, parse_html_to_rich_text, rich_text_to_html, rich_text_to_plain_text,
@@ -109,6 +110,224 @@ pub fn update_paste_color(
     original_color_argb: i32,
 ) -> Result<PasteEditOutcome, UiError> {
     Ok(paste_service.update_paste_color(paste_id, new_color_argb, original_color_argb)?)
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Undo/Redo Edit History (1:1 Kotlin `TextEditHistory.kt` + optional weight budget)
+// ---------------------------------------------------------------------------
+
+/// Default total snapshot byte budget (`32 MiB`) across retained undo entries when weighted
+/// eviction is enabled.
+pub const DEFAULT_EDIT_HISTORY_MAX_MEMORY_BYTES: i64 = 32 * 1024 * 1024;
+
+/// Deterministic mutation plan produced by [`plan_edit_history_push`] so native shells (Swift,
+/// C#, and Rust) execute identical redo-tail truncation, capacity eviction, and optional
+/// memory-budget eviction without marshaling arbitrary generic values across FFI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditHistoryPushPlan {
+    /// Truncate existing entries to this length (`<= weights.len()`) before appending `next`.
+    pub truncate_from: u32,
+    /// Number of oldest entries to evict from the front after appending `next`.
+    pub drop_prefix: u32,
+    /// Resulting `current_index` after truncation, append, and prefix eviction.
+    pub new_index: u32,
+    /// Resulting total weight across the surviving entries.
+    pub new_total_weight: i64,
+}
+
+/// Computes the exact truncation and eviction plan for pushing a new entry of `next_weight` onto
+/// an edit history whose current entries have weights `weights` and active cursor `current_index`.
+pub fn plan_edit_history_push(
+    weights: &[i64],
+    current_index: u32,
+    next_weight: i64,
+    max_size: u32,
+    max_total_weight: Option<i64>,
+) -> EditHistoryPushPlan {
+    let max_entries = (max_size as usize).max(1);
+    let safe_next = next_weight.max(0);
+    let truncate_from = (current_index as usize)
+        .saturating_add(1)
+        .min(weights.len());
+
+    let new_len = truncate_from + 1;
+    let mut drop_prefix = new_len.saturating_sub(max_entries);
+
+    let mut total_weight: i64 = weights[drop_prefix..truncate_from]
+        .iter()
+        .map(|&w| w.max(0))
+        .fold(0_i64, i64::saturating_add)
+        .saturating_add(safe_next);
+
+    if let Some(budget) = max_total_weight.filter(|&b| b > 0) {
+        // Evict oldest entries until total retained weight fits within budget while always
+        // keeping the newly pushed current entry so the stack is never empty.
+        while new_len - drop_prefix > 1 && total_weight > budget {
+            let evicted = weights[drop_prefix].max(0);
+            total_weight = total_weight.saturating_sub(evicted);
+            drop_prefix += 1;
+        }
+    }
+
+    let surviving = new_len - drop_prefix;
+    EditHistoryPushPlan {
+        truncate_from: truncate_from as u32,
+        drop_prefix: drop_prefix as u32,
+        new_index: surviving.saturating_sub(1) as u32,
+        new_total_weight: total_weight,
+    }
+}
+
+/// Evaluates whether a plain-text edit has saveable changes, matching Kotlin
+/// `PasteTextEditContentView.kt`: `current != original && !current.is_empty()`.
+pub fn text_edit_has_changes(original: &str, current: &str) -> bool {
+    current != original && !current.is_empty()
+}
+
+/// Bounded undo/redo history stack (`BUBBLE_MAX_EDIT_HISTORY_SIZE = 50`) with optional total
+/// memory-weight budget, ported 1:1 from Kotlin `TextEditHistory.kt`.
+#[derive(Debug, Clone)]
+pub struct EditHistory<T> {
+    entries: Vec<T>,
+    weights: Vec<i64>,
+    total_weight: i64,
+    index: usize,
+    max_size: usize,
+    max_total_weight: Option<i64>,
+}
+
+impl<T: Clone + PartialEq> EditHistory<T> {
+    pub fn new(initial: T) -> Self {
+        Self::with_capacity(initial, BUBBLE_MAX_EDIT_HISTORY_SIZE)
+    }
+
+    pub fn with_capacity(initial: T, max_size: usize) -> Self {
+        Self {
+            entries: vec![initial],
+            weights: vec![0],
+            total_weight: 0,
+            index: 0,
+            max_size: max_size.max(1),
+            max_total_weight: None,
+        }
+    }
+
+    pub fn with_budget(
+        initial: T,
+        initial_weight: i64,
+        max_size: usize,
+        max_total_weight: i64,
+    ) -> Self {
+        let safe_initial = initial_weight.max(0);
+        Self {
+            entries: vec![initial],
+            weights: vec![safe_initial],
+            total_weight: safe_initial,
+            index: 0,
+            max_size: max_size.max(1),
+            max_total_weight: (max_total_weight > 0).then_some(max_total_weight),
+        }
+    }
+
+    pub fn current(&self) -> &T {
+        &self.entries[self.index]
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.index > 0
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.index + 1 < self.entries.len()
+    }
+
+    pub fn total_weight(&self) -> i64 {
+        self.total_weight
+    }
+
+    /// Pushes a new unweighted snapshot if it differs from the current entry.
+    pub fn push(&mut self, next: T) -> bool {
+        self.push_weighted(next, 0)
+    }
+
+    /// Pushes a new weighted snapshot if it differs from the current entry, discarding any redo
+    /// tail and enforcing both capacity and optional memory-weight budget.
+    pub fn push_weighted(&mut self, next: T, weight: i64) -> bool {
+        if self.entries[self.index] == next {
+            return false;
+        }
+        let safe_weight = weight.max(0);
+        let plan = plan_edit_history_push(
+            &self.weights,
+            self.index as u32,
+            safe_weight,
+            self.max_size as u32,
+            self.max_total_weight,
+        );
+        self.entries.truncate(plan.truncate_from as usize);
+        self.weights.truncate(plan.truncate_from as usize);
+        self.entries.push(next);
+        self.weights.push(safe_weight);
+        if plan.drop_prefix > 0 {
+            let drop = plan.drop_prefix as usize;
+            self.entries.drain(0..drop);
+            self.weights.drain(0..drop);
+        }
+        self.index = plan.new_index as usize;
+        self.total_weight = plan.new_total_weight;
+        true
+    }
+
+    /// Steps backward one entry, returning the restored snapshot if undo was possible.
+    pub fn undo(&mut self) -> Option<&T> {
+        if !self.can_undo() {
+            return None;
+        }
+        self.index -= 1;
+        Some(&self.entries[self.index])
+    }
+
+    /// Steps forward one entry, returning the restored snapshot if redo was possible.
+    pub fn redo(&mut self) -> Option<&T> {
+        if !self.can_redo() {
+            return None;
+        }
+        self.index += 1;
+        Some(&self.entries[self.index])
+    }
+
+    /// Discards any redo tail beyond the current index.
+    pub fn clear_redo(&mut self) {
+        if self.index + 1 < self.entries.len() {
+            let removed_weight: i64 = self.weights[self.index + 1..].iter().sum();
+            self.entries.truncate(self.index + 1);
+            self.weights.truncate(self.index + 1);
+            self.total_weight = self.total_weight.saturating_sub(removed_weight);
+        }
+    }
+
+    /// Resets the history to a single clean baseline entry (e.g. after a successful save).
+    pub fn reset(&mut self, baseline: T) {
+        self.reset_weighted(baseline, 0);
+    }
+
+    pub fn reset_weighted(&mut self, baseline: T, weight: i64) {
+        let safe_weight = weight.max(0);
+        self.entries.clear();
+        self.weights.clear();
+        self.entries.push(baseline);
+        self.weights.push(safe_weight);
+        self.total_weight = safe_weight;
+        self.index = 0;
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -697,5 +916,40 @@ mod tests {
         let not_editable =
             update_paste_color(&f.service, text_paste.id, new_argb, old_argb).unwrap();
         assert_eq!(not_editable, PasteEditOutcome::NotEditable);
+    }
+
+    #[test]
+    fn edit_history_enforces_capacity_redo_truncation_and_weight_budget() {
+        let mut h = EditHistory::with_capacity("v0".to_owned(), 3);
+        assert!(!h.can_undo());
+        assert!(!h.can_redo());
+        assert!(!h.push("v0".to_owned()));
+        assert!(h.push("v1".to_owned()));
+        assert!(h.push("v2".to_owned()));
+        assert!(h.push("v3".to_owned()));
+        assert_eq!(h.len(), 3);
+        assert_eq!(h.current(), "v3");
+        assert_eq!(h.undo().map(String::as_str), Some("v2"));
+        assert_eq!(h.undo().map(String::as_str), Some("v1"));
+        assert_eq!(h.undo(), None);
+        assert_eq!(h.redo().map(String::as_str), Some("v2"));
+        assert!(h.push("v2b".to_owned()));
+        assert!(!h.can_redo());
+        assert_eq!(h.current(), "v2b");
+
+        let mut budgeted = EditHistory::with_budget("seed".to_owned(), 72, 50, 200);
+        assert!(budgeted.push_weighted("0123456789".to_owned(), 84));
+        assert_eq!(budgeted.total_weight(), 156);
+        assert!(budgeted.push_weighted("abcdefghij".to_owned(), 84));
+        assert_eq!(budgeted.len(), 2);
+        assert_eq!(budgeted.total_weight(), 168);
+        assert!(budgeted.push_weighted("huge".to_owned(), 500));
+        assert_eq!(budgeted.len(), 1);
+        assert_eq!(budgeted.total_weight(), 500);
+        assert_eq!(budgeted.current(), "huge");
+
+        assert!(!text_edit_has_changes("same", "same"));
+        assert!(!text_edit_has_changes("same", ""));
+        assert!(text_edit_has_changes("old", "new"));
     }
 }

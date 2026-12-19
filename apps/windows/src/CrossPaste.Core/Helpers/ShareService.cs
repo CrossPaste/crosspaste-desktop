@@ -1,4 +1,3 @@
-using System.Text;
 using CrossPaste.FFI;
 
 namespace CrossPaste.Core;
@@ -44,17 +43,15 @@ public static class ShareService
     public const int PlatformColumns = 4;
     public static readonly TimeSpan CopyBeforeOpenDelay = TimeSpan.FromSeconds(2);
 
-    public static readonly IReadOnlyList<SharePlatformSpec> AllPlatforms =
-    [
-        new(SharePlatform.X, "X", 0xFFF2_F2F2u, 0xFF00_0000u, CopiesBeforeOpening: false, OpensExternalTarget: true),
-        new(SharePlatform.Weibo, "Weibo", 0xFFFD_ECEEu, null, CopiesBeforeOpening: false, OpensExternalTarget: true),
-        new(SharePlatform.Facebook, "Facebook", 0xFFE7_F3FFu, null, CopiesBeforeOpening: true, OpensExternalTarget: true),
-        new(SharePlatform.Reddit, "Reddit", 0xFFFF_E9E0u, null, CopiesBeforeOpening: false, OpensExternalTarget: true),
-        new(SharePlatform.LinkedIn, "LinkedIn", 0xFFF5_F5F5u, null, CopiesBeforeOpening: true, OpensExternalTarget: true),
-        new(SharePlatform.Telegram, "Telegram", 0xFFE9_F6FBu, null, CopiesBeforeOpening: false, OpensExternalTarget: true),
-        new(SharePlatform.Mail, "Mail", 0xFFE8_F0FEu, 0xFF42_85F4u, CopiesBeforeOpening: true, OpensExternalTarget: true),
-        new(SharePlatform.Clipboard, "Clipboard", 0xFFF1_F3F4u, 0xFF5F_6368u, CopiesBeforeOpening: true, OpensExternalTarget: false),
-    ];
+    public static readonly IReadOnlyList<SharePlatformSpec> AllPlatforms = Array.ConvertAll(
+        CrosspasteFfiMethods.AllSharePlatformSpecs(),
+        spec => new SharePlatformSpec(
+            Platform: FromFfi(spec.Platform),
+            PlatformName: spec.Name,
+            BadgeBackgroundArgb: spec.BadgeBackgroundArgb,
+            IconTintArgb: spec.IconTintArgb,
+            CopiesBeforeOpening: spec.CopiesBeforeOpening,
+            OpensExternalTarget: spec.OpensExternalTarget));
 
     public static SharePlatformSpec GetSpec(SharePlatform platform) =>
         AllPlatforms[(int)platform];
@@ -78,8 +75,8 @@ public static class ShareService
 
     public static SharePayload BuildPayload(string? localeCode, string title, string content)
     {
-        var downloadUrl = CrossPasteWebUrlBuilder.DownloadUrl(localeCode);
-        return new SharePayload(title, content, downloadUrl);
+        var built = CrosspasteFfiMethods.BuildSharePayload(localeCode ?? string.Empty, title, content);
+        return new SharePayload(built.Title, built.Content, built.ShareUrl);
     }
 
     public static SharePayload BuildPayload(LocaleStore localeStore) =>
@@ -93,52 +90,15 @@ public static class ShareService
     /// delimiters (<c>&amp;</c>, <c>=</c>, <c>+</c>, <c>?</c>, <c>#</c>), spaces, CJK, and emoji
     /// are always encoded cleanly.
     /// </summary>
-    public static string EncodeQueryValue(string value)
-    {
-        if (string.IsNullOrEmpty(value))
-        {
-            return string.Empty;
-        }
+    public static string EncodeQueryValue(string value) =>
+        string.IsNullOrEmpty(value)
+            ? string.Empty
+            : CrosspasteFfiMethods.EncodeRfc3986QueryValue(value);
 
-        var bytes = Encoding.UTF8.GetBytes(value);
-        var sb = new StringBuilder(bytes.Length * 2);
-        foreach (var b in bytes)
-        {
-            if (IsRfc3986Unreserved(b))
-            {
-                sb.Append((char)b);
-            }
-            else
-            {
-                sb.Append('%');
-                sb.Append(HexChar(b >> 4));
-                sb.Append(HexChar(b & 0x0F));
-            }
-        }
-        return sb.ToString();
-    }
-
-    public static string? BuildShareUrl(SharePlatform platform, SharePayload payload) => platform switch
-    {
-        SharePlatform.X =>
-            $"https://x.com/intent/post?text={EncodeQueryValue(payload.ShareText)}",
-        SharePlatform.Weibo =>
-            $"https://service.weibo.com/share/share.php?title={EncodeQueryValue(payload.ShareText)}",
-        SharePlatform.Facebook =>
-            $"https://www.facebook.com/sharer/sharer.php?u={EncodeQueryValue(payload.ShareUrl)}",
-        SharePlatform.Reddit =>
-            $"https://www.reddit.com/submit?title={EncodeQueryValue(payload.Title)}&url={EncodeQueryValue(payload.ShareUrl)}",
-        SharePlatform.LinkedIn =>
-            $"https://www.linkedin.com/sharing/share-offsite/?mini=true&url={EncodeQueryValue(payload.ShareUrl)}",
-        SharePlatform.Telegram =>
-            // Telegram's `/share/url` endpoint requires `url`; omitting it redirects to telegram.org.
-            $"https://t.me/share/url?url={EncodeQueryValue(payload.ShareUrl)}&text={EncodeQueryValue(payload.Content)}",
-        SharePlatform.Mail =>
-            "mailto:",
-        SharePlatform.Clipboard =>
-            null,
-        _ => null,
-    };
+    public static string? BuildShareUrl(SharePlatform platform, SharePayload payload) =>
+        CrosspasteFfiMethods.BuildShareUrl(
+            ToFfi(platform),
+            new UiSharePayload(payload.Title, payload.Content, payload.ShareUrl, payload.ShareText));
 
     public static async Task PerformActionAsync(
         SharePlatform platform,
@@ -202,17 +162,31 @@ public static class ShareService
         }
     }
 
-    private static bool IsRfc3986Unreserved(byte b) =>
-        (b >= (byte)'A' && b <= (byte)'Z')
-        || (b >= (byte)'a' && b <= (byte)'z')
-        || (b >= (byte)'0' && b <= (byte)'9')
-        || b == (byte)'-'
-        || b == (byte)'.'
-        || b == (byte)'_'
-        || b == (byte)'~';
+    private static UiSharePlatform ToFfi(SharePlatform platform) => platform switch
+    {
+        SharePlatform.X => UiSharePlatform.X,
+        SharePlatform.Weibo => UiSharePlatform.Weibo,
+        SharePlatform.Facebook => UiSharePlatform.Facebook,
+        SharePlatform.Reddit => UiSharePlatform.Reddit,
+        SharePlatform.LinkedIn => UiSharePlatform.LinkedIn,
+        SharePlatform.Telegram => UiSharePlatform.Telegram,
+        SharePlatform.Mail => UiSharePlatform.Mail,
+        SharePlatform.Clipboard => UiSharePlatform.Clipboard,
+        _ => throw new ArgumentOutOfRangeException(nameof(platform), platform, "Unknown SharePlatform"),
+    };
 
-    private static char HexChar(int nibble) =>
-        (char)(nibble < 10 ? '0' + nibble : 'A' + (nibble - 10));
+    private static SharePlatform FromFfi(UiSharePlatform platform) => platform switch
+    {
+        UiSharePlatform.X => SharePlatform.X,
+        UiSharePlatform.Weibo => SharePlatform.Weibo,
+        UiSharePlatform.Facebook => SharePlatform.Facebook,
+        UiSharePlatform.Reddit => SharePlatform.Reddit,
+        UiSharePlatform.LinkedIn => SharePlatform.LinkedIn,
+        UiSharePlatform.Telegram => SharePlatform.Telegram,
+        UiSharePlatform.Mail => SharePlatform.Mail,
+        UiSharePlatform.Clipboard => SharePlatform.Clipboard,
+        _ => throw new ArgumentOutOfRangeException(nameof(platform), platform, "Unknown UiSharePlatform"),
+    };
 }
 
 /// <summary>

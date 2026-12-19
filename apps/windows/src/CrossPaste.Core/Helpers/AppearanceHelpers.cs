@@ -19,15 +19,11 @@ public static class ThemeModeSliderMetrics
     public const double TrackHeight = ThumbHeight + TrackPadding * 2.0;
     public const int SlideDurationMs = 220;
 
-    public static int IndexOf(ThemeMode mode) => mode switch
-    {
-        ThemeMode.Light => 0,
-        ThemeMode.System => 1,
-        ThemeMode.Dark => 2,
-        _ => 1,
-    };
+    public static int IndexOf(ThemeMode mode) =>
+        CrosspasteFfiMethods.ThemeModeSliderIndex(mode);
 
-    public static double ThumbOffsetX(ThemeMode mode) => IndexOf(mode) * CellWidth;
+    public static double ThumbOffsetX(ThemeMode mode) =>
+        CrosspasteFfiMethods.ThemeModeSliderThumbOffsetX(mode);
 }
 
 /// <summary>
@@ -51,53 +47,20 @@ public readonly record struct CrossPasteFontOption(
 /// </summary>
 public static class FontUriHelper
 {
-    private const string SystemSchemePrefix = "system:";
+    public static string SystemFontUri(string? familyName) =>
+        string.IsNullOrEmpty(familyName)
+            ? string.Empty
+            : CrosspasteFfiMethods.EncodeSystemFontUri(familyName);
 
-    public static string SystemFontUri(string? familyName)
-    {
-        var trimmed = familyName?.Trim();
-        if (string.IsNullOrEmpty(trimmed))
-        {
-            return string.Empty;
-        }
-
-        return SystemSchemePrefix + Uri.EscapeDataString(trimmed);
-    }
-
-    public static string? FamilyNameFromUri(string? uri)
-    {
-        var trimmed = uri?.Trim();
-        if (string.IsNullOrEmpty(trimmed))
-        {
-            return null;
-        }
-
-        if (trimmed.StartsWith(SystemSchemePrefix, StringComparison.OrdinalIgnoreCase))
-        {
-            var raw = trimmed[SystemSchemePrefix.Length..];
-            string decoded;
-            try
-            {
-                decoded = Uri.UnescapeDataString(raw).Trim();
-            }
-            catch (UriFormatException)
-            {
-                decoded = raw.Trim();
-            }
-            return string.IsNullOrEmpty(decoded) ? null : decoded;
-        }
-
-        // Ignore unsupported legacy schemes (e.g. JVM file:/resource: URIs) and fall back to default.
-        if (trimmed.Contains(':'))
-        {
-            return null;
-        }
-
-        return trimmed;
-    }
+    public static string? FamilyNameFromUri(string? uri) =>
+        string.IsNullOrEmpty(uri)
+            ? null
+            : CrosspasteFfiMethods.ResolveFontFamilyName(uri);
 
     public static string DisplayNameForUri(string? uri) =>
-        FamilyNameFromUri(uri) ?? CrossPasteFontOption.SystemDefault.Name;
+        CrosspasteFfiMethods.FontDisplayName(
+            uri ?? string.Empty,
+            CrossPasteFontOption.SystemDefault.Name);
 
     public static CrossPasteFontOption ResolveOption(
         string? uri,

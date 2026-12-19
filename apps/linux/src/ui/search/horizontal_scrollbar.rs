@@ -24,11 +24,11 @@ use gtk4::prelude::*;
 
 /// Idle scrollbar thumb opacity matching macOS `HorizontalStripScrollbar.swift` and Windows
 /// `HorizontalStripScrollbar.cs`.
-pub const IDLE_THUMB_ALPHA: f64 = 0.36;
+pub const IDLE_THUMB_ALPHA: f64 = crosspaste_ui_core::SCROLLBAR_IDLE_THUMB_ALPHA;
 /// Hovered / actively dragged scrollbar thumb opacity matching macOS and Windows.
-pub const ACTIVE_THUMB_ALPHA: f64 = 0.62;
+pub const ACTIVE_THUMB_ALPHA: f64 = crosspaste_ui_core::SCROLLBAR_ACTIVE_THUMB_ALPHA;
 /// Inactivity auto-hide delay matching Kotlin `SidePasteboardContentView.kt` (`1000 ms`).
-const AUTO_HIDE_DELAY_MS: u64 = 1_000;
+const AUTO_HIDE_DELAY_MS: u64 = crosspaste_ui_core::SCROLLBAR_AUTO_HIDE_DELAY_MS;
 /// Vertical mouse wheel -> horizontal scroll delta multiplier matching Kotlin & `card_strip.rs`.
 pub const VERTICAL_WHEEL_SCROLL_STEP_PX: f64 = 50.0;
 /// Gesture axis-lock timeout for continuous touchpad/wheel streams (`120 ms`).
@@ -46,16 +46,26 @@ const EXTERNAL_SCROLL_YIELD_EPSILON_PX: f64 = 1.5;
 pub struct HorizontalScrollbarMetrics;
 
 impl HorizontalScrollbarMetrics {
-    pub const THICKNESS: i32 = 6;
-    pub const CORNER_RADIUS: i32 = 3;
-    pub const MIN_THUMB_WIDTH: i32 = 16;
-    pub const HIT_AREA_HEIGHT: i32 = 10;
-    pub const BOTTOM_INSET: i32 = 2;
-    pub const HORIZONTAL_INSET: i32 = 4;
+    pub const THICKNESS: i32 = crosspaste_ui_core::HORIZONTAL_SCROLLBAR_THICKNESS as i32;
+    pub const CORNER_RADIUS: i32 = crosspaste_ui_core::HORIZONTAL_SCROLLBAR_CORNER_RADIUS as i32;
+    pub const MIN_THUMB_WIDTH: i32 =
+        crosspaste_ui_core::HORIZONTAL_SCROLLBAR_MIN_THUMB_WIDTH as i32;
+    pub const HIT_AREA_HEIGHT: i32 =
+        crosspaste_ui_core::HORIZONTAL_SCROLLBAR_HIT_AREA_HEIGHT as i32;
+    pub const BOTTOM_INSET: i32 = crosspaste_ui_core::HORIZONTAL_SCROLLBAR_BOTTOM_INSET as i32;
+    pub const HORIZONTAL_INSET: i32 =
+        crosspaste_ui_core::HORIZONTAL_SCROLLBAR_HORIZONTAL_INSET as i32;
 
     /// Returns whether `content_width` meaningfully overflows `viewport_width`.
     pub fn is_scrollable(viewport_width: f64, content_width: f64) -> bool {
-        viewport_width > 0.0 && content_width > 0.0 && (content_width - viewport_width) > 1.0
+        crosspaste_ui_core::compute_scrollbar_metrics(
+            0.0,
+            viewport_width,
+            content_width,
+            viewport_width.max(1.0),
+            crosspaste_ui_core::HORIZONTAL_SCROLLBAR_MIN_THUMB_WIDTH,
+        )
+        .is_scrollable
     }
 }
 

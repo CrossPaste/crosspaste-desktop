@@ -1,3 +1,5 @@
+using CrossPaste.FFI;
+
 namespace CrossPaste.Core;
 
 /// <summary>
@@ -8,7 +10,7 @@ public readonly record struct SegmentedIndicatorGeometry(double OffsetX, double 
 
 /// <summary>
 /// Design tokens and geometry helpers mirroring Kotlin <c>AnimatedSegmentedControl.kt</c>
-/// and macOS <c>AnimatedSegmentedControlMetrics</c> 1:1.
+/// and macOS <c>AnimatedSegmentedControlMetrics</c> 1:1, backed by <c>crosspaste-ui-core</c>.
 /// </summary>
 public static class AnimatedSegmentedControlMetrics
 {
@@ -28,7 +30,7 @@ public static class AnimatedSegmentedControlMetrics
         animationsEnabled ? SlideDurationMs : 0;
 
     public static int ClampSelectedIndex(int index, int count) =>
-        count <= 0 ? -1 : Math.Clamp(index, 0, count - 1);
+        CrosspasteFfiMethods.ClampSegmentedIndex(index, count <= 0 ? 0u : (uint)count);
 
     /// <summary>
     /// Computes the horizontal offset and dimensions of the sliding thumb for
@@ -39,19 +41,15 @@ public static class AnimatedSegmentedControlMetrics
         int selectedIndex,
         double trackHeight)
     {
-        if (itemWidths is null || selectedIndex < 0 || selectedIndex >= itemWidths.Count)
+        if (itemWidths is null)
         {
             return null;
         }
 
-        double offsetX = 0.0;
-        for (var i = 0; i < selectedIndex; i++)
-        {
-            offsetX += Math.Max(0.0, itemWidths[i]);
-        }
-
-        var width = Math.Max(0.0, itemWidths[selectedIndex]);
-        var height = Math.Max(0.0, trackHeight);
-        return new SegmentedIndicatorGeometry(offsetX, width, height);
+        var widths = itemWidths is double[] arr ? arr : itemWidths.ToArray();
+        var geom = CrosspasteFfiMethods.ComputeSegmentedIndicatorGeometry(widths, selectedIndex, trackHeight);
+        return geom is null
+            ? null
+            : new SegmentedIndicatorGeometry(geom.OffsetX, geom.Width, geom.Height);
     }
 }

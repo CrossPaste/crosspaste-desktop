@@ -38,6 +38,15 @@ impl From<ui::PluginActionViewModel> for PluginActionViewModel {
     }
 }
 
+impl From<PluginActionViewModel> for ui::PluginActionViewModel {
+    fn from(a: PluginActionViewModel) -> Self {
+        Self {
+            id: a.id,
+            label: a.label,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PluginItemViewModel {
     pub directory_path: String,
@@ -58,6 +67,27 @@ pub struct PluginItemViewModel {
 
 impl From<ui::PluginItemViewModel> for PluginItemViewModel {
     fn from(p: ui::PluginItemViewModel) -> Self {
+        Self {
+            directory_path: p.directory_path,
+            directory_name: p.directory_name,
+            id: p.id,
+            version: p.version,
+            display_name: p.display_name,
+            status_text: p.status_text,
+            has_error_status: p.has_error_status,
+            paste_types: p.paste_types,
+            supported_kinds: p.supported_kinds.into_iter().map(Into::into).collect(),
+            hosts: p.hosts,
+            actions: p.actions.into_iter().map(Into::into).collect(),
+            enabled: p.enabled,
+            toggleable: p.toggleable,
+            runnable: p.runnable,
+        }
+    }
+}
+
+impl From<PluginItemViewModel> for ui::PluginItemViewModel {
+    fn from(p: PluginItemViewModel) -> Self {
         Self {
             directory_path: p.directory_path,
             directory_name: p.directory_name,
@@ -132,4 +162,28 @@ impl PluginsSubscriptionHandle {
     pub fn cancel(&self) {
         self.inner.cancel();
     }
+}
+
+#[uniffi::export]
+pub fn format_plugin_metadata_line(plugin: PluginItemViewModel) -> String {
+    let core: ui::PluginItemViewModel = plugin.into();
+    ui::format_plugin_metadata_line(&core)
+}
+
+#[uniffi::export]
+pub fn plugin_matches_approval(pending: PluginItemViewModel, latest: PluginItemViewModel) -> bool {
+    let core_pending: ui::PluginItemViewModel = pending.into();
+    let core_latest: ui::PluginItemViewModel = latest.into();
+    ui::plugin_matches_approval(&core_pending, &core_latest)
+}
+
+#[uniffi::export]
+pub fn plugin_consent_still_valid(
+    pending: PluginItemViewModel,
+    updated_plugins: Vec<PluginItemViewModel>,
+) -> bool {
+    let core_pending: ui::PluginItemViewModel = pending.into();
+    let core_updated: Vec<ui::PluginItemViewModel> =
+        updated_plugins.into_iter().map(Into::into).collect();
+    ui::plugin_consent_still_valid(&core_pending, &core_updated)
 }

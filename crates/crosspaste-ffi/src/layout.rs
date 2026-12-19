@@ -1,7 +1,7 @@
 use crosspaste_ui_core as ui;
 
 use crate::history::PasteKind;
-use crate::settings::PastePanelButtonSize;
+use crate::settings::{PastePanelButtonSize, ThemeMode};
 
 // MARK: - Shared Layout Metrics, Window Placement, Tag Palette & Web URLs
 
@@ -398,4 +398,120 @@ pub fn crosspaste_download_url(locale_code: String) -> String {
 #[uniffi::export]
 pub fn crosspaste_tutorial_url(locale_code: String) -> String {
     ui::crosspaste_tutorial_url(&locale_code)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct UiScrollbarMetrics {
+    pub is_scrollable: bool,
+    pub max_scroll_offset: f64,
+    pub thumb_length: f64,
+    pub thumb_offset: f64,
+}
+
+impl From<ui::ScrollbarMetrics> for UiScrollbarMetrics {
+    fn from(m: ui::ScrollbarMetrics) -> Self {
+        Self {
+            is_scrollable: m.is_scrollable,
+            max_scroll_offset: m.max_scroll_offset,
+            thumb_length: m.thumb_length,
+            thumb_offset: m.thumb_offset,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct UiSegmentedIndicatorGeometry {
+    pub offset_x: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl From<ui::SegmentedIndicatorGeometry> for UiSegmentedIndicatorGeometry {
+    fn from(g: ui::SegmentedIndicatorGeometry) -> Self {
+        Self {
+            offset_x: g.offset_x,
+            width: g.width,
+            height: g.height,
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn compute_scrollbar_metrics(
+    content_offset: f64,
+    viewport_length: f64,
+    content_length: f64,
+    track_length: f64,
+    min_thumb_length: f64,
+) -> UiScrollbarMetrics {
+    ui::compute_scrollbar_metrics(
+        content_offset,
+        viewport_length,
+        content_length,
+        track_length,
+        min_thumb_length,
+    )
+    .into()
+}
+
+#[uniffi::export]
+pub fn scrollbar_content_offset_for_thumb(
+    thumb_offset: f64,
+    thumb_length: f64,
+    track_length: f64,
+    max_scroll_offset: f64,
+) -> f64 {
+    ui::scrollbar_content_offset_for_thumb(
+        thumb_offset,
+        thumb_length,
+        track_length,
+        max_scroll_offset,
+    )
+}
+
+#[uniffi::export]
+pub fn scrollbar_should_show_thumb(
+    is_scrollable: bool,
+    auto_hide: bool,
+    is_temporarily_visible: bool,
+    is_hovered: bool,
+    is_dragging: bool,
+) -> bool {
+    ui::scrollbar_should_show_thumb(
+        is_scrollable,
+        auto_hide,
+        is_temporarily_visible,
+        is_hovered,
+        is_dragging,
+    )
+}
+
+#[uniffi::export]
+pub fn vertical_scrollbar_wheel_step_dip(viewport_height: f64) -> f64 {
+    ui::vertical_scrollbar_wheel_step_dip(viewport_height)
+}
+
+#[uniffi::export]
+pub fn clamp_segmented_index(index: i32, count: u32) -> i32 {
+    ui::clamp_segmented_index(index, count)
+}
+
+#[uniffi::export]
+pub fn compute_segmented_indicator_geometry(
+    item_widths: Vec<f64>,
+    selected_index: i32,
+    track_height: f64,
+) -> Option<UiSegmentedIndicatorGeometry> {
+    ui::compute_segmented_indicator_geometry(&item_widths, selected_index, track_height)
+        .map(Into::into)
+}
+
+#[uniffi::export]
+pub fn theme_mode_slider_index(mode: ThemeMode) -> i32 {
+    ui::theme_mode_slider_index(mode.into())
+}
+
+#[uniffi::export]
+pub fn theme_mode_slider_thumb_offset_x(mode: ThemeMode) -> f64 {
+    ui::theme_mode_slider_thumb_offset_x(mode.into())
 }

@@ -208,13 +208,21 @@ public struct EditHistoryStack<State: Equatable>: Equatable {
 
     public mutating func push(_ next: State) {
         guard next != current else { return }
-        var truncated = Array(entries.prefix(index + 1))
-        truncated.append(next)
-        if truncated.count > maxSize {
-            truncated.removeFirst(truncated.count - maxSize)
+        let weights = [Int64](repeating: 0, count: entries.count)
+        let plan = CrossPasteFFI.planEditHistoryPush(
+            weights: weights,
+            currentIndex: UInt32(index),
+            nextWeight: 0,
+            maxSize: UInt32(maxSize),
+            maxTotalWeight: nil
+        )
+        var updated = Array(entries.prefix(Int(plan.truncateFrom)))
+        updated.append(next)
+        if plan.dropPrefix > 0 {
+            updated.removeFirst(Int(plan.dropPrefix))
         }
-        entries = truncated
-        index = entries.count - 1
+        entries = updated
+        index = Int(plan.newIndex)
     }
 
     @discardableResult

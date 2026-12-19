@@ -268,31 +268,29 @@ pub fn classify_dropped_paths(
     paths: Vec<PathBuf>,
     on_import_route: bool,
 ) -> Option<MainWindowDropAction> {
-    if paths.is_empty() {
-        return None;
-    }
-    let is_single_data = paths.len() == 1
-        && paths[0]
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("data"));
-
-    if on_import_route {
-        if is_single_data {
-            return Some(MainWindowDropAction::ImportSingle(
-                paths.into_iter().next().unwrap(),
-            ));
+    let raw_paths: Vec<String> = paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    match crosspaste_ui_core::decide_main_window_drop(
+        false,
+        &raw_paths,
+        true,
+        on_import_route,
+        true,
+    ) {
+        crosspaste_ui_core::MainWindowDropDecision::None => None,
+        crosspaste_ui_core::MainWindowDropDecision::SelectImportArchive { .. } => paths
+            .into_iter()
+            .next()
+            .map(MainWindowDropAction::ImportSingle),
+        crosspaste_ui_core::MainWindowDropDecision::RejectImportDrop => {
+            Some(MainWindowDropAction::RejectImport)
         }
-        return Some(MainWindowDropAction::RejectImport);
+        crosspaste_ui_core::MainWindowDropDecision::ConsumePaste => {
+            Some(MainWindowDropAction::SyncFiles(paths))
+        }
     }
-
-    if is_single_data {
-        return Some(MainWindowDropAction::ImportSingle(
-            paths.into_iter().next().unwrap(),
-        ));
-    }
-
-    Some(MainWindowDropAction::SyncFiles(paths))
 }
 
 /// Computes the usable logical height of `monitor`, intersecting with the X11 `_NET_WORKAREA`

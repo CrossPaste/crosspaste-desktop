@@ -1,4 +1,5 @@
 import AppKit
+import CrossPasteFFI
 import Foundation
 import SwiftUI
 
@@ -26,8 +27,6 @@ public struct CrossPasteFontOption: Equatable, Hashable, Identifiable, Sendable 
 
 /// Resolves, caches, and enumerates macOS system fonts using Kotlin-compatible `system:` font URIs.
 public enum CrossPasteFontResolver {
-    private static let systemSchemePrefix = "system:"
-
     private struct FontCacheKey: Hashable {
         let familyName: String
         let sizeTenths: Int
@@ -58,30 +57,12 @@ public enum CrossPasteFontResolver {
 
     /// Builds a Kotlin-compatible `system:<encoded-family>` URI (matching `URI("system", name, null)`).
     public static func systemFontURI(forFamily familyName: String) -> String {
-        let trimmed = familyName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? trimmed
-        return systemSchemePrefix + encoded
+        CrossPasteFFI.encodeSystemFontUri(familyName: familyName)
     }
 
     /// Parses a persisted config `font` URI back into a macOS font family name, or `nil` for system default.
     public static func familyName(fromURI uri: String) -> String? {
-        let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-
-        if trimmed.lowercased().hasPrefix(systemSchemePrefix) {
-            let rawPart = String(trimmed.dropFirst(systemSchemePrefix.count))
-            let decoded = (rawPart.removingPercentEncoding ?? rawPart)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return decoded.isEmpty ? nil : decoded
-        }
-
-        // Ignore unsupported schemes (e.g. legacy JVM `file:` / `resource:` font URIs) and fall back to default.
-        if trimmed.contains(":") {
-            return nil
-        }
-
-        return trimmed
+        CrossPasteFFI.resolveFontFamilyName(raw: uri)
     }
 
     /// Resolves the active `CrossPasteFontOption` for a persisted `font` URI.
@@ -112,7 +93,7 @@ public enum CrossPasteFontResolver {
 
     /// Returns user-facing display label for a persisted `font` URI without requiring full font enumeration.
     public static func displayName(forURI uri: String) -> String {
-        familyName(fromURI: uri) ?? CrossPasteFontOption.systemDefault.name
+        CrossPasteFFI.fontDisplayName(raw: uri, defaultLabel: CrossPasteFontOption.systemDefault.name)
     }
 
     /// Enumerates usable macOS system font families (excluding private `.` prefixed system fonts).

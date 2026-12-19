@@ -26,8 +26,8 @@ internal sealed partial class AnimatedCrossPasteLogoView : Grid
 
     private bool _isRenderingSubscribed;
     private bool _detached;
-    private int _debugTapCount;
-    private DateTime _debugFirstTapUtc = DateTime.MinValue;
+    private byte _debugTapCount;
+    private ulong? _debugFirstTapMs;
 
     public AnimatedCrossPasteLogoView(
         BrandGradient brandGradientColors,
@@ -297,21 +297,12 @@ internal sealed partial class AnimatedCrossPasteLogoView : Grid
             return;
         }
 
-        var now = DateTime.UtcNow;
-        if ((now - _debugFirstTapUtc).TotalSeconds > 5.0)
+        var nowMs = (ulong)Math.Max(0L, Environment.TickCount64);
+        var outcome = CrosspasteFfiMethods.GlyphRecordDebugTap(_debugTapCount, _debugFirstTapMs, nowMs);
+        _debugTapCount = outcome.TapCount;
+        _debugFirstTapMs = outcome.FirstTapMs;
+        if (outcome.Triggered)
         {
-            _debugFirstTapUtc = now;
-            _debugTapCount = 1;
-        }
-        else
-        {
-            _debugTapCount++;
-        }
-
-        if (_debugTapCount >= 5)
-        {
-            _debugTapCount = 0;
-            _debugFirstTapUtc = DateTime.MinValue;
             _onDebugToggle();
         }
     }

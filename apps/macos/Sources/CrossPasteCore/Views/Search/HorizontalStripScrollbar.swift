@@ -1,4 +1,5 @@
 import AppKit
+import CrossPasteFFI
 import SwiftUI
 
 /// Pure geometry math for the bottom-docked horizontal card-strip scrollbar, matching Kotlin
@@ -23,23 +24,17 @@ public struct HorizontalScrollbarMetrics: Equatable, Sendable {
         trackWidth: CGFloat,
         minThumbWidth: CGFloat = HorizontalScrollbarMetrics.minThumbWidth
     ) {
-        let maxOffset = max(0, contentWidth - viewportWidth)
-        self.maxScrollOffset = maxOffset
-
-        guard maxOffset > 1, contentWidth > 0, viewportWidth > 0, trackWidth > 0 else {
-            self.isScrollable = false
-            self.thumbWidth = 0
-            self.thumbOffsetX = 0
-            return
-        }
-
-        self.isScrollable = true
-        let proportionalWidth = trackWidth * (viewportWidth / contentWidth)
-        let clampedThumbWidth = min(trackWidth, max(minThumbWidth, proportionalWidth))
-        self.thumbWidth = clampedThumbWidth
-
-        let progress = min(max(contentOffsetX / maxOffset, 0), 1)
-        self.thumbOffsetX = (trackWidth - clampedThumbWidth) * progress
+        let m = CrossPasteFFI.computeScrollbarMetrics(
+            contentOffset: Double(contentOffsetX),
+            viewportLength: Double(viewportWidth),
+            contentLength: Double(contentWidth),
+            trackLength: Double(trackWidth),
+            minThumbLength: Double(minThumbWidth)
+        )
+        self.isScrollable = m.isScrollable
+        self.maxScrollOffset = CGFloat(m.maxScrollOffset)
+        self.thumbWidth = CGFloat(m.thumbLength)
+        self.thumbOffsetX = CGFloat(m.thumbOffset)
     }
 
     /// Maps a thumb leading position on the track back to a content scroll offset.
@@ -49,10 +44,14 @@ public struct HorizontalScrollbarMetrics: Equatable, Sendable {
         trackWidth: CGFloat,
         maxScrollOffset: CGFloat
     ) -> CGFloat {
-        let maxThumbOffset = max(0, trackWidth - thumbWidth)
-        guard maxThumbOffset > 0, maxScrollOffset > 0 else { return 0 }
-        let progress = min(max(thumbOffsetX / maxThumbOffset, 0), 1)
-        return progress * maxScrollOffset
+        CGFloat(
+            CrossPasteFFI.scrollbarContentOffsetForThumb(
+                thumbOffset: Double(thumbOffsetX),
+                thumbLength: Double(thumbWidth),
+                trackLength: Double(trackWidth),
+                maxScrollOffset: Double(maxScrollOffset)
+            )
+        )
     }
 }
 

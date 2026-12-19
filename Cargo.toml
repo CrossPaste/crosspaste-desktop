@@ -17,6 +17,7 @@ encoding_rs = "0.8"
 fluent-bundle = "0.15"
 fluent-syntax = "0.11"
 html5ever = "0.40"
+idna = "1"
 indexmap = { version = "2", features = ["serde"] }
 scraper = "0.29"
 serde = { version = "1", features = ["derive"] }

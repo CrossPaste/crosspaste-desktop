@@ -9,7 +9,7 @@ use crate::color::{BLACK_ARGB, WHITE_ARGB, composite_over, is_dark_color, lerp_o
 use crate::model::{
     DEFAULT_SEARCH_WINDOW_HEIGHT, MAX_SEARCH_WINDOW_HEIGHT, MIN_SEARCH_WINDOW_HEIGHT, PasteKind,
 };
-use crate::settings::PastePanelButtonSize;
+use crate::settings::{PastePanelButtonSize, ThemeMode};
 
 // ---------------------------------------------------------------------------
 // Generic geometry primitives
@@ -801,6 +801,230 @@ pub fn crosspaste_tutorial_url(locale_code: &str) -> String {
     crosspaste_web_url(locale_code, "tutorial/pasteboard")
 }
 
+// ---------------------------------------------------------------------------
+// Overlay Scrollbar & Animated Segmented Control Geometry
+// ---------------------------------------------------------------------------
+
+pub const HORIZONTAL_SCROLLBAR_THICKNESS: f64 = 6.0;
+pub const HORIZONTAL_SCROLLBAR_CORNER_RADIUS: f64 = 3.0;
+pub const HORIZONTAL_SCROLLBAR_MIN_THUMB_WIDTH: f64 = 16.0;
+pub const HORIZONTAL_SCROLLBAR_HIT_AREA_HEIGHT: f64 = 10.0;
+pub const HORIZONTAL_SCROLLBAR_BOTTOM_INSET: f64 = 2.0;
+pub const HORIZONTAL_SCROLLBAR_HORIZONTAL_INSET: f64 = 4.0;
+pub const SCROLLBAR_IDLE_THUMB_ALPHA: f64 = 0.36;
+pub const SCROLLBAR_ACTIVE_THUMB_ALPHA: f64 = 0.62;
+pub const SCROLLBAR_AUTO_HIDE_DELAY_MS: u64 = 1_000;
+
+pub const VERTICAL_SCROLLBAR_THICKNESS: f64 = 6.0;
+pub const VERTICAL_SCROLLBAR_CORNER_RADIUS: f64 = 3.0;
+pub const VERTICAL_SCROLLBAR_MIN_THUMB_HEIGHT: f64 = 24.0;
+pub const VERTICAL_SCROLLBAR_HIT_AREA_WIDTH: f64 = 12.0;
+pub const VERTICAL_SCROLLBAR_TRAILING_INSET: f64 = 3.0;
+pub const VERTICAL_SCROLLBAR_DEFAULT_WHEEL_STEP_DIP: f64 = 48.0;
+pub const VERTICAL_SCROLLBAR_VIEWPORT_WHEEL_FRACTION: f64 = 0.15;
+
+/// Pure 1D thumb geometry shared by the horizontal card-strip scrollbar and vertical overlay
+/// scrollbars across macOS, Windows, and Linux.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollbarMetrics {
+    pub is_scrollable: bool,
+    pub max_scroll_offset: f64,
+    pub thumb_length: f64,
+    pub thumb_offset: f64,
+}
+
+/// Computes overlay scrollbar thumb length and offset along a track of `track_length`.
+pub fn compute_scrollbar_metrics(
+    content_offset: f64,
+    viewport_length: f64,
+    content_length: f64,
+    track_length: f64,
+    min_thumb_length: f64,
+) -> ScrollbarMetrics {
+    let max_offset = (content_length - viewport_length).max(0.0);
+    if !max_offset.is_finite()
+        || !content_length.is_finite()
+        || !viewport_length.is_finite()
+        || !track_length.is_finite()
+        || max_offset <= 1.0
+        || content_length <= 0.0
+        || viewport_length <= 0.0
+        || track_length <= 0.0
+    {
+        return ScrollbarMetrics {
+            is_scrollable: false,
+            max_scroll_offset: if max_offset.is_finite() {
+                max_offset
+            } else {
+                0.0
+            },
+            thumb_length: 0.0,
+            thumb_offset: 0.0,
+        };
+    }
+
+    let safe_min_thumb = if min_thumb_length.is_finite() {
+        min_thumb_length.max(0.0)
+    } else {
+        0.0
+    };
+    let proportional = track_length * (viewport_length / content_length);
+    let clamped_thumb = proportional.max(safe_min_thumb).min(track_length);
+    let safe_offset = if content_offset.is_finite() {
+        content_offset
+    } else {
+        0.0
+    };
+    let progress = (safe_offset / max_offset).clamp(0.0, 1.0);
+    let thumb_offset = (track_length - clamped_thumb) * progress;
+
+    ScrollbarMetrics {
+        is_scrollable: true,
+        max_scroll_offset: max_offset,
+        thumb_length: clamped_thumb,
+        thumb_offset,
+    }
+}
+
+/// Maps a dragged thumb leading position on the track back to a content scroll offset.
+pub fn scrollbar_content_offset_for_thumb(
+    thumb_offset: f64,
+    thumb_length: f64,
+    track_length: f64,
+    max_scroll_offset: f64,
+) -> f64 {
+    if !thumb_offset.is_finite()
+        || !thumb_length.is_finite()
+        || !track_length.is_finite()
+        || !max_scroll_offset.is_finite()
+    {
+        return 0.0;
+    }
+    let max_thumb_offset = (track_length - thumb_length).max(0.0);
+    if max_thumb_offset <= 0.0 || max_scroll_offset <= 0.0 {
+        return 0.0;
+    }
+    let progress = (thumb_offset / max_thumb_offset).clamp(0.0, 1.0);
+    progress * max_scroll_offset
+}
+
+/// Determines whether an overlay scrollbar thumb should be visible given auto-hide preference and
+/// interaction state.
+pub const fn scrollbar_should_show_thumb(
+    is_scrollable: bool,
+    auto_hide: bool,
+    is_temporarily_visible: bool,
+    is_hovered: bool,
+    is_dragging: bool,
+) -> bool {
+    is_scrollable && (!auto_hide || is_temporarily_visible || is_hovered || is_dragging)
+}
+
+/// Computes the per-detent vertical scroll step (`max(48, viewport_height * 0.15)`).
+pub fn vertical_scrollbar_wheel_step_dip(viewport_height: f64) -> f64 {
+    let clamped = if viewport_height.is_finite() {
+        viewport_height.max(0.0)
+    } else {
+        0.0
+    };
+    VERTICAL_SCROLLBAR_DEFAULT_WHEEL_STEP_DIP
+        .max(clamped * VERTICAL_SCROLLBAR_VIEWPORT_WHEEL_FRACTION)
+}
+
+// ---------------------------------------------------------------------------
+// Animated Segmented Control & Theme Mode Slider Geometry
+// ---------------------------------------------------------------------------
+
+pub const SEGMENTED_CONTROL_TRACK_CORNER_RADIUS: f64 = 12.0;
+pub const SEGMENTED_CONTROL_TRACK_PADDING: f64 = 4.0;
+pub const SEGMENTED_CONTROL_INDICATOR_CORNER_RADIUS: f64 = 8.0;
+pub const SEGMENTED_CONTROL_ITEM_HORIZONTAL_PADDING: f64 = 16.0;
+pub const SEGMENTED_CONTROL_ITEM_VERTICAL_PADDING: f64 = 8.0;
+pub const SEGMENTED_CONTROL_LABEL_FONT_SIZE: f64 = 12.0;
+pub const SEGMENTED_CONTROL_SLIDE_DURATION_MS: u32 = 240;
+pub const SEGMENTED_CONTROL_REDUCED_MOTION_DURATION_MS: u32 = 150;
+pub const SEGMENTED_CONTROL_HOVER_FILL_OPACITY: f64 = 0.08;
+
+/// Computed position and size of the sliding indicator thumb inside `AnimatedSegmentedControl`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SegmentedIndicatorGeometry {
+    pub offset_x: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Clamps `index` into `[0, count - 1]`, or returns `-1` when `count == 0`.
+pub fn clamp_segmented_index(index: i32, count: u32) -> i32 {
+    if count == 0 {
+        return -1;
+    }
+    let max_index = (count - 1).min(i32::MAX as u32) as i32;
+    index.clamp(0, max_index)
+}
+
+/// Computes the horizontal offset and dimensions of the sliding thumb for `selected_index` given
+/// the measured widths of all segment items.
+pub fn compute_segmented_indicator_geometry(
+    item_widths: &[f64],
+    selected_index: i32,
+    track_height: f64,
+) -> Option<SegmentedIndicatorGeometry> {
+    if selected_index < 0 {
+        return None;
+    }
+    let idx = selected_index as usize;
+    if idx >= item_widths.len() {
+        return None;
+    }
+    let mut offset_x = 0.0;
+    for &w in &item_widths[..idx] {
+        if w.is_finite() && w > 0.0 {
+            offset_x += w;
+        }
+    }
+    let width = if item_widths[idx].is_finite() {
+        item_widths[idx].max(0.0)
+    } else {
+        0.0
+    };
+    let height = if track_height.is_finite() {
+        track_height.max(0.0)
+    } else {
+        0.0
+    };
+    Some(SegmentedIndicatorGeometry {
+        offset_x,
+        width,
+        height,
+    })
+}
+
+pub const THEME_SLIDER_CELL_WIDTH: f64 = 46.0;
+pub const THEME_SLIDER_THUMB_HEIGHT: f64 = 28.0;
+pub const THEME_SLIDER_TRACK_PADDING: f64 = 2.0;
+pub const THEME_SLIDER_TRACK_CORNER_RADIUS: f64 = 16.0;
+pub const THEME_SLIDER_THUMB_CORNER_RADIUS: f64 = 14.0;
+pub const THEME_SLIDER_MODE_COUNT: i32 = 3;
+pub const THEME_SLIDER_TRACK_WIDTH: f64 =
+    THEME_SLIDER_CELL_WIDTH * (THEME_SLIDER_MODE_COUNT as f64) + THEME_SLIDER_TRACK_PADDING * 2.0;
+pub const THEME_SLIDER_TRACK_HEIGHT: f64 =
+    THEME_SLIDER_THUMB_HEIGHT + THEME_SLIDER_TRACK_PADDING * 2.0;
+pub const THEME_SLIDER_SLIDE_DURATION_MS: u32 = 220;
+
+/// Maps [`ThemeMode`] to its 3-position slider index (`Light = 0`, `System = 1`, `Dark = 2`).
+pub const fn theme_mode_slider_index(mode: ThemeMode) -> i32 {
+    match mode {
+        ThemeMode::Light => 0,
+        ThemeMode::System => 1,
+        ThemeMode::Dark => 2,
+    }
+}
+
+/// Computes the horizontal thumb offset inside the 3-position Appearance theme slider.
+pub fn theme_mode_slider_thumb_offset_x(mode: ThemeMode) -> f64 {
+    f64::from(theme_mode_slider_index(mode)) * THEME_SLIDER_CELL_WIDTH
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1193,5 +1417,61 @@ mod tests {
             crosspaste_web_url("fr", "/FAQ"),
             "https://crosspaste.com/en/FAQ"
         );
+    }
+
+    #[test]
+    fn scrollbar_metrics_and_reverse_mapping_match_kotlin_bounds() {
+        let non_scroll = compute_scrollbar_metrics(0.0, 400.0, 400.5, 392.0, 16.0);
+        assert!(!non_scroll.is_scrollable);
+        assert_eq!(non_scroll.thumb_length, 0.0);
+
+        let mid = compute_scrollbar_metrics(200.0, 400.0, 800.0, 392.0, 16.0);
+        assert!(mid.is_scrollable);
+        assert!((mid.max_scroll_offset - 400.0).abs() < 1e-9);
+        assert!((mid.thumb_length - 196.0).abs() < 1e-9);
+        assert!((mid.thumb_offset - 98.0).abs() < 1e-9);
+
+        let mapped = scrollbar_content_offset_for_thumb(98.0, 196.0, 392.0, 400.0);
+        assert!((mapped - 200.0).abs() < 1e-9);
+
+        let tiny_thumb = compute_scrollbar_metrics(0.0, 100.0, 100_000.0, 300.0, 24.0);
+        assert!((tiny_thumb.thumb_length - 24.0).abs() < 1e-9);
+
+        assert!(scrollbar_should_show_thumb(
+            true, false, false, false, false
+        ));
+        assert!(!scrollbar_should_show_thumb(
+            true, true, false, false, false
+        ));
+        assert!(scrollbar_should_show_thumb(true, true, false, true, false));
+        assert!(!scrollbar_should_show_thumb(false, false, true, true, true));
+
+        assert!((vertical_scrollbar_wheel_step_dip(200.0) - 48.0).abs() < 1e-9);
+        assert!((vertical_scrollbar_wheel_step_dip(600.0) - 90.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn segmented_control_and_theme_slider_geometry() {
+        assert_eq!(clamp_segmented_index(0, 0), -1);
+        assert_eq!(clamp_segmented_index(-5, 3), 0);
+        assert_eq!(clamp_segmented_index(9, 3), 2);
+
+        assert_eq!(
+            compute_segmented_indicator_geometry(&[40.0, 60.0, 50.0], 1, 28.0),
+            Some(SegmentedIndicatorGeometry {
+                offset_x: 40.0,
+                width: 60.0,
+                height: 28.0,
+            })
+        );
+        assert_eq!(
+            compute_segmented_indicator_geometry(&[40.0, 60.0], 2, 28.0),
+            None
+        );
+
+        assert_eq!(theme_mode_slider_index(ThemeMode::Light), 0);
+        assert_eq!(theme_mode_slider_index(ThemeMode::System), 1);
+        assert_eq!(theme_mode_slider_index(ThemeMode::Dark), 2);
+        assert!((theme_mode_slider_thumb_offset_x(ThemeMode::Dark) - 92.0).abs() < 1e-9);
     }
 }

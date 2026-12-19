@@ -801,4 +801,41 @@ mod tests {
 
         server.abort();
     }
+
+    #[test]
+    fn build_client_manual_proxy_compatibility_matches_reqwest_url_parser() {
+        for (host, is_socks) in [
+            ("127.0.0.1", false),
+            ("::1", true),
+            ("proxy.example.com.", false),
+            ("bücher.example", false),
+            ("bücher.example.", true),
+        ] {
+            let key = ProxyKey {
+                is_socks,
+                host: host.to_owned(),
+                port: 7890,
+                block_private_redirects: true,
+            };
+            assert!(
+                build_client(Some(&key), true, true).is_ok(),
+                "expected reqwest proxy client to accept '{host}' (is_socks={is_socks})"
+            );
+        }
+
+        // Document transport boundary: reqwest 0.13 rejects IPv6 zone/scope IDs (`%...`),
+        // which is why Linux proxy settings must reject scoped IPv6 addresses before persisting.
+        for is_socks in [false, true] {
+            let scoped = ProxyKey {
+                is_socks,
+                host: "fe80::1%12".to_owned(),
+                port: 7890,
+                block_private_redirects: true,
+            };
+            assert!(
+                build_client(Some(&scoped), true, true).is_err(),
+                "expected reqwest proxy client to reject scoped IPv6 (is_socks={is_socks})"
+            );
+        }
+    }
 }

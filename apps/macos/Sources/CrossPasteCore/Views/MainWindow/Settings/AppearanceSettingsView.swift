@@ -400,19 +400,13 @@ struct ThemeModeSlider: View {
     ]
 
     private var selectedIndex: Int {
-        modes.firstIndex(where: { $0.0 == selectedMode }) ?? 1
+        Int(CrossPasteFFI.themeModeSliderIndex(mode: selectedMode))
     }
 
     /// SwiftUI automatically mirrors `.offset(x:)` in RTL layout directions, so the offset is
     /// always positive along the leading-to-trailing axis.
     static func thumbOffsetX(for mode: ThemeMode) -> CGFloat {
-        let index: Int
-        switch mode {
-        case .light: index = 0
-        case .system: index = 1
-        case .dark: index = 2
-        }
-        return CGFloat(index) * cellWidth
+        CGFloat(CrossPasteFFI.themeModeSliderThumbOffsetX(mode: mode))
     }
 
     var body: some View {

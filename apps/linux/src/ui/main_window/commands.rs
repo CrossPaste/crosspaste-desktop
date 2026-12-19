@@ -301,10 +301,10 @@ impl MainWindowController {
         download_url: String,
     ) {
         self.cancel_pending_share_action();
-        let share_text = format!("{content}\n{download_url}");
+        let payload = crosspaste_ui_core::SharePayload::new(title, content, download_url);
         let mut did_copy = false;
         if platform.copies_before_opening() {
-            did_copy = self.copy_text_local_only(&share_text);
+            did_copy = self.copy_text_local_only(&payload.share_text);
             if did_copy {
                 self.show_toast(
                     &self.translate("copy_successful"),
@@ -321,7 +321,7 @@ impl MainWindowController {
                 );
             }
         }
-        let Some(target_url) = platform.build_url(&title, &content, &download_url) else {
+        let Some(target_url) = platform.build_url(&payload) else {
             return;
         };
         if did_copy {

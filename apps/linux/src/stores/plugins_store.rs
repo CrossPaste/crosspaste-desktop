@@ -143,37 +143,25 @@ impl Drop for PluginsStore {
 pub struct McpExtensionConfig;
 
 impl McpExtensionConfig {
-    pub const DEFAULT_PORT: u16 = 13130;
-    pub const MIN_PORT: u16 = 1024;
-    pub const MAX_PORT: u16 = 65535;
-    pub const HTTP_PATH: &'static str = "/mcp";
+    pub const DEFAULT_PORT: u16 = crosspaste_ui_core::MCP_DEFAULT_PORT;
+    pub const MIN_PORT: u16 = crosspaste_ui_core::MCP_MIN_PORT;
+    pub const MAX_PORT: u16 = crosspaste_ui_core::MCP_MAX_PORT;
+    pub const HTTP_PATH: &'static str = crosspaste_ui_core::MCP_HTTP_PATH;
 
     pub fn resolve_port(raw_port: u16) -> u16 {
-        if raw_port >= Self::MIN_PORT {
-            raw_port
-        } else {
-            Self::DEFAULT_PORT
-        }
+        crosspaste_ui_core::mcp_resolve_port(raw_port)
     }
 
     pub fn endpoint_url(port: u16) -> String {
-        format!(
-            "http://127.0.0.1:{}{}",
-            Self::resolve_port(port),
-            Self::HTTP_PATH
-        )
+        crosspaste_ui_core::mcp_endpoint_url(port)
     }
 
     pub fn claude_command(port: u16) -> String {
-        format!(
-            "claude mcp add --transport http crosspaste {}",
-            Self::endpoint_url(port)
-        )
+        crosspaste_ui_core::mcp_claude_command(port)
     }
 
     pub fn parse_valid_port(raw: &str) -> Option<u16> {
-        let parsed: u16 = raw.trim().parse().ok()?;
-        (parsed >= Self::MIN_PORT).then_some(parsed)
+        crosspaste_ui_core::mcp_parse_valid_port(raw)
     }
 }
 
@@ -229,35 +217,7 @@ impl CliToolPresentation {
     }
 }
 
-/// Formats the plugin identity metadata line shown in the enable-consent dialog, matching
-/// Kotlin `PluginsContentView.kt`, macOS `PluginsExtensionView`, and Windows `PluginsModalOverlay`.
-pub fn format_plugin_metadata_line(plugin: &PluginItemViewModel) -> String {
-    let id_part = plugin.id.as_deref().unwrap_or(&plugin.directory_name);
-    let version_part = plugin
-        .version
-        .as_deref()
-        .filter(|v| !v.is_empty())
-        .map(|v| format!(" {v}"))
-        .unwrap_or_default();
-    let types_part = plugin.paste_types.join(", ");
-    format!("{id_part}{version_part} · {types_part}")
-}
-
-/// Verifies whether a pending enable-consent plugin still matches the latest scanned manifest
-/// (manifest drift guard matching macOS `PluginsExtensionView` & Windows `PluginsModalOverlay`).
-pub fn plugin_consent_still_valid(
-    pending: &PluginItemViewModel,
-    updated_plugins: &[PluginItemViewModel],
-) -> bool {
-    updated_plugins.iter().any(|latest| {
-        latest.directory_path == pending.directory_path
-            && latest.id == pending.id
-            && latest.version == pending.version
-            && latest.paste_types == pending.paste_types
-            && latest.hosts == pending.hosts
-            && latest.toggleable
-    })
-}
+pub use crosspaste_ui_core::{format_plugin_metadata_line, plugin_consent_still_valid};
 
 #[cfg(test)]
 mod tests {

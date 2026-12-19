@@ -170,3 +170,45 @@ pub fn normalize_rich_text_document(document: RichTextDocument) -> RichTextDocum
     let core_doc: ui::RichTextDocument = document.into();
     core_doc.normalized().into()
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct UiEditHistoryPushPlan {
+    pub truncate_from: u32,
+    pub drop_prefix: u32,
+    pub new_index: u32,
+    pub new_total_weight: i64,
+}
+
+impl From<ui::EditHistoryPushPlan> for UiEditHistoryPushPlan {
+    fn from(p: ui::EditHistoryPushPlan) -> Self {
+        Self {
+            truncate_from: p.truncate_from,
+            drop_prefix: p.drop_prefix,
+            new_index: p.new_index,
+            new_total_weight: p.new_total_weight,
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn plan_edit_history_push(
+    weights: Vec<i64>,
+    current_index: u32,
+    next_weight: i64,
+    max_size: u32,
+    max_total_weight: Option<i64>,
+) -> UiEditHistoryPushPlan {
+    ui::plan_edit_history_push(
+        &weights,
+        current_index,
+        next_weight,
+        max_size,
+        max_total_weight,
+    )
+    .into()
+}
+
+#[uniffi::export]
+pub fn text_edit_has_changes(original: String, current: String) -> bool {
+    ui::text_edit_has_changes(&original, &current)
+}

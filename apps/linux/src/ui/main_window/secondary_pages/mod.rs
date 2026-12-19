@@ -23,8 +23,7 @@ use crate::stores::plugins_store::{
     CliToolPresentation, McpExtensionConfig, format_plugin_metadata_line,
 };
 use crate::stores::settings_store::{
-    ProxySettingsHelper, add_ocr_language, move_ocr_language, percent_encode_query,
-    remove_ocr_language,
+    ProxySettingsHelper, add_ocr_language, move_ocr_language, remove_ocr_language,
 };
 use crate::stores::shortcuts_store::{
     SHORTCUT_PASTE_ACTIONS, SHORTCUT_QUICK_ACTIONS, SHORTCUT_WINDOW_ACTIONS,

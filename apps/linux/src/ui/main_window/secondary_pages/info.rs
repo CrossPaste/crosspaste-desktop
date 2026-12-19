@@ -525,7 +525,7 @@ pub fn build_share_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
         };
         apply_inline_css(&icon_box, &tile_css);
 
-        let img = icon_image(platform.icon(), 32);
+        let img = icon_image(share_platform_icon(*platform), 32);
         if let Some(fg_argb) = tint_argb {
             let fg_css = format_css_u32(fg_argb);
             apply_inline_css(&img, &format!("image {{ color: {fg_css}; }}"));
@@ -564,140 +564,25 @@ pub fn build_share_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     root.upcast()
 }
 
-/// Delay between local-only clipboard copy and opening the external composer for share platforms
-/// that require pasting the copied text (`Facebook`, `LinkedIn`, `Mail`), matching Kotlin/macOS/Windows.
-pub const SHARE_COPY_BEFORE_OPEN_DELAY_MS: u64 = 2_000;
+pub use crosspaste_ui_core::{SHARE_COPY_BEFORE_OPEN_DELAY_MS, SharePlatform};
 
-/// Share platform definition matching Kotlin `DesktopAppShareService.kt` (exact 8 platforms & colors).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SharePlatform {
-    X,
-    Weibo,
-    Facebook,
-    Reddit,
-    LinkedIn,
-    Telegram,
-    Mail,
-    Clipboard,
-}
-
-impl SharePlatform {
-    pub const ALL: [Self; 8] = [
-        Self::X,
-        Self::Weibo,
-        Self::Facebook,
-        Self::Reddit,
-        Self::LinkedIn,
-        Self::Telegram,
-        Self::Mail,
-        Self::Clipboard,
-    ];
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::X => "X",
-            Self::Weibo => "Weibo",
-            Self::Facebook => "Facebook",
-            Self::Reddit => "Reddit",
-            Self::LinkedIn => "LinkedIn",
-            Self::Telegram => "Telegram",
-            Self::Mail => "Mail",
-            Self::Clipboard => "Clipboard",
-        }
-    }
-
-    pub const fn icon(self) -> CrossPasteIcon {
-        match self {
-            Self::X => CrossPasteIcon::BrandX,
-            Self::Weibo => CrossPasteIcon::BrandWeibo,
-            Self::Facebook => CrossPasteIcon::BrandFacebook,
-            Self::Reddit => CrossPasteIcon::BrandReddit,
-            Self::LinkedIn => CrossPasteIcon::BrandLinkedin,
-            Self::Telegram => CrossPasteIcon::BrandTelegram,
-            Self::Mail => CrossPasteIcon::CustomMail,
-            Self::Clipboard => CrossPasteIcon::ContentPaste,
-        }
-    }
-
-    /// Rounded tile background ARGB matching Kotlin `AppSharePlatform.ButtonPlatform()`,
-    /// macOS `SharePlatform.badgeBackgroundARGB`, and Windows `SharePlatform`.
-    pub const fn badge_background_argb(self) -> u32 {
-        match self {
-            Self::X => 0xFFF2_F2F2,
-            Self::Weibo => 0xFFFD_ECEE,
-            Self::Facebook => 0xFFE7_F3FF,
-            Self::Reddit => 0xFFFF_E9E0,
-            Self::LinkedIn => 0xFFF5_F5F5,
-            Self::Telegram => 0xFFE9_F6FB,
-            Self::Mail => 0xFFE8_F0FE,
-            Self::Clipboard => 0xFFF1_F3F4,
-        }
-    }
-
-    /// Explicit tint ARGB for monochrome symbolic icons (`None` preserves original colors for
-    /// multicolor brand SVGs), matching macOS `SharePlatform.iconTintARGB`.
-    pub const fn icon_tint_argb(self) -> Option<u32> {
-        match self {
-            Self::X => Some(0xFF00_0000),
-            Self::Weibo | Self::Facebook | Self::Reddit | Self::LinkedIn | Self::Telegram => None,
-            Self::Mail => Some(0xFF42_85F4),
-            Self::Clipboard => Some(0xFF5F_6368),
-        }
-    }
-
-    /// Platforms that copy `shareText` to the clipboard (`local_only = true`) and emit a
-    /// `copy_successful` toast before opening the target app or web composer.
-    pub const fn copies_before_opening(self) -> bool {
-        matches!(
-            self,
-            Self::Facebook | Self::LinkedIn | Self::Mail | Self::Clipboard
-        )
-    }
-
-    /// Localized error toast key and optional message body when opening the external share target
-    /// fails, matching Kotlin `DesktopUISupport`, macOS `ShareService`, and Windows `ShareService`.
-    pub fn open_failure_notification(self, target_url: &str) -> (&'static str, Option<String>) {
-        if self == Self::Mail {
-            ("failed_to_open_email_client", None)
-        } else {
-            ("failed_to_open_link", Some(target_url.to_owned()))
-        }
-    }
-
-    /// Builds the external share URL for browser/email platforms (`None` for Clipboard),
-    /// matching Kotlin `DesktopAppShareService.kt` and macOS `ShareService.shareURL`.
-    pub fn build_url(self, title: &str, content: &str, download_url: &str) -> Option<String> {
-        let share_text = format!("{content}\n{download_url}");
-        let enc_text = percent_encode_query(&share_text);
-        let enc_content = percent_encode_query(content);
-        let enc_title = percent_encode_query(title);
-        let enc_url = percent_encode_query(download_url);
-        match self {
-            Self::X => Some(format!("https://x.com/intent/post?text={enc_text}")),
-            Self::Weibo => Some(format!(
-                "https://service.weibo.com/share/share.php?title={enc_text}"
-            )),
-            Self::Facebook => Some(format!(
-                "https://www.facebook.com/sharer/sharer.php?u={enc_url}"
-            )),
-            Self::Reddit => Some(format!(
-                "https://www.reddit.com/submit?title={enc_title}&url={enc_url}"
-            )),
-            Self::LinkedIn => Some(format!(
-                "https://www.linkedin.com/sharing/share-offsite/?mini=true&url={enc_url}"
-            )),
-            Self::Telegram => Some(format!(
-                "https://t.me/share/url?url={enc_url}&text={enc_content}"
-            )),
-            Self::Mail => Some("mailto:".to_owned()),
-            Self::Clipboard => None,
-        }
+fn share_platform_icon(platform: SharePlatform) -> CrossPasteIcon {
+    match platform {
+        SharePlatform::X => CrossPasteIcon::BrandX,
+        SharePlatform::Weibo => CrossPasteIcon::BrandWeibo,
+        SharePlatform::Facebook => CrossPasteIcon::BrandFacebook,
+        SharePlatform::Reddit => CrossPasteIcon::BrandReddit,
+        SharePlatform::LinkedIn => CrossPasteIcon::BrandLinkedin,
+        SharePlatform::Telegram => CrossPasteIcon::BrandTelegram,
+        SharePlatform::Mail => CrossPasteIcon::CustomMail,
+        SharePlatform::Clipboard => CrossPasteIcon::ContentPaste,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crosspaste_ui_core::SharePayload;
 
     #[test]
     fn changelog_inline_parser_handles_bold_and_links() {
@@ -727,33 +612,27 @@ mod tests {
     #[test]
     fn share_platforms_match_kotlin_eight_entries() {
         assert_eq!(SharePlatform::ALL.len(), 8);
-        let url = SharePlatform::X
-            .build_url(
-                "Try CrossPaste",
-                "Hello world",
-                "https://crosspaste.com/en/download",
-            )
-            .unwrap();
+        let payload = SharePayload::new(
+            "Try CrossPaste".into(),
+            "Hello world".into(),
+            "https://crosspaste.com/en/download".into(),
+        );
+        let url = SharePlatform::X.build_url(&payload).unwrap();
         assert_eq!(
             url,
             "https://x.com/intent/post?text=Hello%20world%0Ahttps%3A%2F%2Fcrosspaste.com%2Fen%2Fdownload"
         );
-        let tg = SharePlatform::Telegram
-            .build_url(
-                "Try CrossPaste",
-                "Hello world",
-                "https://crosspaste.com/en/download",
-            )
-            .unwrap();
+        let tg = SharePlatform::Telegram.build_url(&payload).unwrap();
         assert_eq!(
             tg,
             "https://t.me/share/url?url=https%3A%2F%2Fcrosspaste.com%2Fen%2Fdownload&text=Hello%20world"
         );
+        let short = SharePayload::new("t".into(), "x".into(), "u".into());
         assert_eq!(
-            SharePlatform::Mail.build_url("t", "x", "u").as_deref(),
+            SharePlatform::Mail.build_url(&short).as_deref(),
             Some("mailto:")
         );
-        assert!(SharePlatform::Clipboard.build_url("t", "x", "u").is_none());
+        assert!(SharePlatform::Clipboard.build_url(&short).is_none());
 
         assert!(SharePlatform::Facebook.copies_before_opening());
         assert!(SharePlatform::LinkedIn.copies_before_opening());

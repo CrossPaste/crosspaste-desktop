@@ -1,9 +1,11 @@
+using CrossPaste.FFI;
+
 namespace CrossPaste.Core;
 
 /// <summary>
 /// Pure geometry math for the trailing overlay vertical scrollbar used in floating panels,
 /// matching macOS <c>VerticalOverlayScrollbar.swift</c> and Kotlin <c>PastePanelContent.kt</c>
-/// (<c>thickness = 6</c>, <c>minThumbHeight = 24</c>).
+/// (<c>thickness = 6</c>, <c>minThumbHeight = 24</c>), backed by <c>crosspaste-ui-core</c>.
 /// </summary>
 public readonly record struct VerticalScrollbarMetrics(
     bool IsScrollable,
@@ -26,7 +28,7 @@ public readonly record struct VerticalScrollbarMetrics(
     /// viewport-scaled default (<c>max(48, viewportHeight * 0.15)</c>).
     /// </summary>
     public static double WheelScrollStepDip(double viewportHeight) =>
-        Math.Max(DefaultWheelScrollStepDip, Math.Max(0.0, viewportHeight) * ViewportWheelStepFraction);
+        CrosspasteFfiMethods.VerticalScrollbarWheelStepDip(viewportHeight);
 
     public static VerticalScrollbarMetrics Calculate(
         double contentOffsetY,
@@ -35,26 +37,17 @@ public readonly record struct VerticalScrollbarMetrics(
         double trackHeight,
         double minThumbHeight = MinThumbHeight)
     {
-        var maxOffset = Math.Max(0.0, contentHeight - viewportHeight);
-        if (maxOffset <= 1.0 || contentHeight <= 0.0 || viewportHeight <= 0.0 || trackHeight <= 0.0)
-        {
-            return new VerticalScrollbarMetrics(
-                IsScrollable: false,
-                MaxScrollOffset: maxOffset,
-                ThumbHeight: 0.0,
-                ThumbOffsetY: 0.0);
-        }
-
-        var proportionalHeight = trackHeight * (viewportHeight / contentHeight);
-        var clampedThumbHeight = Math.Min(trackHeight, Math.Max(minThumbHeight, proportionalHeight));
-        var progress = Math.Clamp(contentOffsetY / maxOffset, 0.0, 1.0);
-        var thumbOffsetY = (trackHeight - clampedThumbHeight) * progress;
-
+        var m = CrosspasteFfiMethods.ComputeScrollbarMetrics(
+            contentOffset: contentOffsetY,
+            viewportLength: viewportHeight,
+            contentLength: contentHeight,
+            trackLength: trackHeight,
+            minThumbLength: minThumbHeight);
         return new VerticalScrollbarMetrics(
-            IsScrollable: true,
-            MaxScrollOffset: maxOffset,
-            ThumbHeight: clampedThumbHeight,
-            ThumbOffsetY: thumbOffsetY);
+            IsScrollable: m.IsScrollable,
+            MaxScrollOffset: m.MaxScrollOffset,
+            ThumbHeight: m.ThumbLength,
+            ThumbOffsetY: m.ThumbOffset);
     }
 
     /// <summary>
@@ -64,17 +57,12 @@ public readonly record struct VerticalScrollbarMetrics(
         double thumbOffsetY,
         double thumbHeight,
         double trackHeight,
-        double maxScrollOffset)
-    {
-        var maxThumbOffset = Math.Max(0.0, trackHeight - thumbHeight);
-        if (maxThumbOffset <= 0.0 || maxScrollOffset <= 0.0)
-        {
-            return 0.0;
-        }
-
-        var progress = Math.Clamp(thumbOffsetY / maxThumbOffset, 0.0, 1.0);
-        return progress * maxScrollOffset;
-    }
+        double maxScrollOffset) =>
+        CrosspasteFfiMethods.ScrollbarContentOffsetForThumb(
+            thumbOffset: thumbOffsetY,
+            thumbLength: thumbHeight,
+            trackLength: trackHeight,
+            maxScrollOffset: maxScrollOffset);
 
     /// <summary>
     /// Computes the next clamped vertical scroll offset for a vertical <c>MouseWheelDelta</c>.
@@ -98,7 +86,7 @@ public readonly record struct VerticalScrollbarMetrics(
     }
 
     /// <summary>
-    /// Determines whether the scrollbar thumb should be visible, honoring Windows'
+    /// Determines whether the vertical scrollbar thumb should be visible, honoring Windows'
     /// <c>UISettings.AutoHideScrollBars</c> accessibility preference.
     /// </summary>
     public static bool ShouldShowThumb(
@@ -107,5 +95,10 @@ public readonly record struct VerticalScrollbarMetrics(
         bool isTemporarilyVisible,
         bool isHovered,
         bool isDragging) =>
-        isScrollable && (!autoHideScrollBars || isTemporarilyVisible || isHovered || isDragging);
+        CrosspasteFfiMethods.ScrollbarShouldShowThumb(
+            isScrollable: isScrollable,
+            autoHide: autoHideScrollBars,
+            isTemporarilyVisible: isTemporarilyVisible,
+            isHovered: isHovered,
+            isDragging: isDragging);
 }

@@ -835,7 +835,7 @@ public sealed class StorageStore : IDisposable
 
     public static bool IsSupportedImportArchivePath(string? path) =>
         !string.IsNullOrWhiteSpace(path)
-        && path.TrimEnd().EndsWith(".data", StringComparison.OrdinalIgnoreCase);
+        && CrosspasteFfiMethods.IsSupportedImportArchivePath(path);
 
     public static string LabelKeyForKind(PasteKind kind) => kind switch
     {

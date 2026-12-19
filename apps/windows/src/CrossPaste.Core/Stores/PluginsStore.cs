@@ -35,27 +35,11 @@ public static class PluginApprovalMatcher
     /// Returns whether <paramref name="latest"/> still matches the exact reviewed manifest
     /// metadata of <paramref name="pending"/> and remains toggleable.
     /// </summary>
-    public static bool StillValid(PluginItemViewModel pending, PluginItemViewModel? latest)
-    {
-        if (latest is null || !latest.Toggleable)
-        {
-            return false;
-        }
+    public static bool StillValid(PluginItemViewModel pending, PluginItemViewModel? latest) =>
+        latest is not null && CrosspasteFfiMethods.PluginMatchesApproval(pending, latest);
 
-        return string.Equals(latest.DirectoryPath, pending.DirectoryPath, StringComparison.Ordinal)
-            && string.Equals(latest.Id, pending.Id, StringComparison.Ordinal)
-            && string.Equals(latest.Version, pending.Version, StringComparison.Ordinal)
-            && latest.PasteTypes.SequenceEqual(pending.PasteTypes, StringComparer.Ordinal)
-            && latest.Hosts.SequenceEqual(pending.Hosts, StringComparer.Ordinal);
-    }
-
-    public static string FormatMetadataLine(PluginItemViewModel plugin)
-    {
-        var idPart = !string.IsNullOrEmpty(plugin.Id) ? plugin.Id : plugin.DirectoryName;
-        var versionPart = !string.IsNullOrEmpty(plugin.Version) ? $" {plugin.Version}" : string.Empty;
-        var typesPart = string.Join(", ", plugin.PasteTypes);
-        return $"{idPart}{versionPart} · {typesPart}";
-    }
+    public static string FormatMetadataLine(PluginItemViewModel plugin) =>
+        CrosspasteFfiMethods.FormatPluginMetadataLine(plugin);
 }
 
 /// <summary>

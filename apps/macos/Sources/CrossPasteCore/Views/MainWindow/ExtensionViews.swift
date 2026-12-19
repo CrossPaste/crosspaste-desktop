@@ -254,31 +254,30 @@ private struct ProxySectionCard: View {
     }
 
     private func saveManualProxy() {
-        let trimmedHost = hostname.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedHost.isEmpty,
-              let portNum = Int(trimmedPort),
-              (1 ... 65535).contains(portNum)
-        else {
+        guard let validated = CrossPasteFFI.validateManualProxy(
+            rawHost: hostname,
+            rawPort: port
+        ) else {
             notificationStore.pushLocal(
-                title: localeStore.t("invalid_port"),
+                title: localeStore.t("add_device_check_address"),
                 messageType: .error,
                 durationMs: 3_000
             )
             return
         }
+        let normalizedProtocol = CrossPasteFFI.normalizeProxyType(raw: proxyProtocol)
         let ok = settingsStore.update(
             SettingsPatch(
                 useManualProxy: true,
-                proxyType: proxyProtocol,
-                proxyHost: trimmedHost,
-                proxyPort: trimmedPort
+                proxyType: normalizedProtocol,
+                proxyHost: validated.host,
+                proxyPort: validated.port
             )
         )
         if ok {
             notificationStore.pushLocal(
                 title: localeStore.t("save_proxy_settings"),
-                message: "\(proxyProtocol) \(trimmedHost):\(trimmedPort)",
+                message: "\(normalizedProtocol) \(validated.host):\(validated.port)",
                 messageType: .success,
                 durationMs: 2_500
             )
@@ -900,7 +899,7 @@ public struct McpExtensionView: View {
     }
 
     public static func resolvedPort(from rawPort: UInt16) -> UInt16 {
-        rawPort >= 1024 ? rawPort : defaultPort
+        CrossPasteFFI.mcpResolvePort(rawPort: rawPort)
     }
 
     public static func shouldSyncDraftOnPortChange(
@@ -912,11 +911,11 @@ public struct McpExtensionView: View {
     }
 
     public static func mcpEndpointURL(port: UInt16) -> String {
-        "http://127.0.0.1:\(resolvedPort(from: port))\(httpPath)"
+        CrossPasteFFI.mcpEndpointUrl(port: port)
     }
 
     public static func claudeCommand(port: UInt16) -> String {
-        "claude mcp add --transport http crosspaste \(mcpEndpointURL(port: port))"
+        CrossPasteFFI.mcpClaudeCommand(port: port)
     }
 
     private var displayPort: UInt16 {
@@ -1312,15 +1311,11 @@ public struct PluginsExtensionView: View {
         }
         .onChange(of: pluginsStore.plugins) { _, updatedPlugins in
             guard let pending = pendingEnablePlugin else { return }
-            guard let latest = updatedPlugins.first(where: { $0.directoryPath == pending.directoryPath }),
-                  latest.id == pending.id,
-                  latest.version == pending.version,
-                  latest.pasteTypes == pending.pasteTypes,
-                  latest.hosts == pending.hosts,
-                  latest.toggleable
-            else {
+            if !CrossPasteFFI.pluginConsentStillValid(
+                pending: pending,
+                updatedPlugins: updatedPlugins
+            ) {
                 pendingEnablePlugin = nil
-                return
             }
         }
     }
@@ -1400,12 +1395,7 @@ public struct PluginsExtensionView: View {
                 ["hosts": plugin.hosts.joined(separator: ", ")]
             )
         }
-        let metadataLine: String = {
-            let idPart = plugin.id ?? plugin.directoryName
-            let versionPart = plugin.version.map { " \($0)" } ?? ""
-            let typesPart = plugin.pasteTypes.joined(separator: ", ")
-            return "\(idPart)\(versionPart) · \(typesPart)"
-        }()
+        let metadataLine = CrossPasteFFI.formatPluginMetadataLine(plugin: plugin)
 
         ZStack {
             Color.black.opacity(theme.isDark ? 0.45 : 0.25)

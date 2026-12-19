@@ -702,3 +702,116 @@ fn virtual_strip_ffi_helpers_match_ui_core() {
         true,
     ));
 }
+
+#[test]
+fn glyph_scrollbar_edit_history_extensions_share_and_plugin_ffi_helpers_match_ui_core() {
+    let local_glyph = crosspaste_glyph_geometry(false);
+    let viewport_glyph = crosspaste_glyph_geometry(true);
+    assert_eq!(local_glyph.strokes.len(), 6);
+    assert_eq!(viewport_glyph.strokes.len(), 6);
+    assert!((local_glyph.total_length - viewport_glyph.total_length).abs() < 1e-9);
+    assert!(!glyph_trim_stroke(0, local_glyph.strokes[0].length * 0.5, true).is_empty());
+    assert!(glyph_evaluate_easing(0.5) > 0.75);
+    assert_eq!(glyph_compute_shoulder_alpha(1.0), 1.0);
+    let mut tap_count = 0;
+    let mut first_tap = None;
+    for ts in [100_u64, 200, 300, 400] {
+        let out = glyph_record_debug_tap(tap_count, first_tap, ts);
+        assert!(!out.triggered);
+        tap_count = out.tap_count;
+        first_tap = out.first_tap_ms;
+    }
+    assert!(glyph_record_debug_tap(tap_count, first_tap, 500).triggered);
+
+    let sb = compute_scrollbar_metrics(200.0, 400.0, 800.0, 392.0, 16.0);
+    assert!(sb.is_scrollable);
+    assert!(
+        (scrollbar_content_offset_for_thumb(
+            sb.thumb_offset,
+            sb.thumb_length,
+            392.0,
+            sb.max_scroll_offset
+        ) - 200.0)
+            .abs()
+            < 1e-9
+    );
+    assert!(scrollbar_should_show_thumb(true, true, false, true, false));
+    assert!((vertical_scrollbar_wheel_step_dip(600.0) - 90.0).abs() < 1e-9);
+    assert_eq!(clamp_segmented_index(5, 3), 2);
+    assert_eq!(
+        compute_segmented_indicator_geometry(vec![40.0, 60.0], 1, 28.0),
+        Some(UiSegmentedIndicatorGeometry {
+            offset_x: 40.0,
+            width: 60.0,
+            height: 28.0,
+        })
+    );
+    assert_eq!(theme_mode_slider_index(ThemeMode::Dark), 2);
+    assert!((theme_mode_slider_thumb_offset_x(ThemeMode::Dark) - 92.0).abs() < 1e-9);
+
+    let plan = plan_edit_history_push(vec![72, 84], 1, 84, 50, Some(200));
+    assert_eq!(plan.truncate_from, 2);
+    assert_eq!(plan.drop_prefix, 1);
+    assert_eq!(plan.new_index, 1);
+    assert_eq!(plan.new_total_weight, 168);
+    assert!(text_edit_has_changes("a".into(), "b".into()));
+    assert!(!text_edit_has_changes("a".into(), "".into()));
+
+    assert_eq!(mcp_resolve_port(0), 13130);
+    assert_eq!(mcp_endpoint_url(14140), "http://127.0.0.1:14140/mcp");
+    assert_eq!(
+        mcp_claude_command(14140),
+        "claude mcp add --transport http crosspaste http://127.0.0.1:14140/mcp"
+    );
+    assert_eq!(mcp_parse_valid_port(" 13130 ".into()), Some(13130));
+    assert_eq!(
+        build_manual_proxy_url("SOCKS".into(), "[::1]".into(), "1080".into()).as_deref(),
+        Some("socks5://[::1]:1080/")
+    );
+    assert_eq!(
+        encode_system_font_uri("Helvetica Neue".into()),
+        "system:Helvetica%20Neue"
+    );
+    assert_eq!(
+        resolve_font_family_name("system:Helvetica%20Neue".into()).as_deref(),
+        Some("Helvetica Neue")
+    );
+    assert!(is_supported_import_archive_path("/tmp/backup.data".into()));
+    assert_eq!(
+        decide_main_window_drop(false, vec!["/tmp/backup.data".into()], true, true, false),
+        UiMainWindowDropDecision::SelectImportArchive {
+            path: "/tmp/backup.data".into()
+        }
+    );
+
+    assert_eq!(all_share_platform_specs().len(), 8);
+    let payload = build_share_payload("zh".into(), "CrossPaste".into(), "Hi & Bye".into());
+    assert_eq!(
+        build_share_url(UiSharePlatform::X, payload).as_deref(),
+        Some(
+            "https://x.com/intent/post?text=Hi%20%26%20Bye%0Ahttps%3A%2F%2Fcrosspaste.com%2Fdownload"
+        )
+    );
+
+    let plugin = PluginItemViewModel {
+        directory_path: "/plugins/a".into(),
+        directory_name: "a".into(),
+        id: Some("com.example.a".into()),
+        version: Some("1.2.0".into()),
+        display_name: "A".into(),
+        status_text: String::new(),
+        has_error_status: false,
+        paste_types: vec!["TEXT".into()],
+        supported_kinds: vec![PasteKind::Text],
+        hosts: vec![],
+        actions: vec![],
+        enabled: false,
+        toggleable: true,
+        runnable: false,
+    };
+    assert_eq!(
+        format_plugin_metadata_line(plugin.clone()),
+        "com.example.a 1.2.0 · TEXT"
+    );
+    assert!(plugin_consent_still_valid(plugin.clone(), vec![plugin]));
+}

@@ -990,6 +990,7 @@ dependencies = [
  "fluent-bundle",
  "fluent-syntax",
  "html5ever",
+ "idna",
  "indexmap",
  "scraper",
  "serde",

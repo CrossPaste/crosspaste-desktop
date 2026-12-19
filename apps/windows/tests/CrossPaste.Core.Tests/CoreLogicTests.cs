@@ -3098,6 +3098,18 @@ public sealed class CoreLogicTests
         Assert.Equal("http://proxy.internal.example:7890/", dnsUri!.ToString());
         Assert.Equal(7890, dnsUri.Port);
 
+        var fqdnProxy = httpProxy with { ProxyHost = "proxy.example.com." };
+        Assert.Equal(ManualProxyResolutionStatus.Valid, UpdateCheckStore.ResolveManualProxy(fqdnProxy).Status);
+        var fqdnUri = UpdateCheckStore.TryBuildManualProxyUri(fqdnProxy);
+        Assert.NotNull(fqdnUri);
+        Assert.Equal(7890, fqdnUri!.Port);
+
+        var idnProxy = httpProxy with { ProxyHost = "bücher.example" };
+        Assert.Equal(ManualProxyResolutionStatus.Valid, UpdateCheckStore.ResolveManualProxy(idnProxy).Status);
+        var idnUri = UpdateCheckStore.TryBuildManualProxyUri(idnProxy);
+        Assert.NotNull(idnUri);
+        Assert.Equal(7890, idnUri!.Port);
+
         Assert.Equal(ManualProxyResolutionStatus.Disabled, UpdateCheckStore.ResolveManualProxy(baseSettings).Status);
         Assert.Equal(ManualProxyResolutionStatus.Valid, UpdateCheckStore.ResolveManualProxy(httpProxy).Status);
 

@@ -1,4 +1,6 @@
 import CoreGraphics
+import CrossPasteFFI
+import Foundation
 import SwiftUI
 
 /// 1:1 SwiftUI port of Kotlin `CrossPasteGlyph.kt` and `CrossPasteLogoView.kt`:
@@ -34,170 +36,52 @@ public enum CrossPasteGlyphMetrics {
     public static let geometry: Geometry = makeGeometry()
 
     private static func makeGeometry() -> Geometry {
-        let clipCG = SVGPathParser.parse(
-            "M341.462 83.414C341.462 37.345 303.976 0 257.734 0C211.493 0 174.006 37.344 174.006 83.415"
-                + "V150.845C174.006 165.741 186.128 177.817 201.08 177.817H355.62"
-        )
-        let rightSideCG = SVGPathParser.parse(
-            "M444.948 639C483.636 639 515 607.602 515 568.87V167.13"
-                + "C515 128.398 483.636 97 444.948 97H356"
-        )
-        let leftSideCG = SVGPathParser.parse(
-            "M70.158 96.99C31.41 96.99 0 128.389 0 167.12V568.87"
-                + "C0 607.602 31.41 639 70.158 639H445"
-        )
-        let shoulderCG = SVGPathParser.parse(
-            "M320 75c18.666.508 32.661.84 41.989.998 9.326.158 14.997.158 17.011 0V118"
-                + "h-30.463c-15.727 0-28.483-12.791-28.511-28.587L320 75Z"
-        )
-
-        let leftSide = StrokeSpec(
-            path: Path(leftSideCG),
-            lineWidth: outlineWidth,
-            lineCap: .round,
-            length: approximatePathLength(leftSideCG)
-        )
-        let rightSide = StrokeSpec(
-            path: Path(rightSideCG),
-            lineWidth: outlineWidth,
-            lineCap: .butt,
-            length: approximatePathLength(rightSideCG)
-        )
-        let clip = StrokeSpec(
-            path: Path(clipCG),
-            lineWidth: outlineWidth,
-            lineCap: .round,
-            length: approximatePathLength(clipCG)
-        )
-
-        let textLines: [StrokeSpec] = [
-            makeLine(x1: 102, x2: 414, y: 290),
-            makeLine(x1: 102, x2: 414, y: 405),
-            makeLine(x1: 101, x2: 272, y: 520),
-        ]
-
-        let strokes = [leftSide, rightSide, clip] + textLines
-        var strokeStartOffsets: [CGFloat] = []
-        strokeStartOffsets.reserveCapacity(strokes.count)
-        var runningLength: CGFloat = 0
-        for stroke in strokes {
-            strokeStartOffsets.append(runningLength)
-            runningLength += stroke.length
+        let core = CrossPasteFFI.crosspasteGlyphGeometry(inViewport: false)
+        let strokes = core.strokes.map { stroke in
+            StrokeSpec(
+                path: makePath(start: stroke.start, segments: stroke.segments, close: false),
+                lineWidth: CGFloat(stroke.strokeWidth),
+                lineCap: stroke.flatCapWhenComplete ? .butt : .round,
+                length: CGFloat(stroke.length)
+            )
         }
-        let totalLength = runningLength
-        let shoulderAt = leftSide.length + rightSide.length - shoulderFadeLength
-
+        let shoulder = makePath(
+            start: core.shoulderStart,
+            segments: core.shoulderSegments,
+            close: true
+        )
         return Geometry(
             strokes: strokes,
-            strokeStartOffsets: strokeStartOffsets,
-            shoulder: Path(shoulderCG),
-            shoulderAt: shoulderAt,
-            totalLength: totalLength
+            strokeStartOffsets: core.strokeStartOffsets.map { CGFloat($0) },
+            shoulder: shoulder,
+            shoulderAt: CGFloat(core.shoulderAt),
+            totalLength: CGFloat(core.totalLength)
         )
     }
 
-    private static func makeLine(x1: CGFloat, x2: CGFloat, y: CGFloat) -> StrokeSpec {
+    private static func makePath(
+        start: UiGlyphPoint,
+        segments: [UiGlyphSegment],
+        close: Bool
+    ) -> Path {
         var path = Path()
-        path.move(to: CGPoint(x: x1, y: y))
-        path.addLine(to: CGPoint(x: x2, y: y))
-        return StrokeSpec(
-            path: path,
-            lineWidth: textLineWidth,
-            lineCap: .round,
-            length: abs(x2 - x1)
-        )
-    }
-
-    /// Computes accurate arc length for lines and cubic/quadratic Bezier segments via subdivision.
-    private static func approximatePathLength(_ cgPath: CGPath) -> CGFloat {
-        var length: CGFloat = 0
-        var current = CGPoint.zero
-        var subpathStart = CGPoint.zero
-
-        cgPath.applyWithBlock { elementPtr in
-            let element = elementPtr.pointee
-            switch element.type {
-            case .moveToPoint:
-                current = element.points[0]
-                subpathStart = current
-            case .addLineToPoint:
-                let next = element.points[0]
-                length += hypot(next.x - current.x, next.y - current.y)
-                current = next
-            case .addQuadCurveToPoint:
-                let control = element.points[0]
-                let end = element.points[1]
-                length += quadBezierLength(from: current, control: control, to: end, steps: 24)
-                current = end
-            case .addCurveToPoint:
-                let c1 = element.points[0]
-                let c2 = element.points[1]
-                let end = element.points[2]
-                length += cubicBezierLength(from: current, control1: c1, control2: c2, to: end, steps: 32)
-                current = end
-            case .closeSubpath:
-                length += hypot(subpathStart.x - current.x, subpathStart.y - current.y)
-                current = subpathStart
-            @unknown default:
-                break
+        path.move(to: CGPoint(x: start.x, y: start.y))
+        for segment in segments {
+            switch segment {
+            case let .line(_, end, _):
+                path.addLine(to: CGPoint(x: end.x, y: end.y))
+            case let .cubic(_, control1, control2, end, _):
+                path.addCurve(
+                    to: CGPoint(x: end.x, y: end.y),
+                    control1: CGPoint(x: control1.x, y: control1.y),
+                    control2: CGPoint(x: control2.x, y: control2.y)
+                )
             }
         }
-        return length
-    }
-
-    /// Approximates quadratic Bezier arc length using uniform chord subdivision.
-    private static func quadBezierLength(
-        from start: CGPoint,
-        control: CGPoint,
-        to end: CGPoint,
-        steps: Int
-    ) -> CGFloat {
-        var total: CGFloat = 0
-        var prev = start
-        for i in 1 ... steps {
-            let t = CGFloat(i) / CGFloat(steps)
-            let mt = 1 - t
-            let a = mt * mt
-            let b = 2 * mt * t
-            let c = t * t
-            let pt = CGPoint(
-                x: a * start.x + b * control.x + c * end.x,
-                y: a * start.y + b * control.y + c * end.y
-            )
-            total += hypot(pt.x - prev.x, pt.y - prev.y)
-            prev = pt
+        if close {
+            path.closeSubpath()
         }
-        return total
-    }
-
-    /// Approximates cubic Bezier arc length using uniform chord subdivision.
-    private static func cubicBezierLength(
-        from start: CGPoint,
-        control1: CGPoint,
-        control2: CGPoint,
-        to end: CGPoint,
-        steps: Int
-    ) -> CGFloat {
-        var total: CGFloat = 0
-        var prev = start
-        for i in 1 ... steps {
-            let t = CGFloat(i) / CGFloat(steps)
-            let mt = 1 - t
-            let mt2 = mt * mt
-            let t2 = t * t
-            let w0 = mt2 * mt
-            let w1 = 3 * mt2 * t
-            let w2 = 3 * mt * t2
-            let w3 = t2 * t
-            let px: CGFloat = w0 * start.x + w1 * control1.x
-            let qx: CGFloat = w2 * control2.x + w3 * end.x
-            let py: CGFloat = w0 * start.y + w1 * control1.y
-            let qy: CGFloat = w2 * control2.y + w3 * end.y
-            let pt = CGPoint(x: px + qx, y: py + qy)
-            total += hypot(pt.x - prev.x, pt.y - prev.y)
-            prev = pt
-        }
-        return total
+        return path
     }
 }
 
@@ -255,9 +139,8 @@ public struct CrossPasteGlyphCanvas: View, Animatable {
             let geometry = CrossPasteGlyphMetrics.geometry
             let clampedProgress = min(max(progress, 0), 1)
             let penAt = clampedProgress * geometry.totalLength
-            let shoulderAlpha = min(
-                max((penAt - geometry.shoulderAt) / CrossPasteGlyphMetrics.shoulderFadeLength, 0),
-                1
+            let shoulderAlpha = CGFloat(
+                CrossPasteFFI.glyphComputeShoulderAlpha(progress: Double(clampedProgress))
             )
 
             ZStack {
@@ -297,8 +180,8 @@ public struct AnimatedCrossPasteLogoView: View {
     @Environment(\.crossPasteTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var traceProgress: CGFloat = 0
-    @State private var tapCount: Int = 0
-    @State private var firstTapTime: Date?
+    @State private var tapCount: UInt8 = 0
+    @State private var firstTapMs: UInt64?
 
     public init(size: CGFloat, onDebugToggle: (() -> Void)? = nil) {
         self.size = size
@@ -332,16 +215,15 @@ public struct AnimatedCrossPasteLogoView: View {
         }
         .onTapGesture {
             guard let onDebugToggle else { return }
-            let now = Date()
-            if let first = firstTapTime, now.timeIntervalSince(first) <= 5.0 {
-                tapCount += 1
-            } else {
-                firstTapTime = now
-                tapCount = 1
-            }
-            if tapCount >= 5 {
-                tapCount = 0
-                firstTapTime = nil
+            let nowMs = UInt64(max(0, ProcessInfo.processInfo.systemUptime * 1_000.0))
+            let outcome = CrossPasteFFI.glyphRecordDebugTap(
+                tapCount: tapCount,
+                firstTapMs: firstTapMs,
+                nowMs: nowMs
+            )
+            tapCount = outcome.tapCount
+            firstTapMs = outcome.firstTapMs
+            if outcome.triggered {
                 onDebugToggle()
             }
         }

@@ -16,17 +16,25 @@ public enum SharePlatform: String, CaseIterable, Identifiable, Equatable, Sendab
 
     public var id: String { rawValue }
 
-    public var platformName: String {
+    fileprivate var ffiPlatform: UiSharePlatform {
         switch self {
-        case .x: return "X"
-        case .weibo: return "Weibo"
-        case .facebook: return "Facebook"
-        case .reddit: return "Reddit"
-        case .linkedIn: return "LinkedIn"
-        case .telegram: return "Telegram"
-        case .mail: return "Mail"
-        case .clipboard: return "Clipboard"
+        case .x: return .x
+        case .weibo: return .weibo
+        case .facebook: return .facebook
+        case .reddit: return .reddit
+        case .linkedIn: return .linkedIn
+        case .telegram: return .telegram
+        case .mail: return .mail
+        case .clipboard: return .clipboard
         }
+    }
+
+    private var spec: UiSharePlatformSpec {
+        CrossPasteFFI.sharePlatformSpec(platform: ffiPlatform)
+    }
+
+    public var platformName: String {
+        spec.name
     }
 
     public var icon: CrossPasteIcon {
@@ -44,41 +52,22 @@ public enum SharePlatform: String, CaseIterable, Identifiable, Equatable, Sendab
 
     /// Rounded tile background ARGB matching each Kotlin `AppSharePlatform.ButtonPlatform()` box.
     public var badgeBackgroundARGB: UInt32 {
-        switch self {
-        case .x: return 0xFFF2F2F2
-        case .weibo: return 0xFFFDECEE
-        case .facebook: return 0xFFE7F3FF
-        case .reddit: return 0xFFFFE9E0
-        case .linkedIn: return 0xFFF5F5F5
-        case .telegram: return 0xFFE9F6FB
-        case .mail: return 0xFFE8F0FE
-        case .clipboard: return 0xFFF1F3F4
-        }
+        spec.badgeBackgroundArgb
     }
 
     /// Explicit tint ARGB for monochrome icons (`nil` preserves original colors for multicolor SVGs).
     public var iconTintARGB: UInt32? {
-        switch self {
-        case .x: return 0xFF000000
-        case .weibo, .facebook, .reddit, .linkedIn, .telegram: return nil
-        case .mail: return 0xFF4285F4
-        case .clipboard: return 0xFF5F6368
-        }
+        spec.iconTintArgb
     }
 
     /// Platforms that copy `shareText` to the clipboard with `localOnly = true` and emit a
     /// `copy_successful` toast before opening the target app or web composer.
     public var copiesBeforeOpening: Bool {
-        switch self {
-        case .facebook, .linkedIn, .mail, .clipboard:
-            return true
-        case .x, .weibo, .reddit, .telegram:
-            return false
-        }
+        spec.copiesBeforeOpening
     }
 
     public var opensExternalTarget: Bool {
-        self != .clipboard
+        spec.opensExternalTarget
     }
 }
 
@@ -106,23 +95,20 @@ public enum ShareService {
     public static let copyBeforeOpenDelayNanoseconds: UInt64 = 2_000_000_000
     public static let localOnlyPasteboardType = NSPasteboard.PasteboardType("com.crosspaste")
 
-    /// Strict ASCII RFC 3986 unreserved set so query parameter delimiters (`&`, `=`, `+`, `?`, `#`)
-    /// and non-ASCII text (CJK, emoji) are always percent-encoded safely.
-    private static let queryValueAllowedCharacters = CharacterSet(
-        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
-    )
-
     public static func payload(
         localeCode: String,
         title: String,
         content: String
     ) -> SharePayload {
-        let downloadURL = CrossPasteWebURLBuilder.downloadURL(localeCode: localeCode)?.absoluteString
-            ?? "\(CrossPasteWebURLBuilder.homeURL)/en/download"
-        return SharePayload(
+        let built = CrossPasteFFI.buildSharePayload(
+            localeCode: localeCode,
             title: title,
-            content: content,
-            shareURL: downloadURL
+            content: content
+        )
+        return SharePayload(
+            title: built.title,
+            content: built.content,
+            shareURL: built.shareUrl
         )
     }
 
@@ -144,37 +130,23 @@ public enum ShareService {
     }
 
     public static func encodeQueryValue(_ value: String) -> String {
-        value.addingPercentEncoding(withAllowedCharacters: queryValueAllowedCharacters) ?? value
+        CrossPasteFFI.encodeRfc3986QueryValue(value: value)
     }
 
     public static func shareURL(for platform: SharePlatform, payload: SharePayload) -> URL? {
-        switch platform {
-        case .x:
-            let text = encodeQueryValue(payload.shareText)
-            return URL(string: "https://x.com/intent/post?text=\(text)")
-        case .weibo:
-            let text = encodeQueryValue(payload.shareText)
-            return URL(string: "https://service.weibo.com/share/share.php?title=\(text)")
-        case .facebook:
-            let url = encodeQueryValue(payload.shareURL)
-            return URL(string: "https://www.facebook.com/sharer/sharer.php?u=\(url)")
-        case .reddit:
-            let title = encodeQueryValue(payload.title)
-            let url = encodeQueryValue(payload.shareURL)
-            return URL(string: "https://www.reddit.com/submit?title=\(title)&url=\(url)")
-        case .linkedIn:
-            let url = encodeQueryValue(payload.shareURL)
-            return URL(string: "https://www.linkedin.com/sharing/share-offsite/?mini=true&url=\(url)")
-        case .telegram:
-            // Telegram's `/share/url` endpoint requires `url`; omitting it redirects to telegram.org.
-            let url = encodeQueryValue(payload.shareURL)
-            let text = encodeQueryValue(payload.content)
-            return URL(string: "https://t.me/share/url?url=\(url)&text=\(text)")
-        case .mail:
-            return URL(string: "mailto:")
-        case .clipboard:
+        let ffiPayload = UiSharePayload(
+            title: payload.title,
+            content: payload.content,
+            shareUrl: payload.shareURL,
+            shareText: payload.shareText
+        )
+        guard let urlString = CrossPasteFFI.buildShareUrl(
+            platform: platform.ffiPlatform,
+            payload: ffiPayload
+        ) else {
             return nil
         }
+        return URL(string: urlString)
     }
 
     /// Writes `text` to `pasteboard` with the `com.crosspaste` local-only marker so

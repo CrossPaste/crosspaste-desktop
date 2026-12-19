@@ -314,20 +314,13 @@ pub struct ProxySettingsHelper;
 
 impl ProxySettingsHelper {
     pub fn validate_manual_proxy(raw_host: &str, raw_port: &str) -> Option<(String, String)> {
-        let host = raw_host.trim();
-        let port = raw_port.trim();
-        if host.is_empty()
-            || host.contains(char::is_whitespace)
-            || host.contains('/')
-            || host.contains('@')
-            || host.contains(':')
-        {
+        let validated = crosspaste_ui_core::validate_manual_proxy(raw_host, raw_port)?;
+        // `DesktopResourcesClient` constructs proxies via `reqwest::Proxy::all`, which rejects
+        // IPv6 zone/scope IDs (`%...`) and would otherwise fall back to a direct connection.
+        if validated.host.contains('%') {
             return None;
         }
-        if !crosspaste_ui_core::is_valid_proxy_port(port) {
-            return None;
-        }
-        Some((host.to_owned(), port.to_owned()))
+        Some((validated.host, validated.port))
     }
 }
 
@@ -434,62 +427,10 @@ impl OcrLanguageSaveQueue {
     }
 }
 
-/// Resolves a persisted `font` configuration value (either a Kotlin-compatible `system:<encoded>`
-/// URI or a plain font family name) into a clean font family name, or `None` for default/system
-/// or unsupported URI schemes (`file:`, `resource:`, etc.).
-pub fn resolve_font_family_name(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let candidate = if let Some((scheme, encoded)) = trimmed.split_once(':') {
-        if !scheme.eq_ignore_ascii_case("system") {
-            return None;
-        }
-        percent_decode_utf8(encoded).trim().to_owned()
-    } else {
-        trimmed.to_owned()
-    };
-
-    if candidate.is_empty()
-        || candidate.eq_ignore_ascii_case("system")
-        || candidate.eq_ignore_ascii_case("default")
-        || candidate.chars().any(|c| c.is_control())
-    {
-        return None;
-    }
-
-    Some(candidate)
-}
-
-fn percent_decode_utf8(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
+pub use crosspaste_ui_core::{
+    encode_rfc3986_query_value as percent_encode_query, encode_system_font_uri, font_display_name,
+    resolve_font_family_name,
+};
 
 /// Validates and formats a configured UI font family for GTK CSS (`"Font Name", sans-serif`).
 /// Supports both Kotlin `system:` URIs (e.g. `system:DejaVu%20Sans%20Mono`) and plain font names.
@@ -497,41 +438,6 @@ pub fn format_css_font_family(font: &str) -> Option<String> {
     let family = resolve_font_family_name(font)?;
     let escaped = family.replace('\\', "\\\\").replace('"', "\\\"");
     Some(format!("\"{escaped}\", sans-serif"))
-}
-
-/// RFC 3986 percent-encoding for URL query values and `system:` font URIs.
-pub fn percent_encode_query(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 16);
-    for byte in input.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char);
-            }
-            _ => {
-                use std::fmt::Write;
-                let _ = write!(&mut out, "%{byte:02X}");
-            }
-        }
-    }
-    out
-}
-
-/// Encodes a system font family name into Kotlin's persisted `system:<encoded>` URI format.
-/// Empty or `"System"` / `"Default"` values normalize to an empty string (system default).
-pub fn encode_system_font_uri(family: &str) -> String {
-    let trimmed = family.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("system")
-        || trimmed.eq_ignore_ascii_case("default")
-    {
-        return String::new();
-    }
-    format!("system:{}", percent_encode_query(trimmed))
-}
-
-/// Formats a persisted `font` configuration value for display in the Appearance Font row.
-pub fn font_display_name(raw: &str, system_label: &str) -> String {
-    resolve_font_family_name(raw).unwrap_or_else(|| system_label.to_owned())
 }
 
 /// Formats the sync listener port matching Kotlin `NetworkSettingsContentView.kt`:
@@ -768,6 +674,30 @@ mod tests {
         assert_eq!(
             ProxySettingsHelper::validate_manual_proxy(" 127.0.0.1 ", " 7890 "),
             Some(("127.0.0.1".into(), "7890".into()))
+        );
+        assert_eq!(
+            ProxySettingsHelper::validate_manual_proxy("::1", "1080"),
+            Some(("::1".into(), "1080".into()))
+        );
+        assert_eq!(
+            ProxySettingsHelper::validate_manual_proxy("[::1]", "1080"),
+            Some(("::1".into(), "1080".into()))
+        );
+        assert_eq!(
+            ProxySettingsHelper::validate_manual_proxy("proxy.example.com.", "7890"),
+            Some(("proxy.example.com.".into(), "7890".into()))
+        );
+        assert_eq!(
+            ProxySettingsHelper::validate_manual_proxy("bücher.example", "7890"),
+            Some(("bücher.example".into(), "7890".into()))
+        );
+        assert_eq!(
+            ProxySettingsHelper::validate_manual_proxy("fe80::1%12", "7890"),
+            None
+        );
+        assert_eq!(
+            ProxySettingsHelper::validate_manual_proxy("[fe80::1%12]", "7890"),
+            None
         );
         assert_eq!(
             ProxySettingsHelper::validate_manual_proxy("http://127.0.0.1", "7890"),

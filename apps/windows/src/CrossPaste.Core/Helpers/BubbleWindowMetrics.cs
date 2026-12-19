@@ -208,52 +208,34 @@ public sealed class EditHistoryStack<T>
             return false;
         }
 
-        if (_index < _entries.Count - 1)
+        var nextWeight = MeasureWeight(next);
+        var plan = CrosspasteFfiMethods.PlanEditHistoryPush(
+            weights: _weights.ToArray(),
+            currentIndex: (uint)_index,
+            nextWeight: nextWeight,
+            maxSize: (uint)MaxSize,
+            maxTotalWeight: _maxTotalWeight);
+
+        var truncateFrom = (int)plan.TruncateFrom;
+        if (truncateFrom < _entries.Count)
         {
-            for (var i = _index + 1; i < _weights.Count; i++)
-            {
-                _totalWeight -= _weights[i];
-            }
-            var removeCount = _entries.Count - (_index + 1);
-            _entries.RemoveRange(_index + 1, removeCount);
-            _weights.RemoveRange(_index + 1, removeCount);
+            var removeCount = _entries.Count - truncateFrom;
+            _entries.RemoveRange(truncateFrom, removeCount);
+            _weights.RemoveRange(truncateFrom, removeCount);
         }
 
-        var nextWeight = MeasureWeight(next);
         _entries.Add(next);
         _weights.Add(nextWeight);
-        _totalWeight += nextWeight;
 
-        if (_entries.Count > MaxSize)
+        if (plan.DropPrefix > 0)
         {
-            var overflow = _entries.Count - MaxSize;
-            for (var i = 0; i < overflow; i++)
-            {
-                _totalWeight -= _weights[i];
-            }
-            _entries.RemoveRange(0, overflow);
-            _weights.RemoveRange(0, overflow);
+            var drop = (int)plan.DropPrefix;
+            _entries.RemoveRange(0, drop);
+            _weights.RemoveRange(0, drop);
         }
 
-        if (_maxTotalWeight is long budget)
-        {
-            // Evict oldest entries until total retained bytes fit within budget (always keeping
-            // the current snapshot so the stack is never empty).
-            var evictCount = 0;
-            while (_entries.Count - evictCount > 1 && _totalWeight > budget)
-            {
-                _totalWeight -= _weights[evictCount];
-                evictCount++;
-            }
-
-            if (evictCount > 0)
-            {
-                _entries.RemoveRange(0, evictCount);
-                _weights.RemoveRange(0, evictCount);
-            }
-        }
-
-        _index = _entries.Count - 1;
+        _index = (int)plan.NewIndex;
+        _totalWeight = plan.NewTotalWeight;
         return true;
     }
 

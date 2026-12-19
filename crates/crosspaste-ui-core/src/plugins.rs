@@ -617,6 +617,49 @@ pub fn normalize_open_url(raw: &str) -> Option<String> {
     }
 }
 
+/// Formats the plugin identity metadata line shown in the enable-consent dialog, matching
+/// Kotlin `PluginsContentView.kt`, macOS `PluginsExtensionView`, Windows `PluginApprovalMatcher`,
+/// and Linux `plugins_store`.
+pub fn format_plugin_metadata_line(plugin: &PluginItemViewModel) -> String {
+    let id_part = plugin
+        .id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .unwrap_or(&plugin.directory_name);
+    let version_part = plugin
+        .version
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .map(|v| format!(" {v}"))
+        .unwrap_or_default();
+    let types_part = plugin.paste_types.join(", ");
+    format!("{id_part}{version_part} · {types_part}")
+}
+
+/// Returns whether `latest` still matches the exact reviewed manifest metadata of `pending` and
+/// remains toggleable (manifest drift guard for plugin enable consent).
+pub fn plugin_matches_approval(
+    pending: &PluginItemViewModel,
+    latest: &PluginItemViewModel,
+) -> bool {
+    latest.toggleable
+        && latest.directory_path == pending.directory_path
+        && latest.id == pending.id
+        && latest.version == pending.version
+        && latest.paste_types == pending.paste_types
+        && latest.hosts == pending.hosts
+}
+
+/// Verifies whether a pending enable-consent plugin still matches the latest scanned plugin list.
+pub fn plugin_consent_still_valid(
+    pending: &PluginItemViewModel,
+    updated_plugins: &[PluginItemViewModel],
+) -> bool {
+    updated_plugins
+        .iter()
+        .any(|latest| plugin_matches_approval(pending, latest))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
@@ -896,6 +939,47 @@ mod tests {
         assert!(
             !marker.exists(),
             "child process tree must be killed when host shuts down"
+        );
+    }
+
+    #[test]
+    fn plugin_metadata_line_and_manifest_drift_guard_match_all_shells() {
+        let base = PluginItemViewModel {
+            directory_path: "/plugins/translate".into(),
+            directory_name: "translate".into(),
+            id: Some("com.crosspaste.translate".into()),
+            version: Some("1.0.0".into()),
+            display_name: "Translate".into(),
+            status_text: String::new(),
+            has_error_status: false,
+            paste_types: vec!["TEXT".into(), "HTML".into()],
+            supported_kinds: vec![PasteKind::Text, PasteKind::Html],
+            hosts: vec!["api.example.com".into()],
+            actions: vec![],
+            enabled: false,
+            toggleable: true,
+            runnable: false,
+        };
+        assert_eq!(
+            format_plugin_metadata_line(&base),
+            "com.crosspaste.translate 1.0.0 · TEXT, HTML"
+        );
+        assert!(plugin_consent_still_valid(
+            &base,
+            std::slice::from_ref(&base)
+        ));
+
+        let mut drifted = base.clone();
+        drifted.hosts.push("evil.example.com".into());
+        assert!(!plugin_matches_approval(&base, &drifted));
+        assert!(!plugin_consent_still_valid(&base, &[drifted]));
+
+        let mut fallback = base.clone();
+        fallback.id = Some(String::new());
+        fallback.version = None;
+        assert_eq!(
+            format_plugin_metadata_line(&fallback),
+            "translate · TEXT, HTML"
         );
     }
 }

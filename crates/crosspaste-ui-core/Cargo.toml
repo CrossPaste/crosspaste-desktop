@@ -16,6 +16,7 @@ encoding_rs = { workspace = true }
 fluent-bundle = { workspace = true }
 fluent-syntax = { workspace = true }
 html5ever = { workspace = true }
+idna = { workspace = true }
 scraper = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

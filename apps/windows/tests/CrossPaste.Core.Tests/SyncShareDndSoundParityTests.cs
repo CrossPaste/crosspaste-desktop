@@ -457,12 +457,38 @@ public sealed class SyncShareDndSoundParityTests
             isRegularFile: _ => false);
         Assert.Equal(MainWindowDropActionKind.RejectImportDrop, dirAction.Kind);
 
-        // Off Import page -> ingests into clipboard & syncs even for .data files
+        // Off Import page -> ingests into clipboard & syncs even for .data files without calling isRegularFile
+        var probeCount = 0;
         var otherRouteAction = MainWindowDropHelper.DecideDropAction(
             singleArchive,
             onImportPage: false,
-            isRegularFile: _ => true);
+            isRegularFile: _ =>
+            {
+                probeCount++;
+                return true;
+            });
         Assert.Equal(MainWindowDropActionKind.ConsumePaste, otherRouteAction.Kind);
+        Assert.Equal(0, probeCount);
+
+        // On Import page + non-.data single file -> rejects without probing filesystem
+        var nonArchivePayload = new DroppedPastePayload(
+            Source: "Explorer",
+            FilePaths: [@"\\nas\share\photo.png"],
+            Text: null,
+            Html: null,
+            Rtf: null,
+            Url: null,
+            ImageBytes: null);
+        var nonArchiveAction = MainWindowDropHelper.DecideDropAction(
+            nonArchivePayload,
+            onImportPage: true,
+            isRegularFile: _ =>
+            {
+                probeCount++;
+                return true;
+            });
+        Assert.Equal(MainWindowDropActionKind.RejectImportDrop, nonArchiveAction.Kind);
+        Assert.Equal(0, probeCount);
 
         // Empty payload -> None (both on and off Import page)
         var emptyPayload = new DroppedPastePayload(null, Array.Empty<string>(), null, null, null, null, null);

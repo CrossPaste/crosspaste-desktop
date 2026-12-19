@@ -15,6 +15,8 @@ pub mod color;
 pub mod devices;
 pub mod editor;
 mod error;
+pub mod extensions;
+pub mod glyph;
 pub mod guide;
 mod history;
 pub mod history_window;
@@ -32,6 +34,7 @@ mod relative_time;
 pub mod rich_text;
 pub mod search_navigation;
 pub mod settings;
+pub mod share;
 pub mod shortcuts;
 pub mod storage;
 pub mod sync_progress;
@@ -125,8 +128,25 @@ pub use devices::{
     sanitize_host_input, sanitize_pin_input, sanitize_port_input, self_dismissing_session_ids,
     visible_token_card_sessions,
 };
-pub use editor::{PasteEditOutcome, PasteEditSession};
+pub use editor::{
+    DEFAULT_EDIT_HISTORY_MAX_MEMORY_BYTES, EditHistory, EditHistoryPushPlan, PasteEditOutcome,
+    PasteEditSession, plan_edit_history_push, text_edit_has_changes,
+};
 pub use error::UiError;
+pub use extensions::{
+    MCP_DEFAULT_PORT, MCP_HTTP_PATH, MCP_MAX_PORT, MCP_MIN_PORT, MainWindowDropDecision,
+    PROXY_PROTOCOL_HTTP, PROXY_PROTOCOL_SOCKS, SYSTEM_FONT_URI_PREFIX, ValidatedManualProxy,
+    build_manual_proxy_url, decide_main_window_drop, encode_system_font_uri, font_display_name,
+    is_supported_import_archive_path, mcp_claude_command, mcp_endpoint_url, mcp_parse_valid_port,
+    mcp_resolve_port, resolve_font_family_name, validate_manual_proxy,
+};
+pub use glyph::{
+    CrossPasteGlyphGeometry, DebugTapOutcome, DebugTapTracker, GLYPH_DEBUG_TAP_REQUIRED_COUNT,
+    GLYPH_DEBUG_TAP_WINDOW_MS, GLYPH_OFFSET_X, GLYPH_OFFSET_Y, GLYPH_OUTLINE_WIDTH,
+    GLYPH_SHOULDER_FADE_LENGTH, GLYPH_TEXT_LINE_WIDTH, GLYPH_TRACE_DURATION_SECS, GLYPH_VIEWPORT,
+    GlyphPoint, GlyphSegment, GlyphStrokeSpec, glyph_compute_shoulder_alpha, glyph_evaluate_easing,
+    glyph_record_debug_tap, glyph_trim_stroke,
+};
 pub use guide::{
     CROSSPASTE_GUIDE, DESKTOP_GUIDE_KEY_PREFIX, DesktopGuidePasteDataService, GUIDE_GITHUB_URL,
 };
@@ -153,35 +173,53 @@ pub use layout_metrics::{
     BUBBLE_GAP_ABOVE_CARDS, BUBBLE_MAX_EDIT_HISTORY_SIZE, BUBBLE_MAX_TAIL_FRACTION,
     BUBBLE_MIN_TAIL_FRACTION, BUBBLE_TAIL_HEIGHT, BUBBLE_TAIL_WIDTH, BUBBLE_WINDOW_HEIGHT,
     BUBBLE_WINDOW_TITLE, BubblePlacementResult, CROSSPASTE_HOME_URL, CROSSPASTE_RELEASES_URL,
-    DEFAULT_TAG_COLORS, LayoutRect, LogicalSize, MAIN_WINDOW_CLAMP_MARGIN,
-    MAIN_WINDOW_CONTENT_WIDTH, MAIN_WINDOW_DECORATION_HEIGHT, MAIN_WINDOW_DEFAULT_HEIGHT,
-    MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_DIVIDER_WIDTH, MAIN_WINDOW_MIN_USABLE_HEIGHT_FOR_CLAMP,
-    MAIN_WINDOW_SIDEBAR_WIDTH, PASTE_PANEL_BUTTON_DRAG_THRESHOLD,
-    PASTE_PANEL_BUTTON_GLYPH_FRACTION, PASTE_PANEL_BUTTON_IDLE_ALPHA,
-    PASTE_PANEL_BUTTON_WINDOW_TITLE, PASTE_PANEL_CORNER_RADIUS, PASTE_PANEL_EDGE_INSET,
-    PASTE_PANEL_FULLSCREEN_POLL_INTERVAL_MS, PASTE_PANEL_GAP, PASTE_PANEL_HEIGHT,
-    PASTE_PANEL_LOAD_MORE_THRESHOLD, PASTE_PANEL_NORMAL_BUTTON_SIZE, PASTE_PANEL_PAGE_SIZE,
-    PASTE_PANEL_REPEAT_PRESS_GUARD_MS, PASTE_PANEL_ROW_HEIGHT, PASTE_PANEL_SCROLLBAR_LINGER_MS,
-    PASTE_PANEL_SMALL_BUTTON_SIZE, PASTE_PANEL_WIDTH, PASTE_PANEL_WINDOW_TITLE,
-    ResolvedHtmlEditorColors, SEARCH_WINDOW_BOTTOM_BAR_HEIGHT, SEARCH_WINDOW_CARD_CORNER_RADIUS,
-    SEARCH_WINDOW_DEFAULT_CARD_SIZE, SEARCH_WINDOW_DEFAULT_CARD_TIME_FONT_SIZE,
-    SEARCH_WINDOW_DEFAULT_CARD_TITLE_FONT_SIZE, SEARCH_WINDOW_DEFAULT_CARD_TITLE_HEIGHT,
-    SEARCH_WINDOW_DEFAULT_CARD_TITLE_SPACING, SEARCH_WINDOW_DEFAULT_SIDE_ICON_CORNER_RADIUS,
+    DEFAULT_TAG_COLORS, HORIZONTAL_SCROLLBAR_BOTTOM_INSET, HORIZONTAL_SCROLLBAR_CORNER_RADIUS,
+    HORIZONTAL_SCROLLBAR_HIT_AREA_HEIGHT, HORIZONTAL_SCROLLBAR_HORIZONTAL_INSET,
+    HORIZONTAL_SCROLLBAR_MIN_THUMB_WIDTH, HORIZONTAL_SCROLLBAR_THICKNESS, LayoutRect, LogicalSize,
+    MAIN_WINDOW_CLAMP_MARGIN, MAIN_WINDOW_CONTENT_WIDTH, MAIN_WINDOW_DECORATION_HEIGHT,
+    MAIN_WINDOW_DEFAULT_HEIGHT, MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_DIVIDER_WIDTH,
+    MAIN_WINDOW_MIN_USABLE_HEIGHT_FOR_CLAMP, MAIN_WINDOW_SIDEBAR_WIDTH,
+    PASTE_PANEL_BUTTON_DRAG_THRESHOLD, PASTE_PANEL_BUTTON_GLYPH_FRACTION,
+    PASTE_PANEL_BUTTON_IDLE_ALPHA, PASTE_PANEL_BUTTON_WINDOW_TITLE, PASTE_PANEL_CORNER_RADIUS,
+    PASTE_PANEL_EDGE_INSET, PASTE_PANEL_FULLSCREEN_POLL_INTERVAL_MS, PASTE_PANEL_GAP,
+    PASTE_PANEL_HEIGHT, PASTE_PANEL_LOAD_MORE_THRESHOLD, PASTE_PANEL_NORMAL_BUTTON_SIZE,
+    PASTE_PANEL_PAGE_SIZE, PASTE_PANEL_REPEAT_PRESS_GUARD_MS, PASTE_PANEL_ROW_HEIGHT,
+    PASTE_PANEL_SCROLLBAR_LINGER_MS, PASTE_PANEL_SMALL_BUTTON_SIZE, PASTE_PANEL_WIDTH,
+    PASTE_PANEL_WINDOW_TITLE, ResolvedHtmlEditorColors, SCROLLBAR_ACTIVE_THUMB_ALPHA,
+    SCROLLBAR_AUTO_HIDE_DELAY_MS, SCROLLBAR_IDLE_THUMB_ALPHA, SEARCH_WINDOW_BOTTOM_BAR_HEIGHT,
+    SEARCH_WINDOW_CARD_CORNER_RADIUS, SEARCH_WINDOW_DEFAULT_CARD_SIZE,
+    SEARCH_WINDOW_DEFAULT_CARD_TIME_FONT_SIZE, SEARCH_WINDOW_DEFAULT_CARD_TITLE_FONT_SIZE,
+    SEARCH_WINDOW_DEFAULT_CARD_TITLE_HEIGHT, SEARCH_WINDOW_DEFAULT_CARD_TITLE_SPACING,
+    SEARCH_WINDOW_DEFAULT_SIDE_ICON_CORNER_RADIUS,
     SEARCH_WINDOW_DEFAULT_SIDE_ICON_HORIZONTAL_PADDING, SEARCH_WINDOW_DEFAULT_SIDE_ICON_SIZE,
     SEARCH_WINDOW_MAX_SIDE_ICON_WIDTH_RATIO, SEARCH_WINDOW_PADDING,
     SEARCH_WINDOW_SELECTION_BORDER_WIDTH, SEARCH_WINDOW_SIDE_TITLE_HEIGHT_RATIO,
-    SEARCH_WINDOW_TOP_BAR_HEIGHT, SearchWindowLayoutMetrics, StackedWindowEntry,
-    TAG_ADD_CHIP_MIN_WIDTH, TAG_CHIP_HEIGHT, TYPE_FILTER_CHOICES, TagChipPaletteColors,
-    TopBarColumnWidths, bubble_placement_y_down, bubble_placement_y_up, bubble_position_x,
-    bubble_tail_center_fraction, bubble_tail_clamped_center_x, clamp_search_window_height,
-    collapse_whitespace, compute_search_window_metrics, crosspaste_download_url,
-    crosspaste_faq_url, crosspaste_tutorial_url, crosspaste_web_url, default_paste_kind_title,
-    default_tag_color_for_next_sort_order, format_paste_panel_row_title, is_dark_srgb_luma,
-    is_fullscreen_window_on_top, is_rect_center_on_any_display, main_window_centered_rect,
-    main_window_clamped_logical_size, main_window_reclamped_rect, paste_kind_i18n_key,
-    paste_panel_button_size, paste_panel_default_button_rect, paste_panel_rect_beside,
-    paste_panel_resized_button_rect, resolve_html_editor_colors, resolve_tag_chip_palette,
-    search_window_top_bar_column_widths,
+    SEARCH_WINDOW_TOP_BAR_HEIGHT, SEGMENTED_CONTROL_HOVER_FILL_OPACITY,
+    SEGMENTED_CONTROL_INDICATOR_CORNER_RADIUS, SEGMENTED_CONTROL_ITEM_HORIZONTAL_PADDING,
+    SEGMENTED_CONTROL_ITEM_VERTICAL_PADDING, SEGMENTED_CONTROL_LABEL_FONT_SIZE,
+    SEGMENTED_CONTROL_REDUCED_MOTION_DURATION_MS, SEGMENTED_CONTROL_SLIDE_DURATION_MS,
+    SEGMENTED_CONTROL_TRACK_CORNER_RADIUS, SEGMENTED_CONTROL_TRACK_PADDING, ScrollbarMetrics,
+    SearchWindowLayoutMetrics, SegmentedIndicatorGeometry, StackedWindowEntry,
+    TAG_ADD_CHIP_MIN_WIDTH, TAG_CHIP_HEIGHT, THEME_SLIDER_CELL_WIDTH, THEME_SLIDER_MODE_COUNT,
+    THEME_SLIDER_SLIDE_DURATION_MS, THEME_SLIDER_THUMB_CORNER_RADIUS, THEME_SLIDER_THUMB_HEIGHT,
+    THEME_SLIDER_TRACK_CORNER_RADIUS, THEME_SLIDER_TRACK_HEIGHT, THEME_SLIDER_TRACK_PADDING,
+    THEME_SLIDER_TRACK_WIDTH, TYPE_FILTER_CHOICES, TagChipPaletteColors, TopBarColumnWidths,
+    VERTICAL_SCROLLBAR_CORNER_RADIUS, VERTICAL_SCROLLBAR_DEFAULT_WHEEL_STEP_DIP,
+    VERTICAL_SCROLLBAR_HIT_AREA_WIDTH, VERTICAL_SCROLLBAR_MIN_THUMB_HEIGHT,
+    VERTICAL_SCROLLBAR_THICKNESS, VERTICAL_SCROLLBAR_TRAILING_INSET,
+    VERTICAL_SCROLLBAR_VIEWPORT_WHEEL_FRACTION, bubble_placement_y_down, bubble_placement_y_up,
+    bubble_position_x, bubble_tail_center_fraction, bubble_tail_clamped_center_x,
+    clamp_search_window_height, clamp_segmented_index, collapse_whitespace,
+    compute_scrollbar_metrics, compute_search_window_metrics, compute_segmented_indicator_geometry,
+    crosspaste_download_url, crosspaste_faq_url, crosspaste_tutorial_url, crosspaste_web_url,
+    default_paste_kind_title, default_tag_color_for_next_sort_order, format_paste_panel_row_title,
+    is_dark_srgb_luma, is_fullscreen_window_on_top, is_rect_center_on_any_display,
+    main_window_centered_rect, main_window_clamped_logical_size, main_window_reclamped_rect,
+    paste_kind_i18n_key, paste_panel_button_size, paste_panel_default_button_rect,
+    paste_panel_rect_beside, paste_panel_resized_button_rect, resolve_html_editor_colors,
+    resolve_tag_chip_palette, scrollbar_content_offset_for_thumb, scrollbar_should_show_thumb,
+    search_window_top_bar_column_widths, theme_mode_slider_index, theme_mode_slider_thumb_offset_x,
+    vertical_scrollbar_wheel_step_dip,
 };
 pub use model::{
     ConnectedDeviceViewModel, DEFAULT_HISTORY_LIMIT, DEFAULT_SEARCH_WINDOW_HEIGHT, HistoryCursor,
@@ -208,7 +246,8 @@ pub use notifications::{
 };
 pub use plugins::{
     PluginActionViewModel, PluginItemViewModel, PluginListSnapshot, PluginRunResult,
-    PluginsListener, PluginsService, PluginsSubscriptionHandle, normalize_open_url,
+    PluginsListener, PluginsService, PluginsSubscriptionHandle, format_plugin_metadata_line,
+    normalize_open_url, plugin_consent_still_valid, plugin_matches_approval,
 };
 pub use relative_time::{
     RelativeTime, RelativeTimeUnit, format_relative_time, format_relative_times_now,
@@ -226,6 +265,11 @@ pub use settings::{
     PastePanelButtonSize, SearchWindowStartupPrefs, SettingsListener, SettingsPatch,
     SettingsService, SettingsSnapshot, SettingsSubscriptionHandle, ThemeMode,
     load_search_window_startup_prefs, load_search_window_startup_prefs_from_dir,
+};
+pub use share::{
+    SHARE_COPY_BEFORE_OPEN_DELAY_MS, SHARE_PLATFORM_COLUMNS, SharePayload, SharePlatform,
+    SharePlatformSpec, all_share_platform_specs, build_share_payload, build_share_url,
+    encode_rfc3986_query_value, share_platform_spec,
 };
 pub use shortcuts::{
     ShortcutAction, ShortcutBindingViewModel, ShortcutKeyViewModel, ShortcutPasteKind,

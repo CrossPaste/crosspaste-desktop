@@ -681,15 +681,20 @@ private struct DragTargetOverlayView: View {
 public enum MainWindowDropExtractor {
     public static func singleImportArchiveURL(from payload: DroppedPastePayload) -> URL? {
         guard payload.filePaths.count == 1 else { return nil }
-        let url = URL(fileURLWithPath: payload.filePaths[0])
+        let path = payload.filePaths[0]
         var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
-              !isDirectory.boolValue,
-              url.pathExtension.caseInsensitiveCompare("data") == .orderedSame
-        else {
+        let isRegularFile = FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+            && !isDirectory.boolValue
+        guard case let .selectImportArchive(archivePath) = CrossPasteFFI.decideMainWindowDrop(
+            hasNonFileContent: false,
+            filePaths: payload.filePaths,
+            singleFileIsRegular: isRegularFile,
+            onImportPage: true,
+            allowImportOutsideImportPage: false
+        ) else {
             return nil
         }
-        return url
+        return URL(fileURLWithPath: archivePath)
     }
 
     public static func isEmpty(_ payload: DroppedPastePayload) -> Bool {
