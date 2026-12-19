@@ -5,6 +5,7 @@ use axum::routing::get;
 
 use super::handshake::POST_PAIRING_COMMIT_GRACE_MILLIS;
 use super::*;
+use crate::net::HostAndPort;
 use crate::net::paste_client::HEADER_APP_INSTANCE_ID;
 use crate::net::response::{fail_response, success_json};
 use crate::net::sync_api::VersionRelation;
@@ -1800,4 +1801,100 @@ async fn grace_period_dial_skips_stale_address_when_db_endpoint_changed() {
 
     peer_ws_old.sessions().stop().await;
     local_ws.sessions().stop().await;
+}
+
+#[tokio::test]
+async fn verify_connection_skips_interface_enumeration_for_healthy_tls_and_plain_v3_sessions() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::net::network_interface::{DiscoverySelection, NetworkInterfaceService};
+    use crate::net::sync_api::MAX_TRANSPORT_VERSION;
+
+    let local = Device::new("local");
+    let peer = Device::new("peer");
+    local.pair(&peer);
+
+    // Match local and peer ports so `is_self_endpoint` would enumerate local interfaces if called.
+    let shared_port: u16 = 13129;
+    local.port.send(shared_port).unwrap();
+
+    let enumerate_calls = Arc::new(AtomicUsize::new(0));
+    let counting_interfaces = Arc::new(NetworkInterfaceService::with_enumerate(
+        DiscoverySelection {
+            enable_discovery: true,
+            use_network_interfaces: "[]".into(),
+        },
+        Box::new({
+            let enumerate_calls = enumerate_calls.clone();
+            move || {
+                enumerate_calls.fetch_add(1, Ordering::Relaxed);
+                vec![NetworkInterfaceInfo {
+                    name: "en0".into(),
+                    network_prefix_length: 8,
+                    host_address: LOOPBACK.into(),
+                    is_likely_virtual: false,
+                    kind: Default::default(),
+                }]
+            }
+        }),
+    ));
+
+    let resolver = test_support::sync_resolver(
+        local.id(),
+        local.dao.clone(),
+        local.secure_store.clone(),
+        counting_interfaces,
+        local.sync_info_factory.clone(),
+    );
+    let info = local.know(
+        &peer,
+        shared_port,
+        vec![host(LOOPBACK, 1)],
+        sync_state::CONNECTED,
+        Some(LOOPBACK),
+    );
+
+    // 1. Healthy TLS WebSocket with no pending advertisement skips interface enumeration.
+    let tls_session = resolver
+        .ws_sessions()
+        .register_test_session(peer.id(), true);
+    let resolved = resolver
+        .resolve(&info, &Callback::new().manual())
+        .await
+        .unwrap();
+    assert_eq!(resolved, sync_state::CONNECTED);
+    assert_eq!(enumerate_calls.load(Ordering::Relaxed), 0);
+    assert!(resolver.ws_sessions().is_connected(peer.id()));
+    drop(tls_session);
+
+    // 2. Plaintext v3 WebSocket (not ratcheted, not v4-capable) also skips interface enumeration.
+    let plain_v3_session = resolver
+        .ws_sessions()
+        .register_test_session(peer.id(), false);
+    let resolved = resolver
+        .resolve(&info, &Callback::new().manual())
+        .await
+        .unwrap();
+    assert_eq!(resolved, sync_state::CONNECTED);
+    assert_eq!(enumerate_calls.load(Ordering::Relaxed), 0);
+    assert!(resolver.ws_sessions().is_connected(peer.id()));
+    drop(plain_v3_session);
+
+    // 3. Once the peer ratchets to v4, a plaintext WebSocket triggers the self-endpoint check
+    //    and closes the plaintext session.
+    local
+        .secure_store
+        .save_peer_tls_pin(peer.id(), &[0xAB; 32], MAX_TRANSPORT_VERSION)
+        .unwrap();
+    let ratcheted_plain_session = resolver
+        .ws_sessions()
+        .register_test_session(peer.id(), false);
+    let resolved = resolver
+        .resolve(&info, &Callback::new().manual())
+        .await
+        .unwrap();
+    assert_eq!(resolved, sync_state::CONNECTED);
+    assert_eq!(enumerate_calls.load(Ordering::Relaxed), 1);
+    assert!(!resolver.ws_sessions().is_connected(peer.id()));
+    drop(ratcheted_plain_session);
 }

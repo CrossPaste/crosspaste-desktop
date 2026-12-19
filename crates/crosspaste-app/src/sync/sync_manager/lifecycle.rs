@@ -1,19 +1,19 @@
 //! SyncManager runtime lifecycle: event/discovery/WebSocket background loops, runtime-info
 //! synchronization, discovery refresh queueing, network/wake recovery, and graceful shutdown.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crosspaste_core::dto::sync::{HostInfo, SyncInfo};
+use crosspaste_core::dto::sync::SyncInfo;
 use crosspaste_storage::sync::SyncRuntimeInfo;
 use tokio::task::JoinSet;
 
-use crate::net::sync_api::MAX_TRANSPORT_VERSION;
-use crate::sync::sync_event::{DiscoveryHint, SyncEvent};
+use crate::sync::sync_event::SyncEvent;
 
+use super::policy::{PerPeerEventQueue, plan_discovery_refresh};
 use super::{SyncManager, lock};
 
 const MAX_DISCOVERY_PROBES: usize = 4;
@@ -36,14 +36,13 @@ impl SyncManager {
             // Dropping the set aborts any events still running on shutdown.
             let mut running: JoinSet<String> = JoinSet::new();
             let mut active_by_task: HashMap<tokio::task::Id, String> = HashMap::new();
-            let mut active_peers: HashSet<String> = HashSet::new();
-            let mut queued: HashMap<String, VecDeque<SyncEvent>> = HashMap::new();
+            let mut scheduler: PerPeerEventQueue<SyncEvent> = PerPeerEventQueue::default();
             loop {
                 tokio::select! {
                     event = events.recv() => {
                         let Some(event) = event else { break };
                         let peer_id = event.app_instance_id().to_owned();
-                        if active_peers.insert(peer_id.clone()) {
+                        if let Some((peer_id, event)) = scheduler.enqueue(peer_id, event) {
                             let resolver = resolver.clone();
                             let task_peer = peer_id.clone();
                             let handle = running.spawn(async move {
@@ -51,8 +50,6 @@ impl SyncManager {
                                 task_peer
                             });
                             active_by_task.insert(handle.id(), peer_id);
-                        } else {
-                            queued.entry(peer_id).or_default().push_back(event);
                         }
                     }
                     Some(done) = running.join_next() => {
@@ -68,10 +65,7 @@ impl SyncManager {
                                 peer_id
                             }
                         };
-                        if let Some(next_event) = queued.get_mut(&peer_id).and_then(VecDeque::pop_front) {
-                            if queued.get(&peer_id).is_some_and(VecDeque::is_empty) {
-                                queued.remove(&peer_id);
-                            }
+                        if let Some((peer_id, next_event)) = scheduler.complete_peer(&peer_id) {
                             let resolver = resolver.clone();
                             let task_peer = peer_id.clone();
                             let handle = running.spawn(async move {
@@ -79,9 +73,6 @@ impl SyncManager {
                                 task_peer
                             });
                             active_by_task.insert(handle.id(), peer_id);
-                        } else {
-                            queued.remove(&peer_id);
-                            active_peers.remove(&peer_id);
                         }
                     }
                 }
@@ -158,20 +149,18 @@ impl SyncManager {
     /// Queue a discovery hint. Telnet supplies the request IP and Bonjour supplies resolved
     /// addresses, so the untrusted payload cannot nominate unrelated hosts for probing.
     pub fn refresh_from_discovery(&self, info: SyncInfo, source_addresses: &[IpAddr]) {
-        let Ok(port) = u16::try_from(info.endpoint_info.port) else {
-            return;
-        };
-        if port == 0
-            || info.app_info.app_instance_id.is_empty()
-            || self.is_self_sync_info(&info)
-            || !self.started.load(Ordering::SeqCst)
-        {
+        if !self.started.load(Ordering::SeqCst) {
             return;
         }
-        if info
-            .app_info
-            .max_transport_version
-            .is_some_and(|v| v >= MAX_TRANSPORT_VERSION)
+        let Some(plan) = plan_discovery_refresh(
+            self.local_app_instance_id(),
+            &self.local_device_id(),
+            &info,
+            source_addresses,
+        ) else {
+            return;
+        };
+        if plan.v4_capable
             && let Some(handler) = self.get_sync_handler(&info.app_info.app_instance_id)
         {
             let newly_noted = self
@@ -185,26 +174,8 @@ impl SyncManager {
                 handler.fast_reconnect();
             }
         }
-        let mut seen = HashSet::new();
-        let addresses = info
-            .endpoint_info
-            .host_info_list
-            .iter()
-            .filter_map(|host| host.host_address.parse::<IpAddr>().ok())
-            .filter(|address| {
-                source_addresses.contains(address)
-                    && !address.is_unspecified()
-                    && !address.is_multicast()
-                    && seen.insert(*address)
-            })
-            .take(HostInfo::MAX_RECENT)
-            .collect::<Vec<_>>();
-        if !addresses.is_empty() {
-            let _ = self.discovery_sender.try_send(DiscoveryHint {
-                peer: info.app_info.app_instance_id,
-                port,
-                addresses,
-            });
+        if let Some(hint) = plan.hint {
+            let _ = self.discovery_sender.try_send(hint);
         }
     }
 

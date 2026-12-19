@@ -1,15 +1,19 @@
 //! WebSocket upgrade initiation, non-preferred initiator grace-period reverse-channel fallback,
 //! and exited-session guarding.
+//!
+//! Pure upgrade gating, exited-session pruning, and fallback firing preconditions live in
+//! [`super::state_machine`].
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
+use crosspaste_storage::sync::SyncRuntimeInfo;
 
 use crate::net::HostAndPort;
 
+use super::state_machine::{WsUpgradeDecision, decide_ws_upgrade, should_fire_ws_fallback};
 use super::{SyncResolver, port};
 
 /// Grace period a non-preferred WebSocket initiator waits for an inbound connection before
@@ -75,15 +79,7 @@ impl SyncResolver {
 
     pub(super) fn is_exited_ws_session(&self, peer: &str) -> bool {
         let current = self.ws_sessions().current_session_id(peer);
-        let mut exited = crate::concurrency::lock(&self.exited_ws_sessions);
-        match (current, exited.get(peer).copied()) {
-            (Some(current_id), Some(exited_id)) if current_id == exited_id => true,
-            (_, Some(_)) => {
-                exited.remove(peer);
-                false
-            }
-            _ => false,
-        }
+        crate::concurrency::lock(&self.exited_ws_sessions).is_exited_and_prune(peer, current)
     }
 
     pub(super) fn cancel_ws_fallback(&self, peer: &str) {
@@ -92,27 +88,30 @@ impl SyncResolver {
 
     pub(super) fn attempt_websocket_upgrade(&self, info: &SyncRuntimeInfo, host: &str) {
         let peer = &info.app_instance_id;
-        if self.ws_sessions().is_connected(peer) {
-            self.cancel_ws_fallback(peer);
-            return;
+        let decision = decide_ws_upgrade(
+            self.ws_sessions().is_connected(peer),
+            self.ws_connector
+                .should_initiate_connection(peer, &info.platform),
+            self.is_self_id(peer),
+        );
+        match decision {
+            WsUpgradeDecision::AlreadyConnectedCancelFallback => {
+                self.cancel_ws_fallback(peer);
+            }
+            WsUpgradeDecision::ConnectImmediately => {
+                let address = HostAndPort::new(host, port(info));
+                self.cancel_ws_fallback(peer);
+                tracing::info!("Attempting WebSocket upgrade to {peer} at {address}");
+                self.ws_connector.connect_now(peer, address);
+            }
+            WsUpgradeDecision::IgnoreSelf => {}
+            WsUpgradeDecision::ScheduleReverseFallback => {
+                // Not the preferred initiator: normally the peer dials us. If no inbound session
+                // arrives within the grace period (asymmetric firewall / NAT), open the reverse
+                // channel ourselves so the peer can push to us over our outbound connection.
+                self.schedule_ws_fallback(peer, HostAndPort::new(host, port(info)));
+            }
         }
-        let address = HostAndPort::new(host, port(info));
-        if self
-            .ws_connector
-            .should_initiate_connection(peer, &info.platform)
-        {
-            self.cancel_ws_fallback(peer);
-            tracing::info!("Attempting WebSocket upgrade to {peer} at {address}");
-            self.ws_connector.connect_now(peer, address);
-            return;
-        }
-        if self.is_self_id(peer) {
-            return;
-        }
-        // Not the preferred initiator: normally the peer dials us. If no inbound session
-        // arrives within the grace period (asymmetric firewall / NAT), open the reverse
-        // channel ourselves so the peer can push to us over our outbound connection.
-        self.schedule_ws_fallback(peer, address);
     }
 
     fn schedule_ws_fallback(&self, peer: &str, address: HostAndPort) {
@@ -161,30 +160,29 @@ impl SyncResolver {
                 .ok()
                 .and_then(|res| res.ok())
                 .flatten();
-                let Some(latest_info) = latest_info else {
-                    return;
-                };
-                if latest_info.connect_state != sync_state::CONNECTED {
-                    return;
-                }
-                let latest_address = latest_info
-                    .connect_host_address
-                    .as_deref()
-                    .zip(u16::try_from(latest_info.port).ok().filter(|&p| p > 0))
-                    .map(|(host, port)| HostAndPort::new(host, port));
-                if latest_address.as_ref() != Some(&dial_address) {
-                    tracing::debug!(
-                        peer = %peer_owned,
-                        scheduled = %dial_address,
-                        current = ?latest_address,
-                        "WebSocket: skipping stale grace-period dial because peer endpoint changed"
-                    );
-                    return;
-                }
-                if !is_still_latest()
-                    || !ws_connector.sessions().is_accepting_sessions()
-                    || ws_connector.sessions().is_connected(&peer_owned)
-                {
+                let latest_state = latest_info.as_ref().map(|info| info.connect_state);
+                let latest_address = latest_info.as_ref().and_then(|info| {
+                    info.connect_host_address
+                        .as_deref()
+                        .zip(u16::try_from(info.port).ok().filter(|&p| p > 0))
+                        .map(|(host, port)| HostAndPort::new(host, port))
+                });
+                if !should_fire_ws_fallback(
+                    is_still_latest(),
+                    ws_connector.sessions().is_accepting_sessions(),
+                    ws_connector.sessions().is_connected(&peer_owned),
+                    latest_state,
+                    latest_address.as_ref(),
+                    &dial_address,
+                ) {
+                    if latest_address.as_ref() != Some(&dial_address) {
+                        tracing::debug!(
+                            peer = %peer_owned,
+                            scheduled = %dial_address,
+                            current = ?latest_address,
+                            "WebSocket: skipping stale grace-period dial because peer endpoint changed"
+                        );
+                    }
                     return;
                 }
                 tracing::info!(

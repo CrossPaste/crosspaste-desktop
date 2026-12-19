@@ -1,16 +1,22 @@
-//! Cross-subnet clipboard relay target selection, hostname-to-IPv4 resolution, and fan-out.
+//! Cross-subnet clipboard relay target resolution and fan-out execution.
+//!
+//! Pure relay eligibility, subnet comparison, seen-set building, and 3-tier host resolution rules
+//! live in [`super::policy`].
 
 use std::time::Duration;
 
 use crosspaste_core::dto::sync::HostInfo;
-use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
+use crosspaste_storage::sync::SyncRuntimeInfo;
 
 use crate::net::client_api::ClientApiResult;
-use crate::net::sync_api::VersionRelation;
 use crate::sync::paste_sync_queue::Relay;
 use crate::sync::sync_manager::SyncManager;
 
 use super::delivery::storage_error;
+use super::policy::{
+    RelayHostResolutionPlan, build_relay_seen_set, complete_relay_host_resolution,
+    is_eligible_relay_candidate, plan_relay_host_resolution, should_relay_to_peer,
+};
 use super::{MAX_RELAY_IDS, PasteSyncService};
 
 /// Bound on DNS/mDNS lookups during relay subnet filtering so a stalled hostname never hangs
@@ -61,54 +67,59 @@ impl PasteSyncService {
         if !source_is_extension && source_host_info.is_none() {
             return Ok(());
         }
+        let paste_is_file = paste.is_file_type();
         let candidates: Vec<&SyncRuntimeInfo> = peers
             .iter()
             .filter(|peer| {
-                peer.app_instance_id != self.local_id
-                    && peer.app_instance_id != source.app_instance_id
-                    && !relay.seen.contains(&peer.app_instance_id)
-                    && peer.allow_send
-                    && peer.connect_state == sync_state::CONNECTED
-                    && !(paste.is_file_type() && peer.platform.is_extension())
-                    && manager
-                        .get_sync_handler(&peer.app_instance_id)
-                        .is_some_and(|handler| {
-                            handler.current_version_relation() == VersionRelation::EqualTo
-                        })
+                let relation = manager
+                    .get_sync_handler(&peer.app_instance_id)
+                    .map(|handler| handler.current_version_relation());
+                is_eligible_relay_candidate(
+                    &self.local_id,
+                    &source.app_instance_id,
+                    peer,
+                    &relay.seen,
+                    paste_is_file,
+                    relation,
+                )
             })
             .collect();
         let resolved_targets = futures_util::future::join_all(candidates.into_iter().map(|peer| {
             let source_host_info = source_host_info.as_ref();
             let target_observed_ip = observed_outbound_ip_for(manager, peer);
             async move {
-                let allowed = if source_is_extension || peer.platform.is_extension() {
-                    true
+                let target_host_info = if source_is_extension || peer.platform.is_extension() {
+                    None
                 } else {
-                    let target_host_info = resolve_relay_host_info(
+                    resolve_relay_host_info(
                         peer,
                         target_observed_ip.as_deref(),
                         RELAY_HOSTNAME_RESOLVE_TIMEOUT,
                         |h| async move { crate::net::resolve_hostname_to_ipv4s(&h).await },
                     )
-                    .await;
-                    match (source_host_info, target_host_info) {
-                        (Some(src), Some(dst)) => !src.filter(&dst.host_address),
-                        _ => false,
-                    }
+                    .await
                 };
-                allowed.then(|| peer.clone())
+                should_relay_to_peer(
+                    source_is_extension,
+                    peer.platform.is_extension(),
+                    source_host_info,
+                    target_host_info.as_ref(),
+                )
+                .then(|| peer.clone())
             }
         }))
         .await;
         let targets: Vec<_> = resolved_targets.into_iter().flatten().collect();
-        let mut seen = relay.seen;
-        seen.extend([self.local_id.clone(), relay.source]);
-        seen.extend(targets.iter().map(|peer| peer.app_instance_id.clone()));
         // Truncating would forget earlier hops and allow the paste to loop.
-        if seen.len() > MAX_RELAY_IDS {
+        let Some(seen) = build_relay_seen_set(
+            relay.seen,
+            &self.local_id,
+            &relay.source,
+            targets.iter().map(|peer| peer.app_instance_id.clone()),
+            MAX_RELAY_IDS,
+        ) else {
             return Ok(());
-        }
-        let seen: Vec<_> = seen.into_iter().collect();
+        };
         let send = targets.into_iter().map(|peer| {
             let paste = &paste;
             let seen = &seen;
@@ -137,32 +148,12 @@ fn observed_outbound_ip_for(manager: &SyncManager, peer: &SyncRuntimeInfo) -> Op
     manager.observed_outbound_ip(&peer.app_instance_id, host, port)
 }
 
-fn match_advertised_host_or_slash32(info: &SyncRuntimeInfo, ip: String) -> HostInfo {
-    if let Some(matched) = info
-        .host_info_list
-        .iter()
-        .find(|entry| entry.host_address == ip)
-    {
-        matched.clone()
-    } else {
-        HostInfo {
-            network_prefix_length: 32,
-            host_address: ip,
-            last_seen: 0,
-        }
-    }
-}
-
 /// Resolves the numeric [`HostInfo`] used for same-subnet clipboard relay filtering
 /// (Kotlin `SyncPasteTaskExecutor.resolveRelayHostInfo`, `#5386`).
 ///
-/// When a peer is connected via a manually-entered hostname:
-/// 1. Prefers the observed routable IPv4 socket address from the active connection, if available.
-/// 2. Otherwise resolves the hostname under `timeout` and uses the IPv4 only when DNS yields a
-///    single unambiguous routable IPv4 (multiple distinct IPv4 answers are treated as ambiguous
-///    so relay is never suppressed on a guessed subnet).
-/// 3. Falls back to the single freshest advertised numeric IP only when DNS fails or times out
-///    (avoiding a guess on multi-homed ambiguity).
+/// Pure decision stages live in [`super::policy::plan_relay_host_resolution`] and
+/// [`super::policy::complete_relay_host_resolution`]; this async shell executes the bounded
+/// hostname lookup only when needed.
 pub(super) async fn resolve_relay_host_info<F, Fut>(
     info: &SyncRuntimeInfo,
     observed_remote_ip: Option<&str>,
@@ -173,66 +164,19 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Vec<String>>,
 {
-    let active_host = info
-        .connect_host_address
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty());
-    let active = active_host.and_then(|host| {
-        info.connect_network_prefix_length.map(|prefix| HostInfo {
-            network_prefix_length: prefix,
-            host_address: host.to_owned(),
-            last_seen: 0,
-        })
-    });
-    if let Some(ref host_info) = active
-        && !host_info.is_hostname()
-    {
-        return active;
-    }
-    if let Some(host) = active_host {
-        let candidate = HostInfo {
-            network_prefix_length: info.connect_network_prefix_length.unwrap_or(32),
-            host_address: host.to_owned(),
-            last_seen: 0,
-        };
-        if !candidate.is_hostname() {
-            return Some(candidate);
+    match plan_relay_host_resolution(info, observed_remote_ip) {
+        RelayHostResolutionPlan::Resolved(host_info) => Some(host_info),
+        RelayHostResolutionPlan::LookupHostname {
+            hostname,
+            fallback_active,
+        } => {
+            let resolved = tokio::time::timeout(timeout, resolve_hostname(hostname))
+                .await
+                .ok();
+            complete_relay_host_resolution(info, fallback_active, resolved.as_deref())
         }
-        if let Some(observed_ip) = crate::net::normalize_routable_ipv4(observed_remote_ip) {
-            return Some(match_advertised_host_or_slash32(info, observed_ip));
-        }
-        if let Ok(resolved_ips) =
-            tokio::time::timeout(timeout, resolve_hostname(host.to_owned())).await
-        {
-            match resolved_ips.as_slice() {
-                [single_ip] => {
-                    return Some(match_advertised_host_or_slash32(info, single_ip.clone()));
-                }
-                [_, _, ..] => {
-                    // Multiple distinct IPv4 records without an observed socket IP: subnet
-                    // membership is ambiguous, so preserve the hostname entry and do not
-                    // suppress relay.
-                    return active;
-                }
-                [] => {}
-            }
+        RelayHostResolutionPlan::FallbackAdvertised { fallback_active } => {
+            complete_relay_host_resolution(info, fallback_active, None)
         }
     }
-    let numeric_hosts: Vec<&HostInfo> = info
-        .host_info_list
-        .iter()
-        .filter(|entry| !entry.host_address.trim().is_empty() && !entry.is_hostname())
-        .collect();
-    let freshest_last_seen = numeric_hosts.iter().map(|entry| entry.last_seen).max();
-    if let Some(max_seen) = freshest_last_seen {
-        let freshest: Vec<&HostInfo> = numeric_hosts
-            .into_iter()
-            .filter(|entry| entry.last_seen == max_seen)
-            .collect();
-        if freshest.len() == 1 {
-            return Some(freshest[0].clone());
-        }
-    }
-    active
 }

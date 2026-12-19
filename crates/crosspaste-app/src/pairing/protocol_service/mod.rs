@@ -17,6 +17,7 @@
 mod acceptor;
 mod initiator;
 mod runtime;
+mod state_machine;
 mod validation;
 
 #[cfg(test)]
@@ -193,6 +194,24 @@ impl PairingProtocolV3Service {
     /// Clears post-commit protection for `app_instance_id` once the peer proves key possession.
     pub fn mark_peer_authenticated(&self, app_instance_id: &str) {
         self.receipt_cache.mark_peer_authenticated(app_instance_id);
+    }
+
+    fn local_pairing_identity(&self) -> state_machine::LocalPairingIdentity<'_> {
+        state_machine::LocalPairingIdentity {
+            app_instance_id: &self.app_info.app_instance_id,
+            key_pair: self.secure_store.secure_key_pair(),
+        }
+    }
+
+    fn spki_ownership(&self, spki: &crosspaste_crypto::SpkiSha256) -> state_machine::SpkiOwnership {
+        match self.secure_store.find_peer_by_spki_sha256(spki) {
+            Ok(Some(owner)) => state_machine::SpkiOwnership::OwnedBy(owner),
+            Ok(None) => state_machine::SpkiOwnership::Unowned,
+            Err(e) => {
+                tracing::error!("Failed to check SPKI ownership during pairing v3: {e}");
+                state_machine::SpkiOwnership::LookupFailed
+            }
+        }
     }
 }
 

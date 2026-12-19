@@ -360,6 +360,42 @@ impl WsSessionManager {
             .get(peer)
             .map(|session| session.handshake_session_id.clone())
     }
+
+    #[cfg(test)]
+    pub(crate) fn register_test_session(
+        self: &Arc<Self>,
+        peer: &str,
+        is_tls: bool,
+    ) -> TestWsSession {
+        let (outgoing, outgoing_rx) = mpsc::channel(1);
+        let (connection, stopped) = self
+            .reserve(peer.to_owned(), false)
+            .expect("test session manager should accept reservations");
+        assert!(
+            connection.register(
+                SessionCapabilities::default(),
+                outgoing,
+                Arc::new(SessionActivity::default()),
+                is_tls,
+                SessionDirection::Inbound,
+                format!("test-session-{peer}"),
+                true,
+            ),
+            "test session registration should succeed"
+        );
+        TestWsSession {
+            _connection: connection,
+            _outgoing_rx: outgoing_rx,
+            _stopped: stopped,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestWsSession {
+    _connection: Connection,
+    _outgoing_rx: mpsc::Receiver<OutgoingPaste>,
+    _stopped: oneshot::Receiver<()>,
 }
 
 /// Deterministic tie-breaker for simultaneous opposite-direction handshakes (e.g. when a

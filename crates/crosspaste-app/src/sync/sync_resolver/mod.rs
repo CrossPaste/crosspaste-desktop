@@ -2,20 +2,22 @@
 //! interface): the connection state machine. Each event re-reads the device and moves it
 //! along discover (telnet) → authenticate (heartbeat) → connected, one device at a time.
 //!
-//! Only the heartbeat path so far. Not ported yet: the token cache and the v1/v2 trust
-//! handshakes (deferred with the v2 fallback), so a device without a trusted key goes
-//! straight to UNVERIFIED; and active mDNS scans. The device settings, exit, and removal
-//! events go to the [`SyncDeviceManager`].
+//! Pure candidate scoring, connection state transitions, Protocol v4 TLS bootstrap rules, and
+//! WebSocket upgrade policies live in `candidate` and `state_machine` (Sans-I/O); this module
+//! and its async siblings (`discovery`, `handshake`, `heartbeat`, `websocket`) orchestrate I/O,
+//! locks, persistence, and timers around them.
 
+mod candidate;
 mod discovery;
 mod handshake;
 mod heartbeat;
+mod state_machine;
 mod websocket;
 
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,11 +25,9 @@ use std::time::Duration;
 use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, SyncRuntimeInfo, sync_state};
 
 use crate::device::{is_same_app_instance_id, is_self_runtime_info};
-use crate::net::HostAndPort;
 use crate::net::client_api::sync::SyncClientApi;
 use crate::net::mdns::MdnsDiscovery;
 use crate::net::network_interface::{NetworkInterfaceInfo, NetworkInterfaceService};
-use crate::net::sync_api::MAX_TRANSPORT_VERSION;
 use crate::net::sync_info_factory::SyncInfoFactory;
 use crate::net::telnet_helper::{TelnetHelper, TelnetResult};
 use crate::net::ws::{WsClientConnector, WsSessionManager};
@@ -37,8 +37,9 @@ use crate::striped_mutex::StripedMutex;
 use crate::sync::sync_device_manager::SyncDeviceManager;
 use crate::sync::sync_event::SyncEvent;
 
+use self::candidate::{DiscoveryAttemptTracker, HeartbeatAdvertiseState};
 use self::handshake::POST_PAIRING_COMMIT_GRACE_MILLIS;
-use self::heartbeat::{HeartbeatAdvertiseKey, ObservedOutboundIp};
+use self::state_machine::{ExitedWsSessionTracker, MarkExitDecision};
 pub(crate) use self::websocket::WS_FALLBACK_GRACE;
 use self::websocket::{PendingWsFallbackMap, cancel_all_ws_fallbacks_in, cancel_ws_fallback_in};
 
@@ -55,27 +56,16 @@ pub struct SyncResolver {
     ws_connector: WsClientConnector,
     device_mutex: StripedMutex,
     discovery_in_flight: Mutex<HashSet<String>>,
-    /// The advertisement snapshot last delivered to each peer on a heartbeat, so a steady
-    /// connection tells each peer its return address once (each advertisement reruns the peer's
-    /// `trustSyncInfo`, a database write). For cross-subnet/VPN peers where `advertised_hosts`
-    /// is empty, `local_addresses` tracks all local interface IPs so VPN/route changes or
-    /// `ForceResolve` re-advertise once; any failed heartbeat forgets the entry so a reconnect
-    /// re-advertises too.
-    last_heartbeat_advertised: Mutex<HashMap<String, HeartbeatAdvertiseKey>>,
-    /// Peers whose heartbeat `SyncInfo` advertisement was deferred because the local inbound
-    /// server had not bound a listening port yet (`port == 0`), flushed once `port > 0` even on
-    /// healthy WebSocket paths (Kotlin `#5353`).
-    pending_heartbeat_advertise: Mutex<HashSet<String>>,
-    /// Most recent observed routable IPv4 socket address for each peer's outbound heartbeat,
-    /// scoped to the dialed `(host, port)` so inbound heartbeats over another interface or a
-    /// changed outbound endpoint can never contaminate clipboard relay subnet filtering.
-    observed_remote_ips: Mutex<HashMap<String, ObservedOutboundIp>>,
-    discovery_attempts: Mutex<HashMap<(String, HostAndPort), tokio::time::Instant>>,
+    /// Sans-I/O cache of last delivered heartbeat advertisements, deferred port-0 flushes, and
+    /// observed outbound routable IPv4 socket addresses.
+    heartbeat_advertise: Mutex<HeartbeatAdvertiseState>,
+    /// Lazy monotonic clock origin + Sans-I/O discovery probe throttle.
+    discovery_attempts: Mutex<(Option<tokio::time::Instant>, DiscoveryAttemptTracker)>,
     /// Tracks the local WS session ID that already announced `NOTIFY_EXIT` (`MarkExit`), so an
     /// immediate `CONNECTED -> DISCONNECTED` resolve cannot resurrect a departing peer over its
     /// own dying WebSocket before the socket finishes closing. Cleared once a new WS session
     /// opens, outbound connection succeeds, or the device is removed.
-    exited_ws_sessions: Arc<Mutex<HashMap<String, u64>>>,
+    exited_ws_sessions: Arc<Mutex<ExitedWsSessionTracker>>,
     /// Peers observed advertising Protocol v4 (`max_transport_version >= 4` or responding over
     /// TLS), used to trigger seamless 2-Step TLS certificate bootstrap for already-paired peers.
     v4_capable_peers: Mutex<HashSet<String>>,
@@ -161,26 +151,14 @@ impl SyncResolver {
         if local_port == 0 || port != local_port {
             return false;
         }
-        if let Ok(ip) = host.parse::<std::net::IpAddr>()
-            && ip.is_loopback()
-        {
-            return true;
-        }
-        self.network_interface_service
-            .get_all_network_interface_info()
-            .iter()
-            .any(|iface| iface.host_address == host)
+        let interfaces = self
+            .network_interface_service
+            .get_all_network_interface_info();
+        candidate::is_self_endpoint(host, port, local_port, &interfaces)
     }
 
     fn telnet_identity_accepted(&self, result: &TelnetResult, expected_peer_id: &str) -> bool {
-        if result
-            .peer_app_instance_id
-            .as_deref()
-            .is_some_and(|peer| self.is_self_id(peer))
-        {
-            return false;
-        }
-        result.identity_accepted(Some(expected_peer_id))
+        candidate::telnet_identity_accepted(self.local_app_instance_id(), result, expected_peer_id)
     }
 
     /// Whether this device holds a trusted pairing key for `app_instance_id`.
@@ -213,7 +191,7 @@ impl SyncResolver {
         ws_connector: WsClientConnector,
     ) -> Self {
         let pending_ws_fallbacks: PendingWsFallbackMap = Arc::default();
-        let exited_ws_sessions: Arc<Mutex<HashMap<String, u64>>> = Arc::default();
+        let exited_ws_sessions: Arc<Mutex<ExitedWsSessionTracker>> = Arc::default();
         let pause_pending = Arc::downgrade(&pending_ws_fallbacks);
         ws_connector.sessions().add_on_paused_listener(move || {
             let Some(pending) = pause_pending.upgrade() else {
@@ -249,9 +227,7 @@ impl SyncResolver {
             ws_connector,
             device_mutex: StripedMutex::default(),
             discovery_in_flight: Mutex::default(),
-            last_heartbeat_advertised: Mutex::default(),
-            pending_heartbeat_advertise: Mutex::default(),
-            observed_remote_ips: Mutex::default(),
+            heartbeat_advertise: Mutex::default(),
             discovery_attempts: Mutex::default(),
             exited_ws_sessions,
             v4_capable_peers: Mutex::default(),
@@ -280,11 +256,7 @@ impl SyncResolver {
     }
 
     fn note_telnet_v4_capability(&self, peer: &str, result: &TelnetResult) {
-        if result.used_tls
-            || result
-                .max_transport_version
-                .is_some_and(|v| v >= MAX_TRANSPORT_VERSION)
-        {
+        if candidate::telnet_indicates_v4_capable(result) {
             self.note_peer_v4_capable(peer);
         }
     }
@@ -292,15 +264,15 @@ impl SyncResolver {
     /// Returns `true` when `app_instance_id` is an already-paired peer observed to support
     /// Protocol v4 whose local transport ratchet is still below v4.
     pub fn needs_v4_bootstrap(&self, app_instance_id: &str) -> bool {
-        self.is_peer_v4_capable(app_instance_id)
-            && self
-                .secure_store
+        state_machine::needs_v4_bootstrap(
+            self.is_peer_v4_capable(app_instance_id),
+            self.secure_store
                 .peer_min_transport_version(app_instance_id)
-                .is_ok_and(|v| v < MAX_TRANSPORT_VERSION)
-            && self
-                .secure_store
+                .ok(),
+            self.secure_store
                 .exist_crypt_public_key(app_instance_id)
-                .unwrap_or(false)
+                .unwrap_or(false),
+        )
     }
 
     /// Handles `event` under the device's lock, so events for that device run serially. The
@@ -394,28 +366,30 @@ impl SyncResolver {
             }
             SyncEvent::MarkExit { ws_session_id, .. } => {
                 let current_session = self.ws_sessions().current_session_id(&info.app_instance_id);
-                if let Some(exited_id) = *ws_session_id
-                    && current_session.is_some_and(|current_id| current_id != exited_id)
-                {
-                    tracing::debug!(
-                        peer = %info.app_instance_id,
-                        exited_session_id = exited_id,
-                        current_session_id = ?current_session,
-                        "Ignoring stale MarkExit from replaced WebSocket session"
-                    );
-                    return Ok(());
+                match state_machine::decide_mark_exit(current_session, *ws_session_id) {
+                    MarkExitDecision::IgnoreStale => {
+                        tracing::debug!(
+                            peer = %info.app_instance_id,
+                            exited_session_id = ws_session_id.unwrap_or_default(),
+                            current_session_id = ?current_session,
+                            "Ignoring stale MarkExit from replaced WebSocket session"
+                        );
+                        return Ok(());
+                    }
+                    MarkExitDecision::Proceed {
+                        record_exited_session,
+                    } => {
+                        // No heartbeat will come to clear this entry, so a graceful exit leaves
+                        // nothing behind and a reconnect advertises again.
+                        self.cancel_ws_fallback(&info.app_instance_id);
+                        if let Some(exited_id) = record_exited_session {
+                            crate::concurrency::lock(&self.exited_ws_sessions)
+                                .record(info.app_instance_id.clone(), exited_id);
+                        }
+                        self.forget_advertised(&info.app_instance_id);
+                        self.sync_device_manager.mark_exit(&info)?;
+                    }
                 }
-                // No heartbeat will come to clear this entry, so a graceful exit leaves
-                // nothing behind and a reconnect advertises again.
-                self.cancel_ws_fallback(&info.app_instance_id);
-                if let Some(exited_id) = *ws_session_id
-                    && current_session == Some(exited_id)
-                {
-                    crate::concurrency::lock(&self.exited_ws_sessions)
-                        .insert(info.app_instance_id.clone(), exited_id);
-                }
-                self.forget_advertised(&info.app_instance_id);
-                self.sync_device_manager.mark_exit(&info)?;
             }
             SyncEvent::RemoveDevice { .. } => {
                 self.cancel_ws_fallback(&info.app_instance_id);

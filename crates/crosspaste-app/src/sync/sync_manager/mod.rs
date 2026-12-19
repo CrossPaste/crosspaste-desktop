@@ -8,6 +8,7 @@
 
 mod devices;
 mod lifecycle;
+mod policy;
 
 #[cfg(test)]
 mod tests;

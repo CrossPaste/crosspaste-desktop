@@ -7,11 +7,12 @@ use axum::response::Response;
 use crosspaste_core::dto::secure::{PairingResponse, TrustRequest, TrustResponse};
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::net::sync_info_header;
-use crosspaste_crypto::key_pair::decode_public_key;
-use crosspaste_crypto::signature::{sign_pairing_response, verify_pairing_request};
-use crosspaste_crypto::tls_bootstrap::verify_qr_tls_binding;
-use crosspaste_crypto::tls_identity::SPKI_SHA256_LEN;
+use crosspaste_crypto::signature::sign_pairing_response;
 
+use super::policy::{
+    QrSpkiOwnership, QrTrustRejection, check_show_pairing_code_window,
+    validate_show_pairing_code_preconditions, verify_qr_spki_ownership, verify_qr_trust_request,
+};
 use super::{MAX_DISCOVERY_HEADER_BYTES, Routing, request_host};
 use crate::device::is_same_app_instance_id;
 use crate::net::paste_client::HEADER_APP_INSTANCE_ID;
@@ -28,31 +29,41 @@ use crate::pairing::rate_limiter::PairingAttemptSource;
 /// there is no UI yet, so the headless service shows a session's PIN once its intent arrives
 /// (see `pin_display`).
 pub(super) async fn show_pairing_code(State(routing): Routing, headers: HeaderMap) -> Response {
-    if headers
+    let caller = headers
         .get(HEADER_APP_INSTANCE_ID)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|caller| is_same_app_instance_id(&routing.app_info.app_instance_id, caller))
-    {
-        tracing::warn!("Rejecting self showPairingCode request");
-        return fail_response(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID);
-    }
+        .and_then(|value| value.to_str().ok());
     let host = request_host(&headers).unwrap_or_default();
-    if !routing.allow_remote_show_pairing_code() {
-        tracing::info!("show pairing code rejected (disabled) from {host}");
-        return fail_response(StandardErrorCode::REMOTE_SHOW_PAIRING_CODE_DISABLED);
+    if let Err(code) = validate_show_pairing_code_preconditions(
+        &routing.app_info.app_instance_id,
+        caller,
+        routing.allow_remote_show_pairing_code(),
+    ) {
+        tracing::info!("show pairing code rejected ({code:?}) from {host}");
+        return fail_response(code);
     }
-    if !routing
+    let window_opened = routing
         .acceptance_window
-        .open(WindowOpenSource::Remote, DEFAULT_WINDOW_DURATION_MILLIS)
-    {
+        .open(WindowOpenSource::Remote, DEFAULT_WINDOW_DURATION_MILLIS);
+    if let Err(code) = check_show_pairing_code_window(window_opened) {
         tracing::info!("show pairing code rejected (window locked) from {host}");
-        return fail_response(StandardErrorCode::REMOTE_SHOW_PAIRING_CODE_LOCKED);
+        return fail_response(code);
     }
     if let Some(tx) = &routing.show_pairing_code_tx {
         tx.send_modify(|seq| *seq = seq.wrapping_add(1));
     }
     tracing::info!("show pairing code requested from {host}");
     success_response()
+}
+
+fn qr_rejection_response(rejection: QrTrustRejection) -> Response {
+    match rejection {
+        QrTrustRejection::Standard(code) => fail_response(code),
+        QrTrustRejection::Unauthorized(message) => fail_response_with(
+            StatusCode::UNAUTHORIZED,
+            StandardErrorCode::UNTRUSTED_IDENTITY,
+            message,
+        ),
+    }
 }
 
 /// Kotlin `post("/sync/trust")`: QR bearer-token trust endpoint scanned by CrossPaste mobile.
@@ -109,105 +120,39 @@ pub(super) async fn trust(
         return fail_response(StandardErrorCode::PAIRING_VERSION_UNSUPPORTED);
     }
 
-    let Ok(receive_sign_public_key) =
-        decode_public_key(&trust_request.pairing_request.sign_public_key)
-    else {
-        tracing::warn!("trustRequest invalid sign public key for {app_instance_id}");
-        return fail_response(StandardErrorCode::TRUST_FAIL);
-    };
-    if !verify_pairing_request(
-        &receive_sign_public_key,
-        &trust_request.pairing_request,
-        &trust_request.signature,
-    ) {
-        tracing::warn!("trustRequest verify fail for {app_instance_id}");
-        return fail_response(StandardErrorCode::SIGN_INVALID);
-    }
-
     let same_token = routing
         .qr_token_service
         .as_ref()
         .is_some_and(|qr| qr.same_token(trust_request.pairing_request.token));
-    if !same_token {
-        return fail_response(StandardErrorCode::TOKEN_INVALID);
-    }
-
-    if decode_public_key(&trust_request.pairing_request.crypt_public_key).is_err() {
-        tracing::warn!("trustRequest invalid crypt public key for {app_instance_id}");
-        return fail_response(StandardErrorCode::TRUST_FAIL);
-    }
-
-    let bound_client_spki = match (
-        trust_request.client_tls_spki_sha256.as_deref(),
-        trust_request.client_tls_spki_signature.as_deref(),
+    let observed_client_spki = extensions
+        .get::<TransportContext>()
+        .and_then(|ctx| ctx.peer_spki_sha256().copied());
+    let bound_client_spki = match verify_qr_trust_request(
+        &trust_request,
+        same_token,
+        observed_client_spki,
     ) {
-        (None, None) => None,
-        (Some(_), None) | (None, Some(_)) => {
-            tracing::warn!(
-                "trustRequest has incomplete TLS SPKI binding fields for {app_instance_id}"
-            );
-            return fail_response(StandardErrorCode::TRUST_FAIL);
-        }
-        (Some(claimed_spki), Some(spki_signature)) => {
-            let observed_client_spki = extensions
-                .get::<TransportContext>()
-                .and_then(|ctx| ctx.peer_spki_sha256().copied());
-            let Some(observed_spki) = observed_client_spki else {
-                tracing::warn!(
-                    "trustRequest carries clientTlsSpkiSha256 without a TLS client certificate for {app_instance_id}"
-                );
-                return fail_response_with(
-                    StatusCode::UNAUTHORIZED,
-                    StandardErrorCode::UNTRUSTED_IDENTITY,
-                    "Client TLS certificate required for QR TLS binding",
-                );
-            };
-            if claimed_spki.len() != SPKI_SHA256_LEN || claimed_spki != observed_spki.as_slice() {
-                tracing::warn!(
-                    "trustRequest clientTlsSpkiSha256 does not match TLS connection certificate for {app_instance_id}"
-                );
-                return fail_response_with(
-                    StatusCode::UNAUTHORIZED,
-                    StandardErrorCode::UNTRUSTED_IDENTITY,
-                    "Client TLS SPKI mismatch",
-                );
-            }
-            if !verify_qr_tls_binding(
-                &receive_sign_public_key,
-                trust_request.pairing_request.token,
-                trust_request.pairing_request.timestamp,
-                &observed_spki,
-                spki_signature,
-            ) {
-                tracing::warn!("trustRequest clientTlsSpkiSignature invalid for {app_instance_id}");
-                return fail_response(StandardErrorCode::SIGN_INVALID);
-            }
-            match routing
+        Ok(Some(observed_spki)) => {
+            let ownership = match routing
                 .secure_store
                 .find_peer_by_spki_sha256(&observed_spki)
             {
-                Ok(Some(owner)) if owner != app_instance_id => {
-                    tracing::warn!(
-                        peer = %app_instance_id,
-                        owner = %owner,
-                        "trustRequest client TLS certificate already bound to another peer"
-                    );
-                    return fail_response_with(
-                        StatusCode::UNAUTHORIZED,
-                        StandardErrorCode::UNTRUSTED_IDENTITY,
-                        "Client TLS certificate already bound to another peer",
-                    );
-                }
-                Ok(_) => {}
+                Ok(Some(owner)) => QrSpkiOwnership::OwnedBy(owner),
+                Ok(None) => QrSpkiOwnership::Unowned,
                 Err(e) => {
                     tracing::error!(
                         "trustRequest failed checking reverse SPKI index for {app_instance_id}: {e}"
                     );
-                    return fail_response(StandardErrorCode::TRUST_FAIL);
+                    QrSpkiOwnership::LookupFailed
                 }
+            };
+            if let Err(rejection) = verify_qr_spki_ownership(&app_instance_id, ownership) {
+                return qr_rejection_response(rejection);
             }
             Some(observed_spki)
         }
+        Ok(None) => None,
+        Err(rejection) => return qr_rejection_response(rejection),
     };
 
     let pre_registered = headers

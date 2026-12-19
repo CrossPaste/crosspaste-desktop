@@ -1,4 +1,7 @@
 //! Peer endpoint discovery, mDNS target refresh, and fast/full-list reachability probing.
+//!
+//! Candidate scoring, eligibility gating, and attempt throttling are delegated to the Sans-I/O
+//! [`super::candidate`] module; this file executes the asynchronous probes and database updates.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -12,6 +15,7 @@ use crate::net::sync_api::VersionRelation;
 use crate::net::telnet_helper::{FAST_TIMEOUT, SLOW_TIMEOUT};
 use crate::sync::sync_event::DiscoveryHint;
 
+use super::candidate::{rank_candidate_hosts, should_probe_discovery_hint, verified_host_prefix};
 use super::{Result, SyncResolver, port};
 
 const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(10);
@@ -54,14 +58,8 @@ impl SyncResolver {
         let Some(info) = self.sync_runtime_info_dao.get_sync_runtime_info(peer)? else {
             return Ok(());
         };
-        if self.is_self_runtime(&info)
-            || info.platform.is_extension()
-            || !matches!(
-                info.connect_state,
-                sync_state::DISCONNECTED | sync_state::CONNECTED
-            )
-            || !self.secure_store.exist_crypt_public_key(peer)?
-        {
+        let has_crypt_key = self.secure_store.exist_crypt_public_key(peer)?;
+        if !should_probe_discovery_hint(self.is_self_runtime(&info), &info, has_crypt_key, hint) {
             return Ok(());
         }
         // Use a fresh snapshot of the pairing. If it changes while the network probe
@@ -69,16 +67,6 @@ impl SyncResolver {
         let Ok(key) = self.secure_store.get_message_processor(peer) else {
             return Ok(());
         };
-        if info.connect_state == sync_state::CONNECTED
-            && info.port == i32::from(hint.port)
-            && info
-                .connect_host_address
-                .as_deref()
-                .and_then(|host| host.parse().ok())
-                .is_some_and(|host| hint.addresses.contains(&host))
-        {
-            return Ok(());
-        }
         // Only one signed session at a time: several addresses can reach the same server,
         // where a second authenticated connection would replace the first.
         let deadline = tokio::time::Instant::now() + DISCOVERY_PROBE_TIMEOUT;
@@ -156,14 +144,11 @@ impl SyncResolver {
             }
             // The proof confirms the endpoint, while the discovery payload may still have
             // been forged. Use the local subnet when recording the connection's prefix.
+            let matched = self
+                .network_interface_service
+                .subnet_matched_host_info(&address.host);
             let verified_host = HostInfo {
-                network_prefix_length: self
-                    .network_interface_service
-                    .subnet_matched_host_info(&address.host)
-                    .into_iter()
-                    .map(|host| host.network_prefix_length)
-                    .max()
-                    .unwrap_or(if ip.is_ipv4() { 32 } else { 128 }),
+                network_prefix_length: verified_host_prefix(&matched, *ip),
                 host_address: address.host,
                 last_seen: 0,
             };
@@ -192,15 +177,16 @@ impl SyncResolver {
     }
 
     pub(super) fn take_discovery_attempt(&self, peer: &str, address: &HostAndPort) -> bool {
-        let now = tokio::time::Instant::now();
-        let mut attempts = crate::concurrency::lock(&self.discovery_attempts);
-        attempts.retain(|_, until| *until > now);
-        let key = (peer.to_owned(), address.clone());
-        if attempts.contains_key(&key) || attempts.len() >= MAX_DISCOVERY_ATTEMPTS {
-            return false;
-        }
-        attempts.insert(key, now + DISCOVERY_RETRY_INTERVAL);
-        true
+        let mut guard = crate::concurrency::lock(&self.discovery_attempts);
+        let origin = *guard.0.get_or_insert_with(tokio::time::Instant::now);
+        let now = tokio::time::Instant::now().saturating_duration_since(origin);
+        guard.1.try_take(
+            peer,
+            address,
+            now,
+            DISCOVERY_RETRY_INTERVAL,
+            MAX_DISCOVERY_ATTEMPTS,
+        )
     }
 
     /// The most recently advertised address first, alone and quickly (the connect address
@@ -211,16 +197,21 @@ impl SyncResolver {
         info: &SyncRuntimeInfo,
     ) -> Option<(HostInfo, VersionRelation)> {
         let app_instance_id = &info.app_instance_id;
-        let mut ordered = info.host_info_list.clone();
-        ordered.sort_by_key(|host_info| {
-            std::cmp::Reverse((
-                host_info.is_hostname(),
-                host_info.last_seen,
-                Some(&host_info.host_address) == info.connect_host_address.as_ref(),
-            ))
-        });
         let port = port(info);
-        ordered.retain(|host_info| !self.is_self_endpoint(&host_info.host_address, port));
+        let local_port = self.sync_info_factory.current_port();
+        let local_interfaces = if local_port > 0 && port == local_port {
+            self.network_interface_service
+                .get_all_network_interface_info()
+        } else {
+            Vec::new()
+        };
+        let ordered = rank_candidate_hosts(
+            &info.host_info_list,
+            info.connect_host_address.as_deref(),
+            port,
+            local_port,
+            &local_interfaces,
+        );
 
         if let Some(freshest) = ordered.first() {
             tracing::debug!(

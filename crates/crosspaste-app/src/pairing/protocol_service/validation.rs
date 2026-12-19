@@ -1,20 +1,21 @@
+//! Pure wire-shape, signature, and error-mapping validators for Pairing v3 messages.
+
 use crosspaste_core::dto::pairing_v3::{
     PairingCommitV3, PairingIntentV3, PairingOfferV3, PairingProofV3, PairingV3ErrorCode,
 };
 use crosspaste_crypto::key_pair::decode_public_key;
 use crosspaste_crypto::pairing::transcript_codec::encode_offer_signature_payload;
 use crosspaste_crypto::pairing::{
-    NONCE_SIZE, PAKE_SHARE_SIZE, PAKE_SHARE_UNCOMPRESSED_PREFIX, PROTOCOL_VERSION,
-    PairingTranscript, PakeRole, REQUEST_ID_SIZE, SESSION_ID_SIZE,
+    NONCE_SIZE, PAKE_SHARE_SIZE, PAKE_SHARE_UNCOMPRESSED_PREFIX, PROTOCOL_VERSION, REQUEST_ID_SIZE,
+    SESSION_ID_SIZE,
 };
 use crosspaste_crypto::signature::verify_data;
 use crosspaste_crypto::tls_identity::SPKI_SHA256_LEN;
 
-use super::{MAX_DISPLAY_NAME_LENGTH, PairingProtocolV3Service};
+use super::MAX_DISPLAY_NAME_LENGTH;
 use crate::device::is_same_app_instance_id;
 use crate::net::client_api::ClientApiError;
 use crate::pairing::error_mapping::pairing_v3_error_code_of;
-use crate::pairing::session::PairingSession;
 use crate::pairing::session_state::PairingSessionState::{self, *};
 
 use PairingV3ErrorCode::*;
@@ -28,95 +29,40 @@ const MAX_APP_INSTANCE_ID_LENGTH: usize = 64;
 const MAX_CIPHERSUITES: usize = 8;
 const MAX_CIPHERSUITE_LENGTH: usize = 64;
 
-impl PairingProtocolV3Service {
-    pub(super) fn build_transcript(
-        &self,
-        session: &PairingSession,
-        initiator_pake_share: &[u8],
-        acceptor_pake_share: &[u8],
-    ) -> PairingTranscript {
-        let key_pair = self.secure_store.secure_key_pair();
-        let own = (
-            self.app_info.app_instance_id.clone(),
-            session.local_nonce.clone(),
-            key_pair.sign_public_key_bytes(),
-            key_pair.crypt_public_key_bytes(),
-        );
-        let peer = (
-            session.peer_app_instance_id.clone(),
-            session.peer_nonce.clone(),
-            session.peer_sign_public_key.clone(),
-            session.peer_crypt_public_key.clone(),
-        );
-        let (initiator, acceptor) = match session.role {
-            PakeRole::Acceptor => (peer, own),
-            PakeRole::Initiator => (own, peer),
-        };
-        PairingTranscript {
-            protocol_version: PROTOCOL_VERSION,
-            selected_ciphersuite: session.selected_ciphersuite.clone(),
-            session_id: session.session_id_bytes.clone(),
-            token_generation: session.token_generation,
-            initiator_app_instance_id: initiator.0,
-            acceptor_app_instance_id: acceptor.0,
-            initiator_nonce: initiator.1,
-            acceptor_nonce: acceptor.1,
-            initiator_sign_public_key: initiator.2,
-            initiator_crypt_public_key: initiator.3,
-            acceptor_sign_public_key: acceptor.2,
-            acceptor_crypt_public_key: acceptor.3,
-            initiator_pake_share: initiator_pake_share.to_vec(),
-            acceptor_pake_share: acceptor_pake_share.to_vec(),
-            intent_hash: session
-                .intent_hash
-                .clone()
-                .expect("session without intent hash"),
-            offer_hash: session
-                .offer_hash
-                .clone()
-                .expect("session without offer hash"),
-            negotiated_capabilities: session.negotiated_capabilities.clone(),
-        }
+pub(super) fn validate_intent_shape(
+    local_app_instance_id: &str,
+    intent: &PairingIntentV3,
+    caller_app_instance_id: &str,
+) -> Result<(), PairingV3ErrorCode> {
+    let initiator_id_len = utf16_len(&intent.initiator_app_instance_id);
+    let identity_invalid = intent.target_app_instance_id != local_app_instance_id
+        || intent.initiator_app_instance_id != caller_app_instance_id
+        || initiator_id_len == 0
+        || initiator_id_len > MAX_APP_INSTANCE_ID_LENGTH
+        || is_same_app_instance_id(local_app_instance_id, &intent.initiator_app_instance_id)
+        || intent.request_id.len() != REQUEST_ID_SIZE
+        || intent.initiator_nonce.len() != NONCE_SIZE
+        || utf16_len(&intent.initiator_display_name) > MAX_DISPLAY_NAME_LENGTH
+        || !(1..=MAX_KEY_SIZE).contains(&intent.initiator_sign_public_key.len())
+        || !(1..=MAX_KEY_SIZE).contains(&intent.initiator_crypt_public_key.len())
+        || !(1..=MAX_SIGNATURE_SIZE).contains(&intent.signature.len())
+        || intent
+            .initiator_tls_spki_sha256
+            .as_ref()
+            .is_some_and(|spki| spki.len() != SPKI_SHA256_LEN);
+    if identity_invalid {
+        return Err(PairingIdentityInvalid);
     }
-
-    pub(super) fn validate_intent_shape(
-        &self,
-        intent: &PairingIntentV3,
-        caller_app_instance_id: &str,
-    ) -> Result<(), PairingV3ErrorCode> {
-        let initiator_id_len = utf16_len(&intent.initiator_app_instance_id);
-        let identity_invalid = intent.target_app_instance_id != self.app_info.app_instance_id
-            || intent.initiator_app_instance_id != caller_app_instance_id
-            || initiator_id_len == 0
-            || initiator_id_len > MAX_APP_INSTANCE_ID_LENGTH
-            || is_same_app_instance_id(
-                &self.app_info.app_instance_id,
-                &intent.initiator_app_instance_id,
-            )
-            || intent.request_id.len() != REQUEST_ID_SIZE
-            || intent.initiator_nonce.len() != NONCE_SIZE
-            || utf16_len(&intent.initiator_display_name) > MAX_DISPLAY_NAME_LENGTH
-            || !(1..=MAX_KEY_SIZE).contains(&intent.initiator_sign_public_key.len())
-            || !(1..=MAX_KEY_SIZE).contains(&intent.initiator_crypt_public_key.len())
-            || !(1..=MAX_SIGNATURE_SIZE).contains(&intent.signature.len())
-            || intent
-                .initiator_tls_spki_sha256
-                .as_ref()
-                .is_some_and(|spki| spki.len() != SPKI_SHA256_LEN);
-        if identity_invalid {
-            return Err(PairingIdentityInvalid);
-        }
-        if intent.supported_ciphersuites.is_empty()
-            || intent.supported_ciphersuites.len() > MAX_CIPHERSUITES
-            || intent
-                .supported_ciphersuites
-                .iter()
-                .any(|suite| utf16_len(suite) > MAX_CIPHERSUITE_LENGTH)
-        {
-            return Err(PairingCiphersuiteUnsupported);
-        }
-        Ok(())
+    if intent.supported_ciphersuites.is_empty()
+        || intent.supported_ciphersuites.len() > MAX_CIPHERSUITES
+        || intent
+            .supported_ciphersuites
+            .iter()
+            .any(|suite| utf16_len(suite) > MAX_CIPHERSUITE_LENGTH)
+    {
+        return Err(PairingCiphersuiteUnsupported);
     }
+    Ok(())
 }
 
 pub(super) fn validate_proof_shape(proof: &PairingProofV3) -> Result<(), PairingV3ErrorCode> {

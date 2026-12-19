@@ -2,35 +2,35 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crosspaste_core::dto::pairing_v3::{
-    PairingCancelV3, PairingCommitAckV3, PairingCommitV3, PairingIntentV3, PairingOfferV3,
-    PairingProofV3, PairingV3ErrorCode,
+    PairingCancelV3, PairingCommitAckV3, PairingCommitV3, PairingIntentV3, PairingV3ErrorCode,
 };
 use crosspaste_core::text::take_utf16;
 use crosspaste_crypto::SpkiSha256;
-use crosspaste_crypto::key_pair::decode_public_key;
-use crosspaste_crypto::pairing::key_schedule::{
-    acceptor_confirmation, commit_mac, constant_time_equals, derive_session_keys,
-    identity_signature_payload, initiator_confirmation, receipt_mac,
-};
 use crosspaste_crypto::pairing::transcript_codec::{
-    encode_intent_signature_payload, encode_pin_context, intent_hash, offer_hash, transcript_hash,
+    encode_intent_signature_payload, encode_pin_context, intent_hash, offer_hash,
 };
 use crosspaste_crypto::pairing::{
-    NONCE_SIZE, PIN_LENGTH, PROTOCOL_VERSION, PakeContext, PakeError, PakeRole, REQUEST_ID_SIZE,
-    Spake2Session, key_fingerprint,
+    NONCE_SIZE, PROTOCOL_VERSION, PakeContext, PakeError, PakeRole, REQUEST_ID_SIZE, Spake2Session,
+    key_fingerprint,
 };
 use crosspaste_crypto::random_bytes;
-use crosspaste_crypto::signature::{sign_data, verify_data};
-use crosspaste_crypto::tls_bootstrap::pairing_v3_tls_capability;
+use crosspaste_crypto::signature::sign_data;
 use zeroize::Zeroizing;
 
 use super::runtime::InitiatorRuntime;
-use super::validation::{refusal_code, state_refusal_code, validate_offer};
-use super::{
-    MAX_DISPLAY_NAME_LENGTH, NEGOTIATED_CAPABILITIES, PairingProtocolV3Service, PairingV3PinResult,
-    PairingV3RefreshResult, PairingV3StartResult, hex, short_id,
+use super::state_machine::{
+    CommitRetryDecision, RefreshErrorDecision, build_initiator_proof,
+    build_refreshed_initiator_session, classify_refresh_error, decide_commit_retry,
+    map_begin_proof_for_initiator, map_initiator_commit_transition_error, negotiated_capabilities,
+    prepare_initiator_commit, validate_initiator_offer_tls_binding, validate_pin_format,
+    validate_refreshed_offer, validate_start_pairing, verify_initiator_commit_ack,
+    verify_initiator_proof_response, verify_spki_ownership,
 };
-use crate::device::is_same_app_instance_id;
+use super::validation::{refusal_code, validate_offer};
+use super::{
+    MAX_DISPLAY_NAME_LENGTH, PairingProtocolV3Service, PairingV3PinResult, PairingV3RefreshResult,
+    PairingV3StartResult, hex, short_id,
+};
 use crate::net::HostAndPort;
 use crate::net::client_api::{ClientApiError, ClientApiResult};
 use crate::net::sync_api::MAX_TRANSPORT_VERSION;
@@ -38,8 +38,7 @@ use crate::pairing::lock;
 use crate::pairing::session::PairingSession;
 use crate::pairing::session_state::PairingSessionState::*;
 use crate::pairing::session_store::{
-    PairingBeginProofResult, PairingCompleteProofResult, PairingSessionCreateResult,
-    PairingSessionTransitionResult,
+    PairingCompleteProofResult, PairingSessionCreateResult, PairingSessionTransitionResult,
 };
 
 use PairingV3ErrorCode::*;
@@ -56,13 +55,12 @@ impl PairingProtocolV3Service {
         target_display_name: &str,
         to: &HostAndPort,
     ) -> PairingV3StartResult {
-        if !(self.is_pairing_v3_enabled)() {
-            return PairingV3StartResult::Refused(PairingVersionUnsupported);
-        }
-        if target_app_instance_id.is_empty()
-            || is_same_app_instance_id(&self.app_info.app_instance_id, target_app_instance_id)
-        {
-            return PairingV3StartResult::Refused(PairingIdentityInvalid);
+        if let Err(code) = validate_start_pairing(
+            (self.is_pairing_v3_enabled)(),
+            &self.app_info.app_instance_id,
+            target_app_instance_id,
+        ) {
+            return PairingV3StartResult::Refused(code);
         }
         let intent = self.create_intent(target_app_instance_id);
         let intent_hash = intent_hash(&intent);
@@ -79,21 +77,27 @@ impl PairingProtocolV3Service {
         if let Err(code) = validate_offer(&intent, &intent_hash, &offer) {
             return PairingV3StartResult::Refused(code);
         }
-        let peer_tls_spki_sha256 = match self.resolve_initiator_tls_binding(
-            target_app_instance_id,
-            &offer,
+        let peer_tls_spki_sha256 = match validate_initiator_offer_tls_binding(
             intent_response.observed_server_spki,
+            offer.acceptor_tls_spki_sha256.as_deref(),
         ) {
-            Ok(spki) => spki,
+            Ok(Some(observed)) => {
+                if let Err(code) =
+                    verify_spki_ownership(target_app_instance_id, self.spki_ownership(&observed))
+                {
+                    return PairingV3StartResult::Refused(code);
+                }
+                Some(observed)
+            }
+            Ok(None) => None,
             Err(code) => return PairingV3StartResult::Refused(code),
         };
-        let negotiated_capabilities = match peer_tls_spki_sha256 {
-            Some(server_spki) => vec![pairing_v3_tls_capability(
-                self.secure_store.tls_identity().spki_sha256(),
-                &server_spki,
-            )],
-            None => NEGOTIATED_CAPABILITIES.to_vec(),
-        };
+        let local_tls_spki = self.secure_store.tls_identity().spki_sha256();
+        let negotiated = negotiated_capabilities(
+            peer_tls_spki_sha256
+                .as_ref()
+                .map(|server| (local_tls_spki, server)),
+        );
         let session_id = hex(&offer.session_id);
         let now = (self.now_epoch_millis)();
         let session = PairingSession {
@@ -109,7 +113,7 @@ impl PairingProtocolV3Service {
             local_nonce: intent.initiator_nonce.clone(),
             peer_nonce: offer.acceptor_nonce.clone(),
             selected_ciphersuite: offer.selected_ciphersuite.clone(),
-            negotiated_capabilities,
+            negotiated_capabilities: negotiated,
             peer_tls_spki_sha256,
             intent_hash: Some(intent_hash.to_vec()),
             offer_hash: Some(offer_hash(&offer).to_vec()),
@@ -143,64 +147,6 @@ impl PairingProtocolV3Service {
             pin_expires_at: session.pin_expires_at,
             peer_key_fingerprint_display: key_fingerprint::display(&session.peer_key_fingerprint)
                 .to_owned(),
-        }
-    }
-
-    fn resolve_initiator_tls_binding(
-        &self,
-        target_app_instance_id: &str,
-        offer: &PairingOfferV3,
-        observed_server_spki: Option<SpkiSha256>,
-    ) -> Result<Option<SpkiSha256>, PairingV3ErrorCode> {
-        match (
-            observed_server_spki,
-            offer.acceptor_tls_spki_sha256.as_deref(),
-        ) {
-            (Some(observed), Some(claimed)) => {
-                if claimed != observed.as_slice() {
-                    tracing::warn!(
-                        peer = %target_app_instance_id,
-                        "Rejected pairing v3 offer: acceptorTlsSpkiSha256 does not match TLS server certificate"
-                    );
-                    return Err(PairingIdentityInvalid);
-                }
-                match self.secure_store.find_peer_by_spki_sha256(&observed) {
-                    Ok(Some(owner)) if owner != target_app_instance_id => {
-                        tracing::warn!(
-                            peer = %target_app_instance_id,
-                            owner = %owner,
-                            "Rejected pairing v3 offer whose server TLS cert is pinned to another peer"
-                        );
-                        return Err(PairingIdentityInvalid);
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::error!(
-                            "Failed to check SPKI ownership during pairing v3 offer: {e}"
-                        );
-                        return Err(PairingInvalidState);
-                    }
-                }
-                Ok(Some(observed))
-            }
-            (Some(_), None) => {
-                // Initiator always offers `initiatorTlsSpkiSha256` over TLS; missing acceptor SPKI
-                // on a TLS offer indicates tampering or stripping.
-                tracing::warn!(
-                    peer = %target_app_instance_id,
-                    "Rejected pairing v3 TLS offer missing acceptorTlsSpkiSha256"
-                );
-                Err(PairingTranscriptMismatch)
-            }
-            (None, Some(_)) => {
-                // Cannot bind a TLS SPKI received over plaintext without an observed TLS channel.
-                tracing::warn!(
-                    peer = %target_app_instance_id,
-                    "Rejected pairing v3 plaintext offer carrying acceptorTlsSpkiSha256"
-                );
-                Err(PairingIdentityInvalid)
-            }
-            (None, None) => Ok(None),
         }
     }
 
@@ -244,8 +190,8 @@ impl PairingProtocolV3Service {
         else {
             return PairingV3PinResult::Refused(PairingSessionNotFound);
         };
-        if pin.len() != PIN_LENGTH || !pin.bytes().all(|b| b.is_ascii_digit()) {
-            return PairingV3PinResult::Refused(PairingProofInvalid);
+        if let Err(code) = validate_pin_format(pin) {
+            return PairingV3PinResult::Refused(code);
         }
         let Some(peer_share) = session.peer_pake_share.clone() else {
             return PairingV3PinResult::Refused(PairingInvalidState);
@@ -267,53 +213,37 @@ impl PairingProtocolV3Service {
         if !matches!(attached, PairingSessionTransitionResult::Success(_)) {
             return PairingV3PinResult::Refused(PairingInvalidState);
         }
-        let negotiating = match self
-            .session_store
-            .begin_proof(
-                session_id,
-                session.token_generation,
-                self.timings.generation_grace_millis,
-            )
-            .await
-        {
-            PairingBeginProofResult::Proceed(session) => session,
-            PairingBeginProofResult::WrongGeneration
-            | PairingBeginProofResult::PinExpired
-            | PairingBeginProofResult::GenerationNotReady
-            | PairingBeginProofResult::AttemptsExhausted => {
-                return PairingV3PinResult::Refused(PairingPinExpired);
-            }
-            PairingBeginProofResult::InvalidState(_) => {
-                return PairingV3PinResult::Refused(PairingInvalidState);
-            }
-            PairingBeginProofResult::NotFound => {
-                return PairingV3PinResult::Refused(PairingSessionNotFound);
-            }
+        let negotiating = match map_begin_proof_for_initiator(
+            self.session_store
+                .begin_proof(
+                    session_id,
+                    session.token_generation,
+                    self.timings.generation_grace_millis,
+                )
+                .await,
+        ) {
+            Ok(session) => session,
+            Err(code) => return PairingV3PinResult::Refused(code),
         };
         let Ok(shared_secret) = pake_session.derive_shared_secret(&peer_share) else {
             self.session_store.record_proof_failure(session_id).await;
             return PairingV3PinResult::Refused(PairingProofInvalid);
         };
-        let hash = transcript_hash(&self.build_transcript(&negotiating, &local_share, &peer_share));
-        let keys = derive_session_keys(&hash, shared_secret.as_slice());
+        let local = self.local_pairing_identity();
+        let built = build_initiator_proof(
+            &local,
+            &negotiating,
+            local_share,
+            &peer_share,
+            shared_secret.as_slice(),
+        );
         drop(shared_secret);
-        let proof = PairingProofV3 {
-            session_id: session.session_id_bytes.clone(),
-            token_generation: session.token_generation,
-            initiator_pake_share: local_share,
-            transcript_hash: hash.to_vec(),
-            initiator_key_confirmation: initiator_confirmation(&keys, &hash).to_vec(),
-            initiator_identity_signature: sign_data(
-                &self.secure_store.secure_key_pair().sign.secret,
-                &identity_signature_payload(PakeRole::Initiator, &hash),
-            ),
-        };
         // Any failure here retires this generation locally. Without a v3 error code the outcome
         // is ambiguous (the acceptor may have verified the proof before the response was lost),
         // so the caller restarts with a fresh session instead of refreshing this one.
         let response = match self
             .transport
-            .send_proof_with_tls(&proof, to, session.peer_tls_spki_sha256)
+            .send_proof_with_tls(&built.proof, to, session.peer_tls_spki_sha256)
             .await
         {
             Ok(response) => response,
@@ -328,20 +258,12 @@ impl PairingProtocolV3Service {
                 };
             }
         };
-        let response_valid = response.session_id == session.session_id_bytes
-            && response.transcript_hash == hash
-            && constant_time_equals(
-                &acceptor_confirmation(&keys, &hash),
-                &response.acceptor_key_confirmation,
-            )
-            && decode_public_key(&session.peer_sign_public_key).is_ok_and(|key| {
-                verify_data(
-                    &key,
-                    &response.acceptor_identity_signature,
-                    &identity_signature_payload(PakeRole::Acceptor, &hash),
-                )
-            });
-        if !response_valid {
+        if !verify_initiator_proof_response(
+            &session,
+            &built.transcript_hash,
+            &built.keys,
+            &response,
+        ) {
             // The acceptor (or a MITM) failed mutual confirmation: hard failure.
             self.session_store.fail(session_id).await;
             self.cleanup_runtime(session_id);
@@ -352,8 +274,8 @@ impl PairingProtocolV3Service {
             .complete_proof(
                 session_id,
                 session.token_generation,
-                hash.to_vec(),
-                keys,
+                built.transcript_hash.to_vec(),
+                built.keys,
                 peer_share,
             )
             .await;
@@ -404,12 +326,9 @@ impl PairingProtocolV3Service {
         else {
             return PairingV3PinResult::Refused(PairingSessionNotFound);
         };
-        let (PeerConfirmed | Committing, Some(keys), Some(transcript_hash)) = (
-            session.state,
-            &session.session_keys,
-            &session.transcript_hash,
-        ) else {
-            return PairingV3PinResult::Refused(PairingInvalidState);
+        let (commit, transcript_hash, keys) = match prepare_initiator_commit(&session) {
+            Ok(prepared) => prepared,
+            Err(code) => return PairingV3PinResult::Refused(code),
         };
         if session.state == PeerConfirmed
             && !matches!(
@@ -419,11 +338,6 @@ impl PairingProtocolV3Service {
         {
             return PairingV3PinResult::Refused(PairingInvalidState);
         }
-        let commit = PairingCommitV3 {
-            session_id: session.session_id_bytes.clone(),
-            transcript_hash: transcript_hash.clone(),
-            commit_mac: commit_mac(keys, transcript_hash).to_vec(),
-        };
         let ack = match self
             .send_commit(&commit, to, session.peer_tls_spki_sha256)
             .await
@@ -439,10 +353,7 @@ impl PairingProtocolV3Service {
                 };
             }
         };
-        let ack_valid = ack.session_id == session.session_id_bytes
-            && ack.transcript_hash == *transcript_hash
-            && constant_time_equals(&receipt_mac(keys, transcript_hash), &ack.receipt_mac);
-        if !ack_valid {
+        if !verify_initiator_commit_ack(&session, &transcript_hash, &keys, &ack) {
             self.session_store.fail(session_id).await;
             self.cleanup_runtime(session_id);
             return PairingV3PinResult::Refused(PairingProofInvalid);
@@ -486,10 +397,9 @@ impl PairingProtocolV3Service {
             };
         }
         if !matches!(completed, PairingSessionTransitionResult::Success(_)) {
-            let code = match self.session_store.get(session_id).map(|s| s.state) {
-                Some(state @ (Rejected | Cancelled | Expired)) => state_refusal_code(state),
-                _ => PairingInvalidState,
-            };
+            let code = map_initiator_commit_transition_error(
+                self.session_store.get(session_id).map(|s| s.state),
+            );
             return PairingV3PinResult::Refused(code);
         }
         self.cleanup_runtime(session_id);
@@ -518,13 +428,20 @@ impl PairingProtocolV3Service {
                 .send_commit_with_tls(commit, to, pinned_server_spki)
                 .await
             {
-                Err(failure @ ClientApiError::Failure(_)) => return Err(failure),
-                Err(failure) if attempt < COMMIT_ATTEMPTS => {
-                    tracing::debug!("pairing v3 commit attempt {attempt} failed: {failure:?}");
-                    attempt += 1;
-                    tokio::time::sleep(COMMIT_RETRY_DELAY).await;
-                }
-                result => return result,
+                Ok(ack) => return Ok(ack),
+                Err(failure) => match decide_commit_retry(
+                    attempt,
+                    COMMIT_ATTEMPTS,
+                    COMMIT_RETRY_DELAY,
+                    &failure,
+                ) {
+                    CommitRetryDecision::RetryAfter(delay) => {
+                        tracing::debug!("pairing v3 commit attempt {attempt} failed: {failure:?}");
+                        attempt += 1;
+                        tokio::time::sleep(delay).await;
+                    }
+                    CommitRetryDecision::Stop => return Err(failure),
+                },
             }
         }
     }
@@ -558,55 +475,35 @@ impl PairingProtocolV3Service {
             .await
         {
             Ok(response) => response,
-            Err(failure) => {
-                let Some(code) = refusal_code(&failure) else {
+            Err(failure) => match classify_refresh_error(&failure) {
+                RefreshErrorDecision::NetworkError => {
                     return PairingV3RefreshResult::NetworkError(failure);
-                };
-                if matches!(
-                    code,
-                    PairingSessionConsumed
-                        | PairingSessionNotFound
-                        | PairingRejected
-                        | PairingCancelled
-                ) {
-                    self.session_store.fail(session_id).await;
-                    self.cleanup_runtime(session_id);
                 }
-                return PairingV3RefreshResult::Refused(code);
-            }
+                RefreshErrorDecision::Refused { code, fail_session } => {
+                    if fail_session {
+                        self.session_store.fail(session_id).await;
+                        self.cleanup_runtime(session_id);
+                    }
+                    return PairingV3RefreshResult::Refused(code);
+                }
+            },
         };
         let offer = intent_response.offer;
-        if let Err(code) = validate_offer(&runtime.intent, &runtime.intent_hash, &offer) {
-            return PairingV3RefreshResult::Refused(code);
-        }
-        if let Some(expected_spki) = session.peer_tls_spki_sha256
-            && (intent_response.observed_server_spki != Some(expected_spki)
-                || offer.acceptor_tls_spki_sha256.as_deref() != Some(expected_spki.as_slice()))
-        {
-            return PairingV3RefreshResult::Refused(PairingIdentityInvalid);
-        }
-        if offer.session_id != session.session_id_bytes {
-            // The acceptor no longer knows this session and opened a new one; adopting it
-            // silently would detach the store from the runtime intent.
-            return PairingV3RefreshResult::Refused(PairingTranscriptMismatch);
-        }
-        let offer_hash = offer_hash(&offer).to_vec();
+        let offer_hash = match validate_refreshed_offer(
+            &session,
+            &runtime.intent,
+            &runtime.intent_hash,
+            &offer,
+            intent_response.observed_server_spki,
+        ) {
+            Ok(hash) => hash.to_vec(),
+            Err(code) => return PairingV3RefreshResult::Refused(code),
+        };
         let pin_expires_at = self.local_pin_expiry((self.now_epoch_millis)());
         let adopted = self
             .session_store
             .transition(session_id, &[PinAvailable, PakeNegotiating], |current| {
-                PairingSession {
-                    state: PinAvailable,
-                    token_generation: offer.token_generation,
-                    pin_expires_at,
-                    generation_frozen_until: 0,
-                    proof_attempts: 0,
-                    local_pake_share: None,
-                    peer_pake_share: Some(offer.acceptor_pake_share.clone()),
-                    offer_hash: Some(offer_hash),
-                    transcript_hash: None,
-                    ..current.clone().clear_secrets()
-                }
+                build_refreshed_initiator_session(current, &offer, offer_hash, pin_expires_at)
             })
             .await;
         match adopted {

@@ -1,25 +1,15 @@
-use std::sync::Arc;
-
 use crosspaste_crypto::pairing::PairingSessionKeys;
 
+use super::engine::{
+    self, NON_TERMINAL_STATES, apply_proof_failure, check_transition_precondition,
+    evaluate_begin_proof, evaluate_complete_proof, evaluate_rotate_generation, finalize_transition,
+};
 use super::{
     NewGeneration, PairingBeginProofResult, PairingCompleteProofResult, PairingRotateResult,
     PairingSessionStore, PairingSessionTransitionResult,
 };
-use crate::pairing::MAX_PROOF_ATTEMPTS_PER_GENERATION;
 use crate::pairing::session::PairingSession;
 use crate::pairing::session_state::PairingSessionState::{self, *};
-
-const NON_TERMINAL_STATES: [PairingSessionState; 5] = [
-    IntentReceived,
-    PinAvailable,
-    PakeNegotiating,
-    PeerConfirmed,
-    Committing,
-];
-
-/// States whose entry requires the transcript hash and session keys on the session.
-const EVIDENCE_STATES: [PairingSessionState; 3] = [PeerConfirmed, Committing, Trusted];
 
 impl PairingSessionStore {
     /// Serialized, graph-checked transition. Crate-private: protocol steps go through the
@@ -50,28 +40,16 @@ impl PairingSessionStore {
         let Some(current) = self.current(session_id, &gate) else {
             return PairingSessionTransitionResult::NotFound;
         };
-        if current.state.is_terminal() || !expected.contains(&current.state) {
-            return PairingSessionTransitionResult::InvalidState(current.state);
+        if let Err(refusal) = check_transition_precondition(&current, expected) {
+            return refusal.into();
         }
         if !guard(&current).await {
             return PairingSessionTransitionResult::ActionFailed;
         }
         let updated = action(&current);
-        if !current.state.can_transition_to(updated.state) {
-            return PairingSessionTransitionResult::IllegalTransition {
-                from: current.state,
-                to: updated.state,
-            };
-        }
-        if EVIDENCE_STATES.contains(&updated.state)
-            && (updated.transcript_hash.is_none() || updated.session_keys.is_none())
-        {
-            return PairingSessionTransitionResult::EvidenceRequired(updated.state);
-        }
-        let result = if updated.state.is_terminal() {
-            updated.clear_secrets()
-        } else {
-            updated
+        let result = match finalize_transition(&current, updated) {
+            Ok(result) => result,
+            Err(refusal) => return refusal.into(),
         };
         if self.commit(session_id, &gate, result.clone()) {
             PairingSessionTransitionResult::Success(result)
@@ -98,34 +76,15 @@ impl PairingSessionStore {
             return PairingBeginProofResult::NotFound;
         };
         let now = (self.now_epoch_millis)();
-        if current.state != PinAvailable {
-            return PairingBeginProofResult::InvalidState(current.state);
-        }
-        if current.token_generation != generation {
-            return PairingBeginProofResult::WrongGeneration;
-        }
-        if current.proof_attempts >= MAX_PROOF_ATTEMPTS_PER_GENERATION {
-            return PairingBeginProofResult::AttemptsExhausted;
-        }
-        if current.pin.is_none()
-            || current.pake_session.is_none()
-            || current.local_pake_share.is_none()
-            || current.offer_hash.is_none()
-        {
-            return PairingBeginProofResult::GenerationNotReady;
-        }
-        if !current.is_pin_usable(now) {
-            return PairingBeginProofResult::PinExpired;
-        }
-        let updated = PairingSession {
-            state: PakeNegotiating,
-            generation_frozen_until: current.pin_expires_at + grace_millis,
-            ..current
-        };
-        if self.commit(session_id, &gate, updated.clone()) {
-            PairingBeginProofResult::Proceed(updated)
-        } else {
-            PairingBeginProofResult::NotFound
+        match evaluate_begin_proof(current, generation, grace_millis, now) {
+            PairingBeginProofResult::Proceed(updated) => {
+                if self.commit(session_id, &gate, updated.clone()) {
+                    PairingBeginProofResult::Proceed(updated)
+                } else {
+                    PairingBeginProofResult::NotFound
+                }
+            }
+            other => other,
         }
     }
 
@@ -148,26 +107,22 @@ impl PairingSessionStore {
             return PairingCompleteProofResult::NotFound;
         };
         let now = (self.now_epoch_millis)();
-        if current.state != PakeNegotiating {
-            return PairingCompleteProofResult::InvalidState(current.state);
-        }
-        if current.token_generation != generation {
-            return PairingCompleteProofResult::WrongGeneration;
-        }
-        if now >= current.generation_frozen_until {
-            return PairingCompleteProofResult::DeadlineExceeded;
-        }
-        let updated = PairingSession {
-            state: PeerConfirmed,
-            transcript_hash: Some(transcript_hash),
-            session_keys: Some(Arc::new(session_keys)),
-            peer_pake_share: Some(peer_pake_share),
-            ..current
-        };
-        if self.commit(session_id, &gate, updated.clone()) {
-            PairingCompleteProofResult::Confirmed(updated)
-        } else {
-            PairingCompleteProofResult::NotFound
+        match evaluate_complete_proof(
+            current,
+            generation,
+            transcript_hash,
+            session_keys,
+            peer_pake_share,
+            now,
+        ) {
+            PairingCompleteProofResult::Confirmed(updated) => {
+                if self.commit(session_id, &gate, updated.clone()) {
+                    PairingCompleteProofResult::Confirmed(updated)
+                } else {
+                    PairingCompleteProofResult::NotFound
+                }
+            }
+            other => other,
         }
     }
 
@@ -225,16 +180,8 @@ impl PairingSessionStore {
     /// PAKE state are dropped, and the session waits in `PinAvailable` for rotation.
     pub async fn record_proof_failure(&self, session_id: &str) -> PairingSessionTransitionResult {
         let now = (self.now_epoch_millis)();
-        self.transition(session_id, &[PakeNegotiating], |current| PairingSession {
-            state: PinAvailable,
-            proof_attempts: current.proof_attempts + 1,
-            pin_expires_at: now,
-            generation_frozen_until: 0,
-            local_pake_share: None,
-            peer_pake_share: None,
-            offer_hash: None,
-            transcript_hash: None,
-            ..current.clone().clear_secrets()
+        self.transition(session_id, &[PakeNegotiating], |current| {
+            apply_proof_failure(current, now)
         })
         .await
     }
@@ -256,34 +203,15 @@ impl PairingSessionStore {
             return PairingRotateResult::NotFound;
         };
         let now = (self.now_epoch_millis)();
-        if current.state != PinAvailable && current.state != PakeNegotiating {
-            return PairingRotateResult::InvalidState(current.state);
-        }
-        if now < current.generation_frozen_until {
-            return PairingRotateResult::Frozen;
-        }
-        if current.token_generation != expected_generation {
-            return PairingRotateResult::StaleGeneration;
-        }
-        let updated = PairingSession {
-            state: PinAvailable,
-            token_generation: current.token_generation + 1,
-            pin: Some(generation.pin),
-            pin_expires_at: generation.pin_expires_at,
-            generation_frozen_until: 0,
-            proof_attempts: 0,
-            pake_session: Some(generation.pake_session),
-            session_keys: None,
-            local_pake_share: Some(generation.local_pake_share),
-            peer_pake_share: None,
-            offer_hash: Some(generation.offer_hash),
-            transcript_hash: None,
-            ..current
-        };
-        if self.commit(session_id, &gate, updated.clone()) {
-            PairingRotateResult::Rotated(updated)
-        } else {
-            PairingRotateResult::NotFound
+        match evaluate_rotate_generation(current, expected_generation, generation, now) {
+            PairingRotateResult::Rotated(updated) => {
+                if self.commit(session_id, &gate, updated.clone()) {
+                    PairingRotateResult::Rotated(updated)
+                } else {
+                    PairingRotateResult::NotFound
+                }
+            }
+            other => other,
         }
     }
 
@@ -295,7 +223,7 @@ impl PairingSessionStore {
             .sessions
             .values()
             .map(|slot| &slot.session)
-            .filter(|s| s.is_active() && now >= s.expires_at)
+            .filter(|s| engine::is_due_for_expiry(s, now))
             .map(|s| s.session_id.clone())
             .collect();
         let mut expired = Vec::new();

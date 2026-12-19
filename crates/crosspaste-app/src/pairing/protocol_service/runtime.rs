@@ -15,9 +15,9 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+use super::state_machine::{RotationDecision, decide_rotation_step, should_continue_rotation};
 use super::{PairingProtocolV3Service, short_id};
 use crate::pairing::lock;
-use crate::pairing::session_state::PairingSessionState::*;
 use crate::pairing::session_store::{NewGeneration, PairingRotateResult};
 
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
@@ -156,20 +156,26 @@ impl PairingProtocolV3Service {
     /// One rotation step. `None` ends the loop.
     async fn rotate_once(&self, session_id: &str) -> Option<RotationStep> {
         let session = self.session_store.get(session_id)?;
-        if !matches!(session.state, PinAvailable | PakeNegotiating) {
-            return None;
-        }
-        let runtime = self.runtime(session_id)?;
         let now = (self.now_epoch_millis)();
-        let due_at = session.pin_expires_at.max(session.generation_frozen_until);
-        if now < due_at {
-            let wait = Duration::from_millis((due_at - now) as u64);
-            return Some(RotationStep::Wait(wait, runtime));
-        }
+        let next_generation = match decide_rotation_step(
+            session.state,
+            session.token_generation,
+            session.pin_expires_at,
+            session.generation_frozen_until,
+            now,
+        ) {
+            RotationDecision::Stop => return None,
+            RotationDecision::WaitMillis(wait_ms) => {
+                let runtime = self.runtime(session_id)?;
+                return Some(RotationStep::Wait(Duration::from_millis(wait_ms), runtime));
+            }
+            RotationDecision::Rotate { next_generation } => next_generation,
+        };
+        let runtime = self.runtime(session_id)?;
         let material = self
             .prepare_generation(
                 &session.session_id_bytes,
-                session.token_generation + 1,
+                next_generation,
                 &session.peer_app_instance_id,
                 &session.peer_sign_public_key,
                 &session.peer_crypt_public_key,
@@ -181,25 +187,19 @@ impl PairingProtocolV3Service {
         let (generation, offer) = material.into_new_generation();
         // Store rotation and offer replacement publish atomically with respect to retries.
         let mut current_offer = runtime.current_offer.lock().await;
-        match self
+        let rotate_result = self
             .session_store
             .rotate_generation(session_id, session.token_generation, generation)
-            .await
-        {
-            PairingRotateResult::Rotated(rotated) => {
-                *current_offer = offer;
-                tracing::info!(
-                    "pairing v3 generation rotated session={} generation={}",
-                    short_id(session_id),
-                    rotated.token_generation
-                );
-                Some(RotationStep::Again)
-            }
-            PairingRotateResult::Frozen | PairingRotateResult::StaleGeneration => {
-                Some(RotationStep::Again)
-            }
-            PairingRotateResult::InvalidState(_) | PairingRotateResult::NotFound => None,
+            .await;
+        if let PairingRotateResult::Rotated(ref rotated) = rotate_result {
+            *current_offer = offer;
+            tracing::info!(
+                "pairing v3 generation rotated session={} generation={}",
+                short_id(session_id),
+                rotated.token_generation
+            );
         }
+        should_continue_rotation(&rotate_result).then_some(RotationStep::Again)
     }
 
     pub(super) fn ensure_maintenance(self: &Arc<Self>) {

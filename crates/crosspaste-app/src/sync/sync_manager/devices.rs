@@ -3,14 +3,12 @@
 
 use std::sync::Arc;
 
-use crosspaste_core::dto::sync::{HostInfo, SyncInfo};
-use crosspaste_storage::sync::ConnectInfo;
+use crosspaste_core::dto::sync::SyncInfo;
 use tokio::task::JoinSet;
 
-use crate::net::normalize_routable_ipv4;
-use crate::net::sync_api::MAX_TRANSPORT_VERSION;
 use crate::sync::sync_handler::SyncHandler;
 
+use super::policy::plan_trust_sync_info;
 use super::{SyncManager, UpsertUnpairedOutcome, lock};
 
 impl SyncManager {
@@ -210,75 +208,28 @@ impl SyncManager {
         host: Option<&str>,
         observed_remote_address: Option<&str>,
     ) {
-        if self.is_self_sync_info(sync_info) {
+        let app_instance_id = &sync_info.app_info.app_instance_id;
+        let existing_handler = self.get_sync_handler(app_instance_id);
+        let existing_runtime = existing_handler
+            .as_ref()
+            .map(|handler| handler.current_sync_runtime_info());
+        let Some(plan) = plan_trust_sync_info(
+            self.local_app_instance_id(),
+            &self.local_device_id(),
+            sync_info,
+            host,
+            observed_remote_address,
+            existing_runtime.as_ref(),
+        ) else {
             tracing::warn!(
                 peer = %sync_info.app_info.app_instance_id,
                 device_id = %sync_info.endpoint_info.device_id,
                 "Refusing to trust self SyncInfo"
             );
             return;
-        }
-        let connect_info = host.and_then(|host| {
-            sync_info
-                .endpoint_info
-                .host_info_list
-                .iter()
-                .find(|host_info| host_info.filter(host))
-                .map(|host_info| ConnectInfo {
-                    network_prefix_length: host_info.network_prefix_length,
-                    host_address: host_info.host_address.clone(),
-                })
-        });
-        let normalized_remote = normalize_routable_ipv4(observed_remote_address);
-        let effective_sync_info = if let Some(ref remote) = normalized_remote
-            && !sync_info.endpoint_info.platform.is_extension()
-            && sync_info.endpoint_info.port > 0
-            && !sync_info
-                .endpoint_info
-                .host_info_list
-                .iter()
-                .any(|h| h.host_address == *remote)
-        {
-            let observed_host = HostInfo {
-                network_prefix_length: 32,
-                host_address: remote.clone(),
-                last_seen: 0,
-            };
-            let mut merged_hosts =
-                Vec::with_capacity(sync_info.endpoint_info.host_info_list.len() + 1);
-            if connect_info.is_none() {
-                merged_hosts.push(observed_host);
-                merged_hosts.extend(sync_info.endpoint_info.host_info_list.iter().cloned());
-            } else {
-                merged_hosts.extend(sync_info.endpoint_info.host_info_list.iter().cloned());
-                merged_hosts.push(observed_host);
-            }
-            let mut copy = sync_info.clone();
-            copy.endpoint_info.host_info_list = merged_hosts;
-            std::borrow::Cow::Owned(copy)
-        } else {
-            std::borrow::Cow::Borrowed(sync_info)
         };
 
-        let app_instance_id = &effective_sync_info.app_info.app_instance_id;
-        let existing_handler = self.get_sync_handler(app_instance_id);
-        let should_fast_reconnect = existing_handler.as_ref().is_some_and(|handler| {
-            let current = handler.current_sync_runtime_info();
-            current.connect_state == crosspaste_storage::sync::sync_state::DISCONNECTED
-                && connect_info.is_none()
-                && normalized_remote.as_ref().is_some_and(|remote| {
-                    effective_sync_info
-                        .endpoint_info
-                        .host_info_list
-                        .iter()
-                        .any(|h| h.host_address == *remote)
-                        && !current
-                            .host_info_list
-                            .iter()
-                            .any(|h| h.host_address == *remote)
-                })
-        });
-
+        let app_instance_id = &plan.effective_sync_info.app_info.app_instance_id;
         let written = {
             let removing = lock(&self.removing_devices);
             if removing.contains(app_instance_id) {
@@ -287,26 +238,23 @@ impl SyncManager {
             }
             match self
                 .sync_runtime_info_dao
-                .insert_or_update_sync_info(&effective_sync_info, connect_info.as_ref())
+                .insert_or_update_sync_info(&plan.effective_sync_info, plan.connect_info.as_ref())
             {
                 Ok(()) => true,
                 Err(e) => {
                     tracing::error!(
                         "failed to save the sync info of {}: {e}",
-                        effective_sync_info.app_info.app_instance_id
+                        plan.effective_sync_info.app_info.app_instance_id
                     );
                     false
                 }
             }
         };
-        let v4_capable = effective_sync_info
-            .app_info
-            .max_transport_version
-            .is_some_and(|v| v >= MAX_TRANSPORT_VERSION);
-        let newly_noted_v4 = v4_capable && self.sync_resolver.note_peer_v4_capable(app_instance_id);
+        let newly_noted_v4 =
+            plan.v4_capable && self.sync_resolver.note_peer_v4_capable(app_instance_id);
         if written
             && let Some(handler) = existing_handler
-            && (should_fast_reconnect
+            && (plan.should_fast_reconnect
                 || (newly_noted_v4 && self.sync_resolver.needs_v4_bootstrap(app_instance_id)))
         {
             handler.fast_reconnect();

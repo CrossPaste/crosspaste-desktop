@@ -15,6 +15,7 @@
 // matched at once, so boxing it would only add an allocation.
 #![allow(clippy::large_enum_variant)]
 
+mod engine;
 mod transitions;
 
 #[cfg(test)]
@@ -217,55 +218,34 @@ impl PairingSessionStore {
     /// Applies capacity and deduplication policy to incoming (acceptor-role) sessions, by full
     /// fingerprint. Initiator-role sessions skip the peer policies but never an existing id.
     pub fn create(&self, session: PairingSession) -> PairingSessionCreateResult {
+        let now = (self.now_epoch_millis)();
         let mut inner = self.lock();
-        if inner.sessions.contains_key(&session.session_id) {
-            return PairingSessionCreateResult::SessionIdCollision;
+        let Inner {
+            sessions,
+            consumed_intents,
+            version,
+        } = &mut *inner;
+        let has_session_id = sessions.contains_key(&session.session_id);
+        let decision = engine::evaluate_create_policy(
+            sessions.values().map(|slot| &slot.session),
+            has_session_id,
+            consumed_intents,
+            &session,
+            self.max_active_incoming,
+            self.intent_tombstone_ttl_millis,
+            now,
+        );
+        if let engine::CreatePolicyDecision::Reject(result) = decision {
+            return result;
         }
-        if session.role == PakeRole::Acceptor {
-            self.evict_due_tombstones(&mut inner);
-            if let Some(hash) = &session.intent_hash
-                && inner.consumed_intents.contains_key(&hex(hash))
-            {
-                return PairingSessionCreateResult::IntentConsumed;
-            }
-            let active_incoming: Vec<&PairingSession> = inner
-                .sessions
-                .values()
-                .map(|slot| &slot.session)
-                .filter(|s| s.is_active() && s.role == PakeRole::Acceptor)
-                .collect();
-            if let Some(existing) = active_incoming
-                .iter()
-                .find(|s| s.peer_key_fingerprint == session.peer_key_fingerprint)
-            {
-                let same_intent = existing.request_id == session.request_id
-                    && existing.intent_hash.is_some()
-                    && existing.intent_hash == session.intent_hash;
-                let existing = (*existing).clone();
-                return if same_intent {
-                    PairingSessionCreateResult::Duplicate(existing)
-                } else {
-                    PairingSessionCreateResult::PeerAlreadyActive(existing)
-                };
-            }
-            if let Some(existing) = active_incoming
-                .iter()
-                .find(|s| s.peer_app_instance_id == session.peer_app_instance_id)
-            {
-                return PairingSessionCreateResult::IdentityConflict((*existing).clone());
-            }
-            if active_incoming.len() >= self.max_active_incoming {
-                return PairingSessionCreateResult::CapacityExceeded;
-            }
-        }
-        inner.sessions.insert(
+        sessions.insert(
             session.session_id.clone(),
             Slot {
                 gate: Gate::default(),
                 session: session.clone(),
             },
         );
-        inner.version += 1;
+        *version += 1;
         drop(inner);
         self.publish();
         PairingSessionCreateResult::Created(session)
@@ -291,9 +271,9 @@ impl PairingSessionStore {
         let now = (self.now_epoch_millis)();
         let mut inner = self.lock();
         let before = inner.sessions.len();
-        inner.sessions.retain(|_, slot| {
-            slot.session.is_active() || now - slot.session.created_at < retention_millis
-        });
+        inner
+            .sessions
+            .retain(|_, slot| engine::should_retain_on_prune(&slot.session, now, retention_millis));
         if inner.sessions.len() != before {
             inner.version += 1;
             drop(inner);
@@ -336,40 +316,21 @@ impl PairingSessionStore {
         else {
             return false;
         };
-        let tombstone = (updated.state.is_terminal() && updated.role == PakeRole::Acceptor)
-            .then(|| updated.intent_hash.as_deref().map(hex))
-            .flatten();
+        let tombstone = engine::tombstone_key_for_commit(&updated);
         slot.session = updated;
         if let Some(intent_hash_hex) = tombstone {
-            self.record_tombstone(&mut inner, intent_hash_hex);
+            engine::record_tombstone(
+                &mut inner.consumed_intents,
+                intent_hash_hex,
+                (self.now_epoch_millis)(),
+                self.max_intent_tombstones,
+                self.intent_tombstone_ttl_millis,
+            );
         }
         inner.version += 1;
         drop(inner);
         self.publish();
         true
-    }
-
-    fn record_tombstone(&self, inner: &mut Inner, intent_hash_hex: String) {
-        self.evict_due_tombstones(inner);
-        if inner.consumed_intents.len() >= self.max_intent_tombstones
-            && !inner.consumed_intents.contains_key(&intent_hash_hex)
-            && let Some(oldest) = inner
-                .consumed_intents
-                .iter()
-                .min_by_key(|(_, recorded_at)| **recorded_at)
-                .map(|(key, _)| key.clone())
-        {
-            inner.consumed_intents.remove(&oldest);
-        }
-        let now = (self.now_epoch_millis)();
-        inner.consumed_intents.entry(intent_hash_hex).or_insert(now);
-    }
-
-    fn evict_due_tombstones(&self, inner: &mut Inner) {
-        let cutoff = (self.now_epoch_millis)() - self.intent_tombstone_ttl_millis;
-        inner
-            .consumed_intents
-            .retain(|_, recorded_at| *recorded_at > cutoff);
     }
 
     /// Publishes the UI list after the caller released the store lock.

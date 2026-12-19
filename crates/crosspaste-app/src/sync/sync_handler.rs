@@ -23,6 +23,83 @@ pub type EventSender = mpsc::UnboundedSender<SyncEvent>;
 /// How long `get_connect_host_address` waits for a resolve to find an address.
 const CONNECT_HOST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Pure Sans-I/O actions decided when a device's stored [`SyncRuntimeInfo`] record changes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SyncRecordReaction {
+    pub(crate) reset_polling_backoff: bool,
+    pub(crate) refresh_mdns: bool,
+    pub(crate) trigger_resolve: bool,
+}
+
+/// Pure Sans-I/O state-change decision function comparing the previous and current stored
+/// [`SyncRuntimeInfo`] snapshots.
+pub(crate) fn decide_runtime_info_change(
+    previous: &SyncRuntimeInfo,
+    current: &SyncRuntimeInfo,
+) -> SyncRecordReaction {
+    if current.port != previous.port {
+        return SyncRecordReaction {
+            trigger_resolve: true,
+            ..SyncRecordReaction::default()
+        };
+    }
+
+    // A new connect address only needs a resolve while connected (mDNS advertised a new address
+    // for a live peer). In any other state a resolve here would run on every write of a failing
+    // pass (CONNECTING at the new address, DISCONNECTED at the old) and loop. The backoff is
+    // moved by failed polls only, never by a write, so discovery writes cannot starve polling.
+    if current.connect_state == sync_state::CONNECTED
+        && previous.connect_host_address.is_some()
+        && current.connect_host_address.is_some()
+        && previous.connect_host_address != current.connect_host_address
+    {
+        return SyncRecordReaction {
+            trigger_resolve: true,
+            ..SyncRecordReaction::default()
+        };
+    }
+
+    if current.connect_state != previous.connect_state {
+        return match current.connect_state {
+            // Ask active mDNS to refresh this device when entering non-connected states.
+            // Reconnect at once only after a connection dropped; a failed attempt (CONNECTING to
+            // DISCONNECTED) is retried by polling, with backoff.
+            sync_state::DISCONNECTED => SyncRecordReaction {
+                refresh_mdns: true,
+                trigger_resolve: previous.connect_state == sync_state::CONNECTED,
+                ..SyncRecordReaction::default()
+            },
+            sync_state::INCOMPATIBLE | sync_state::UNMATCHED | sync_state::UNVERIFIED => {
+                SyncRecordReaction {
+                    refresh_mdns: true,
+                    ..SyncRecordReaction::default()
+                }
+            }
+            sync_state::CONNECTED => SyncRecordReaction {
+                reset_polling_backoff: true,
+                // Verify at once: the peer may have trusted this device on its side
+                // (`trustSyncInfo` writes CONNECTED) before this device ever sent a heartbeat.
+                trigger_resolve: true,
+                ..SyncRecordReaction::default()
+            },
+            // CONNECTING: the resolver finishes the pass by itself, and polling picks up a pass
+            // that never finished (an app restart).
+            _ => SyncRecordReaction::default(),
+        };
+    }
+
+    if !host_info_list_equal(&previous.host_info_list, &current.host_info_list)
+        && current.connect_state == sync_state::CONNECTED
+    {
+        return SyncRecordReaction {
+            trigger_resolve: true,
+            ..SyncRecordReaction::default()
+        };
+    }
+
+    SyncRecordReaction::default()
+}
+
 /// What the handler's tasks share: everything needed to emit an event with a callback.
 #[derive(Clone)]
 struct Emitter {
@@ -72,62 +149,17 @@ impl Emitter {
     }
 
     fn handle_value_change(&self, previous: &SyncRuntimeInfo, current: SyncRuntimeInfo) {
-        if current.port != previous.port {
-            self.resolve(current, self.callback(None));
-            return;
+        let reaction = decide_runtime_info_change(previous, &current);
+        if reaction.reset_polling_backoff {
+            self.sync_polling_manager.reset();
         }
-
-        // A new connect address only needs a resolve while connected (mDNS advertised a new
-        // address for a live peer). In any other state a resolve here would run on every
-        // write of a failing pass (CONNECTING at the new address, DISCONNECTED at the old)
-        // and loop. The backoff is moved by failed polls only, never by a write, so
-        // discovery writes cannot starve polling either.
-        if current.connect_state == sync_state::CONNECTED
-            && previous.connect_host_address.is_some()
-            && current.connect_host_address.is_some()
-            && previous.connect_host_address != current.connect_host_address
-        {
-            self.resolve(current, self.callback(None));
-            return;
+        if reaction.refresh_mdns {
+            self.emit(SyncEvent::RefreshSyncInfo {
+                app_instance_id: current.app_instance_id.clone(),
+                host_info_list: current.host_info_list.clone(),
+            });
         }
-
-        if current.connect_state != previous.connect_state {
-            match current.connect_state {
-                // Ask active mDNS to refresh this device when entering non-connected states.
-                // Reconnect at once only after a connection dropped; a failed attempt
-                // (CONNECTING to DISCONNECTED) is retried by polling, with backoff.
-                sync_state::DISCONNECTED => {
-                    self.emit(SyncEvent::RefreshSyncInfo {
-                        app_instance_id: current.app_instance_id.clone(),
-                        host_info_list: current.host_info_list.clone(),
-                    });
-                    if previous.connect_state == sync_state::CONNECTED {
-                        self.resolve(current, self.callback(None));
-                    }
-                }
-                sync_state::INCOMPATIBLE | sync_state::UNMATCHED | sync_state::UNVERIFIED => {
-                    self.emit(SyncEvent::RefreshSyncInfo {
-                        app_instance_id: current.app_instance_id.clone(),
-                        host_info_list: current.host_info_list.clone(),
-                    });
-                }
-                sync_state::CONNECTED => {
-                    self.sync_polling_manager.reset();
-                    // Verify at once: the peer may have trusted this device on its side
-                    // (`trustSyncInfo` writes CONNECTED) before this device ever sent it
-                    // a heartbeat.
-                    self.resolve(current, self.callback(None));
-                }
-                // CONNECTING: the resolver finishes the pass by itself, and polling picks up
-                // a pass that never finished (an app restart).
-                _ => {}
-            }
-            return;
-        }
-
-        if !host_info_list_equal(&previous.host_info_list, &current.host_info_list)
-            && current.connect_state == sync_state::CONNECTED
-        {
+        if reaction.trigger_resolve {
             self.resolve(current, self.callback(None));
         }
     }
@@ -540,5 +572,71 @@ mod tests {
         callback.mark_reconnect_failure();
         assert_eq!(handler.sync_polling_manager().current_fail_count(), 1);
         handler.cancel_scope();
+    }
+
+    #[test]
+    fn pure_decide_runtime_info_change_covers_all_transitions() {
+        let device = Device::new("desktop");
+        let base = device.know_as(
+            "phone",
+            13129,
+            vec![host("10.0.0.2", 1)],
+            sync_state::CONNECTED,
+            Some("10.0.0.2"),
+        );
+
+        // Port change resolves immediately.
+        let mut port_changed = base.clone();
+        port_changed.port = 13130;
+        assert_eq!(
+            decide_runtime_info_change(&base, &port_changed),
+            SyncRecordReaction {
+                reset_polling_backoff: false,
+                refresh_mdns: false,
+                trigger_resolve: true,
+            }
+        );
+
+        // Connected -> Disconnected triggers both mDNS refresh and immediate resolve.
+        let mut dropped = base.clone();
+        dropped.connect_state = sync_state::DISCONNECTED;
+        assert_eq!(
+            decide_runtime_info_change(&base, &dropped),
+            SyncRecordReaction {
+                reset_polling_backoff: false,
+                refresh_mdns: true,
+                trigger_resolve: true,
+            }
+        );
+
+        // Connecting -> Disconnected refreshes mDNS only (leaves retry to polling backoff).
+        let mut connecting = base.clone();
+        connecting.connect_state = sync_state::CONNECTING;
+        assert_eq!(
+            decide_runtime_info_change(&connecting, &dropped),
+            SyncRecordReaction {
+                reset_polling_backoff: false,
+                refresh_mdns: true,
+                trigger_resolve: false,
+            }
+        );
+
+        // Disconnected -> Connected resets backoff and triggers verification resolve.
+        assert_eq!(
+            decide_runtime_info_change(&dropped, &base),
+            SyncRecordReaction {
+                reset_polling_backoff: true,
+                refresh_mdns: false,
+                trigger_resolve: true,
+            }
+        );
+
+        // Recency-only host_info_list change produces no action.
+        let mut recency_only = base.clone();
+        recency_only.host_info_list[0].last_seen = 99;
+        assert_eq!(
+            decide_runtime_info_change(&base, &recency_only),
+            SyncRecordReaction::default()
+        );
     }
 }

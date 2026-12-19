@@ -1,32 +1,26 @@
 //! Authenticated heartbeat execution, return-address advertisement caching, deferred port-0
 //! advertisement flushing, and observed outbound IP tracking.
+//!
+//! Pure advertisement caching, key construction, reactive/post-heartbeat Protocol v4 bootstrap
+//! rules, and error classification live in [`super::candidate`] and [`super::state_machine`].
 
 use crosspaste_core::dto::sync::{HostInfo, SyncInfo};
-use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_storage::sync::sync_state;
 
-use crate::net::client_api::ClientApiError;
+use crate::net::HostAndPort;
 use crate::net::network_interface::NetworkInterfaceInfo;
-use crate::net::sync_api::{MAX_TRANSPORT_VERSION, VersionRelation};
-use crate::net::{HostAndPort, normalize_routable_ipv4};
+use crate::net::sync_api::MAX_TRANSPORT_VERSION;
 use crate::sync::sync_event::ResolveCallback;
 
 use super::SyncResolver;
+use super::candidate::{
+    HeartbeatAdvertiseKey, build_heartbeat_advertise_key, subnet_matched_host_info,
+};
 use super::handshake::TlsBootstrapOutcome;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct HeartbeatAdvertiseKey {
-    pub(super) peer_host: String,
-    pub(super) advertised_hosts: Vec<HostInfo>,
-    pub(super) local_addresses: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ObservedOutboundIp {
-    host_lower: String,
-    port: u16,
-    ip: String,
-}
+use super::state_machine::{
+    HeartbeatOutcome, classify_heartbeat_result, classify_reactive_bootstrap_error,
+    should_trigger_post_heartbeat_v4_bootstrap, should_trigger_reactive_v4_bootstrap,
+};
 
 impl SyncResolver {
     /// One heartbeat, as the state it shows: CONNECTED, INCOMPATIBLE, UNMATCHED (the keys
@@ -48,23 +42,21 @@ impl SyncResolver {
             self.resolve_effective_local_interfaces();
         let has_local_interface = !current_interfaces.is_empty();
         let advertise_host_info = subnet_matched_host_info(host, &current_interfaces);
-        let advertise_key = self.build_heartbeat_advertise_key(
+        let advertise_key = self.build_advertise_key(
             host,
             &current_interfaces,
             &advertise_host_info,
             enumerated_all_interfaces,
         );
-        let advertise_sync_info: Option<SyncInfo> = if has_local_interface
-            && self.last_advertised(target_app_instance_id).as_ref() != Some(&advertise_key)
-        {
+        let should_advertise = crate::concurrency::lock(&self.heartbeat_advertise)
+            .should_advertise(target_app_instance_id, has_local_interface, &advertise_key);
+        let advertise_sync_info: Option<SyncInfo> = if should_advertise {
             let ready = self
                 .sync_info_factory
                 .create_sync_info_if_ready(advertise_host_info);
             if ready.is_none() {
-                self.pending_heartbeat_advertise
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(target_app_instance_id.to_owned());
+                crate::concurrency::lock(&self.heartbeat_advertise)
+                    .mark_pending(target_app_instance_id);
             }
             ready
         } else {
@@ -89,24 +81,11 @@ impl SyncResolver {
             .heartbeat_with_details(advertise_sync_info.as_ref(), target_app_instance_id, &to)
             .await;
 
-        let should_reactive_bootstrap = match &result {
-            Err(ClientApiError::Failure(fail))
-                if fail.error_code == StandardErrorCode::TLS_BOOTSTRAP_REQUIRED.code() =>
-            {
-                true
-            }
-            Err(ClientApiError::Failure(fail))
-                if fail.error_code == StandardErrorCode::UNTRUSTED_IDENTITY.code()
-                    && self
-                        .secure_store
-                        .peer_min_transport_version(target_app_instance_id)
-                        .is_ok_and(|v| v < MAX_TRANSPORT_VERSION) =>
-            {
-                true
-            }
-            _ => false,
-        };
-        if should_reactive_bootstrap {
+        let peer_min_version = self
+            .secure_store
+            .peer_min_transport_version(target_app_instance_id)
+            .ok();
+        if should_trigger_reactive_v4_bootstrap(&result, peer_min_version) {
             let had_pinned_server_spki = self
                 .secure_store
                 .get_peer_transport_security(target_app_instance_id)
@@ -137,156 +116,106 @@ impl SyncResolver {
                         )
                         .await;
                 }
-                Err(ClientApiError::Failure(fail))
-                    if had_pinned_server_spki
-                        && fail.error_code == StandardErrorCode::DECRYPT_FAIL.code() =>
-                {
-                    // `bootstrap_tls_pin` verified the server certificate against the local pin
-                    // before parsing the response, so `DECRYPT_FAIL` is authenticated by the
-                    // pinned peer itself.
-                    self.forget_last_advertised(target_app_instance_id);
-                    self.clear_observed_outbound_ip(target_app_instance_id);
-                    return sync_state::UNMATCHED;
-                }
-                Err(ClientApiError::EncryptFail) => {
-                    self.forget_last_advertised(target_app_instance_id);
-                    self.clear_observed_outbound_ip(target_app_instance_id);
-                    return sync_state::UNMATCHED;
-                }
                 Err(err) => {
-                    tracing::info!(
-                        peer = %target_app_instance_id,
-                        endpoint = %to,
-                        "Reactive TLS bootstrap failed transiently ({err:?}); preserving keys"
-                    );
-                    self.forget_last_advertised(target_app_instance_id);
-                    self.clear_observed_outbound_ip(target_app_instance_id);
-                    return sync_state::DISCONNECTED;
+                    let state = classify_reactive_bootstrap_error(&err, had_pinned_server_spki);
+                    if state == sync_state::DISCONNECTED {
+                        tracing::info!(
+                            peer = %target_app_instance_id,
+                            endpoint = %to,
+                            "Reactive TLS bootstrap failed transiently ({err:?}); preserving keys"
+                        );
+                    }
+                    let mut adv = crate::concurrency::lock(&self.heartbeat_advertise);
+                    adv.forget_last_advertised(target_app_instance_id);
+                    adv.clear_observed_ip(target_app_instance_id);
+                    return state;
                 }
             }
         }
 
-        {
-            let mut advertised = self
-                .last_heartbeat_advertised
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if result.is_ok() {
-                if advertise_sync_info.is_some() {
-                    // Only an encrypted `POST /sync/heartbeat/syncInfo` proves the peer holds our
-                    // current pairing key; a plain `GET /sync/heartbeat` only checks key existence
-                    // and must not clear unconfirmed Pairing v3 commit protection.
-                    self.mark_peer_authenticated(target_app_instance_id);
-                    advertised.insert(target_app_instance_id.to_owned(), advertise_key);
-                    self.pending_heartbeat_advertise
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(target_app_instance_id);
-                }
-            } else {
-                advertised.remove(target_app_instance_id);
-            }
+        let proved_key_possession = crate::concurrency::lock(&self.heartbeat_advertise)
+            .record_heartbeat_outcome(
+                target_app_instance_id,
+                result.is_ok(),
+                advertise_sync_info.is_some().then_some(advertise_key),
+            );
+        if proved_key_possession {
+            // Only an encrypted `POST /sync/heartbeat/syncInfo` proves the peer holds our current
+            // pairing key; a plain `GET /sync/heartbeat` only checks key existence and must not
+            // clear unconfirmed Pairing v3 commit protection.
+            self.mark_peer_authenticated(target_app_instance_id);
         }
 
-        match result {
-            Ok((Some(version_relation), remote_addr, max_transport_version)) => {
-                let remote_ip = remote_addr.map(|addr| addr.ip().to_string());
+        match classify_heartbeat_result(&result) {
+            HeartbeatOutcome::Response {
+                version_relation,
+                remote_ip,
+                v4_capable,
+                state,
+            } => {
                 self.record_observed_outbound_ip(target_app_instance_id, &to, remote_ip.as_deref());
                 callback.update_version_relation(version_relation);
-                if max_transport_version.is_some_and(|v| v >= MAX_TRANSPORT_VERSION) {
+                if v4_capable {
                     self.note_peer_v4_capable(target_app_instance_id);
-                    if !proactive_bootstrap_tried
-                        && version_relation == VersionRelation::EqualTo
-                        && self
-                            .secure_store
-                            .peer_min_transport_version(target_app_instance_id)
-                            .is_ok_and(|v| v < MAX_TRANSPORT_VERSION)
-                        && matches!(
-                            self.try_tls_bootstrap(target_app_instance_id, host, port)
-                                .await,
-                            TlsBootstrapOutcome::Upgraded
-                        )
-                    {
+                    let peer_min_version = self
+                        .secure_store
+                        .peer_min_transport_version(target_app_instance_id)
+                        .ok();
+                    if should_trigger_post_heartbeat_v4_bootstrap(
+                        proactive_bootstrap_tried,
+                        v4_capable,
+                        version_relation,
+                        peer_min_version,
+                    ) && matches!(
+                        self.try_tls_bootstrap(target_app_instance_id, host, port)
+                            .await,
+                        TlsBootstrapOutcome::Upgraded
+                    ) {
                         self.ws_sessions()
                             .close_plaintext_peer(target_app_instance_id);
                     }
                 }
-                if version_relation == VersionRelation::EqualTo {
-                    sync_state::CONNECTED
-                } else {
-                    sync_state::INCOMPATIBLE
-                }
+                state
             }
-            Ok((None, _, _)) => {
+            HeartbeatOutcome::MissingVersionRelation => {
                 self.clear_observed_outbound_ip(target_app_instance_id);
                 tracing::info!("heartbeat success but versionRelation is null {to}");
                 sync_state::DISCONNECTED
             }
-            Err(ClientApiError::Failure(fail)) => {
+            HeartbeatOutcome::KeyMismatch => {
                 self.clear_observed_outbound_ip(target_app_instance_id);
-                if fail.error_code == StandardErrorCode::DECRYPT_FAIL.code() {
-                    tracing::info!("heartbeat decrypt fail, state to unmatched {to}");
-                    sync_state::UNMATCHED
-                } else {
-                    // NOT_MATCH_APP_INSTANCE_ID included: another device holds the address
-                    tracing::info!("heartbeat fail, errorCode: {} {to}", fail.error_code);
-                    sync_state::DISCONNECTED
-                }
-            }
-            Err(ClientApiError::EncryptFail) => {
-                self.clear_observed_outbound_ip(target_app_instance_id);
-                tracing::info!("heartbeat encrypt fail {to}");
+                tracing::info!("heartbeat key mismatch, state to unmatched {to}");
                 sync_state::UNMATCHED
             }
-            Err(ClientApiError::DecryptFail) => {
+            HeartbeatOutcome::Disconnected => {
                 self.clear_observed_outbound_ip(target_app_instance_id);
-                tracing::info!("heartbeat decrypt fail {to}");
-                sync_state::UNMATCHED
-            }
-            Err(_) => {
-                self.clear_observed_outbound_ip(target_app_instance_id);
-                tracing::info!("heartbeat connect fail, state to disconnected {to}");
+                tracing::info!("heartbeat fail, state to disconnected {to}");
                 sync_state::DISCONNECTED
             }
         }
     }
 
-    fn build_heartbeat_advertise_key(
+    fn build_advertise_key(
         &self,
         peer_host: &str,
         current_interfaces: &[NetworkInterfaceInfo],
         advertised_hosts: &[HostInfo],
         already_enumerated_all: bool,
     ) -> HeartbeatAdvertiseKey {
-        let local_addresses = if advertised_hosts.is_empty() {
-            let mut addrs: Vec<String> = if already_enumerated_all {
-                current_interfaces
-                    .iter()
-                    .map(|i| i.host_address.clone())
-                    .collect()
-            } else {
-                let all = self
-                    .network_interface_service
-                    .get_all_network_interface_info();
-                if all.is_empty() {
-                    current_interfaces
-                        .iter()
-                        .map(|i| i.host_address.clone())
-                        .collect()
-                } else {
-                    all.into_iter().map(|i| i.host_address).collect()
-                }
-            };
-            addrs.sort();
-            addrs
+        let fallback_all = if advertised_hosts.is_empty() && !already_enumerated_all {
+            Some(
+                self.network_interface_service
+                    .get_all_network_interface_info(),
+            )
         } else {
-            Vec::new()
+            None
         };
-        HeartbeatAdvertiseKey {
-            peer_host: peer_host.to_owned(),
-            advertised_hosts: advertised_hosts.to_vec(),
-            local_addresses,
-        }
+        build_heartbeat_advertise_key(
+            peer_host,
+            current_interfaces,
+            advertised_hosts,
+            fallback_all.as_deref(),
+        )
     }
 
     pub(super) async fn flush_pending_heartbeat_advertise(
@@ -301,17 +230,15 @@ impl SyncResolver {
             return;
         }
         let advertise_host_info = subnet_matched_host_info(host, &current_interfaces);
-        let advertise_key = self.build_heartbeat_advertise_key(
+        let advertise_key = self.build_advertise_key(
             host,
             &current_interfaces,
             &advertise_host_info,
             enumerated_all_interfaces,
         );
         if self.last_advertised(target_app_instance_id).as_ref() == Some(&advertise_key) {
-            self.pending_heartbeat_advertise
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(target_app_instance_id);
+            crate::concurrency::lock(&self.heartbeat_advertise)
+                .clear_pending(target_app_instance_id);
             return;
         }
         let Some(advertise_sync_info) = self
@@ -330,33 +257,21 @@ impl SyncResolver {
                 self.note_peer_v4_capable(target_app_instance_id);
             }
             self.mark_peer_authenticated(target_app_instance_id);
+            let mut adv = crate::concurrency::lock(&self.heartbeat_advertise);
             if relation.is_some() {
                 let remote_ip = remote_addr.map(|addr| addr.ip().to_string());
-                self.record_observed_outbound_ip(target_app_instance_id, &to, remote_ip.as_deref());
+                adv.record_observed_ip(target_app_instance_id, &to, remote_ip.as_deref());
             }
-            self.last_heartbeat_advertised
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(target_app_instance_id.to_owned(), advertise_key);
-            self.pending_heartbeat_advertise
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(target_app_instance_id);
+            adv.record_heartbeat_outcome(target_app_instance_id, true, Some(advertise_key));
         }
     }
 
     pub(super) fn is_pending_heartbeat_advertise(&self, app_instance_id: &str) -> bool {
-        self.pending_heartbeat_advertise
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(app_instance_id)
+        crate::concurrency::lock(&self.heartbeat_advertise).is_pending(app_instance_id)
     }
 
     pub(super) fn forget_last_advertised(&self, app_instance_id: &str) {
-        self.last_heartbeat_advertised
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(app_instance_id);
+        crate::concurrency::lock(&self.heartbeat_advertise).forget_last_advertised(app_instance_id);
     }
 
     pub(crate) fn record_observed_outbound_ip(
@@ -365,29 +280,15 @@ impl SyncResolver {
         to: &HostAndPort,
         remote_ip: Option<&str>,
     ) {
-        let mut observed = self
-            .observed_remote_ips
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(ip) = normalize_routable_ipv4(remote_ip) {
-            observed.insert(
-                app_instance_id.to_owned(),
-                ObservedOutboundIp {
-                    host_lower: to.host.trim().to_ascii_lowercase(),
-                    port: to.port,
-                    ip,
-                },
-            );
-        } else {
-            observed.remove(app_instance_id);
-        }
+        crate::concurrency::lock(&self.heartbeat_advertise).record_observed_ip(
+            app_instance_id,
+            to,
+            remote_ip,
+        );
     }
 
     pub(crate) fn clear_observed_outbound_ip(&self, app_instance_id: &str) {
-        self.observed_remote_ips
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(app_instance_id);
+        crate::concurrency::lock(&self.heartbeat_advertise).clear_observed_ip(app_instance_id);
     }
 
     pub fn observed_outbound_ip(
@@ -396,37 +297,14 @@ impl SyncResolver {
         host: &str,
         port: u16,
     ) -> Option<String> {
-        let expected_host = host.trim().to_ascii_lowercase();
-        self.observed_remote_ips
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(app_instance_id)
-            .filter(|entry| entry.host_lower == expected_host && entry.port == port)
-            .map(|entry| entry.ip.clone())
+        crate::concurrency::lock(&self.heartbeat_advertise).observed_ip(app_instance_id, host, port)
     }
 
     pub(super) fn forget_advertised(&self, app_instance_id: &str) {
-        self.forget_last_advertised(app_instance_id);
-        self.clear_observed_outbound_ip(app_instance_id);
-        self.pending_heartbeat_advertise
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(app_instance_id);
+        crate::concurrency::lock(&self.heartbeat_advertise).forget_all(app_instance_id);
     }
 
     pub(super) fn last_advertised(&self, app_instance_id: &str) -> Option<HeartbeatAdvertiseKey> {
-        self.last_heartbeat_advertised
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(app_instance_id)
-            .cloned()
+        crate::concurrency::lock(&self.heartbeat_advertise).last_advertised(app_instance_id)
     }
-}
-
-fn subnet_matched_host_info(host: &str, interfaces: &[NetworkInterfaceInfo]) -> Vec<HostInfo> {
-    interfaces
-        .iter()
-        .map(NetworkInterfaceInfo::to_host_info)
-        .filter(|host_info| host_info.filter(host))
-        .collect()
 }

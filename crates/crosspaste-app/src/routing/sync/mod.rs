@@ -4,10 +4,13 @@
 //! `/sync/control`, and `/sync/showPairingCode`, which a pairing v3 initiator calls to open
 //! this device's acceptance window.
 //!
-//! Not ported yet: the v1/v2 trust routes and `showToken` (deferred with the v2 fallback).
+//! Pure security validation, QR TLS-binding verification, and self-peer filtering rules live in
+//! `policy` (Sans-I/O); this module and `control`/`pairing` adapt Axum HTTP requests and
+//! responses.
 
 mod control;
 mod pairing;
+mod policy;
 
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -30,7 +33,7 @@ use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::net::sync_info_header;
 use tokio::sync::watch;
 
-use crate::device::{is_same_app_instance_id, is_self_sync_info};
+use crate::device::is_same_app_instance_id;
 use crate::net::network_interface::NetworkInterfaceService;
 use crate::net::paste_client::{HEADER_APP_INSTANCE_ID, HEADER_TARGET_APP_INSTANCE_ID};
 use crate::net::response::success_json;
@@ -44,6 +47,12 @@ use crate::pairing::version_coordinator::PairingVersionCoordinator;
 use crate::routing::control_challenge_store::ControlChallengeStore;
 use crate::secure::SecureStore;
 use crate::sync::sync_manager::SyncManager;
+
+use self::policy::{
+    PeerKeyLookup, extract_request_host, is_self_pairing_peer as is_self_pairing_peer_policy,
+    is_valid_telnet_discovery_header, select_pairing_trust_sync_info, validate_heartbeat_key,
+    validate_heartbeat_target,
+};
 
 /// What the routes need (Kotlin passes them to `syncRouting` one by one).
 pub struct SyncRouting {
@@ -92,9 +101,6 @@ impl SyncRouting {
         app_instance_id: &str,
         pre_registered: Option<&SyncInfo>,
     ) -> bool {
-        if is_same_app_instance_id(&self.app_info.app_instance_id, app_instance_id) {
-            return true;
-        }
         let local_device_id = self.sync_info_factory.device_id();
         let nearby_info = self.nearby_devices.as_ref().and_then(|rx| {
             let snapshot = rx.borrow();
@@ -105,14 +111,13 @@ impl SyncRouting {
                     .map(|(_, info)| info.clone())
             })
         });
-        if nearby_info.as_ref().is_some_and(|info| {
-            is_self_sync_info(&self.app_info.app_instance_id, &local_device_id, info)
-        }) {
-            return true;
-        }
-        pre_registered.is_some_and(|info| {
-            is_self_sync_info(&self.app_info.app_instance_id, &local_device_id, info)
-        })
+        is_self_pairing_peer_policy(
+            &self.app_info.app_instance_id,
+            &local_device_id,
+            app_instance_id,
+            nearby_info.as_ref(),
+            pre_registered,
+        )
     }
 
     /// Registers a freshly paired peer's `SyncInfo` from nearby mDNS records or a verified
@@ -125,43 +130,23 @@ impl SyncRouting {
         pre_registered: Option<SyncInfo>,
         observed_remote_address: Option<&str>,
     ) {
-        if is_same_app_instance_id(&self.app_info.app_instance_id, app_instance_id) {
-            tracing::warn!("Ignoring trustSyncInfo for self {app_instance_id}");
-            return;
-        }
-        let verified_pre_registered = pre_registered.filter(|info| {
-            if info.app_info.app_instance_id != app_instance_id {
-                tracing::warn!(
-                    "Ignoring mismatched preRegistered SyncInfo from {app_instance_id} (claimed {})",
-                    info.app_info.app_instance_id
-                );
-                false
-            } else {
-                true
-            }
-        });
         let nearby_info = self
             .nearby_devices
             .as_ref()
             .and_then(|rx| rx.borrow().get(app_instance_id).cloned());
-        if let Some(sync_info) = nearby_info.or(verified_pre_registered) {
-            if is_self_sync_info(
-                &self.app_info.app_instance_id,
-                &self.sync_info_factory.device_id(),
-                &sync_info,
-            ) {
-                tracing::warn!(
-                    peer = %app_instance_id,
-                    device_id = %sync_info.endpoint_info.device_id,
-                    "Ignoring trustSyncInfo for same-machine peer"
-                );
-                return;
-            }
+        let local_device_id = self.sync_info_factory.device_id();
+        if let Some(sync_info) = select_pairing_trust_sync_info(
+            &self.app_info.app_instance_id,
+            &local_device_id,
+            app_instance_id,
+            nearby_info,
+            pre_registered,
+        ) {
             self.sync_manager
                 .trust_sync_info(&sync_info, host, observed_remote_address);
         } else {
             tracing::info!(
-                "trustSyncInfo: {app_instance_id} not yet in nearby devices or preRegistered; awaiting first encrypted heartbeat"
+                "trustSyncInfo: {app_instance_id} skipped or not yet in nearby devices/preRegistered"
             );
         }
     }
@@ -173,43 +158,36 @@ impl SyncRouting {
         app_instance_id: &str,
         headers: &HeaderMap,
     ) -> Result<(), StandardErrorCode> {
-        if is_same_app_instance_id(&self.app_info.app_instance_id, app_instance_id) {
-            tracing::warn!("Rejecting self heartbeat from {app_instance_id}");
-            return Err(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID);
-        }
         let target = headers
             .get(HEADER_TARGET_APP_INSTANCE_ID)
             .and_then(|value| value.to_str().ok());
-        if target != Some(self.app_info.app_instance_id.as_str()) {
-            tracing::error!(
-                "heartbeat targetAppInstanceId {target:?} not match {}",
-                self.app_info.app_instance_id
-            );
-            return Err(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID);
-        }
-        match self.secure_store.exist_crypt_public_key(app_instance_id) {
-            Ok(true) => Ok(()),
-            Ok(false) => {
-                if self
-                    .pairing_v3_service
-                    .as_ref()
-                    .is_some_and(|svc| svc.has_active_session(app_instance_id))
-                {
-                    tracing::info!(
-                        "heartbeat appInstanceId {app_instance_id} arrived during active pairing v3 session; deferring key mismatch"
-                    );
-                    return Err(StandardErrorCode::UNKNOWN_ERROR);
-                }
+        validate_heartbeat_target(&self.app_info.app_instance_id, app_instance_id, target)?;
+        let key_lookup = match self.secure_store.exist_crypt_public_key(app_instance_id) {
+            Ok(true) => PeerKeyLookup::Present,
+            Ok(false) => PeerKeyLookup::Missing,
+            Err(e) => {
+                tracing::error!("heartbeat {app_instance_id}: trusted keys unreadable: {e}");
+                PeerKeyLookup::StoreError
+            }
+        };
+        let has_active_v3_session = matches!(key_lookup, PeerKeyLookup::Missing)
+            && self
+                .pairing_v3_service
+                .as_ref()
+                .is_some_and(|svc| svc.has_active_session(app_instance_id));
+        let result = validate_heartbeat_key(key_lookup, has_active_v3_session);
+        if let Err(code) = result {
+            if has_active_v3_session {
+                tracing::info!(
+                    "heartbeat appInstanceId {app_instance_id} arrived during active pairing v3 session; deferring key mismatch"
+                );
+            } else if code == StandardErrorCode::DECRYPT_FAIL {
                 tracing::error!(
                     "heartbeat appInstanceId {app_instance_id} not exist crypt public key"
                 );
-                Err(StandardErrorCode::DECRYPT_FAIL)
-            }
-            Err(e) => {
-                tracing::error!("heartbeat {app_instance_id}: trusted keys unreadable: {e}");
-                Err(StandardErrorCode::UNKNOWN_ERROR)
             }
         }
+        result
     }
 }
 
@@ -284,24 +262,25 @@ async fn telnet(State(routing): Routing, request: Request) -> Response {
         && let Ok(encoded) = encoded.to_str()
         && encoded.len() <= MAX_DISCOVERY_HEADER_BYTES
         && let Ok(info) = sync_info_header::decode(encoded)
-        && request
+    {
+        let header_app_id = request
             .headers()
             .get(HEADER_APP_INSTANCE_ID)
-            .and_then(|id| id.to_str().ok())
-            == Some(info.app_info.app_instance_id.as_str())
-        && !is_self_sync_info(
+            .and_then(|id| id.to_str().ok());
+        if is_valid_telnet_discovery_header(
             &routing.app_info.app_instance_id,
             &routing.sync_info_factory.device_id(),
+            header_app_id,
             &info,
-        )
-        && routing
+        ) && routing
             .secure_store
             .exist_crypt_public_key(&info.app_info.app_instance_id)
             .unwrap_or(false)
-    {
-        routing
-            .sync_manager
-            .refresh_from_discovery(info, &[source.0.ip()]);
+        {
+            routing
+                .sync_manager
+                .refresh_from_discovery(info, &[source.0.ip()]);
+        }
     }
     let mut response = version_for(&routing.app_info);
     if let Ok(app_instance_id) = HeaderValue::from_str(&routing.app_info.app_instance_id) {
@@ -315,11 +294,5 @@ async fn telnet(State(routing): Routing, request: Request) -> Response {
 /// Ktor `request.host()`: the host the caller dialed (the `Host` header without its port),
 /// which is this device's address on the caller's network.
 fn request_host(headers: &HeaderMap) -> Option<String> {
-    let host = headers.get(header::HOST)?.to_str().ok()?;
-    let host = match host.strip_prefix('[') {
-        // [IPv6]:port
-        Some(bracketed) => bracketed.split(']').next()?,
-        None => host.rsplit_once(':').map_or(host, |(host, _port)| host),
-    };
-    Some(host.to_owned())
+    extract_request_host(headers.get(header::HOST).and_then(|v| v.to_str().ok()))
 }

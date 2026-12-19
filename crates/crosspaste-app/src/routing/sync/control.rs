@@ -6,6 +6,7 @@ use axum::response::{IntoResponse, Response};
 use crosspaste_core::dto::sync::{AuthenticatedControlRequest, ControlOperation, SyncInfo};
 use crosspaste_core::exception::StandardErrorCode;
 
+use super::policy::{is_authenticated_channel, is_control_request_targeted};
 use super::{Routing, SyncRouting, request_host, version_for};
 use crate::net::paste_client::HEADER_SECURE;
 use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
@@ -66,11 +67,12 @@ pub(super) async fn heartbeat_sync_info(
     if let Err(code) = routing.validate_heartbeat(&app_instance_id, &headers) {
         return fail_response(code);
     }
-    let authenticated_tls = request
+    let tls_peer = request
         .extensions()
         .get::<TransportContext>()
-        .is_some_and(|ctx| ctx.authenticated_peer() == Some(app_instance_id.as_str()));
-    if !authenticated_tls && headers.get(HEADER_SECURE).map(HeaderValue::as_bytes) != Some(b"1") {
+        .and_then(TransportContext::authenticated_peer);
+    let secure_header = headers.get(HEADER_SECURE).map(HeaderValue::as_bytes) == Some(b"1");
+    if !is_authenticated_channel(tls_peer, &app_instance_id, secure_header) {
         tracing::warn!("Ignoring unauthenticated SyncInfo heartbeat from {app_instance_id}");
         return version_for(&routing.app_info);
     }
@@ -170,17 +172,16 @@ async fn authenticated_control(
     request: Request,
     expected: ControlOperation,
 ) -> Response {
-    let authenticated_tls = request
+    let tls_peer = request
         .extensions()
         .get::<TransportContext>()
-        .is_some_and(|ctx| ctx.authenticated_peer() == Some(app_instance_id.as_str()));
-    if !authenticated_tls
-        && request
-            .headers()
-            .get(HEADER_SECURE)
-            .map(HeaderValue::as_bytes)
-            != Some(b"1")
-    {
+        .and_then(TransportContext::authenticated_peer);
+    let secure_header = request
+        .headers()
+        .get(HEADER_SECURE)
+        .map(HeaderValue::as_bytes)
+        == Some(b"1");
+    if !is_authenticated_channel(tls_peer, &app_instance_id, secure_header) {
         return fail_response(StandardErrorCode::DECRYPT_FAIL);
     }
     let headers = request.headers().clone();
@@ -195,8 +196,7 @@ async fn authenticated_control(
         }
     };
     let valid = control.is_some_and(|control| {
-        control.target_app_instance_id == routing.app_info.app_instance_id
-            && control.operation == expected
+        is_control_request_targeted(&routing.app_info.app_instance_id, expected, &control)
             && routing.control_challenge_store.consume(
                 &app_instance_id,
                 &control.challenge_id,

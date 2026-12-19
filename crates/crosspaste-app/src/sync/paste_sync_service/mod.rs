@@ -1,12 +1,17 @@
 //! Local and relayed clipboard delivery over the same HTTP and WebSocket routes used by Kotlin.
+//!
+//! Pure routing, retry scheduling, reverse-channel failover caching, receipt deduplication, and
+//! cross-subnet relay target/host resolution live in `policy` (Sans-I/O); `delivery` and
+//! `relay` execute the async HTTP, WebSocket, DNS, and SQLite work.
 
 mod delivery;
+mod policy;
 mod relay;
 
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,12 +24,17 @@ use tokio::task::JoinSet;
 
 use crate::concurrency::lock;
 use crate::config::PasteSyncConfig;
+#[cfg(test)]
 use crate::net::HostAndPort;
 use crate::net::paste_client::PasteClient;
 use crate::net::ws::{WsLivePasteHandler, WsReceiveFuture, WsSessionManager};
 use crate::ports::{LocalPasteSyncSink, OpenGraphSink, RemotePasteSink};
 use crate::striped_mutex::StripedMutex;
 
+use self::policy::{
+    RecentReceipts, ReverseChannelCache, compute_receipt, evaluate_duplicate_receive_peer,
+    sanitize_relay_seen,
+};
 use super::file_push_service::FilePushService;
 use super::paste_receive::{non_file_limit_bytes, store_live};
 use super::paste_sync_queue::PasteSyncQueue;
@@ -37,7 +47,6 @@ const MAX_RELAY_IDS: usize = 256;
 const MAX_CONCURRENT_SYNCS: usize = 8;
 const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const HTTP_SEND_TIMEOUT: Duration = Duration::from_secs(10);
-const RECENT_RECEIPT_LIMIT: usize = 4096;
 
 pub struct PasteSyncService {
     local_id: String,
@@ -51,12 +60,10 @@ pub struct PasteSyncService {
     max_non_file_bytes: i64,
     retry_base_delay: Duration,
     http_send_timeout: Duration,
-    /// Remembers the last HTTP endpoint + WS session ID that failed over to an active WebSocket
-    /// reverse channel, so subsequent pastes to a packet-dropping firewall endpoint reuse the
-    /// live WebSocket immediately instead of blocking for `http_send_timeout` on every copy.
-    /// Automatically invalidated whenever `(host, port)` changes, HTTP succeeds, the WS session
-    /// drops/changes, or a paste exceeds the WS payload limit.
-    reverse_channel_endpoints: Mutex<HashMap<String, (HostAndPort, u64)>>,
+    /// Sans-I/O cache remembering the last HTTP endpoint + WS session ID that failed over to an
+    /// active WebSocket reverse channel, so subsequent pastes to a packet-dropping firewall
+    /// endpoint reuse the live WebSocket immediately instead of blocking for `http_send_timeout`.
+    reverse_channel_endpoints: Mutex<ReverseChannelCache>,
     sync_queue: Arc<PasteSyncQueue>,
     receive_locks: Arc<StripedMutex>,
     recent: Arc<Mutex<RecentReceipts>>,
@@ -66,44 +73,6 @@ pub struct PasteSyncService {
     open_graph: Option<Arc<dyn OpenGraphSink>>,
     config_manager: Option<Arc<crate::config::ConfigManager>>,
     pasteboard: Option<Arc<dyn RemotePasteSink>>,
-}
-
-/// A numbered delivery and a digest of its wire payload. Peers can reuse an ID for new
-/// content, so only an identical payload under the same ID counts as a retry. The wire
-/// form omits receive-local timestamps and state.
-type Receipt = (String, i64, [u8; 32]);
-
-fn receipt(paste: &PasteData) -> Option<Receipt> {
-    use sha2::{Digest, Sha256};
-
-    if paste.id <= 0 {
-        return None;
-    }
-    let payload = serde_json::to_vec(paste).ok()?;
-    Some((
-        paste.app_instance_id.clone(),
-        paste.id,
-        Sha256::digest(payload).into(),
-    ))
-}
-
-#[derive(Default)]
-struct RecentReceipts {
-    order: VecDeque<Receipt>,
-    ids: HashSet<Receipt>,
-}
-
-impl RecentReceipts {
-    fn insert(&mut self, receipt: Receipt) {
-        if self.ids.insert(receipt.clone()) {
-            self.order.push_back(receipt);
-        }
-        if self.order.len() > RECENT_RECEIPT_LIMIT
-            && let Some(expired) = self.order.pop_front()
-        {
-            self.ids.remove(&expired);
-        }
-    }
 }
 
 impl PasteSyncService {
@@ -174,9 +143,7 @@ impl PasteSyncService {
 
     #[cfg(test)]
     pub(crate) fn cached_reverse_channel_endpoint(&self, peer: &str) -> Option<HostAndPort> {
-        lock(&self.reverse_channel_endpoints)
-            .get(peer)
-            .map(|(address, _)| address.clone())
+        lock(&self.reverse_channel_endpoints).cached_endpoint(peer)
     }
 
     pub fn with_pasteboard<S: RemotePasteSink + 'static>(mut self, pasteboard: Arc<S>) -> Self {
@@ -272,12 +239,7 @@ impl PasteSyncService {
         let has_url_item = paste
             .appear_items()
             .any(|item| matches!(item, crosspaste_core::paste::PasteItem::Url(_)));
-        let seen: BTreeSet<_> = seen
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .take(MAX_RELAY_IDS)
-            .map(str::to_owned)
-            .collect();
+        let seen = sanitize_relay_seen(seen, MAX_RELAY_IDS);
         let dao = self.dao.clone();
         let peers = self.peers.clone();
         let max_non_file_bytes = self
@@ -298,21 +260,17 @@ impl PasteSyncService {
         // running. Keep the lock, receipt bookkeeping and relay handoff together.
         tokio::spawn(async move {
             let _guard = locks.lock(&source).await;
-            let receipt = receipt(&paste);
+            let receipt = compute_receipt(&paste);
             if receipt
                 .as_ref()
-                .is_some_and(|receipt| lock(&recent).ids.contains(receipt))
+                .is_some_and(|receipt| lock(&recent).contains(receipt))
             {
                 let info =
                     tokio::task::spawn_blocking(move || peers.get_sync_runtime_info(&source))
                         .await
                         .map_err(|_| Code::SYNC_PASTE_ERROR)?
                         .map_err(|_| Code::SYNC_PASTE_ERROR)?;
-                return match info {
-                    Some(info) if info.allow_receive => Ok(()),
-                    Some(_) => Err(Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER),
-                    None => Err(Code::NOT_FOUND_APP_INSTANCE_ID),
-                };
+                return evaluate_duplicate_receive_peer(info.as_ref());
             }
             let clipboard_paste = pasteboard.as_ref().map(|_| paste.clone());
             let local_id = store_live(dao, paste, max_non_file_bytes).await?;
