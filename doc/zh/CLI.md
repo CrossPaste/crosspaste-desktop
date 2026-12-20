@@ -4,9 +4,9 @@ outline: deep
 
 # 命令行工具
 
-CrossPaste 自带一个命令行客户端，与同一台机器上运行的 CrossPaste 应用通信——桌面应用，或无图形会话服务器上的 [headless 守护进程](#headless-守护进程linux-服务器)。你可以在终端和 shell 脚本里复制、粘贴、搜索和管理粘贴板历史。
+CrossPaste 自带一个原生命令行客户端（`crosspaste`），与同一台机器上运行的 CrossPaste 应用通信——桌面应用，或无图形会话服务器上的 [headless 守护进程](#headless-守护进程linux-服务器)。你可以在终端和 shell 脚本里复制、粘贴、搜索和管理剪贴板历史。
 
-CLI 是一个薄客户端：所有命令都经由本机的 CrossPaste 应用完成（通过 Unix domain socket），因此终端看到的历史、标签、设备与 UI 完全一致；从 CLI 复制的文本也会像普通粘贴一样同步到你的其他设备。
+CLI 是一个薄客户端：所有命令都经由本机的 CrossPaste 应用完成（macOS/Linux 通过 Unix domain socket，Windows 通过带令牌认证的本地回环 TCP 端点），因此终端看到的历史、标签、设备与 UI 完全一致；从 CLI 复制的文本也会像普通粘贴一样同步到你的其他设备。
 
 ## 安装
 
@@ -14,12 +14,13 @@ CLI 二进制随所有桌面安装包一起分发，各平台的差异只在于�
 
 | 平台 | 终端命令 | PATH 配置 |
 |---|---|---|
-| macOS | `crosspaste` | 应用首次启动时会提示安装命令行工具；也可以随时在应用内 **扩展 → 命令行** 页安装或修复。安装即创建 `/usr/local/bin/crosspaste` 软链接。 |
-| Windows（安装包 / 微软商店） | `crosspaste` | 自动。安装包同时注册 `crosspaste` 和 `crosspaste-cli` 两个执行别名，都运行 CLI（`crosspaste-cli` 为兼容旧版脚本保留）。 |
-| Linux（deb / rpm） | `crosspaste` | 自动。安装包创建 `/usr/bin/crosspaste` 软链接。 |
-| Linux（tarball） | `crosspaste` | 手动：把 `<安装目录>/lib/app/bin/crosspaste-cli` 链接进 `PATH`，例如 `sudo ln -s <安装目录>/lib/app/bin/crosspaste-cli /usr/local/bin/crosspaste`。 |
-| Windows（zip） | `crosspaste-cli` | 手动：把解压后的 `app\bin\` 目录加入 `PATH`（其中的二进制文件名为 `crosspaste-cli.exe`）。 |
-| Linux（AppImage） | — | 二进制打包在镜像内 `bin/crosspaste-cli`，但挂载路径每次运行都会变化，无法建立稳定软链接。需要 CLI 请优先使用 deb、rpm 或 tarball。 |
+| macOS | `crosspaste` | 应用首次启动时会提示安装命令行工具；也可以随时在应用内 **扩展 → 命令行** 页安装或修复。安装即创建 `/usr/local/bin/crosspaste` 软链接，指向 `/Applications/CrossPaste.app/Contents/Resources/bin/crosspaste-cli`。 |
+| Windows（Inno Setup 安装包） | `crosspaste-cli` | 安装向导可选勾选“将 CrossPaste CLI 添加到用户 PATH”，也可随时在应用内 **扩展 → 命令行** 页配置。 |
+| Windows（微软商店） | `crosspaste` / `crosspaste-cli` | 自动。MSIX 安装包同时注册 `crosspaste.exe` 与 `crosspaste-cli.exe` 执行别名，指向 `bin\crosspaste-cli.exe`。 |
+| Windows（便携版 ZIP） | `crosspaste-cli` | 手动：把解压后的 `app\bin\` 目录加入 `PATH`（其中的二进制文件名为 `crosspaste-cli.exe`）。 |
+| Linux（deb / rpm） | `crosspaste` | 自动。安装包创建 `/usr/bin/crosspaste` 软链接，指向 `/usr/lib/crosspaste/bin/crosspaste`。 |
+| Linux（tarball） | `crosspaste` | 在解压目录运行 `./install-user.sh` 自动将 `crosspaste`（及 `crosspaste-linux`）软链接至 `~/.local/bin/`，或手动将 `<安装目录>/bin/crosspaste` 链接进 `PATH`。 |
+| Linux（AppImage） | `crosspaste` / `--cli` | 将 AppImage 软链接为 `crosspaste`（例如 `ln -s /path/to/CrossPaste.AppImage ~/.local/bin/crosspaste`），或直接运行 `./CrossPaste.AppImage --cli <参数>`。 |
 
 ## 命令
 
@@ -30,18 +31,18 @@ CLI 二进制随所有桌面安装包一起分发，各平台的差异只在于�
 | `history [query]` | 列出最近粘贴历史；带查询词时执行搜索。过滤参数对等搜索窗口：`--type`（可重复指定多个）、`--tag`、`--sort newest\|oldest`，另有 `--limit`、`--format`。 |
 | `pick [query]` | 全屏交互选择器：输入即模糊过滤，↑/↓ 选择条目，回车经 CrossPaste 复制选中条目（任意类型）。Ctrl-E 在 `$EDITOR` 中编辑；Ctrl-T/Ctrl-G 打开类型/标签选择条，←/→ 即时切换取值；Ctrl-S 切换排序；Tab 开合预览面板（图片条目在 iTerm2/WezTerm/Kitty/Ghostty 中内联显示第一张图，显示尺寸受限不占满屏）；`?` 显示帮助；Esc 取消（退出码 130）。 |
 | `copy [text]` | 通过 CrossPaste 复制文本：写入历史并同步到其他设备；仅当桌面应用（而非 headless 守护进程）在运行时才会写系统剪贴板。接管道时读取 stdin。 |
-| `edit [id]` | 在 `$VISUAL`/`$EDITOR` 中打开最近一条(或指定 ID 的)粘贴,**原地更新**该条目:ID、类型、标签均保持不变。HTML/RTF 编辑其源码且保持原类型,链接编辑 URL,颜色编辑 `#RRGGBBAA` 值。保存但未修改则不更新。与在应用内编辑一致,修改不会重新同步到已收到原条目的设备。 |
+| `edit [id]` | 在 `$VISUAL`/`$EDITOR` 中打开最近一条（或指定 ID 的）粘贴，**原地更新**该条目：ID、类型、标签均保持不变。HTML/RTF 编辑其源码且保持原类型，链接编辑 URL，颜色编辑 `#RRGGBBAA` 值。保存但未修改则不更新。与在应用内编辑一致，修改不会重新同步到已收到原条目的设备。 |
 | `delete <id>` | 按 ID 删除一条粘贴。 |
 | `devices` | 列出已配对设备及连接状态。 |
 | `devices remove <id>` | 解除与某设备的配对（app instance id 的唯一前缀即可），重新配对前不再同步。 |
-| `devices block <id>` | 屏蔽附近某台未配对设备，不再出现在发现列表（等同设备页的 Block，唯一前缀即可）。 |
+| `devices block <id>` | 屏蔽附近某台未配对设备，不再出现在发现列表（等同设备页的屏蔽操作，唯一前缀即可）。 |
 | `devices unblock <id>` | 取消屏蔽某设备，重新允许其出现在发现列表（需要提供完整的 app instance id）。 |
 | `pair` | 与附近设备配对：输入对方屏幕上显示的配对码（见[在终端里配对](#在终端里配对)）。 |
 | `token` | 当其他设备正在与本机配对时，显示本机的 6 位配对码——`pair` 的被配对方（acceptor）对应命令，本机运行 headless 守护进程时必需。`--wait` 阻塞等待配对请求到来（`--timeout` 秒，默认 600）。 |
 | `config` | 查看配置；`config set <key> <value>` 修改配置。 |
 | `tags` | 管理粘贴标签（`create`、`delete`）。 |
 | `version` | 显示 CLI 版本。 |
-| `watch` | 实时流式输出新到达的粘贴（包括从其他设备同步来的条目），每条一行，直到中断。过滤:`--type`（可重复）、`--tag`;`--format line\|json\|id`。 |
+| `watch` | 实时流式输出新到达的粘贴（包括从其他设备同步来的条目），每条一行，直到中断。过滤：`--type`（可重复）、`--tag`；`--format line\|json\|id`。 |
 
 最常用的命令有单字母别名：`c` = `copy`、`p` = `paste`、`h` = `history`。
 
@@ -49,6 +50,9 @@ CLI 二进制随所有桌面安装包一起分发，各平台的差异只在于�
 
 - `--json` — 任意命令输出机器可读的 JSON。
 - `--start` / `--no-start` — 应用未运行时，免询问直接拉起 / 永不拉起。默认行为：交互式终端会询问；非交互场景直接以退出码 3 快速失败（脚本绝不会卡在等待输入上）。
+- `--generate-completion <shell>` — 为 `bash`、`zsh`、`fish`、`powershell` 或 `elvish` 输出补全脚本并退出。
+
+在 Linux 上，桌面端二进制 `crosspaste-linux` 还支持 `--minimize`、`--probe-session` 和 `--trigger <action>`（例如 `crosspaste-linux --trigger show_search`），便于在 Wayland 合成器中绑定全局快捷键。
 
 完整参考请运行 `crosspaste --help` 或 `crosspaste <command> --help`。
 
@@ -79,13 +83,13 @@ crosspaste paste --raw > screenshot.png
 crosspaste paste --raw | magick - -resize 50% small.png
 ```
 
-Windows 上请经 cmd 重定向——`cmd /c "crosspaste paste --raw > shot.png"`——或使用 PowerShell 7.4+。Windows PowerShell 5.1 的 `>` 会把原生命令输出按 UTF-16 文本重编码,损坏二进制数据。
+Windows 上请经 cmd 重定向——微软商店版用 `cmd /c "crosspaste paste --raw > shot.png"`，Inno Setup 安装版或便携 ZIP 版用 `cmd /c "crosspaste-cli paste --raw > shot.png"`——或使用 PowerShell 7.4+。Windows PowerShell 5.1 的 `>` 会把原生命令输出按 UTF-16 文本重编码，损坏二进制数据。
 
 列表与批量处理：
 
 ```sh
-# 一行一个粘贴 ID——配合 xargs
-crosspaste history --format id | xargs -n1 crosspaste delete
+# 一行一个粘贴 ID——配合 xargs（只读示例）
+crosspaste history --format id | xargs -n1 -I{} crosspaste paste {} --summary
 
 # 带过滤的搜索——查询词无需引号
 crosspaste history TODO --type text --sort oldest
@@ -94,16 +98,19 @@ crosspaste history TODO --type text --sort oldest
 crosspaste history TODO --format json | jq '.items[].preview'
 ```
 
-实时响应新粘贴——`watch` 流式输出每一条新条目（本机复制、`crosspaste copy` 写入、或从其他设备同步来的条目），直到中断。不回放已有历史,流从"现在"开始。默认输出为每条一行的净化文本内容（链接类型即 URL 本体）。它是实时信息流而非持久队列——CLI 未运行期间到达的条目不会补发：
+实时响应新粘贴——`watch` 流式输出每一条新条目（本机复制、`crosspaste copy` 写入、或从其他设备同步来的条目），直到中断。不回放已有历史，流从"现在"开始。默认的 `line` 格式输出每条记录的单行预览文本（`preview`：如果条目设置了自定义标题/编辑名，会优先输出标题而非原始存储内容）。脚本需要获取原始 URL 或原始内容时，请使用 `--format id` 并结合 `paste --raw` 读取。`watch` 是实时信息流而非持久队列——CLI 未运行期间到达的条目不会补发：
 
 ```sh
-# 自动下载任意设备上复制的视频链接
-crosspaste watch --type link | xargs -n1 yt-dlp
+# 自动下载任意设备上复制的视频链接（按 ID 取原始 URL，避免传入自定义标题）
+crosspaste watch --type link --format id | while IFS= read -r id; do
+  url="$(crosspaste paste "$id" --raw --no-newline)"
+  [ -n "$url" ] && yt-dlp -- "$url"
+done
 
 # 每行一个 JSON 对象的完整元数据
 crosspaste watch --format json | jq '.preview'
 
-# 需要精确字节时：从流中取 ID,再逐条取原始内容
+# 需要精确字节时：从流中取 ID，再逐条取原始内容
 crosspaste watch --format id | while read -r id; do
   crosspaste paste "$id" --raw > "paste-$id.txt"
 done
@@ -157,15 +164,13 @@ crosspaste pair
 
 ## headless 守护进程（Linux 服务器）
 
-CrossPaste 也能在没有图形会话的机器上运行——例如通过 SSH 访问的 Linux 服务器。它就是同一个应用以 headless 模式（`--headless`）启动：完整的同步引擎、粘贴历史数据库和 CLI 端点，只是没有窗口、不接触系统剪贴板。在这样的机器上，`crosspaste copy` 直接把内容写入历史并同步到已配对设备；`crosspaste paste --raw` 取回你在其他设备上复制的内容。
-
-headless 模式是自动检测的：机器上没有 `DISPLAY`/`WAYLAND_DISPLAY` 时，即使不带参数也会进入 headless 模式。
+CrossPaste 也能在没有图形会话的机器上运行——例如通过 SSH 访问的 Linux 服务器。只需以 `--headless` 启动自带的 `crosspaste` 二进制：完整的同步引擎、粘贴历史数据库和 CLI 端点，无需图形界面也不依赖系统剪贴板。在这样的机器上，`crosspaste copy` 直接把内容写入历史并同步到已配对设备；`crosspaste paste --raw` 取回你在其他设备上复制的内容。
 
 ### 快速开始
 
 运行守护进程有两条互斥的路径：让 CLI 按需拉起（本节），或交给 systemd 托管（[下一节](#用-systemd-用户服务常驻)）。二选一——如果你想要守护进程被托管、开机自启，请跳过 CLI 拉起，直接配置 systemd 单元。
 
-按需拉起路径：按[安装](#安装)一节装好 deb（或解压 tarball），然后运行任意需要守护进程的命令（唯一例外是 `status`，它刻意永不自动拉起）：
+按需拉起路径：按[安装](#安装)一节装好 deb/rpm（或解压 tarball），然后运行任意需要守护进程的命令（唯一例外是 `status`，它刻意永不自动拉起）：
 
 ```sh
 crosspaste history
@@ -196,7 +201,7 @@ kill "$(cat ~/.local/share/.crosspaste/crosspaste.pid)"   # 优雅停机（SIGTE
 Description=CrossPaste headless daemon
 
 [Service]
-# deb 安装路径；tarball 用 <安装目录>/bin/crosspaste
+# deb/rpm 安装路径；tarball 用 <安装目录>/bin/crosspaste
 ExecStart=/usr/lib/crosspaste/bin/crosspaste --headless
 Restart=on-failure
 
@@ -228,7 +233,7 @@ headless 的 macOS 机器很少见，等价方式是 LaunchAgent。只在桌面�
   <key>Label</key><string>com.crosspaste.daemon</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/Applications/CrossPaste.app/Contents/MacOS/CrossPaste</string>
+    <string>/Applications/CrossPaste.app/Contents/Resources/bin/crosspaste-cli</string>
     <string>--headless</string>
   </array>
   <key>RunAtLoad</key><true/>
@@ -242,13 +247,17 @@ headless 的 macOS 机器很少见，等价方式是 LaunchAgent。只在桌面�
 ### 排障
 
 - `crosspaste status` 查看守护进程是否在运行；退出码 3 表示未运行。
-- 日志写入 `~/.local/share/.crosspaste/logs/`（macOS 为 `~/Library/Application Support/CrossPaste/logs/`）。
+- `crosspaste --headless` 将诊断日志输出到 `stderr`（通过 `RUST_LOG` 控制级别，默认 `info`），不会自动写入 `logs/` 文件目录：
+  - 前台运行：执行 `RUST_LOG=debug crosspaste --headless` 直接在终端查看详细日志。
+  - Linux `systemd --user` 服务：通过 `journalctl --user -u crosspaste` 查看日志。
+  - macOS `launchd` LaunchAgent：如需落盘保存日志，可在 plist 中添加 `StandardErrorPath`。
+  - 通过 CLI 按需自动拉起后台进程时，子进程的 `stderr` 会被丢弃；排查启动或同步问题时请先停掉后台进程，再改用前台运行或 systemd/launchd 收集日志。
 - 第二个实例会拒绝启动（stderr 报错 + 非零退出码）——包括桌面应用运行时再启动守护进程（图形应用与守护进程是同一用户下的同一个 peer）。
 - 设备发现依赖局域网 mDNS/multicast；`crosspaste pair` 找不到设备时，请检查防火墙以及两台机器是否在同一网段。
 
 ## Shell 补全
 
-CLI 可以为 bash、zsh、fish 生成补全脚本：
+CLI 可以为 `bash`、`zsh`、`fish`、`powershell` 和 `elvish` 生成补全脚本：
 
 ```sh
 # bash（~/.bashrc）
@@ -261,34 +270,43 @@ source <(crosspaste --generate-completion zsh)
 crosspaste --generate-completion fish > ~/.config/fish/completions/crosspaste.fish
 ```
 
+```powershell
+# PowerShell（$PROFILE）—— 微软商店版（`crosspaste`）
+crosspaste --generate-completion powershell | Out-String | Invoke-Expression
+
+# PowerShell（$PROFILE）—— Inno Setup 安装版 / 便携 ZIP 版（`crosspaste-cli`）
+# 生成脚本默认只为 `crosspaste` 注册补全，需要将 `-CommandName` 替换为 `crosspaste-cli`：
+((crosspaste-cli --generate-completion powershell | Out-String) -replace "-CommandName 'crosspaste'", "-CommandName 'crosspaste-cli'") | Invoke-Expression
+```
+
 ## 颜色
 
 人类可读输出使用少量颜色（粘贴类型、设备状态、应用状态）。输出不是终端时自动关闭颜色，并遵循 [`NO_COLOR`](https://no-color.org) 环境变量。
 
 ## 开发
 
-无需打包发行版即可让 CLI 连上开发模式的应用实例：
+无需打包发行版即可让 CLI 连上开发模式的应用或守护进程实例：
 
 ```sh
-# 终端 1：启动 dev 应用（其用户数据目录为 app/.user）
-./gradlew app:run
+# 终端 1：启动 dev headless 守护进程（debug 构建默认使用 .dev-data/）
+cargo run -p crosspaste-cli -- --headless
 
 # 终端 2：用 debug CLI 连接它
-./gradlew :cli:run --args="history -n 5"
+cargo run -p crosspaste-cli -- history -n 5
 ```
 
-`:cli:run` 任务会链接宿主平台的 debug 可执行文件，并把 `CROSSPASTE_USER_DATA_DIR` 指向 `app/.user`，因此 CLI 会发现 dev 实例的 `cli-endpoint.json` 而不是已安装应用的。环境中显式设置的 `CROSSPASTE_USER_DATA_DIR` 优先于默认值；该变量同样适用于直接运行已构建的 CLI 二进制——适合在真实 TTY 下测试（颜色、完整终端宽度）：
+Debug 构建默认使用仓库根目录下的 `.dev-data/` 作为用户数据目录，不会触碰已安装版本的正式数据库。显式设置 `CROSSPASTE_USER_DATA_DIR` 可指定任意目标目录——在直接运行已构建的二进制或同时测试多个本地实例时很有用：
 
 ```sh
-CROSSPASTE_USER_DATA_DIR=app/.user cli/build/bin/macosArm64/debugExecutable/crosspaste-cli.kexe history
+CROSSPASTE_USER_DATA_DIR=.dev-data ./target/debug/crosspaste history
 ```
 
-已加入 PATH 的 CLI 也能自动发现 dev 实例：dev 应用会在已安装应用的默认用户数据目录写入一个 `cli-endpoint.dev.json` 指针文件，当已安装应用不在运行时，CLI 会回退探测它（stderr 会提示当前连接的是 dev 实例）。已安装应用在运行时始终优先；两者同时运行时可用 `CROSSPASTE_USER_DATA_DIR` 强制指向 dev 实例。
+已加入 PATH 的 CLI 也能自动发现 dev 实例：debug 构建会在已安装应用的默认用户数据目录写入一个 `cli-endpoint.dev.json` 指针文件，当已安装应用不在运行时，CLI 会回退探测它（stderr 会提示当前连接的是 dev 实例）。已安装应用在运行时始终优先；两者同时运行时可用 `CROSSPASTE_USER_DATA_DIR` 强制指向 dev 实例。
 
-经 Gradle 转发的输出不是 TTY，CLI 探测不到窗口宽度，会回退到 79 列。可通过 `COLUMNS` 显式传入宽度（stdout 非交互时 CLI 都会遵循它）：
+当 stdout 不是 TTY 时，可通过 `COLUMNS` 显式传入宽度（stdout 非交互时 CLI 都会遵循它）：
 
 ```sh
-COLUMNS=$(tput cols) ./gradlew :cli:run --args="history"
+COLUMNS=$(tput cols) cargo run -p crosspaste-cli -- history
 ```
 
-设置了该覆盖变量后，CLI 不会再提示自动启动应用（那会启动已安装的正式版）；请自行启动目标实例。
+设置了 `CROSSPASTE_USER_DATA_DIR` 后，CLI 不会再提示自动启动已安装的正式版；请自行启动目标实例。

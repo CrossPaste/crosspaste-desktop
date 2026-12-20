@@ -1,0 +1,17 @@
+.git
+.github
+.idea
+.vscode
+.dev-data
+.DS_Store
+ai
+target
+target-*
+apps/macos/.build
+apps/macos/dist
+apps/windows/dist
+apps/windows/**/bin
+apps/windows/**/obj
+apps/linux/dist
+**/__pycache__
+**/*.pyc

@@ -1,0 +1,31 @@
+[package]
+name = "crosspaste-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Protocol data objects, paste model and codecs shared by CrossPaste Native Desktop"
+
+[dependencies]
+base64.workspace = true
+indexmap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# The local date that names a paste's storage directory (Kotlin uses kotlinx-datetime).
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Word segmentation for the paste search index (Kotlin uses ICU4J's word BreakIterator).
+icu_properties = "2"
+icu_segmenter = "2"
+# HTML text for search and summaries (Kotlin uses ksoup). `html5ever` and `ego-tree` are
+# scraper's own parser and tree, named directly for the parse options and tree edits.
+ego-tree.workspace = true
+html5ever.workspace = true
+scraper.workspace = true
+# The `\fcharset` code pages of RTF text (Kotlin uses the JDK charsets).
+encoding_rs.workspace = true
+# URL validity for the URL-item heuristic (Kotlin uses `java.net.URI`/`URL`).
+url = "2"
+
+[dev-dependencies]
+tempfile = { workspace = true }

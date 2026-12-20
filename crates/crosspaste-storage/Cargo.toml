@@ -1,0 +1,19 @@
+[package]
+name = "crosspaste-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "CrossPaste database: the legacy Kotlin schema, its migrations, and the DAOs"
+
+[dependencies]
+# `bundled`: one SQLite build on every platform, with FTS5 (the paste search index needs it).
+# `hooks`: SQLite update/commit/rollback hooks for reactive paste history change notifications.
+rusqlite = { version = "0.42", features = ["bundled", "hooks"] }
+crosspaste-core = { path = "../crosspaste-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
+tracing = { workspace = true }

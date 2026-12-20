@@ -1,0 +1,319 @@
+//! Port of Kotlin `UserDataPathProvider` (with `PathProvider`), the parts that find and delete
+//! a paste's files: the storage roots, `deletePasteDirectories`, `FileUtils.createPasteRelativePath`,
+//! and `isInside`. Placing received files, icons, and temp files come with sync.
+//!
+//! Kotlin reads the storage root from the config on every call; here it is fixed when the
+//! provider is created, since Rust does not change the config at runtime yet. Kotlin's
+//! `resolve` creates the root directory it returns (`autoCreate`); this one never does, because
+//! only deleting uses it so far (see "Deleting a paste never creates directories" in
+//! `docs/rewrite/divergences/data-and-storage.md`).
+
+use std::path::{Path, PathBuf};
+
+use crosspaste_core::paste::{PasteCoordinate, PasteData, PasteItem};
+use crosspaste_core::time::local_ymd;
+
+/// Kotlin `AppFileType`, the variants with a directory of their own under the storage root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppFileType {
+    File,
+    Image,
+    Data,
+    Html,
+    OpenGraph,
+    Rtf,
+    Icon,
+    Favicon,
+    FileExtIcon,
+    Video,
+    Temp,
+    Marketing,
+    Plugin,
+}
+
+impl AppFileType {
+    fn dir_name(self) -> &'static str {
+        match self {
+            AppFileType::File => "files",
+            AppFileType::Image => "images",
+            AppFileType::Data => "data",
+            AppFileType::Html => "html",
+            AppFileType::OpenGraph => "opengraph",
+            AppFileType::Rtf => "rtf",
+            AppFileType::Icon => "icons",
+            AppFileType::Favicon => "favicon",
+            AppFileType::FileExtIcon => "file_ext_icons",
+            AppFileType::Video => "videos",
+            AppFileType::Temp => "temp",
+            AppFileType::Marketing => "marketing",
+            AppFileType::Plugin => "plugins",
+        }
+    }
+}
+
+/// The roots that lay files out per paste (`<appInstanceId>/<date>/<id>`).
+const PASTE_DIRECTORY_FILE_TYPES: [AppFileType; 3] = [
+    AppFileType::File,
+    AppFileType::Image,
+    AppFileType::OpenGraph,
+];
+
+pub struct UserDataPathProvider {
+    storage_root: PathBuf,
+}
+
+impl UserDataPathProvider {
+    /// `storage_root` is Kotlin `getUserDataPath()` (`crosspaste-app::paths::storage_root`).
+    pub fn new(storage_root: PathBuf) -> Self {
+        Self { storage_root }
+    }
+
+    /// Kotlin `getUserDataPath()`: the storage root.
+    pub fn storage_root(&self) -> &Path {
+        &self.storage_root
+    }
+
+    /// The directory of `app_file_type` under the storage root (not created).
+    pub fn resolve(&self, app_file_type: AppFileType) -> PathBuf {
+        self.storage_root.join(app_file_type.dir_name())
+    }
+
+    /// Whether a destination lies in managed storage, including when reached by an alias.
+    pub fn contains(&self, path: &Path) -> bool {
+        is_inside(path, &self.storage_root)
+    }
+
+    /// Deletes the managed-storage directories a paste owns: `<appInstanceId>/<date>/<id>`
+    /// under each root that lays files out per paste. Paste ids are AUTOINCREMENT, so such a
+    /// directory never holds another paste's files. This reclaims what deleting the listed
+    /// files leaves behind: files of a copy that failed partway (its row still holds
+    /// placeholder items), the FILE-side directory of files moved to IMAGE, and derived files
+    /// older versions wrote next to an image.
+    ///
+    /// Only for deleting a whole paste: a plugin dropping one item must not take the directory
+    /// its sibling items live in.
+    pub fn delete_paste_directories(&self, paste_data: &PasteData) {
+        self.delete_paste_directories_except(paste_data, &[]);
+    }
+
+    /// Like [`Self::delete_paste_directories`], but leaves intact any directory that contains one
+    /// of `protected_paths` (for example, managed files still referenced by another active paste).
+    pub fn delete_paste_directories_except(
+        &self,
+        paste_data: &PasteData,
+        protected_paths: &[PathBuf],
+    ) {
+        if paste_data.id <= 0 {
+            return;
+        }
+        let paste_coordinate = paste_data.paste_coordinate();
+        let id = paste_data.id.to_string();
+        let coordinate_dir = Path::new(&create_paste_relative_path(&paste_coordinate, "_"))
+            .parent()
+            .map(Path::to_path_buf);
+        // The date in stored paths can differ from the coordinate's (updateCreateTime)
+        let stored_dirs = paste_data
+            .appear_items()
+            .filter_map(|item| match item {
+                PasteItem::Files(files) | PasteItem::Images(files) if files.base_path.is_none() => {
+                    Some(&files.relative_path_list)
+                }
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|path| owned_managed_relative_segments(path, &paste_coordinate))
+            .map(|segments| segments[..3].iter().collect::<PathBuf>());
+        let mut paste_dirs: Vec<PathBuf> = Vec::new();
+        for dir in coordinate_dir.into_iter().chain(stored_dirs) {
+            if !paste_dirs.contains(&dir) {
+                paste_dirs.push(dir);
+            }
+        }
+        for app_file_type in PASTE_DIRECTORY_FILE_TYPES {
+            let root = self.resolve(app_file_type);
+            if !root.exists() {
+                continue;
+            }
+            for paste_dir in &paste_dirs {
+                if paste_dir
+                    .iter()
+                    .any(|segment| segment == ".." || segment == ".")
+                {
+                    continue;
+                }
+                let target_dir = root.join(paste_dir);
+                if std::fs::symlink_metadata(&target_dir).is_err() {
+                    continue;
+                }
+                delete_path_under_except(&target_dir, &root, protected_paths);
+            }
+        }
+
+        // Remove any exported `<temp>/<id>.rtf` preview file materialized when opening this paste.
+        let temp_root = self.resolve(AppFileType::Temp);
+        if let Ok(temp_meta) = std::fs::symlink_metadata(&temp_root)
+            && temp_meta.is_dir()
+            && !temp_meta.file_type().is_symlink()
+        {
+            let rtf_temp = temp_root.join(format!("{id}.rtf"));
+            let rtf_protected = protected_paths
+                .iter()
+                .any(|protected| is_inside(&rtf_temp, protected));
+            if !rtf_protected
+                && let Ok(file_meta) = std::fs::symlink_metadata(&rtf_temp)
+                && file_meta.is_file()
+                && !file_meta.file_type().is_symlink()
+            {
+                let _ = std::fs::remove_file(&rtf_temp);
+            }
+        }
+    }
+}
+
+/// Kotlin `FileUtils.createPasteRelativePath`: `<appInstanceId>/<yyyy-MM-dd>/<id>/<fileName>`,
+/// with the date of the paste's creation in the system time zone.
+pub fn create_paste_relative_path(coordinate: &PasteCoordinate, file_name: &str) -> String {
+    [
+        coordinate.app_instance_id.as_str(),
+        &local_ymd(coordinate.create_time),
+        &coordinate.id.to_string(),
+        file_name,
+    ]
+    .iter()
+    .collect::<PathBuf>()
+    .to_string_lossy()
+    .into_owned()
+}
+
+/// A stored relative path as okio reads it: `/` and `\` both separate segments on every
+/// platform, so a path stored on Windows resolves on macOS and Linux too.
+pub(crate) fn stored_path_segments(path: &str) -> Vec<&str> {
+    path.split(['/', '\\'])
+        .filter(|segment| !segment.is_empty())
+        .collect()
+}
+
+fn is_absolute_stored_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with(['/', '\\'])
+        || Path::new(path).is_absolute()
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
+/// Returns the segments of `relative_path` when it is non-empty, not absolute, and contains no
+/// `.` or `..` traversal components.
+pub(crate) fn safe_relative_segments(relative_path: &str) -> Option<Vec<&str>> {
+    if is_absolute_stored_path(relative_path) {
+        return None;
+    }
+    let segments = stored_path_segments(relative_path);
+    if segments.is_empty()
+        || segments
+            .iter()
+            .any(|segment| *segment == ".." || *segment == ".")
+    {
+        return None;
+    }
+    Some(segments)
+}
+
+/// Kotlin `ownedManagedRelativeSegments`: returns the path segments of `relative_path` when it is
+/// a safe relative managed-storage path owned by `owner_coordinate`
+/// (`<appInstanceId>/<date>/<id>/<file...>`), or `None` if the path is absolute, traverses with
+/// `.`/`..`, or belongs to another paste or device.
+pub(crate) fn owned_managed_relative_segments<'a>(
+    relative_path: &'a str,
+    owner_coordinate: &PasteCoordinate,
+) -> Option<Vec<&'a str>> {
+    if owner_coordinate.id <= 0 {
+        return None;
+    }
+    let segments = safe_relative_segments(relative_path)?;
+    if segments.len() <= 3 {
+        return None;
+    }
+    if segments[0] != owner_coordinate.app_instance_id
+        || segments[2] != owner_coordinate.id.to_string()
+    {
+        return None;
+    }
+    Some(segments)
+}
+
+/// Deletes `path` (a directory with its contents) only when it lies strictly under `root`,
+/// after resolving `..` and symbolic links. Paths stored in rows can come from other devices,
+/// so a stored path that is absolute, climbs out with `..`, names a drive, or names the root
+/// itself deletes nothing. A missing path is not an error; any failure is ignored, as Kotlin's
+/// `FileUtils.deleteFile` is by its callers.
+pub(crate) fn delete_file_under(path: &Path, root: &Path) {
+    delete_path_under_except(path, root, &[]);
+}
+
+/// Deletes `path` strictly under `root`, preserving any entry in `protected_paths` and its
+/// ancestor directories while recursively pruning all unprotected sibling files and
+/// subdirectories inside a partially protected directory.
+pub(crate) fn delete_path_under_except(path: &Path, root: &Path, protected_paths: &[PathBuf]) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !is_inside(path, root) || is_inside(root, path) {
+        return;
+    }
+    // If `path` itself is protected (or sits inside a protected ancestor), keep it intact.
+    if protected_paths
+        .iter()
+        .any(|protected| is_inside(path, protected))
+    {
+        return;
+    }
+    let has_protected_descendant = protected_paths
+        .iter()
+        .any(|protected| is_inside(protected, path));
+    if meta.is_dir() && has_protected_descendant {
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                delete_path_under_except(&entry.path(), root, protected_paths);
+            }
+        }
+        let _ = std::fs::remove_dir(path);
+        return;
+    }
+    let _ = if meta.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+}
+
+/// Kotlin `isInside`: whether `child` is `parent` or under it, comparing canonical paths (or
+/// the paths themselves when they cannot be canonicalized), case-insensitively.
+pub(crate) fn is_inside(child: &Path, parent: &Path) -> bool {
+    let canonical_child = with_trailing_separator(child).to_lowercase();
+    let canonical_parent = with_trailing_separator(parent).to_lowercase();
+    canonical_child.starts_with(&canonical_parent)
+}
+
+fn with_trailing_separator(path: &Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = canonical.to_string_lossy();
+    let stripped: std::borrow::Cow<'_, str> = if cfg!(windows) {
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            std::borrow::Cow::Owned(format!(r"\\{unc}"))
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            std::borrow::Cow::Borrowed(rest)
+        } else {
+            raw
+        }
+    } else {
+        raw
+    };
+    let mut text = if cfg!(windows) {
+        stripped.replace('/', "\\")
+    } else {
+        stripped.into_owned()
+    };
+    if !text.ends_with(std::path::MAIN_SEPARATOR) {
+        text.push(std::path::MAIN_SEPARATOR);
+    }
+    text
+}

@@ -1,0 +1,515 @@
+//! Core paste CRUD, state-filtered lookups, optimistic CAS content/metadata updates,
+//! and local same-hash deduplication / release transitions.
+
+use crosspaste_core::paste::{PasteCollection, PasteData, PasteItem, paste_state};
+use crosspaste_core::time::now_epoch_millis;
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, Result, params, params_from_iter};
+
+use super::{
+    DAY_MILLIS, SqlPasteDao, insert_paste_data, mark_deleted_and_queue_delete_tasks,
+    paste_data_from_row, update_file_path,
+};
+use crate::database::immediate;
+use crate::paste::in_list;
+
+/// A paste row paired with the exact raw `pasteAppearItem` and `pasteCollection` column texts
+/// read from SQLite, so optimistic CAS updates match legacy rows whose JSON normalizes upon
+/// re-serialization (for example, string-encoded `extraInfo`).
+#[derive(Debug, Clone)]
+pub struct RawPasteSnapshot {
+    pub paste: PasteData,
+    pub raw_appear_item: Option<String>,
+    pub raw_collection: String,
+}
+
+impl SqlPasteDao {
+    /// Inserts the row and returns its id. `paste_state` overrides the paste's own state. The
+    /// search text is made from the source app and the appear item.
+    pub fn create_paste_data(
+        &self,
+        paste_data: &PasteData,
+        paste_state: Option<i32>,
+    ) -> Result<i64> {
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        let id = insert_paste_data(
+            &tx,
+            paste_data,
+            paste_state.unwrap_or(paste_data.paste_state),
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Kotlin `updateFilePath`: rewrites the items (and so the search text) of a row whose
+    /// files moved, by id.
+    pub fn update_file_path(&self, paste_data: &PasteData) -> Result<()> {
+        update_file_path(&self.database.connection(), paste_data, false).map(|_| ())
+    }
+
+    /// Replaces the appear item and the collection of a loaded row in one guarded statement.
+    /// `expected_hash` is the content hash the editor started from; `expected_paste_data`
+    /// holds the stored values read before the edit, so a write that raced the read is
+    /// refused too. `false` on any conflict, a deleted or loading row, or a row without an
+    /// appear item.
+    pub fn update_paste_content(
+        &self,
+        expected_paste_data: &PasteData,
+        paste_item: &PasteItem,
+        paste_collection: &PasteCollection,
+        paste_search_content: &str,
+        added_size: i64,
+        expected_hash: &str,
+    ) -> Result<bool> {
+        let Some(expected_item) = &expected_paste_data.paste_appear_item else {
+            return Ok(false);
+        };
+        let changed = self.database.connection().execute(
+            "UPDATE PasteDataEntity
+SET pasteAppearItem = :pasteAppearItem,
+    pasteCollection = :pasteCollection,
+    pasteSearchContent = :pasteSearchContent,
+    size = size + :addedSize,
+    hash = :hash
+WHERE id = :id AND
+    pasteState = 1 AND
+    hash = :expectedHash AND
+    pasteAppearItem = :expectedPasteAppearItem AND
+    pasteCollection = :expectedPasteCollection",
+            rusqlite::named_params! {
+                ":pasteAppearItem": paste_item.to_stored_json(),
+                ":pasteCollection": paste_collection.to_stored_json(),
+                ":pasteSearchContent": paste_search_content,
+                ":addedSize": added_size,
+                ":hash": paste_item.hash(),
+                ":id": expected_paste_data.id,
+                ":expectedHash": expected_hash,
+                ":expectedPasteAppearItem": expected_item.to_stored_json(),
+                ":expectedPasteCollection": expected_paste_data.paste_collection.to_stored_json(),
+            },
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Like [`Self::update_paste_content`], but compares against the exact raw `pasteAppearItem`
+    /// and `pasteCollection` column texts captured when reading [`RawPasteSnapshot`]. This keeps
+    /// CAS working on legacy rows whose JSON representation changes when re-serialized (such as
+    /// string-encoded `extraInfo`).
+    pub fn update_paste_content_raw(
+        &self,
+        snapshot: &RawPasteSnapshot,
+        paste_item: &PasteItem,
+        paste_collection: &PasteCollection,
+        paste_search_content: &str,
+        added_size: i64,
+        expected_hash: &str,
+    ) -> Result<bool> {
+        self.update_paste_content_raw_json(
+            snapshot,
+            paste_item,
+            &paste_collection.to_stored_json(),
+            paste_search_content,
+            added_size,
+            expected_hash,
+        )
+    }
+
+    /// Like [`Self::update_paste_content_raw`], but writes a caller-built raw `pasteCollection`
+    /// JSON array string so callers can preserve unknown/undecodable companion entries verbatim.
+    pub fn update_paste_content_raw_json(
+        &self,
+        snapshot: &RawPasteSnapshot,
+        paste_item: &PasteItem,
+        paste_collection_json: &str,
+        paste_search_content: &str,
+        added_size: i64,
+        expected_hash: &str,
+    ) -> Result<bool> {
+        let Some(expected_raw_appear) = snapshot.raw_appear_item.as_deref() else {
+            return Ok(false);
+        };
+        let changed = self.database.connection().execute(
+            "UPDATE PasteDataEntity
+SET pasteAppearItem = :pasteAppearItem,
+    pasteCollection = :pasteCollection,
+    pasteSearchContent = :pasteSearchContent,
+    size = size + :addedSize,
+    hash = :hash
+WHERE id = :id AND
+    pasteState = 1 AND
+    hash = :expectedHash AND
+    pasteAppearItem = :expectedPasteAppearItem AND
+    pasteCollection = :expectedPasteCollection",
+            rusqlite::named_params! {
+                ":pasteAppearItem": paste_item.to_stored_json(),
+                ":pasteCollection": paste_collection_json,
+                ":pasteSearchContent": paste_search_content,
+                ":addedSize": added_size,
+                ":hash": paste_item.hash(),
+                ":id": snapshot.paste.id,
+                ":expectedHash": expected_hash,
+                ":expectedPasteAppearItem": expected_raw_appear,
+                ":expectedPasteCollection": snapshot.raw_collection.as_str(),
+            },
+        )?;
+        if changed > 0 {
+            self.notify_paste_changed();
+        }
+        Ok(changed > 0)
+    }
+
+    /// Replaces the appear item of a loaded row only while the stored item is still exactly
+    /// the one in `expected_paste_data`: stricter than a hash check, since metadata such as a
+    /// title or name is not part of every item hash.
+    pub fn update_paste_appear_item_if_unchanged(
+        &self,
+        expected_paste_data: &PasteData,
+        paste_item: &PasteItem,
+        paste_search_content: &str,
+        added_size: i64,
+    ) -> Result<bool> {
+        let Some(expected_item) = &expected_paste_data.paste_appear_item else {
+            return Ok(false);
+        };
+        let changed = self.database.connection().execute(
+            "UPDATE PasteDataEntity
+SET pasteAppearItem = :pasteAppearItem,
+    pasteSearchContent = :pasteSearchContent,
+    size = size + :addedSize,
+    hash = :hash
+WHERE id = :id AND
+    pasteState = 1 AND
+    hash = :expectedHash AND
+    pasteAppearItem = :expectedPasteAppearItem",
+            rusqlite::named_params! {
+                ":pasteAppearItem": paste_item.to_stored_json(),
+                ":pasteSearchContent": paste_search_content,
+                ":addedSize": added_size,
+                ":hash": paste_item.hash(),
+                ":id": expected_paste_data.id,
+                ":expectedHash": expected_paste_data.hash,
+                ":expectedPasteAppearItem": expected_item.to_stored_json(),
+            },
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Kotlin `updateCreateTime`: moves the row to now, so it lists first.
+    pub fn update_create_time(&self, id: i64) -> Result<()> {
+        self.database.connection().execute(
+            "UPDATE PasteDataEntity\nSET createTime = ?\nWHERE id = ?",
+            params![now_epoch_millis(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_paste_state(&self, id: i64, paste_state: i32) -> Result<()> {
+        self.database.connection().execute(
+            "UPDATE PasteDataEntity\nSET pasteState = ?\nWHERE id = ?",
+            params![paste_state, id],
+        )?;
+        Ok(())
+    }
+
+    /// Kotlin `updatePasteDataToLoaded` (`PasteReleaseService.writeLoadedRow`): a locally
+    /// collected row gets its final items and becomes loaded. `false` when no row has this id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_paste_data_to_loaded(
+        &self,
+        id: i64,
+        paste_appear_item: &PasteItem,
+        paste_collection: &PasteCollection,
+        paste_type: i32,
+        paste_search_content: &str,
+        size: i64,
+        hash: &str,
+    ) -> Result<bool> {
+        let changed = self.database.connection().execute(
+            "UPDATE PasteDataEntity
+SET pasteAppearItem = :pasteAppearItem,
+    pasteCollection = :pasteCollection,
+    pasteState = 1,
+    pasteType = :pasteType,
+    pasteSearchContent = :pasteSearchContent,
+    size = :size,
+    hash = :hash
+WHERE id = :id",
+            rusqlite::named_params! {
+                ":pasteAppearItem": paste_appear_item.to_stored_json(),
+                ":pasteCollection": paste_collection.to_stored_json(),
+                ":pasteType": paste_type,
+                ":pasteSearchContent": paste_search_content,
+                ":size": size,
+                ":hash": hash,
+                ":id": id,
+            },
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Kotlin `getNoDeletePasteData`: a loading or loaded row.
+    pub fn get_no_delete_paste_data(&self, id: i64) -> Result<Option<PasteData>> {
+        self.get_paste_data(id, &[paste_state::LOADING, paste_state::LOADED])
+    }
+
+    /// Reads a non-deleted row together with its exact stored `pasteAppearItem` and
+    /// `pasteCollection` column texts for raw-JSON CAS updates.
+    pub fn get_no_delete_paste_snapshot(&self, id: i64) -> Result<Option<RawPasteSnapshot>> {
+        self.database
+            .connection()
+            .query_row(
+                "SELECT * FROM PasteDataEntity WHERE id = ?1 AND pasteState IN (?2, ?3)",
+                rusqlite::params![id, paste_state::LOADING, paste_state::LOADED],
+                |row| {
+                    let paste = paste_data_from_row(row)?;
+                    let raw_appear_item: Option<String> = row.get("pasteAppearItem")?;
+                    let raw_collection: String = row.get("pasteCollection")?;
+                    Ok(RawPasteSnapshot {
+                        paste,
+                        raw_appear_item,
+                        raw_collection,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn get_loading_paste_data(&self, id: i64) -> Result<Option<PasteData>> {
+        self.get_paste_data(id, &[paste_state::LOADING])
+    }
+
+    /// Kotlin `getLoadedPasteDataBlock`.
+    pub fn get_loaded_paste_data(&self, id: i64) -> Result<Option<PasteData>> {
+        self.get_paste_data(id, &[paste_state::LOADED])
+    }
+
+    /// A row marked deleted and not yet removed.
+    pub fn get_delete_paste_data(&self, id: i64) -> Result<Option<PasteData>> {
+        self.get_paste_data(id, &[paste_state::DELETED])
+    }
+
+    fn get_paste_data(&self, id: i64, states: &[i32]) -> Result<Option<PasteData>> {
+        let sql = format!(
+            "SELECT * FROM PasteDataEntity WHERE id = ?1 AND pasteState IN {}",
+            in_list(2, states.len())
+        );
+        let params: Vec<Value> = std::iter::once(Value::Integer(id))
+            .chain(states.iter().map(|s| Value::Integer(i64::from(*s))))
+            .collect();
+        self.database
+            .connection()
+            .query_row(&sql, params_from_iter(params), paste_data_from_row)
+            .optional()
+    }
+
+    /// The ids among `ids` whose rows exist and are not marked deleted.
+    pub fn filter_existing_ids(&self, ids: &[i64]) -> Result<Vec<i64>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT id FROM PasteDataEntity\nWHERE id IN {} AND pasteState != -1",
+            in_list(1, ids.len())
+        );
+        self.query_ids(&sql, params_from_iter(ids))
+    }
+
+    pub fn get_remote_loading_paste_ids(&self) -> Result<Vec<i64>> {
+        self.query_ids(
+            "SELECT id FROM PasteDataEntity\nWHERE remote = 1 AND pasteState = 0",
+            [],
+        )
+    }
+
+    /// Kotlin `getDeletedPasteIds`: returns all paste row ids currently in `PasteState::DELETED`.
+    pub fn get_deleted_paste_ids(&self) -> Result<Vec<i64>> {
+        self.query_ids("SELECT id FROM PasteDataEntity\nWHERE pasteState = -1", [])
+    }
+
+    pub fn get_latest_loaded_paste_data(&self) -> Result<Option<PasteData>> {
+        self.database
+            .connection()
+            .query_row(
+                "SELECT * FROM PasteDataEntity WHERE pasteState = 1 ORDER BY createTime DESC, id DESC LIMIT 1",
+                [],
+                paste_data_from_row,
+            )
+            .optional()
+    }
+
+    /// Loaded, untagged rows from the last day with the same content, while `exclude_id` is
+    /// itself still loaded: when two copies are released at once, the one retired first must
+    /// not retire the other.
+    pub fn get_same_hash_paste_data_ids(
+        &self,
+        hash: &str,
+        paste_type: i32,
+        exclude_id: i64,
+    ) -> Result<Vec<i64>> {
+        same_hash_paste_data_ids(&self.database.connection(), hash, paste_type, exclude_id)
+    }
+
+    /// A loaded, locally collected row with the same content created inside
+    /// (`min_create_time`, `max_create_time`): the keep-first dedup probe.
+    pub fn get_recent_same_hash_local_paste_id(
+        &self,
+        hash: &str,
+        paste_type: i32,
+        min_create_time: i64,
+        max_create_time: i64,
+        exclude_id: i64,
+    ) -> Result<Option<i64>> {
+        self.database
+            .connection()
+            .query_row(
+                "SELECT id FROM PasteDataEntity
+WHERE hash = ? AND
+    pasteType = ? AND
+    pasteState = 1 AND
+    remote = 0 AND
+    createTime > ? AND
+    createTime < ? AND
+    id != ?
+LIMIT 1",
+                params![
+                    hash,
+                    paste_type,
+                    min_create_time,
+                    max_create_time,
+                    exclude_id
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
+    /// Kotlin `PasteReleaseService.markDeleteSameHash` without reference files: a new local
+    /// paste retires the loaded, untagged rows of the same type and hash from the last day. The
+    /// probe and the marks share one write transaction, so a concurrent release of the same
+    /// content sees this one's result. Returns the queued delete tasks.
+    pub fn mark_delete_same_hash(&self, id: i64, paste_type: i32, hash: &str) -> Result<Vec<i64>> {
+        self.mark_delete_same_hash_unless(id, paste_type, hash, |_| false)
+    }
+
+    /// [`Self::mark_delete_same_hash`], keeping the rows `keep` selects (Kotlin's `ownsAnyFile`
+    /// for a reference to files another row owns). `keep` runs inside the write transaction.
+    pub fn mark_delete_same_hash_unless(
+        &self,
+        id: i64,
+        paste_type: i32,
+        hash: &str,
+        keep: impl Fn(&PasteData) -> bool,
+    ) -> Result<Vec<i64>> {
+        if hash.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        let mut ids = Vec::new();
+        for same in same_hash_paste_data_ids(&tx, hash, paste_type, id)? {
+            let row = tx
+                .query_row(
+                    "SELECT * FROM PasteDataEntity WHERE id = ?1 AND pasteState != -1",
+                    [same],
+                    paste_data_from_row,
+                )
+                .optional()?;
+            if !row.as_ref().is_some_and(&keep) {
+                ids.push(same);
+            }
+        }
+        let tasks = if ids.is_empty() {
+            Vec::new()
+        } else {
+            mark_deleted_and_queue_delete_tasks(&tx, &ids)?
+        };
+        tx.commit()?;
+        Ok(tasks)
+    }
+
+    /// Kotlin's discard of a duplicate local image (`releaseLocalImageDeduped`): the row gets its
+    /// final items, so deleting it clears the files just written, and is marked deleted with
+    /// its delete task, in one transaction. Returns the queued task.
+    #[allow(clippy::too_many_arguments)]
+    pub fn discard_loaded_duplicate(
+        &self,
+        id: i64,
+        paste_appear_item: &PasteItem,
+        paste_collection: &PasteCollection,
+        paste_type: i32,
+        size: i64,
+        hash: &str,
+    ) -> Result<Vec<i64>> {
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        tx.execute(
+            "UPDATE PasteDataEntity
+SET pasteAppearItem = :pasteAppearItem,
+    pasteCollection = :pasteCollection,
+    pasteState = 1,
+    pasteType = :pasteType,
+    pasteSearchContent = NULL,
+    size = :size,
+    hash = :hash
+WHERE id = :id",
+            rusqlite::named_params! {
+                ":pasteAppearItem": paste_appear_item.to_stored_json(),
+                ":pasteCollection": paste_collection.to_stored_json(),
+                ":pasteType": paste_type,
+                ":size": size,
+                ":hash": hash,
+                ":id": id,
+            },
+        )?;
+        let tasks = mark_deleted_and_queue_delete_tasks(&tx, &[id])?;
+        tx.commit()?;
+        Ok(tasks)
+    }
+}
+
+pub(super) fn same_hash_paste_data_ids(
+    conn: &Connection,
+    hash: &str,
+    paste_type: i32,
+    exclude_id: i64,
+) -> Result<Vec<i64>> {
+    let mut statement = conn.prepare(
+        "SELECT id FROM PasteDataEntity
+WHERE hash = :hash AND
+    pasteType = :pasteType AND
+    pasteState != -1 AND
+    pasteState = 1 AND
+    createTime > :createTime AND
+    id != :id AND
+    NOT EXISTS (
+        SELECT 1 FROM PasteTagEntity
+        WHERE PasteTagEntity.pasteId = PasteDataEntity.id
+    ) AND
+    EXISTS (
+        SELECT 1 FROM PasteDataEntity AS probe
+        WHERE probe.id = :id AND probe.pasteState = 1
+    )",
+    )?;
+    statement
+        .query_map(
+            rusqlite::named_params! {
+                ":hash": hash,
+                ":pasteType": paste_type,
+                ":createTime": now_epoch_millis() - DAY_MILLIS,
+                ":id": exclude_id,
+            },
+            |row| row.get(0),
+        )?
+        .collect()
+}
+
+pub(super) fn retire_same_hash(conn: &Connection, paste: &PasteData, local_id: i64) -> Result<()> {
+    if !paste.hash.is_empty() {
+        let matches = same_hash_paste_data_ids(conn, &paste.hash, paste.paste_type, local_id)?;
+        if !matches.is_empty() {
+            mark_deleted_and_queue_delete_tasks(conn, &matches)?;
+        }
+    }
+    Ok(())
+}

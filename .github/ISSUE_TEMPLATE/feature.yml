@@ -17,7 +17,7 @@ body:
     id: alternative-solution
     attributes:
       label: Alternatives
-      description: Describe the alternative solutions or features you have considered
+      description: Describe the alternative solutions or features you have considered.
     validations:
       required: false
   - type: dropdown

@@ -1,0 +1,56 @@
+# Multi-stage EL9 (Rocky Linux 9, glibc 2.34) packaging & build image for CrossPaste Linux.
+#
+# Targets:
+#   - `rpm-tools`: lightweight RPM packaging, GPG signing, and dnf repository generation image.
+#   - `builder`:   full EL9 Rust + GTK4 build environment producing glibc <= 2.34 binaries,
+#                  signed RPMs, portable tarballs, and distro-independent AppImages.
+#
+# Pinned multi-arch manifest list works on both x86_64 CI runners and arm64 developer hosts.
+FROM quay.io/rockylinux/rockylinux:9.8@sha256:8101994123cf3d0a8fee517bee7f39e555c7d92bd2d9eb3303cc988a0eeed00f AS rpm-tools
+
+RUN dnf install -y \
+        rpm-build \
+        rpm-sign \
+        binutils \
+        gnupg2 \
+        createrepo_c \
+        cpio \
+        file \
+        tar \
+        gzip \
+        xz \
+        desktop-file-utils \
+        python3 \
+    && dnf clean all
+
+WORKDIR /workspace
+
+FROM rpm-tools AS builder
+
+RUN dnf install -y dnf-plugins-core \
+    && dnf config-manager --set-enabled crb \
+    && dnf install -y epel-release \
+    && dnf install -y \
+        gcc \
+        gcc-c++ \
+        make \
+        cmake \
+        pkgconf-pkg-config \
+        gtk4-devel \
+        dbus-devel \
+        patchelf \
+        xorg-x11-server-Xvfb \
+        dbus-daemon \
+        hicolor-icon-theme \
+    && dnf clean all
+
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable -c clippy \
+    && rustc --version \
+    && cargo --version \
+    && cargo clippy --version
+
+WORKDIR /workspace

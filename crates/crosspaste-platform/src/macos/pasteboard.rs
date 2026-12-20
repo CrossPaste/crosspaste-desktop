@@ -1,0 +1,851 @@
+//! The macOS pasteboard through AppKit's `NSPasteboard`, read item by item with the modern
+//! `NSPasteboardItem` API.
+//!
+//! The Kotlin desktop reads it through AWT, whose `DataFlavor` mapping and decoding add values
+//! of their own (see `docs/rewrite/divergences/capture.md`). This reader takes the content as
+//! the pasteboard gives it, normalized the way the capture pipeline expects:
+//! the text of every item joined by a newline (as AppKit's pasteboard-level string is), the
+//! HTML, RTF, and URL of the first item that has one, the file of every item with a file URL,
+//! and the PNG (else TIFF) image of the first item with one that decodes.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2_app_kit::{
+    NSPasteboard, NSPasteboardItem, NSPasteboardWriting, NSRunningApplication, NSWorkspace,
+};
+use objc2_foundation::{NSArray, NSBundle, NSData, NSDictionary, NSString, NSURL};
+
+use crate::image::ImageWriter;
+use crate::macos::image::MacosImageWriter;
+use crate::pasteboard::markers::{
+    APPLE_UNIVERSAL_CLIPBOARD_TYPE as REMOTE_CLIPBOARD, APPLE_XCODE_SYNC_TYPE as DEVICE_SYNC,
+    MACOS_CONCEALED_TYPES as CONCEALED, MACOS_CROSSPASTE_TYPE as CROSSPASTE,
+    MACOS_PASTEBOARD_SOURCE_TYPE as PASTEBOARD_SOURCE,
+};
+use crate::pasteboard::{
+    ActiveApp, Pasteboard, PasteboardChange, PasteboardContents, RemoteSource, Representation,
+};
+
+const UTF8_TEXT: &str = "public.utf8-plain-text";
+const UTF16_TEXT: &str = "public.utf16-plain-text";
+const HTML: &str = "public.html";
+const RTF: &str = "public.rtf";
+const URL: &str = "public.url";
+const FILE_URL: &str = "public.file-url";
+const PNG: &str = "public.png";
+const TIFF: &str = "public.tiff";
+
+/// The general pasteboard, or a named one (a private pasteboard for tests and harnesses, which
+/// nothing else reads or records).
+#[derive(Debug, Clone)]
+pub struct MacosPasteboard {
+    name: Option<String>,
+}
+
+impl MacosPasteboard {
+    /// The system clipboard.
+    pub fn general() -> Self {
+        Self { name: None }
+    }
+
+    /// A pasteboard of this name, created on first use. Call [`MacosPasteboard::release`] when
+    /// done with it.
+    pub fn named(name: &str) -> Self {
+        Self {
+            name: Some(name.to_owned()),
+        }
+    }
+
+    // NSPasteboard objects are not `Send`; looking one up per call keeps this type thread-safe.
+    fn pasteboard(&self) -> Retained<NSPasteboard> {
+        match &self.name {
+            None => NSPasteboard::generalPasteboard(),
+            Some(name) => NSPasteboard::pasteboardWithName(&NSString::from_str(name)),
+        }
+    }
+
+    /// Drops a named pasteboard from the pasteboard server. No effect on the general one.
+    pub fn release(&self) {
+        if self.name.is_some() {
+            autoreleasepool(|_| {
+                let pasteboard = self.pasteboard();
+                // SAFETY: `releaseGlobally` takes no arguments and returns nothing; objc2 does not
+                // bind it.
+                let () = unsafe { objc2::msg_send![&*pasteboard, releaseGlobally] };
+            });
+        }
+    }
+}
+
+fn item_types(item: &NSPasteboardItem) -> Vec<String> {
+    item.types().iter().map(|t| t.to_string()).collect()
+}
+
+fn item_data(item: &NSPasteboardItem, data_type: &str) -> Option<Vec<u8>> {
+    item.dataForType(&NSString::from_str(data_type))
+        .map(|data| data.to_vec())
+}
+
+/// UTF-16 plain text in the byte order a byte-order mark gives, native order without one.
+fn decode_utf16(bytes: &[u8]) -> String {
+    let (bytes, big_endian) = match bytes {
+        [0xFE, 0xFF, rest @ ..] => (rest, true),
+        [0xFF, 0xFE, rest @ ..] => (rest, false),
+        _ => (bytes, cfg!(target_endian = "big")),
+    };
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| {
+            if big_endian {
+                u16::from_be_bytes(pair)
+            } else {
+                u16::from_le_bytes(pair)
+            }
+        })
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+fn item_text(item: &NSPasteboardItem, types: &[String]) -> Option<String> {
+    if types.iter().any(|t| t == UTF8_TEXT) {
+        return item_data(item, UTF8_TEXT).map(|data| String::from_utf8_lossy(&data).into_owned());
+    }
+    if types.iter().any(|t| t == UTF16_TEXT) {
+        return item_data(item, UTF16_TEXT).map(|data| decode_utf16(&data));
+    }
+    None
+}
+
+/// The URL as `NSURL` reads it: AppKit percent-encodes what a URL cannot hold (a space). Text
+/// that is not an absolute URL is not one. The scheme is lowercased, its canonical form
+/// (RFC 3986 section 6.2.2.1), which `NSURL` leaves as written. An empty authority is dropped
+/// (`file:///tmp` is `file:/tmp`), as `java.net.URL` writes it, so a URL item hashes as one
+/// another CrossPaste desktop captured.
+fn normalize_url(text: &str) -> Option<String> {
+    let url = NSURL::URLWithString(&NSString::from_str(text))?;
+    let scheme = url.scheme()?.to_string();
+    let absolute = url.absoluteString()?.to_string();
+    let rest = absolute.get(scheme.len()..)?;
+    let rest = match rest.strip_prefix("://") {
+        Some(path) if path.starts_with('/') => format!(":{path}"),
+        _ => rest.to_owned(),
+    };
+    Some(format!("{}{rest}", scheme.to_ascii_lowercase()))
+}
+
+/// The local path of a `public.file-url` item, decoded, and its path-based URL, normalized.
+/// Finder writes a file reference URL (`file:///.file/id=...`), which is resolved to the path it
+/// stands for, as AWT's `x-java-url` gives it.
+fn file_path_and_url(data: &[u8]) -> Option<(PathBuf, Option<String>)> {
+    let url = NSURL::URLWithString(&NSString::from_str(&String::from_utf8_lossy(data)))?;
+    if !url.isFileURL() {
+        return None;
+    }
+    let url = url.filePathURL()?;
+    let path = PathBuf::from(url.path()?.to_string());
+    let normalized = url
+        .absoluteString()
+        .and_then(|s| normalize_url(&s.to_string()));
+    Some((path, normalized))
+}
+
+/// The item's PNG, else its TIFF, when ImageIO decodes it.
+fn item_image(item: &NSPasteboardItem, types: &[String]) -> Option<Vec<u8>> {
+    [PNG, TIFF]
+        .into_iter()
+        .filter(|t| types.iter().any(|have| have == t))
+        .filter_map(|t| item_data(item, t))
+        .find(|data| super::image::decode(data).is_some())
+}
+
+fn dict_string(dict: &NSDictionary<NSString, AnyObject>, key: &str) -> Option<String> {
+    let value = dict.objectForKey(&NSString::from_str(key))?;
+    let s = value.downcast::<NSString>().ok()?;
+    let text = s.to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Resolves an application bundle's display name matching Kotlin `MacosApi.swift`
+/// `bundleDisplayName(bundle:url:)`:
+/// `CFBundleDisplayName` (localized → info) → `CFBundleName` (localized → info) → filename stem.
+fn bundle_display_name(bundle: &NSBundle, url: &NSURL) -> Option<String> {
+    if let Some(localized) = bundle.localizedInfoDictionary()
+        && let Some(name) = dict_string(&localized, "CFBundleDisplayName")
+    {
+        return Some(name);
+    }
+    if let Some(info) = bundle.infoDictionary()
+        && let Some(name) = dict_string(&info, "CFBundleDisplayName")
+    {
+        return Some(name);
+    }
+    if let Some(localized) = bundle.localizedInfoDictionary()
+        && let Some(name) = dict_string(&localized, "CFBundleName")
+    {
+        return Some(name);
+    }
+    if let Some(info) = bundle.infoDictionary()
+        && let Some(name) = dict_string(&info, "CFBundleName")
+    {
+        return Some(name);
+    }
+    url.URLByDeletingPathExtension()
+        .and_then(|u| u.lastPathComponent())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Resolves a macOS bundle identifier to its localized application name matching Kotlin
+/// `MacosApi.swift` `resolveAppName(forBundleIdentifier:)`.
+fn resolve_app_name_for_bundle_id(bundle_id: &str) -> Option<String> {
+    let bundle_ns = NSString::from_str(bundle_id);
+    if let Some(running) =
+        NSRunningApplication::runningApplicationsWithBundleIdentifier(&bundle_ns).firstObject()
+        && let Some(name) = running.localizedName()
+    {
+        let text = name.to_string();
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    let url = NSWorkspace::sharedWorkspace().URLForApplicationWithBundleIdentifier(&bundle_ns)?;
+    let bundle = NSBundle::bundleWithURL(&url)?;
+    bundle_display_name(&bundle, &url)
+}
+
+impl Pasteboard for MacosPasteboard {
+    fn change_count(&self) -> i64 {
+        autoreleasepool(|_| self.pasteboard().changeCount() as i64)
+    }
+
+    fn change(&self, known: i64) -> PasteboardChange {
+        autoreleasepool(|_| {
+            let pasteboard = self.pasteboard();
+            let mut change = PasteboardChange {
+                change_count: pasteboard.changeCount() as i64,
+                remote: RemoteSource::Local,
+                from_crosspaste: false,
+                concealed: false,
+                types: Vec::new(),
+            };
+            if change.change_count == known {
+                return change;
+            }
+            let mut seen = HashSet::new();
+            for item in pasteboard
+                .pasteboardItems()
+                .into_iter()
+                .flat_map(|items| items.to_vec())
+            {
+                for data_type in item_types(&item) {
+                    match data_type.as_str() {
+                        REMOTE_CLIPBOARD => change.remote = RemoteSource::UniversalClipboard,
+                        DEVICE_SYNC if change.remote == RemoteSource::Local => {
+                            change.remote = RemoteSource::DeviceSync;
+                        }
+                        CROSSPASTE => change.from_crosspaste = true,
+                        t if CONCEALED.contains(&t) => change.concealed = true,
+                        _ => {}
+                    }
+                    if seen.insert(data_type.clone()) {
+                        change.types.push(data_type);
+                    }
+                }
+            }
+            change
+        })
+    }
+
+    fn read(&self) -> Option<PasteboardContents> {
+        autoreleasepool(|_| {
+            let items = self.pasteboard().pasteboardItems()?;
+            let mut has_type = false;
+            let mut texts = Vec::new();
+            let (mut html, mut rtf, mut url, mut image) = (None, None, None, None);
+            let (mut files, mut file_url) = (Vec::new(), None);
+            for item in items.iter() {
+                let types = item_types(&item);
+                has_type |= !types.is_empty();
+                if let Some(text) = item_text(&item, &types) {
+                    texts.push(text);
+                }
+                let has = |data_type: &str| types.iter().any(|t| t == data_type);
+                if html.is_none() && has(HTML) {
+                    html = item_data(&item, HTML).map(|d| String::from_utf8_lossy(&d).into_owned());
+                }
+                if rtf.is_none() && has(RTF) {
+                    rtf = item_data(&item, RTF).map(|d| String::from_utf8_lossy(&d).into_owned());
+                }
+                if url.is_none() && has(URL) {
+                    url = item_data(&item, URL)
+                        .and_then(|d| normalize_url(&String::from_utf8_lossy(&d)));
+                }
+                if has(FILE_URL)
+                    && let Some(data) = item_data(&item, FILE_URL)
+                    && let Some((path, path_url)) = file_path_and_url(&data)
+                {
+                    if file_url.is_none() {
+                        file_url = path_url;
+                    }
+                    files.push(path);
+                }
+                if image.is_none() {
+                    image = item_image(&item, &types);
+                }
+            }
+            if !has_type {
+                return None;
+            }
+            let mut representations = Vec::new();
+            representations.extend(html.map(Representation::Html));
+            representations.extend(rtf.map(Representation::Rtf));
+            if !texts.is_empty() {
+                representations.push(Representation::Text(texts.join("\n")));
+            }
+            // As AWT's `x-java-url` flavor, a file URL stands for the first file when no item
+            // has a URL of its own.
+            representations.extend(url.or(file_url).map(Representation::Url));
+            if !files.is_empty() {
+                representations.push(Representation::Files(files));
+            }
+            representations.extend(image.map(Representation::Image));
+            Some(PasteboardContents { representations })
+        })
+    }
+
+    fn active_app(&self) -> Option<ActiveApp> {
+        autoreleasepool(|_| {
+            let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+            // As Kotlin's `getCurrentActiveAppInfo`: an app without a bundle identifier is no
+            // source.
+            let bundle_id = app.bundleIdentifier()?.to_string();
+            let name = app.localizedName()?.to_string();
+            Some(ActiveApp { bundle_id, name })
+        })
+    }
+
+    fn explicit_source(&self, expected_change_count: i64) -> Option<ActiveApp> {
+        autoreleasepool(|_| {
+            let pasteboard = self.pasteboard();
+            if pasteboard.changeCount() as i64 != expected_change_count {
+                return None;
+            }
+            let items = pasteboard.pasteboardItems()?;
+            let source_type = NSString::from_str(PASTEBOARD_SOURCE);
+            for item in items.iter() {
+                let Some(raw) = item.stringForType(&source_type) else {
+                    continue;
+                };
+                let bundle_id = raw.to_string();
+                let bundle_id = bundle_id.trim();
+                if bundle_id.is_empty() {
+                    continue;
+                }
+                if let Some(name) = resolve_app_name_for_bundle_id(bundle_id) {
+                    return Some(ActiveApp {
+                        bundle_id: bundle_id.to_owned(),
+                        name,
+                    });
+                }
+            }
+            None
+        })
+    }
+
+    fn app_icon_png(&self, bundle_id: &str) -> Option<Vec<u8>> {
+        autoreleasepool(|_| {
+            let bundle_ns = NSString::from_str(bundle_id);
+            let icon = NSRunningApplication::runningApplicationsWithBundleIdentifier(&bundle_ns)
+                .firstObject()
+                .and_then(|app| app.icon())
+                .or_else(|| {
+                    let workspace = NSWorkspace::sharedWorkspace();
+                    let url = workspace.URLForApplicationWithBundleIdentifier(&bundle_ns)?;
+                    let path = url.path()?;
+                    Some(workspace.iconForFile(&path))
+                })?;
+            let tiff = icon.TIFFRepresentation()?;
+            // SAFETY: `tiff` is an immutable `NSData` kept alive for the entire `encode_png` call.
+            let bytes = unsafe { tiff.as_bytes_unchecked() };
+            MacosImageWriter.encode_png(bytes)
+        })
+    }
+
+    fn write(&self, contents: &PasteboardContents, local_only: bool) -> Option<i64> {
+        autoreleasepool(|_| {
+            let mut text: Option<&str> = None;
+            let mut html: Option<&str> = None;
+            let mut rtf: Option<&str> = None;
+            let mut url: Option<&str> = None;
+            let mut files: Option<&[PathBuf]> = None;
+            let mut image: Option<&[u8]> = None;
+
+            for rep in &contents.representations {
+                match rep {
+                    Representation::Text(s) => text = Some(s.as_str()),
+                    Representation::Html(s) => html = Some(s.as_str()),
+                    Representation::Rtf(s) => rtf = Some(s.as_str()),
+                    Representation::Url(s) => url = Some(s.as_str()),
+                    Representation::Files(paths) if !paths.is_empty() => {
+                        files = Some(paths.as_slice());
+                    }
+                    Representation::Files(_) => {}
+                    Representation::Image(bytes) if !bytes.is_empty() => {
+                        image = Some(bytes.as_slice());
+                    }
+                    Representation::Image(_) => {}
+                }
+            }
+
+            let has_non_file = text.is_some()
+                || html.is_some()
+                || rtf.is_some()
+                || url.is_some()
+                || image.is_some();
+            if files.is_none() && !has_non_file {
+                return None;
+            }
+
+            let populate_primary = |item: &NSPasteboardItem| {
+                if let Some(html) = html {
+                    item.setData_forType(
+                        &NSData::with_bytes(html.as_bytes()),
+                        &NSString::from_str(HTML),
+                    );
+                }
+                if let Some(rtf) = rtf {
+                    item.setData_forType(
+                        &NSData::with_bytes(rtf.as_bytes()),
+                        &NSString::from_str(RTF),
+                    );
+                }
+                if let Some(text) = text {
+                    item.setData_forType(
+                        &NSData::with_bytes(text.as_bytes()),
+                        &NSString::from_str(UTF8_TEXT),
+                    );
+                }
+                if let Some(url) = url {
+                    item.setData_forType(
+                        &NSData::with_bytes(url.as_bytes()),
+                        &NSString::from_str(URL),
+                    );
+                }
+                if let Some(image) = image {
+                    item.setData_forType(&NSData::with_bytes(image), &NSString::from_str(PNG));
+                }
+            };
+
+            let mark_local_only = |item: &NSPasteboardItem| {
+                if local_only {
+                    item.setData_forType(&NSData::new(), &NSString::from_str(CROSSPASTE));
+                }
+            };
+
+            let mut objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = Vec::new();
+            if let Some(paths) = files {
+                for path in paths {
+                    let Some(path_str) = path.to_str() else {
+                        continue;
+                    };
+                    let file_url = NSURL::fileURLWithPath(&NSString::from_str(path_str));
+                    let Some(abs_url) = file_url.absoluteString() else {
+                        continue;
+                    };
+                    let item = NSPasteboardItem::new();
+                    item.setString_forType(&abs_url, &NSString::from_str(FILE_URL));
+                    if objects.is_empty() {
+                        populate_primary(&item);
+                    }
+                    mark_local_only(&item);
+                    objects.push(ProtocolObject::from_retained(item));
+                }
+                if objects.is_empty() && has_non_file {
+                    let item = NSPasteboardItem::new();
+                    populate_primary(&item);
+                    mark_local_only(&item);
+                    objects.push(ProtocolObject::from_retained(item));
+                }
+            } else {
+                let item = NSPasteboardItem::new();
+                populate_primary(&item);
+                mark_local_only(&item);
+                objects.push(ProtocolObject::from_retained(item));
+            }
+
+            if objects.is_empty() {
+                return None;
+            }
+
+            let pasteboard = self.pasteboard();
+            pasteboard.clearContents();
+            if !pasteboard.writeObjects(&NSArray::from_retained_slice(&objects)) {
+                return None;
+            }
+            Some(pasteboard.changeCount() as i64)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl MacosPasteboard {
+        /// Replaces the content with these items, each a list of (type, data), and returns the new
+        /// change count. Written from this process, AppKit serves some conversions itself (plain
+        /// text for RTF-only content), so cross-process tests write through
+        /// `tools/fixture-gen/pasteboard.js` instead.
+        fn set_items(&self, items: &[Vec<(String, Vec<u8>)>]) -> Option<i64> {
+            autoreleasepool(|_| {
+                let pasteboard = self.pasteboard();
+                pasteboard.clearContents();
+                let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = items
+                    .iter()
+                    .map(|entries| {
+                        let item = NSPasteboardItem::new();
+                        for (data_type, data) in entries {
+                            item.setData_forType(
+                                &NSData::with_bytes(data),
+                                &NSString::from_str(data_type),
+                            );
+                        }
+                        ProtocolObject::from_retained(item)
+                    })
+                    .collect();
+                if !objects.is_empty()
+                    && !pasteboard.writeObjects(&NSArray::from_retained_slice(&objects))
+                {
+                    return None;
+                }
+                Some(pasteboard.changeCount() as i64)
+            })
+        }
+    }
+
+    fn with_pasteboard(test: impl FnOnce(&MacosPasteboard)) {
+        let name = format!("com.crosspaste.test.{}", uuid_like());
+        let pasteboard = MacosPasteboard::named(&name);
+        test(&pasteboard);
+        pasteboard.release();
+    }
+
+    fn uuid_like() -> String {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!("{nanos}.{:?}", std::thread::current().id())
+    }
+
+    fn entry(data_type: &str, data: &[u8]) -> (String, Vec<u8>) {
+        (data_type.to_owned(), data.to_vec())
+    }
+
+    #[test]
+    fn reads_text_html_rtf_and_url_of_one_item() {
+        with_pasteboard(|pasteboard| {
+            pasteboard
+                .set_items(&[vec![
+                    entry(URL, b"https://example.com/a b"),
+                    entry(HTML, b"<b>x</b>"),
+                    entry(RTF, b"{\\rtf1 x}"),
+                    entry(UTF8_TEXT, b"x"),
+                ]])
+                .unwrap();
+            let contents = pasteboard.read().unwrap();
+            assert_eq!(
+                contents.representations,
+                vec![
+                    Representation::Html("<b>x</b>".into()),
+                    Representation::Rtf("{\\rtf1 x}".into()),
+                    Representation::Text("x".into()),
+                    Representation::Url("https://example.com/a%20b".into()),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn joins_the_text_of_every_item() {
+        with_pasteboard(|pasteboard| {
+            pasteboard
+                .set_items(&[
+                    vec![entry(UTF8_TEXT, b"first")],
+                    vec![entry(UTF16_TEXT, &[0x73, 0, 0x65, 0, 0x63, 0])],
+                ])
+                .unwrap();
+            assert_eq!(
+                pasteboard.read().unwrap().representations,
+                vec![Representation::Text("first\nsec".into())]
+            );
+        });
+    }
+
+    #[test]
+    fn detects_the_markers_only_when_the_count_moved() {
+        with_pasteboard(|pasteboard| {
+            let count = pasteboard
+                .set_items(&[vec![
+                    entry(UTF8_TEXT, b"secret"),
+                    entry("org.nspasteboard.ConcealedType", b""),
+                    entry(REMOTE_CLIPBOARD, b""),
+                ]])
+                .unwrap();
+            let change = pasteboard.change(count - 1);
+            assert_eq!(change.change_count, count);
+            assert!(change.concealed);
+            assert_eq!(change.remote, RemoteSource::UniversalClipboard);
+            assert!(!change.from_crosspaste);
+            assert!(change.types.iter().any(|t| t == UTF8_TEXT));
+            assert!(
+                change
+                    .types
+                    .iter()
+                    .any(|t| t == "org.nspasteboard.ConcealedType")
+            );
+            assert!(change.types.iter().any(|t| t == REMOTE_CLIPBOARD));
+            let unchanged = pasteboard.change(count);
+            assert!(!unchanged.concealed);
+            assert_eq!(unchanged.remote, RemoteSource::Local);
+            assert!(unchanged.types.is_empty());
+        });
+    }
+
+    #[test]
+    fn explicit_source_resolves_bundle_id_and_guards_change_count() {
+        with_pasteboard(|pasteboard| {
+            let count = pasteboard
+                .set_items(&[vec![
+                    entry(UTF8_TEXT, b"hello"),
+                    entry(PASTEBOARD_SOURCE, b"  com.apple.finder \n"),
+                ]])
+                .unwrap();
+
+            let change = pasteboard.change(count - 1);
+            assert!(change.types.iter().any(|t| t == PASTEBOARD_SOURCE));
+
+            // Stale change count returns None to avoid attributing the wrong write.
+            assert_eq!(pasteboard.explicit_source(count - 1), None);
+
+            // Matching change count resolves the bundle identifier to Finder.
+            let resolved = pasteboard
+                .explicit_source(count)
+                .expect("Finder bundle should resolve");
+            assert_eq!(resolved.bundle_id, "com.apple.finder");
+            assert!(!resolved.name.is_empty());
+
+            // Unknown or empty bundle identifiers return None so callers fall back cleanly.
+            let unknown_count = pasteboard
+                .set_items(&[vec![
+                    entry(UTF8_TEXT, b"hello"),
+                    entry(PASTEBOARD_SOURCE, b"com.crosspaste.nonexistent.bundle.id"),
+                ]])
+                .unwrap();
+            assert_eq!(pasteboard.explicit_source(unknown_count), None);
+        });
+    }
+
+    #[test]
+    fn an_empty_pasteboard_has_no_contents_and_unknown_types_have_no_representation() {
+        with_pasteboard(|pasteboard| {
+            pasteboard.set_items(&[]).unwrap();
+            assert_eq!(pasteboard.read(), None);
+            pasteboard
+                .set_items(&[vec![entry("com.example.private", b"x")]])
+                .unwrap();
+            assert_eq!(pasteboard.read(), Some(PasteboardContents::default()));
+        });
+    }
+
+    #[test]
+    fn a_file_reference_url_resolves_to_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(dir.path()).unwrap();
+        let file = dir.join("a b.txt");
+        std::fs::write(&file, "x").unwrap();
+        let expected_url = format!("file:{}", file.display()).replace(' ', "%20");
+
+        let url = NSURL::fileURLWithPath(&NSString::from_str(file.to_str().unwrap()));
+        let reference = url.fileReferenceURL().unwrap().absoluteString().unwrap();
+        assert!(reference.to_string().starts_with("file:///.file/id="));
+        for data in [
+            reference.to_string(),
+            url.absoluteString().unwrap().to_string(),
+        ] {
+            let (path, path_url) = file_path_and_url(data.as_bytes()).unwrap();
+            assert_eq!(path, file);
+            assert_eq!(path_url.as_deref(), Some(expected_url.as_str()));
+        }
+        assert_eq!(file_path_and_url(b"https://example.com/a"), None);
+    }
+
+    #[test]
+    fn a_url_that_is_not_absolute_is_dropped() {
+        assert_eq!(normalize_url("not a url"), None);
+        assert_eq!(
+            normalize_url("file:///tmp/a%20b").as_deref(),
+            Some("file:/tmp/a%20b")
+        );
+        assert_eq!(
+            normalize_url("file://host/a").as_deref(),
+            Some("file://host/a")
+        );
+        assert_eq!(
+            normalize_url("HTTPS://EXAMPLE.COM/Path").as_deref(),
+            Some("https://EXAMPLE.COM/Path")
+        );
+    }
+
+    #[test]
+    fn reads_files_and_images() {
+        let png = super::super::image::tests_support::sample("png");
+        let tiff = super::super::image::tests_support::sample("tiff");
+        with_pasteboard(|pasteboard| {
+            pasteboard
+                .set_items(&[
+                    vec![
+                        entry(FILE_URL, b"file:///tmp/a%20b.txt"),
+                        entry(UTF8_TEXT, b"a b.txt"),
+                        entry(TIFF, &tiff),
+                    ],
+                    vec![entry(FILE_URL, b"file:///tmp/c.png"), entry(PNG, b"junk")],
+                ])
+                .unwrap();
+            assert_eq!(
+                pasteboard.read().unwrap().representations,
+                vec![
+                    Representation::Text("a b.txt".into()),
+                    Representation::Url("file:/tmp/a%20b.txt".into()),
+                    Representation::Files(vec!["/tmp/a b.txt".into(), "/tmp/c.png".into()]),
+                    Representation::Image(tiff.clone()),
+                ]
+            );
+            pasteboard
+                .set_items(&[vec![entry(PNG, &png), entry(TIFF, &tiff)]])
+                .unwrap();
+            assert_eq!(
+                pasteboard.read().unwrap().representations,
+                vec![Representation::Image(png.clone())]
+            );
+            pasteboard.set_items(&[vec![entry(PNG, b"junk")]]).unwrap();
+            assert_eq!(pasteboard.read(), Some(PasteboardContents::default()));
+        });
+    }
+
+    #[test]
+    fn utf16_follows_its_byte_order_mark() {
+        assert_eq!(decode_utf16(&[0xFE, 0xFF, 0, 0x61]), "a");
+        assert_eq!(decode_utf16(&[0xFF, 0xFE, 0x61, 0]), "a");
+        assert_eq!(decode_utf16(&[0x61, 0]), "a");
+    }
+
+    #[test]
+    fn writes_text_html_rtf_and_url_and_marks_local_only() {
+        with_pasteboard(|pasteboard| {
+            let contents = PasteboardContents {
+                representations: vec![
+                    Representation::Html("<b>hello</b>".into()),
+                    Representation::Rtf("{\\rtf1 hello}".into()),
+                    Representation::Text("hello".into()),
+                    Representation::Url("https://example.com/a%20b".into()),
+                ],
+            };
+            let count = pasteboard.write(&contents, true).unwrap();
+            let change = pasteboard.change(count - 1);
+            assert_eq!(change.change_count, count);
+            assert!(change.from_crosspaste);
+            assert!(!change.concealed);
+            assert_eq!(change.remote, RemoteSource::Local);
+            assert_eq!(pasteboard.read(), Some(contents.clone()));
+
+            let shared_count = pasteboard.write(&contents, false).unwrap();
+            assert!(shared_count > count);
+            let shared_change = pasteboard.change(count);
+            assert!(!shared_change.from_crosspaste);
+        });
+    }
+
+    #[test]
+    fn writes_multiple_files_and_images_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(dir.path()).unwrap();
+        let first = dir.join("a b.txt");
+        let second = dir.join("测试.png");
+        std::fs::write(&first, "one").unwrap();
+        std::fs::write(&second, "two").unwrap();
+        let png = super::super::image::tests_support::sample("png");
+
+        with_pasteboard(|pasteboard| {
+            let contents = PasteboardContents {
+                representations: vec![
+                    Representation::Files(vec![first.clone(), second.clone()]),
+                    Representation::Text("a b.txt\n测试.png".into()),
+                    Representation::Image(png.clone()),
+                ],
+            };
+            let count = pasteboard.write(&contents, true).unwrap();
+            assert!(pasteboard.change(count - 1).from_crosspaste);
+
+            let read = pasteboard.read().unwrap();
+            assert!(
+                read.representations
+                    .contains(&Representation::Text("a b.txt\n测试.png".into()))
+            );
+            assert!(
+                read.representations
+                    .contains(&Representation::Files(vec![first, second]))
+            );
+            assert!(read.representations.contains(&Representation::Image(png)));
+        });
+    }
+
+    #[test]
+    fn writing_empty_contents_returns_none() {
+        with_pasteboard(|pasteboard| {
+            assert_eq!(pasteboard.write(&PasteboardContents::default(), true), None);
+            assert_eq!(
+                pasteboard.write(
+                    &PasteboardContents {
+                        representations: vec![Representation::Files(Vec::new())],
+                    },
+                    true
+                ),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn app_icon_png_renders_running_app_icon_and_skips_missing_bundle() {
+        let pasteboard = MacosPasteboard::general();
+        assert_eq!(
+            pasteboard.app_icon_png("com.crosspaste.nonexistent.bundle.id"),
+            None
+        );
+        // Finder is always running on a desktop macOS session; if running, its icon must encode
+        // to valid PNG bytes.
+        let finder_running = autoreleasepool(|_| {
+            NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
+                "com.apple.finder",
+            ))
+            .firstObject()
+            .is_some()
+        });
+        if finder_running {
+            let png = pasteboard
+                .app_icon_png("com.apple.finder")
+                .expect("Finder icon should encode to PNG");
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert!(crate::macos::image::image_size(&png).is_some());
+        } else {
+            eprintln!("skipping live Finder icon assertion: com.apple.finder is not running");
+        }
+    }
+}

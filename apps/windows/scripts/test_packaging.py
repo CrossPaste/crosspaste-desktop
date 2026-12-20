@@ -1,0 +1,1054 @@
+#!/usr/bin/env python3
+"""Cross-platform unit tests for Windows packaging, MSIX manifest, Inno Setup, and NetSparkle appcast tooling."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+WINDOWS_DIR = SCRIPTS_DIR.parent
+REPO_ROOT = WINDOWS_DIR.parent.parent
+
+sys.path.insert(0, str(SCRIPTS_DIR))
+import generate_appcast  # noqa: E402
+
+
+class GenerateAppcastTests(unittest.TestCase):
+    def test_keygen_sign_verify_roundtrip_and_tamper_detection(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cp-appcast-test-") as tmp:
+            tmp_dir = Path(tmp)
+            priv_path = tmp_dir / "priv.key"
+            pub_path = tmp_dir / "NetSparkle_Ed25519.pub"
+
+            rc = generate_appcast.main(
+                ["keygen", "--private-out", str(priv_path), "--public-out", str(pub_path)]
+            )
+            self.assertEqual(rc, 0)
+
+            priv_b64 = priv_path.read_text(encoding="utf-8").strip()
+            pub_b64 = pub_path.read_text(encoding="utf-8").strip()
+            self.assertEqual(len(base64.b64decode(priv_b64)), 32)
+            self.assertEqual(len(base64.b64decode(pub_b64)), 32)
+
+            x64_exe = tmp_dir / "CrossPaste-3.1.0-windows-x64-setup.exe"
+            arm64_exe = tmp_dir / "CrossPaste-3.1.0-windows-arm64-setup.exe"
+            store_msix = tmp_dir / "crosspaste-3.1.0-store.x64.msix"
+            store_bundle = tmp_dir / "crosspaste-3.1.0-store.msixbundle"
+            x64_exe.write_bytes(b"fake-x64-installer-payload" * 128)
+            arm64_exe.write_bytes(b"fake-arm64-installer-payload" * 64)
+            store_msix.write_bytes(b"fake-store-msix-payload")
+            store_bundle.write_bytes(b"fake-store-msixbundle-payload")
+
+            appcast_path = tmp_dir / "appcast-windows.xml"
+            checksum_path = tmp_dir / "checksum.txt"
+            derived_pub = tmp_dir / "derived.pub"
+
+            rc = generate_appcast.main(
+                [
+                    "generate",
+                    "--version",
+                    "3.1.0",
+                    "--full-version",
+                    "3.1.0.7",
+                    "--base-url",
+                    "https://oss.crosspaste.com/3.1.0.7",
+                    "--installer",
+                    str(x64_exe),
+                    "--installer",
+                    str(arm64_exe),
+                    "--private-key",
+                    str(priv_path),
+                    "--expected-public-key",
+                    str(pub_path),
+                    "--output",
+                    str(appcast_path),
+                    "--public-key-out",
+                    str(derived_pub),
+                    "--checksum-out",
+                    str(checksum_path),
+                    "--checksum-extra",
+                    str(store_msix),
+                    "--checksum-extra",
+                    str(store_bundle),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(derived_pub.read_text(encoding="utf-8").strip(), pub_b64)
+
+            # Verify valid appcast passes end-to-end.
+            rc = generate_appcast.main(
+                [
+                    "verify",
+                    "--appcast",
+                    str(appcast_path),
+                    "--public-key",
+                    str(pub_path),
+                    "--artifacts-dir",
+                    str(tmp_dir),
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            # Inspect XML contract expected by NetSparkleEngine.cs / CrossPasteWindowsAppCastFilter.
+            tree = ET.parse(appcast_path)
+            root = tree.getroot()
+            items = root.findall("./channel/item")
+            self.assertEqual(len(items), 2)
+            enclosures = {
+                item.find("enclosure").attrib[f"{{{generate_appcast.SPARKLE_NS}}}os"]: item.find("enclosure")
+                for item in items
+            }
+            self.assertEqual(set(enclosures.keys()), {"windows-x64", "windows-arm64"})
+            self.assertEqual(
+                enclosures["windows-x64"].attrib["url"],
+                "https://oss.crosspaste.com/3.1.0.7/CrossPaste-3.1.0-windows-x64-setup.exe",
+            )
+            self.assertEqual(
+                enclosures["windows-arm64"].attrib[f"{{{generate_appcast.SPARKLE_NS}}}shortVersionString"],
+                "3.1.0",
+            )
+            self.assertEqual(
+                enclosures["windows-arm64"].attrib[f"{{{generate_appcast.SPARKLE_NS}}}version"],
+                "3.1.0.7",
+            )
+
+            # Check SHA256 checksum.txt includes installers and extra files.
+            checksum_lines = dict(
+                line.split("  ", 1)[::-1]
+                for line in checksum_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            )
+            self.assertEqual(
+                checksum_lines[x64_exe.name], hashlib.sha256(x64_exe.read_bytes()).hexdigest()
+            )
+            self.assertEqual(
+                checksum_lines[store_msix.name], hashlib.sha256(store_msix.read_bytes()).hexdigest()
+            )
+            self.assertEqual(
+                checksum_lines[store_bundle.name],
+                hashlib.sha256(store_bundle.read_bytes()).hexdigest(),
+            )
+
+            # Tampering a single byte must cause verification to fail.
+            data = bytearray(x64_exe.read_bytes())
+            data[0] ^= 0xFF
+            x64_exe.write_bytes(bytes(data))
+            with self.assertRaises(ValueError):
+                generate_appcast.verify_appcast_xml(
+                    appcast_path,
+                    generate_appcast.parse_public_key_raw(pub_b64),
+                    artifacts_dir=tmp_dir,
+                )
+
+    def test_private_key_accepts_64_byte_expanded_and_pem_formats(self) -> None:
+        priv_b64, pub_b64 = generate_appcast.generate_keypair()
+        seed = base64.b64decode(priv_b64)
+        pub = base64.b64decode(pub_b64)
+
+        expanded_b64 = base64.b64encode(seed + pub).decode("ascii")
+        self.assertEqual(generate_appcast.parse_private_key_seed(expanded_b64), seed)
+
+        pem_bytes = generate_appcast._der_to_pem(
+            generate_appcast.ED25519_PKCS8_PREFIX + seed, "PRIVATE KEY"
+        )
+        self.assertEqual(
+            generate_appcast.parse_private_key_seed(pem_bytes.decode("ascii")),
+            seed,
+        )
+
+    def test_rejects_unsupported_extensions(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cp-ext-test-") as tmp:
+            zip_file = Path(tmp) / "crosspaste-3.0.0-1-windows-amd64.zip"
+            zip_file.write_bytes(b"zip")
+            with self.assertRaises(ValueError):
+                generate_appcast.parse_installer_spec(str(zip_file))
+            exe_file = Path(tmp) / "CrossPaste-3.0.0-windows-x64-setup.exe"
+            exe_file.write_bytes(b"exe")
+            with self.assertRaises(ValueError):
+                generate_appcast.parse_installer_spec(str(exe_file), kind="portable")
+        with self.assertRaises(ValueError):
+            generate_appcast.validate_installer_url("https://oss.crosspaste.com/crosspaste.zip")
+        with self.assertRaises(ValueError):
+            generate_appcast.validate_installer_url(
+                "https://oss.crosspaste.com/CrossPaste-setup.exe", kind="portable"
+            )
+        with self.assertRaises(ValueError):
+            generate_appcast.validate_installer_url("file:///C:/CrossPaste.exe")
+
+    def test_portable_zip_appcast_sign_verify_roundtrip(self) -> None:
+        priv_b64, pub_b64 = generate_appcast.generate_keypair()
+        with tempfile.TemporaryDirectory(prefix="cp-portable-appcast-") as tmp:
+            tmp_dir = Path(tmp)
+            amd64_zip = tmp_dir / "crosspaste-3.1.0-2-windows-amd64.zip"
+            arm64_zip = tmp_dir / "crosspaste-3.1.0-2-windows-arm64.zip"
+            amd64_zip.write_bytes(b"PK\x03\x04portable-amd64-payload")
+            arm64_zip.write_bytes(b"PK\x03\x04portable-arm64-payload")
+
+            appcast_path = tmp_dir / "appcast-windows-portable.xml"
+            rc = generate_appcast.main(
+                [
+                    "generate",
+                    "--kind",
+                    "portable",
+                    "--version",
+                    "3.1.0",
+                    "--full-version",
+                    "3.1.0.2",
+                    "--base-url",
+                    "https://oss.crosspaste.com/3.1.0.2",
+                    "--installer",
+                    str(amd64_zip),
+                    "--installer",
+                    str(arm64_zip),
+                    "--private-key",
+                    priv_b64,
+                    "--expected-public-key",
+                    pub_b64,
+                    "--output",
+                    str(appcast_path),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                generate_appcast.main(
+                    [
+                        "verify",
+                        "--kind",
+                        "portable",
+                        "--appcast",
+                        str(appcast_path),
+                        "--public-key",
+                        pub_b64,
+                        "--artifacts-dir",
+                        str(tmp_dir),
+                    ]
+                ),
+                0,
+            )
+            # Installer mode verification must reject portable ZIP feed.
+            with self.assertRaises(ValueError):
+                generate_appcast.verify_appcast_xml(
+                    appcast_path,
+                    generate_appcast.parse_public_key_raw(pub_b64),
+                    artifacts_dir=tmp_dir,
+                    kind="installer",
+                )
+
+
+class WindowsPackagingConfigTests(unittest.TestCase):
+    def test_msix_manifest_template_invariants(self) -> None:
+        template_path = WINDOWS_DIR / "packaging" / "msix" / "AppxManifest.xml.template"
+        rendered = (
+            template_path.read_text(encoding="utf-8")
+            .replace("__IDENTITY_NAME__", "ShenzhenCompileFutureTech.CrossPaste")
+            .replace("__VERSION__", "3.0.0.0")
+            .replace("__PUBLISHER__", "CN=85A51CE1-8911-4CD3-94A0-F98F4E742FED")
+            .replace("__PUBLISHER_DISPLAY_NAME__", "Shenzhen Compile Future Technology Co., Ltd")
+            .replace("__ARCH__", "x64")
+        )
+        root = ET.fromstring(rendered)
+        ns = {
+            "m": "http://schemas.microsoft.com/appx/manifest/foundation/windows10",
+            "uap": "http://schemas.microsoft.com/appx/manifest/uap/windows10",
+            "uap3": "http://schemas.microsoft.com/appx/manifest/uap/windows10/3",
+            "uap7": "http://schemas.microsoft.com/appx/manifest/uap/windows10/7",
+            "uap8": "http://schemas.microsoft.com/appx/manifest/uap/windows10/8",
+            "desktop2": "http://schemas.microsoft.com/appx/manifest/desktop/windows10/2",
+            "rescap": "http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities",
+        }
+
+        identity = root.find("m:Identity", ns)
+        self.assertIsNotNone(identity)
+        self.assertEqual(identity.attrib["Name"], "ShenzhenCompileFutureTech.CrossPaste")
+        self.assertEqual(identity.attrib["Version"], "3.0.0.0")
+        self.assertEqual(identity.attrib["ProcessorArchitecture"], "x64")
+
+        apps = root.findall("m:Applications/m:Application", ns)
+        self.assertEqual(len(apps), 1)
+        self.assertEqual(apps[0].attrib["Executable"], "CrossPaste.exe")
+
+        visual = apps[0].find("uap:VisualElements", ns)
+        self.assertEqual(visual.attrib["AppListEntry"], "default")
+
+        code_page = apps[0].find("uap7:Properties/uap8:ActiveCodePage", ns)
+        self.assertEqual(code_page.text, "UTF-8")
+
+        protocol = apps[0].find("m:Extensions/uap:Extension[@Category='windows.protocol']/uap:Protocol", ns)
+        self.assertIsNotNone(protocol)
+        self.assertEqual(protocol.attrib["Name"], "crosspaste")
+
+        alias_ext = apps[0].find("m:Extensions/uap3:Extension[@Category='windows.appExecutionAlias']", ns)
+        self.assertIsNotNone(alias_ext)
+        self.assertEqual(alias_ext.attrib["Executable"], r"bin\crosspaste-cli.exe")
+        aliases = {
+            node.attrib["Alias"] for node in alias_ext.findall(".//uap8:ExecutionAlias", ns)
+        }
+        self.assertEqual(aliases, {"crosspaste.exe", "crosspaste-cli.exe"})
+
+        fw = root.find("m:Extensions/desktop2:Extension[@Category='windows.firewallRules']/desktop2:FirewallRules", ns)
+        self.assertIsNotNone(fw)
+        self.assertEqual(fw.attrib["Executable"], "CrossPaste.exe")
+        protos = {rule.attrib["IPProtocol"] for rule in fw.findall("desktop2:Rule", ns)}
+        self.assertEqual(protos, {"TCP", "UDP"})
+
+        cap = root.find("m:Capabilities/rescap:Capability", ns)
+        self.assertIsNotNone(cap)
+        self.assertEqual(cap.attrib["Name"], "runFullTrust")
+
+    def test_inno_setup_script_invariants(self) -> None:
+        iss_path = WINDOWS_DIR / "packaging" / "CrossPaste.iss"
+        iss_bytes = iss_path.read_bytes()
+        self.assertTrue(
+            iss_bytes.startswith(b"\xef\xbb\xbf"),
+            "CrossPaste.iss must carry a UTF-8 BOM so Inno Setup decodes non-ASCII [CustomMessages] reliably",
+        )
+        iss_text = iss_bytes.decode("utf-8-sig")
+        self.assertIn("AppId={{7E4B6A18-2D9C-4A8F-B1E7-5F9D2C8A3E14}", iss_text)
+        self.assertIn('#define MyAppExeName "CrossPaste.exe"', iss_text)
+        self.assertIn("PrivilegesRequired=lowest", iss_text)
+        self.assertIn("CloseApplications=force", iss_text)
+        self.assertIn("CloseApplicationsFilter=*.exe,*.dll", iss_text)
+        self.assertNotIn("ValueType: none", iss_text)
+        self.assertIn("Check: not IsAdminInstallMode", iss_text)
+        self.assertIn("(not IsAdminInstallMode)", iss_text)
+        self.assertIn("RegDeleteValue(HKEY_CURRENT_USER, 'Software\\Microsoft\\Windows\\CurrentVersion\\Run', 'CrossPaste')", iss_text)
+        self.assertIn('Excludes: "*.pdb"', iss_text)
+        self.assertIn('Software\\Classes\\crosspaste', iss_text)
+        self.assertIn("--minimize", iss_text)
+        self.assertIn("ArchitecturesAllowed=arm64", iss_text)
+        self.assertIn("ArchitecturesAllowed=x64compatible", iss_text)
+
+        lang_dir = WINDOWS_DIR / "packaging" / "Languages"
+        self.assertTrue((lang_dir / "LICENSE.txt").is_file())
+        for isl_name in ("ChineseSimplified.isl", "ChineseTraditional.isl", "Farsi.isl"):
+            isl_path = lang_dir / isl_name
+            self.assertTrue(isl_path.is_file(), f"Missing bundled Inno Setup language file: {isl_path}")
+            isl_bytes = isl_path.read_bytes()
+            self.assertTrue(
+                isl_bytes.startswith(b"\xef\xbb\xbf"),
+                f"{isl_name} must start with a UTF-8 BOM for Inno Setup 6 compatibility",
+            )
+            self.assertIn(f'MessagesFile: "Languages\\{isl_name}"', iss_text)
+
+        for lang_name in (
+            "english",
+            "chinesesimplified",
+            "chinesetraditional",
+            "farsi",
+            "japanese",
+            "korean",
+            "german",
+            "french",
+            "spanish",
+            "portuguese",
+            "brazilianportuguese",
+            "russian",
+        ):
+            self.assertIn(f'Name: "{lang_name}";', iss_text)
+            self.assertIn(f"{lang_name}.AutoStartTask=", iss_text)
+            self.assertIn(f"{lang_name}.AddCliToPathTask=", iss_text)
+
+    def test_build_and_verify_script_invariants(self) -> None:
+        build_ps1 = (SCRIPTS_DIR / "build.ps1").read_text(encoding="utf-8")
+        self.assertIn("AppVersion '$AppVersion' does not match Cargo.toml workspace version", build_ps1)
+        self.assertIn("^(0|[1-9][0-9]*)$", build_ps1)
+        self.assertIn('$ZipArchTag = if ($Platform -eq "ARM64") { "arm64" } else { "amd64" }', build_ps1)
+        self.assertIn('crosspaste-$AppVersion-$RevisionInt-windows-$ZipArchTag.zip', build_ps1)
+        self.assertIn('$ZipBinStage = Join-Path $ZipStage "bin"', build_ps1)
+        self.assertIn('$ZipAppBinStage = Join-Path $ZipStage "app\\bin"', build_ps1)
+        self.assertIn('$RootSparklePub = Join-Path $ZipStage "NetSparkle_Ed25519.pub"', build_ps1)
+        self.assertNotIn('(Join-Path $ZipBinStage "NetSparkle_Ed25519.pub")', build_ps1)
+        self.assertIn("MsixSignCertPath", build_ps1)
+        self.assertRegex(build_ps1, r'CertPath\s+=\s+""')
+        self.assertRegex(build_ps1, r'CertPassword\s+=\s+""')
+        self.assertRegex(build_ps1, r'CertSha1\s+=\s+""')
+        self.assertRegex(build_ps1, r'CertumEmail\s+=\s+""')
+        self.assertRegex(build_ps1, r'CertumTotpSecret\s+=\s+""')
+        self.assertRegex(build_ps1, r'CertumCard\s+=\s+""')
+        self.assertRegex(build_ps1, r'CertumAlias\s+=\s+""')
+        self.assertRegex(build_ps1, r'JsignJarPath\s+=\s+""')
+        self.assertRegex(build_ps1, r'JsignCacheDir\s+=\s+""')
+        self.assertNotIn("& $SignScript -Files @($MsixPath)", build_ps1)
+
+        verify_ps1 = (SCRIPTS_DIR / "verify-package.ps1").read_text(encoding="utf-8")
+        self.assertIn("Refusing to run -TestInstallerLifecycle", verify_ps1)
+        self.assertIn("{7E4B6A18-2D9C-4A8F-B1E7-5F9D2C8A3E14}_is1", verify_ps1)
+        self.assertIn("$ResolvedPortableZipPath = (Resolve-Path -LiteralPath $PortableZipPath).Path", verify_ps1)
+        self.assertIn("crosspaste-$Version-$trimmedRev-windows-$ZipArchTag.zip", verify_ps1)
+        self.assertIn('"bin/CrossPaste.exe"', verify_ps1)
+        self.assertIn('"app/bin/crosspaste-cli.exe"', verify_ps1)
+        self.assertIn('"bin/bin/crosspaste-cli.exe"', verify_ps1)
+        self.assertIn('"bin/NetSparkle_Ed25519.pub"', verify_ps1)
+        self.assertIn("$PortableAppcastPath", verify_ps1)
+        self.assertIn('$runKeyWrite.DeleteValue("CrossPaste", $false)', verify_ps1)
+        self.assertIn('$runKeyWrite.SetValue("CrossPaste", $prevRunValue, $prevRunKind)', verify_ps1)
+        self.assertIn("$ResolvedMsixPath = (Resolve-Path -LiteralPath $MsixPath).Path", verify_ps1)
+        self.assertIn("$MsixBundlePath", verify_ps1)
+        self.assertIn("Assert-MsixArchive", verify_ps1)
+        self.assertIn('"appxmetadata/appxbundlemanifest.xml"', verify_ps1)
+        self.assertIn('"resources.pri"', verify_ps1)
+
+        package_msix_ps1 = (SCRIPTS_DIR / "package-msix.ps1").read_text(encoding="utf-8")
+        self.assertIn("GetUnresolvedProviderPathFromPSPath($OutputPath)", package_msix_ps1)
+        self.assertIn('Join-Path $StageDir "resources.pri"', package_msix_ps1)
+        self.assertIn('Copy-Item -LiteralPath $AppPri -Destination $ResourcesPri -Force', package_msix_ps1)
+        self.assertIn('"resources.pri"', package_msix_ps1)
+
+        package_bundle_ps1 = (SCRIPTS_DIR / "package-msix-bundle.ps1").read_text(encoding="utf-8")
+        self.assertIn("GetUnresolvedProviderPathFromPSPath($OutputPath)", package_bundle_ps1)
+        self.assertIn("& $MakeAppxExe bundle /d $StageDir /p $OutputPath /bv $QuadVersion /o", package_bundle_ps1)
+        self.assertIn('"appxmetadata/appxbundlemanifest.xml"', package_bundle_ps1)
+        self.assertIn('"NetSparkle_Ed25519.pub"', package_bundle_ps1)
+        self.assertIn('"resources.pri"', package_bundle_ps1)
+        self.assertIn('RequiredArchitectures = @("x64", "arm64")', package_bundle_ps1)
+
+    def test_csproj_assembly_name_and_workflows_are_manual_only(self) -> None:
+        csproj = (
+            WINDOWS_DIR / "src" / "CrossPaste.Windows" / "CrossPaste.Windows.csproj"
+        ).read_text(encoding="utf-8")
+        self.assertIn("<AssemblyName>CrossPaste</AssemblyName>", csproj)
+        self.assertIn("<RootNamespace>CrossPaste.Windows</RootNamespace>", csproj)
+
+        workflows_dir = REPO_ROOT / ".github" / "workflows"
+        for wf in sorted(workflows_dir.glob("windows-*.yml")):
+            text = wf.read_text(encoding="utf-8")
+            self.assertIn("workflow_dispatch:", text, f"{wf.name} must be workflow_dispatch-only")
+            self.assertNotIn("\n  push:", text, f"{wf.name} must not trigger on push")
+            self.assertNotIn("\n  pull_request:", text, f"{wf.name} must not trigger on pull_request")
+
+        win_release_wf = (workflows_dir / "windows-release.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            'ARM64_ENTRY=\'{"platform":"ARM64","arch":"arm64","zip_arch":"arm64","rust_target":"aarch64-pc-windows-msvc","formats":"PortableZip,Installer,Msix","build_msix":true,"run_native_e2e":false}\'',
+            win_release_wf,
+        )
+        self.assertIn("bundle-msix:", win_release_wf)
+        self.assertIn("package-msix-bundle.ps1", win_release_wf)
+        self.assertIn("-MsixBundlePath $bundlePath", win_release_wf)
+        self.assertIn("dist-windows/*.msixbundle", win_release_wf)
+        self.assertIn('EXPECTED_STORE_BUNDLE="crosspaste-${VER}-store.msixbundle"', win_release_wf)
+
+        msstore_wf = (workflows_dir / "windows-msstore-publish.yml").read_text(encoding="utf-8")
+        self.assertIn("version: v0.4.4", msstore_wf)
+        self.assertIn("Publish to Microsoft Store (x64 + ARM64)", msstore_wf)
+        self.assertNotIn("arm64", msstore_wf.lower().split("inputs:", 1)[1].split("jobs:", 1)[0])
+
+        publish_sh = (SCRIPTS_DIR / "publish-msstore.sh").read_text(encoding="utf-8")
+        self.assertIn('msstore publish "$PACKAGE" --appId "$PRODUCT_ID" --noCommit', publish_sh)
+        self.assertNotIn("--inputFile", publish_sh)
+
+    def test_publish_msstore_dry_run_validates_manifest_and_whats_new(self) -> None:
+        if not shutil.which("bash") or not shutil.which("jq") or not shutil.which("unzip"):
+            self.skipTest("bash, jq, and unzip are required to test publish-msstore.sh")
+
+        script = SCRIPTS_DIR / "publish-msstore.sh"
+        template = (WINDOWS_DIR / "packaging" / "msix" / "AppxManifest.xml.template").read_text(
+            encoding="utf-8"
+        )
+
+        # Pick an existing version heading from crates/crosspaste-ui-core/whats-new/en.md.
+        en_md = (REPO_ROOT / "crates" / "crosspaste-ui-core" / "whats-new" / "en.md").read_text(
+            encoding="utf-8"
+        )
+        version_header = next(
+            line for line in en_md.splitlines() if line.startswith("# [")
+        )
+        base_ver = version_header.split("[", 1)[1].split("]", 1)[0]
+
+        def make_msix(
+            path: Path,
+            *,
+            manifest_version: str,
+            arch: str,
+            crlf: bool = False,
+            include_resources_pri: bool = True,
+            include_sparkle_pub: bool = False,
+            extra_entries: int = 0,
+        ) -> Path:
+            manifest = (
+                template.replace("__VERSION__", manifest_version)
+                .replace("__IDENTITY_NAME__", "ShenzhenCompileFutureTech.CrossPaste")
+                .replace("__PUBLISHER__", "CN=85A51CE1-8911-4CD3-94A0-F98F4E742FED")
+                .replace("__PUBLISHER_DISPLAY_NAME__", "Shenzhen Compile Future Technology Co., Ltd")
+                .replace("__ARCH__", arch)
+            )
+            if crlf:
+                manifest = manifest.replace("\r\n", "\n").replace("\n", "\r\n")
+            with zipfile.ZipFile(path, "w") as zf:
+                zf.writestr("AppxManifest.xml", manifest)
+                if include_resources_pri:
+                    zf.writestr("resources.pri", b"PRI-DATA")
+                if include_sparkle_pub:
+                    zf.writestr("NetSparkle_Ed25519.pub", "AAAA\n")
+                for i in range(extra_entries):
+                    zf.writestr(f"payload/runtime-assemblies/lib-component-{i:04d}.dll", b"")
+            return path
+
+        def make_bundle(
+            path: Path,
+            *,
+            bundle_version: str,
+            packages: list[tuple[str, str, Path]],
+            crlf: bool = False,
+        ) -> Path:
+            pkg_lines = []
+            for pkg_arch, pkg_ver, pkg_path in packages:
+                pkg_lines.append(
+                    f'    <Package Type="application" Version="{pkg_ver}" Architecture="{pkg_arch}" FileName="{pkg_path.name}" Offset="0" Size="{pkg_path.stat().st_size}" />'
+                )
+            bundle_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n'
+                '<Bundle SchemaVersion="4.0" xmlns="http://schemas.microsoft.com/appx/2013/bundle">\n'
+                '  <Identity Name="ShenzhenCompileFutureTech.CrossPaste" Publisher="CN=85A51CE1-8911-4CD3-94A0-F98F4E742FED" Version="'
+                + bundle_version
+                + '" />\n'
+                "  <Packages>\n"
+                + "\n".join(pkg_lines)
+                + "\n  </Packages>\n"
+                "</Bundle>\n"
+            )
+            if crlf:
+                bundle_xml = bundle_xml.replace("\r\n", "\n").replace("\n", "\r\n")
+            with zipfile.ZipFile(path, "w") as zf:
+                zf.writestr("AppxMetadata/AppxBundleManifest.xml", bundle_xml)
+                for _, _, pkg_path in packages:
+                    zf.write(pkg_path, arcname=pkg_path.name)
+            return path
+
+        with tempfile.TemporaryDirectory(prefix="cp-msstore-test-") as tmp:
+            tmp_dir = Path(tmp)
+            x64_msix = make_msix(
+                tmp_dir / f"crosspaste-{base_ver}-store.x64.msix",
+                manifest_version=f"{base_ver}.0",
+                arch="x64",
+            )
+            arm64_msix = make_msix(
+                tmp_dir / f"crosspaste-{base_ver}-store.arm64.msix",
+                manifest_version=f"{base_ver}.0",
+                arch="arm64",
+            )
+            good_bundle = make_bundle(
+                tmp_dir / f"crosspaste-{base_ver}-store.msixbundle",
+                bundle_version=f"{base_ver}.0",
+                packages=[
+                    ("x64", f"{base_ver}.0", x64_msix),
+                    ("arm64", f"{base_ver}.0", arm64_msix),
+                ],
+            )
+
+            # Default mode validates multi-arch x64 + ARM64 .msixbundle via --package.
+            proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--package",
+                    str(good_bundle),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            self.assertIn(f"Bundle manifest verified: Version={base_ver}.0, Architectures=x64,arm64", proc.stdout)
+
+            # --msix remains a backwards-compatible alias for --package.
+            alias_proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--msix",
+                    str(good_bundle),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(alias_proc.returncode, 0, f"stderr={alias_proc.stderr}\nstdout={alias_proc.stdout}")
+            self.assertIn(f"Bundle manifest verified: Version={base_ver}.0, Architectures=x64,arm64", alias_proc.stdout)
+
+            # Download + SHA-256 checksum.txt verification defaults to crosspaste-<ver>-store.msixbundle.
+            oss_root = tmp_dir / "oss"
+            oss_ver_dir = oss_root / f"{base_ver}.1"
+            oss_ver_dir.mkdir(parents=True)
+            bundle_dest = oss_ver_dir / f"crosspaste-{base_ver}-store.msixbundle"
+            shutil.copy2(good_bundle, bundle_dest)
+            bundle_sha = hashlib.sha256(bundle_dest.read_bytes()).hexdigest()
+            (oss_ver_dir / "checksum.txt").write_text(
+                f"{bundle_sha}  {bundle_dest.name}\n", encoding="utf-8"
+            )
+            oss_env = dict(
+                PATH=f"{Path(sys.executable).parent}:/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin",
+                CROSSPASTE_OSS_BASE=oss_root.as_uri(),
+            )
+            oss_proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                env=oss_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(oss_proc.returncode, 0, f"stderr={oss_proc.stderr}\nstdout={oss_proc.stdout}")
+            self.assertIn(f"SHA256 verified: {bundle_sha}", oss_proc.stdout)
+            self.assertIn(f"Bundle manifest verified: Version={base_ver}.0, Architectures=x64,arm64", oss_proc.stdout)
+
+            # Windows CI checkouts emit CRLF line endings inside AppxBundleManifest.xml and AppxManifest.xml.
+            x64_crlf = make_msix(
+                tmp_dir / f"crosspaste-{base_ver}-crlf.x64.msix",
+                manifest_version=f"{base_ver}.0",
+                arch="x64",
+                crlf=True,
+            )
+            arm64_crlf = make_msix(
+                tmp_dir / f"crosspaste-{base_ver}-crlf.arm64.msix",
+                manifest_version=f"{base_ver}.0",
+                arch="arm64",
+                crlf=True,
+            )
+            crlf_bundle = make_bundle(
+                tmp_dir / f"crosspaste-{base_ver}-crlf.msixbundle",
+                bundle_version=f"{base_ver}.0",
+                packages=[
+                    ("x64", f"{base_ver}.0", x64_crlf),
+                    ("arm64", f"{base_ver}.0", arm64_crlf),
+                ],
+                crlf=True,
+            )
+            crlf_proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--package",
+                    str(crlf_bundle),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(crlf_proc.returncode, 0, f"stderr={crlf_proc.stderr}\nstdout={crlf_proc.stdout}")
+            self.assertIn(f"Bundle manifest verified: Version={base_ver}.0, Architectures=x64,arm64", crlf_proc.stdout)
+
+            # Passing a single-arch .msix in default bundle mode must be rejected so Partner Center
+            # never marks the other architecture PendingDelete by accident.
+            single_in_bundle_mode = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--package",
+                    str(x64_msix),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(single_in_bundle_mode.returncode, 0)
+            self.assertIn("AppxBundleManifest.xml", single_in_bundle_mode.stderr)
+
+            # Standalone ARM64 submissions must still be rejected in favor of the combined bundle.
+            arm64_proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--arch",
+                    "arm64",
+                    "--package",
+                    str(arm64_msix),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(arm64_proc.returncode, 0)
+            self.assertIn("PendingDelete", arm64_proc.stderr)
+
+            # A bundle missing arm64 must be rejected.
+            x64_only_bundle = make_bundle(
+                tmp_dir / f"crosspaste-{base_ver}-x64only.msixbundle",
+                bundle_version=f"{base_ver}.0",
+                packages=[("x64", f"{base_ver}.0", x64_msix)],
+            )
+            missing_arm64_proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--package",
+                    str(x64_only_bundle),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(missing_arm64_proc.returncode, 0)
+            self.assertIn("arm64", missing_arm64_proc.stderr)
+
+            # A bundle with a mismatched inner MSIX architecture must be rejected.
+            mismatched_inner_bundle = make_bundle(
+                tmp_dir / f"crosspaste-{base_ver}-badinner.msixbundle",
+                bundle_version=f"{base_ver}.0",
+                packages=[
+                    ("x64", f"{base_ver}.0", x64_msix),
+                    ("arm64", f"{base_ver}.0", x64_crlf),
+                ],
+            )
+            bad_inner_proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--package",
+                    str(mismatched_inner_bundle),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_inner_proc.returncode, 0)
+            self.assertIn("expected 'arm64'", bad_inner_proc.stderr)
+
+            # A bundle whose inner MSIX is missing resources.pri or leaks NetSparkle_Ed25519.pub must be rejected.
+            no_pri_arm64 = make_msix(
+                tmp_dir / f"crosspaste-{base_ver}-nopri.arm64.msix",
+                manifest_version=f"{base_ver}.0",
+                arch="arm64",
+                include_resources_pri=False,
+            )
+            no_pri_bundle = make_bundle(
+                tmp_dir / f"crosspaste-{base_ver}-nopri.msixbundle",
+                bundle_version=f"{base_ver}.0",
+                packages=[
+                    ("x64", f"{base_ver}.0", x64_msix),
+                    ("arm64", f"{base_ver}.0", no_pri_arm64),
+                ],
+            )
+            no_pri_proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--package",
+                    str(no_pri_bundle),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(no_pri_proc.returncode, 0)
+            self.assertIn("resources.pri", no_pri_proc.stderr)
+
+            leaked_sparkle_arm64 = make_msix(
+                tmp_dir / f"crosspaste-{base_ver}-sparkle.arm64.msix",
+                manifest_version=f"{base_ver}.0",
+                arch="arm64",
+                include_sparkle_pub=True,
+            )
+            leaked_sparkle_bundle = make_bundle(
+                tmp_dir / f"crosspaste-{base_ver}-sparkle.msixbundle",
+                bundle_version=f"{base_ver}.0",
+                packages=[
+                    ("x64", f"{base_ver}.0", x64_msix),
+                    ("arm64", f"{base_ver}.0", leaked_sparkle_arm64),
+                ],
+            )
+            leaked_proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--package",
+                    str(leaked_sparkle_bundle),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(leaked_proc.returncode, 0)
+            self.assertIn("NetSparkle_Ed25519.pub", leaked_proc.stderr)
+
+            # Non-zero 4th version component must be rejected for Store bundles.
+            bad_rev_x64 = make_msix(
+                tmp_dir / f"crosspaste-{base_ver}-badrev.x64.msix",
+                manifest_version=f"{base_ver}.9",
+                arch="x64",
+            )
+            bad_rev_arm64 = make_msix(
+                tmp_dir / f"crosspaste-{base_ver}-badrev.arm64.msix",
+                manifest_version=f"{base_ver}.9",
+                arch="arm64",
+            )
+            bad_rev_bundle = make_bundle(
+                tmp_dir / f"crosspaste-{base_ver}-badrev.msixbundle",
+                bundle_version=f"{base_ver}.9",
+                packages=[
+                    ("x64", f"{base_ver}.9", bad_rev_x64),
+                    ("arm64", f"{base_ver}.9", bad_rev_arm64),
+                ],
+            )
+            bad_proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--package",
+                    str(bad_rev_bundle),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_proc.returncode, 0)
+            self.assertIn("Store packages must use revision 0", bad_proc.stderr)
+
+            # Legacy single-arch --arch x64 fallback still works and rejects non-x64 manifests.
+            legacy_x64_proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--arch",
+                    "x64",
+                    "--msix",
+                    str(x64_msix),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(legacy_x64_proc.returncode, 0, f"stderr={legacy_x64_proc.stderr}\nstdout={legacy_x64_proc.stdout}")
+            self.assertIn(f"Manifest verified: Version={base_ver}.0, ProcessorArchitecture=x64", legacy_x64_proc.stdout)
+
+            legacy_bad_arch_proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--arch",
+                    "x64",
+                    "--msix",
+                    str(arm64_msix),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(legacy_bad_arch_proc.returncode, 0)
+            self.assertIn("expected 'x64'", legacy_bad_arch_proc.stderr)
+
+            # Missing all manifest reader tools (python3/powershell/unzip) must fail closed, never skip verification.
+            restricted_bin = tmp_dir / "restricted-bin"
+            restricted_bin.mkdir()
+            for tool in ("bash", "jq", "awk", "grep", "tr", "cut", "mktemp", "rm", "dirname", "shasum", "sha256sum"):
+                resolved = shutil.which(tool)
+                if resolved:
+                    (restricted_bin / tool).symlink_to(resolved)
+            no_reader_proc = subprocess.run(
+                [
+                    str(restricted_bin / "bash"),
+                    str(script),
+                    f"{base_ver}.1",
+                    "--package",
+                    str(good_bundle),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                env={"PATH": str(restricted_bin)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(no_reader_proc.returncode, 0)
+            self.assertIn("Cannot verify Store package manifest", no_reader_proc.stderr)
+
+            # unzip-only fallback (no python3, no powershell.exe) must verify valid bundles and reject invalid ones.
+            unzip_only_bin = tmp_dir / "unzip-only-bin"
+            unzip_only_bin.mkdir()
+            for tool in ("bash", "jq", "awk", "grep", "tr", "cut", "mktemp", "rm", "dirname", "shasum", "sha256sum", "unzip"):
+                resolved = shutil.which(tool)
+                if resolved:
+                    (unzip_only_bin / tool).symlink_to(resolved)
+            unzip_good_proc = subprocess.run(
+                [
+                    str(unzip_only_bin / "bash"),
+                    str(script),
+                    f"{base_ver}.1",
+                    "--package",
+                    str(good_bundle),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                env={"PATH": str(unzip_only_bin)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                unzip_good_proc.returncode,
+                0,
+                f"stderr={unzip_good_proc.stderr}\nstdout={unzip_good_proc.stdout}",
+            )
+            self.assertIn(
+                f"Bundle manifest verified: Version={base_ver}.0, Architectures=x64,arm64",
+                unzip_good_proc.stdout,
+            )
+            # Large inner MSIX (>1500 entries so unzip -Z1 output exceeds OS pipe buffer) must not
+            # fail with SIGPIPE (141) under pipefail in the unzip-only fallback.
+            large_arm64_msix = make_msix(
+                tmp_dir / f"crosspaste-{base_ver}-large.arm64.msix",
+                manifest_version=f"{base_ver}.0",
+                arch="arm64",
+                extra_entries=1500,
+            )
+            large_bundle = make_bundle(
+                tmp_dir / f"crosspaste-{base_ver}-large.msixbundle",
+                bundle_version=f"{base_ver}.0",
+                packages=[
+                    ("x64", f"{base_ver}.0", x64_msix),
+                    ("arm64", f"{base_ver}.0", large_arm64_msix),
+                ],
+            )
+            unzip_large_proc = subprocess.run(
+                [
+                    str(unzip_only_bin / "bash"),
+                    str(script),
+                    f"{base_ver}.1",
+                    "--package",
+                    str(large_bundle),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                env={"PATH": str(unzip_only_bin)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                unzip_large_proc.returncode,
+                0,
+                f"stderr={unzip_large_proc.stderr}\nstdout={unzip_large_proc.stdout}",
+            )
+            self.assertIn(
+                f"Bundle manifest verified: Version={base_ver}.0, Architectures=x64,arm64",
+                unzip_large_proc.stdout,
+            )
+
+            unzip_bad_proc = subprocess.run(
+                [
+                    str(unzip_only_bin / "bash"),
+                    str(script),
+                    f"{base_ver}.1",
+                    "--package",
+                    str(mismatched_inner_bundle),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                env={"PATH": str(unzip_only_bin)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(unzip_bad_proc.returncode, 0)
+            self.assertIn("expected 'arm64'", unzip_bad_proc.stderr)
+
+            # PowerShell fallback must pass archive/work paths via env vars (never as trailing -Command args).
+            fake_ps = restricted_bin / "powershell.exe"
+            fake_ps.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys, zipfile\n"
+                "assert len(sys.argv) == 5 and sys.argv[3] == '-Command', f'unexpected argv: {sys.argv}'\n"
+                "assert '$env:CROSSPASTE_MSIX_PATH' in sys.argv[4]\n"
+                "assert '$env:CROSSPASTE_WORK_DIR' in sys.argv[4]\n"
+                "bundle = os.environ['CROSSPASTE_MSIX_PATH']\n"
+                "with zipfile.ZipFile(bundle) as zf:\n"
+                "    assert 'AppxMetadata/AppxBundleManifest.xml' in zf.namelist()\n"
+                "print(f\"Bundle manifest verified: Version={os.environ['CROSSPASTE_EXPECTED_VERSION']}, Architectures=x64,arm64\")\n",
+                encoding="utf-8",
+            )
+            fake_ps.chmod(0o755)
+            ps_good_proc = subprocess.run(
+                [
+                    str(restricted_bin / "bash"),
+                    str(script),
+                    f"{base_ver}.1",
+                    "--package",
+                    str(good_bundle),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                env={"PATH": str(restricted_bin)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                ps_good_proc.returncode,
+                0,
+                f"stderr={ps_good_proc.stderr}\nstdout={ps_good_proc.stdout}",
+            )
+            self.assertIn(
+                f"Bundle manifest verified: Version={base_ver}.0, Architectures=x64,arm64",
+                ps_good_proc.stdout,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

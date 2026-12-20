@@ -1,62 +1,102 @@
-name: "Publish Update Site"
+name: Publish Staged Update Site
 
-# Publishes a staged update site to the live site/ prefix that clients poll
-# for updates (#4629). Building and publishing are deliberately separate
-# stages: build-release.yml only stages the Conveyor site to
-# site-staging/<version>/, and this workflow flips site/ when the maintainer
-# publishes the GitHub Release — the same manual act that already gates the
-# GitHub distribution channel.
+# Publishes a previously staged update site (`<staging_prefix>/<full_version>/`) to the live
+# update prefix (`<live_prefix>/`) via ordered server-side OSS copy:
+#   1. Pass 1: Copy immutable `packages/` first (Cache-Control: max-age=2592000)
+#   2. Pass 2a: Copy non-pointer `meta/` files (Packages*, repodata payloads, appcasts, keyrings)
+#   3. Pass 2b: Copy root index/signature pointers last (InRelease, Release*, repomd.xml*, metadata.properties)
+#   4. Prune any top-level appcast feeds not present in the target snapshot so rollbacks never leave stale feeds.
 #
-# workflow_dispatch is the manual fallback: re-run a publish after a partial
-# failure, or roll BACK by publishing a previous version's staged site again
-# (staging prefixes are version-named and kept around).
-
+# Rolling back is re-dispatching this workflow with an earlier staged `full_version`
+# (pass `allow_legacy_rollback: true` when rolling back to a pre-cutover Kotlin snapshot
+# under `site-staging/<ver>/` that predates `meta/manifest.json`).
+#
+# Safety isolation while crosspaste-native-desktop runs alongside Kotlin crosspaste-desktop:
+#   - Trigger is `workflow_dispatch` ONLY (never auto-flips on tag or GitHub Release).
+#   - Default channel is `native-preview` (`site-staging-native/<ver>` -> `site-native/`),
+#     which never touches Kotlin production `site/`.
+#   - Flipping `channel=production` (`site-staging/<ver>` -> `site/`) requires typing
+#     `PUBLISH-PRODUCTION-SITE` into `confirm_production`.
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
-      version:
-        description: "Full version whose staged site to publish (e.g. 2.1.6.2400)"
+      full_version:
+        description: "Full staged version to publish or roll back to (e.g. 3.0.0.1 or legacy 2.3.1.2400)"
         required: true
+      channel:
+        description: "Target live update channel (keep native-preview until Kotlin cutover)"
+        required: true
+        type: choice
+        default: native-preview
+        options:
+          - native-preview
+          - production
+      confirm_production:
+        description: "Required when channel=production: type PUBLISH-PRODUCTION-SITE"
+        required: false
+        default: ""
+      allow_legacy_rollback:
+        description: "Allow rolling back production to a pre-cutover Kotlin snapshot without meta/manifest.json"
+        required: false
+        type: boolean
+        default: false
+      oss_bucket:
+        description: "OSS bucket name"
+        required: false
+        default: "crosspaste-desktop"
+      refresh_cdn:
+        description: "Refresh Alibaba Cloud DCDN directory cache after publishing (best-effort)"
+        required: false
+        type: boolean
+        default: true
 
-# This workflow only talks to Alibaba Cloud (OSS via ossutil, DCDN via the
-# aliyun CLI); it never uses GITHUB_TOKEN.
-permissions: {}
+# Only reads this repository to run tools/release/assemble_release.py; never writes to GitHub.
+permissions:
+  contents: read
 
-# Never let two publishes interleave (e.g. a release-triggered run racing a
-# manual rollback): an in-progress run always finishes. Caveat: GitHub keeps
-# only ONE pending run per group — a newly queued run replaces (cancels) a
-# previously pending one, so if a rollback dispatch was queued and another
-# run superseded it, re-dispatch the rollback.
 concurrency:
-  group: publish-update-site
+  group: publish-update-site-${{ inputs.channel }}
   cancel-in-progress: false
 
 jobs:
   publish-site:
     runs-on: ubuntu-latest
-    # The rolling `beta` pre-release (build-beta-linux.yml) and any other
-    # pre-release must never flip the production update site.
-    if: github.event_name == 'workflow_dispatch' || github.event.release.prerelease == false
     steps:
-      - name: Resolve version
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Validate cutover guard and resolve OSS paths
+        id: meta
         env:
-          INPUT_VERSION: ${{ inputs.version }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_FULL_VER: ${{ inputs.full_version }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_CONFIRM: ${{ inputs.confirm_production }}
+          INPUT_LEGACY: ${{ inputs.allow_legacy_rollback }}
+          INPUT_BUCKET: ${{ inputs.oss_bucket }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VERSION_FULL="$INPUT_VERSION"
-          else
-            VERSION_FULL="$RELEASE_TAG"
-          fi
-          if ! echo "$VERSION_FULL" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "'$VERSION_FULL' is not a release version (expected N.N.N.N), refusing to publish."
+          set -euo pipefail
+          if [[ "${INPUT_CHANNEL}" == "production" && "${INPUT_CONFIRM}" != "PUBLISH-PRODUCTION-SITE" ]]; then
+            echo "error: refusing to flip production site/ without confirm_production='PUBLISH-PRODUCTION-SITE'" >&2
             exit 1
           fi
-          echo "VERSION_FULL=$VERSION_FULL" >> "$GITHUB_ENV"
-          echo "VERSION=${VERSION_FULL%.*}" >> "$GITHUB_ENV"
-          echo "REVISION=${VERSION_FULL##*.}" >> "$GITHUB_ENV"
+          if [[ "${INPUT_LEGACY}" == "true" && "${INPUT_CHANNEL}" != "production" ]]; then
+            echo "error: allow_legacy_rollback is only valid for channel=production" >&2
+            exit 1
+          fi
+
+          {
+            python3 tools/release/assemble_release.py resolve-oss-paths \
+              --channel "${INPUT_CHANNEL}" \
+              --full-version "${INPUT_FULL_VER}" \
+              --bucket "${INPUT_BUCKET}" \
+              --format github-output
+            # Split full_version into version and revision after validation succeeded.
+            echo "version=${INPUT_FULL_VER%.*}"
+            echo "revision=${INPUT_FULL_VER##*.}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Setup ossutil
         uses: manyuanrong/setup-ossutil@v3.0
@@ -65,50 +105,290 @@ jobs:
           access-key-id: ${{ secrets.ALIYUN_ACCESSKEY_ID }}
           access-key-secret: ${{ secrets.ALIYUN_ACCESSKEY_SECRET }}
 
-      # Guard against publishing the wrong tag, a tag whose build never
-      # staged, or a build still mid-upload: the staging-complete marker is
-      # written by build-release.yml only after both staging passes finish,
-      # and the staged metadata must identify exactly the requested version.
-      - name: Verify staged site matches version
+      - name: Verify staged site completeness, version, and channel
+        id: verify_staged
+        env:
+          BUCKET: ${{ steps.meta.outputs.bucket }}
+          STAGING_PREFIX: ${{ steps.meta.outputs.staging_prefix }}
+          FULL_VER: ${{ steps.meta.outputs.full_version }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          REVISION: ${{ steps.meta.outputs.revision }}
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+          ALLOW_LEGACY: ${{ inputs.allow_legacy_rollback }}
         run: |
-          ossutil stat oss://crosspaste-desktop/site-staging/${{ env.VERSION_FULL }}/staging-complete
-          ossutil cp -f oss://crosspaste-desktop/site-staging/${{ env.VERSION_FULL }}/meta/metadata.properties staged-metadata.properties
-          grep -q "^app.version=${{ env.VERSION }}$" staged-metadata.properties
-          grep -q "^app.revision=${{ env.REVISION }}$" staged-metadata.properties
-          echo "Staged site identifies as ${{ env.VERSION }}.${{ env.REVISION }}."
+          set -euo pipefail
+          ossutil cp -f "oss://${BUCKET}/${STAGING_PREFIX}/staging-complete" staged-complete.txt
+          MARKER="$(tr -d '[:space:]' < staged-complete.txt)"
+          if [[ "${MARKER}" != "${FULL_VER}" ]]; then
+            echo "error: staging-complete contains '${MARKER}', expected '${FULL_VER}'" >&2
+            exit 1
+          fi
 
-      # Two-pass server-side copy: packages first, metadata last, so clients
-      # never read metadata that points at missing files. Cache-Control is
-      # re-stamped per group (packages are version-named and immutable,
-      # metadata must revalidate quickly through the CDN).
-      - name: Publish packages
-        run: ossutil cp -r -f --meta "Cache-Control:public, max-age=2592000" oss://crosspaste-desktop/site-staging/${{ env.VERSION_FULL }}/packages/ oss://crosspaste-desktop/site/
+          ossutil cp -f "oss://${BUCKET}/${STAGING_PREFIX}/meta/metadata.properties" staged-metadata.properties
 
-      - name: Publish update metadata
-        run: ossutil cp -r -f --meta "Cache-Control:public, max-age=300" oss://crosspaste-desktop/site-staging/${{ env.VERSION_FULL }}/meta/ oss://crosspaste-desktop/site/
+          IS_LEGACY="false"
+          HAS_PACKAGES="false"
+          : > pointer-meta-files.txt
+          : > expected-feeds.txt
+          : > prune-feeds.txt
+          : > expected-repos.txt
+          : > prune-repos.txt
 
-      - name: Verify published site
+          # Run `ossutil ls` outside `if` so 403/503/network errors abort immediately under `set -e`
+          # instead of falling into the missing-manifest branch.
+          MANIFEST_URI="oss://${BUCKET}/${STAGING_PREFIX}/meta/manifest.json"
+          MANIFEST_LISTING="$(ossutil ls "${MANIFEST_URI}")"
+          if awk -v target="${MANIFEST_URI}" '$NF == target { found = 1 } END { exit(found ? 0 : 1) }' <<< "${MANIFEST_LISTING}"; then
+            ossutil cp -f "${MANIFEST_URI}" staged-manifest.json
+            HAS_PACKAGES="$(python3 - "${VERSION}" "${REVISION}" "${FULL_VER}" "${CHANNEL}" "${BUCKET}" <<'PY'
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, "tools/release")
+          import assemble_release as ar
+
+          exp_ver, exp_rev, exp_full, exp_chan, exp_bucket = sys.argv[1:6]
+          got_ver, got_rev = ar.parse_metadata_properties(Path("staged-metadata.properties").read_text(encoding="utf-8"))
+          if got_ver != exp_ver or got_rev != exp_rev:
+              raise SystemExit(f"error: staged metadata.properties reports {got_ver}.{got_rev}, expected {exp_full}")
+
+          manifest = json.loads(Path("staged-manifest.json").read_text(encoding="utf-8"))
+          if manifest.get("full_version") != exp_full:
+              raise SystemExit(f"error: staged manifest.json full_version={manifest.get('full_version')!r} != {exp_full!r}")
+          if manifest.get("channel") != exp_chan:
+              raise SystemExit(f"error: staged manifest.json channel={manifest.get('channel')!r} != {exp_chan!r}")
+          if manifest.get("oss", {}).get("bucket") != exp_bucket:
+              raise SystemExit(f"error: staged manifest.json bucket={manifest.get('oss', {}).get('bucket')!r} != {exp_bucket!r}")
+          if exp_chan == "production" and set(manifest.get("platforms", [])) != {"macos", "windows", "linux"}:
+              raise SystemExit(f"error: production publish requires all 3 platforms (staged={manifest.get('platforms')})")
+
+          meta_keys = set(manifest.get("meta", {}).keys())
+          pointer_suffixes = ("/InRelease", "/Release", "/Release.gpg", "/repomd.xml", "/repomd.xml.asc")
+          pointers = sorted(k for k in meta_keys if k.endswith(pointer_suffixes))
+          if "metadata.properties" in meta_keys:
+              pointers.append("metadata.properties")
+          Path("pointer-meta-files.txt").write_text("\n".join(pointers) + ("\n" if pointers else ""), encoding="utf-8")
+
+          managed_feeds = (
+              "appcast-macos.xml",
+              "appcast-aarch64.rss",
+              "appcast-amd64.rss",
+              "appcast-windows.xml",
+              "appcast-windows-portable.xml",
+          )
+          legacy_apt_flat_files = (
+              "debian/InRelease",
+              "debian/Release",
+              "debian/Release.gpg",
+              "debian/Packages",
+              "debian/Packages.gz",
+              "debian/Packages.xz",
+          )
+          present_feeds = [f for f in managed_feeds if f in meta_keys]
+          absent_feeds = [f for f in managed_feeds if f not in meta_keys]
+          for f in legacy_apt_flat_files:
+              if f in meta_keys:
+                  present_feeds.append(f)
+              elif exp_chan != "production":
+                  # Only prune legacy flat APT indexes on preview rollbacks; never delete
+                  # live production flat indexes relied on by existing Conveyor 2.x clients.
+                  absent_feeds.append(f)
+          Path("expected-feeds.txt").write_text("\n".join(present_feeds) + ("\n" if present_feeds else ""), encoding="utf-8")
+          Path("prune-feeds.txt").write_text("\n".join(absent_feeds) + ("\n" if absent_feeds else ""), encoding="utf-8")
+
+          # Track only mutable repository index prefixes (`debian/dists/`, `rpm/repodata/`) so
+          # partial preview rollbacks remove stale index entry points while preserving immutable
+          # versioned `.deb` (`debian/pool/`) and `.rpm` (`rpm/*.rpm`) packages for cached clients.
+          managed_repos = ("debian/dists", "rpm/repodata")
+          present_repos = [r for r in managed_repos if any(k.startswith(f"{r}/") for k in meta_keys)]
+          absent_repos = [r for r in managed_repos if r not in present_repos]
+          Path("expected-repos.txt").write_text("\n".join(present_repos) + ("\n" if present_repos else ""), encoding="utf-8")
+          Path("prune-repos.txt").write_text("\n".join(absent_repos) + ("\n" if absent_repos else ""), encoding="utf-8")
+
+          print("true" if manifest.get("packages") else "false")
+          PY
+          )"
+          elif [[ "${ALLOW_LEGACY}" == "true" ]]; then
+            echo "==> No meta/manifest.json found; proceeding in explicit legacy Kotlin rollback mode."
+            IS_LEGACY="true"
+            python3 - "${VERSION}" "${REVISION}" "${FULL_VER}" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "tools/release")
+          import assemble_release as ar
+
+          exp_ver, exp_rev, exp_full = sys.argv[1:4]
+          got_ver, got_rev = ar.parse_metadata_properties(Path("staged-metadata.properties").read_text(encoding="utf-8"))
+          if got_ver != exp_ver or got_rev != exp_rev:
+              raise SystemExit(f"error: legacy staged metadata.properties reports {got_ver}.{got_rev}, expected {exp_full}")
+          PY
+            # Fail loudly if `ossutil ls` encounters OSS/network errors; an empty prefix returns exit 0.
+            PKG_PREFIX="oss://${BUCKET}/${STAGING_PREFIX}/packages/"
+            PKG_LISTING="$(ossutil ls "${PKG_PREFIX}")"
+            if awk -v pfx="${PKG_PREFIX}" 'index($NF, pfx) == 1 { found = 1 } END { exit(found ? 0 : 1) }' <<< "${PKG_LISTING}"; then
+              HAS_PACKAGES="true"
+            fi
+            # Remove native-only feeds when rolling back to a legacy Kotlin Conveyor site.
+            printf '%s\n' "appcast-macos.xml" "appcast-windows.xml" "appcast-windows-portable.xml" > prune-feeds.txt
+          else
+            echo "error: ${MANIFEST_URI} not found. Pass allow_legacy_rollback=true only when intentionally rolling back production to a pre-cutover Kotlin snapshot." >&2
+            exit 1
+          fi
+
+          {
+            echo "is_legacy=${IS_LEGACY}"
+            echo "has_packages=${HAS_PACKAGES}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Verified staged site: ${FULL_VER} (channel=${CHANNEL}, legacy=${IS_LEGACY}, has_packages=${HAS_PACKAGES})"
+
+      - name: Pass 1 - Publish immutable packages
+        if: steps.verify_staged.outputs.has_packages == 'true'
+        env:
+          BUCKET: ${{ steps.meta.outputs.bucket }}
+          STAGING_PREFIX: ${{ steps.meta.outputs.staging_prefix }}
+          LIVE_PREFIX: ${{ steps.meta.outputs.live_prefix }}
         run: |
-          ossutil cp -f oss://crosspaste-desktop/site/metadata.properties published-metadata.properties
-          grep -q "^app.version=${{ env.VERSION }}$" published-metadata.properties
-          grep -q "^app.revision=${{ env.REVISION }}$" published-metadata.properties
-          echo "site/ now serves ${{ env.VERSION }}.${{ env.REVISION }} (CDN edge caches converge within max-age=300)."
+          set -euo pipefail
+          echo "==> Copying immutable packages/ to oss://${BUCKET}/${LIVE_PREFIX}/..."
+          ossutil cp -r -f \
+            --meta "Cache-Control:public, max-age=2592000" \
+            "oss://${BUCKET}/${STAGING_PREFIX}/packages/" \
+            "oss://${BUCKET}/${LIVE_PREFIX}/"
 
-      # oss.crosspaste.com is served through Alibaba Cloud DCDN. Edges honor
-      # the origin Cache-Control, so they converge on their own within
-      # max-age=300; the directory refresh just makes the flip immediate.
-      # Best effort: a failed refresh must not mark a completed publish as
-      # failed (the site is already correct at the origin).
-      - name: Refresh DCDN cache for site/
+      - name: Pass 2 - Publish mutable update metadata (root pointers last) and prune stale feeds
+        env:
+          BUCKET: ${{ steps.meta.outputs.bucket }}
+          STAGING_PREFIX: ${{ steps.meta.outputs.staging_prefix }}
+          LIVE_PREFIX: ${{ steps.meta.outputs.live_prefix }}
+          IS_LEGACY: ${{ steps.verify_staged.outputs.is_legacy }}
+        run: |
+          set -euo pipefail
+          echo "==> Pass 2a: Copying non-pointer meta/ files (indexes, keyrings, appcasts)..."
+          ossutil cp -r -f \
+            --meta "Cache-Control:public, max-age=300" \
+            --exclude "*InRelease" \
+            --exclude "*Release" \
+            --exclude "*Release.gpg" \
+            --exclude "*repomd.xml" \
+            --exclude "*repomd.xml.asc" \
+            --exclude "*metadata.properties" \
+            "oss://${BUCKET}/${STAGING_PREFIX}/meta/" \
+            "oss://${BUCKET}/${LIVE_PREFIX}/"
+
+          echo "==> Pass 2b: Copying root index/signature pointers last..."
+          if [[ "${IS_LEGACY}" == "false" ]]; then
+            while IFS= read -r rel; do
+              [[ -n "${rel}" ]] || continue
+              echo "    pointer -> ${rel}"
+              ossutil cp -f \
+                --meta "Cache-Control:public, max-age=300" \
+                "oss://${BUCKET}/${STAGING_PREFIX}/meta/${rel}" \
+                "oss://${BUCKET}/${LIVE_PREFIX}/${rel}"
+            done < pointer-meta-files.txt
+          else
+            ossutil cp -r -f \
+              --meta "Cache-Control:public, max-age=300" \
+              "oss://${BUCKET}/${STAGING_PREFIX}/meta/" \
+              "oss://${BUCKET}/${LIVE_PREFIX}/"
+          fi
+
+          while IFS= read -r stale_feed; do
+            [[ -n "${stale_feed}" ]] || continue
+            STALE_FEED_URI="oss://${BUCKET}/${LIVE_PREFIX}/${stale_feed}"
+            STALE_FEED_LISTING="$(ossutil ls "${STALE_FEED_URI}")"
+            if awk -v target="${STALE_FEED_URI}" '$NF == target { found = 1 } END { exit(found ? 0 : 1) }' <<< "${STALE_FEED_LISTING}"; then
+              echo "==> Pruning absent top-level feed ${LIVE_PREFIX}/${stale_feed}..."
+              ossutil rm -f "${STALE_FEED_URI}"
+            fi
+          done < prune-feeds.txt
+
+          while IFS= read -r stale_repo; do
+            [[ -n "${stale_repo}" ]] || continue
+            STALE_REPO_PREFIX="oss://${BUCKET}/${LIVE_PREFIX}/${stale_repo}/"
+            STALE_REPO_LISTING="$(ossutil ls "${STALE_REPO_PREFIX}")"
+            if awk -v pfx="${STALE_REPO_PREFIX}" 'index($NF, pfx) == 1 { found = 1 } END { exit(found ? 0 : 1) }' <<< "${STALE_REPO_LISTING}"; then
+              echo "==> Pruning absent Linux repository ${LIVE_PREFIX}/${stale_repo}/..."
+              ossutil rm -rf "${STALE_REPO_PREFIX}"
+            fi
+          done < prune-repos.txt
+
+      - name: Verify live published metadata, feeds, and repositories
+        env:
+          BUCKET: ${{ steps.meta.outputs.bucket }}
+          LIVE_PREFIX: ${{ steps.meta.outputs.live_prefix }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          REVISION: ${{ steps.meta.outputs.revision }}
+          FULL_VER: ${{ steps.meta.outputs.full_version }}
+        run: |
+          set -euo pipefail
+          ossutil cp -f "oss://${BUCKET}/${LIVE_PREFIX}/metadata.properties" published-metadata.properties
+          python3 - "${VERSION}" "${REVISION}" "${FULL_VER}" "${LIVE_PREFIX}" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "tools/release")
+          import assemble_release as ar
+
+          exp_ver, exp_rev, exp_full, live_prefix = sys.argv[1:5]
+          got_ver, got_rev = ar.parse_metadata_properties(Path("published-metadata.properties").read_text(encoding="utf-8"))
+          if got_ver != exp_ver or got_rev != exp_rev:
+              raise SystemExit(f"error: live {live_prefix}/metadata.properties reports {got_ver}.{got_rev}, expected {exp_full}")
+          print(f"{live_prefix}/ now serves {exp_full} (CDN edges converge within max-age=300).")
+          PY
+
+          while IFS= read -r feed; do
+            [[ -n "${feed}" ]] || continue
+            FEED_URI="oss://${BUCKET}/${LIVE_PREFIX}/${feed}"
+            FEED_LISTING="$(ossutil ls "${FEED_URI}")"
+            if ! awk -v target="${FEED_URI}" '$NF == target { found = 1 } END { exit(found ? 0 : 1) }' <<< "${FEED_LISTING}"; then
+              echo "error: expected live feed ${LIVE_PREFIX}/${feed} is missing after publish" >&2
+              exit 1
+            fi
+            echo "    verified live feed: ${LIVE_PREFIX}/${feed}"
+          done < expected-feeds.txt
+
+          while IFS= read -r pruned; do
+            [[ -n "${pruned}" ]] || continue
+            PRUNED_URI="oss://${BUCKET}/${LIVE_PREFIX}/${pruned}"
+            PRUNED_LISTING="$(ossutil ls "${PRUNED_URI}")"
+            if awk -v target="${PRUNED_URI}" '$NF == target { found = 1 } END { exit(found ? 0 : 1) }' <<< "${PRUNED_LISTING}"; then
+              echo "error: stale feed ${LIVE_PREFIX}/${pruned} still exists after publish" >&2
+              exit 1
+            fi
+          done < prune-feeds.txt
+
+          while IFS= read -r repo; do
+            [[ -n "${repo}" ]] || continue
+            REPO_PREFIX="oss://${BUCKET}/${LIVE_PREFIX}/${repo}/"
+            REPO_LISTING="$(ossutil ls "${REPO_PREFIX}")"
+            if ! awk -v pfx="${REPO_PREFIX}" 'index($NF, pfx) == 1 { found = 1 } END { exit(found ? 0 : 1) }' <<< "${REPO_LISTING}"; then
+              echo "error: expected live repository ${LIVE_PREFIX}/${repo}/ is empty after publish" >&2
+              exit 1
+            fi
+            echo "    verified live repo: ${LIVE_PREFIX}/${repo}/"
+          done < expected-repos.txt
+
+          while IFS= read -r pruned_repo; do
+            [[ -n "${pruned_repo}" ]] || continue
+            PRUNED_REPO_PREFIX="oss://${BUCKET}/${LIVE_PREFIX}/${pruned_repo}/"
+            PRUNED_REPO_LISTING="$(ossutil ls "${PRUNED_REPO_PREFIX}")"
+            if awk -v pfx="${PRUNED_REPO_PREFIX}" 'index($NF, pfx) == 1 { found = 1 } END { exit(found ? 0 : 1) }' <<< "${PRUNED_REPO_LISTING}"; then
+              echo "error: stale Linux repository ${LIVE_PREFIX}/${pruned_repo}/ still exists after publish" >&2
+              exit 1
+            fi
+          done < prune-repos.txt
+
+      - name: Refresh Alibaba Cloud DCDN directory cache
+        if: inputs.refresh_cdn == true
         continue-on-error: true
         env:
           ALIYUN_ACCESS_KEY_ID: ${{ secrets.ALIYUN_ACCESSKEY_ID }}
           ALIYUN_ACCESS_KEY_SECRET: ${{ secrets.ALIYUN_ACCESSKEY_SECRET }}
+          CDN_REFRESH_URL: ${{ steps.meta.outputs.cdn_refresh_url }}
         run: |
-          curl -sL https://aliyuncli.alicdn.com/aliyun-cli-linux-latest-amd64.tgz | tar xz
+          set -euo pipefail
+          curl -fsSL https://aliyuncli.alicdn.com/aliyun-cli-linux-latest-amd64.tgz | tar xz
           ./aliyun dcdn RefreshDcdnObjectCaches \
             --region cn-hangzhou --mode AK \
-            --access-key-id "$ALIYUN_ACCESS_KEY_ID" \
-            --access-key-secret "$ALIYUN_ACCESS_KEY_SECRET" \
+            --access-key-id "${ALIYUN_ACCESS_KEY_ID}" \
+            --access-key-secret "${ALIYUN_ACCESS_KEY_SECRET}" \
             --ObjectType Directory \
-            --ObjectPath "https://oss.crosspaste.com/site/"
+            --ObjectPath "${CDN_REFRESH_URL}"

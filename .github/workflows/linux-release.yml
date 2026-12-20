@@ -1,0 +1,470 @@
+name: Linux Release Packaging
+
+# Trigger manually when cutting a Linux release or running clean-runner multi-arch verification.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional SemVer check (x.y.z). Must match Cargo.toml workspace version when provided."
+        required: false
+        default: ""
+      revision:
+        description: "Numeric release revision (0-65535) for RPM/DEB packages and update metadata."
+        required: false
+        default: "1"
+      build_arm64:
+        description: "Also build native Linux ARM64 artifacts on ubuntu-24.04-arm"
+        required: false
+        type: boolean
+        default: true
+      rpm_repo_url:
+        description: "Optional baseurl override for embedded crosspaste.repo (default: https://oss.crosspaste.com/site/rpm/)"
+        required: false
+        default: ""
+      apt_repo_url:
+        description: "Optional URIs override for embedded crosspaste.sources (default: https://oss.crosspaste.com/site/debian)"
+        required: false
+        default: ""
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      revision: ${{ steps.meta.outputs.revision }}
+      full_version: ${{ steps.meta.outputs.full_version }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve version and Linux build matrix
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_REVISION: ${{ inputs.revision }}
+          INPUT_BUILD_ARM64: ${{ inputs.build_arm64 }}
+        run: |
+          set -euo pipefail
+          WORKSPACE_VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [[ ! "$WORKSPACE_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid workspace version in Cargo.toml: $WORKSPACE_VER" >&2
+            exit 1
+          fi
+          REQ_VER="${INPUT_VERSION:-}"
+          if [[ -n "$REQ_VER" && "$REQ_VER" != "$WORKSPACE_VER" ]]; then
+            echo "Requested version '$REQ_VER' does not match Cargo.toml workspace version '$WORKSPACE_VER'. Bump Cargo.toml first." >&2
+            exit 1
+          fi
+
+          REV="${INPUT_REVISION:-1}"
+          REV="${REV:-1}"
+          if [[ ! "$REV" =~ ^[0-9]+$ ]]; then
+            echo "Invalid revision '$REV': expected base-10 integer 0..65535." >&2
+            exit 1
+          fi
+          REV_TRIMMED="${REV#"${REV%%[!0]*}"}"
+          REV_TRIMMED="${REV_TRIMMED:-0}"
+          if (( ${#REV_TRIMMED} > 5 )) || (( 10#$REV_TRIMMED > 65535 )); then
+            echo "Invalid revision '$REV': expected base-10 integer 0..65535." >&2
+            exit 1
+          fi
+          REV_DEC="$REV_TRIMMED"
+
+          X64_ENTRY='{"arch":"x86_64","deb_arch":"amd64","rpm_arch":"x86_64","appimage_arch":"x86_64","appimagetool_sha256":"ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0","runner":"ubuntu-24.04"}'
+          ARM64_ENTRY='{"arch":"arm64","deb_arch":"arm64","rpm_arch":"aarch64","appimage_arch":"aarch64","appimagetool_sha256":"f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158","runner":"ubuntu-24.04-arm"}'
+          if [[ "$INPUT_BUILD_ARM64" == "true" ]]; then
+            MATRIX="{\"include\":[${X64_ENTRY},${ARM64_ENTRY}]}"
+          else
+            MATRIX="{\"include\":[${X64_ENTRY}]}"
+          fi
+
+          {
+            echo "version=${WORKSPACE_VER}"
+            echo "revision=${REV_DEC}"
+            echo "full_version=${WORKSPACE_VER}.${REV_DEC}"
+            echo "matrix=${MATRIX}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check apps/linux dependency boundary and packaging unit tests
+        run: |
+          python3 apps/linux/scripts/check-deps.py
+          python3 -m unittest discover -s apps/linux/scripts -p 'test_*.py' -v
+
+      - name: Install host packaging verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-1 \
+            hicolor-icon-theme \
+            desktop-file-utils \
+            xvfb \
+            dbus \
+            curl \
+            gnupg \
+            binutils
+
+      - name: Download and verify pinned appimagetool 1.9.1 (${{ matrix.appimage_arch }})
+        env:
+          APPIMAGE_ARCH: ${{ matrix.appimage_arch }}
+          APPIMAGETOOL_SHA256: ${{ matrix.appimagetool_sha256 }}
+        run: |
+          set -euo pipefail
+          TOOL_PATH="${RUNNER_TEMP}/appimagetool-${APPIMAGE_ARCH}.AppImage"
+          curl -fsSL \
+            "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-${APPIMAGE_ARCH}.AppImage" \
+            -o "${TOOL_PATH}"
+          printf '%s  %s\n' "${APPIMAGETOOL_SHA256}" "${TOOL_PATH}" | sha256sum -c -
+          chmod +x "${TOOL_PATH}"
+          echo "APPIMAGETOOL_PATH=${TOOL_PATH}" >> "$GITHUB_ENV"
+
+      - name: Build EL9 glibc 2.34 builder image
+        run: |
+          docker build \
+            --target builder \
+            -t crosspaste-el9-builder \
+            -f apps/linux/packaging/Dockerfile.el9 \
+            apps/linux/packaging
+
+      - name: Restore Cargo cache for EL9 build (${{ matrix.arch }})
+        uses: actions/cache@v4
+        with:
+          path: |
+            .el9-cargo/registry/index
+            .el9-cargo/registry/cache
+            .el9-cargo/git/db
+            target-el9
+          key: el9-linux-release-${{ matrix.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            el9-linux-release-${{ matrix.arch }}-
+
+      - name: Build, test, and package EL9 tarball and AppImage (${{ matrix.arch }})
+        env:
+          META_VERSION: ${{ needs.prepare.outputs.version }}
+          META_REVISION: ${{ needs.prepare.outputs.revision }}
+          APPIMAGETOOL_PATH: ${{ env.APPIMAGETOOL_PATH }}
+        run: |
+          set -euo pipefail
+          mkdir -p .el9-cargo target-el9 apps/linux/dist
+          # Deliberately omit RPM_SIGNING_KEY from the build/test/AppImage container so
+          # build scripts, tests, and third-party appimagetool cannot access release keys.
+          docker run --rm \
+            -e CARGO_HOME=/workspace/.el9-cargo \
+            -e CARGO_TARGET_DIR=/workspace/target-el9 \
+            -e CROSSPASTE_APP_VERSION="${META_VERSION}" \
+            -e CROSSPASTE_APP_REVISION="${META_REVISION}" \
+            -e CROSSPASTE_APPIMAGE_MAX_GLIBC=2.34 \
+            -e APPIMAGETOOL=/appimagetool \
+            -v "${GITHUB_WORKSPACE}:/workspace" \
+            -v "${APPIMAGETOOL_PATH}:/appimagetool:ro" \
+            crosspaste-el9-builder \
+            bash -euo pipefail -c '
+              cargo clippy -p crosspaste-linux --all-targets -- -D warnings
+              cargo test -p crosspaste-linux
+              apps/linux/scripts/build.sh release --tarball --appimage
+              apps/linux/scripts/verify-package.sh apps/linux/dist/crosspaste-*-linux-*.tar.gz
+              apps/linux/scripts/verify-package.sh apps/linux/dist/crosspaste-*.AppImage
+            '
+          sudo chown -R "$(id -u):$(id -g)" apps/linux/dist target-el9 .el9-cargo
+
+      - name: Package and sign EL9 RPM (${{ matrix.arch }})
+        env:
+          META_VERSION: ${{ needs.prepare.outputs.version }}
+          META_REVISION: ${{ needs.prepare.outputs.revision }}
+          RPM_SIGNING_KEY: ${{ secrets.RPM_SIGNING_KEY }}
+          CROSSPASTE_RPM_REPO_URL: ${{ inputs.rpm_repo_url }}
+        run: |
+          set -euo pipefail
+          # Isolated RPM packaging/signing step: receives RPM_SIGNING_KEY only, without
+          # running cargo builds/tests or mounting appimagetool.
+          docker run --rm \
+            -e CARGO_TARGET_DIR=/workspace/target-el9 \
+            -e CROSSPASTE_APP_VERSION="${META_VERSION}" \
+            -e CROSSPASTE_APP_REVISION="${META_REVISION}" \
+            -e RPM_SIGNING_KEY \
+            -e CROSSPASTE_RPM_REPO_URL \
+            -v "${GITHUB_WORKSPACE}:/workspace" \
+            crosspaste-el9-builder \
+            bash -euo pipefail -c '
+              apps/linux/scripts/build.sh release --rpm --skip-build
+              if [[ -n "${RPM_SIGNING_KEY:-}" ]]; then
+                apps/linux/scripts/verify-package.sh --expect-repo-config apps/linux/dist/crosspaste-*.rpm
+              else
+                apps/linux/scripts/verify-package.sh apps/linux/dist/crosspaste-*.rpm
+              fi
+            '
+          sudo chown -R "$(id -u):$(id -g)" apps/linux/dist
+
+      - name: Build and verify Debian .deb from EL9 binaries (${{ matrix.deb_arch }})
+        env:
+          META_VERSION: ${{ needs.prepare.outputs.version }}
+          META_REVISION: ${{ needs.prepare.outputs.revision }}
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          CROSSPASTE_APT_REPO_URL: ${{ inputs.apt_repo_url }}
+        run: |
+          set -euo pipefail
+          CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target-el9" \
+            CROSSPASTE_APP_VERSION="${META_VERSION}" \
+            CROSSPASTE_APP_REVISION="${META_REVISION}" \
+            apps/linux/scripts/build.sh release --deb --skip-build
+
+          if [[ -n "${APT_SIGNING_KEY:-}" ]]; then
+            apps/linux/scripts/verify-package.sh --expect-repo-config apps/linux/dist/crosspaste_*.deb
+          else
+            apps/linux/scripts/verify-package.sh apps/linux/dist/crosspaste_*.deb
+          fi
+
+      - name: Upload ${{ matrix.arch }} Linux artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-dist-${{ matrix.arch }}
+          path: |
+            apps/linux/dist/crosspaste-*-linux-${{ matrix.arch }}.tar.gz
+            apps/linux/dist/crosspaste_*_${{ matrix.deb_arch }}.deb
+            apps/linux/dist/crosspaste-*.${{ matrix.rpm_arch }}.rpm
+            apps/linux/dist/crosspaste-*-linux-${{ matrix.arch }}.AppImage
+          if-no-files-found: error
+
+  repos-and-metadata:
+    needs: [prepare, build-linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: linux-dist-*
+          path: dist-linux
+          merge-multiple: true
+
+      - name: Build and verify signed DNF repository (Rocky 9 + Fedora 44)
+        env:
+          RPM_SIGNING_KEY: ${{ secrets.RPM_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${RPM_SIGNING_KEY:-}" ]]; then
+            echo "RPM_SIGNING_KEY not configured; skipping signed DNF repository build."
+            exit 0
+          fi
+
+          docker build \
+            --target rpm-tools \
+            -t crosspaste-rpm-tools \
+            -f apps/linux/packaging/Dockerfile.el9 \
+            apps/linux/packaging
+
+          mkdir -p dist-linux/site/rpm
+          docker run --rm \
+            -e RPM_SIGNING_KEY \
+            -v "${GITHUB_WORKSPACE}:/workspace" \
+            crosspaste-rpm-tools \
+            bash -euo pipefail -c 'apps/linux/scripts/build-rpm-repo.sh dist-linux dist-linux/site/rpm'
+          sudo chown -R "$(id -u):$(id -g)" dist-linux/site
+
+          for image in \
+            quay.io/rockylinux/rockylinux:9.8@sha256:8101994123cf3d0a8fee517bee7f39e555c7d92bd2d9eb3303cc988a0eeed00f \
+            registry.fedoraproject.org/fedora:44@sha256:1b8544582f974533fb8d9a5d6bf6dc2caf0d977ea54979d5e864a6ffd345c32e; do
+            echo "==> Verifying signed DNF repo installation on ${image}..."
+            docker run --rm \
+              -v "${GITHUB_WORKSPACE}:/workspace:ro" \
+              -w /workspace \
+              "${image}" \
+              bash -euo pipefail -c '
+                dnf -y install desktop-file-utils xorg-x11-server-Xvfb dbus-daemon
+                apps/linux/scripts/verify-package.sh \
+                  --install \
+                  --expect-repo-config \
+                  --repo-dir dist-linux/site/rpm \
+                  dist-linux/crosspaste-*.x86_64.rpm
+              '
+          done
+
+      - name: Build and verify signed APT repository (Debian 12)
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          LEGACY_CONVEYOR_APT_SIGNING_KEY: ${{ secrets.LEGACY_CONVEYOR_APT_SIGNING_KEY }}
+          LEGACY_CONVEYOR_APT_KEY_FINGERPRINT: ${{ vars.LEGACY_CONVEYOR_APT_KEY_FINGERPRINT || secrets.LEGACY_CONVEYOR_APT_KEY_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APT_SIGNING_KEY:-}" ]]; then
+            echo "APT_SIGNING_KEY not configured; skipping signed APT repository build."
+            exit 0
+          fi
+
+          APT_REPO_ARGS=(
+            --deb-dir dist-linux
+            --output-dir dist-linux/site/debian
+          )
+          LEGACY_KEYRING="${RUNNER_TEMP}/legacy-crosspaste.asc"
+          rm -f "${LEGACY_KEYRING}"
+          trap 'rm -f "${LEGACY_KEYRING}"' EXIT
+          if [[ -n "${LEGACY_CONVEYOR_APT_SIGNING_KEY:-}" ]]; then
+            APT_REPO_ARGS+=(
+              --emit-legacy-flat
+              --legacy-signing-key-env LEGACY_CONVEYOR_APT_SIGNING_KEY
+              --legacy-keyring-out "${LEGACY_KEYRING}"
+            )
+            if [[ -n "${LEGACY_CONVEYOR_APT_KEY_FINGERPRINT:-}" ]]; then
+              APT_REPO_ARGS+=(
+                --expected-legacy-fingerprint "${LEGACY_CONVEYOR_APT_KEY_FINGERPRINT}"
+              )
+            fi
+          fi
+
+          python3 apps/linux/scripts/build_apt_repo.py "${APT_REPO_ARGS[@]}"
+
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/workspace:ro" \
+            -w /workspace \
+            debian:bookworm-slim \
+            bash -euo pipefail -c '
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                libgtk-4-1 hicolor-icon-theme curl desktop-file-utils xvfb dbus
+              apps/linux/scripts/verify-package.sh \
+                --install \
+                --expect-repo-config \
+                --repo-dir dist-linux/site/debian \
+                dist-linux/crosspaste_*_amd64.deb
+            '
+
+          if [[ -f "${LEGACY_KEYRING}" ]]; then
+            echo "==> Verifying legacy Conveyor 2.3.x -> native in-place APT upgrade (cached flat Release + conffile migration) on Debian 12..."
+            docker run --rm \
+              -e LEGACY_CONVEYOR_APT_SIGNING_KEY \
+              -v "${GITHUB_WORKSPACE}:/workspace:ro" \
+              -v "${LEGACY_KEYRING}:/tmp/legacy-crosspaste.asc:ro" \
+              -w /workspace \
+              debian:bookworm-slim \
+              bash -euo pipefail -c '
+                apt-get update
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gpg gpg-agent python3
+
+                DEB_PATH="$(ls dist-linux/crosspaste_*_amd64.deb | head -n 1)"
+                DEB_VERSION="$(dpkg-deb -f "${DEB_PATH}" Version)"
+
+                # 1. Build and install a synthetic Conveyor 2.3.2-2845 .deb that mirrors
+                # production byte-for-byte: non-conffile /etc/apt/sources.list.d/crosspaste.sources
+                # pointing at https://oss.crosspaste.com/site/ + /etc/apt/trusted.gpg.d/crosspaste.asc.
+                SITE_DIR="/tmp/sim-site"
+                OLD_DEB_DIR="/tmp/old-debs"
+                mkdir -p "${SITE_DIR}" "${OLD_DEB_DIR}" /tmp/ci-apt.d /tmp/ci-stable.d
+                OLD_ROOT="/tmp/old-deb"
+                mkdir -p "${OLD_ROOT}/DEBIAN" "${OLD_ROOT}/etc/apt/sources.list.d" "${OLD_ROOT}/etc/apt/trusted.gpg.d"
+                cp /tmp/legacy-crosspaste.asc "${OLD_ROOT}/etc/apt/trusted.gpg.d/crosspaste.asc"
+                printf "%s\n" \
+                  "Types: deb" \
+                  "URIs: https://oss.crosspaste.com/site/" \
+                  "Suites: debian/" \
+                  "Signed-By: /etc/apt/trusted.gpg.d/crosspaste.asc" \
+                  > "${OLD_ROOT}/etc/apt/sources.list.d/crosspaste.sources"
+                printf "%s\n" \
+                  "Package: crosspaste" \
+                  "Version: 2.3.2-2845" \
+                  "Architecture: amd64" \
+                  "Maintainer: <support@crosspaste.com>" \
+                  "Description: Legacy Conveyor CrossPaste stub for upgrade E2E" \
+                  > "${OLD_ROOT}/DEBIAN/control"
+                dpkg-deb --build --root-owner-group "${OLD_ROOT}" "${OLD_DEB_DIR}/crosspaste_2.3.2-2845_amd64.deb"
+                dpkg -i "${OLD_DEB_DIR}/crosspaste_2.3.2-2845_amd64.deb"
+
+                # Serve the flat repo from a separate local CI source so the installed
+                # production crosspaste.sources stays untouched for preinst migration.
+                printf "%s\n" \
+                  "Types: deb" \
+                  "URIs: file://${SITE_DIR}/" \
+                  "Suites: debian/" \
+                  "Signed-By: /etc/apt/trusted.gpg.d/crosspaste.asc" \
+                  > /etc/apt/sources.list.d/crosspaste-ci-flat.sources
+                cp /etc/apt/sources.list.d/crosspaste-ci-flat.sources /tmp/ci-apt.d/
+
+                # Publish an initial Conveyor-style flat Release (no Label, strictly earlier Date) and cache it.
+                python3 apps/linux/scripts/build_apt_repo.py \
+                  --deb "${OLD_DEB_DIR}/crosspaste_2.3.2-2845_amd64.deb" \
+                  --output-dir "${SITE_DIR}/debian" \
+                  --signing-key-env LEGACY_CONVEYOR_APT_SIGNING_KEY \
+                  --emit-legacy-flat \
+                  --legacy-signing-key-env LEGACY_CONVEYOR_APT_SIGNING_KEY \
+                  --release-date "Thu, 01 Jan 2026 00:00:00 GMT"
+                ! grep -q "^Label:" "${SITE_DIR}/debian/Release"
+
+                apt-get update \
+                  -o Dir::Etc::sourcelist="/dev/null" \
+                  -o Dir::Etc::sourceparts="/tmp/ci-apt.d" \
+                  -o APT::Get::List-Cleanup="0"
+
+                # 2. Cut over the same URI in-place to the newly built APT repo (with legacy flat bridge).
+                rm -rf "${SITE_DIR}/debian"
+                cp -a dist-linux/site/debian "${SITE_DIR}/debian"
+                ! grep -q "^Label:" "${SITE_DIR}/debian/Release"
+                # Cached client must update cleanly without Label-change or signature errors.
+                apt-get update \
+                  -o Dir::Etc::sourcelist="/dev/null" \
+                  -o Dir::Etc::sourceparts="/tmp/ci-apt.d" \
+                  -o APT::Get::List-Cleanup="0"
+                POLICY_OUT="$(apt-cache policy crosspaste)"
+                grep -Fq "Candidate: ${DEB_VERSION}" <<< "${POLICY_OUT}"
+
+                # Non-interactive upgrade (installing newly introduced deps) must complete without conffile prompt.
+                DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --with-new-pkgs --no-install-recommends </dev/null
+                rm -f /etc/apt/sources.list.d/crosspaste-ci-flat.sources
+                INSTALLED_VER="$(dpkg-query -W -f="\${Version}" crosspaste)"
+                test "${INSTALLED_VER}" = "${DEB_VERSION}"
+                test ! -e /etc/apt/trusted.gpg.d/crosspaste.asc
+                test ! -e /var/lib/crosspaste-conveyor-sources.bak
+                grep -Fxq "Suites: stable" /etc/apt/sources.list.d/crosspaste.sources
+                grep -Fxq "Signed-By: /usr/share/keyrings/crosspaste-archive-keyring.gpg" /etc/apt/sources.list.d/crosspaste.sources
+                test -s /usr/share/keyrings/crosspaste-archive-keyring.gpg
+
+                # 3. Verify the migrated stable source updates cleanly against the local new repo.
+                sed "s|^URIs: .*|URIs: file://${SITE_DIR}/debian|" \
+                  /etc/apt/sources.list.d/crosspaste.sources > /tmp/ci-stable.d/crosspaste.sources
+                apt-get update \
+                  -o Dir::Etc::sourcelist="/dev/null" \
+                  -o Dir::Etc::sourceparts="/tmp/ci-stable.d"
+              '
+          fi
+
+      - name: Generate and verify release metadata and checksums
+        env:
+          META_VERSION: ${{ needs.prepare.outputs.version }}
+          META_REVISION: ${{ needs.prepare.outputs.revision }}
+        run: |
+          set -euo pipefail
+          python3 apps/linux/scripts/generate_release_metadata.py generate \
+            --version "${META_VERSION}" \
+            --revision "${META_REVISION}" \
+            --cargo-toml Cargo.toml \
+            --artifacts-dir dist-linux \
+            --metadata-out dist-linux/metadata.properties \
+            --desktop-json-out dist-linux/desktop.json \
+            --checksum-out dist-linux/checksum.txt
+
+          python3 apps/linux/scripts/generate_release_metadata.py verify \
+            --metadata dist-linux/metadata.properties \
+            --desktop-json dist-linux/desktop.json \
+            --checksum dist-linux/checksum.txt \
+            --artifacts-dir dist-linux \
+            --expected-version "${META_VERSION}" \
+            --expected-revision "${META_REVISION}"
+
+          cat dist-linux/metadata.properties
+          cat dist-linux/desktop.json
+          cat dist-linux/checksum.txt
+
+      - name: Upload combined Linux release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-release-bundle
+          path: dist-linux/
+          if-no-files-found: error

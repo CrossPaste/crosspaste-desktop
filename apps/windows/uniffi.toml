@@ -1,0 +1,4 @@
+[bindings.csharp]
+cdylib_name = "crosspaste_ffi"
+namespace = "CrossPaste.FFI"
+access_modifier = "public"

@@ -1,0 +1,445 @@
+name: Windows Release Packaging
+
+# Per CLAUDE.md, Windows runners are never triggered automatically on push/pull_request;
+# dispatch this workflow manually when cutting a Windows release or running clean-runner verification.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional SemVer check (x.y.z). Must match Cargo.toml workspace version when provided."
+        required: false
+        default: ""
+      revision:
+        description: "Numeric release revision (0-65535) for full version x.y.z.<revision>."
+        required: false
+        default: "1"
+      publish_mode:
+        description: "Deployment mode for WinUI 3 publish"
+        required: true
+        type: choice
+        default: SelfContained
+        options:
+          - SelfContained
+          - NativeAot
+      build_arm64:
+        description: "Also cross-build Windows ARM64 artifacts (Portable ZIP, Installer, Store MSIX) and pack a multi-arch x64+ARM64 .msixbundle"
+        required: false
+        type: boolean
+        default: true
+      download_base_url:
+        description: "Public HTTPS base URL for appcast enclosures (e.g. https://oss.crosspaste.com/3.0.0.1)"
+        required: false
+        default: ""
+      run_installer_e2e:
+        description: "Run silent Inno Setup install/uninstall lifecycle check on x64 runner"
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      revision: ${{ steps.meta.outputs.revision }}
+      full_version: ${{ steps.meta.outputs.full_version }}
+      build_arm64: ${{ steps.meta.outputs.build_arm64 }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve version and build matrix
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_REVISION: ${{ inputs.revision }}
+          INPUT_BUILD_ARM64: ${{ inputs.build_arm64 }}
+        run: |
+          set -euo pipefail
+          WORKSPACE_VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [[ ! "$WORKSPACE_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid workspace version in Cargo.toml: $WORKSPACE_VER" >&2
+            exit 1
+          fi
+          REQ_VER="${INPUT_VERSION:-}"
+          if [[ -n "$REQ_VER" && "$REQ_VER" != "$WORKSPACE_VER" ]]; then
+            echo "Requested version '$REQ_VER' does not match Cargo.toml workspace version '$WORKSPACE_VER'. Bump Cargo.toml first so the in-app updater and packages report the same version." >&2
+            exit 1
+          fi
+
+          REV="${INPUT_REVISION:-1}"
+          REV="${REV:-1}"
+          if [[ ! "$REV" =~ ^(0|[1-9][0-9]*)$ ]] || (( 10#$REV < 0 || 10#$REV > 65535 )); then
+            echo "Invalid revision '$REV': expected canonical decimal integer 0..65535 (no leading zeros)." >&2
+            exit 1
+          fi
+
+          X64_ENTRY='{"platform":"x64","arch":"x64","zip_arch":"amd64","rust_target":"x86_64-pc-windows-msvc","formats":"PortableZip,Installer,Msix","build_msix":true,"run_native_e2e":true}'
+          ARM64_ENTRY='{"platform":"ARM64","arch":"arm64","zip_arch":"arm64","rust_target":"aarch64-pc-windows-msvc","formats":"PortableZip,Installer,Msix","build_msix":true,"run_native_e2e":false}'
+          if [[ "$INPUT_BUILD_ARM64" == "true" ]]; then
+            MATRIX="{\"include\":[${X64_ENTRY},${ARM64_ENTRY}]}"
+          else
+            MATRIX="{\"include\":[${X64_ENTRY}]}"
+          fi
+
+          {
+            echo "version=${WORKSPACE_VER}"
+            echo "revision=${REV}"
+            echo "full_version=${WORKSPACE_VER}.${REV}"
+            echo "build_arm64=${INPUT_BUILD_ARM64}"
+            echo "matrix=${MATRIX}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    needs: prepare
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-release-${{ matrix.arch }}
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "8.0.x"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Cache uniffi-bindgen-cs
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/uniffi-bindgen-cs.exe
+          key: uniffi-bindgen-cs-v0.12.0+v0.32.0-${{ runner.os }}
+
+      - name: Stage optional Authenticode signing configuration
+        id: cert
+        env:
+          WIN_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          WIN_CERTUM_EMAIL: ${{ secrets.WINDOWS_CERTUM_EMAIL }}
+          WIN_CERTUM_TOTP_SECRET: ${{ secrets.WINDOWS_CERTUM_TOTP_SECRET }}
+          WIN_CERTUM_CARD: ${{ secrets.WINDOWS_CERTUM_CARD }}
+          WIN_CERTUM_ALIAS: ${{ secrets.WINDOWS_CERTUM_ALIAS }}
+        run: |
+          $hasPfx = -not [string]::IsNullOrWhiteSpace($env:WIN_SIGN_PFX_BASE64)
+          $hasCertumEmail = -not [string]::IsNullOrWhiteSpace($env:WIN_CERTUM_EMAIL)
+          $hasCertumSecret = -not [string]::IsNullOrWhiteSpace($env:WIN_CERTUM_TOTP_SECRET)
+          $hasCertumCard = -not [string]::IsNullOrWhiteSpace($env:WIN_CERTUM_CARD)
+          $hasCertumAlias = -not [string]::IsNullOrWhiteSpace($env:WIN_CERTUM_ALIAS)
+          $hasCertum = $hasCertumEmail -or $hasCertumSecret -or $hasCertumCard -or $hasCertumAlias
+
+          if ($hasCertum -and (-not $hasCertumEmail -or -not $hasCertumSecret)) {
+            throw "Incomplete Certum Cloud secrets: configure both WINDOWS_CERTUM_EMAIL and WINDOWS_CERTUM_TOTP_SECRET."
+          }
+          if ($hasCertum -and $hasPfx) {
+            throw "Conflicting Windows signing secrets: configure either Certum Cloud (WINDOWS_CERTUM_EMAIL + WINDOWS_CERTUM_TOTP_SECRET) or WINDOWS_SIGN_PFX_BASE64, not both."
+          }
+
+          if ($hasCertum) {
+            $jsignUrl = "https://github.com/CrossPaste/jsign/releases/download/v8.0-certum.1/jsign.jar"
+            $expectedSha256 = "2129F07A8173E8D319DC240B0883428E0C27D153285E258A7C465D8901C9FE64"
+            $jarPath = Join-Path $env:RUNNER_TEMP "jsign.jar"
+            $cacheDir = Join-Path $env:RUNNER_TEMP "jsign-cache"
+
+            $ProgressPreference = "SilentlyContinue"
+            Invoke-WebRequest -Uri $jsignUrl -OutFile $jarPath
+            $actualSha256 = (Get-FileHash -LiteralPath $jarPath -Algorithm SHA256).Hash
+            if ($actualSha256 -ne $expectedSha256) {
+              Remove-Item -LiteralPath $jarPath -Force -ErrorAction SilentlyContinue
+              throw "jsign.jar SHA-256 mismatch: expected $expectedSha256, got $actualSha256"
+            }
+
+            "jsign_jar_path=$jarPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "jsign_cache_dir=$cacheDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } elseif ($hasPfx) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WIN_SIGN_PFX_BASE64))
+            "cert_path=$pfxPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
+      - name: Set up Java for Jsign
+        if: steps.cert.outputs.jsign_jar_path != ''
+        uses: actions/setup-java@v6
+        with:
+          java-version: "21"
+          distribution: "temurin"
+
+      - name: Build, test, and package Windows artifacts (${{ matrix.platform }})
+        env:
+          CROSSPASTE_SPARKLE_PUBLIC_ED_KEY: ${{ secrets.WINDOWS_SPARKLE_PUBLIC_ED_KEY }}
+          CROSSPASTE_SIGN_CERT_PATH: ${{ steps.cert.outputs.cert_path }}
+          CROSSPASTE_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
+          CROSSPASTE_CERTUM_EMAIL: ${{ secrets.WINDOWS_CERTUM_EMAIL }}
+          CROSSPASTE_CERTUM_TOTP_SECRET: ${{ secrets.WINDOWS_CERTUM_TOTP_SECRET }}
+          CROSSPASTE_CERTUM_CARD: ${{ secrets.WINDOWS_CERTUM_CARD }}
+          CROSSPASTE_CERTUM_ALIAS: ${{ secrets.WINDOWS_CERTUM_ALIAS }}
+          CROSSPASTE_JSIGN_JAR_PATH: ${{ steps.cert.outputs.jsign_jar_path }}
+          CROSSPASTE_JSIGN_CACHE_DIR: ${{ steps.cert.outputs.jsign_cache_dir }}
+          CROSSPASTE_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+          META_VERSION: ${{ needs.prepare.outputs.version }}
+          META_REVISION: ${{ needs.prepare.outputs.revision }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+          MATRIX_FORMATS: ${{ matrix.formats }}
+          INPUT_PUBLISH_MODE: ${{ inputs.publish_mode }}
+        run: |
+          $formats = $env:MATRIX_FORMATS.Split(',', [StringSplitOptions]::RemoveEmptyEntries)
+          .\apps\windows\scripts\build.ps1 `
+            -Configuration Release `
+            -Platform $env:MATRIX_PLATFORM `
+            -PublishMode $env:INPUT_PUBLISH_MODE `
+            -Formats $formats `
+            -AppVersion $env:META_VERSION `
+            -Revision $env:META_REVISION `
+            -InstallBindgen
+
+      - name: Verify packaged artifacts (${{ matrix.platform }})
+        env:
+          CROSSPASTE_SPARKLE_PUBLIC_ED_KEY: ${{ secrets.WINDOWS_SPARKLE_PUBLIC_ED_KEY }}
+          META_VERSION: ${{ needs.prepare.outputs.version }}
+          META_REVISION: ${{ needs.prepare.outputs.revision }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+          MATRIX_ZIP_ARCH: ${{ matrix.zip_arch }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+          MATRIX_BUILD_MSIX: ${{ matrix.build_msix }}
+          MATRIX_RUN_NATIVE_E2E: ${{ matrix.run_native_e2e }}
+          INPUT_PUBLISH_MODE: ${{ inputs.publish_mode }}
+          INPUT_RUN_INSTALLER_E2E: ${{ inputs.run_installer_e2e }}
+        run: |
+          $ver = $env:META_VERSION
+          $rev = $env:META_REVISION
+          $arch = $env:MATRIX_ARCH
+          $zipArch = $env:MATRIX_ZIP_ARCH
+          $mode = $env:INPUT_PUBLISH_MODE.ToLowerInvariant()
+          $verifyArgs = @{
+            PublishDir      = "apps\windows\dist\$mode-win-$arch"
+            Platform        = $env:MATRIX_PLATFORM
+            Version         = $ver
+            Revision        = $rev
+            PortableZipPath = "apps\windows\dist\crosspaste-$ver-$rev-windows-$zipArch.zip"
+            InstallerPath   = "apps\windows\dist\CrossPaste-$ver-windows-$arch-setup.exe"
+          }
+          if ($env:MATRIX_BUILD_MSIX -eq "true") {
+            $verifyArgs.MsixPath = "apps\windows\dist\crosspaste-$ver-store.$arch.msix"
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_SPARKLE_PUBLIC_ED_KEY)) {
+            $verifyArgs.ExpectSparklePublicKey = $true
+          }
+          if ($env:MATRIX_RUN_NATIVE_E2E -eq "true" -and $env:INPUT_RUN_INSTALLER_E2E -eq "true") {
+            $verifyArgs.TestInstallerLifecycle = $true
+          }
+          .\apps\windows\scripts\verify-package.ps1 @verifyArgs
+
+      - name: Clean temporary signing artifacts
+        if: always()
+        run: |
+          foreach ($tempPath in @(
+            (Join-Path $env:RUNNER_TEMP "codesign.pfx"),
+            (Join-Path $env:RUNNER_TEMP "jsign.jar"),
+            (Join-Path $env:RUNNER_TEMP "jsign-cache")
+          )) {
+            if (Test-Path -LiteralPath $tempPath) {
+              Remove-Item -LiteralPath $tempPath -Recurse -Force
+            }
+          }
+
+      - name: Upload ${{ matrix.arch }} release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-dist-${{ matrix.arch }}
+          path: |
+            apps/windows/dist/CrossPaste-*-windows-${{ matrix.arch }}-setup.exe
+            apps/windows/dist/crosspaste-*-windows-${{ matrix.zip_arch }}.zip
+            apps/windows/dist/crosspaste-*-store.${{ matrix.arch }}.msix
+          if-no-files-found: error
+
+  bundle-msix:
+    needs: [prepare, build-windows]
+    if: ${{ needs.prepare.outputs.build_arm64 == 'true' }}
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download per-arch Windows release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: windows-dist-*
+          path: dist-incoming
+          merge-multiple: true
+
+      - name: Bundle x64 and ARM64 Store MSIX into .msixbundle
+        env:
+          META_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ver = $env:META_VERSION
+          $x64Msix = "dist-incoming\crosspaste-$ver-store.x64.msix"
+          $arm64Msix = "dist-incoming\crosspaste-$ver-store.arm64.msix"
+          $bundlePath = "apps\windows\dist\crosspaste-$ver-store.msixbundle"
+          .\apps\windows\scripts\package-msix-bundle.ps1 `
+            -MsixPaths @($x64Msix, $arm64Msix) `
+            -Version $ver `
+            -OutputPath $bundlePath `
+            -StoreRevision 0
+          .\apps\windows\scripts\verify-package.ps1 `
+            -Version $ver `
+            -MsixBundlePath $bundlePath
+
+      - name: Upload multi-arch Store MSIX bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-dist-msixbundle
+          path: apps/windows/dist/crosspaste-*-store.msixbundle
+          if-no-files-found: error
+
+  appcast-and-checksums:
+    needs: [prepare, build-windows, bundle-msix]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.build-windows.result == 'success' &&
+      (needs.bundle-msix.result == 'success' || needs.bundle-msix.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: windows-dist-*
+          path: dist-windows
+          merge-multiple: true
+
+      - name: Generate checksum.txt and optional signed appcast-windows.xml
+        env:
+          CROSSPASTE_SPARKLE_PRIVATE_ED_KEY: ${{ secrets.WINDOWS_SPARKLE_PRIVATE_ED_KEY }}
+          CROSSPASTE_SPARKLE_PUBLIC_ED_KEY: ${{ secrets.WINDOWS_SPARKLE_PUBLIC_ED_KEY }}
+          META_VERSION: ${{ needs.prepare.outputs.version }}
+          META_REVISION: ${{ needs.prepare.outputs.revision }}
+          META_FULL_VERSION: ${{ needs.prepare.outputs.full_version }}
+          META_BUILD_ARM64: ${{ needs.prepare.outputs.build_arm64 }}
+          INPUT_DOWNLOAD_BASE_URL: ${{ inputs.download_base_url }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          VER="${META_VERSION}"
+          REV="${META_REVISION}"
+          FULL_VER="${META_FULL_VERSION}"
+          BASE_URL="${INPUT_DOWNLOAD_BASE_URL:-https://oss.crosspaste.com/${FULL_VER}}"
+          BASE_URL="${BASE_URL:-https://oss.crosspaste.com/${FULL_VER}}"
+
+          if [[ -n "${CROSSPASTE_SPARKLE_PRIVATE_ED_KEY:-}" ]]; then
+            INSTALLER_ARGS=()
+            EXTRA_ARGS=()
+            for f in dist-windows/*-setup.exe; do
+              INSTALLER_ARGS+=(--installer "$f")
+            done
+            if [[ "${#INSTALLER_ARGS[@]}" -eq 0 ]]; then
+              echo "Expected at least one Windows setup installer in dist-windows/" >&2
+              exit 1
+            fi
+            for f in dist-windows/*.zip dist-windows/*.msix dist-windows/*.msixbundle; do
+              EXTRA_ARGS+=(--checksum-extra "$f")
+            done
+            VERIFY_ARGS=()
+            if [[ -n "${CROSSPASTE_SPARKLE_PUBLIC_ED_KEY:-}" ]]; then
+              VERIFY_ARGS+=(--expected-public-key "$CROSSPASTE_SPARKLE_PUBLIC_ED_KEY")
+            fi
+            python3 apps/windows/scripts/generate_appcast.py generate \
+              --version "$VER" \
+              --full-version "$FULL_VER" \
+              --base-url "$BASE_URL" \
+              "${INSTALLER_ARGS[@]}" \
+              "${EXTRA_ARGS[@]}" \
+              "${VERIFY_ARGS[@]}" \
+              --output dist-windows/appcast-windows.xml \
+              --public-key-out dist-windows/NetSparkle_Ed25519.pub \
+              --checksum-out dist-windows/checksum.txt
+
+            python3 apps/windows/scripts/generate_appcast.py verify \
+              --appcast dist-windows/appcast-windows.xml \
+              --public-key dist-windows/NetSparkle_Ed25519.pub \
+              --artifacts-dir dist-windows
+
+            PORTABLE_ARGS=()
+            for f in dist-windows/crosspaste-*-windows-*.zip; do
+              PORTABLE_ARGS+=(--installer "$f")
+            done
+            if [[ "${#PORTABLE_ARGS[@]}" -eq 0 ]]; then
+              echo "Expected at least one Windows portable ZIP in dist-windows/" >&2
+              exit 1
+            fi
+            python3 apps/windows/scripts/generate_appcast.py generate \
+              --kind portable \
+              --version "$VER" \
+              --full-version "$FULL_VER" \
+              --base-url "$BASE_URL" \
+              "${PORTABLE_ARGS[@]}" \
+              "${VERIFY_ARGS[@]}" \
+              --output dist-windows/appcast-windows-portable.xml
+
+            python3 apps/windows/scripts/generate_appcast.py verify \
+              --kind portable \
+              --appcast dist-windows/appcast-windows-portable.xml \
+              --public-key dist-windows/NetSparkle_Ed25519.pub \
+              --artifacts-dir dist-windows
+          else
+            echo "WINDOWS_SPARKLE_PRIVATE_ED_KEY not configured; generating checksum.txt only."
+            (cd dist-windows && sha256sum -- * > checksum.txt)
+          fi
+
+          # Guard the Kotlin WindowsZipUpdater.kt contract: x64 portable ZIP must exist under its
+          # exact `<version>-<revision>-windows-amd64.zip` filename and appear in checksum.txt.
+          EXPECTED_AMD64_ZIP="crosspaste-${VER}-${REV}-windows-amd64.zip"
+          if [[ ! -f "dist-windows/${EXPECTED_AMD64_ZIP}" ]]; then
+            echo "Missing required Kotlin-compatible Windows portable ZIP: dist-windows/${EXPECTED_AMD64_ZIP}" >&2
+            exit 1
+          fi
+          if ! awk -v target="${EXPECTED_AMD64_ZIP}" '$0 ~ /^[0-9a-fA-F]{64}  / && substr($0, 67) == target { found = 1 } END { exit(found ? 0 : 1) }' dist-windows/checksum.txt; then
+            echo "checksum.txt is missing exact SHA-256 entry for ${EXPECTED_AMD64_ZIP}" >&2
+            exit 1
+          fi
+
+          # When ARM64 is enabled, ensure the combined x64+ARM64 Microsoft Store .msixbundle exists
+          # and appears in checksum.txt for windows-msstore-publish.yml.
+          if [[ "${META_BUILD_ARM64}" == "true" ]]; then
+            EXPECTED_STORE_BUNDLE="crosspaste-${VER}-store.msixbundle"
+            if [[ ! -f "dist-windows/${EXPECTED_STORE_BUNDLE}" ]]; then
+              echo "Missing required multi-arch Microsoft Store bundle: dist-windows/${EXPECTED_STORE_BUNDLE}" >&2
+              exit 1
+            fi
+            if ! awk -v target="${EXPECTED_STORE_BUNDLE}" '$0 ~ /^[0-9a-fA-F]{64}  / && substr($0, 67) == target { found = 1 } END { exit(found ? 0 : 1) }' dist-windows/checksum.txt; then
+              echo "checksum.txt is missing exact SHA-256 entry for ${EXPECTED_STORE_BUNDLE}" >&2
+              exit 1
+            fi
+          fi
+
+          # Always emit authoritative version/revision metadata (even when Sparkle signing is skipped)
+          # so unified staging can verify the bundle's exact revision before publishing.
+          printf 'app.version = %s\napp.revision = %s\n' "${VER}" "${REV}" > dist-windows/metadata.properties
+          printf '{\n  "version": "%s",\n  "revision": "%s"\n}\n' "${VER}" "${REV}" > dist-windows/desktop.json
+
+      - name: Upload combined Windows release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-release-bundle
+          path: dist-windows/
+          if-no-files-found: error

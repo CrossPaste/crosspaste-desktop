@@ -15,7 +15,7 @@ directory with a `manifest.json` and a script or program that CrossPaste runs as
 
 CrossPaste ships one plugin, **Translate** (a submenu of target languages; the source language is detected), and
 copies it into the plugin folder on first launch (disabled, like any
-plugin). Its source is in [`app/src/desktopMain/resources/plugins/translate`](../../app/src/desktopMain/resources/plugins/translate)
+plugin). Its source is in [`crates/crosspaste-app/plugins/translate`](../../crates/crosspaste-app/plugins/translate)
 and needs nothing beyond what each OS ships: JavaScript for Automation on macOS, `python3` on Linux and Windows
 PowerShell on Windows. It is copied only once, so deleting or editing it sticks.
 

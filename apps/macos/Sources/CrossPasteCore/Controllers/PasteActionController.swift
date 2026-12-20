@@ -1,0 +1,442 @@
+import AppKit
+import ApplicationServices
+import Carbon.HIToolbox
+import CrossPasteFFI
+import Foundation
+
+public protocol AccessibilityPermissionChecking: Sendable {
+    func isAccessibilityTrusted() -> Bool
+}
+
+public struct SystemAccessibilityChecker: AccessibilityPermissionChecking {
+    public init() {}
+
+    public func isAccessibilityTrusted() -> Bool {
+        AXIsProcessTrusted()
+    }
+}
+
+public protocol PasteKeystrokeDispatching: Sendable {
+    func sendCommandV()
+    func sendPasteKeystroke(keyCode: CGKeyCode, flags: CGEventFlags)
+}
+
+public extension PasteKeystrokeDispatching {
+    func sendPasteKeystroke(keyCode: CGKeyCode, flags: CGEventFlags) {
+        sendCommandV()
+    }
+}
+
+public struct SystemPasteKeystrokeDispatcher: PasteKeystrokeDispatching {
+    public init() {}
+
+    /// Adds the left-hand device-dependent modifier bits (matching hardware and Kotlin
+    /// `MacosApi.swift` `simulatePasteCommand`) so target apps and event taps observe standard
+    /// modifier flags without injecting separate modifier keyDown/keyUp events.
+    public static func withDeviceModifierBits(_ flags: CGEventFlags) -> CGEventFlags {
+        var effective = flags
+        if effective.contains(.maskCommand) {
+            effective.insert(CGEventFlags(rawValue: 0x08))
+        }
+        if effective.contains(.maskShift) {
+            effective.insert(CGEventFlags(rawValue: 0x02))
+        }
+        if effective.contains(.maskAlternate) {
+            effective.insert(CGEventFlags(rawValue: 0x20))
+        }
+        if effective.contains(.maskControl) {
+            effective.insert(CGEventFlags(rawValue: 0x01))
+        }
+        return effective
+    }
+
+    public func sendCommandV() {
+        sendPasteKeystroke(keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
+    }
+
+    public func sendPasteKeystroke(keyCode: CGKeyCode, flags: CGEventFlags) {
+        let effectiveFlags = Self.withDeviceModifierBits(flags)
+        let source = CGEventSource(stateID: .combinedSessionState)
+        // Hold back local keyboard events while the synthetic paste chord goes out so user key
+        // presses cannot slip between keyDown and keyUp and alter the shortcut (Kotlin
+        // `MacosApi.swift` `simulatePasteCommand`).
+        source?.setLocalEventsFilterDuringSuppressionState(
+            [.permitLocalMouseEvents, .permitSystemDefinedEvents],
+            state: .eventSuppressionStateSuppressionInterval
+        )
+        guard
+            let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+            let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)
+        else {
+            return
+        }
+        keyDown.flags = effectiveFlags
+        keyUp.flags = effectiveFlags
+        keyDown.post(tap: .cghidEventTap)
+        keyUp.post(tap: .cghidEventTap)
+    }
+}
+
+/// Waits until no hardware modifier keys (`⌃`, `⌥`, `⇧`, `⌘`) are held down, then waits a brief
+/// delivery settle window (50 ms), matching Kotlin `DesktopShortcutKeysListener.awaitKeysReleased`.
+/// Prevents held shortcut modifiers from merging into a simulated paste keystroke.
+public enum ShortcutKeyReleaseWaiter {
+    public static let trackedModifierFlags: CGEventFlags = [
+        .maskShift,
+        .maskControl,
+        .maskAlternate,
+        .maskCommand,
+    ]
+
+    public static func waitUntilModifiersReleased(
+        timeout: Duration = .milliseconds(500),
+        pollInterval: Duration = .milliseconds(15),
+        deliveryDelay: Duration = .milliseconds(50),
+        readFlags: @Sendable () -> CGEventFlags = {
+            CGEventSource.flagsState(.hidSystemState)
+        }
+    ) async {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while !readFlags().intersection(trackedModifierFlags).isEmpty && clock.now < deadline {
+            try? await Task.sleep(for: pollInterval)
+        }
+        if deliveryDelay > .zero {
+            try? await Task.sleep(for: deliveryDelay)
+        }
+    }
+
+    /// Waits for held modifier keys (such as `⌃` during `⌃+1..9` quick paste) to release before
+    /// posting a synthetic paste shortcut. Returns immediately with zero delay when no tracked
+    /// modifiers are currently down (e.g. `Enter` or double-click).
+    public static func waitIfModifiersHeld(
+        timeout: Duration = .milliseconds(500),
+        pollInterval: Duration = .milliseconds(15),
+        deliveryDelay: Duration = .milliseconds(50),
+        readFlags: @Sendable () -> CGEventFlags = {
+            CGEventSource.flagsState(.hidSystemState)
+        }
+    ) async {
+        guard !readFlags().intersection(trackedModifierFlags).isEmpty else {
+            return
+        }
+        await waitUntilModifiersReleased(
+            timeout: timeout,
+            pollInterval: pollInterval,
+            deliveryDelay: deliveryDelay,
+            readFlags: readFlags
+        )
+    }
+}
+
+public enum PasteDispatchResult: Equatable, Sendable {
+    case pastedAutomatically(pasteId: Int64)
+    case copiedManualPasteRequired(pasteId: Int64)
+    case failed(message: String)
+}
+
+/// Shared serial queue for UI-initiated clipboard writes (`pasteSelected`, `copyPaste`, `cutPaste`,
+/// and global shortcut paste) so a newly triggered copy/cut/paste always executes strictly after
+/// any already-running FFI write from a cancelled sequential paste batch.
+public enum ClipboardWriteQueue {
+    public static let shared = DispatchQueue(
+        label: "com.crosspaste.macos.clipboard-write",
+        qos: .userInitiated
+    )
+}
+
+private final class PasteCancellationTokenBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var currentToken: UInt64 = 0
+
+    func advance() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        currentToken &+= 1
+        return currentToken
+    }
+
+    func isCurrent(_ token: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentToken == token
+    }
+}
+
+/// Coordinates writing a selected paste via `AppHost.copyPaste(..., updateCreateTime: true)`
+/// (matching Kotlin Search Window paste semantics), hiding the panel, restoring focus to the
+/// previously active application, waiting for held modifiers (such as `⌃` in `⌃+1..9`) to release,
+/// verifying that the captured target is actually frontmost before posting the configured paste
+/// shortcut, and degrading to clipboard-only copy when Accessibility permission or target focus
+/// cannot be confirmed.
+///
+/// Only one paste operation may be in flight at a time so overlapping submissions cannot overwrite
+/// each other's clipboard contents before the paste keystroke is dispatched.
+@MainActor
+public final class PasteActionController {
+    public private(set) var isPasteInFlight: Bool = false
+
+    private let workQueue: DispatchQueue
+    private let permissionChecker: AccessibilityPermissionChecking
+    private let keystrokeDispatcher: PasteKeystrokeDispatching
+    private let waitForModifiersRelease: @Sendable () async -> Void
+    private let focusRestoreDelay: Duration
+    private let focusPollInterval: Duration
+    private let focusRestoreTimeout: Duration
+    private let sequentialPasteInterval: Duration
+    private var activePasteTask: Task<Void, Never>?
+    private var activePasteToken: UInt64 = 0
+    private let tokenBox = PasteCancellationTokenBox()
+
+    public init(
+        permissionChecker: AccessibilityPermissionChecking = SystemAccessibilityChecker(),
+        keystrokeDispatcher: PasteKeystrokeDispatching = SystemPasteKeystrokeDispatcher(),
+        focusRestoreDelay: Duration = .milliseconds(40),
+        focusPollInterval: Duration = .milliseconds(15),
+        focusRestoreTimeout: Duration = .milliseconds(250),
+        sequentialPasteInterval: Duration = .milliseconds(1000),
+        workQueue: DispatchQueue = ClipboardWriteQueue.shared,
+        waitForModifiersRelease: @escaping @Sendable () async -> Void = {
+            await ShortcutKeyReleaseWaiter.waitIfModifiersHeld()
+        }
+    ) {
+        self.permissionChecker = permissionChecker
+        self.keystrokeDispatcher = keystrokeDispatcher
+        self.focusRestoreDelay = focusRestoreDelay
+        self.focusPollInterval = focusPollInterval
+        self.focusRestoreTimeout = focusRestoreTimeout
+        self.sequentialPasteInterval = sequentialPasteInterval
+        self.workQueue = workQueue
+        self.waitForModifiersRelease = waitForModifiersRelease
+    }
+
+    @discardableResult
+    public func performPaste(
+        pasteId: Int64,
+        mode: PasteWriteMode,
+        host: AppHostProtocol,
+        onBeforeFocusRestore: @escaping @MainActor () -> Void,
+        restoreFocus: @escaping @MainActor () -> Bool,
+        isTargetFrontmost: @escaping @MainActor () -> Bool,
+        onComplete: @escaping @MainActor (PasteDispatchResult) -> Void,
+        updateCreateTime: Bool = true,
+        pasteSpec: (keyCode: CGKeyCode, flags: CGEventFlags)? = nil,
+        onBeforeSendKeystroke: (@MainActor () -> Void)? = nil
+    ) -> Bool {
+        performSequentialPaste(
+            pasteIds: [pasteId],
+            mode: mode,
+            host: host,
+            onBeforeFocusRestore: onBeforeFocusRestore,
+            restoreFocus: restoreFocus,
+            isTargetFrontmost: isTargetFrontmost,
+            onComplete: onComplete,
+            updateCreateTime: updateCreateTime,
+            pasteSpec: pasteSpec,
+            onBeforeSendKeystroke: onBeforeSendKeystroke
+        )
+    }
+
+    /// Cancels any in-flight sequential paste batch (for example when the user reopens the Search
+    /// Window to start a new selection/paste) so remaining queued items stop immediately.
+    public func cancelPendingSequence() {
+        activePasteToken = tokenBox.advance()
+        activePasteTask?.cancel()
+        activePasteTask = nil
+        isPasteInFlight = false
+    }
+
+    /// Pastes one or more selected items in order into the previously active application,
+    /// matching Kotlin `MacAppWindowManager.hideSearchWindowAndPaste(size, preparePaste)`:
+    /// writes item 0 (with `updateCreateTime = true` by default for Search Window parity), hides
+    /// the search window and activates the previous app, waits for any held shortcut modifiers to
+    /// release, pastes item 0 using the configured paste shortcut, and then pastes each remaining
+    /// item after `sequentialPasteInterval` (1000 ms).
+    @discardableResult
+    public func performSequentialPaste(
+        pasteIds: [Int64],
+        mode: PasteWriteMode,
+        host: AppHostProtocol,
+        onBeforeFocusRestore: @escaping @MainActor () -> Void,
+        restoreFocus: @escaping @MainActor () -> Bool,
+        isTargetFrontmost: @escaping @MainActor () -> Bool,
+        onComplete: @escaping @MainActor (PasteDispatchResult) -> Void,
+        updateCreateTime: Bool = true,
+        pasteSpec: (keyCode: CGKeyCode, flags: CGEventFlags)? = nil,
+        onBeforeSendKeystroke: (@MainActor () -> Void)? = nil
+    ) -> Bool {
+        guard !isPasteInFlight, let firstId = pasteIds.first else {
+            return false
+        }
+        isPasteInFlight = true
+        let token = tokenBox.advance()
+        activePasteToken = token
+        let effectiveSpec = pasteSpec ?? (keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
+
+        activePasteTask = Task { @MainActor [weak self, permissionChecker, keystrokeDispatcher] in
+            guard let self else { return }
+
+            @MainActor
+            func finish(_ result: PasteDispatchResult) {
+                guard self.activePasteToken == token else { return }
+                self.activePasteTask = nil
+                self.isPasteInFlight = false
+                onComplete(result)
+            }
+
+            guard let firstResult = await self.writePasteOffMain(
+                pasteId: firstId,
+                mode: mode,
+                updateCreateTime: updateCreateTime,
+                host: host,
+                token: token
+            ) else {
+                return
+            }
+            guard self.activePasteToken == token, !Task.isCancelled else { return }
+
+            let firstOutcome: PasteWriteOutcome
+            switch firstResult {
+            case let .success(outcome):
+                guard outcome.writtenToClipboard else {
+                    finish(.failed(message: "Failed to write item to clipboard."))
+                    return
+                }
+                firstOutcome = outcome
+            case let .failure(error):
+                if let cpError = error as? CrossPasteError {
+                    finish(.failed(message: AppLifecycleController.describe(cpError)))
+                } else {
+                    finish(.failed(message: error.localizedDescription))
+                }
+                return
+            }
+
+            let canAutoPaste = firstOutcome.readyToPaste && permissionChecker.isAccessibilityTrusted()
+
+            onBeforeFocusRestore()
+            let activationRequested = restoreFocus()
+
+            guard canAutoPaste, activationRequested else {
+                finish(.copiedManualPasteRequired(pasteId: firstId))
+                return
+            }
+
+            let focused = await self.waitForTargetFocus(isTargetFrontmost: isTargetFrontmost)
+            guard self.activePasteToken == token, !Task.isCancelled else { return }
+            guard focused else {
+                finish(.copiedManualPasteRequired(pasteId: firstId))
+                return
+            }
+
+            // Give the target app a brief settle moment, wait for any held shortcut modifiers
+            // (e.g. `Ctrl` during `Ctrl+1..9`) to clear, then re-verify focus right before
+            // posting the synthetic paste keystroke.
+            try? await Task.sleep(for: self.focusRestoreDelay)
+            guard self.activePasteToken == token, !Task.isCancelled else { return }
+            await self.waitForModifiersRelease()
+            guard self.activePasteToken == token, !Task.isCancelled else { return }
+            guard isTargetFrontmost() else {
+                finish(.copiedManualPasteRequired(pasteId: firstId))
+                return
+            }
+
+            onBeforeSendKeystroke?()
+            keystrokeDispatcher.sendPasteKeystroke(
+                keyCode: effectiveSpec.keyCode,
+                flags: effectiveSpec.flags
+            )
+            var lastPastedId = firstId
+
+            if pasteIds.count > 1 {
+                for nextId in pasteIds.dropFirst() {
+                    try? await Task.sleep(for: self.sequentialPasteInterval)
+                    guard self.activePasteToken == token, !Task.isCancelled else { return }
+                    guard isTargetFrontmost() else {
+                        finish(.pastedAutomatically(pasteId: lastPastedId))
+                        return
+                    }
+                    guard let nextResult = await self.writePasteOffMain(
+                        pasteId: nextId,
+                        mode: mode,
+                        updateCreateTime: updateCreateTime,
+                        host: host,
+                        token: token
+                    ) else {
+                        return
+                    }
+                    guard self.activePasteToken == token, !Task.isCancelled else { return }
+                    guard case let .success(outcome) = nextResult,
+                          outcome.writtenToClipboard,
+                          outcome.readyToPaste
+                    else {
+                        continue
+                    }
+                    guard isTargetFrontmost() else {
+                        finish(.copiedManualPasteRequired(pasteId: nextId))
+                        return
+                    }
+                    onBeforeSendKeystroke?()
+                    keystrokeDispatcher.sendPasteKeystroke(
+                        keyCode: effectiveSpec.keyCode,
+                        flags: effectiveSpec.flags
+                    )
+                    lastPastedId = nextId
+                }
+            }
+
+            finish(.pastedAutomatically(pasteId: lastPastedId))
+        }
+
+        return true
+    }
+
+    private func writePasteOffMain(
+        pasteId: Int64,
+        mode: PasteWriteMode,
+        updateCreateTime: Bool,
+        host: AppHostProtocol,
+        token: UInt64
+    ) async -> Result<PasteWriteOutcome, Error>? {
+        let tokenBox = self.tokenBox
+        return await withCheckedContinuation { continuation in
+            workQueue.async {
+                guard tokenBox.isCurrent(token) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                do {
+                    let outcome = try host.copyPaste(
+                        pasteId: pasteId,
+                        mode: mode,
+                        updateCreateTime: updateCreateTime
+                    )
+                    continuation.resume(returning: .success(outcome))
+                } catch {
+                    continuation.resume(returning: .failure(error))
+                }
+            }
+        }
+    }
+
+    private func waitForTargetFocus(isTargetFrontmost: @MainActor () -> Bool) async -> Bool {
+        if isTargetFrontmost() {
+            return true
+        }
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: focusRestoreTimeout)
+        while clock.now < deadline {
+            try? await Task.sleep(for: focusPollInterval)
+            if isTargetFrontmost() {
+                return true
+            }
+        }
+        return isTargetFrontmost()
+    }
+
+    public static func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}

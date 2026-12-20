@@ -1,41 +1,45 @@
 # syntax=docker/dockerfile:1
 # CrossPaste MCP server over stdio, for Glama's introspection checks.
 #
-# CrossPaste is a desktop clipboard manager; its MCP server is built into the
-# app and speaks SSE on 127.0.0.1:13130. This image runs the app's headless
-# daemon (no display needed) and bridges its SSE endpoint to stdio with
-# supergateway, so the container behaves like a plain stdio MCP server.
+# CrossPaste is a desktop clipboard manager; its built-in MCP server listens on
+# 127.0.0.1:13130 (serving Streamable HTTP on `/mcp` and legacy SSE on `/`).
+# This image builds the native Rust `crosspaste` binary from source, runs its
+# headless daemon (no display or GTK needed), and bridges its MCP endpoint to
+# stdio with supergateway so the container behaves like a plain stdio MCP server.
 # Build from the repository root: docker build -f glama/Dockerfile .
+
+FROM rust:1-bookworm AS builder
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends cmake pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+# Copy only the workspace manifests, shared crates, and embedded icon assets needed to build `crosspaste`.
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY assets/icons/app ./assets/icons/app
+COPY apps/linux/Cargo.toml ./apps/linux/Cargo.toml
+RUN mkdir -p apps/linux/src \
+ && printf 'fn main() {}\n' > apps/linux/src/main.rs
+
+RUN cargo build --release --locked -p crosspaste-cli --bin crosspaste \
+ && strip /src/target/release/crosspaste
 
 FROM node:22-bookworm-slim
 
-ARG CROSSPASTE_VERSION=2.3.2
-ARG CROSSPASTE_BUILD=2845
-ARG TARGETARCH
-
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
-      libfreetype6 fontconfig \
  && rm -rf /var/lib/apt/lists/*
-
-RUN set -eux; \
-    case "${TARGETARCH}" in \
-      amd64) arch=amd64 ;; \
-      arm64) arch=aarch64 ;; \
-      *) echo "unsupported arch ${TARGETARCH}" >&2; exit 1 ;; \
-    esac; \
-    curl -fsSL -o /tmp/crosspaste.tar.gz \
-      "https://github.com/CrossPaste/crosspaste-desktop/releases/download/${CROSSPASTE_VERSION}.${CROSSPASTE_BUILD}/crosspaste-${CROSSPASTE_VERSION}-${CROSSPASTE_BUILD}-linux-${arch}.tar.gz"; \
-    mkdir -p /opt/crosspaste; \
-    tar -xzf /tmp/crosspaste.tar.gz -C /opt/crosspaste --strip-components=1; \
-    rm /tmp/crosspaste.tar.gz
 
 RUN npm install -g supergateway@3.4.3
 
 RUN useradd -m -u 1987 mcp
 
+COPY --from=builder /src/target/release/crosspaste /opt/crosspaste/bin/crosspaste
 COPY glama/entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod 755 /usr/local/bin/entrypoint.sh
+RUN chmod 755 /opt/crosspaste/bin/crosspaste /usr/local/bin/entrypoint.sh
 
 USER mcp
 WORKDIR /home/mcp

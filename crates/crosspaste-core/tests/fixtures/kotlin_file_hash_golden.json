@@ -1,0 +1,70 @@
+{
+    "fileBufferSize": 81920,
+    "cases": [
+        {
+            "size": 0,
+            "seed": 29,
+            "hash": "6f6c03cdf5a6bf187fe5044e66076bc5"
+        },
+        {
+            "size": 1,
+            "seed": 30,
+            "hash": "2165008ad196fad8124a668aad04e329"
+        },
+        {
+            "size": 15,
+            "seed": 31,
+            "hash": "312c687a678e88606af60befc3b411fb"
+        },
+        {
+            "size": 16,
+            "seed": 32,
+            "hash": "12336c43416901f7c957bc72f5e64b03"
+        },
+        {
+            "size": 17,
+            "seed": 33,
+            "hash": "e31ed3556c9392064716b601e94dec3b"
+        },
+        {
+            "size": 31,
+            "seed": 34,
+            "hash": "8b398dc6eed7f11a1c669407c7648239"
+        },
+        {
+            "size": 32,
+            "seed": 35,
+            "hash": "80a4aa7bb7cf85741fc0810f1f17e32a"
+        },
+        {
+            "size": 33,
+            "seed": 36,
+            "hash": "2eea70bfbc9de637bfdc177deff55937"
+        },
+        {
+            "size": 81919,
+            "seed": 37,
+            "hash": "fdf4c4b58810c20a0be080fbbf2963be"
+        },
+        {
+            "size": 81920,
+            "seed": 38,
+            "hash": "e53acafa0e2210a65f17724e07da29db"
+        },
+        {
+            "size": 81921,
+            "seed": 39,
+            "hash": "2bed7be1c4afc0088abe997094687560"
+        },
+        {
+            "size": 163857,
+            "seed": 40,
+            "hash": "c3f39a1a1e992c00cda039c223ca8255"
+        },
+        {
+            "size": 1000003,
+            "seed": 41,
+            "hash": "a5fc8e8167bc76e316c405dd34646059"
+        }
+    ]
+}

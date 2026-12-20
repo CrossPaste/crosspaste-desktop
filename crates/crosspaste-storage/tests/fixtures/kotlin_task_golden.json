@@ -1,0 +1,79 @@
+{
+    "extraInfos": [
+        {
+            "name": "base",
+            "input": "{\"type\":\"base\",\"executionHistories\":[]}",
+            "output": "{\"type\":\"base\",\"executionHistories\":[]}"
+        },
+        {
+            "name": "base_histories",
+            "input": "{\"type\":\"base\",\"executionHistories\":[{\"startTime\":1000,\"endTime\":2000,\"status\":2,\"message\":\"completed\"},{\"startTime\":3000,\"endTime\":4000,\"status\":3,\"message\":null}]}",
+            "output": "{\"type\":\"base\",\"executionHistories\":[{\"startTime\":1000,\"endTime\":2000,\"status\":2,\"message\":\"completed\"},{\"startTime\":3000,\"endTime\":4000,\"status\":3,\"message\":null}]}"
+        },
+        {
+            "name": "sync",
+            "input": "{\"type\":\"sync\",\"appInstanceId\":\"app-1\",\"targetAppInstanceIds\":null,\"seenAppInstanceIds\":[],\"executionHistories\":[],\"syncFails\":[]}",
+            "output": "{\"type\":\"sync\",\"appInstanceId\":\"app-1\",\"targetAppInstanceIds\":null,\"seenAppInstanceIds\":[],\"executionHistories\":[],\"syncFails\":[]}"
+        },
+        {
+            "name": "sync_full",
+            "input": "{\"type\":\"sync\",\"appInstanceId\":\"app-1\",\"targetAppInstanceIds\":[\"t-2\",\"t-1\"],\"seenAppInstanceIds\":[\"s-2\",\"s-1\"],\"executionHistories\":[{\"startTime\":1000,\"endTime\":2000,\"status\":3,\"message\":\"line1\\nline2\\t\\\"quoted\\\" \\\\ back \\u0001\\u001f é 中文 😀  \"}],\"syncFails\":[\"remote-2\",\"remote-1\"]}",
+            "output": "{\"type\":\"sync\",\"appInstanceId\":\"app-1\",\"targetAppInstanceIds\":[\"t-2\",\"t-1\"],\"seenAppInstanceIds\":[\"s-2\",\"s-1\"],\"executionHistories\":[{\"startTime\":1000,\"endTime\":2000,\"status\":3,\"message\":\"line1\\nline2\\t\\\"quoted\\\" \\\\ back \\u0001\\u001f é 中文 😀  \"}],\"syncFails\":[\"remote-2\",\"remote-1\"]}"
+        },
+        {
+            "name": "sync_empty_targets",
+            "input": "{\"type\":\"sync\",\"appInstanceId\":\"app-1\",\"targetAppInstanceIds\":[],\"seenAppInstanceIds\":[],\"executionHistories\":[],\"syncFails\":[]}",
+            "output": "{\"type\":\"sync\",\"appInstanceId\":\"app-1\",\"targetAppInstanceIds\":[],\"seenAppInstanceIds\":[],\"executionHistories\":[],\"syncFails\":[]}"
+        },
+        {
+            "name": "pull",
+            "input": "{\"type\":\"pull\",\"id\":42,\"seenAppInstanceIds\":[],\"writePasteboard\":true,\"historyPull\":false,\"executionHistories\":[],\"pullChunks\":[]}",
+            "output": "{\"type\":\"pull\",\"id\":42,\"seenAppInstanceIds\":[],\"writePasteboard\":true,\"historyPull\":false,\"executionHistories\":[],\"pullChunks\":[]}"
+        },
+        {
+            "name": "pull_full",
+            "input": "{\"type\":\"pull\",\"id\":9223372036854775807,\"seenAppInstanceIds\":[\"s-1\"],\"writePasteboard\":false,\"historyPull\":true,\"executionHistories\":[],\"pullChunks\":[0,1,2,3,2147483647]}",
+            "output": "{\"type\":\"pull\",\"id\":9223372036854775807,\"seenAppInstanceIds\":[\"s-1\"],\"writePasteboard\":false,\"historyPull\":true,\"executionHistories\":[],\"pullChunks\":[0,1,2,3,2147483647]}"
+        },
+        {
+            "name": "switchLanguage",
+            "input": "{\"type\":\"switchLanguage\",\"language\":\"zh-CN\",\"executionHistories\":[]}",
+            "output": "{\"type\":\"switchLanguage\",\"language\":\"zh-CN\",\"executionHistories\":[]}"
+        },
+        {
+            "name": "delayedDelete",
+            "input": "{\"type\":\"delayedDelete\",\"executeAfter\":1700000000000,\"executionHistories\":[]}",
+            "output": "{\"type\":\"delayedDelete\",\"executeAfter\":1700000000000,\"executionHistories\":[]}"
+        },
+        {
+            "name": "base_minimal",
+            "input": "{\"type\":\"base\"}",
+            "output": "{\"type\":\"base\",\"executionHistories\":[]}"
+        },
+        {
+            "name": "pull_legacy",
+            "input": "{\"type\":\"pull\",\"id\":7,\"executionHistories\":[],\"pullChunks\":[1]}",
+            "output": "{\"type\":\"pull\",\"id\":7,\"seenAppInstanceIds\":[],\"writePasteboard\":true,\"historyPull\":false,\"executionHistories\":[],\"pullChunks\":[1]}"
+        },
+        {
+            "name": "sync_minimal",
+            "input": "{\"type\":\"sync\",\"appInstanceId\":\"a\"}",
+            "output": "{\"type\":\"sync\",\"appInstanceId\":\"a\",\"targetAppInstanceIds\":null,\"seenAppInstanceIds\":[],\"executionHistories\":[],\"syncFails\":[]}"
+        },
+        {
+            "name": "unknown_keys",
+            "input": "{\"type\":\"base\",\"extra\":{\"x\":[1,2]},\"executionHistories\":[{\"startTime\":1,\"endTime\":2,\"status\":3,\"message\":\"m\",\"more\":true}]}",
+            "output": "{\"type\":\"base\",\"executionHistories\":[{\"startTime\":1,\"endTime\":2,\"status\":3,\"message\":\"m\"}]}"
+        },
+        {
+            "name": "type_not_first",
+            "input": "{\"language\":\"en\",\"executionHistories\":[],\"type\":\"switchLanguage\"}",
+            "output": "{\"type\":\"switchLanguage\",\"language\":\"en\",\"executionHistories\":[]}"
+        },
+        {
+            "name": "delayed_minimal",
+            "input": "{\"type\":\"delayedDelete\",\"executeAfter\":5}",
+            "output": "{\"type\":\"delayedDelete\",\"executeAfter\":5,\"executionHistories\":[]}"
+        }
+    ]
+}

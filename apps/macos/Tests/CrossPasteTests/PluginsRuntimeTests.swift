@@ -1,0 +1,438 @@
+import CrossPasteCore
+import CrossPasteFFI
+import Foundation
+import XCTest
+
+@MainActor
+final class PluginsRuntimeTests: XCTestCase {
+    private func makePlugin(
+        dirName: String,
+        displayName: String,
+        supportedKinds: [PasteKind],
+        actions: [PluginActionViewModel] = [],
+        enabled: Bool = true,
+        toggleable: Bool = true,
+        runnable: Bool = true,
+        hasErrorStatus: Bool = false,
+        statusText: String = "1.0.0 · text"
+    ) -> PluginItemViewModel {
+        PluginItemViewModel(
+            directoryPath: "/tmp/plugins/\(dirName)",
+            directoryName: dirName,
+            id: "com.example.\(dirName)",
+            version: "1.0.0",
+            displayName: displayName,
+            statusText: statusText,
+            hasErrorStatus: hasErrorStatus,
+            pasteTypes: ["text"],
+            supportedKinds: supportedKinds,
+            hosts: ["api.example.com"],
+            actions: actions,
+            enabled: enabled,
+            toggleable: toggleable,
+            runnable: runnable
+        )
+    }
+
+    func testContributedMenuItemsFilterRunnableAndMatchingPasteKinds() {
+        let translateActions = [
+            PluginActionViewModel(id: "en", label: "English"),
+            PluginActionViewModel(id: "zh-CN", label: "简体中文"),
+        ]
+        let snapshot = PluginListSnapshot(
+            revision: 1,
+            pluginsDirectory: "/tmp/plugins",
+            plugins: [
+                makePlugin(
+                    dirName: "translate",
+                    displayName: "翻译",
+                    supportedKinds: [.text, .html],
+                    actions: translateActions
+                ),
+                makePlugin(
+                    dirName: "image-opt",
+                    displayName: "Optimize",
+                    supportedKinds: [.image]
+                ),
+                makePlugin(
+                    dirName: "disabled",
+                    displayName: "Disabled",
+                    supportedKinds: [.text],
+                    enabled: false,
+                    runnable: false
+                ),
+                makePlugin(
+                    dirName: "missing-deps",
+                    displayName: "Needs jq",
+                    supportedKinds: [.text],
+                    enabled: true,
+                    runnable: false,
+                    hasErrorStatus: true,
+                    statusText: "Missing: jq"
+                ),
+            ]
+        )
+
+        let store = PluginsStore(initialSnapshot: snapshot)
+
+        let textItems = store.contributedMenuItems(for: .text)
+        XCTAssertEqual(textItems.count, 1)
+        XCTAssertEqual(textItems[0].directoryPath, "/tmp/plugins/translate")
+        XCTAssertEqual(textItems[0].label, "翻译")
+        XCTAssertEqual(textItems[0].actions.map(\.id), ["en", "zh-CN"])
+
+        let htmlItems = store.contributedMenuItems(for: .html)
+        XCTAssertEqual(htmlItems.map(\.label), ["翻译"])
+
+        let imageItems = store.contributedMenuItems(for: .image)
+        XCTAssertEqual(imageItems.map(\.label), ["Optimize"])
+        XCTAssertTrue(imageItems[0].actions.isEmpty)
+
+        XCTAssertTrue(store.contributedMenuItems(for: .url).isEmpty)
+    }
+
+    func testStoreReloadToggleAndRunOpenUrl() {
+        let host = PluginsProbeHost()
+        let translate = makePlugin(
+            dirName: "translate",
+            displayName: "Translate",
+            supportedKinds: [.text],
+            enabled: false,
+            runnable: false
+        )
+        host.currentSnapshot = PluginListSnapshot(
+            revision: 1,
+            pluginsDirectory: "/tmp/plugins",
+            plugins: [translate]
+        )
+        host.reloadedSnapshot = PluginListSnapshot(
+            revision: 2,
+            pluginsDirectory: "/tmp/plugins",
+            plugins: [
+                translate,
+                makePlugin(
+                    dirName: "open-doc",
+                    displayName: "Open Docs",
+                    supportedKinds: [.text],
+                    enabled: true,
+                    runnable: true
+                ),
+            ]
+        )
+        host.toggledSnapshot = PluginListSnapshot(
+            revision: 3,
+            pluginsDirectory: "/tmp/plugins",
+            plugins: [
+                makePlugin(
+                    dirName: "translate",
+                    displayName: "Translate",
+                    supportedKinds: [.text],
+                    enabled: true,
+                    runnable: true
+                ),
+            ]
+        )
+        host.runResult = PluginRunResult(openedUrl: "https://crosspaste.com/docs")
+
+        let store = PluginsStore()
+        var openedURLs: [URL] = []
+        let urlExpectation = expectation(description: "openUrl callback invoked")
+        store.urlOpener = { url in
+            openedURLs.append(url)
+            urlExpectation.fulfill()
+        }
+
+        store.attach(host: host)
+        XCTAssertEqual(store.pluginsDirectory, "/tmp/plugins")
+        XCTAssertEqual(store.plugins.count, 1)
+
+        let reloadExpectation = expectation(description: "reload applies snapshot")
+        store.reload()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            if store.plugins.count == 2 {
+                reloadExpectation.fulfill()
+            }
+        }
+        wait(for: [reloadExpectation], timeout: 2.0)
+
+        let approval = PluginEnableApproval(
+            id: "com.example.translate",
+            version: "1.0.0",
+            pasteTypes: ["text"],
+            hosts: ["api.example.com"]
+        )
+        let toggleExpectation = expectation(description: "setEnabled applies snapshot")
+        store.setEnabled(
+            directoryPath: "/tmp/plugins/translate",
+            enabled: true,
+            approval: approval
+        )
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            if store.plugins.first?.enabled == true {
+                toggleExpectation.fulfill()
+            }
+        }
+        wait(for: [toggleExpectation], timeout: 2.0)
+        XCTAssertEqual(host.lastEnabledPath, "/tmp/plugins/translate")
+        XCTAssertEqual(host.lastEnabledValue, true)
+        XCTAssertEqual(host.lastEnabledApproval, approval)
+
+        store.runPlugin(directoryPath: "/tmp/plugins/translate", pasteId: 42, actionId: "zh-CN")
+        wait(for: [urlExpectation], timeout: 2.0)
+        XCTAssertEqual(host.lastRunPath, "/tmp/plugins/translate")
+        XCTAssertEqual(host.lastRunPasteId, 42)
+        XCTAssertEqual(host.lastRunActionId, "zh-CN")
+        XCTAssertEqual(openedURLs.map(\.absoluteString), ["https://crosspaste.com/docs"])
+
+        store.detach()
+    }
+}
+
+private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    var currentSnapshot = PluginListSnapshot(revision: 1, pluginsDirectory: "/tmp/plugins", plugins: [])
+    var reloadedSnapshot = PluginListSnapshot(revision: 2, pluginsDirectory: "/tmp/plugins", plugins: [])
+    var toggledSnapshot = PluginListSnapshot(revision: 3, pluginsDirectory: "/tmp/plugins", plugins: [])
+    var runResult = PluginRunResult(openedUrl: nil)
+
+    var lastEnabledPath: String?
+    var lastEnabledValue: Bool?
+    var lastEnabledApproval: PluginEnableApproval?
+    var lastRunPath: String?
+    var lastRunPasteId: Int64?
+    var lastRunActionId: String?
+
+    func pluginsDirectory() throws -> String { "/tmp/plugins" }
+    func currentPlugins() throws -> PluginListSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentSnapshot
+    }
+    func reloadPlugins() throws -> PluginListSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return reloadedSnapshot
+    }
+    func setPluginEnabled(
+        directoryPath: String,
+        enabled: Bool,
+        approval: PluginEnableApproval?
+    ) throws -> PluginListSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        lastEnabledPath = directoryPath
+        lastEnabledValue = enabled
+        lastEnabledApproval = approval
+        return toggledSnapshot
+    }
+    func subscribePlugins(listener: PluginsListener) throws -> PluginsSubscriptionHandle {
+        throw NSError(domain: "PluginsProbeHost", code: 0)
+    }
+    func runPluginOnPaste(directoryPath: String, pasteId: Int64, actionId: String?) throws -> PluginRunResult {
+        lock.lock()
+        defer { lock.unlock() }
+        lastRunPath = directoryPath
+        lastRunPasteId = pasteId
+        lastRunActionId = actionId
+        return runResult
+    }
+
+    // Minimal stubs for unused AppHostProtocol members
+    func addDeviceManually(ip: String, port: UInt16) throws -> AddDeviceOutcome {
+        throw NSError(domain: "PluginsProbeHost", code: 0)
+    }
+    func appInstanceId() -> String { "probe" }
+    func appVersion() -> String { "3.0.0" }
+    func isFirstLaunch() -> Bool { false }
+    func blockNearbyDevice(appInstanceId: String) throws {}
+    func cancelCut(pasteId: Int64) throws {}
+    func checkStorageMigrationPath(path: String) throws -> String? { nil }
+    func clearSavedNotifications() throws -> NotificationCenterSnapshot {
+        NotificationCenterSnapshot(revision: 1, loaded: true, entries: [], hasSavedNotifications: false)
+    }
+    func clearUntaggedPastes() throws -> UInt64 { 0 }
+    func consumeDroppedContent(payload: DroppedPastePayload) throws -> Int64? { nil }
+    func copyPaste(pasteId: Int64, mode: PasteWriteMode, updateCreateTime: Bool) throws -> PasteWriteOutcome {
+        PasteWriteOutcome(pasteId: pasteId, writtenToClipboard: true, readyToPaste: true)
+    }
+    func createTag(name: String, color: Int64) throws -> PasteTagViewModel {
+        PasteTagViewModel(id: 1, name: name, color: color, sortOrder: 1)
+    }
+    func currentDevices() throws -> DevicesSnapshot { DevicesStore.defaultSnapshot() }
+    func currentLocale() -> LocaleSnapshot {
+        LocaleSnapshot(
+            locale: "en",
+            legacyCode: "en",
+            displayName: "English",
+            layoutDirection: .leftToRight,
+            revision: 1
+        )
+    }
+    func currentSavedNotifications() -> NotificationCenterSnapshot {
+        NotificationCenterSnapshot(revision: 1, loaded: true, entries: [], hasSavedNotifications: false)
+    }
+    func currentSettings() throws -> SettingsSnapshot { SettingsStore.defaultSnapshot() }
+    func currentShortcuts() throws -> ShortcutsSnapshot { CrossPasteFFI.defaultShortcutsSnapshot() }
+    func cutPaste(pasteId: Int64, undoDelayMs: Int64) throws -> PasteWriteOutcome {
+        PasteWriteOutcome(pasteId: pasteId, writtenToClipboard: true, readyToPaste: true)
+    }
+    func deletePaste(pasteId: Int64) throws {}
+    func deleteTag(tagId: Int64) throws {}
+    func distinctPasteSources() throws -> [String] { [] }
+    func exportPastes(request: ExportRequest, listener: TransferProgressListener?) throws -> ExportResult { .empty }
+    func formatRelativeTimes(timestampsMs: [Int64]) -> [RelativeTime] { [] }
+    func getPasteDetail(pasteId: Int64) throws -> PasteDetailViewModel {
+        throw CrossPasteError.PasteNotFound(pasteId: pasteId)
+    }
+    func getPasteTags(pasteId: Int64) throws -> [Int64] { [] }
+    func getStorageStatistics(taggedOnly: Bool) throws -> StorageStatisticsViewModel {
+        StorageStatisticsViewModel(
+            pasteCount: 0, pasteSizeBytes: 0, pasteSizeFormatted: "0 B",
+            textCount: 0, textSizeBytes: 0, textSizeFormatted: "0 B",
+            colorCount: 0, colorSizeBytes: 0, colorSizeFormatted: "0 B",
+            urlCount: 0, urlSizeBytes: 0, urlSizeFormatted: "0 B",
+            htmlCount: 0, htmlSizeBytes: 0, htmlSizeFormatted: "0 B",
+            rtfCount: 0, rtfSizeBytes: 0, rtfSizeFormatted: "0 B",
+            imageCount: 0, imageSizeBytes: 0, imageSizeFormatted: "0 B",
+            fileCount: 0, fileSizeBytes: 0, fileSizeFormatted: "0 B"
+        )
+    }
+    func ignoreVerifyDevice(appInstanceId: String) throws {}
+    func importPastes(archivePath: String, listener: TransferProgressListener?) throws -> ImportResult {
+        .completed(successCount: 0, totalCount: 0)
+    }
+    func isRunning() -> Bool { true }
+    func listConnectedDevices() throws -> [ConnectedDeviceViewModel] { [] }
+    func listTags() throws -> [PasteTagViewModel] { [] }
+    func loadChangelogEntries() -> [ChangelogEntry] { [] }
+    func loadPasteForEdit(pasteId: Int64) throws -> PasteEditSession {
+        throw CrossPasteError.PasteNotFound(pasteId: pasteId)
+    }
+    func loadSavedNotifications() throws -> NotificationCenterSnapshot {
+        NotificationCenterSnapshot(revision: 1, loaded: true, entries: [], hasSavedNotifications: false)
+    }
+    func migrateStorageAndShutdown(targetPath: String) throws {}
+    func pairNearbyDevice(appInstanceId: String) throws {}
+    func pairingQrStart() throws {}
+    func pairingQrStop() throws {}
+    func pairingV3Cancel(sessionId: String) throws -> Bool { false }
+    func pairingV3CloseAcceptanceWindow() throws {}
+    func pairingV3Dismiss(sessionId: String) throws -> Bool { false }
+    func pairingV3OpenAcceptanceWindow() throws {}
+    func pairingV3Recover(sessionId: String) throws -> PairingV3UiResult {
+        throw NSError(domain: "PluginsProbeHost", code: 0)
+    }
+    func pairingV3Reject(sessionId: String) throws -> Bool { false }
+    func pairingV3RenewAcceptanceWindow() throws {}
+    func pairingV3Restart(sessionId: String, peerAppInstanceId: String) throws -> PairingV3UiResult {
+        throw NSError(domain: "PluginsProbeHost", code: 0)
+    }
+    func pairingV3Start(peerAppInstanceId: String) throws -> PairingV3UiResult {
+        throw NSError(domain: "PluginsProbeHost", code: 0)
+    }
+    func pairingV3SubmitPin(sessionId: String, pin: String) throws -> PairingV3UiResult {
+        throw NSError(domain: "PluginsProbeHost", code: 0)
+    }
+    func pasteSelected(pasteId: Int64, mode: PasteWriteMode) throws -> PasteWriteOutcome {
+        PasteWriteOutcome(pasteId: pasteId, writtenToClipboard: true, readyToPaste: true)
+    }
+    func prepareShortcutPaste(kind: ShortcutPasteKind) throws -> PasteWriteOutcome? { nil }
+    func queryHistoryPage(query: HistoryQuery) throws -> HistorySnapshot {
+        HistorySnapshot(revision: 1, queryGeneration: query.generation, items: [], nextCursor: nil, hasMore: false)
+    }
+    func refreshAllDevices() throws {}
+    func refreshDevice(appInstanceId: String) throws {}
+    func refreshNearbyDevices() throws {}
+    func removeDevice(appInstanceId: String) throws {}
+    func renameTag(tagId: Int64, name: String) throws {}
+    func reorderTags(orderedIds: [Int64]) throws {}
+    func resolveSourceIconPath(source: String) throws -> String? { nil }
+    func resetShortcuts() throws -> ShortcutsSnapshot { CrossPasteFFI.defaultShortcutsSnapshot() }
+    func saveNotification(
+        titleKey: String,
+        messageKey: String?,
+        messageType: NotificationMessageType,
+        onceKey: String?,
+        messageArgs: [String]
+    ) throws -> Bool { false }
+    func searchWindowHeight() -> UInt32 { 332 }
+    func seedChangelogVersionIfNeeded() throws -> SettingsSnapshot { SettingsStore.defaultSnapshot() }
+    func sendNotification(
+        title: String,
+        message: String?,
+        messageType: NotificationMessageType,
+        durationMs: UInt64?
+    ) throws {}
+    func setLocale(locale: String) throws -> LocaleSnapshot { currentLocale() }
+    func shortcutKeyCatalog() -> [ShortcutKeyViewModel] { [] }
+    func shutdown() {}
+    func subscribeDevices(listener: DevicesListener) throws -> DevicesSubscriptionHandle {
+        throw NSError(domain: "PluginsProbeHost", code: 0)
+    }
+    func subscribeHistory(initialQuery: HistoryQuery, listener: HistoryListener) throws -> SubscriptionHandle {
+        throw NSError(domain: "PluginsProbeHost", code: 0)
+    }
+    func subscribeLocale(listener: LocaleListener) throws -> LocaleSubscriptionHandle {
+        throw NSError(domain: "PluginsProbeHost", code: 0)
+    }
+    func subscribeNotifications(listener: NotificationListener) throws -> NotificationSubscriptionHandle {
+        throw NSError(domain: "PluginsProbeHost", code: 0)
+    }
+    func subscribeSavedNotifications(listener: NotificationCenterListener) throws -> NotificationCenterSubscriptionHandle {
+        throw NSError(domain: "PluginsProbeHost", code: 0)
+    }
+    func subscribeSettings(listener: SettingsListener) throws -> SettingsSubscriptionHandle {
+        throw NSError(domain: "PluginsProbeHost", code: 0)
+    }
+    func currentNetworkInterfaces() throws -> NetworkInterfacesSnapshot {
+        NetworkInterfacesSnapshot(revision: 1, interfaces: [])
+    }
+    func subscribeNetworkInterfaces(listener: NetworkInterfacesListener) throws -> NetworkInterfacesSubscriptionHandle {
+        throw NSError(domain: "PluginsProbeHost", code: 0)
+    }
+    func currentSyncProgress() throws -> SyncProgressSnapshot {
+        SyncProgressSnapshot(revision: 1, items: [])
+    }
+    func subscribeSyncProgress(listener: SyncProgressListener) throws -> SyncProgressSubscriptionHandle {
+        throw NSError(domain: "PluginsProbeHost", code: 0)
+    }
+    func notifyNetworkChanged() throws {}
+    func notifySystemWake() throws {}
+    func subscribeShortcuts(listener: ShortcutsListener) throws -> ShortcutsSubscriptionHandle {
+        throw NSError(domain: "PluginsProbeHost", code: 0)
+    }
+    func supportedLocales() -> [LocaleInfo] { [] }
+    func syncPasteToDevice(pasteId: Int64, targetAppInstanceId: String) throws {}
+    func syncStatus() -> SyncStatus { .running(port: 13129) }
+    func toVerifyDevice(appInstanceId: String) throws {}
+    func togglePasteTag(pasteId: Int64, tagId: Int64) throws -> [Int64] { [] }
+    func translate(key: String, args: [TextArg]) -> String { key }
+    func unblockDevice(appInstanceId: String) throws -> Bool { false }
+    func updateDeviceAllowReceive(appInstanceId: String, allowReceive: Bool) throws {}
+    func updateDeviceAllowSend(appInstanceId: String, allowSend: Bool) throws {}
+    func updateDeviceNoteName(appInstanceId: String, noteName: String) throws {}
+    func updatePasteRichTextContent(
+        pasteId: Int64,
+        document: RichTextDocument,
+        originalContentHash: String
+    ) throws -> PasteEditOutcome { .updated }
+    func updatePasteColor(
+        pasteId: Int64,
+        newColorArgb: Int32,
+        originalColorArgb: Int32
+    ) throws -> PasteEditOutcome { .updated }
+    func prepareRtfTempFile(pasteId: Int64) throws -> String { "" }
+    func recordExtractedText(text: String) throws -> PasteWriteOutcome? { nil }
+    func updatePasteTextContent(
+        pasteId: Int64,
+        text: String,
+        originalContentHash: String
+    ) throws -> PasteEditOutcome { .updated }
+    func updatePasteTitle(pasteId: Int64, title: String) throws {}
+    func updateSettings(patch: SettingsPatch) throws -> SettingsSnapshot { SettingsStore.defaultSnapshot() }
+    func updateShortcut(action: ShortcutAction, keyCodes: [Int32]) throws -> ShortcutUpdateResult {
+        .updated(snapshot: CrossPasteFFI.defaultShortcutsSnapshot())
+    }
+    func updateTagColor(tagId: Int64, color: Int64) throws {}
+    func validateLargeFileDestination(path: String) throws -> String? { nil }
+}

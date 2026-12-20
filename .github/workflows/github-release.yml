@@ -1,0 +1,275 @@
+name: Publish GitHub Release
+
+# Manual dispatch only: downloads verified, immutable release artifacts staged on Alibaba Cloud OSS
+# (`oss://<bucket>/<release_prefix>/`), verifies every file's SHA-256 and byte size against both
+# `site-staging*/<full_version>/meta/manifest.json` and `checksum.txt`, extracts release notes from
+# `CHANGELOG.md`, and creates a GitHub Release (draft by default) without duplicating builds.
+#
+# Channel rules:
+#   - `native-preview` (default): always creates a Pre-release (`--prerelease`) using a non-bare
+#     preview/beta tag (e.g. `3.0.0.1-preview` or `v3.0.0-beta.1`), never marked as Latest.
+#   - `production`: requires `confirm_production='PUBLISH-GITHUB-RELEASE'`, enforces exact tag
+#     `<version>.<revision>` (matching crosspaste-web download URLs), and requires all 3 platforms
+#     (macOS, Windows, Linux) in the staged manifest.
+on:
+  workflow_dispatch:
+    inputs:
+      full_version:
+        description: "Full staged version on OSS (e.g. 3.0.0.1)"
+        required: true
+      channel:
+        description: "Source OSS channel (use native-preview for beta/pre-releases; production for final releases)"
+        required: true
+        type: choice
+        default: native-preview
+        options:
+          - native-preview
+          - production
+      tag:
+        description: "GitHub tag override (optional for native-preview, e.g. v3.0.0-beta.1; leave empty or exact full_version for production)"
+        required: false
+        default: ""
+      title:
+        description: "Optional GitHub Release title override (defaults to the resolved tag)"
+        required: false
+        default: ""
+      draft:
+        description: "Create as a GitHub Draft Release for review before publishing (recommended)"
+        required: false
+        type: boolean
+        default: true
+      target_commitish:
+        description: "Optional commit SHA or branch for tag creation (defaults to current workflow commit)"
+        required: false
+        default: ""
+      confirm_production:
+        description: "Required when channel=production: type PUBLISH-GITHUB-RELEASE"
+        required: false
+        default: ""
+      oss_bucket:
+        description: "OSS bucket name"
+        required: false
+        default: "crosspaste-desktop"
+      oss_endpoint:
+        description: "OSS endpoint hostname (default: oss-cn-shenzhen.aliyuncs.com)"
+        required: false
+        default: "oss-cn-shenzhen.aliyuncs.com"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: github-release-${{ inputs.channel }}-${{ inputs.full_version }}
+  cancel-in-progress: false
+
+jobs:
+  publish-github-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Validate inputs and plan GitHub Release
+        id: plan
+        env:
+          INPUT_FULL_VER: ${{ inputs.full_version }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TITLE: ${{ inputs.title }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_TARGET: ${{ inputs.target_commitish }}
+          INPUT_CONFIRM: ${{ inputs.confirm_production }}
+          INPUT_BUCKET: ${{ inputs.oss_bucket }}
+          INPUT_OSS_ENDPOINT: ${{ inputs.oss_endpoint }}
+          DEFAULT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          OSS_ENDPOINT="${INPUT_OSS_ENDPOINT:-oss-cn-shenzhen.aliyuncs.com}"
+          if [[ ! "${OSS_ENDPOINT}" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.aliyuncs\.com$ ]]; then
+            echo "error: invalid oss_endpoint '${OSS_ENDPOINT}' (expected an *.aliyuncs.com hostname)" >&2
+            exit 1
+          fi
+
+          TARGET_REF="${INPUT_TARGET:-${DEFAULT_SHA}}"
+          if [[ ! "${TARGET_REF}" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$ || "${TARGET_REF}" == *".."* || "${TARGET_REF}" == *.lock ]]; then
+            echo "error: invalid target_commitish '${TARGET_REF}'" >&2
+            exit 1
+          fi
+
+          {
+            python3 tools/release/assemble_release.py plan-github-release \
+              --full-version="${INPUT_FULL_VER}" \
+              --channel="${INPUT_CHANNEL}" \
+              --tag="${INPUT_TAG}" \
+              --title="${INPUT_TITLE}" \
+              --draft="${INPUT_DRAFT}" \
+              --confirm-production="${INPUT_CONFIRM}" \
+              --bucket="${INPUT_BUCKET}" \
+              --format=github-output
+            echo "oss_endpoint=${OSS_ENDPOINT}"
+            echo "target_ref=${TARGET_REF}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Verify target tag and release do not already exist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          REMOTE_TAG="$(git ls-remote --tags origin "refs/tags/${TAG}")"
+          if [[ -n "${REMOTE_TAG}" ]]; then
+            echo "error: git tag '${TAG}' already exists on origin; refusing to reuse an existing tag." >&2
+            exit 1
+          fi
+
+          # List all releases (including drafts) fail-closed so API errors abort instead of slipping through.
+          EXISTING_TAGS="$(gh api --paginate "repos/${REPO}/releases" --jq '.[] | .tag_name // empty')"
+          if grep -Fxq "${TAG}" <<< "${EXISTING_TAGS}"; then
+            echo "error: a GitHub Release (published or draft) already exists for tag '${TAG}'." >&2
+            exit 1
+          fi
+          echo "Verified tag '${TAG}' is unused on origin and GitHub Releases."
+
+      - name: Setup ossutil
+        uses: manyuanrong/setup-ossutil@v3.0
+        with:
+          endpoint: "${{ steps.plan.outputs.oss_endpoint }}"
+          access-key-id: ${{ secrets.ALIYUN_ACCESSKEY_ID }}
+          access-key-secret: ${{ secrets.ALIYUN_ACCESSKEY_SECRET }}
+
+      - name: Download staged manifest and release artifacts from OSS
+        env:
+          BUCKET: ${{ steps.plan.outputs.bucket }}
+          STAGING_PREFIX: ${{ steps.plan.outputs.staging_prefix }}
+          RELEASE_PREFIX: ${{ steps.plan.outputs.release_prefix }}
+          FULL_VER: ${{ steps.plan.outputs.full_version }}
+        run: |
+          set -euo pipefail
+          ossutil cp -f "oss://${BUCKET}/${STAGING_PREFIX}/staging-complete" staged-complete.txt
+          MARKER="$(tr -d '[:space:]' < staged-complete.txt)"
+          if [[ "${MARKER}" != "${FULL_VER}" ]]; then
+            echo "error: staging-complete contains '${MARKER}', expected '${FULL_VER}'" >&2
+            exit 1
+          fi
+
+          ossutil cp -f "oss://${BUCKET}/${STAGING_PREFIX}/meta/manifest.json" staged-manifest.json
+
+          rm -rf downloaded-release
+          mkdir -p downloaded-release
+          echo "==> Downloading immutable release artifacts from oss://${BUCKET}/${RELEASE_PREFIX}/..."
+          ossutil cp -r -f \
+            --jobs=6 \
+            --parallel=8 \
+            --retry-times=10 \
+            "oss://${BUCKET}/${RELEASE_PREFIX}/" \
+            downloaded-release/
+
+      - name: Verify downloaded artifacts against manifest.json and checksum.txt
+        env:
+          FULL_VER: ${{ steps.plan.outputs.full_version }}
+          CHANNEL: ${{ steps.plan.outputs.channel }}
+          BUCKET: ${{ steps.plan.outputs.bucket }}
+          REQUIRE_ALL: ${{ steps.plan.outputs.require_all_platforms }}
+        run: |
+          set -euo pipefail
+          VERIFY_ARGS=(
+            verify-release-downloads
+            --release-dir downloaded-release
+            --manifest staged-manifest.json
+            --full-version "${FULL_VER}"
+            --channel "${CHANNEL}"
+            --bucket "${BUCKET}"
+            --files-out verified-files.txt
+          )
+          if [[ "${REQUIRE_ALL}" == "true" ]]; then
+            VERIFY_ARGS+=(--require-all-platforms)
+          fi
+          python3 tools/release/assemble_release.py "${VERIFY_ARGS[@]}"
+          echo "==> Verified release assets:"
+          cat verified-files.txt
+
+      - name: Render GitHub Release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          FULL_VER: ${{ steps.plan.outputs.full_version }}
+          CHANNEL: ${{ steps.plan.outputs.channel }}
+          PRERELEASE: ${{ steps.plan.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          NOTES_ARGS=(
+            render-release-notes
+            --changelog CHANGELOG.md
+            --version "${VERSION}"
+            --full-version "${FULL_VER}"
+            --channel "${CHANNEL}"
+            --manifest staged-manifest.json
+            --output release-notes.md
+          )
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            NOTES_ARGS+=(--prerelease)
+          fi
+          python3 tools/release/assemble_release.py "${NOTES_ARGS[@]}"
+          echo "==> Rendered release notes:"
+          cat release-notes.md
+
+      - name: Create GitHub Release and upload verified artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          TITLE: ${{ steps.plan.outputs.title }}
+          DRAFT: ${{ steps.plan.outputs.draft }}
+          PRERELEASE: ${{ steps.plan.outputs.prerelease }}
+          TARGET_REF: ${{ steps.plan.outputs.target_ref }}
+          CHANNEL: ${{ steps.plan.outputs.channel }}
+          FULL_VER: ${{ steps.plan.outputs.full_version }}
+          BUCKET: ${{ steps.plan.outputs.bucket }}
+          RELEASE_PREFIX: ${{ steps.plan.outputs.release_prefix }}
+        run: |
+          set -euo pipefail
+          ASSET_PATHS=()
+          while IFS= read -r fname; do
+            [[ -n "${fname}" ]] || continue
+            ASSET_PATHS+=("downloaded-release/${fname}")
+          done < verified-files.txt
+
+          if [[ "${#ASSET_PATHS[@]}" -eq 0 ]]; then
+            echo "error: verified-files.txt is empty; refusing to create release with no assets." >&2
+            exit 1
+          fi
+
+          GH_ARGS=(
+            release create "${TAG}"
+            "${ASSET_PATHS[@]}"
+            "--title=${TITLE}"
+            --notes-file release-notes.md
+            "--target=${TARGET_REF}"
+          )
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            GH_ARGS+=(--prerelease)
+          fi
+          if [[ "${DRAFT}" == "true" ]]; then
+            GH_ARGS+=(--draft)
+          elif [[ "${PRERELEASE}" == "true" ]]; then
+            GH_ARGS+=(--latest=false)
+          else
+            GH_ARGS+=(--latest)
+          fi
+
+          RELEASE_URL="$(gh "${GH_ARGS[@]}")"
+          echo "Created GitHub Release: ${RELEASE_URL}"
+
+          {
+            echo "## GitHub Release Created"
+            echo ""
+            echo "- **URL**: ${RELEASE_URL}"
+            echo "- **Tag**: \`${TAG}\`"
+            echo "- **Build**: \`${FULL_VER}\` (\`${CHANNEL}\`)"
+            echo "- **Draft**: \`${DRAFT}\` | **Pre-release**: \`${PRERELEASE}\`"
+            echo "- **OSS Source**: \`oss://${BUCKET}/${RELEASE_PREFIX}/\`"
+            echo "- **Verified Assets**: ${#ASSET_PATHS[@]} file(s)"
+          } >> "${GITHUB_STEP_SUMMARY}"

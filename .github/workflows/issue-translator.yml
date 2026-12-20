@@ -7,6 +7,7 @@ on:
 
 jobs:
   build:
+    if: ${{ github.event.repository.private == false }}
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -14,7 +15,7 @@ jobs:
       - uses: dromara/issues-translate-action@v2.7
         with:
           IS_MODIFY_TITLE: true
-          # not require, default false, . Decide whether to modify the issue title
+          # not require, default false. Decide whether to modify the issue title
           CUSTOM_BOT_NOTE: Bot detected the issue body's language is not English, translate it automatically. 👯👭🏻🧑‍🤝‍🧑👫🧑🏿‍🤝‍🧑🏻👩🏾‍🤝‍👨🏿👬🏿
           # not require. Customize the translation robot prefix message.
           BOT_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

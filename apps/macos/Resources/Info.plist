@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>CrossPaste</string>
+    <key>CFBundleExecutable</key>
+    <string>CrossPaste</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.crosspaste.mac</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>CrossPaste</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>3.0.0</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLName</key>
+            <string>com.crosspaste</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>crosspaste</string>
+            </array>
+        </dict>
+    </array>
+    <key>CFBundleVersion</key>
+    <string>3.0.0.1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>AGPL-3.0-only</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>CrossPaste discovers and syncs clipboard history with your paired devices on the local network.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_crosspasteService._tcp</string>
+    </array>
+    <key>SUFeedURL</key>
+    <string>https://oss.crosspaste.com/site/appcast-macos.xml</string>
+    <key>SUPublicEDKey</key>
+    <string></string>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
+    <key>SUScheduledCheckInterval</key>
+    <integer>7200</integer>
+    <key>SUAutomaticallyUpdate</key>
+    <false/>
+</dict>
+</plist>

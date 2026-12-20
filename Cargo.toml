@@ -1,0 +1,45 @@
+[workspace]
+members = ["crates/*", "apps/linux"]
+default-members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "3.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+base64 = "0.22"
+ego-tree = "0.11"
+encoding_rs = "0.8"
+fluent-bundle = "0.15"
+fluent-syntax = "0.11"
+html5ever = "0.40"
+idna = "1"
+indexmap = { version = "2", features = ["serde"] }
+scraper = "0.29"
+serde = { version = "1", features = ["derive"] }
+# `preserve_order` is required for wire compatibility: `extraInfo` keys must keep their
+# original order, as Kotlin's JsonObject does. Do not remove it.
+serde_json = { version = "1", features = ["preserve_order"] }
+sys-locale = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unic-langid = "0.9"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+tempfile = "3"
+
+# Keep file/line info for workspace backtraces while stripping dependency debuginfo
+# to reduce `target/debug` disk usage and link time.
+# For full debugger symbols on workspace crates, set `CARGO_PROFILE_DEV_DEBUG=full`.
+# To include third-party dependencies too, run:
+# `CARGO_PROFILE_DEV_DEBUG=full cargo build --config 'profile.dev.package."*".debug="full"'`
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

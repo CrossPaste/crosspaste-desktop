@@ -1,0 +1,53 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows10.0.26100.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <WindowsSdkPackageVersion>10.0.26100.56</WindowsSdkPackageVersion>
+    <RootNamespace>CrossPaste.Windows</RootNamespace>
+    <AssemblyName>CrossPaste</AssemblyName>
+    <Product>CrossPaste</Product>
+    <Company>Shenzhen Compile Future Technology Co., Ltd</Company>
+    <Authors>CrossPaste Contributors</Authors>
+    <Copyright>Copyright (c) CrossPaste Contributors</Copyright>
+    <Description>CrossPaste Universal Clipboard</Description>
+    <Version Condition="'$(Version)' == ''">3.0.0</Version>
+    <AssemblyVersion Condition="'$(AssemblyVersion)' == ''">3.0.0.0</AssemblyVersion>
+    <FileVersion Condition="'$(FileVersion)' == ''">3.0.0.0</FileVersion>
+    <ApplicationIcon>..\..\..\..\assets\icons\app\crosspaste.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Platforms>x64;ARM64</Platforms>
+    <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
+    <UseWinUI>true</UseWinUI>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <CsWinRTAotOptimizerEnabled>true</CsWinRTAotOptimizerEnabled>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnableMsixTooling>true</EnableMsixTooling>
+    <DisableRuntimeMarshalling>false</DisableRuntimeMarshalling>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.28000.2957" />
+    <PackageReference Include="Microsoft.Windows.CsWinRT" Version="2.2.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\CrossPaste.Core\CrossPaste.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="..\..\..\..\assets\icons\app\crosspaste.ico" Link="Assets\Icons\crosspaste.ico" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\..\..\assets\icons\custom\*.svg" Link="Assets\Icons\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\..\..\assets\icons\material\LICENSE" Link="Assets\Icons\LICENSE-material-symbols.txt" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\..\..\LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('..\..\Generated\native\bin\crosspaste-cli.exe')">
+    <Content Include="..\..\Generated\native\bin\crosspaste-cli.exe" Link="bin\crosspaste-cli.exe">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+  </ItemGroup>
+</Project>

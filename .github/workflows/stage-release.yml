@@ -1,0 +1,331 @@
+name: Stage Unified Release to OSS
+
+# Manual dispatch only: combines verified macOS, Windows, and Linux workflow artifacts
+# into a single release archive set (`release/`) and two-pass OSS staging tree
+# (`site-staging/{packages,meta,staging-complete}`), without ever flipping the live site.
+#
+# Channel isolation guarantees that testing in crosspaste-native-desktop never affects
+# the live Kotlin CrossPaste/crosspaste-desktop production update site:
+#   - `native-preview` (default): native-releases/<ver>/, site-staging-native/<ver>/, site-native/
+#   - `production` (explicit cutover + typed confirmation + all 3 platforms required):
+#     <ver>/, site-staging/<ver>/, site/
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "SemVer version matching Cargo.toml (e.g. 3.0.0)"
+        required: true
+      revision:
+        description: "Canonical decimal revision 0..65535 without leading zeros (e.g. 1)"
+        required: true
+        default: "1"
+      channel:
+        description: "Target OSS channel (use native-preview while Kotlin production is still active)"
+        required: true
+        type: choice
+        default: native-preview
+        options:
+          - native-preview
+          - production
+      macos_run_id:
+        description: "GitHub Actions run ID of macOS Release Packaging (required for production)"
+        required: false
+        default: ""
+      windows_run_id:
+        description: "GitHub Actions run ID of Windows Release Packaging (required for production)"
+        required: false
+        default: ""
+      linux_run_id:
+        description: "GitHub Actions run ID of Linux Release Packaging (required for production)"
+        required: false
+        default: ""
+      upload_to_oss:
+        description: "Upload assembled release/ and site-staging/ to Alibaba Cloud OSS (leave false for dry-run)"
+        required: false
+        type: boolean
+        default: false
+      confirm_production:
+        description: "Required when channel=production and upload_to_oss=true: type STAGE-PRODUCTION"
+        required: false
+        default: ""
+      oss_bucket:
+        description: "OSS bucket name"
+        required: false
+        default: "crosspaste-desktop"
+      oss_endpoint:
+        description: "OSS endpoint hostname (default: oss-cn-shenzhen.aliyuncs.com; use oss-accelerate.aliyuncs.com when Transfer Acceleration is enabled)"
+        required: false
+        default: "oss-cn-shenzhen.aliyuncs.com"
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: stage-release-${{ inputs.channel }}-${{ inputs.version }}.${{ inputs.revision }}
+  cancel-in-progress: false
+
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Validate inputs and resolve isolated OSS paths
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_REVISION: ${{ inputs.revision }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_MACOS_RUN: ${{ inputs.macos_run_id }}
+          INPUT_WINDOWS_RUN: ${{ inputs.windows_run_id }}
+          INPUT_LINUX_RUN: ${{ inputs.linux_run_id }}
+          INPUT_UPLOAD_OSS: ${{ inputs.upload_to_oss }}
+          INPUT_CONFIRM: ${{ inputs.confirm_production }}
+          INPUT_BUCKET: ${{ inputs.oss_bucket }}
+          INPUT_OSS_ENDPOINT: ${{ inputs.oss_endpoint }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${INPUT_REVISION}" =~ ^(0|[1-9][0-9]*)$ ]] || (( 10#${INPUT_REVISION} < 0 || 10#${INPUT_REVISION} > 65535 )); then
+            echo "error: invalid revision '${INPUT_REVISION}' (expected canonical decimal 0..65535 without leading zeros)" >&2
+            exit 1
+          fi
+          OSS_ENDPOINT="${INPUT_OSS_ENDPOINT:-oss-cn-shenzhen.aliyuncs.com}"
+          if [[ ! "${OSS_ENDPOINT}" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.aliyuncs\.com$ ]]; then
+            echo "error: invalid oss_endpoint '${OSS_ENDPOINT}' (expected an *.aliyuncs.com hostname)" >&2
+            exit 1
+          fi
+          FULL_VER="${INPUT_VERSION}.${INPUT_REVISION}"
+
+          for pair in "macos_run_id:${INPUT_MACOS_RUN}" "windows_run_id:${INPUT_WINDOWS_RUN}" "linux_run_id:${INPUT_LINUX_RUN}"; do
+            label="${pair%%:*}"
+            val="${pair#*:}"
+            if [[ -n "${val}" && ! "${val}" =~ ^[1-9][0-9]*$ ]]; then
+              echo "error: ${label} must be a positive integer GitHub Actions run ID (got '${val}')" >&2
+              exit 1
+            fi
+          done
+
+          if [[ -z "${INPUT_MACOS_RUN}" && -z "${INPUT_WINDOWS_RUN}" && -z "${INPUT_LINUX_RUN}" ]]; then
+            echo "error: provide at least one of macos_run_id, windows_run_id, or linux_run_id" >&2
+            exit 1
+          fi
+
+          if [[ "${INPUT_CHANNEL}" == "production" ]]; then
+            if [[ -z "${INPUT_MACOS_RUN}" || -z "${INPUT_WINDOWS_RUN}" || -z "${INPUT_LINUX_RUN}" ]]; then
+              echo "error: channel=production requires all three platform run IDs (macos_run_id, windows_run_id, linux_run_id)" >&2
+              exit 1
+            fi
+            if [[ "${INPUT_UPLOAD_OSS}" == "true" && "${INPUT_CONFIRM}" != "STAGE-PRODUCTION" ]]; then
+              echo "error: uploading to production OSS requires confirm_production='STAGE-PRODUCTION'" >&2
+              exit 1
+            fi
+          fi
+
+          {
+            python3 tools/release/assemble_release.py resolve-oss-paths \
+              --channel "${INPUT_CHANNEL}" \
+              --full-version "${FULL_VER}" \
+              --bucket "${INPUT_BUCKET}" \
+              --format github-output
+            echo "oss_endpoint=${OSS_ENDPOINT}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Download platform release bundles
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FULL_VER: ${{ steps.meta.outputs.full_version }}
+          MACOS_RUN: ${{ inputs.macos_run_id }}
+          WINDOWS_RUN: ${{ inputs.windows_run_id }}
+          LINUX_RUN: ${{ inputs.linux_run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p incoming
+          if [[ -n "${MACOS_RUN}" ]]; then
+            echo "==> Downloading macOS bundle from run ${MACOS_RUN}..."
+            gh run download "${MACOS_RUN}" -n "macos-release-${FULL_VER}" -D incoming/macos
+          fi
+          if [[ -n "${WINDOWS_RUN}" ]]; then
+            echo "==> Downloading Windows bundle from run ${WINDOWS_RUN}..."
+            gh run download "${WINDOWS_RUN}" -n "windows-release-bundle" -D incoming/windows
+          fi
+          if [[ -n "${LINUX_RUN}" ]]; then
+            echo "==> Downloading Linux bundle from run ${LINUX_RUN}..."
+            gh run download "${LINUX_RUN}" -n "linux-release-bundle" -D incoming/linux
+          fi
+
+      - name: Assemble and verify unified release and staging trees
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_REVISION: ${{ inputs.revision }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_BUCKET: ${{ inputs.oss_bucket }}
+        run: |
+          set -euo pipefail
+          STAGE_ARGS=(
+            stage
+            --version "${INPUT_VERSION}"
+            --revision "${INPUT_REVISION}"
+            --cargo-toml Cargo.toml
+            --channel "${INPUT_CHANNEL}"
+            --bucket "${INPUT_BUCKET}"
+            --output-dir staged
+            --clean
+          )
+          VERIFY_ARGS=(
+            verify-staging
+            --staging-dir staged/site-staging
+            --release-dir staged/release
+            --version "${INPUT_VERSION}"
+            --revision "${INPUT_REVISION}"
+            --channel "${INPUT_CHANNEL}"
+          )
+          if [[ -d incoming/macos ]]; then
+            STAGE_ARGS+=(--macos-dir incoming/macos)
+          fi
+          if [[ -d incoming/windows ]]; then
+            STAGE_ARGS+=(--windows-dir incoming/windows)
+          fi
+          if [[ -d incoming/linux ]]; then
+            STAGE_ARGS+=(--linux-dir incoming/linux)
+          fi
+          if [[ "${INPUT_CHANNEL}" == "production" ]]; then
+            STAGE_ARGS+=(--require-all-platforms)
+            VERIFY_ARGS+=(--require-all-platforms)
+          fi
+
+          python3 tools/release/assemble_release.py "${STAGE_ARGS[@]}"
+          python3 tools/release/assemble_release.py "${VERIFY_ARGS[@]}"
+
+          echo "==> Staged release checksum.txt:"
+          cat staged/release/checksum.txt
+          echo "==> Staged meta/metadata.properties:"
+          cat staged/site-staging/meta/metadata.properties
+
+      - name: Setup ossutil
+        if: inputs.upload_to_oss == true
+        uses: manyuanrong/setup-ossutil@v3.0
+        with:
+          endpoint: "${{ steps.meta.outputs.oss_endpoint }}"
+          access-key-id: ${{ secrets.ALIYUN_ACCESSKEY_ID }}
+          access-key-secret: ${{ secrets.ALIYUN_ACCESSKEY_SECRET }}
+
+      - name: Upload versioned release archive and staging tree to OSS
+        if: inputs.upload_to_oss == true
+        env:
+          BUCKET: ${{ steps.meta.outputs.bucket }}
+          RELEASE_PREFIX: ${{ steps.meta.outputs.release_prefix }}
+          STAGING_PREFIX: ${{ steps.meta.outputs.staging_prefix }}
+          FULL_VER: ${{ steps.meta.outputs.full_version }}
+        run: |
+          set -euo pipefail
+          # Refuse to overwrite an already-completed staging snapshot or a versioned release archive
+          # from a different build: published appcasts cache downloads for 30 days and pin exact byte
+          # lengths + Ed25519 signatures. Increment `revision` for rebuilt artifacts.
+          # Use standalone `ossutil ls` (not `stat`, which requires GetObjectACL, and not inside `if`
+          # where `set -e` is suppressed) so 403/503/network errors abort immediately instead of
+          # being misclassified as missing objects.
+          STAGING_MARKER_URI="oss://${BUCKET}/${STAGING_PREFIX}/staging-complete"
+          STAGING_MARKER_LISTING="$(ossutil ls "${STAGING_MARKER_URI}")"
+          if awk -v target="${STAGING_MARKER_URI}" '$NF == target { found = 1 } END { exit(found ? 0 : 1) }' <<< "${STAGING_MARKER_LISTING}"; then
+            echo "error: ${STAGING_MARKER_URI} already exists; refusing to overwrite completed snapshot ${FULL_VER}. Bump revision for rebuilt artifacts." >&2
+            exit 1
+          fi
+
+          RELEASE_CHECKSUM_URI="oss://${BUCKET}/${RELEASE_PREFIX}/checksum.txt"
+          RELEASE_CHECKSUM_LISTING="$(ossutil ls "${RELEASE_CHECKSUM_URI}")"
+          if awk -v target="${RELEASE_CHECKSUM_URI}" '$NF == target { found = 1 } END { exit(found ? 0 : 1) }' <<< "${RELEASE_CHECKSUM_LISTING}"; then
+            ossutil cp -f "${RELEASE_CHECKSUM_URI}" remote-checksum.txt
+            if ! cmp -s remote-checksum.txt staged/release/checksum.txt; then
+              echo "error: ${RELEASE_CHECKSUM_URI} already exists with different content; refusing to overwrite immutable release archive ${FULL_VER}. Bump revision for rebuilt artifacts." >&2
+              exit 1
+            fi
+            echo "==> Found matching ${RELEASE_CHECKSUM_URI} without staging-complete; resuming incomplete upload for identical ${FULL_VER} artifacts."
+          fi
+
+          # Use 4 MiB multipart chunks with concurrent file/part uploads so cross-region transfers
+          # saturate high-RTT links instead of stalling single TCP streams on 30-100 MiB installers.
+          OSSUTIL_UPLOAD_ARGS=(
+            --jobs=6
+            --parallel=8
+            --bigfile-threshold=4194304
+            --part-size=4194304
+            --retry-times=10
+          )
+
+          echo "==> Uploading versioned release binaries (excluding checksum.txt) to oss://${BUCKET}/${RELEASE_PREFIX}/..."
+          ossutil cp -r -f \
+            "${OSSUTIL_UPLOAD_ARGS[@]}" \
+            --exclude "checksum.txt" \
+            --meta "Cache-Control:public, max-age=2592000" \
+            staged/release/ "oss://${BUCKET}/${RELEASE_PREFIX}/"
+
+          # Upload checksum.txt only after every release binary finishes so interrupted uploads do not
+          # publish a partial release index.
+          echo "==> Writing release checksum.txt..."
+          ossutil cp -f \
+            --retry-times=10 \
+            --meta "Cache-Control:public, max-age=2592000" \
+            staged/release/checksum.txt \
+            "${RELEASE_CHECKSUM_URI}"
+
+          if [[ -n "$(find staged/site-staging/packages -type f -print -quit)" ]]; then
+            python3 tools/release/assemble_release.py plan-package-sync \
+              --manifest staged/site-staging/meta/manifest.json \
+              --server-copy-out server-copy-packages.tsv \
+              --upload-out upload-packages.txt
+
+            if [[ -s server-copy-packages.tsv ]]; then
+              echo "==> Server-side copying immutable packages/ from oss://${BUCKET}/${RELEASE_PREFIX}/..."
+              while IFS=$'\t' read -r src_name pkg_rel; do
+                [[ -n "${src_name}" && -n "${pkg_rel}" ]] || continue
+                echo "    copy -> ${pkg_rel}"
+                ossutil cp -f \
+                  --retry-times=10 \
+                  --meta "Cache-Control:public, max-age=2592000" \
+                  "oss://${BUCKET}/${RELEASE_PREFIX}/${src_name}" \
+                  "oss://${BUCKET}/${STAGING_PREFIX}/packages/${pkg_rel}"
+              done < server-copy-packages.tsv
+            fi
+
+            if [[ -s upload-packages.txt ]]; then
+              echo "==> Uploading remaining immutable packages/ to oss://${BUCKET}/${STAGING_PREFIX}/packages/..."
+              while IFS= read -r pkg_rel; do
+                [[ -n "${pkg_rel}" ]] || continue
+                echo "    upload -> ${pkg_rel}"
+                ossutil cp -f \
+                  "${OSSUTIL_UPLOAD_ARGS[@]}" \
+                  --meta "Cache-Control:public, max-age=2592000" \
+                  "staged/site-staging/packages/${pkg_rel}" \
+                  "oss://${BUCKET}/${STAGING_PREFIX}/packages/${pkg_rel}"
+              done < upload-packages.txt
+            fi
+          else
+            echo "==> No repository binaries under packages/; skipping packages/ upload."
+          fi
+
+          echo "==> Uploading mutable update metadata to oss://${BUCKET}/${STAGING_PREFIX}/meta/..."
+          ossutil cp -r -f \
+            --jobs=8 \
+            --retry-times=10 \
+            --meta "Cache-Control:public, max-age=300" \
+            staged/site-staging/meta/ "oss://${BUCKET}/${STAGING_PREFIX}/meta/"
+
+          # Written LAST: publish-release.yml refuses any staging prefix lacking this marker.
+          echo "==> Writing staging-complete marker..."
+          ossutil cp -f \
+            --retry-times=10 \
+            staged/site-staging/staging-complete \
+            "oss://${BUCKET}/${STAGING_PREFIX}/staging-complete"
+
+      - name: Upload unified staging bundle artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-staging-${{ steps.meta.outputs.channel }}-${{ steps.meta.outputs.full_version }}
+          path: staged/
+          if-no-files-found: error

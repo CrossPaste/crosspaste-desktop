@@ -1,0 +1,31 @@
+name: Linux UI
+
+on:
+  # Trigger manually for now instead of on PR/push to avoid consuming GitHub Actions CI quota.
+  workflow_dispatch:
+
+jobs:
+  linux-ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install GTK4 development packages and packaging tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-4-dev pkg-config desktop-file-utils xvfb dbus curl patchelf
+      - uses: Swatinem/rust-cache@v2
+      - name: Check apps/linux dependency boundary and packaging tests
+        run: |
+          python3 apps/linux/scripts/check-deps.py
+          python3 -m unittest discover -s apps/linux/scripts -p 'test_*.py' -v
+      - run: cargo fmt -p crosspaste-linux -- --check
+      - run: cargo clippy -p crosspaste-linux --all-targets -- -D warnings
+      - run: cargo test -p crosspaste-linux
+      - name: Smoke-test Linux session probe CLI
+        run: cargo run -p crosspaste-linux -- --probe-session
+      - name: Build and verify portable tarball and Debian package
+        run: |
+          apps/linux/scripts/build.sh debug --tarball --deb
+          apps/linux/scripts/verify-package.sh apps/linux/dist/crosspaste-*-linux-*.tar.gz
+          apps/linux/scripts/verify-package.sh apps/linux/dist/crosspaste_*.deb

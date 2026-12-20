@@ -5,27 +5,27 @@
       <b>Herhangi bir şeyi kopyalayın ve herhangi bir cihaza sorunsuzca yapıştırın</b>
       <br />
       <br />
-      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.md">English</a>
+      <a href="README.md">English</a>
        ·
-      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.zh-CN.md">简体中文</a>
+      <a href="README.zh-CN.md">简体中文</a>
        ·
-      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.zh-Hant.md">繁體中文</a>
+      <a href="README.zh-Hant.md">繁體中文</a>
        ·
-      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.ja.md">日本語</a>
+      <a href="README.ja.md">日本語</a>
        ·
-      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.ko.md">한국어</a>
+      <a href="README.ko.md">한국어</a>
        ·
-      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.de.md">Deutsch</a>
+      <a href="README.de.md">Deutsch</a>
        ·
-      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.es.md">Español</a>
+      <a href="README.es.md">Español</a>
        ·
-      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.fr.md">Français</a>
+      <a href="README.fr.md">Français</a>
        ·
-      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.pt.md">Português</a>
+      <a href="README.pt.md">Português</a>
        ·
       <b>Türkçe</b>
        ·
-      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.fa.md">فارسی</a>
+      <a href="README.fa.md">فارسی</a>
       <br />
       <a href="https://crosspaste.com/en/" target="_blank">Resmi Web Sitesi</a>
        ·
@@ -38,17 +38,15 @@
    </p>
 
    <a href="https://trendshift.io/repositories/15491?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-15491" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/15491" alt="CrossPaste%2Fcrosspaste-desktop | Trendshift" width="250" height="55"/></a>
-   <a href="https://trendshift.io/repositories/15491?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-15491" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/15491/weekly?language=Kotlin" alt="CrossPaste%2Fcrosspaste-desktop | Trendshift" width="250" height="55"/></a>
 
-   [![Main CI Test](https://github.com/CrossPaste/crosspaste-desktop/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CrossPaste/crosspaste-desktop/actions/workflows/ci.yml)
-   [![Build Release](https://github.com/CrossPaste/crosspaste-desktop/actions/workflows/build-release.yml/badge.svg)](https://github.com/CrossPaste/crosspaste-desktop/actions/workflows/build-release.yml)
+   [![CI](https://github.com/CrossPaste/crosspaste-desktop/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CrossPaste/crosspaste-desktop/actions/workflows/ci.yml)
    ![Dependabot](https://img.shields.io/badge/Dependabot-enabled-2cbe4e.svg?logo=dependabot&logoColor=white)
-   [![Compose-Multiplatform](https://img.shields.io/badge/UI-Compose%20Multiplatform-3a7af2?logo=jetpackcompose&logoColor=white)](https://github.com/JetBrains/compose-multiplatform)
-   [![Sqlite](https://img.shields.io/badge/Database-Sqlite-39477F?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
-   ![Kotlin](https://img.shields.io/badge/Lang-Kotlin-0095D5.svg?logo=kotlin&logoColor=white)
+   ![Rust](https://img.shields.io/badge/Core-Rust-dea584.svg?logo=rust&logoColor=white)
+   ![Native UI](https://img.shields.io/badge/UI-SwiftUI%20%7C%20WinUI%203%20%7C%20GTK4-3a7af2)
+   [![SQLite](https://img.shields.io/badge/Database-SQLite-39477F?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
    ![OS](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-2cbe4e)
-   [![Download](https://img.shields.io/badge/Download-v2.3.2-2cbe4e?logo=download&link=https://crosspaste.com/en/download)](https://crosspaste.com/en/download)
-   [![AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-2cbe4e.svg)](https://github.com/CrossPaste/crosspaste-desktop/blob/main/LICENSE)
+   [![Download](https://img.shields.io/badge/Download-CrossPaste-2cbe4e?logo=download&link=https://crosspaste.com/en/download)](https://crosspaste.com/en/download)
+   [![AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-2cbe4e.svg)](LICENSE)
    [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/crosspaste/crosspaste-desktop)
    [![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-2cbe4e)](https://deepwiki.com/CrossPaste/crosspaste-desktop)
 
@@ -58,89 +56,68 @@
 
 ## ✨ Özellikler
 
+- **⚡ Yerel Mimari (v3.0)**: Hızlı başlatma, düşük bellek kullanımı ve mevcut Kotlin 2.x verileri ile eşleştirilmiş cihazlarla %100 uyumluluk için ortak Rust çekirdeği ve yerel macOS (SwiftUI + AppKit), Windows (WinUI 3) ve Linux (GTK4 / Wayland ve X11) arayüzleri.
 - **🔄 Gerçek Zamanlı Paylaşım**: Pano içeriğini cihazlar arasında anında ve sorunsuz bir şekilde paylaşın.
-- **🖥️ Birleşik Çapraz Platform**: Mac, Windows ve Linux üzerinde tutarlı arayüz. Alışkanlıklarınızı değiştirmenize gerek yok.
+- **🖥️ Birleşik Çapraz Platform**: macOS, Windows ve Linux üzerinde tutarlı arayüz. Alışkanlıklarınızı değiştirmenize gerek yok.
 - **📋 Zengin Tür Desteği**: Çeşitli pano türlerini işleyin: Metin, Renk, URL, HTML, RTF, Görsel, Dosya.
-- **🔒 Uçtan Uca Şifreleme**: Veri güvenliğinizi tam olarak korumak için asimetrik şifreleme kullanır.
+- **🔒 Uçtan Uca Şifreleme**: Veri güvenliğinizi tam olarak korumak için asimetrik şifreleme ve PAKE eşleştirme (v3) kullanır.
 - **🌐 Yalnızca LAN Sunucusuz Mimari**: Yerel depolama, sunucusuz mimari. Gizlilik koruması tamamen sizin kontrolünüzde.
-- **🧹 Akıllı Alan Yönetimi**: Otomatik temizleme seçenekleri pano depolamasını manuel çaba gerektirmeden yönetir.
+- **🧹 Akıllı Alan Yönetimi**: Kullanım istatistikleri, otomatik temizleme, güvenli depolama taşıma ve içe/dışa aktarma.
 - **🔍 Yerleşik OCR**: Görsellerden yerel olarak metin çıkarın — ağ çağrısı yok, ekran görüntüleriniz cihazdan asla çıkmaz.
-- **🤖 MCP Sunucusu**: Model Context Protocol aracılığıyla pano geçmişinizi yapay zeka asistanlarına (Claude vb.) açın.
-- **🌍 Chrome Uzantısı**: Yerel pano geçmişinizi doğrudan tarayıcıda yönetin — cihazlar arası senkronizasyon için yerel (native) uygulamaları kullanın.
-- **⌨️ Komut Satırı**: Terminalden ve betiklerden geçmişinizi kopyalayın, yapıştırın ve arayın. [CLI kılavuzuna](doc/en/CLI.md) bakın.
+- **🤖 MCP Sunucusu**: Model Context Protocol (Streamable HTTP ve eski SSE) aracılığıyla pano geçmişinizi yapay zeka asistanlarına (Claude vb.) açın.
+- **🧩 Eklenti Sistemi**: Özel betikler ve işlem eklentileriyle pano sağ tık menüsünü genişletin. [Eklenti kılavuzuna](doc/plugins/README.md) bakın.
+- **⌨️ Komut Satırı**: Terminalden ve betiklerden geçmişinizi kopyalayın, yapıştırın, arayın, canlı izleyin, cihaz eşleştirin ve headless arka plan servisi çalıştırın. [CLI kılavuzuna](doc/en/CLI.md) bakın.
 
 ## 🏗 Geliştirmeye Başlama
+
+Rust `1.89+` gerektirir ([rustup](https://rustup.rs/) önerilir).
 
 1. Depoyu klonlayın
 
    ```bash
    git clone https://github.com/CrossPaste/crosspaste-desktop.git
-   ```
-
-2. Uygulamayı derleyin ve çalıştırın
-
-   ```bash
    cd crosspaste-desktop
-   ./gradlew app:run
    ```
-   
-İlk başlatma [JBR](https://github.com/JetBrains/JetBrainsRuntime) / gradle bağımlılıklarını indirecektir.
 
-Aşağıdaki hatayla karşılaşırsanız:
-```log
-FAILURE: Build failed with an exception.
-
-* What went wrong:
-java.net.SocketException: Connection reset
-> java.net.SocketException: Connection reset
-```
-bu bağımlılıkları indirmek için bir VPN'e ihtiyacınız olabilir.
-
-Gradle için bir vekil sunucu (proxy) yapılandırmak üzere [gradle.properties](./gradle.properties) dosyasına aşağıdaki ayarları ekleyin ve parametreleri kendi vekil sunucu yapılandırmanıza göre düzenleyin:
-```properties
-systemProp.https.proxyHost=localhost
-systemProp.https.proxyPort=8080
-systemProp.https.proxyUser=userid
-systemProp.https.proxyPassword=password
-systemProp.http.nonProxyHosts=*.nonproxyrepos.com|localhost
-```
-
-Ek olarak, CrossPaste hakkında bir dizi teknik [blog yazısı](https://crosspaste.com/en/blog/introduction) yayınlanmaktadır (yaklaşık haftada bir makale). Çapraz platform uygulamalar geliştirmekle ilgileniyorsanız okuyabilirsiniz.
-
-### 🌍 Chrome Uzantısını Derleme
-
-Chrome uzantısı [`web/`](./web) içinde yer alır ve Gradle aracılığıyla derlenir. Node.js (>= 20) gereklidir — `npmInstall` görevi ilk derlemede bağımlılıkları indirecektir.
-
-1. Uzantıyı derleyin
+2. Ortak Rust çekirdeğini ve CLI'yi derleyin, test edin ve kontrol edin
 
    ```bash
-   ./gradlew :web:build
+   cargo build
+   cargo test
+   cargo clippy --all-targets
    ```
 
-   Paketlenmemiş uzantı `web/dist/` dizinine çıkarılır.
+3. Platformunuzun yerel masaüstü arayüzünü (veya headless servisini) derleyip çalıştırın
 
-2. Chrome'a yükleyin
+   - **macOS** (SwiftUI + AppKit): `./apps/macos/scripts/build.sh debug` — [apps/macos/README.md](apps/macos/README.md)
+   - **Windows** (C# + WinUI 3): `pwsh apps/windows/scripts/build.ps1` — [apps/windows/README.md](apps/windows/README.md)
+   - **Linux** (GTK4): `./apps/linux/scripts/build.sh debug` — [apps/linux/README.md](apps/linux/README.md)
+   - **Headless servis ve CLI** (debug derlemeleri izole `.dev-data/` dizinini kullanır):
+     ```bash
+     cargo run -p crosspaste-cli -- --headless
+     cargo run -p crosspaste-cli -- status
+     ```
 
-   - `chrome://extensions/` adresini açın
-   - Sağ üst köşedeki **Geliştirici modu (Developer mode)** seçeneğini etkinleştirin
-   - **Paketlenmemiş öğe yükle (Load unpacked)** seçeneğine tıklayın ve `web/dist/` dizinini seçin
-
-Uzantı, Chrome içinde bağımsız bir yerel pano geçmişi yöneticisi olarak çalışır ve aynı makinede bir CrossPaste masaüstü uygulamasının çalıştığını algıladığında kendi pano izlemesini otomatik olarak duraklatır (cihazlar arası senkronizasyon için yerel uygulamaları kullanın). Uzantı kodu üzerinde yineleme yapmak için hızlı bir Vite geliştirme döngüsü amacıyla `web/` içinde `npm run dev` komutunu çalıştırın, ardından uzantıyı Chrome'da yeniden yükleyin. Uzantı, `./gradlew :core:jsBrowserProductionLibraryDistribution` tarafından üretilen (`:web:build` kapsamında da çalıştırılan) bir Kotlin/JS `core` kütüphanesini içe aktarır — `core/` kaynaklarını her değiştirdiğinizde bu görevi yeniden çalıştırın.
+Mimari ayrıntılar, sürüm yayınlama süreci ve değişiklik günlüğü için [docs/REWRITE.md](docs/REWRITE.md), [docs/release.md](docs/release.md), [docs/LICENSING.md](docs/LICENSING.md) ve [CHANGELOG.md](CHANGELOG.md) belgelerine bakın. Ayrıca teknik [blog yazılarımızı](https://crosspaste.com/en/blog/introduction) da okuyabilirsiniz.
 
 ## 🗺️ Yol Haritası
-CrossPaste sürekli gelişiyor! **v2.2**, doğrudan terminalden geçmişinizi kopyalayıp yapıştırmanızı ve aramanızı sağlayan tam bir komut satırı modu getiriyor. Sırada üzerinde çalıştığımız özellikler:
 
-- [ ] **Eklenti sistemi** — topluluğun CrossPaste'i özel yapıştırma türleri ve entegrasyonlarla genişletmesine olanak tanıyın
+CrossPaste **v3.0**, OCR, MCP sunucusu, CLI ve eklenti sisteminin yanında yerel Rust masaüstü yeniden yazımını sunar. Sırada üzerinde çalıştıklarımız:
 
-Bu, planlarımızın yalnızca küçük bir parçasıdır. Daha fazla ayrıntı ve uzun vadeli planlar hakkında bilgi edinmek ister misiniz? [Tam yol haritamıza](doc/en/Roadmap.md) göz atın.
+- [ ] **Bulut Pano ve tarayıcı uzantısı senkronizasyonu** — ağlar arası şifreli senkronizasyon ve yenilenmiş masaüstü/uzantı iş birliği
+- [ ] **Geçiş sonrası depolama ve yapılandırma iyileştirmeleri** — atomik yapılandırma formatı ve daha geniş web görseli (HEIC/SVG) desteği
+
+Daha fazla ayrıntı için [tam yol haritamıza](doc/en/Roadmap.md) göz atın.
 
 ## 🙋 SSS
+
 Derlenmiş bazı [SSS'ler](doc/en/FQA.md) burada yer almaktadır. Başka sorularınız varsa, bize bildirmek için lütfen bir [sorun (issue)](https://github.com/CrossPaste/crosspaste-desktop/issues/new/choose) oluşturun.
 
 ## 🤝 Projeyi Destekleyin
+
 - **🌟 Bu depoya yıldız verin**: CrossPaste'i desteklemenin en kolay yoludur ve hiçbir maliyeti yoktur.
 - **🪲 Hata bildirin**: Bulduğunuz hataları [sorun takipçisinde](https://github.com/CrossPaste/crosspaste-desktop/issues/new/choose) bildirin.
-- **📖 Çevirin**: CrossPaste'in kendi [dilinize](https://github.com/CrossPaste/crosspaste-desktop/tree/main/app/src/desktopMain/resources/i18n) çevrilmesine ve iyileştirilmesine yardımcı olun.
+- **📖 Çevirin**: CrossPaste'in kendi [dilinize](crates/crosspaste-ui-core/i18n) çevrilmesine ve iyileştirilmesine yardımcı olun ([i18n Stil Kılavuzu](doc/en/I18nStyleGuide.md)).
 - **📝 Katkıda bulunun**: [Kod](doc/en/Contributing.md), sorunlara yorum yapma ve projeye yardımcı olabilecek her türlü katkı memnuniyetle karşılanır.
 - **💖 Sponsor olun**: Devam eden geliştirme ve bakıma yardımcı olmak için [GitHub Sponsors](https://github.com/sponsors/CrossPaste) üzerinden finansal destek sağlayın.
 

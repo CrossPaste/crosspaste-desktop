@@ -1,0 +1,1247 @@
+//! Native Wayland clipboard backend via `ext-data-control-v1` (preferred) or
+//! `zwlr-data-control-unstable-v1` (wlroots / KDE Plasma 6.0–6.2 fallback).
+//!
+//! Pure Rust (`wayland-client` without the C `system` feature), so no `libwayland-client`
+//! development headers are required at build time or runtime.
+
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use tracing::{debug, info, warn};
+use wayland_client::backend::ObjectId;
+use wayland_client::protocol::{wl_registry, wl_seat};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_protocols::ext::data_control::v1::client::{
+    ext_data_control_device_v1::{self, ExtDataControlDeviceV1},
+    ext_data_control_manager_v1::{self, ExtDataControlManagerV1},
+    ext_data_control_offer_v1::{self, ExtDataControlOfferV1},
+    ext_data_control_source_v1::{self, ExtDataControlSourceV1},
+};
+use wayland_protocols_wlr::data_control::v1::client::{
+    zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
+    zwlr_data_control_manager_v1::{self, ZwlrDataControlManagerV1},
+    zwlr_data_control_offer_v1::{self, ZwlrDataControlOfferV1},
+    zwlr_data_control_source_v1::{self, ZwlrDataControlSourceV1},
+};
+
+use crate::pasteboard::{PasteboardChange, PasteboardContents, RemoteSource};
+
+use super::active_app::{ActiveAppResolver, LinuxActiveApp};
+use super::mime::{
+    build_contents_from_reader, build_mime_payloads, is_concealed, is_from_crosspaste,
+    normalize_mime,
+};
+
+const READ_TIMEOUT: Duration = Duration::from_secs(2);
+const SEND_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+const CMD_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CONCURRENT_SENDS: usize = 32;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WaylandSnapshotMeta {
+    pub change_count: i64,
+    pub from_crosspaste: bool,
+    pub concealed: bool,
+    pub mime_types: Vec<String>,
+    pub active_app: Option<LinuxActiveApp>,
+}
+
+type SubscriberEntry = (u64, Arc<dyn Fn() + Send + Sync>);
+
+#[derive(Default)]
+struct SubscriberRegistry {
+    next_id: AtomicU64,
+    callbacks: Mutex<Vec<SubscriberEntry>>,
+}
+
+impl SubscriberRegistry {
+    fn add(&self, callback: Box<dyn Fn() + Send + Sync>) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        self.callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, Arc::from(callback)));
+        id
+    }
+
+    fn remove(&self, id: u64) {
+        self.callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(entry_id, _)| *entry_id != id);
+    }
+
+    fn notify_all(&self) {
+        let listeners: Vec<Arc<dyn Fn() + Send + Sync>> = self
+            .callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(_, cb)| cb.clone())
+            .collect();
+        for cb in listeners {
+            cb();
+        }
+    }
+}
+
+pub(crate) struct WaylandSubscriptionGuard {
+    id: u64,
+    registry: Arc<SubscriberRegistry>,
+}
+
+impl Drop for WaylandSubscriptionGuard {
+    fn drop(&mut self) {
+        self.registry.remove(self.id);
+    }
+}
+
+enum Command {
+    ReadMime {
+        expected_change_count: i64,
+        mime_type: String,
+        reply: mpsc::SyncSender<ReadMimeReply>,
+    },
+    WriteSelection {
+        payloads: Vec<(String, Vec<u8>)>,
+        local_only: bool,
+        reply: mpsc::SyncSender<Option<i64>>,
+    },
+    Shutdown,
+}
+
+enum ReadMimeReply {
+    Inline(Vec<u8>),
+    Pipe(OwnedFd),
+    Unavailable,
+}
+
+/// Active native Wayland clipboard backend running a dedicated event-loop thread.
+pub(crate) struct WaylandBackend {
+    meta: Arc<Mutex<WaylandSnapshotMeta>>,
+    subscribers: Arc<SubscriberRegistry>,
+    alive: Arc<AtomicBool>,
+    cmd_tx: mpsc::Sender<Command>,
+    wake_write_fd: OwnedFd,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl WaylandBackend {
+    /// Connects to the Wayland display and attempts to bind `ext-data-control-v1` (preferred) or
+    /// `zwlr-data-control-v1`. Returns `None` if Wayland or data-control is unavailable (for
+    /// example on X11 or GNOME Mutter), allowing the caller to fall back to X11.
+    pub(crate) fn try_start(active_app_resolver: Arc<ActiveAppResolver>) -> Option<Self> {
+        let conn = match Connection::connect_to_env() {
+            Ok(conn) => conn,
+            Err(e) => {
+                debug!("No Wayland display to connect to: {e}");
+                return None;
+            }
+        };
+
+        let mut event_queue: EventQueue<WaylandState> = conn.new_event_queue();
+        let qh = event_queue.handle();
+
+        let display = conn.display();
+        let _registry = display.get_registry(&qh, ());
+
+        let meta = Arc::new(Mutex::new(WaylandSnapshotMeta::default()));
+        let subscribers = Arc::new(SubscriberRegistry::default());
+
+        let mut state = WaylandState::new(
+            conn.clone(),
+            qh.clone(),
+            meta.clone(),
+            subscribers.clone(),
+            active_app_resolver,
+        );
+
+        if let Err(e) = event_queue.roundtrip(&mut state) {
+            debug!("Wayland initial registry roundtrip failed: {e}");
+            return None;
+        }
+
+        if !state.bind_data_device(&qh) {
+            info!(
+                "Wayland compositor does not advertise data-control protocol; falling back to X11"
+            );
+            return None;
+        }
+
+        // Receive the compositor's initial (pre-launch) clipboard selection synchronously.
+        if let Err(e) = event_queue.roundtrip(&mut state) {
+            warn!("Wayland data-control setup roundtrip failed: {e}");
+            return None;
+        }
+        state.initial_roundtrip_done = true;
+
+        let (wake_read_fd, wake_write_fd) = create_nonblocking_pipe().ok()?;
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_for_thread = alive.clone();
+        let subs_for_exit = subscribers.clone();
+
+        let thread = thread::Builder::new()
+            .name("crosspaste-wayland-clipboard".into())
+            .spawn(move || {
+                run_event_loop(conn, event_queue, state, cmd_rx, wake_read_fd);
+                alive_for_thread.store(false, Ordering::Release);
+                // Wake subscribers so `LinuxPasteboard` can immediately fall back to X11 if the
+                // Wayland data-control device finished or disconnected unexpectedly.
+                subs_for_exit.notify_all();
+            })
+            .ok()?;
+
+        Some(Self {
+            meta,
+            subscribers,
+            alive,
+            cmd_tx,
+            wake_write_fd,
+            thread: Mutex::new(Some(thread)),
+        })
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn change_count(&self) -> i64 {
+        self.meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .change_count
+    }
+
+    pub(crate) fn change(&self, known: i64) -> PasteboardChange {
+        let guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.change_count == known {
+            return PasteboardChange {
+                change_count: guard.change_count,
+                remote: RemoteSource::Local,
+                from_crosspaste: false,
+                concealed: false,
+                types: Vec::new(),
+            };
+        }
+        PasteboardChange {
+            change_count: guard.change_count,
+            remote: RemoteSource::Local,
+            from_crosspaste: guard.from_crosspaste,
+            concealed: guard.concealed,
+            types: guard.mime_types.clone(),
+        }
+    }
+
+    pub(crate) fn cached_active_app(&self) -> Option<(i64, LinuxActiveApp)> {
+        let guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .active_app
+            .clone()
+            .map(|app| (guard.change_count, app))
+    }
+
+    pub(crate) fn read(&self) -> Option<PasteboardContents> {
+        if !self.is_alive() {
+            return None;
+        }
+        let (expected_change_count, mime_types) = {
+            let guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.change_count, guard.mime_types.clone())
+        };
+        if mime_types.is_empty() {
+            return None;
+        }
+
+        let contents = build_contents_from_reader(&mime_types, |mime| {
+            self.read_mime(expected_change_count, mime)
+        })?;
+
+        // Discard if a newer selection replaced this one mid-read.
+        if self.change_count() != expected_change_count {
+            return None;
+        }
+        Some(contents)
+    }
+
+    pub(crate) fn write(&self, contents: &PasteboardContents, local_only: bool) -> Option<i64> {
+        if !self.is_alive() {
+            return None;
+        }
+        let payloads = build_mime_payloads(contents, local_only);
+        if payloads.is_empty() {
+            return None;
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.send_command(Command::WriteSelection {
+            payloads,
+            local_only,
+            reply: reply_tx,
+        })?;
+        reply_rx.recv_timeout(CMD_TIMEOUT).ok().flatten()
+    }
+
+    pub(crate) fn subscribe_changes(
+        &self,
+        on_change: Box<dyn Fn() + Send + Sync>,
+    ) -> WaylandSubscriptionGuard {
+        let id = self.subscribers.add(on_change);
+        WaylandSubscriptionGuard {
+            id,
+            registry: self.subscribers.clone(),
+        }
+    }
+
+    fn read_mime(&self, expected_change_count: i64, mime_type: &str) -> Option<Vec<u8>> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.send_command(Command::ReadMime {
+            expected_change_count,
+            mime_type: mime_type.to_owned(),
+            reply: reply_tx,
+        })?;
+        match reply_rx.recv_timeout(CMD_TIMEOUT).ok()? {
+            ReadMimeReply::Inline(bytes) => Some(bytes),
+            ReadMimeReply::Pipe(fd) => read_fd_with_timeout(fd, READ_TIMEOUT, MAX_READ_BYTES),
+            ReadMimeReply::Unavailable => None,
+        }
+    }
+
+    fn send_command(&self, cmd: Command) -> Option<()> {
+        self.cmd_tx.send(cmd).ok()?;
+        wake_pipe(&self.wake_write_fd);
+        Some(())
+    }
+}
+
+impl Drop for WaylandBackend {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(Command::Shutdown);
+        wake_pipe(&self.wake_write_fd);
+        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+// ---- Wayland Event Loop & Protocol Dispatch ----
+
+enum ActiveManager {
+    Ext(ExtDataControlManagerV1),
+    Wlr(ZwlrDataControlManagerV1),
+}
+
+enum ActiveDevice {
+    Ext(ExtDataControlDeviceV1),
+    Wlr(ZwlrDataControlDeviceV1),
+}
+
+enum ActiveOffer {
+    Ext(ExtDataControlOfferV1),
+    Wlr(ZwlrDataControlOfferV1),
+}
+
+impl ActiveOffer {
+    fn id(&self) -> ObjectId {
+        match self {
+            Self::Ext(o) => o.id(),
+            Self::Wlr(o) => o.id(),
+        }
+    }
+
+    fn receive(&self, mime_type: String, fd: std::os::fd::BorrowedFd<'_>) {
+        match self {
+            Self::Ext(o) => o.receive(mime_type, fd),
+            Self::Wlr(o) => o.receive(mime_type, fd),
+        }
+    }
+
+    fn destroy(&self) {
+        match self {
+            Self::Ext(o) => o.destroy(),
+            Self::Wlr(o) => o.destroy(),
+        }
+    }
+}
+
+struct StoredSource {
+    payloads: HashMap<String, Arc<Vec<u8>>>,
+    mime_set: Vec<String>,
+    local_only: bool,
+}
+
+struct WaylandState {
+    conn: Connection,
+    qh: QueueHandle<Self>,
+    meta: Arc<Mutex<WaylandSnapshotMeta>>,
+    subscribers: Arc<SubscriberRegistry>,
+    active_app_resolver: Arc<ActiveAppResolver>,
+
+    seat_global: Option<(u32, u32)>,
+    ext_manager_global: Option<(u32, u32)>,
+    wlr_manager_global: Option<(u32, u32)>,
+
+    registry: Option<wl_registry::WlRegistry>,
+    seat: Option<wl_seat::WlSeat>,
+    manager: Option<ActiveManager>,
+    device: Option<ActiveDevice>,
+
+    pending_offers: HashMap<ObjectId, Vec<String>>,
+    current_offer: Option<ActiveOffer>,
+    active_sources: HashMap<ObjectId, StoredSource>,
+    current_own_source_id: Option<ObjectId>,
+    awaiting_own_echo: bool,
+    active_send_threads: Arc<AtomicUsize>,
+
+    initial_roundtrip_done: bool,
+    finished: bool,
+}
+
+impl WaylandState {
+    fn new(
+        conn: Connection,
+        qh: QueueHandle<Self>,
+        meta: Arc<Mutex<WaylandSnapshotMeta>>,
+        subscribers: Arc<SubscriberRegistry>,
+        active_app_resolver: Arc<ActiveAppResolver>,
+    ) -> Self {
+        Self {
+            conn,
+            qh,
+            meta,
+            subscribers,
+            active_app_resolver,
+            seat_global: None,
+            ext_manager_global: None,
+            wlr_manager_global: None,
+            registry: None,
+            seat: None,
+            manager: None,
+            device: None,
+            pending_offers: HashMap::new(),
+            current_offer: None,
+            active_sources: HashMap::new(),
+            current_own_source_id: None,
+            awaiting_own_echo: false,
+            active_send_threads: Arc::new(AtomicUsize::new(0)),
+            initial_roundtrip_done: false,
+            finished: false,
+        }
+    }
+
+    fn bind_data_device(&mut self, qh: &QueueHandle<Self>) -> bool {
+        let Some(registry) = self.registry.clone() else {
+            return false;
+        };
+        let Some((seat_name, seat_ver)) = self.seat_global else {
+            return false;
+        };
+
+        if let Some((mgr_name, mgr_ver)) = self.ext_manager_global {
+            let seat: wl_seat::WlSeat = registry.bind(seat_name, seat_ver.min(1), qh, ());
+            let mgr: ExtDataControlManagerV1 = registry.bind(mgr_name, mgr_ver.min(1), qh, ());
+            let device = mgr.get_data_device(&seat, qh, ());
+            info!("Wayland clipboard bound via ext-data-control-v1");
+            self.seat = Some(seat);
+            self.manager = Some(ActiveManager::Ext(mgr));
+            self.device = Some(ActiveDevice::Ext(device));
+            return true;
+        }
+
+        if let Some((mgr_name, mgr_ver)) = self.wlr_manager_global {
+            let seat: wl_seat::WlSeat = registry.bind(seat_name, seat_ver.min(1), qh, ());
+            let mgr: ZwlrDataControlManagerV1 = registry.bind(mgr_name, mgr_ver.min(2), qh, ());
+            let device = mgr.get_data_device(&seat, qh, ());
+            info!("Wayland clipboard bound via zwlr-data-control-v1");
+            self.seat = Some(seat);
+            self.manager = Some(ActiveManager::Wlr(mgr));
+            self.device = Some(ActiveDevice::Wlr(device));
+            return true;
+        }
+
+        false
+    }
+
+    fn on_offer_created(&mut self, id: ObjectId) {
+        self.pending_offers.entry(id).or_default();
+    }
+
+    fn on_offer_mime(&mut self, id: ObjectId, mime_type: String) {
+        self.pending_offers.entry(id).or_default().push(mime_type);
+    }
+
+    fn on_selection(&mut self, new_offer: Option<ActiveOffer>) {
+        if let Some(old) = self.current_offer.take() {
+            old.destroy();
+        }
+
+        let Some(offer) = new_offer else {
+            self.awaiting_own_echo = false;
+            let notify = {
+                let mut guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+                guard.mime_types.clear();
+                guard.from_crosspaste = false;
+                guard.concealed = false;
+                guard.active_app = None;
+                if self.initial_roundtrip_done {
+                    guard.change_count += 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if notify {
+                self.subscribers.notify_all();
+            }
+            return;
+        };
+
+        let mime_types = self.pending_offers.remove(&offer.id()).unwrap_or_default();
+        self.current_offer = Some(offer);
+
+        // Recognize the compositor's asynchronous echo of our own `set_selection`.
+        if self.awaiting_own_echo && self.matches_current_own_source(&mime_types) {
+            self.awaiting_own_echo = false;
+            debug!("Wayland selection echoed our own write; keeping current change_count");
+            return;
+        }
+        self.awaiting_own_echo = false;
+
+        let from_crosspaste = is_from_crosspaste(&mime_types);
+        let concealed = is_concealed(&mime_types);
+        let active_app = if self.initial_roundtrip_done && !from_crosspaste && !concealed {
+            self.active_app_resolver.get_active_app()
+        } else {
+            None
+        };
+
+        let notify = {
+            let mut guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            guard.mime_types = mime_types;
+            guard.from_crosspaste = from_crosspaste;
+            guard.concealed = concealed;
+            guard.active_app = active_app;
+            if self.initial_roundtrip_done {
+                guard.change_count += 1;
+                true
+            } else {
+                if !guard.mime_types.is_empty() {
+                    guard.change_count = 1;
+                }
+                false
+            }
+        };
+
+        if notify {
+            self.subscribers.notify_all();
+        }
+    }
+
+    fn matches_current_own_source(&self, offered: &[String]) -> bool {
+        let Some(source_id) = &self.current_own_source_id else {
+            return false;
+        };
+        let Some(stored) = self.active_sources.get(source_id) else {
+            return false;
+        };
+        if stored.local_only {
+            return is_from_crosspaste(offered);
+        }
+        if stored.mime_set.is_empty() {
+            return false;
+        }
+        let offered_normalized: Vec<String> = offered.iter().map(|o| normalize_mime(o)).collect();
+        stored
+            .mime_set
+            .iter()
+            .all(|m| offered_normalized.contains(&normalize_mime(m)))
+    }
+
+    fn on_source_send(&self, source_id: ObjectId, mime_type: &str, fd: OwnedFd) {
+        let Some(data) = self
+            .active_sources
+            .get(&source_id)
+            .and_then(|src| src.payloads.get(mime_type))
+            .cloned()
+        else {
+            return;
+        };
+        // Bound concurrent send workers so stalled peers cannot spawn unbounded threads.
+        let prev = self.active_send_threads.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_SENDS {
+            self.active_send_threads.fetch_sub(1, Ordering::AcqRel);
+            warn!(
+                active = prev,
+                "Dropping Wayland selection send: too many concurrent transfers"
+            );
+            return;
+        }
+        let active_sends = self.active_send_threads.clone();
+        // Write on a short-lived worker thread so a slow consumer never stalls the Wayland loop.
+        let spawn_result = thread::Builder::new()
+            .name("crosspaste-wl-send".into())
+            .spawn(move || {
+                struct SendCountGuard(Arc<AtomicUsize>);
+                impl Drop for SendCountGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _guard = SendCountGuard(active_sends);
+                if !write_fd_with_timeout(fd, &data, SEND_STALL_TIMEOUT) {
+                    debug!("Wayland selection send did not complete (peer closed or stalled)");
+                }
+            });
+        if spawn_result.is_err() {
+            self.active_send_threads.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn on_source_cancelled(&mut self, source_id: ObjectId) {
+        self.active_sources.remove(&source_id);
+        if self.current_own_source_id.as_ref() == Some(&source_id) {
+            self.current_own_source_id = None;
+            self.awaiting_own_echo = false;
+        }
+    }
+
+    fn handle_read_mime(&self, expected_change_count: i64, mime_type: &str) -> ReadMimeReply {
+        let current_count = self
+            .meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .change_count;
+        if current_count != expected_change_count {
+            return ReadMimeReply::Unavailable;
+        }
+
+        // Serve directly from memory if we are currently the selection owner.
+        if let Some(source_id) = &self.current_own_source_id
+            && let Some(data) = self
+                .active_sources
+                .get(source_id)
+                .and_then(|src| src.payloads.get(mime_type))
+        {
+            return ReadMimeReply::Inline(data.as_ref().clone());
+        }
+
+        let Some(offer) = &self.current_offer else {
+            return ReadMimeReply::Unavailable;
+        };
+
+        let Ok((read_fd, write_fd)) = create_nonblocking_pipe() else {
+            return ReadMimeReply::Unavailable;
+        };
+        offer.receive(mime_type.to_owned(), write_fd.as_fd());
+        let _ = self.conn.flush();
+        // Close our write end immediately so the reader receives EOF once the source finishes.
+        drop(write_fd);
+        ReadMimeReply::Pipe(read_fd)
+    }
+
+    fn handle_write_selection(
+        &mut self,
+        payloads: Vec<(String, Vec<u8>)>,
+        local_only: bool,
+    ) -> Option<i64> {
+        let mut map = HashMap::with_capacity(payloads.len());
+        let mut mime_set = Vec::with_capacity(payloads.len());
+        for (mime, bytes) in payloads {
+            mime_set.push(mime.clone());
+            map.insert(mime, Arc::new(bytes));
+        }
+
+        let source_id = match (&self.manager, &self.device) {
+            (Some(ActiveManager::Ext(mgr)), Some(ActiveDevice::Ext(dev))) => {
+                let source = mgr.create_data_source(&self.qh, ());
+                for mime in &mime_set {
+                    source.offer(mime.clone());
+                }
+                let id = source.id();
+                self.active_sources.insert(
+                    id.clone(),
+                    StoredSource {
+                        payloads: map,
+                        mime_set: mime_set.clone(),
+                        local_only,
+                    },
+                );
+                self.current_own_source_id = Some(id.clone());
+                self.awaiting_own_echo = true;
+                dev.set_selection(Some(&source));
+                id
+            }
+            (Some(ActiveManager::Wlr(mgr)), Some(ActiveDevice::Wlr(dev))) => {
+                let source = mgr.create_data_source(&self.qh, ());
+                for mime in &mime_set {
+                    source.offer(mime.clone());
+                }
+                let id = source.id();
+                self.active_sources.insert(
+                    id.clone(),
+                    StoredSource {
+                        payloads: map,
+                        mime_set: mime_set.clone(),
+                        local_only,
+                    },
+                );
+                self.current_own_source_id = Some(id.clone());
+                self.awaiting_own_echo = true;
+                dev.set_selection(Some(&source));
+                id
+            }
+            _ => return None,
+        };
+
+        if let Err(e) = self.conn.flush() {
+            warn!("Failed to flush Wayland selection write: {e}");
+            self.active_sources.remove(&source_id);
+            self.current_own_source_id = None;
+            self.awaiting_own_echo = false;
+            return None;
+        }
+
+        let new_count = {
+            let mut guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            guard.change_count += 1;
+            guard.mime_types = mime_set;
+            guard.from_crosspaste = local_only;
+            guard.concealed = false;
+            guard.active_app = None;
+            guard.change_count
+        };
+        Some(new_count)
+    }
+
+    fn teardown(&mut self) {
+        if let Some(offer) = self.current_offer.take() {
+            offer.destroy();
+        }
+        if let Some(dev) = self.device.take() {
+            match dev {
+                ActiveDevice::Ext(d) => d.destroy(),
+                ActiveDevice::Wlr(d) => d.destroy(),
+            }
+        }
+        if let Some(mgr) = self.manager.take() {
+            match mgr {
+                ActiveManager::Ext(m) => m.destroy(),
+                ActiveManager::Wlr(m) => m.destroy(),
+            }
+        }
+        let _ = self.conn.flush();
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if state.registry.is_none() {
+            state.registry = Some(registry.clone());
+        }
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_seat" if state.seat_global.is_none() => {
+                    state.seat_global = Some((name, version));
+                }
+                "ext_data_control_manager_v1" if state.ext_manager_global.is_none() => {
+                    state.ext_manager_global = Some((name, version));
+                }
+                "zwlr_data_control_manager_v1" if state.wlr_manager_global.is_none() => {
+                    state.wlr_manager_global = Some((name, version));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for WaylandState {
+    fn event(
+        _: &mut Self,
+        _: &wl_seat::WlSeat,
+        _: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+// ---- ext-data-control-v1 Dispatch ----
+
+impl Dispatch<ExtDataControlManagerV1, ()> for WaylandState {
+    fn event(
+        _: &mut Self,
+        _: &ExtDataControlManagerV1,
+        _: ext_data_control_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &ExtDataControlDeviceV1,
+        event: ext_data_control_device_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_data_control_device_v1::Event::DataOffer { id } => {
+                state.on_offer_created(id.id());
+            }
+            ext_data_control_device_v1::Event::Selection { id } => {
+                state.on_selection(id.map(ActiveOffer::Ext));
+            }
+            ext_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
+                state.pending_offers.remove(&offer.id());
+                offer.destroy();
+            }
+            ext_data_control_device_v1::Event::Finished => {
+                state.finished = true;
+            }
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(WaylandState, ExtDataControlDeviceV1, [
+        ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<ExtDataControlOfferV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        proxy: &ExtDataControlOfferV1,
+        event: ext_data_control_offer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let ext_data_control_offer_v1::Event::Offer { mime_type } = event {
+            state.on_offer_mime(proxy.id(), mime_type);
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlSourceV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        proxy: &ExtDataControlSourceV1,
+        event: ext_data_control_source_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_data_control_source_v1::Event::Send { mime_type, fd } => {
+                state.on_source_send(proxy.id(), &mime_type, fd);
+            }
+            ext_data_control_source_v1::Event::Cancelled => {
+                state.on_source_cancelled(proxy.id());
+                proxy.destroy();
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---- zwlr-data-control-v1 Dispatch ----
+
+impl Dispatch<ZwlrDataControlManagerV1, ()> for WaylandState {
+    fn event(
+        _: &mut Self,
+        _: &ZwlrDataControlManagerV1,
+        _: zwlr_data_control_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwlrDataControlDeviceV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrDataControlDeviceV1,
+        event: zwlr_data_control_device_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_data_control_device_v1::Event::DataOffer { id } => {
+                state.on_offer_created(id.id());
+            }
+            zwlr_data_control_device_v1::Event::Selection { id } => {
+                state.on_selection(id.map(ActiveOffer::Wlr));
+            }
+            zwlr_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
+                state.pending_offers.remove(&offer.id());
+                offer.destroy();
+            }
+            zwlr_data_control_device_v1::Event::Finished => {
+                state.finished = true;
+            }
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(WaylandState, ZwlrDataControlDeviceV1, [
+        zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ZwlrDataControlOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrDataControlOfferV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwlrDataControlOfferV1,
+        event: zwlr_data_control_offer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event {
+            state.on_offer_mime(proxy.id(), mime_type);
+        }
+    }
+}
+
+impl Dispatch<ZwlrDataControlSourceV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwlrDataControlSourceV1,
+        event: zwlr_data_control_source_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
+                state.on_source_send(proxy.id(), &mime_type, fd);
+            }
+            zwlr_data_control_source_v1::Event::Cancelled => {
+                state.on_source_cancelled(proxy.id());
+                proxy.destroy();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn run_event_loop(
+    conn: Connection,
+    mut event_queue: EventQueue<WaylandState>,
+    mut state: WaylandState,
+    cmd_rx: mpsc::Receiver<Command>,
+    wake_read_fd: OwnedFd,
+) {
+    'outer: while !state.finished {
+        // 1. Drain commands before sleeping.
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                Command::ReadMime {
+                    expected_change_count,
+                    mime_type,
+                    reply,
+                } => {
+                    let result = state.handle_read_mime(expected_change_count, &mime_type);
+                    let _ = reply.send(result);
+                }
+                Command::WriteSelection {
+                    payloads,
+                    local_only,
+                    reply,
+                } => {
+                    let result = state.handle_write_selection(payloads, local_only);
+                    let _ = reply.send(result);
+                }
+                Command::Shutdown => break 'outer,
+            }
+        }
+
+        // 2. Dispatch already-queued events and flush outgoing requests.
+        if let Err(e) = event_queue.dispatch_pending(&mut state) {
+            warn!("Wayland dispatch_pending failed: {e}");
+            break;
+        }
+        if state.finished {
+            break;
+        }
+        if let Err(e) = conn.flush() {
+            warn!("Wayland flush failed: {e}");
+            break;
+        }
+
+        // 3. Sleep in `poll` until either the Wayland socket or wake pipe becomes readable.
+        if let Some(guard) = event_queue.prepare_read() {
+            let mut pollfds = [
+                libc::pollfd {
+                    fd: guard.connection_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_read_fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: `pollfds` points to 2 valid `pollfd` entries with live file descriptors.
+            let ret = unsafe { libc::poll(pollfds.as_mut_ptr(), 2, -1) };
+            if ret < 0 {
+                let err = io::Error::last_os_error();
+                drop(guard);
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                warn!("Wayland poll failed: {err}");
+                break;
+            }
+            if (pollfds[1].revents & libc::POLLIN) != 0 {
+                drain_pipe(&wake_read_fd);
+            }
+            if (pollfds[0].revents & libc::POLLIN) != 0 {
+                if let Err(e) = guard.read() {
+                    // `WouldBlock` is benign; any protocol/IO error ends the loop.
+                    let is_would_block = matches!(
+                        e,
+                        wayland_client::backend::WaylandError::Io(ref io_err)
+                            if io_err.kind() == io::ErrorKind::WouldBlock
+                    );
+                    if !is_would_block {
+                        warn!("Wayland read failed: {e}");
+                        break;
+                    }
+                }
+            } else {
+                drop(guard);
+                if (pollfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    warn!("Wayland connection closed (revents={})", pollfds[0].revents);
+                    break;
+                }
+            }
+        }
+    }
+
+    state.teardown();
+}
+
+// ---- Unix pipe helpers ----
+
+pub(crate) fn create_nonblocking_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1; 2];
+    // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `pipe2` succeeded and returned two newly opened file descriptors.
+    unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
+}
+
+pub(crate) fn wake_pipe(fd: &OwnedFd) {
+    let byte = [1u8];
+    // SAFETY: `fd` is an open non-blocking pipe write end.
+    let _ = unsafe { libc::write(fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
+}
+
+pub(crate) fn drain_pipe(fd: &OwnedFd) {
+    let mut buf = [0u8; 64];
+    loop {
+        // SAFETY: `fd` is an open non-blocking pipe read end.
+        let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+}
+
+fn read_fd_with_timeout(fd: OwnedFd, timeout: Duration, max_bytes: usize) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    let raw_fd = fd.as_raw_fd();
+    let mut file = std::fs::File::from(fd);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        let timeout_ms = i32::try_from(remaining.as_millis().min(i32::MAX as u128)).unwrap_or(1000);
+        let mut pfd = libc::pollfd {
+            fd: raw_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` references `raw_fd` owned by `file` in this scope.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        if rc == 0 {
+            return None;
+        }
+
+        match file.read(&mut buf) {
+            Ok(0) => return Some(out),
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_bytes {
+                    warn!("Wayland clipboard payload exceeded {max_bytes} bytes; aborting read");
+                    return None;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Sets `O_NONBLOCK` on a file descriptor so writes never block indefinitely in the kernel
+/// when a requesting Wayland client hands over a blocking pipe and stops draining it.
+fn set_fd_nonblocking(raw_fd: RawFd) -> bool {
+    // SAFETY: `raw_fd` is a valid open file descriptor owned by the caller.
+    unsafe {
+        let flags = libc::fcntl(raw_fd, libc::F_GETFL);
+        if flags < 0 {
+            return false;
+        }
+        if (flags & libc::O_NONBLOCK) != 0 {
+            return true;
+        }
+        libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
+    }
+}
+
+/// Writes `data` completely to `fd`, forcing `O_NONBLOCK` on blocking peer pipes and polling
+/// for `POLLOUT` whenever the kernel pipe buffer fills (`WouldBlock`).
+fn write_fd_with_timeout(fd: OwnedFd, data: &[u8], stall_timeout: Duration) -> bool {
+    let raw_fd = fd.as_raw_fd();
+    let _ = set_fd_nonblocking(raw_fd);
+    let mut file = std::fs::File::from(fd);
+    let mut written = 0usize;
+    let mut deadline = Instant::now() + stall_timeout;
+
+    while written < data.len() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        match file.write(&data[written..]) {
+            Ok(0) => return false,
+            Ok(n) => {
+                written += n;
+                deadline = Instant::now() + stall_timeout;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let timeout_ms =
+                    i32::try_from(remaining.as_millis().min(i32::MAX as u128)).unwrap_or(1000);
+                let mut pfd = libc::pollfd {
+                    fd: raw_fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` references `raw_fd` owned by `file` in this scope.
+                let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if rc < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return false;
+                }
+                if rc == 0 {
+                    return false;
+                }
+                if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_fd_with_timeout_transfers_large_payload_over_nonblocking_pipe() {
+        let (read_fd, write_fd) = create_nonblocking_pipe().unwrap();
+        let payload: Vec<u8> = (0..(2 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+
+        let writer = thread::spawn(move || {
+            write_fd_with_timeout(write_fd, &payload, Duration::from_secs(5))
+        });
+
+        let received = read_fd_with_timeout(read_fd, Duration::from_secs(5), 4 * 1024 * 1024)
+            .expect("reader should receive complete payload");
+        assert!(writer.join().unwrap());
+        assert_eq!(received.len(), expected.len());
+        assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn write_fd_with_timeout_stops_promptly_when_reader_closes() {
+        let (read_fd, write_fd) = create_nonblocking_pipe().unwrap();
+        drop(read_fd);
+
+        let payload = vec![0x42u8; 512 * 1024];
+        assert!(!write_fd_with_timeout(
+            write_fd,
+            &payload,
+            Duration::from_secs(2)
+        ));
+    }
+
+    #[test]
+    fn write_fd_with_timeout_aborts_stalled_blocking_pipe_within_timeout() {
+        let mut fds = [-1; 2];
+        // Create a blocking pipe (the default for requesting Wayland clients).
+        // SAFETY: `fds` is a valid 2-element buffer for `pipe`.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: `pipe` succeeded and returned two live fds.
+        let _read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        // Exceed Linux's default 64 KiB pipe buffer while leaving `_read_fd` open and unread.
+        let payload = vec![0x5Au8; 512 * 1024];
+        let started = Instant::now();
+        assert!(!write_fd_with_timeout(
+            write_fd,
+            &payload,
+            Duration::from_millis(150)
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "blocking pipe write stalled past timeout: {:?}",
+            started.elapsed()
+        );
+    }
+}

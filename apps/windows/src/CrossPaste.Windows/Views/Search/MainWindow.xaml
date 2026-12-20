@@ -1,0 +1,461 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="CrossPaste.Windows.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:CrossPaste.Windows"
+    xmlns:icons="using:CrossPaste.Windows.Icons"
+    Title="CrossPaste Search">
+
+    <Grid
+        x:Name="RootGrid"
+        PreviewKeyDown="RootGrid_PreviewKeyDown"
+        KeyDown="RootGrid_KeyDown"
+        PreviewKeyUp="RootGrid_PreviewKeyUp"
+        SizeChanged="RootGrid_SizeChanged">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="64" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Top Bar (64 epx): Left Quick-Paste Target | Center Search Box | Right Tag Bar + Cancel Cut + Settings -->
+        <Grid x:Name="TopBarGrid" Grid.Row="0" Height="64">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="LeftBarColumn" Width="*" />
+                <ColumnDefinition x:Name="CenterSearchColumn" Width="600" />
+                <ColumnDefinition x:Name="RightBarColumn" Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Left Flexible Region: Paste to <App> + QuickPasteView keycaps + right-aligned Tutorial/Update/Sync hints -->
+            <Grid Grid.Column="0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel
+                    x:Name="LeftTargetPanel"
+                    Grid.Column="0"
+                    Orientation="Horizontal"
+                    VerticalAlignment="Center"
+                    Spacing="8"
+                    Padding="32,0,12,0"
+                    Visibility="Collapsed">
+                    <TextBlock
+                        x:Name="PasteToLabel"
+                        VerticalAlignment="Center"
+                        FontSize="14"
+                        FontWeight="Bold"
+                        TextTrimming="CharacterEllipsis"
+                        MaxLines="1" />
+
+                    <Button
+                        x:Name="QuickPasteEnterButton"
+                        Padding="10,5"
+                        MinWidth="0"
+                        MinHeight="0"
+                        CornerRadius="8"
+                        BorderThickness="1"
+                        FontFamily="Consolas, Cascadia Mono, Courier New"
+                        FontSize="13"
+                        FontWeight="Bold"
+                        Content="↵"
+                        IsTabStop="False"
+                        Click="QuickPasteKeycap_Click" />
+
+                    <TextBlock
+                        x:Name="QuickPasteSlashLabel"
+                        Text="/"
+                        VerticalAlignment="Center"
+                        FontSize="14" />
+
+                    <Button
+                        x:Name="QuickPasteDoubleClickButton"
+                        Padding="10,5"
+                        MinWidth="0"
+                        MinHeight="0"
+                        CornerRadius="8"
+                        BorderThickness="1"
+                        FontSize="13"
+                        FontWeight="Bold"
+                        Content="Double Click"
+                        IsTabStop="False"
+                        Click="QuickPasteKeycap_Click" />
+                </StackPanel>
+
+                <StackPanel
+                    Grid.Column="1"
+                    Orientation="Horizontal"
+                    VerticalAlignment="Center"
+                    HorizontalAlignment="Right"
+                    Spacing="10"
+                    Margin="0,0,14,0">
+                    <ContentPresenter
+                        x:Name="TutorialButtonHost"
+                        VerticalAlignment="Center" />
+
+                    <!-- Windows portable-zip only: Kotlin SideSearchInputView.kt update_now affordance -->
+                    <Button
+                        x:Name="PortableUpdateButton"
+                        Padding="8,4"
+                        MinWidth="0"
+                        MinHeight="28"
+                        CornerRadius="6"
+                        BorderThickness="0"
+                        Background="Transparent"
+                        Visibility="Collapsed"
+                        IsTabStop="False"
+                        VerticalAlignment="Center"
+                        Click="PortableUpdateButton_Click">
+                        <Button.Resources>
+                            <SolidColorBrush x:Key="ButtonBackground" Color="Transparent" />
+                            <SolidColorBrush x:Key="ButtonBorderBrush" Color="Transparent" />
+                            <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="Transparent" />
+                            <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="Transparent" />
+                        </Button.Resources>
+                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                            <icons:CrossPasteIconView
+                                x:Name="PortableUpdateIcon"
+                                Icon="SystemUpdate"
+                                IconSize="14"
+                                VerticalAlignment="Center" />
+                            <TextBlock
+                                x:Name="PortableUpdateLabel"
+                                Text="Update now"
+                                FontSize="12"
+                                FontWeight="Medium"
+                                VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
+                    <!-- Compact sync-unavailable pill in top bar (1:1 with macOS syncUnavailableIndicator) -->
+                    <Border
+                        x:Name="SyncUnavailableBadge"
+                        CornerRadius="12"
+                        Padding="8,4"
+                        VerticalAlignment="Center"
+                        Visibility="Collapsed">
+                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                            <icons:CrossPasteIconView
+                                x:Name="SyncUnavailableIcon"
+                                Icon="Warning"
+                                IconSize="14"
+                                VerticalAlignment="Center" />
+                            <TextBlock
+                                x:Name="SyncUnavailableLabel"
+                                Text="Offline"
+                                FontSize="11"
+                                FontWeight="Medium"
+                                MaxLines="1"
+                                VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </Grid>
+
+            <!-- Center Search Field (600..800 epx, vertical padding 12, radius 8) -->
+            <Border
+                x:Name="SearchBoxContainer"
+                Grid.Column="1"
+                Margin="0,12,0,12"
+                CornerRadius="8"
+                BorderThickness="0"
+                PointerPressed="SearchBoxContainer_PointerPressed">
+                <Grid VerticalAlignment="Stretch">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <icons:CrossPasteIconView
+                        x:Name="SearchLeadingIcon"
+                        Grid.Column="0"
+                        Icon="Search"
+                        IconSize="20"
+                        Margin="12,0,6,0"
+                        VerticalAlignment="Center" />
+
+                    <TextBox
+                        x:Name="SearchBox"
+                        Grid.Column="1"
+                        BorderThickness="0"
+                        Background="Transparent"
+                        MinHeight="0"
+                        Padding="4,6,4,6"
+                        FontSize="14"
+                        VerticalAlignment="Center"
+                        VerticalContentAlignment="Center"
+                        PlaceholderText="Search clipboard..."
+                        TextChanged="SearchBox_TextChanged"
+                        TextCompositionStarted="SearchBox_TextCompositionStarted"
+                        TextCompositionEnded="SearchBox_TextCompositionEnded"
+                        SelectionChanged="SearchBox_SelectionChanged"
+                        GotFocus="SearchBox_GotFocus"
+                        LostFocus="SearchBox_LostFocus">
+                        <TextBox.Resources>
+                            <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlBackgroundDisabled" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlBorderBrush" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlBorderBrushDisabled" Color="Transparent" />
+                            <Thickness x:Key="TextControlBorderThemeThicknessFocused">0</Thickness>
+                        </TextBox.Resources>
+                    </TextBox>
+
+                    <Border
+                        x:Name="TypeFilterRingBorder"
+                        Grid.Column="2"
+                        CornerRadius="6"
+                        BorderThickness="1.5"
+                        BorderBrush="Transparent"
+                        Margin="2,2,4,2"
+                        VerticalAlignment="Center">
+                        <Button
+                            x:Name="TypeFilterButton"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            Padding="6,4"
+                            MinWidth="32"
+                            MinHeight="30"
+                            CornerRadius="6"
+                            IsTabStop="False"
+                            Click="TypeFilterButton_Click">
+                            <Button.Resources>
+                                <SolidColorBrush x:Key="ButtonBackground" Color="Transparent" />
+                                <SolidColorBrush x:Key="ButtonBorderBrush" Color="Transparent" />
+                                <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="Transparent" />
+                                <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="Transparent" />
+                            </Button.Resources>
+                            <icons:CrossPasteIconView
+                                x:Name="TypeFilterIcon"
+                                Icon="Category"
+                                IconSize="20" />
+                        </Button>
+                    </Border>
+
+                    <!-- Bottom focus indicator spanning the entire search field (matches Kotlin CustomTextField) -->
+                    <Rectangle
+                        x:Name="SearchBoxIndicator"
+                        Grid.ColumnSpan="3"
+                        Height="2"
+                        HorizontalAlignment="Stretch"
+                        VerticalAlignment="Bottom"
+                        IsHitTestVisible="False" />
+                </Grid>
+            </Border>
+
+            <!-- Right Flexible Region: Tag Bar + Cancel Cut Pill + Settings Button -->
+            <Grid
+                Grid.Column="2"
+                Padding="14,0,32,0"
+                ColumnSpacing="10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <ScrollViewer
+                    x:Name="TagBarScrollViewer"
+                    Grid.Column="0"
+                    HorizontalScrollMode="Auto"
+                    HorizontalScrollBarVisibility="Hidden"
+                    VerticalScrollMode="Disabled"
+                    VerticalScrollBarVisibility="Disabled"
+                    VerticalAlignment="Center">
+                    <StackPanel
+                        x:Name="TagBarPanel"
+                        Orientation="Horizontal"
+                        Spacing="8"
+                        Padding="4,4,4,4"
+                        VerticalAlignment="Center" />
+                </ScrollViewer>
+
+                <Button
+                    x:Name="CancelCutButton"
+                    Grid.Column="1"
+                    Height="20"
+                    MinHeight="20"
+                    MinWidth="0"
+                    Padding="8,0,8,0"
+                    CornerRadius="4"
+                    BorderThickness="0"
+                    Visibility="Collapsed"
+                    IsTabStop="False"
+                    VerticalAlignment="Center"
+                    Click="CancelCutButton_Click">
+                    <Button.Resources>
+                        <SolidColorBrush x:Key="ButtonBorderBrush" Color="Transparent" />
+                        <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="Transparent" />
+                        <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="Transparent" />
+                    </Button.Resources>
+                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <icons:CrossPasteIconView x:Name="CancelCutIcon" Icon="Undo" IconSize="14" />
+                        <TextBlock x:Name="CancelCutLabel" Text="Cancel Cut" FontSize="11" FontWeight="Medium" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+
+                <Border
+                    x:Name="SettingsRingBorder"
+                    Grid.Column="2"
+                    CornerRadius="6"
+                    BorderThickness="1.5"
+                    BorderBrush="Transparent"
+                    VerticalAlignment="Center">
+                    <Button
+                        x:Name="SettingsButton"
+                        Background="Transparent"
+                        BorderThickness="0"
+                        Padding="6"
+                        MinWidth="32"
+                        MinHeight="32"
+                        CornerRadius="6"
+                        IsTabStop="False"
+                        Click="SettingsButton_Click">
+                        <Button.Resources>
+                            <SolidColorBrush x:Key="ButtonBackground" Color="Transparent" />
+                            <SolidColorBrush x:Key="ButtonBorderBrush" Color="Transparent" />
+                            <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="Transparent" />
+                            <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="Transparent" />
+                        </Button.Resources>
+                        <icons:CrossPasteIconView
+                            x:Name="SettingsIcon"
+                            Icon="Settings"
+                            IconSize="20" />
+                    </Button>
+                </Border>
+            </Grid>
+        </Grid>
+
+        <!-- Horizontal Card Strip (bottom 16 epx padding inside strip so custom scrollbar docks at window bottom) -->
+        <Grid x:Name="CardStripContainerGrid" Grid.Row="1">
+            <!-- Shadow receiver plane for card ThemeShadow elevation -->
+            <Border
+                x:Name="CardStripShadowReceiver"
+                Background="Transparent"
+                IsHitTestVisible="False" />
+
+            <ScrollViewer
+                x:Name="CardStripScrollViewer"
+                IsTabStop="True"
+                HorizontalScrollMode="Enabled"
+                HorizontalScrollBarVisibility="Hidden"
+                VerticalScrollMode="Disabled"
+                VerticalScrollBarVisibility="Disabled"
+                ViewChanged="CardStripScrollViewer_ViewChanged">
+                <Canvas
+                    x:Name="CardStripPanel"
+                    Width="0"
+                    Height="0"
+                    HorizontalAlignment="Left"
+                    VerticalAlignment="Top" />
+            </ScrollViewer>
+
+            <!-- Bottom-docked auto-hiding overlay horizontal scrollbar (1:1 with macOS HorizontalStripScrollbar) -->
+            <local:HorizontalStripScrollbar
+                x:Name="CardStripScrollbar"
+                HorizontalAlignment="Stretch"
+                VerticalAlignment="Bottom" />
+
+            <!-- Empty / Startup State (1:1 with Kotlin PasteEmptyScreenView.kt + macOS clear-filters action) -->
+            <StackPanel
+                x:Name="EmptyStatePanel"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                MaxWidth="640"
+                Margin="24,0,24,16"
+                Spacing="10"
+                Visibility="Visible">
+                <icons:CrossPasteIconView
+                    x:Name="EmptyStateIcon"
+                    Icon="ContentPaste"
+                    IconSize="28"
+                    Opacity="0.5"
+                    Visibility="Collapsed"
+                    HorizontalAlignment="Center" />
+                <TextBlock
+                    x:Name="EmptyStateText"
+                    Text="Starting CrossPaste..."
+                    FontSize="22"
+                    TextWrapping="Wrap"
+                    MaxLines="3"
+                    TextAlignment="Center"
+                    HorizontalAlignment="Center" />
+                <HyperlinkButton
+                    x:Name="ClearFiltersButton"
+                    Content="Clear filters"
+                    FontSize="12"
+                    Padding="8,4"
+                    HorizontalAlignment="Center"
+                    Visibility="Collapsed"
+                    IsTabStop="False"
+                    Click="ClearFiltersButton_Click" />
+            </StackPanel>
+
+            <!-- Floating ToStart Button (1:1 with Kotlin ToStartView.kt: 36x36 circle, 0.5 idle -> 1.0 hover, 32 end & 32+16 bottom) -->
+            <Button
+                x:Name="ToStartButton"
+                Style="{StaticResource CrossPastePlainButtonStyle}"
+                Width="36"
+                Height="36"
+                Padding="0"
+                CornerRadius="18"
+                HorizontalAlignment="Right"
+                VerticalAlignment="Bottom"
+                Margin="0,0,32,48"
+                Visibility="Collapsed"
+                IsTabStop="False"
+                PointerEntered="ToStartButton_PointerEntered"
+                PointerExited="ToStartButton_PointerExited"
+                Click="ToStartButton_Click">
+                <icons:CrossPasteIconView x:Name="ToStartIcon" Icon="ArrowLeftAlt" IconSize="20" />
+            </Button>
+
+            <!-- Transient Error Notice overlay inside Search Window -->
+            <StackPanel
+                HorizontalAlignment="Right"
+                VerticalAlignment="Top"
+                Margin="0,4,16,0"
+                Spacing="6"
+                MaxWidth="400">
+                <InfoBar
+                    x:Name="NoticeBanner"
+                    IsOpen="False"
+                    IsClosable="True"
+                    Severity="Informational" />
+            </StackPanel>
+        </Grid>
+
+        <!-- Transparent click-away barrier while Type Filter menu popup is open -->
+        <Grid
+            x:Name="TypeFilterDismissBarrier"
+            Grid.RowSpan="2"
+            Background="Transparent"
+            Visibility="Collapsed"
+            PointerPressed="TypeFilterDismissBarrier_PointerPressed" />
+
+        <!-- Non-activating Type Filter dropdown popup (1:1 with Kotlin SearchTrailingIcon) -->
+        <Popup
+            x:Name="TypeFilterPopup"
+            Grid.RowSpan="2"
+            HorizontalAlignment="Left"
+            VerticalAlignment="Top"
+            ShouldConstrainToRootBounds="False"
+            IsLightDismissEnabled="False" />
+
+        <!-- Modal click barrier while Bubble Editor is open over the Search Window -->
+        <Grid
+            x:Name="BubbleModalBarrier"
+            Grid.RowSpan="2"
+            Background="Transparent"
+            Visibility="Collapsed"
+            PointerPressed="BubbleModalBarrier_PointerPressed" />
+
+        <!-- Notification Toasts Overlay (mirrors Kotlin NotificationHost inside Search Window) -->
+        <Grid x:Name="SearchNotificationOverlayHost" Grid.RowSpan="2" />
+    </Grid>
+</Window>

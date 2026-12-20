@@ -1,0 +1,42 @@
+name: Windows Prototype
+
+on:
+  # GitHub Windows runners are expensive; verify Windows builds on the local LAN Windows machine
+  # and trigger this workflow manually only when needed.
+  workflow_dispatch:
+
+jobs:
+  windows-prototype:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Cache uniffi-bindgen-cs
+        id: cache-bindgen
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/uniffi-bindgen-cs.exe
+          key: uniffi-bindgen-cs-v0.12.0+v0.32.0-${{ runner.os }}
+
+      - name: Build crosspaste-ffi (release) and generate C# bindings
+        run: .\apps\windows\scripts\gen-bindings.ps1 -Profile release -InstallBindgen
+
+      - name: Run CrossPaste.Core unit tests and live FFI smoke test
+        run: dotnet test .\apps\windows\tests\CrossPaste.Core.Tests\CrossPaste.Core.Tests.csproj -c Release --logger "console;verbosity=normal"
+
+      - name: Publish WinUI 3 Release (SelfContained)
+        run: .\apps\windows\scripts\build.ps1 -Configuration Release -Platform x64 -PublishMode SelfContained -SkipTests
+
+      - name: Publish WinUI 3 Release (NativeAOT)
+        run: .\apps\windows\scripts\build.ps1 -Configuration Release -Platform x64 -PublishMode NativeAot -SkipTests

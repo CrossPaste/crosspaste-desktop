@@ -1,0 +1,880 @@
+# Shared CrossPaste Icon Manifest (Single Source of Truth)
+#
+# Material Symbols Rounded & RoundedFilled correspond to
+# com.composables:icons-material-symbols-rounded(-filled)-cmp from Kotlin desktop.
+#
+# After editing this file:
+#   python3 tools/icon-gen/sync_material.py
+#   python3 tools/icon-gen/generate.py
+
+[meta]
+material_symbols_ref = "master"
+default_style = "rounded"
+
+# --- Material Symbols Rounded (Outlined) ---
+[icons.add]
+source = "material"
+name = "add"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.animation]
+source = "material"
+name = "animation"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.approval]
+source = "material"
+name = "approval"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.archive]
+source = "material"
+name = "archive"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.arrow_back]
+source = "material"
+name = "arrow_back"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.arrow_forward]
+source = "material"
+name = "arrow_forward"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.arrow_left_alt]
+source = "material"
+name = "arrow_left_alt"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.arrow_upward_alt]
+source = "material"
+name = "arrow_upward_alt"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.article]
+source = "material"
+name = "article"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.auto_awesome]
+source = "material"
+name = "auto_awesome"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.auto_delete]
+source = "material"
+name = "auto_delete"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.autorenew]
+source = "material"
+name = "autorenew"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.backspace]
+source = "material"
+name = "backspace"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.block]
+source = "material"
+name = "block"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.broken_image]
+source = "material"
+name = "broken_image"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.category]
+source = "material"
+name = "category"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.check]
+source = "material"
+name = "check"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.chevron_left]
+source = "material"
+name = "chevron_left"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.chevron_right]
+source = "material"
+name = "chevron_right"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.close]
+source = "material"
+name = "close"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.code]
+source = "material"
+name = "code"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.content_paste]
+source = "material"
+name = "content_paste"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.dark_mode]
+source = "material"
+name = "dark_mode"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.delete]
+source = "material"
+name = "delete"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.desktop_windows]
+source = "material"
+name = "desktop_windows"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.device_hub]
+source = "material"
+name = "device_hub"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.devices]
+source = "material"
+name = "devices"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.dock]
+source = "material"
+name = "dock"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.docs]
+source = "material"
+name = "docs"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.document_scanner]
+source = "material"
+name = "document_scanner"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.download]
+source = "material"
+name = "download"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.drag_indicator]
+source = "material"
+name = "drag_indicator"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.edit]
+source = "material"
+name = "edit"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.exit_to_app]
+source = "material"
+name = "exit_to_app"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.expand_more]
+source = "material"
+name = "expand_more"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.extension]
+source = "material"
+name = "extension"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.favorite]
+source = "material"
+name = "favorite"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.feedback]
+source = "material"
+name = "feedback"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.folder]
+source = "material"
+name = "folder"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.folder_zip]
+source = "material"
+name = "folder_zip"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.font_download]
+source = "material"
+name = "font_download"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.format_bold]
+source = "material"
+name = "format_bold"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.format_italic]
+source = "material"
+name = "format_italic"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.format_strikethrough]
+source = "material"
+name = "format_strikethrough"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.format_underlined]
+source = "material"
+name = "format_underlined"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.height]
+source = "material"
+name = "height"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.hourglass_empty]
+source = "material"
+name = "hourglass_empty"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.image]
+source = "material"
+name = "image"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.info]
+source = "material"
+name = "info"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.key]
+source = "material"
+name = "key"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.keyboard]
+source = "material"
+name = "keyboard"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.keyboard_arrow_down]
+source = "material"
+name = "keyboard_arrow_down"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.keyboard_arrow_up]
+source = "material"
+name = "keyboard_arrow_up"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.language]
+source = "material"
+name = "language"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.light_mode]
+source = "material"
+name = "light_mode"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.link]
+source = "material"
+name = "link"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.link_off]
+source = "material"
+name = "link_off"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.mail]
+source = "material"
+name = "mail"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.more_vert]
+source = "material"
+name = "more_vert"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.music_note]
+source = "material"
+name = "music_note"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.notifications]
+source = "material"
+name = "notifications"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.palette]
+source = "material"
+name = "palette"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.pause]
+source = "material"
+name = "pause"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.percent]
+source = "material"
+name = "percent"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.photo_size_select_small]
+source = "material"
+name = "photo_size_select_small"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.play_arrow]
+source = "material"
+name = "play_arrow"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.power]
+source = "material"
+name = "power"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.push_pin]
+source = "material"
+name = "push_pin"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.qr_code_scanner]
+source = "material"
+name = "qr_code_scanner"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.redo]
+source = "material"
+name = "redo"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.refresh]
+source = "material"
+name = "refresh"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.remove]
+source = "material"
+name = "remove"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.rocket_launch]
+source = "material"
+name = "rocket_launch"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.routine]
+source = "material"
+name = "routine"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.save]
+source = "material"
+name = "save"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.school]
+source = "material"
+name = "school"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.search]
+source = "material"
+name = "search"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.sell]
+source = "material"
+name = "sell"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.settings]
+source = "material"
+name = "settings"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.share]
+source = "material"
+name = "share"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.shield]
+source = "material"
+name = "shield"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.skip_next]
+source = "material"
+name = "skip_next"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.smart_button]
+source = "material"
+name = "smart_button"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.stacks]
+source = "material"
+name = "stacks"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.storage]
+source = "material"
+name = "storage"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.sync]
+source = "material"
+name = "sync"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.sync_alt]
+source = "material"
+name = "sync_alt"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.system_update]
+source = "material"
+name = "system_update"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.tag]
+source = "material"
+name = "tag"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.terminal]
+source = "material"
+name = "terminal"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.title]
+source = "material"
+name = "title"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.undo]
+source = "material"
+name = "undo"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.upgrade]
+source = "material"
+name = "upgrade"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.upload]
+source = "material"
+name = "upload"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.upload_file]
+source = "material"
+name = "upload_file"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.verified_user]
+source = "material"
+name = "verified_user"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.visibility]
+source = "material"
+name = "visibility"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.vpn_key]
+source = "material"
+name = "vpn_key"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.warning]
+source = "material"
+name = "warning"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.wifi_find]
+source = "material"
+name = "wifi_find"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+# --- Material Symbols Rounded (Filled) ---
+[icons.check_circle_filled]
+source = "material"
+name = "check_circle"
+style = "rounded"
+fill = true
+mode = "monochrome"
+
+[icons.error_filled]
+source = "material"
+name = "error"
+style = "rounded"
+fill = true
+mode = "monochrome"
+
+[icons.info_filled]
+source = "material"
+name = "info"
+style = "rounded"
+fill = true
+mode = "monochrome"
+
+[icons.push_pin_filled]
+source = "material"
+name = "push_pin"
+style = "rounded"
+fill = true
+mode = "monochrome"
+
+[icons.warning_filled]
+source = "material"
+name = "warning"
+style = "rounded"
+fill = true
+mode = "monochrome"
+
+# --- Custom CrossPaste SVGs ---
+[icons.accessibility]
+source = "custom"
+file = "custom/accessibility.svg"
+mode = "monochrome"
+
+[icons.app_logo]
+source = "custom"
+file = "custom/crosspaste_svg.svg"
+mode = "multicolor"
+
+[icons.brand_facebook]
+source = "custom"
+file = "custom/facebook.svg"
+mode = "multicolor"
+
+[icons.brand_github]
+source = "custom"
+file = "custom/github.svg"
+mode = "monochrome"
+
+[icons.brand_linkedin]
+source = "custom"
+file = "custom/linkedin.svg"
+mode = "multicolor"
+
+[icons.brand_reddit]
+source = "custom"
+file = "custom/reddit.svg"
+mode = "multicolor"
+
+[icons.brand_telegram]
+source = "custom"
+file = "custom/telegram.svg"
+mode = "multicolor"
+
+[icons.brand_weibo]
+source = "custom"
+file = "custom/weibo.svg"
+mode = "multicolor"
+
+[icons.brand_x]
+source = "custom"
+file = "custom/x.svg"
+mode = "monochrome"
+
+[icons.chrome_extension]
+source = "custom"
+file = "custom/chrome_extension.svg"
+mode = "monochrome"
+
+[icons.custom_mail]
+source = "custom"
+file = "custom/mail.svg"
+mode = "monochrome"
+
+[icons.custom_refresh]
+source = "custom"
+file = "custom/refresh.svg"
+mode = "monochrome"
+
+[icons.custom_save]
+source = "custom"
+file = "custom/save.svg"
+mode = "monochrome"
+
+[icons.device_android]
+source = "custom"
+file = "custom/android.svg"
+mode = "monochrome"
+
+[icons.device_harmony]
+source = "custom"
+file = "custom/harmony.svg"
+mode = "monochrome"
+
+[icons.device_ipad]
+source = "custom"
+file = "custom/ipad.svg"
+mode = "monochrome"
+
+[icons.device_iphone]
+source = "custom"
+file = "custom/iphone.svg"
+mode = "monochrome"
+
+[icons.device_iphone_duo]
+source = "custom"
+file = "custom/iphone-duo.svg"
+mode = "monochrome"
+
+[icons.device_linux]
+source = "custom"
+file = "custom/linux.svg"
+mode = "monochrome"
+
+[icons.device_macos]
+source = "custom"
+file = "custom/macos.svg"
+mode = "monochrome"
+
+[icons.device_windows]
+source = "custom"
+file = "custom/windows.svg"
+mode = "monochrome"
+
+[icons.layout]
+source = "custom"
+file = "custom/layout.svg"
+mode = "monochrome"
+
+[icons.pushpin_active]
+source = "custom"
+file = "custom/pushpin-active.svg"
+mode = "monochrome"
+
+[icons.pushpin_inactive]
+source = "custom"
+file = "custom/pushpin-inactive.svg"
+mode = "monochrome"
+
+[icons.question]
+source = "custom"
+file = "custom/question.svg"
+mode = "monochrome"
+
+[icons.restart]
+source = "custom"
+file = "custom/restart.svg"
+mode = "monochrome"

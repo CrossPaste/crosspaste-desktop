@@ -1,0 +1,5 @@
+Types: deb
+URIs: https://oss.crosspaste.com/site/debian
+Suites: stable
+Components: main
+Signed-By: /usr/share/keyrings/crosspaste-archive-keyring.gpg

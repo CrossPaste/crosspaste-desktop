@@ -1,0 +1,25 @@
+[package]
+name = "crosspaste-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Identity key pairs, message encryption and peer authentication for CrossPaste Native Desktop"
+
+[dependencies]
+aes = "0.9"
+base64.workspace = true
+cbc = { version = "0.2", features = ["alloc"] }
+crosspaste-core = { path = "../crosspaste-core" }
+getrandom = "0.4"
+hmac = "0.13"
+p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }
+sha2 = "0.11"
+subtle = "2"
+zeroize = "1"
+
+[dev-dependencies]
+rustls-pki-types = "1"
+rustls-webpki = { version = "0.103", default-features = false, features = ["alloc", "ring"] }
+serde_json.workspace = true

@@ -1,15 +1,26 @@
 # To get started with Dependabot version updates, you'll need to specify which
 # package ecosystems to update and where the package manifests are located.
 # Please see the documentation for all configuration options:
-# https://docs.github.com/github/administering-a-repository/configuration-options-for-dependency-updates
+# https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
 
 version: 2
 updates:
-  - package-ecosystem: "gradle" # See documentation for possible values
-    directory: "/" # Location of package manifests
+  - package-ecosystem: "cargo"
+    directory: "/"
     schedule:
       interval: "weekly"
-  # NOTE: npm ecosystem for /web is intentionally NOT configured. The web project
-  # depends on a build artifact via `file:../core/build/dist/js/productionLibrary`,
-  # which Dependabot cannot resolve, so it fails every run. Web npm dependencies
-  # (including security patches) are bumped manually instead.
+    ignore:
+      # `uniffi` minor bumps change FFI metadata/module conventions and must move
+      # in lockstep with `NordSecurity/uniffi-bindgen-cs` (pinned to 0.32.x in
+      # apps/windows/scripts/gen-bindings.ps1) plus local macOS/Windows validation.
+      - dependency-name: "uniffi"
+        versions: [">= 0.33.0"]
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  # NOTE: `nuget` (apps/windows) and `swift` (apps/macos) are intentionally not
+  # configured here. The Windows WinUI 3 / CsWinRT / Windows App SDK packages and
+  # macOS Sparkle versions are pinned against our FFI binding toolchain and verified
+  # locally on real hardware rather than automatic CI runners, so they are bumped
+  # manually together with local validation.

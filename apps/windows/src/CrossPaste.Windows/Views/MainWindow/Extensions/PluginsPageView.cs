@@ -1,0 +1,350 @@
+using CrossPaste.Core;
+using CrossPaste.FFI;
+using CrossPaste.Windows.Icons;
+using Microsoft.UI;
+using Microsoft.UI.Text;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.System;
+
+namespace CrossPaste.Windows;
+
+// =============================================================================
+// Plugins Sub-Page (`PluginsContentView.kt` / macOS `PluginsExtensionView`)
+// =============================================================================
+
+internal sealed partial class PluginsPageView : Grid
+{
+    private const double DisabledContentAlpha = 0.38;
+
+    private readonly LocaleStore _localeStore;
+    private readonly SettingsStore _settingsStore;
+    private readonly PluginsStore _pluginsStore;
+    private readonly Action<PluginItemViewModel> _onRequestEnablePlugin;
+    private readonly ScrollViewer _scrollViewer;
+
+    private ThemePalette _palette;
+    private bool _detached;
+
+    public PluginsPageView(
+        LocaleStore localeStore,
+        SettingsStore settingsStore,
+        PluginsStore pluginsStore,
+        Action<PluginItemViewModel> onRequestEnablePlugin,
+        ThemePalette palette)
+    {
+        _localeStore = localeStore;
+        _settingsStore = settingsStore;
+        _pluginsStore = pluginsStore;
+        _onRequestEnablePlugin = onRequestEnablePlugin;
+        _palette = palette;
+
+        _scrollViewer = new ScrollViewer
+        {
+            HorizontalScrollMode = ScrollMode.Disabled,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollMode = ScrollMode.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+        };
+        Children.Add(_scrollViewer);
+
+        _pluginsStore.PluginsChanged += OnPluginsChanged;
+        RebuildLayout();
+
+        // Opening the page picks up plugins copied in since the last scan (Kotlin PluginsContentView.kt).
+        _pluginsStore.Reload();
+    }
+
+    public void UpdateVisuals(ThemePalette palette)
+    {
+        if (_detached)
+        {
+            return;
+        }
+
+        _palette = palette;
+        RebuildLayout();
+    }
+
+    public void Detach()
+    {
+        if (_detached)
+        {
+            return;
+        }
+
+        _detached = true;
+        _pluginsStore.PluginsChanged -= OnPluginsChanged;
+    }
+
+    private void OnPluginsChanged()
+    {
+        if (_detached)
+        {
+            return;
+        }
+
+        RebuildLayout();
+    }
+
+    private string ResolvePluginsDirectory() =>
+        !string.IsNullOrEmpty(_pluginsStore.PluginsDirectory)
+            ? _pluginsStore.PluginsDirectory
+            : (_settingsStore.PluginsDirectory() ?? string.Empty);
+
+    private void RebuildLayout()
+    {
+        var savedScroll = _scrollViewer.VerticalOffset;
+        var fontUri = _settingsStore.Snapshot.Font;
+        var fontFamily = ThemeBrushHelper.ResolveFontFamily(fontUri);
+        var pluginsDir = ResolvePluginsDirectory();
+
+        var root = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Spacing = 8,
+            Padding = new Thickness(16, 0, 16, 16),
+        };
+
+        var folderRow = ExtensionUiHelpers.CreateNavRow(
+            _palette,
+            fontUri,
+            title: _localeStore.T("plugin_directory"),
+            subtitle: string.IsNullOrEmpty(pluginsDir) ? "—" : pluginsDir,
+            icon: CrossPasteIcon.Folder,
+            iconColor: _palette.IconColors.Amber,
+            onClick: () =>
+            {
+                var dir = ResolvePluginsDirectory();
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    Win32Interop.OpenShellTarget(dir);
+                }
+            },
+            subtitleMaxLines: 1);
+
+        FrameworkElement? reloadTrailing = _pluginsStore.IsReloading
+            ? new ProgressRing
+            {
+                IsActive = true,
+                Width = 16,
+                Height = 16,
+                VerticalAlignment = VerticalAlignment.Center,
+            }
+            : null;
+        var reloadRowBody = ExtensionUiHelpers.CreateRowBody(
+            _palette,
+            fontUri,
+            title: _localeStore.T("plugin_reload"),
+            subtitle: _localeStore.T("plugin_reload_desc"),
+            icon: CrossPasteIcon.Refresh,
+            iconColor: _palette.IconColors.Blue,
+            trailing: reloadTrailing);
+        var reloadBtn = ExtensionUiHelpers.CreateInteractiveRowButton(_palette, reloadRowBody);
+        reloadBtn.Click += (_, _) => _pluginsStore.Reload();
+
+        root.Children.Add(ExtensionUiHelpers.CreateSectionCard(
+            _palette,
+            [
+                folderRow,
+                ExtensionUiHelpers.CreateRowDivider(_palette, leadingInset: 56),
+                reloadBtn,
+            ]));
+
+        root.Children.Add(ExtensionUiHelpers.CreateSectionHeader(
+            _palette,
+            fontUri,
+            _localeStore.T("installed_plugins"),
+            topPadding: 16));
+
+        var plugins = _pluginsStore.Plugins;
+        if (plugins.Count == 0)
+        {
+            root.Children.Add(ExtensionUiHelpers.CreateSectionCard(
+                _palette,
+                [
+                    new Border
+                    {
+                        Padding = new Thickness(16),
+                        Child = new TextBlock
+                        {
+                            Text = _localeStore.T("no_plugins_found"),
+                            FontFamily = fontFamily,
+                            FontSize = 13,
+                            Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
+                            TextWrapping = TextWrapping.Wrap,
+                        },
+                    },
+                ]));
+        }
+        else
+        {
+            var rows = new List<UIElement>(plugins.Count * 2);
+            for (var i = 0; i < plugins.Count; i++)
+            {
+                if (i > 0)
+                {
+                    rows.Add(ExtensionUiHelpers.CreateRowDivider(_palette, leadingInset: 56));
+                }
+
+                rows.Add(BuildPluginRow(plugins[i], fontFamily));
+            }
+
+            root.Children.Add(ExtensionUiHelpers.CreateSectionCard(_palette, rows));
+        }
+
+        _scrollViewer.Content = root;
+        if (savedScroll > 0)
+        {
+            _scrollViewer.UpdateLayout();
+            _scrollViewer.ChangeView(null, savedScroll, null, disableAnimation: true);
+        }
+    }
+
+    private UIElement BuildPluginRow(PluginItemViewModel plugin, FontFamily fontFamily)
+    {
+        var titleBrush = plugin.Toggleable
+            ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface)
+            : ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, DisabledContentAlpha);
+
+        Brush subtitleBrush;
+        if (plugin.HasErrorStatus)
+        {
+            subtitleBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Error);
+        }
+        else if (plugin.Toggleable)
+        {
+            subtitleBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant);
+        }
+        else
+        {
+            subtitleBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, DisabledContentAlpha);
+        }
+
+        var toggle = new ToggleSwitch
+        {
+            IsOn = plugin.Enabled,
+            IsEnabled = plugin.Toggleable,
+            OnContent = string.Empty,
+            OffContent = string.Empty,
+            MinWidth = 0,
+            Padding = new Thickness(0),
+            Margin = new Thickness(0),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var suppressToggle = false;
+        toggle.Toggled += (_, _) =>
+        {
+            if (suppressToggle)
+            {
+                return;
+            }
+
+            if (!plugin.Toggleable)
+            {
+                suppressToggle = true;
+                toggle.IsOn = plugin.Enabled;
+                suppressToggle = false;
+                return;
+            }
+
+            if (toggle.IsOn)
+            {
+                // Keep visual state off until user explicitly approves the consent modal.
+                suppressToggle = true;
+                toggle.IsOn = false;
+                suppressToggle = false;
+                _onRequestEnablePlugin(plugin);
+            }
+            else
+            {
+                _pluginsStore.SetEnabled(plugin.DirectoryPath, enabled: false);
+            }
+        };
+
+        var grid = new Grid
+        {
+            Padding = new Thickness(16, 10, 16, 10),
+            MinHeight = 60,
+            ColumnSpacing = 14,
+            Background = new SolidColorBrush(Colors.Transparent),
+        };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var badge = new Border
+        {
+            Width = 32,
+            Height = 32,
+            CornerRadius = new CornerRadius(8),
+            Background = ThemeBrushHelper.BrushFromArgb(_palette.IconColors.Purple.BgColor),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new CrossPasteIconView
+            {
+                Icon = CrossPasteIcon.Extension,
+                IconSize = 18,
+                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.IconColors.Purple.Color),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        };
+        Grid.SetColumn(badge, 0);
+        grid.Children.Add(badge);
+
+        var textStack = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Spacing = 3,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        textStack.Children.Add(new TextBlock
+        {
+            Text = plugin.DisplayName,
+            FontFamily = fontFamily,
+            FontSize = 14,
+            Foreground = titleBrush,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxLines = 1,
+        });
+        if (!string.IsNullOrEmpty(plugin.StatusText))
+        {
+            textStack.Children.Add(new TextBlock
+            {
+                Text = plugin.StatusText,
+                FontFamily = fontFamily,
+                FontSize = 12,
+                Foreground = subtitleBrush,
+                TextWrapping = TextWrapping.Wrap,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxLines = 2,
+            });
+        }
+        Grid.SetColumn(textStack, 1);
+        grid.Children.Add(textStack);
+
+        Grid.SetColumn(toggle, 2);
+        grid.Children.Add(toggle);
+
+        if (plugin.Toggleable)
+        {
+            textStack.Tapped += (_, _) =>
+            {
+                if (plugin.Enabled)
+                {
+                    _pluginsStore.SetEnabled(plugin.DirectoryPath, enabled: false);
+                }
+                else
+                {
+                    _onRequestEnablePlugin(plugin);
+                }
+            };
+        }
+
+        return grid;
+    }
+}
+

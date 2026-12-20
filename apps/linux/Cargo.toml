@@ -1,0 +1,27 @@
+[package]
+name = "crosspaste-linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Native GTK4 desktop shell for CrossPaste on Linux"
+
+[dependencies]
+crosspaste-ui-core = { path = "../../crates/crosspaste-ui-core" }
+futures-util = "0.3"
+gdk4 = { version = "0.9", features = ["v4_6"] }
+gtk4 = { version = "0.9", features = ["v4_4"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+ksni = { version = "0.3", features = ["blocking"] }
+libc = "0.2"
+qrcodegen = "1.8"
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+x11rb = { version = "0.14", default-features = false, features = ["xkb", "xtest"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

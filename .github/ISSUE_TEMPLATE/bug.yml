@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please provide as much detail as you can so we have a better chance of fixing the bug quickly. 
+        Please provide as much detail as you can so we have a better chance of fixing the bug quickly.
         Thanks for your contribution to improve this project!
   - type: dropdown
     id: frequency
@@ -31,7 +31,7 @@ body:
     id: stacktrace
     attributes:
       label: Stacktrace & log output
-      description: Please paste any relevant log output or stacktrace if you're getting an exception/crash.
+      description: Please paste any relevant log output or crash details (e.g. from the CrossPaste logs directory or stderr).
       render: shell
   # Repro information
   - type: dropdown
@@ -50,19 +50,19 @@ body:
     attributes:
       label: Reproduction Steps
       description: |
-        If you can reproduce the bug, please provide detailed steps for how WE can reproduce it.
+        If you can reproduce the bug, please provide detailed steps for how we can reproduce it.
   # Version
   - type: input
     id: version
     attributes:
       label: Version
-      description: The version of CrossPaste you're using, you can see it in Menu -> About.
+      description: The version of CrossPaste you are using (see Menu -> About or `crosspaste version`).
     validations:
       required: true
   - type: input
-    id: OS
+    id: os
     attributes:
-      label: OS
-      description: Which system are you using CrossPaste under, Macos (intel or Apple silicon) / Windows / Linux.
+      label: OS & Environment
+      description: OS, architecture, and package type — e.g. macOS (Apple Silicon / Intel), Windows 11 (x64 / ARM64, Store / Installer / Portable ZIP), or Linux (distro, Wayland / X11, deb / rpm / AppImage).
     validations:
       required: true

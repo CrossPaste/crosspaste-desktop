@@ -12,7 +12,7 @@ never create relay sync tasks, including after file-download retries or restart.
   `afterId` is required and nonnegative; `limit` is clamped to 1–50 (default 10).
   The response is the existing PasteData JSON array. Authentication, target-device,
   send-permission, type/size policy, and response-byte limits are shared with the
-  legacy route. Neither SyncApi.VERSION nor PasteData's wire fields change.
+  legacy route. Neither `SyncApi.VERSION` nor `PasteData`'s wire fields change.
 - A new receiver probes the ID route. Only an explicit missing-API response permits
   fallback to the legacy route **without a time cursor**. The receiver filters
   completed remote IDs before storing, downloading files, or writing the clipboard.
@@ -48,7 +48,4 @@ Removing a peer clears its receipt state.
 Already released mobile clients can continue calling the legacy endpoint. Their
 own time-based catch-up cursor is not fixed by a desktop upgrade. Mobile can adopt
 the same ID receipt scheme later, including the SQL migration, receive/finalize
-hooks, and new client route. Common interfaces retain the legacy list callback and
-provide forwarding overloads for platforms not yet carrying history task metadata.
-When porting the catch-up implementation, also port the task builder and file-finalize
-history flag; do not depend on the forwarding defaults for silent history semantics.
+hooks, and new client route.

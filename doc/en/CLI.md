@@ -4,9 +4,9 @@ outline: deep
 
 # Command-Line Interface
 
-CrossPaste ships with a command-line client that talks to the CrossPaste application running on the same machine — the desktop app, or the [headless daemon](#headless-daemon-linux-servers) on a server without a graphical session. Use it to copy, paste, search, and manage your pasteboard history from the terminal and from shell scripts.
+CrossPaste ships with a native command-line client (`crosspaste`) that talks to the CrossPaste application running on the same machine — the desktop app, or the [headless daemon](#headless-daemon-linux-servers) on a server without a graphical session. Use it to copy, paste, search, and manage your clipboard history from the terminal and from shell scripts.
 
-The CLI is a thin client: every command goes through the local CrossPaste application (over a Unix domain socket), so the terminal always sees the same history, tags, and devices as the UI, and text copied from the CLI syncs to your other devices like any other paste.
+The CLI is a thin client: every command goes through the local CrossPaste application (over a Unix domain socket on macOS/Linux, or an authenticated loopback TCP endpoint on Windows), so the terminal always sees the same history, tags, and devices as the UI, and text copied from the CLI syncs to your other devices like any other paste.
 
 ## Installation
 
@@ -14,12 +14,13 @@ The CLI binary is bundled with every desktop package. What differs per platform 
 
 | Platform | Terminal command | PATH setup |
 |---|---|---|
-| macOS | `crosspaste` | On first launch the app offers to install the command; you can also install or repair it any time from **Extensions → Command Line** in the app. This creates a `/usr/local/bin/crosspaste` symlink. |
-| Windows (installer / Microsoft Store) | `crosspaste` | Automatic. The package registers `crosspaste` and `crosspaste-cli` execution aliases; both run the CLI (`crosspaste-cli` is kept for scripts written against older versions). |
-| Linux (deb / rpm) | `crosspaste` | Automatic. The package installs a `/usr/bin/crosspaste` symlink. |
-| Linux (tarball) | `crosspaste` | Manual: link `<install-dir>/lib/app/bin/crosspaste-cli` into your `PATH`, e.g. `sudo ln -s <install-dir>/lib/app/bin/crosspaste-cli /usr/local/bin/crosspaste`. |
-| Windows (zip) | `crosspaste-cli` | Manual: add the extracted `app\bin\` directory to your `PATH` (the binary is named `crosspaste-cli.exe` there). |
-| Linux (AppImage) | — | The binary is bundled at `bin/crosspaste-cli` inside the image, but the mount path changes on every run, so a stable symlink is not possible. Prefer the deb, rpm or tarball if you want the CLI. |
+| macOS | `crosspaste` | On first launch the app offers to install the command; you can also install or repair it any time from **Extensions → Command Line** in the app. This creates a `/usr/local/bin/crosspaste` symlink to `/Applications/CrossPaste.app/Contents/Resources/bin/crosspaste-cli`. |
+| Windows (Inno Setup installer) | `crosspaste-cli` | Optional during setup ("Add CrossPaste CLI to user PATH"), or managed later from **Extensions → Command Line** in the app. |
+| Windows (Microsoft Store) | `crosspaste` / `crosspaste-cli` | Automatic. The MSIX package registers both `crosspaste.exe` and `crosspaste-cli.exe` execution aliases pointing to `bin\crosspaste-cli.exe`. |
+| Windows (Portable ZIP) | `crosspaste-cli` | Manual: add the extracted `app\bin\` directory to your `PATH` (the binary is named `crosspaste-cli.exe` there). |
+| Linux (deb / rpm) | `crosspaste` | Automatic. The package installs `/usr/bin/crosspaste` linked to `/usr/lib/crosspaste/bin/crosspaste`. |
+| Linux (tarball) | `crosspaste` | Run `./install-user.sh` inside the extracted directory to symlink `~/.local/bin/crosspaste` (and `crosspaste-linux`), or link `<install-dir>/bin/crosspaste` into your `PATH`. |
+| Linux (AppImage) | `crosspaste` / `--cli` | Symlink the AppImage as `crosspaste` (e.g. `ln -s /path/to/CrossPaste.AppImage ~/.local/bin/crosspaste`) or invoke `./CrossPaste.AppImage --cli <args>`. |
 
 ## Commands
 
@@ -49,6 +50,9 @@ Global options:
 
 - `--json` — machine-readable JSON output for any command.
 - `--start` / `--no-start` — when the app is not running, launch it without asking / never launch it. The default is to ask on an interactive terminal, and to fail fast with exit code 3 otherwise (a script is never blocked waiting for input).
+- `--generate-completion <shell>` — print a completion script for `bash`, `zsh`, `fish`, `powershell`, or `elvish` and exit.
+
+On Linux, the GUI binary (`crosspaste-linux`) also accepts `--minimize`, `--probe-session`, and `--trigger <action>` (e.g. `crosspaste-linux --trigger show_search`) for binding compositor-level global shortcuts on Wayland.
 
 Run `crosspaste --help` or `crosspaste <command> --help` for the full reference.
 
@@ -79,13 +83,13 @@ crosspaste paste --raw > screenshot.png
 crosspaste paste --raw | magick - -resize 50% small.png
 ```
 
-On Windows, redirect through cmd — `cmd /c "crosspaste paste --raw > shot.png"` — or use PowerShell 7.4+. Windows PowerShell 5.1's `>` re-encodes native command output as UTF-16 text and corrupts binary data.
+On Windows, redirect through cmd — `cmd /c "crosspaste paste --raw > shot.png"` (Microsoft Store) or `cmd /c "crosspaste-cli paste --raw > shot.png"` (Inno Setup installer / Portable ZIP) — or use PowerShell 7.4+. Windows PowerShell 5.1's `>` re-encodes native command output as UTF-16 text and corrupts binary data.
 
 List and bulk-process history:
 
 ```sh
-# One paste ID per line — combine with xargs
-crosspaste history --format id | xargs -n1 crosspaste delete
+# One paste ID per line — combine with xargs (read-only example)
+crosspaste history --format id | xargs -n1 -I{} crosspaste paste {} --summary
 
 # Search with filters — query words need no quotes
 crosspaste history TODO --type text --sort oldest
@@ -94,11 +98,14 @@ crosspaste history TODO --type text --sort oldest
 crosspaste history TODO --format json | jq '.items[].preview'
 ```
 
-React to new pastes as they arrive — `watch` streams every new entry (a copy on this machine, a `crosspaste copy`, or an entry synced from another device) and runs until interrupted. Existing history is not replayed; the stream starts at "now". The default output is one sanitized line per paste (its text content; for links, the URL). It is a live feed, not a durable queue — events that arrive while the CLI is not running are not delivered later:
+React to new pastes as they arrive — `watch` streams every new entry (a copy on this machine, a `crosspaste copy`, or an entry synced from another device) and runs until interrupted. Existing history is not replayed; the stream starts at "now". The default `line` output prints each item's single-line preview (`preview`, which uses the custom title/edited name if one is set rather than the raw stored content). When a script needs the exact stored URL or bytes, stream IDs with `--format id` and fetch each item via `paste --raw`. `watch` is a live feed, not a durable queue — events that arrive while the CLI is not running are not delivered later:
 
 ```sh
-# Download every video link copied on any of your devices
-crosspaste watch --type link | xargs -n1 yt-dlp
+# Download every video link copied on any of your devices (fetch raw URL by ID so custom titles are not passed)
+crosspaste watch --type link --format id | while IFS= read -r id; do
+  url="$(crosspaste paste "$id" --raw --no-newline)"
+  [ -n "$url" ] && yt-dlp -- "$url"
+done
 
 # Full metadata as one JSON object per line
 crosspaste watch --format json | jq '.preview'
@@ -157,15 +164,13 @@ The code goes to stdout on its own line (`CODE=$(crosspaste token)` works in scr
 
 ## Headless daemon (Linux servers)
 
-CrossPaste also runs on machines without a graphical session — a Linux server over SSH, for example. It is the same application started in headless mode (`--headless`): full sync engine, paste history database, and CLI endpoint, but no window and no system-clipboard access. `crosspaste copy` on such a machine adds the content straight to history and syncs it to your paired devices; `crosspaste paste --raw` fetches what you copied elsewhere.
-
-Headless mode is auto-detected: on a machine with no `DISPLAY`/`WAYLAND_DISPLAY` the app enters it even without the flag.
+CrossPaste also runs on machines without a graphical session — a Linux server over SSH, for example. Start the bundled `crosspaste` binary with `--headless`: full sync engine, paste history database, and CLI endpoint, with no GUI window and no system-clipboard dependency. `crosspaste copy` on such a machine adds the content straight to history and syncs it to your paired devices; `crosspaste paste --raw` fetches what you copied elsewhere.
 
 ### Getting started
 
 There are two mutually exclusive ways to run the daemon: let the CLI launch it on demand (this section), or have systemd supervise it ([next section](#running-as-a-systemd-user-service)). Pick one — if you want the daemon supervised and started at boot, skip the CLI launch and set up the systemd unit directly.
 
-For the on-demand path: install the deb (or unpack the tarball) as described in [Installation](#installation), then run any command that needs the daemon (`status` is the one exception — it never auto-starts):
+For the on-demand path: install the deb/rpm (or unpack the tarball) as described in [Installation](#installation), then run any command that needs the daemon (`status` is the one exception — it never auto-starts):
 
 ```sh
 crosspaste history
@@ -196,7 +201,7 @@ Create `~/.config/systemd/user/crosspaste.service`:
 Description=CrossPaste headless daemon
 
 [Service]
-# deb install path; for a tarball use <install-dir>/bin/crosspaste
+# deb/rpm install path; for a tarball use <install-dir>/bin/crosspaste
 ExecStart=/usr/lib/crosspaste/bin/crosspaste --headless
 Restart=on-failure
 
@@ -228,7 +233,7 @@ A headless macOS machine is rare, but the equivalent is a LaunchAgent. Only use 
   <key>Label</key><string>com.crosspaste.daemon</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/Applications/CrossPaste.app/Contents/MacOS/CrossPaste</string>
+    <string>/Applications/CrossPaste.app/Contents/Resources/bin/crosspaste-cli</string>
     <string>--headless</string>
   </array>
   <key>RunAtLoad</key><true/>
@@ -242,13 +247,17 @@ Then `launchctl load ~/Library/LaunchAgents/com.crosspaste.daemon.plist`.
 ### Troubleshooting
 
 - `crosspaste status` shows whether the daemon is up; exit code 3 means not running.
-- Logs are written to `~/.local/share/.crosspaste/logs/` (on macOS: `~/Library/Application Support/CrossPaste/logs/`).
+- `crosspaste --headless` writes diagnostic logs to `stderr` (controlled by `RUST_LOG`, default `info`) rather than to a `logs/` directory:
+  - Foreground runs: run `RUST_LOG=debug crosspaste --headless` to inspect logs directly in the terminal.
+  - Linux `systemd --user` service: view logs with `journalctl --user -u crosspaste`.
+  - macOS `launchd` LaunchAgent: add `StandardErrorPath` in the plist if you want stderr captured to a file.
+  - On-demand auto-launch from the CLI discards the child process's `stderr`; stop the background instance and run it in the foreground or under systemd/launchd when diagnosing startup or sync issues.
 - A second instance refuses to start with an error on stderr and a non-zero exit — that includes trying to start the daemon while the desktop app is running (the GUI and the daemon are one peer per user).
 - Device discovery needs mDNS/multicast on the local network; if `crosspaste pair` finds nothing, check the firewall and that both machines share a network segment.
 
 ## Shell completion
 
-The CLI can generate completion scripts for bash, zsh, and fish:
+The CLI can generate completion scripts for `bash`, `zsh`, `fish`, `powershell`, and `elvish`:
 
 ```sh
 # bash (~/.bashrc)
@@ -261,34 +270,43 @@ source <(crosspaste --generate-completion zsh)
 crosspaste --generate-completion fish > ~/.config/fish/completions/crosspaste.fish
 ```
 
+```powershell
+# PowerShell ($PROFILE) — Microsoft Store (`crosspaste`)
+crosspaste --generate-completion powershell | Out-String | Invoke-Expression
+
+# PowerShell ($PROFILE) — Inno Setup installer / Portable ZIP (`crosspaste-cli`)
+# The generated script registers completions for `crosspaste`; remap `-CommandName` for `crosspaste-cli`:
+((crosspaste-cli --generate-completion powershell | Out-String) -replace "-CommandName 'crosspaste'", "-CommandName 'crosspaste-cli'") | Invoke-Expression
+```
+
 ## Colors
 
 Human-readable output uses a few colors (paste types, device states, app status). Colors are automatically disabled when output is not a terminal, and the [`NO_COLOR`](https://no-color.org) environment variable is respected.
 
 ## Development
 
-To test the CLI against a development app instance without packaging a release build:
+To test the CLI against a development app or daemon instance without packaging a release build:
 
 ```sh
-# Terminal 1: start the dev app (its user-data dir is app/.user)
-./gradlew app:run
+# Terminal 1: start the dev headless daemon (debug builds default to .dev-data/)
+cargo run -p crosspaste-cli -- --headless
 
 # Terminal 2: run the debug CLI against it
-./gradlew :cli:run --args="history -n 5"
+cargo run -p crosspaste-cli -- history -n 5
 ```
 
-The `:cli:run` task links the host's debug executable and sets `CROSSPASTE_USER_DATA_DIR` to `app/.user`, so the CLI discovers the dev instance's `cli-endpoint.json` instead of the installed app's. An explicit `CROSSPASTE_USER_DATA_DIR` in your environment wins over the default, and the same variable also works when invoking a built CLI binary directly — useful for testing with a real TTY (colors, full terminal width):
+Debug builds automatically use `<repo>/.dev-data/` as their user-data directory so they never touch an installed CrossPaste instance's live database. Set `CROSSPASTE_USER_DATA_DIR` explicitly to target any custom directory — useful when running a release binary or testing multiple local instances:
 
 ```sh
-CROSSPASTE_USER_DATA_DIR=app/.user cli/build/bin/macosArm64/debugExecutable/crosspaste-cli.kexe history
+CROSSPASTE_USER_DATA_DIR=.dev-data ./target/debug/crosspaste history
 ```
 
-A PATH-installed CLI also finds a dev instance on its own: the dev app writes a `cli-endpoint.dev.json` pointer into the installed app's default user-data directory, and the CLI falls back to it whenever the installed app is not live (a one-line note on stderr tells you a dev instance answered). A live installed app always wins; use `CROSSPASTE_USER_DATA_DIR` to force the dev instance while both are running.
+A PATH-installed CLI also finds a dev instance on its own: debug builds write a `cli-endpoint.dev.json` pointer into the installed app's default user-data directory, and the CLI falls back to it whenever the installed app is not live (a one-line note on stderr tells you a dev instance answered). A live installed app always wins; use `CROSSPASTE_USER_DATA_DIR` to force the dev instance while both are running.
 
-Output through Gradle is not a TTY, so the CLI cannot detect your window size and falls back to 79 columns. Pass the width explicitly via `COLUMNS` (the CLI honors it whenever stdout is not interactive):
+When stdout is not a TTY, pass the width explicitly via `COLUMNS` (the CLI honors it whenever stdout is not interactive):
 
 ```sh
-COLUMNS=$(tput cols) ./gradlew :cli:run --args="history"
+COLUMNS=$(tput cols) cargo run -p crosspaste-cli -- history
 ```
 
-When the override is set, the CLI never offers to auto-launch the app (that would start the installed one); start the target instance yourself.
+When `CROSSPASTE_USER_DATA_DIR` is set, the CLI never offers to auto-launch the installed app; start the target instance yourself.

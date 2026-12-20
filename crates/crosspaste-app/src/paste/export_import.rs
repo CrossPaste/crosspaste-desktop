@@ -1,0 +1,1125 @@
+//! Kotlin-compatible clipboard history export and import (`.data` ZIP archives).
+//!
+//! Ports Kotlin `PasteExportService.kt`, `PasteImportService.kt`, and `CompressUtils.desktop.kt`.
+//! Archive layout:
+//! - `<appInstanceId>/<1-based-index>/<fileName>[/...]` — streamed file/directory resources
+//! - `paste.data` — one Base64-encoded `PasteData::to_stored_json()` JSON line per exported item
+//! - `<exportedCount>.count` — empty count marker file
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use crosspaste_core::file_utils::copy_path;
+use crosspaste_core::paste::search_content::create_search_content;
+use crosspaste_core::paste::{PasteData, PasteItem, paste_state, reader};
+use crosspaste_core::time::now_epoch_millis;
+use crosspaste_storage::paste::SqlPasteDao;
+use crosspaste_storage::paste::files::{bind_import_paths, get_file_paths, validate_import_paths};
+use crosspaste_storage::path::{AppFileType, UserDataPathProvider};
+use tracing::{error, warn};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+const EXPORT_BATCH_SIZE: i64 = 100;
+
+/// Parameters for exporting clipboard history into a Kotlin-compatible `.data` archive.
+#[derive(Debug, Clone)]
+pub struct PasteExportRequest {
+    pub types: Vec<i32>,
+    pub only_tagged: bool,
+    pub max_file_size_bytes: Option<i64>,
+    pub export_dir: PathBuf,
+}
+
+/// Terminal outcome of an export run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasteExportOutcome {
+    Success {
+        file_name: String,
+        exported_count: u64,
+    },
+    Partial {
+        file_name: String,
+        exported_count: u64,
+    },
+    Empty,
+    Failed {
+        message: String,
+    },
+}
+
+/// Terminal outcome of an import run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasteImportOutcome {
+    Completed {
+        success_count: u64,
+        total_count: u64,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+/// Exports matching clipboard history records to `crosspaste-export-<epochMs>.data` in
+/// `request.export_dir`.
+pub fn export_pastes<F>(
+    paste_dao: &SqlPasteDao,
+    request: &PasteExportRequest,
+    mut on_progress: F,
+) -> PasteExportOutcome
+where
+    F: FnMut(f32),
+{
+    let provider = paste_dao.user_data_path_provider();
+    let epoch_ms = now_epoch_millis();
+    let temp_base = provider
+        .resolve(AppFileType::Temp)
+        .join(format!("export-{epoch_ms}"));
+    let export_file_name = format!("crosspaste-export-{epoch_ms}.data");
+    let export_file_path = request.export_dir.join(&export_file_name);
+
+    let outcome = run_export(
+        paste_dao,
+        provider,
+        request,
+        &temp_base,
+        &export_file_path,
+        &export_file_name,
+        &mut on_progress,
+    );
+
+    let _ = fs::remove_dir_all(&temp_base);
+    outcome
+}
+
+fn run_export<F>(
+    paste_dao: &SqlPasteDao,
+    provider: &UserDataPathProvider,
+    request: &PasteExportRequest,
+    temp_base: &Path,
+    export_file_path: &Path,
+    export_file_name: &str,
+    on_progress: &mut F,
+) -> PasteExportOutcome
+where
+    F: FnMut(f32),
+{
+    if let Err(err) = fs::create_dir_all(temp_base) {
+        error!(%err, "Failed to create export staging directory");
+        return PasteExportOutcome::Failed {
+            message: err.to_string(),
+        };
+    }
+
+    let output_file = match File::create(export_file_path) {
+        Ok(file) => file,
+        Err(err) => {
+            error!(path = %export_file_path.display(), %err, "Failed to create export output file");
+            return PasteExportOutcome::Failed {
+                message: err.to_string(),
+            };
+        }
+    };
+
+    let paste_data_file = temp_base.join("paste.data");
+    let mut next_index: u64 = 1;
+    let mut export_error = false;
+
+    let zip_result: io::Result<()> = (|| {
+        let mut zip = ZipWriter::new(BufWriter::new(output_file));
+        {
+            let mut paste_data_sink = BufWriter::new(File::create(&paste_data_file)?);
+            let total_expected = paste_dao
+                .get_export_count(&request.types, request.only_tagged)
+                .unwrap_or(0)
+                .max(0) as u64;
+
+            let mut after_id = -1i64;
+            loop {
+                let batch = match paste_dao.get_export_paste_batch(
+                    after_id,
+                    EXPORT_BATCH_SIZE,
+                    &request.types,
+                    request.only_tagged,
+                ) {
+                    Ok(batch) => batch,
+                    Err(err) => {
+                        export_error = true;
+                        error!(%err, "Failed to read paste batch for export");
+                        break;
+                    }
+                };
+                if batch.is_empty() {
+                    break;
+                }
+                if let Some(last) = batch.last() {
+                    after_id = last.id;
+                }
+                for paste_data in &batch {
+                    let written = export_single_paste(
+                        &mut zip,
+                        provider,
+                        request,
+                        next_index,
+                        paste_data,
+                        &mut paste_data_sink,
+                    )?;
+                    next_index += written;
+                    let exported_count = next_index - 1;
+                    let progress = if total_expected > 0 && exported_count < total_expected {
+                        (exported_count as f32 / total_expected as f32).clamp(0.0, 0.99)
+                    } else {
+                        0.99
+                    };
+                    on_progress(progress);
+                }
+            }
+            paste_data_sink.flush()?;
+        }
+
+        let exported_count = next_index - 1;
+        if exported_count > 0 {
+            add_path_to_zip(&mut zip, "paste.data", &paste_data_file)?;
+            let count_name = format!("{exported_count}.count");
+            let count_file = temp_base.join(&count_name);
+            File::create(&count_file)?;
+            add_path_to_zip(&mut zip, &count_name, &count_file)?;
+        }
+        let mut inner = zip.finish()?;
+        inner.flush()?;
+        Ok(())
+    })();
+
+    let exported_count = next_index - 1;
+    if zip_result.is_err() || exported_count == 0 {
+        let _ = fs::remove_file(export_file_path);
+    }
+
+    if let Err(err) = zip_result {
+        error!(%err, "Failed to write export archive");
+        return PasteExportOutcome::Failed {
+            message: err.to_string(),
+        };
+    }
+
+    on_progress(1.0);
+    if export_error && exported_count == 0 {
+        PasteExportOutcome::Failed {
+            message: "failed to read clipboard history".into(),
+        }
+    } else if exported_count > 0 {
+        if export_error {
+            PasteExportOutcome::Partial {
+                file_name: export_file_name.to_owned(),
+                exported_count,
+            }
+        } else {
+            PasteExportOutcome::Success {
+                file_name: export_file_name.to_owned(),
+                exported_count,
+            }
+        }
+    } else {
+        PasteExportOutcome::Empty
+    }
+}
+
+/// Streams one paste's files and appends its Base64 JSON line to `paste.data`.
+/// Returns `Ok(1)` if exported, `Ok(0)` if skipped (oversized/missing/duplicate names), or `Err`
+/// if writing to the ZIP stream fails.
+fn export_single_paste<W: Write + io::Seek>(
+    zip: &mut ZipWriter<W>,
+    provider: &UserDataPathProvider,
+    request: &PasteExportRequest,
+    index: u64,
+    paste_data: &PasteData,
+    paste_data_sink: &mut impl Write,
+) -> io::Result<u64> {
+    let mut file_paths = Vec::new();
+    for item in paste_data.appear_items() {
+        let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
+            continue;
+        };
+        if let Some(limit) = request.max_file_size_bytes
+            && files.size > limit
+        {
+            return Ok(0);
+        }
+        file_paths.extend(get_file_paths(item, provider));
+    }
+
+    if file_paths.iter().any(|path| !path.exists()) {
+        warn!(id = paste_data.id, "Export skips paste with missing files");
+        return Ok(0);
+    }
+
+    let mut seen_names = HashSet::with_capacity(file_paths.len());
+    for path in &file_paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            warn!(
+                id = paste_data.id,
+                "Export skips paste with non-UTF-8 file name"
+            );
+            return Ok(0);
+        };
+        if !seen_names.insert(name.to_owned()) {
+            warn!(
+                id = paste_data.id,
+                "Export skips paste with duplicate file names"
+            );
+            return Ok(0);
+        }
+    }
+
+    let stored_json = paste_data.to_stored_json();
+    let encoded = STANDARD.encode(stored_json.as_bytes());
+
+    for file_path in &file_paths {
+        let name = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let entry_prefix = format!("{}/{index}/{name}", paste_data.app_instance_id);
+        add_path_to_zip(zip, &entry_prefix, file_path)?;
+    }
+
+    paste_data_sink.write_all(encoded.as_bytes())?;
+    paste_data_sink.write_all(b"\n")?;
+    Ok(1)
+}
+
+/// Files at or above this uncompressed size (4 GiB minus a 16 MiB deflate-expansion margin) use
+/// ZIP64 headers (`large_file(true)`) so entries near or exceeding the 4 GiB ZIP32 limit never
+/// abort the entire export archive.
+const ZIP64_LARGE_FILE_THRESHOLD: u64 = u32::MAX as u64 - 16 * 1024 * 1024;
+
+fn add_path_to_zip<W: Write + io::Seek>(
+    zip: &mut ZipWriter<W>,
+    entry_name: &str,
+    path: &Path,
+) -> io::Result<()> {
+    if fs::symlink_metadata(path)?.is_dir() {
+        add_dir_entries_to_zip(zip, entry_name, path, path)
+    } else {
+        add_file_to_zip(zip, entry_name, path)
+    }
+}
+
+fn add_dir_entries_to_zip<W: Write + io::Seek>(
+    zip: &mut ZipWriter<W>,
+    entry_prefix: &str,
+    root: &Path,
+    current: &Path,
+) -> io::Result<()> {
+    let dir_entry = if current == root {
+        format!("{}/", entry_prefix.trim_end_matches('/'))
+    } else {
+        let rel = current
+            .strip_prefix(root)
+            .map_err(io::Error::other)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        format!("{}/{}/", entry_prefix.trim_end_matches('/'), rel)
+    };
+    zip.add_directory(
+        dir_entry,
+        SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+    )
+    .map_err(io::Error::other)?;
+
+    for entry in fs::read_dir(current)? {
+        let entry = entry?;
+        let child = entry.path();
+        if fs::symlink_metadata(&child)?.is_dir() {
+            add_dir_entries_to_zip(zip, entry_prefix, root, &child)?;
+        } else {
+            let rel = child
+                .strip_prefix(root)
+                .map_err(io::Error::other)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let full_entry = format!("{entry_prefix}/{rel}");
+            add_file_to_zip(zip, &full_entry, &child)?;
+        }
+    }
+    Ok(())
+}
+
+fn add_file_to_zip<W: Write + io::Seek>(
+    zip: &mut ZipWriter<W>,
+    entry_name: &str,
+    file_path: &Path,
+) -> io::Result<()> {
+    let file = File::open(file_path)?;
+    let file_len = file.metadata()?.len();
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .large_file(file_len >= ZIP64_LARGE_FILE_THRESHOLD);
+    zip.start_file(entry_name, options)
+        .map_err(io::Error::other)?;
+    let mut reader = BufReader::new(file);
+    io::copy(&mut reader, zip)?;
+    Ok(())
+}
+
+/// Imports clipboard history records from a Kotlin-compatible `.data` archive into managed
+/// storage and SQLite.
+pub fn import_pastes<F>(
+    paste_dao: &SqlPasteDao,
+    archive_path: &Path,
+    mut on_progress: F,
+) -> PasteImportOutcome
+where
+    F: FnMut(f32),
+{
+    let provider = paste_dao.user_data_path_provider();
+    let epoch_ms = now_epoch_millis();
+    let temp_base = provider
+        .resolve(AppFileType::Temp)
+        .join(format!("import-{epoch_ms}"));
+
+    let outcome = run_import(
+        paste_dao,
+        provider,
+        archive_path,
+        &temp_base,
+        &mut on_progress,
+    );
+    let _ = fs::remove_dir_all(&temp_base);
+    outcome
+}
+
+fn run_import<F>(
+    paste_dao: &SqlPasteDao,
+    provider: &UserDataPathProvider,
+    archive_path: &Path,
+    temp_base: &Path,
+    on_progress: &mut F,
+) -> PasteImportOutcome
+where
+    F: FnMut(f32),
+{
+    if let Err(err) = fs::create_dir_all(temp_base) {
+        error!(%err, "Failed to create import temp directory");
+        return PasteImportOutcome::Failed {
+            message: err.to_string(),
+        };
+    }
+
+    if let Err(err) = unzip_archive(archive_path, temp_base) {
+        error!(path = %archive_path.display(), %err, "Failed to decompress import archive");
+        return PasteImportOutcome::Failed {
+            message: err.to_string(),
+        };
+    }
+
+    let import_count = fs::read_dir(temp_base)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.strip_suffix(".count")?.parse::<u64>().ok()
+        })
+        .unwrap_or(0);
+
+    let paste_data_file = temp_base.join("paste.data");
+    if !paste_data_file.exists() {
+        return PasteImportOutcome::Failed {
+            message: "Failed to find paste.data file".into(),
+        };
+    }
+
+    let file = match File::open(&paste_data_file) {
+        Ok(file) => file,
+        Err(err) => {
+            return PasteImportOutcome::Failed {
+                message: err.to_string(),
+            };
+        }
+    };
+
+    let mut total_count = 0u64;
+    let mut success_count = 0u64;
+    let reader = BufReader::new(file);
+
+    for line_res in reader.lines() {
+        let line = match line_res {
+            Ok(line) => line,
+            Err(err) => {
+                error!(%err, "Failed reading paste.data line");
+                return PasteImportOutcome::Failed {
+                    message: err.to_string(),
+                };
+            }
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        total_count += 1;
+        match decode_paste_line(&line) {
+            Ok(paste_data) => {
+                if import_single_paste(paste_dao, provider, temp_base, total_count, paste_data) {
+                    success_count += 1;
+                }
+            }
+            Err(err) => {
+                error!(index = total_count, %err, "Error parsing paste data during import");
+            }
+        }
+        let progress = if import_count > 0 {
+            (total_count as f32 / import_count as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        on_progress(progress);
+    }
+
+    on_progress(1.0);
+    PasteImportOutcome::Completed {
+        success_count,
+        total_count,
+    }
+}
+
+fn decode_paste_line(line: &str) -> Result<PasteData, String> {
+    let bytes = STANDARD
+        .decode(line.trim())
+        .map_err(|e| format!("base64 decode error: {e}"))?;
+    let json = String::from_utf8(bytes).map_err(|e| format!("utf8 decode error: {e}"))?;
+    PasteData::from_stored_json(&json).ok_or_else(|| "invalid PasteData JSON".to_owned())
+}
+
+fn import_single_paste(
+    paste_dao: &SqlPasteDao,
+    provider: &UserDataPathProvider,
+    temp_base: &Path,
+    index: u64,
+    mut paste_data: PasteData,
+) -> bool {
+    if let Err(err) = validate_import_paths(&paste_data) {
+        error!(index, %err, "Rejected unsafe import record paths");
+        return false;
+    }
+
+    let has_files = paste_data
+        .appear_items()
+        .any(|item| matches!(item, PasteItem::Files(_) | PasteItem::Images(_)));
+    let initial_row = if has_files {
+        PasteData {
+            paste_appear_item: None,
+            paste_collection: crosspaste_core::paste::PasteCollection {
+                paste_items: Vec::new(),
+            },
+            ..paste_data.clone()
+        }
+    } else {
+        paste_data.clone()
+    };
+
+    let id = match paste_dao.create_paste_data(&initial_row, Some(paste_state::LOADING)) {
+        Ok(id) => id,
+        Err(err) => {
+            error!(index, %err, "Failed to insert imported paste row");
+            return false;
+        }
+    };
+
+    let result: Result<(), String> = (|| {
+        paste_data.id = id;
+        bind_import_paths(&mut paste_data);
+        let item_search = paste_data
+            .paste_appear_item
+            .as_ref()
+            .and_then(reader::get_search_content);
+        paste_data.paste_search_content = Some(create_search_content(
+            paste_data.source.as_deref(),
+            item_search.as_deref(),
+        ));
+
+        if has_files {
+            paste_dao
+                .update_file_path(&paste_data)
+                .map_err(|e| e.to_string())?;
+        }
+
+        let source_dir = temp_base
+            .join(&paste_data.app_instance_id)
+            .join(index.to_string());
+
+        for item in paste_data.appear_items() {
+            if !matches!(item, PasteItem::Files(_) | PasteItem::Images(_)) {
+                continue;
+            }
+            for target_path in get_file_paths(item, provider) {
+                let Some(file_name) = target_path.file_name() else {
+                    return Err("target path has no file name".into());
+                };
+                let import_file_path = source_dir.join(file_name);
+                if !import_file_path.exists() {
+                    return Err(format!(
+                        "missing import resource: {}",
+                        import_file_path.display()
+                    ));
+                }
+                if let Some(parent) = target_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                move_path(&import_file_path, &target_path).map_err(|e| e.to_string())?;
+            }
+        }
+
+        paste_dao
+            .update_paste_state(id, paste_state::LOADED)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+
+    if let Err(err) = result {
+        error!(index, id, %err, "Error importing paste data; reclaiming row");
+        // Queue a delete task so any files moved so far are reclaimed cleanly.
+        let _ = paste_dao.mark_delete_paste_data(id);
+        false
+    } else {
+        true
+    }
+}
+
+fn move_path(src: &Path, dst: &Path) -> io::Result<()> {
+    if !src.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("missing import resource: {}", src.display()),
+        ));
+    }
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            copy_path(src, dst)?;
+            if fs::symlink_metadata(src)?.is_dir() {
+                fs::remove_dir_all(src)?;
+            } else {
+                fs::remove_file(src)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn unzip_archive(archive_path: &Path, target_dir: &Path) -> io::Result<()> {
+    let file = File::open(archive_path)?;
+    let mut archive = ZipArchive::new(BufReader::new(file)).map_err(io::Error::other)?;
+    let canonical_target = fs::canonicalize(target_dir)?;
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(io::Error::other)?;
+        let Some(rel_path) = entry.enclosed_name() else {
+            let entry_name = entry
+                .name()
+                .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Zip entry outside target dir: {entry_name}"),
+            ));
+        };
+        let out_path = canonical_target.join(rel_path);
+        if !out_path.starts_with(&canonical_target) {
+            let entry_name = entry
+                .name()
+                .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Zip entry outside target dir: {entry_name}"),
+            ));
+        }
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)?;
+            continue;
+        }
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out_file = BufWriter::new(File::create(&out_path)?);
+        io::copy(&mut entry, &mut out_file)?;
+        out_file.flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::app_info_factory::create_app_info;
+    use crosspaste_core::paste::{
+        FileInfoTree, PasteCollection, PasteData, PasteItem, PasteType, create, paste_state,
+    };
+    use crosspaste_storage::Database;
+    use crosspaste_storage::paste::{SqlPasteDao, SqlPasteTagDao};
+    use crosspaste_storage::path::{AppFileType, UserDataPathProvider};
+    use indexmap::IndexMap;
+
+    use super::*;
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        provider: Arc<UserDataPathProvider>,
+        dao: Arc<SqlPasteDao>,
+        tag_dao: Arc<SqlPasteTagDao>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = dir.path().join("storage");
+            fs::create_dir_all(&storage).unwrap();
+            let db = Arc::new(Database::open_in_memory().unwrap());
+            let provider = Arc::new(UserDataPathProvider::new(storage));
+            let dao = Arc::new(SqlPasteDao::new(
+                create_app_info("local".into()),
+                db.clone(),
+                provider.clone(),
+            ));
+            let tag_dao = Arc::new(SqlPasteTagDao::new(db));
+            Self {
+                dir,
+                provider,
+                dao,
+                tag_dao,
+            }
+        }
+    }
+
+    fn all_types() -> Vec<i32> {
+        vec![
+            PasteType::TEXT.code,
+            PasteType::URL.code,
+            PasteType::HTML.code,
+            PasteType::RTF.code,
+            PasteType::IMAGE.code,
+            PasteType::FILE.code,
+            PasteType::COLOR.code,
+        ]
+    }
+
+    #[test]
+    fn export_and_import_round_trip_text_and_nested_files() {
+        let src = Fixture::new();
+        let text_item = create::text(Vec::new(), "hello export import".into(), None);
+        let text_paste = PasteData {
+            app_instance_id: "remote-app".into(),
+            paste_type: PasteType::TEXT.code,
+            source: Some("Notes".into()),
+            size: text_item.size,
+            hash: text_item.hash.clone(),
+            paste_appear_item: Some(PasteItem::Text(text_item)),
+            paste_state: paste_state::LOADED,
+            create_time: 1_700_000_000_000,
+            ..PasteData::default()
+        };
+        let text_id = src
+            .dao
+            .create_paste_data(&text_paste, Some(paste_state::LOADED))
+            .unwrap();
+
+        // File paste with both a single file and a nested folder.
+        let source_files = src.dir.path().join("source_files");
+        fs::create_dir_all(source_files.join("folder/sub")).unwrap();
+        fs::write(source_files.join("a.txt"), b"hello").unwrap();
+        fs::write(source_files.join("folder/sub/b.txt"), b"nested").unwrap();
+        let mut tree = IndexMap::new();
+        tree.insert(
+            "a.txt".into(),
+            FileInfoTree::File {
+                size: 5,
+                hash: "ha".into(),
+            },
+        );
+        tree.insert(
+            "folder".into(),
+            FileInfoTree::Dir {
+                tree: IndexMap::new(),
+                size: 6,
+                hash: "hf".into(),
+            },
+        );
+        let files_item = create::files(
+            Vec::new(),
+            Some(source_files.to_string_lossy().into_owned()),
+            vec!["a.txt".into(), "folder".into()],
+            tree,
+            None,
+        );
+        let files_paste = PasteData {
+            app_instance_id: "remote-app".into(),
+            paste_type: PasteType::FILE.code,
+            size: files_item.size,
+            hash: files_item.hash.clone(),
+            paste_appear_item: Some(PasteItem::Files(files_item)),
+            paste_state: paste_state::LOADED,
+            create_time: 1_700_000_001_000,
+            ..PasteData::default()
+        };
+        src.dao
+            .create_paste_data(&files_paste, Some(paste_state::LOADED))
+            .unwrap();
+
+        let export_dir = src.dir.path().join("exports");
+        fs::create_dir_all(&export_dir).unwrap();
+        let outcome = export_pastes(
+            &src.dao,
+            &PasteExportRequest {
+                types: all_types(),
+                only_tagged: false,
+                max_file_size_bytes: None,
+                export_dir: export_dir.clone(),
+            },
+            |_| {},
+        );
+        let PasteExportOutcome::Success {
+            file_name,
+            exported_count,
+        } = outcome
+        else {
+            panic!("expected Success, got {outcome:?}");
+        };
+        assert_eq!(exported_count, 2);
+        let archive_path = export_dir.join(&file_name);
+        assert!(archive_path.exists());
+
+        // Import into a brand new database and managed storage root.
+        let dst = Fixture::new();
+        let import_outcome = import_pastes(&dst.dao, &archive_path, |_| {});
+        assert_eq!(
+            import_outcome,
+            PasteImportOutcome::Completed {
+                success_count: 2,
+                total_count: 2
+            }
+        );
+
+        let rows = dst.dao.get_paste_data_list(10).unwrap();
+        assert_eq!(rows.len(), 2);
+        let restored_files = rows
+            .iter()
+            .find(|r| r.paste_type == PasteType::FILE.code)
+            .unwrap();
+        let file_paths = get_file_paths(
+            restored_files.paste_appear_item.as_ref().unwrap(),
+            &dst.provider,
+        );
+        assert_eq!(file_paths.len(), 2);
+        assert_eq!(fs::read_to_string(&file_paths[0]).unwrap(), "hello");
+        assert_eq!(
+            fs::read_to_string(file_paths[1].join("sub/b.txt")).unwrap(),
+            "nested"
+        );
+        // Verify tagged-only export filter too.
+        let tag_id = src.tag_dao.create_paste_tag("pinned", 0xFF0000).unwrap();
+        src.tag_dao.switch_pin_paste_tag(text_id, tag_id).unwrap();
+        let tagged_dir = src.dir.path().join("exports_tagged");
+        fs::create_dir_all(&tagged_dir).unwrap();
+        let tagged_outcome = export_pastes(
+            &src.dao,
+            &PasteExportRequest {
+                types: all_types(),
+                only_tagged: true,
+                max_file_size_bytes: None,
+                export_dir: tagged_dir,
+            },
+            |_| {},
+        );
+        assert!(matches!(
+            tagged_outcome,
+            PasteExportOutcome::Success {
+                exported_count: 1,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn export_skips_oversized_or_missing_files_and_deletes_empty_archive() {
+        let src = Fixture::new();
+        let mut tree = IndexMap::new();
+        tree.insert(
+            "gone.bin".into(),
+            FileInfoTree::File {
+                size: 100,
+                hash: "h".into(),
+            },
+        );
+        let missing_item = create::files(
+            Vec::new(),
+            Some(src.dir.path().to_string_lossy().into_owned()),
+            vec!["gone.bin".into()],
+            tree,
+            None,
+        );
+        let missing_paste = PasteData {
+            app_instance_id: "remote-app".into(),
+            paste_type: PasteType::FILE.code,
+            size: missing_item.size,
+            hash: missing_item.hash.clone(),
+            paste_appear_item: Some(PasteItem::Files(missing_item)),
+            paste_state: paste_state::LOADED,
+            ..PasteData::default()
+        };
+        src.dao
+            .create_paste_data(&missing_paste, Some(paste_state::LOADED))
+            .unwrap();
+
+        let export_dir = src.dir.path().join("empty_out");
+        fs::create_dir_all(&export_dir).unwrap();
+        let outcome = export_pastes(
+            &src.dao,
+            &PasteExportRequest {
+                types: all_types(),
+                only_tagged: false,
+                max_file_size_bytes: Some(10),
+                export_dir: export_dir.clone(),
+            },
+            |_| {},
+        );
+        assert_eq!(outcome, PasteExportOutcome::Empty);
+        assert_eq!(fs::read_dir(&export_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn import_rejects_path_traversal_and_reclaims_missing_file_rows() {
+        let dst = Fixture::new();
+
+        // Build an archive with an escaping appInstanceId and a record whose file is missing.
+        let bad_escape = PasteData {
+            app_instance_id: "../../escape".into(),
+            paste_type: PasteType::FILE.code,
+            paste_appear_item: Some(PasteItem::Files(create::files(
+                Vec::new(),
+                None,
+                vec!["a.sh".into()],
+                IndexMap::from([(
+                    "a.sh".into(),
+                    FileInfoTree::File {
+                        size: 1,
+                        hash: "h".into(),
+                    },
+                )]),
+                None,
+            ))),
+            paste_collection: PasteCollection::default(),
+            paste_state: paste_state::LOADED,
+            ..PasteData::default()
+        };
+        let missing_file = PasteData {
+            app_instance_id: "remote-app".into(),
+            paste_type: PasteType::FILE.code,
+            paste_appear_item: Some(PasteItem::Files(create::files(
+                Vec::new(),
+                None,
+                vec!["missing.txt".into()],
+                IndexMap::from([(
+                    "missing.txt".into(),
+                    FileInfoTree::File {
+                        size: 5,
+                        hash: "h".into(),
+                    },
+                )]),
+                None,
+            ))),
+            paste_collection: PasteCollection::default(),
+            paste_state: paste_state::LOADED,
+            ..PasteData::default()
+        };
+
+        let archive_path = dst.dir.path().join("crafted.data");
+        {
+            let mut zip = ZipWriter::new(File::create(&archive_path).unwrap());
+            let opts = SimpleFileOptions::default();
+            zip.start_file("paste.data", opts).unwrap();
+            writeln!(
+                zip,
+                "{}",
+                STANDARD.encode(bad_escape.to_stored_json().as_bytes())
+            )
+            .unwrap();
+            writeln!(
+                zip,
+                "{}",
+                STANDARD.encode(missing_file.to_stored_json().as_bytes())
+            )
+            .unwrap();
+            zip.start_file("2.count", opts).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let outcome = import_pastes(&dst.dao, &archive_path, |_| {});
+        assert_eq!(
+            outcome,
+            PasteImportOutcome::Completed {
+                success_count: 0,
+                total_count: 2
+            }
+        );
+        // Active list must be empty and the missing-file row must be marked DELETED for cleanup.
+        assert!(dst.dao.get_paste_data_list(10).unwrap().is_empty());
+        assert!(
+            !dst.provider
+                .resolve(AppFileType::File)
+                .join("remote-app")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn export_and_import_preserves_empty_directory_and_empty_subdirectory() {
+        let src = Fixture::new();
+        let dst = Fixture::new();
+
+        let empty_dir = src
+            .provider
+            .resolve(AppFileType::File)
+            .join("local-app/2026-01-01/1/empty_dir");
+        let mixed_dir = src
+            .provider
+            .resolve(AppFileType::File)
+            .join("local-app/2026-01-01/1/mixed_dir");
+        fs::create_dir_all(&empty_dir).unwrap();
+        fs::create_dir_all(mixed_dir.join("nested_empty")).unwrap();
+        fs::write(mixed_dir.join("note.txt"), b"hello").unwrap();
+
+        let paste = PasteData {
+            app_instance_id: "local-app".into(),
+            paste_type: PasteType::FILE.code,
+            paste_appear_item: Some(PasteItem::Files(create::files(
+                Vec::new(),
+                None,
+                vec![
+                    "local-app/2026-01-01/1/empty_dir".into(),
+                    "local-app/2026-01-01/1/mixed_dir".into(),
+                ],
+                IndexMap::from([
+                    (
+                        "empty_dir".into(),
+                        FileInfoTree::Dir {
+                            size: 0,
+                            hash: "h-empty".into(),
+                            tree: IndexMap::new(),
+                        },
+                    ),
+                    (
+                        "mixed_dir".into(),
+                        FileInfoTree::Dir {
+                            size: 5,
+                            hash: "h-mixed".into(),
+                            tree: IndexMap::from([
+                                (
+                                    "nested_empty".into(),
+                                    FileInfoTree::Dir {
+                                        size: 0,
+                                        hash: "h-nested".into(),
+                                        tree: IndexMap::new(),
+                                    },
+                                ),
+                                (
+                                    "note.txt".into(),
+                                    FileInfoTree::File {
+                                        size: 5,
+                                        hash: "h-note".into(),
+                                    },
+                                ),
+                            ]),
+                        },
+                    ),
+                ]),
+                None,
+            ))),
+            size: 5,
+            hash: "h-empty-dirs".into(),
+            create_time: 1_700_000_000_000,
+            paste_state: paste_state::LOADED,
+            ..PasteData::default()
+        };
+        src.dao
+            .create_paste_data(&paste, Some(paste_state::LOADED))
+            .unwrap();
+
+        let export_dir = src.dir.path().join("out");
+        fs::create_dir_all(&export_dir).unwrap();
+        let export_outcome = export_pastes(
+            &src.dao,
+            &PasteExportRequest {
+                types: vec![PasteType::FILE.code],
+                only_tagged: false,
+                max_file_size_bytes: None,
+                export_dir: export_dir.clone(),
+            },
+            |_| {},
+        );
+        let PasteExportOutcome::Success {
+            file_name,
+            exported_count,
+        } = export_outcome
+        else {
+            panic!("expected Success, got {export_outcome:?}");
+        };
+        assert_eq!(exported_count, 1);
+
+        let import_outcome = import_pastes(&dst.dao, &export_dir.join(&file_name), |_| {});
+        assert_eq!(
+            import_outcome,
+            PasteImportOutcome::Completed {
+                success_count: 1,
+                total_count: 1,
+            }
+        );
+
+        let imported = dst.dao.get_paste_data_list(10).unwrap();
+        assert_eq!(imported.len(), 1);
+        let paths = get_file_paths(
+            imported[0].paste_appear_item.as_ref().unwrap(),
+            &dst.provider,
+        );
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].is_dir(), "empty top-level dir must be restored");
+        assert!(paths[1].is_dir(), "mixed dir must be restored");
+        assert!(
+            paths[1].join("nested_empty").is_dir(),
+            "empty subdirectory must be restored"
+        );
+        assert_eq!(fs::read(paths[1].join("note.txt")).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn add_file_to_zip_enables_zip64_for_4gib_sparse_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let big_file = dir.path().join("big.bin");
+        let normal_file = dir.path().join("small.txt");
+        {
+            let f = File::create(&big_file).unwrap();
+            f.set_len(4 * 1024 * 1024 * 1024).unwrap();
+        }
+        fs::write(&normal_file, b"hello").unwrap();
+
+        let archive_path = dir.path().join("zip64.data");
+        {
+            let mut zip = ZipWriter::new(BufWriter::new(File::create(&archive_path).unwrap()));
+            add_file_to_zip(&mut zip, "small.txt", &normal_file).unwrap();
+            add_file_to_zip(&mut zip, "big.bin", &big_file).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let mut archive =
+            ZipArchive::new(BufReader::new(File::open(&archive_path).unwrap())).unwrap();
+        assert_eq!(archive.len(), 2);
+        assert_eq!(archive.by_name("small.txt").unwrap().size(), 5);
+        assert_eq!(
+            archive.by_name("big.bin").unwrap().size(),
+            4 * 1024 * 1024 * 1024
+        );
+    }
+}

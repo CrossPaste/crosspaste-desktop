@@ -1,0 +1,358 @@
+//! Outbound paste delivery execution: local fan-out with bounded retries, direct send, and
+//! HTTP-to-WebSocket reverse-channel failover.
+//!
+//! Pure target eligibility, channel routing, retry backoff, and error-classification policies
+//! live in [`super::policy`].
+
+use std::collections::HashSet;
+
+use crosspaste_core::exception::StandardErrorCode as Code;
+use crosspaste_core::paste::PasteData;
+use crosspaste_storage::sync::SyncRuntimeInfo;
+use reqwest::header::{HeaderMap, HeaderValue};
+
+use crate::concurrency::lock;
+use crate::net::HostAndPort;
+use crate::net::client_api::{ClientApiError, ClientApiResult, request_unit};
+use crate::net::paste_client::Target;
+use crate::sync::paste_sync_queue::LocalSync;
+use crate::sync::sync_manager::SyncManager;
+
+use super::policy::{
+    CachedWsFailureAction, DeliveryRoute, HttpFailureAction, LocalBatchOutcome,
+    build_local_seen_set, classify_cached_ws_failure, decide_http_send_failure,
+    evaluate_local_batch_results, select_delivery_route, select_ws_fallback_error,
+    validate_send_local_request,
+};
+pub(super) use super::policy::{is_eligible_local_target, is_non_retriable};
+use super::{MAX_RELAY_IDS, PasteSyncService, RELAY_SEEN_HEADER};
+
+const MAX_SYNC_ATTEMPTS: usize = 3;
+
+impl PasteSyncService {
+    pub(super) async fn sync_local(&self, job: LocalSync) -> ClientApiResult<()> {
+        let Some(manager) = self.sync_manager.as_ref() else {
+            return Ok(());
+        };
+        let dao = self.dao.clone();
+        let paste_id = job.paste_id;
+        let paste = tokio::task::spawn_blocking(move || dao.get_no_delete_paste_data(paste_id))
+            .await
+            .map_err(storage_error)?
+            .map_err(storage_error)?;
+        let Some(paste) = paste.filter(|paste| !paste.remote) else {
+            return Ok(());
+        };
+        if !self.live_paste_sync_config().allows_paste(&paste) {
+            return Ok(());
+        }
+        let mut pending =
+            self.eligible_local_targets(manager, &paste, job.target_app_instance_ids.as_ref());
+        if pending.is_empty() {
+            return Ok(());
+        }
+        // Every candidate of this round counts as seen, including ones reached in an earlier
+        // attempt, so a receiver never relays back to them (Kotlin `SyncPasteTaskExecutor`).
+        let Some(seen) = build_local_seen_set(
+            &self.local_id,
+            pending.iter().map(|peer| peer.app_instance_id.as_str()),
+            MAX_RELAY_IDS,
+        ) else {
+            return Ok(());
+        };
+
+        for attempt in 0..MAX_SYNC_ATTEMPTS {
+            let sends = std::mem::take(&mut pending).into_iter().map(|peer| {
+                let paste = &paste;
+                let seen = &seen;
+                async move {
+                    let result = self.send(paste, &peer, seen).await;
+                    (peer.app_instance_id, result)
+                }
+            });
+            use futures_util::StreamExt;
+            let results: Vec<_> = futures_util::stream::iter(sends)
+                .buffer_unordered(4)
+                .collect()
+                .await;
+
+            for (peer_id, result) in &results {
+                if let Err(error) = result {
+                    if is_non_retriable(error) {
+                        tracing::debug!(
+                            paste_id,
+                            peer = %peer_id,
+                            ?error,
+                            "Local paste sync rejected (non-retriable)"
+                        );
+                    } else {
+                        tracing::debug!(
+                            paste_id,
+                            peer = %peer_id,
+                            attempt = attempt + 1,
+                            ?error,
+                            "Local paste sync failed"
+                        );
+                    }
+                }
+            }
+
+            let LocalBatchOutcome::RetryAfter {
+                delay,
+                failed_peer_ids,
+            } = evaluate_local_batch_results(
+                &results,
+                attempt,
+                MAX_SYNC_ATTEMPTS,
+                self.retry_base_delay,
+            )
+            else {
+                break;
+            };
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            // Stop retrying if the user deleted the row while waiting.
+            let dao = self.dao.clone();
+            let still_present =
+                tokio::task::spawn_blocking(move || dao.get_no_delete_paste_data(paste_id))
+                    .await
+                    .map_err(storage_error)?
+                    .map_err(storage_error)?
+                    .is_some();
+            if !still_present {
+                break;
+            }
+            pending = self.eligible_local_targets(manager, &paste, Some(&failed_peer_ids));
+            if pending.is_empty() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn eligible_local_targets(
+        &self,
+        manager: &SyncManager,
+        paste: &PasteData,
+        allowed: Option<&HashSet<String>>,
+    ) -> Vec<SyncRuntimeInfo> {
+        let is_file = paste.is_file_type();
+        manager
+            .get_sync_handlers()
+            .into_values()
+            .filter_map(|handler| {
+                let info = handler.current_sync_runtime_info();
+                if info.platform.is_extension() && is_file {
+                    tracing::debug!(
+                        peer = %info.app_instance_id,
+                        "Skipping file-type paste sync to browser extension"
+                    );
+                }
+                is_eligible_local_target(
+                    &self.local_id,
+                    &info,
+                    handler.current_version_relation(),
+                    is_file,
+                    allowed,
+                )
+                .then_some(info)
+            })
+            .collect()
+    }
+
+    pub async fn send_local(&self, paste_id: i64, peer: &str) -> ClientApiResult<()> {
+        let dao = self.dao.clone();
+        let peers = self.peers.clone();
+        let peer_id = peer.to_owned();
+        let (paste, info) = tokio::task::spawn_blocking(move || {
+            Ok::<_, crosspaste_storage::Error>((
+                dao.get_loaded_paste_data(paste_id)?,
+                peers.get_sync_runtime_info(&peer_id)?,
+            ))
+        })
+        .await
+        .map_err(storage_error)?
+        .map_err(storage_error)?;
+        let allows_paste = paste
+            .as_ref()
+            .is_some_and(|p| self.live_paste_sync_config().allows_paste(p));
+        let (paste, info) =
+            validate_send_local_request(paste.as_ref(), info.as_ref(), allows_paste)
+                .map_err(fail)?;
+        self.send(paste, info, &[self.local_id.clone(), peer.to_owned()])
+            .await
+    }
+
+    pub(super) async fn send(
+        &self,
+        paste: &PasteData,
+        peer: &SyncRuntimeInfo,
+        seen: &[String],
+    ) -> ClientApiResult<()> {
+        let id = &peer.app_instance_id;
+        match select_delivery_route(
+            paste.remote,
+            paste.is_file_type(),
+            peer,
+            self.file_push.is_some(),
+        ) {
+            DeliveryRoute::Reject(code) => Err(fail(code)),
+            DeliveryRoute::FilePush { address } => {
+                self.file_push
+                    .as_ref()
+                    .expect("file_push checked by select_delivery_route")
+                    .push_files_with_seen(paste.clone(), id, &address, seen)
+                    .await?;
+                Ok(())
+            }
+            DeliveryRoute::HttpWithWsFallback { address } => {
+                self.send_to_host_with_ws_fallback(paste, id, address, seen)
+                    .await
+            }
+            DeliveryRoute::WebSocketDirect { is_extension } => {
+                let seen = if is_extension {
+                    Vec::new()
+                } else {
+                    seen.to_vec()
+                };
+                self.sessions
+                    .send_paste(id, paste, seen, self.live_encrypt(), is_extension)
+                    .await
+            }
+        }
+    }
+
+    async fn send_to_host_with_ws_fallback(
+        &self,
+        paste: &PasteData,
+        id: &str,
+        address: HostAndPort,
+        seen: &[String],
+    ) -> ClientApiResult<()> {
+        let mut skip_ws_fallback = false;
+        if self.has_valid_reverse_channel_cache(id, &address) {
+            match self
+                .sessions
+                .send_paste(id, paste, seen.to_vec(), self.live_encrypt(), false)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) => match classify_cached_ws_failure(&error) {
+                    CachedWsFailureAction::FallbackToHttp {
+                        skip_ws_fallback: skip,
+                    } => {
+                        tracing::debug!(
+                            peer = id,
+                            %address,
+                            ?error,
+                            skip_ws_fallback = skip,
+                            "Cached WebSocket reverse channel unusable; falling back to HTTP"
+                        );
+                        self.clear_reverse_channel_endpoint(id);
+                        skip_ws_fallback = skip;
+                    }
+                    CachedWsFailureAction::SurfaceError => {
+                        // Explicit peer reply (retriable temporary error or terminal rejection):
+                        // surface it directly instead of stalling on a known-unreachable HTTP host.
+                        return Err(error);
+                    }
+                },
+            }
+        }
+
+        let mut headers = HeaderMap::new();
+        if let Ok(value) = HeaderValue::from_str(&seen.join(",")) {
+            headers.insert(RELAY_SEEN_HEADER, value);
+        }
+        let use_tls = self.client.peer_uses_tls(id);
+        let response = self
+            .client
+            .post_json(
+                paste,
+                Some(Target {
+                    app_instance_id: id,
+                    secure: !use_tls && self.live_encrypt(),
+                }),
+                &address.url_for_tls("sync/paste", use_tls),
+                self.http_send_timeout,
+                headers,
+                Some(16 * 1024),
+            )
+            .await;
+        if response
+            .as_ref()
+            .is_ok_and(|response| response.status == reqwest::StatusCode::UNPROCESSABLE_ENTITY)
+        {
+            self.clear_reverse_channel_endpoint(id);
+            return Ok(()); // Kotlin treats a peer's receive policy refusal as settled.
+        }
+        let http_result = request_unit(response);
+        if http_result.is_ok() {
+            self.clear_reverse_channel_endpoint(id);
+            return Ok(());
+        }
+        let http_error = http_result.unwrap_err();
+        let session_id = match decide_http_send_failure(
+            &http_error,
+            skip_ws_fallback,
+            self.sessions.current_session_id(id),
+        ) {
+            HttpFailureAction::FallbackToWs { session_id } => session_id,
+            HttpFailureAction::ReturnHttpError => return Err(http_error),
+        };
+        tracing::info!(
+            peer = id,
+            %address,
+            ?http_error,
+            "HTTP send failed, falling back to WebSocket reverse channel"
+        );
+        match self
+            .sessions
+            .send_paste(id, paste, seen.to_vec(), self.live_encrypt(), false)
+            .await
+        {
+            Ok(()) => {
+                self.record_reverse_channel_endpoint(id, address, session_id);
+                Ok(())
+            }
+            Err(ws_error) => Err(select_ws_fallback_error(http_error, ws_error)),
+        }
+    }
+
+    pub(super) fn has_valid_reverse_channel_cache(
+        &self,
+        peer: &str,
+        address: &HostAndPort,
+    ) -> bool {
+        let current_session = self.sessions.current_session_id(peer);
+        lock(&self.reverse_channel_endpoints).is_valid_and_prune(peer, address, current_session)
+    }
+
+    pub(super) fn record_reverse_channel_endpoint(
+        &self,
+        peer: &str,
+        address: HostAndPort,
+        session_id: u64,
+    ) {
+        let current_session = self.sessions.current_session_id(peer);
+        lock(&self.reverse_channel_endpoints).record_if_matching(
+            peer,
+            address,
+            session_id,
+            current_session,
+        );
+    }
+
+    fn clear_reverse_channel_endpoint(&self, peer: &str) {
+        lock(&self.reverse_channel_endpoints).clear(peer);
+    }
+}
+
+fn fail(code: Code) -> ClientApiError {
+    ClientApiError::with_code(code, code.name())
+}
+
+pub(super) fn storage_error(error: impl std::fmt::Display) -> ClientApiError {
+    ClientApiError::with_code(Code::SYNC_PASTE_ERROR, error.to_string())
+}

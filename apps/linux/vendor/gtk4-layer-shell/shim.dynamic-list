@@ -1,0 +1,11 @@
+{
+    wl_proxy_destroy;
+    wl_proxy_marshal_array_flags;
+    wl_proxy_marshal_flags;
+    wl_proxy_marshal;
+    wl_proxy_marshal_array;
+    wl_proxy_marshal_constructor;
+    wl_proxy_marshal_constructor_versioned;
+    wl_proxy_marshal_array_constructor;
+    wl_proxy_marshal_array_constructor_versioned;
+};

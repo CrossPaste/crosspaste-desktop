@@ -1,0 +1,506 @@
+use std::sync::Arc;
+
+use crosspaste_core::exception::StandardErrorCode as Code;
+use crosspaste_core::net::fail::FailResponse;
+use crosspaste_crypto::{SecureKeyPair, TlsIdentity};
+use crosspaste_storage::paste::SqlPasteDao;
+use crosspaste_storage::path::UserDataPathProvider;
+use crosspaste_storage::sync::sync_state;
+use crosspaste_storage::{DB_NAME, Database};
+
+use crate::app_info_factory::create_app_info;
+use crate::bootstrap::Bootstrap;
+use crate::config::AppConfig;
+use crate::routing::paste::PasteRouting;
+use crate::sync::push_session_manager::PushSessionManager;
+
+use super::AppModule;
+
+/// A started module serves the pairing routes on the port it reports, and stops serving on
+/// shutdown. No platform key store is touched: the key pair is generated here.
+#[tokio::test]
+async fn starts_serves_and_shuts_down() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let mut app = AppModule::new(Bootstrap {
+        user_dir: data_dir.path().to_path_buf(),
+        data_dir: data_dir.path().to_path_buf(),
+        app_instance_id: "module-test".into(),
+        secure_key_pair: SecureKeyPair::generate(),
+        tls_identity: TlsIdentity::generate(),
+        config: AppConfig {
+            port: 0,
+            enable_discovery: false,
+            enable_pasteboard_listening: false,
+            ..AppConfig::default()
+        },
+    })
+    .unwrap();
+    let pid_path = data_dir.path().join(crate::pid_file::PID_FILE_NAME);
+    assert!(!pid_path.exists());
+    let port = app.start().await.unwrap();
+    assert_ne!(port, 0);
+    assert!(app.discovery().is_some_and(|d| !d.is_active()));
+    assert_eq!(
+        std::fs::read_to_string(&pid_path).unwrap(),
+        std::process::id().to_string()
+    );
+
+    // A new client per request: a pooled connection would outlive the shutdown and fail
+    // as a closed connection, not a refused one.
+    let cancel = || {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("http://127.0.0.1:{port}/sync/pairing/v3/cancel"))
+            .header("appInstanceId", "peer")
+            .json(&serde_json::json!({"sessionId": "AAAAAAAAAAAAAAAAAAAAAA=="}))
+            .send()
+    };
+    assert_eq!(cancel().await.unwrap().status(), 200);
+
+    let pull = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!(
+            "http://127.0.0.1:{port}/pull/pasteBatchById?afterId=0"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pull.status(), 400);
+    assert_eq!(
+        pull.json::<FailResponse>().await.unwrap().error_code,
+        Code::NOT_FOUND_APP_INSTANCE_ID.code(),
+    );
+
+    // The production router exposes the upgrade endpoint and closes unknown peers.
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://127.0.0.1:{port}/ws/sync?appInstanceId=peer&targetAppInstanceId=module-test&authVersion=1"
+    ))
+    .await
+    .unwrap();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(3), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(response, Message::Close(Some(frame)) if frame.code == CloseCode::Policy));
+
+    app.shutdown().await;
+    assert!(!pid_path.exists());
+    let error = cancel().await.unwrap_err();
+    assert!(error.is_connect(), "{error}");
+}
+
+/// Shutdown tells a connected peer this device is leaving, over the WebSocket session,
+/// before it closes the sessions and the server.
+#[tokio::test]
+async fn shutdown_tells_peers_over_their_session_before_closing_it() {
+    use crate::net::ws::{PeerNotice, WsClientConnector, ws_routing};
+    use crate::sync::test_support::{Device, LOOPBACK, host, wait_until};
+    use crosspaste_storage::secure::SqlSecureDao;
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let key_pair = SecureKeyPair::generate();
+    // "module-test" sorts first, so this device dials the peer's WebSocket.
+    let peer = Device::new("zz-peer");
+    peer.secure_store
+        .save_crypt_public_key("module-test", &key_pair.crypt_public_key_bytes())
+        .unwrap();
+    SqlSecureDao::new(Arc::new(
+        Database::open(&data_dir.path().join(DB_NAME)).unwrap(),
+    ))
+    .save_crypt_public_key(
+        peer.id(),
+        &peer.secure_store.secure_key_pair().crypt_public_key_bytes(),
+    )
+    .unwrap();
+    // The peer's manager is not started, so only a WebSocket notice reaches the queue
+    // checked below: an HTTP notice finds no handler and is dropped.
+    let peer_ws = WsClientConnector::new(
+        peer.app_info.clone(),
+        peer.secure_store.clone(),
+        Arc::default(),
+    );
+    let mut notices = peer_ws.sessions().take_notices().unwrap();
+    let peer_server = peer
+        .serve_routes(peer.sync_manager(), ws_routing(peer_ws.clone()))
+        .await;
+
+    let mut app = AppModule::new(Bootstrap {
+        user_dir: data_dir.path().into(),
+        data_dir: data_dir.path().into(),
+        app_instance_id: "module-test".into(),
+        secure_key_pair: key_pair,
+        tls_identity: TlsIdentity::generate(),
+        config: AppConfig {
+            port: 0,
+            enable_discovery: false,
+            enable_pasteboard_listening: false,
+            ..AppConfig::default()
+        },
+    })
+    .unwrap();
+    app.start().await.unwrap();
+    let info = peer
+        .sync_info_factory
+        .create_sync_info(vec![host(LOOPBACK, 1)])
+        .await;
+    app.sync_runtime_info_dao()
+        .insert_or_update_sync_info(
+            &info,
+            Some(&crosspaste_storage::sync::ConnectInfo {
+                network_prefix_length: 8,
+                host_address: LOOPBACK.into(),
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        app.sync_runtime_info_dao()
+            .get_sync_runtime_info(peer.id())
+            .unwrap()
+            .unwrap()
+            .port,
+        i32::from(peer_server.port)
+    );
+    // Both ends: the dialing side registers its session after the acceptor does, and
+    // until then the notice would take the HTTP fallback.
+    wait_until(|| {
+        peer_ws.sessions().is_connected("module-test") && app.ws_sessions().is_connected(peer.id())
+    })
+    .await;
+
+    app.shutdown().await;
+
+    let notice = tokio::time::timeout(std::time::Duration::from_secs(5), notices.recv())
+        .await
+        .unwrap();
+    assert!(matches!(
+        notice,
+        Some(PeerNotice::Exit { ref peer, .. }) if peer == "module-test"
+    ));
+    peer_ws.sessions().stop().await;
+}
+
+/// An extension's file paste arrives over the session it opened, and the files are pulled
+/// back over it.
+#[tokio::test]
+async fn files_from_an_extension_are_pulled_over_its_session() {
+    use crate::net::ws::test_support::{ExtensionSession, extension_file_paste};
+    use crate::sync::test_support::{Device, wait_until};
+    use crosspaste_core::net::ws::message_type;
+    use crosspaste_core::paste::paste_state;
+    use crosspaste_core::platform::Platform;
+    use crosspaste_storage::secure::SqlSecureDao;
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let key_pair = SecureKeyPair::generate();
+    let extension = Device::new("extension");
+    extension
+        .secure_store
+        .save_crypt_public_key("module-test", &key_pair.crypt_public_key_bytes())
+        .unwrap();
+    SqlSecureDao::new(Arc::new(
+        Database::open(&data_dir.path().join(DB_NAME)).unwrap(),
+    ))
+    .save_crypt_public_key(
+        extension.id(),
+        &extension
+            .secure_store
+            .secure_key_pair()
+            .crypt_public_key_bytes(),
+    )
+    .unwrap();
+    let mut app = AppModule::new(Bootstrap {
+        user_dir: data_dir.path().into(),
+        data_dir: data_dir.path().into(),
+        app_instance_id: "module-test".into(),
+        secure_key_pair: key_pair,
+        tls_identity: TlsIdentity::generate(),
+        config: AppConfig {
+            port: 0,
+            enable_discovery: false,
+            enable_pasteboard_listening: false,
+            ..AppConfig::default()
+        },
+    })
+    .unwrap();
+    let port = app.start().await.unwrap();
+    let mut info = extension
+        .sync_info_factory
+        .create_sync_info(Vec::new())
+        .await;
+    info.endpoint_info.platform.name = Platform::CHROME_EXTENSION.into();
+    app.sync_runtime_info_dao()
+        .insert_or_update_sync_info(&info, None)
+        .unwrap();
+    wait_until(|| {
+        app.sync_manager()
+            .get_sync_handler(extension.id())
+            .is_some()
+    })
+    .await;
+
+    let mut session = ExtensionSession::connect(port, &extension, "module-test").await;
+    wait_until(|| {
+        app.sync_runtime_info_dao()
+            .get_sync_runtime_info(extension.id())
+            .unwrap()
+            .is_some_and(|info| info.connect_state == sync_state::CONNECTED)
+    })
+    .await;
+    session
+        .push(&extension_file_paste(
+            extension.id(),
+            &[("notes.txt", b"hello")],
+        ))
+        .await;
+    session
+        .answer(|_| (message_type::FILE_PULL_RESPONSE, b"hello".to_vec()))
+        .await;
+    wait_until(|| {
+        app.paste_dao()
+            .get_paste_data_list(10)
+            .unwrap()
+            .first()
+            .is_some_and(|row| row.paste_state == paste_state::LOADED)
+    })
+    .await;
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn starts_when_interrupted_receive_cleanup_fails() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let mut app = AppModule::new(Bootstrap {
+        user_dir: data_dir.path().to_path_buf(),
+        data_dir: data_dir.path().to_path_buf(),
+        app_instance_id: "module-test".into(),
+        secure_key_pair: SecureKeyPair::generate(),
+        tls_identity: TlsIdentity::generate(),
+        config: AppConfig {
+            port: 0,
+            enable_discovery: false,
+            enable_pasteboard_listening: false,
+            ..AppConfig::default()
+        },
+    })
+    .unwrap();
+    let database = Arc::new(Database::open(&data_dir.path().join(DB_NAME)).unwrap());
+    let dao = SqlPasteDao::new(
+        create_app_info("module-test".into()),
+        database.clone(),
+        Arc::new(UserDataPathProvider::new(data_dir.path().to_path_buf())),
+    );
+    let id = dao
+        .create_paste_data(
+            &crosspaste_core::paste::PasteData {
+                app_instance_id: "phone".into(),
+                remote: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    database
+        .connection()
+        .execute_batch(
+            "CREATE TRIGGER fail_startup_cleanup BEFORE UPDATE OF pasteState ON PasteDataEntity
+BEGIN SELECT RAISE(ABORT, 'injected startup cleanup failure'); END;",
+        )
+        .unwrap();
+
+    assert_ne!(app.start().await.unwrap(), 0);
+    assert!(dao.get_loading_paste_data(id).unwrap().is_some());
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn sends_a_loaded_local_file_only_to_a_connected_peer_with_permission() {
+    use std::fs;
+
+    use crate::sync::test_support::{Device, LOOPBACK, wait_until};
+    use crosspaste_core::paste::{
+        FileInfoTree, PasteData, PasteItem, PasteType, create, paste_state,
+    };
+
+    let sender_root = tempfile::tempdir().unwrap();
+    let receiver_root = tempfile::tempdir().unwrap();
+    let receiver = Device::new("receiver");
+    receiver.know_as("sender", 1, Vec::new(), sync_state::DISCONNECTED, None);
+    let manager = receiver.sync_manager();
+    manager.start();
+    wait_until(|| manager.get_sync_handler("sender").is_some()).await;
+    let paths = Arc::new(UserDataPathProvider::new(receiver_root.path().into()));
+    let received = Arc::new(SqlPasteDao::new(
+        receiver.app_info.clone(),
+        receiver.database.clone(),
+        paths.clone(),
+    ));
+    let sessions = Arc::new(PushSessionManager::new(
+        received.clone(),
+        paths.clone(),
+        receiver.secure_store.secure_key_pair().clone(),
+        &AppConfig::default(),
+    ));
+    let server = receiver
+        .serve_routes(
+            manager.clone(),
+            crate::routing::paste::paste_routing(Arc::new(PasteRouting::new(
+                receiver.id().into(),
+                manager.clone(),
+                received.clone(),
+                8,
+                sessions,
+            ))),
+        )
+        .await;
+    let mut app = AppModule::new(Bootstrap {
+        user_dir: sender_root.path().into(),
+        data_dir: sender_root.path().into(),
+        app_instance_id: "sender".into(),
+        secure_key_pair: SecureKeyPair::generate(),
+        tls_identity: TlsIdentity::generate(),
+        config: AppConfig::default(),
+    })
+    .unwrap();
+    let info = receiver
+        .sync_info_factory
+        .create_sync_info(Vec::new())
+        .await;
+    app.sync_runtime_info_dao()
+        .insert_or_update_sync_info(&info, None)
+        .unwrap();
+    let mut peer = app
+        .sync_runtime_info_dao()
+        .get_sync_runtime_info(receiver.id())
+        .unwrap()
+        .unwrap();
+    peer.connect_host_address = Some(LOOPBACK.into());
+    peer.connect_network_prefix_length = Some(8);
+    peer.port = i32::from(server.port);
+    peer.connect_state = sync_state::DISCONNECTED;
+    app.sync_runtime_info_dao()
+        .update_connect_info(&peer)
+        .unwrap();
+    let payload = b"file from existing history";
+    fs::write(sender_root.path().join("report.bin"), payload).unwrap();
+    let files = create::files(
+        Vec::new(),
+        Some(sender_root.path().to_str().unwrap().into()),
+        vec!["report.bin".into()],
+        [(
+            "report.bin".into(),
+            FileInfoTree::File {
+                size: payload.len() as i64,
+                hash: "fixture".into(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        None,
+    );
+    let paste = PasteData {
+        app_instance_id: "sender".into(),
+        paste_type: PasteType::FILE.code,
+        hash: files.hash.clone(),
+        size: files.size,
+        paste_appear_item: Some(PasteItem::Files(files)),
+        ..Default::default()
+    };
+    let id = app
+        .paste_dao()
+        .create_paste_data(&paste, Some(paste_state::LOADED))
+        .unwrap();
+    assert_eq!(
+        app.send_file_paste(id, receiver.id())
+            .await
+            .unwrap_err()
+            .error_code(),
+        Some(Code::CANT_GET_SYNC_ADDRESS.code())
+    );
+    peer.connect_state = sync_state::CONNECTED;
+    app.sync_runtime_info_dao()
+        .update_connect_info(&peer)
+        .unwrap();
+    peer.allow_send = false;
+    app.sync_runtime_info_dao()
+        .update_allow_send(&peer)
+        .unwrap();
+    assert_eq!(
+        app.send_file_paste(id, receiver.id())
+            .await
+            .unwrap_err()
+            .error_code(),
+        Some(Code::SYNC_NOT_ALLOW_SEND_BY_USER.code())
+    );
+    peer.allow_send = true;
+    app.sync_runtime_info_dao()
+        .update_allow_send(&peer)
+        .unwrap();
+    let remote_id = app
+        .paste_dao()
+        .create_paste_data(
+            &PasteData {
+                remote: true,
+                ..paste
+            },
+            Some(paste_state::LOADED),
+        )
+        .unwrap();
+    assert_eq!(
+        app.send_file_paste(remote_id, receiver.id())
+            .await
+            .unwrap_err()
+            .error_code(),
+        Some(Code::SYNC_PASTE_NOT_FOUND_DATA.code())
+    );
+
+    let text_id = app
+        .paste_dao()
+        .create_paste_data(
+            &PasteData {
+                app_instance_id: "sender".into(),
+                paste_type: PasteType::TEXT.code,
+                paste_appear_item: Some(PasteItem::Text(create::text(
+                    Vec::new(),
+                    "text".into(),
+                    None,
+                ))),
+                ..Default::default()
+            },
+            Some(paste_state::LOADED),
+        )
+        .unwrap();
+    assert_eq!(
+        app.send_file_paste(text_id, receiver.id())
+            .await
+            .unwrap_err()
+            .error_code(),
+        Some(Code::PUSH_NOT_FILE_TYPE.code())
+    );
+    app.sync.paste_sync_config.enable_sync_file = false;
+    assert_eq!(
+        app.send_file_paste(id, receiver.id())
+            .await
+            .unwrap_err()
+            .error_code(),
+        Some(Code::SYNC_NOT_ALLOW_SEND_BY_APP.code())
+    );
+    app.sync.paste_sync_config.enable_sync_file = true;
+    assert!(received.get_paste_data_list(10).unwrap().is_empty());
+
+    app.send_file_paste(id, receiver.id()).await.unwrap();
+    let row = received.get_latest_loaded_paste_data().unwrap().unwrap();
+    let files = crosspaste_storage::paste::files::get_file_paths(
+        row.paste_appear_item.as_ref().unwrap(),
+        &paths,
+    );
+    assert_eq!(fs::read(&files[0]).unwrap(), payload);
+    assert_eq!(received.pull_after_id("sender").unwrap(), Some(id));
+    manager.stop();
+}

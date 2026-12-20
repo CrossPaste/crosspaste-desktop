@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!--
+        CrossPaste Native Desktop runs with Hardened Runtime enabled and requires
+        no weakened security exceptions (unlike the legacy JVM build, which needed
+        allow-jit and allow-unsigned-executable-memory). Plugins execute as
+        external child processes rather than in-process dlopen libraries.
+    -->
+</dict>
+</plist>

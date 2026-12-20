@@ -1,7 +1,7 @@
 #!/bin/sh
 # Starts the CrossPaste headless daemon with the MCP server enabled, waits for
-# its SSE endpoint, then bridges it to stdio with supergateway. Used by
-# glama/Dockerfile and by the Glama-hosted build (CMD ["sh", "glama/entrypoint.sh"]).
+# its MCP endpoint, then bridges it to stdio with supergateway. Used by
+# glama/Dockerfile and by the Glama-hosted build.
 # Daemon output goes to stderr so stdout stays clean for the MCP protocol.
 set -eu
 

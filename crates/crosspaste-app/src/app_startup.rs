@@ -1,0 +1,1494 @@
+//! Launch-at-login service, ported from Kotlin `DesktopAppStartUpService` / `MacAppStartUpService` /
+//! `WindowsAppStartUpService` / `LinuxAppStartUpService`.
+//!
+//! Only interactive GUI sessions invoke this service (Kotlin guards `followConfig()` behind
+//! `!headless`), and non-production (`debug_assertions`) builds are a no-op so development
+//! never modifies the user's real `~/Library/LaunchAgents`, Windows `HKCU\...\Run`, or Linux
+//! `~/.config/autostart` entry.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use crosspaste_core::app_info::APP_NAME;
+
+use crate::config::ConfigManager;
+use crate::paths;
+use crate::persist::OneFilePersist;
+
+static LAUNCH_AT_LOGIN_SYNC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// Serializes OS launch-at-login registration updates and always reads the latest committed
+/// `enable_auto_start_up` value inside the lock so neither startup initialization nor concurrent
+/// CLI/UI writes can overwrite a newer setting with a stale boolean.
+pub fn sync_launch_at_login_from_config(config_manager: &ConfigManager) {
+    sync_launch_at_login_with(config_manager, |enabled| {
+        match DesktopAppStartUpService::for_current_app() {
+            Ok(startup) => startup.follow_config(enabled),
+            Err(error) => {
+                tracing::warn!(%error, "Failed to update launch-at-login registration");
+            }
+        }
+    });
+}
+
+fn sync_launch_at_login_with(config_manager: &ConfigManager, apply: impl FnOnce(bool)) {
+    let _guard = LAUNCH_AT_LOGIN_SYNC_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let enabled = config_manager.current().enable_auto_start_up;
+    apply(enabled);
+}
+
+/// macOS bundle identifier used by Kotlin (`-Dmac.bundleID=com.crosspaste.mac`).
+/// The packaged macOS app's `CFBundleIdentifier` must match this value (or read it from
+/// `NSBundle.mainBundle.bundleIdentifier` once app bundling lands).
+pub const MACOS_BUNDLE_ID: &str = "com.crosspaste.mac";
+const LAUNCH_AGENTS_REL_DIR: &str = "Library/LaunchAgents";
+const MINIMIZE_ARG: &str = "--minimize";
+
+/// Microsoft Store Package Family Name used by Kotlin (`WindowsAppStartUpService.PFN`).
+pub const WINDOWS_STORE_PFN: &str = "ShenzhenCompileFutureTech.CrossPaste_gphsk9mrjnczc";
+/// HKCU registry subkey for per-user Windows login startup entries.
+pub const WINDOWS_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const WINDOWS_APPS_PREFIX: &str = r"C:\Program Files\WindowsApps";
+
+/// macOS LaunchAgent manager (`~/Library/LaunchAgents/<bundleID>.plist`).
+pub struct MacAppStartUpService {
+    plist_path: PathBuf,
+    bundle_id: String,
+    executable_path: PathBuf,
+}
+
+impl MacAppStartUpService {
+    pub fn new(
+        home_dir: &Path,
+        bundle_id: impl Into<String>,
+        executable_path: impl Into<PathBuf>,
+    ) -> Self {
+        let bundle_id = bundle_id.into();
+        let plist_path = home_dir
+            .join(LAUNCH_AGENTS_REL_DIR)
+            .join(format!("{bundle_id}.plist"));
+        Self {
+            plist_path,
+            bundle_id,
+            executable_path: executable_path.into(),
+        }
+    }
+
+    pub fn for_current_app() -> io::Result<Self> {
+        let home_dir = paths::home_dir()?;
+        let executable_path = std::env::current_exe()?;
+        Ok(Self::new(&home_dir, MACOS_BUNDLE_ID, executable_path))
+    }
+
+    pub fn plist_path(&self) -> &Path {
+        &self.plist_path
+    }
+
+    pub fn follow_config(&self, enable_auto_start_up: bool) {
+        if enable_auto_start_up {
+            self.make_auto_start_up();
+        } else {
+            self.remove_auto_start_up();
+        }
+    }
+
+    pub fn is_auto_start_up(&self) -> bool {
+        self.plist_path.exists()
+    }
+
+    pub fn make_auto_start_up(&self) {
+        if self.is_auto_start_up() {
+            return;
+        }
+        tracing::info!(path = %self.plist_path.display(), "Make auto startup");
+        let content = render_launch_agent_plist(&self.bundle_id, &self.executable_path);
+        if let Err(error) =
+            OneFilePersist::new(self.plist_path.clone()).save_bytes(content.as_bytes())
+        {
+            tracing::error!(
+                path = %self.plist_path.display(),
+                %error,
+                "Failed to make auto startup"
+            );
+        }
+    }
+
+    pub fn remove_auto_start_up(&self) {
+        if !self.is_auto_start_up() {
+            return;
+        }
+        tracing::info!(path = %self.plist_path.display(), "Remove auto startup");
+        match fs::remove_file(&self.plist_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::error!(
+                    path = %self.plist_path.display(),
+                    %error,
+                    "Failed to remove auto startup"
+                );
+            }
+        }
+    }
+}
+
+/// Returns whether `exe_path` looks like a Microsoft Store packaged install under
+/// `C:\Program Files\WindowsApps` (matching Kotlin `WindowsProcessUtils.isInstalledFromMicrosoftStore`).
+pub fn is_windows_microsoft_store_path(exe_path: &Path) -> bool {
+    let raw = exe_path.to_string_lossy();
+    let normalized = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let bytes = normalized.as_bytes();
+    let prefix = WINDOWS_APPS_PREFIX.as_bytes();
+    if bytes.len() < prefix.len() {
+        return false;
+    }
+    if !bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return false;
+    }
+    bytes.len() == prefix.len() || matches!(bytes[prefix.len()], b'\\' | b'/')
+}
+
+/// Formats the `REG_SZ` value stored under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+pub fn format_windows_startup_command(exe_path: &Path, is_microsoft_store: bool) -> String {
+    if is_microsoft_store {
+        format!(r"explorer.exe shell:appsFolder\{WINDOWS_STORE_PFN}!{APP_NAME}")
+    } else {
+        format!("\"{}\" {MINIMIZE_ARG}", exe_path.display())
+    }
+}
+
+/// Windows per-user Run registry manager (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
+pub struct WindowsAppStartUpService {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    subkey: String,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    value_name: String,
+    executable_path: PathBuf,
+    is_microsoft_store: bool,
+}
+
+impl WindowsAppStartUpService {
+    pub fn new(executable_path: impl Into<PathBuf>, is_microsoft_store: bool) -> Self {
+        Self::with_registry_target(
+            WINDOWS_RUN_SUBKEY,
+            APP_NAME,
+            executable_path,
+            is_microsoft_store,
+        )
+    }
+
+    pub fn with_registry_target(
+        subkey: impl Into<String>,
+        value_name: impl Into<String>,
+        executable_path: impl Into<PathBuf>,
+        is_microsoft_store: bool,
+    ) -> Self {
+        Self {
+            subkey: subkey.into(),
+            value_name: value_name.into(),
+            executable_path: executable_path.into(),
+            is_microsoft_store,
+        }
+    }
+
+    pub fn for_current_app() -> io::Result<Self> {
+        let executable_path = std::env::current_exe()?;
+        let is_microsoft_store = is_windows_microsoft_store_path(&executable_path);
+        Ok(Self::new(executable_path, is_microsoft_store))
+    }
+
+    pub fn expected_reg_value(&self) -> String {
+        format_windows_startup_command(&self.executable_path, self.is_microsoft_store)
+    }
+
+    pub fn follow_config(&self, enable_auto_start_up: bool) {
+        if enable_auto_start_up {
+            self.make_auto_start_up();
+        } else {
+            self.remove_auto_start_up();
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn is_auto_start_up(&self) -> bool {
+        match win_reg::read_hkcu_string(&self.subkey, &self.value_name) {
+            Ok(Some(value)) => value
+                .trim()
+                .eq_ignore_ascii_case(&self.expected_reg_value()),
+            Ok(None) => false,
+            Err(error) => {
+                tracing::error!(
+                    subkey = %self.subkey,
+                    value_name = %self.value_name,
+                    %error,
+                    "Failed to query Windows auto startup registry value"
+                );
+                false
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn is_auto_start_up(&self) -> bool {
+        false
+    }
+
+    #[cfg(windows)]
+    pub fn make_auto_start_up(&self) {
+        if self.is_auto_start_up() {
+            return;
+        }
+        let value = self.expected_reg_value();
+        tracing::info!(
+            subkey = %self.subkey,
+            value_name = %self.value_name,
+            value = %value,
+            "Make Windows auto startup"
+        );
+        if let Err(error) = win_reg::write_hkcu_string(&self.subkey, &self.value_name, &value) {
+            tracing::error!(
+                subkey = %self.subkey,
+                value_name = %self.value_name,
+                %error,
+                "Failed to make Windows auto startup"
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn make_auto_start_up(&self) {}
+
+    #[cfg(windows)]
+    pub fn remove_auto_start_up(&self) {
+        // Delete any existing entry under `value_name`, including legacy Kotlin Run entries whose
+        // command line did not pass `--minimize` or quotes.
+        match win_reg::read_hkcu_string(&self.subkey, &self.value_name) {
+            Ok(None) => return,
+            Ok(Some(_)) => {}
+            Err(error) => {
+                tracing::error!(
+                    subkey = %self.subkey,
+                    value_name = %self.value_name,
+                    %error,
+                    "Failed to inspect Windows auto startup registry value before removal"
+                );
+            }
+        }
+        tracing::info!(
+            subkey = %self.subkey,
+            value_name = %self.value_name,
+            "Remove Windows auto startup"
+        );
+        if let Err(error) = win_reg::delete_hkcu_value(&self.subkey, &self.value_name) {
+            tracing::error!(
+                subkey = %self.subkey,
+                value_name = %self.value_name,
+                %error,
+                "Failed to remove Windows auto startup"
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn remove_auto_start_up(&self) {}
+}
+
+#[cfg(windows)]
+use crosspaste_platform::windows_env as win_reg;
+
+/// Linux XDG autostart desktop entry filename used by Kotlin (`LinuxAppStartUpService`).
+pub const LINUX_AUTOSTART_FILE: &str = "crosspaste.desktop";
+const LINUX_AUTOSTART_REL_DIR: &str = ".config/autostart";
+
+/// Linux XDG autostart manager (`$XDG_CONFIG_HOME/autostart/crosspaste.desktop`, defaulting to
+/// `~/.config/autostart/crosspaste.desktop`), ported from Kotlin `LinuxAppStartUpService`.
+pub struct LinuxAppStartUpService {
+    desktop_file_path: PathBuf,
+    executable_path: PathBuf,
+    appimage_extract_and_run: bool,
+}
+
+impl LinuxAppStartUpService {
+    pub fn new(home_dir: &Path, executable_path: impl Into<PathBuf>) -> Self {
+        let desktop_file_path = home_dir
+            .join(LINUX_AUTOSTART_REL_DIR)
+            .join(LINUX_AUTOSTART_FILE);
+        Self {
+            desktop_file_path,
+            executable_path: executable_path.into(),
+            appimage_extract_and_run: false,
+        }
+    }
+
+    pub fn with_config_dir(config_dir: &Path, executable_path: impl Into<PathBuf>) -> Self {
+        let desktop_file_path = config_dir.join("autostart").join(LINUX_AUTOSTART_FILE);
+        Self {
+            desktop_file_path,
+            executable_path: executable_path.into(),
+            appimage_extract_and_run: false,
+        }
+    }
+
+    pub fn with_appimage_extract_and_run(mut self, enabled: bool) -> Self {
+        self.appimage_extract_and_run = enabled;
+        self
+    }
+
+    pub fn for_current_app() -> io::Result<Self> {
+        let current_exe = std::env::current_exe()?;
+        let resolved = resolve_linux_persistent_executable_info(
+            &current_exe,
+            std::env::var_os("APPIMAGE").as_deref(),
+            std::env::var_os("APPDIR").as_deref(),
+            std::env::var_os("APPIMAGE_EXTRACT_AND_RUN").as_deref(),
+        );
+        let service = if let Some(xdg_config) = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            Self::with_config_dir(&xdg_config, resolved.path)
+        } else {
+            let home_dir = paths::home_dir()?;
+            Self::new(&home_dir, resolved.path)
+        };
+        Ok(service.with_appimage_extract_and_run(resolved.appimage_extract_and_run))
+    }
+
+    pub fn desktop_file_path(&self) -> &Path {
+        &self.desktop_file_path
+    }
+
+    pub fn follow_config(&self, enable_auto_start_up: bool) {
+        if enable_auto_start_up {
+            self.make_auto_start_up();
+        } else {
+            self.remove_auto_start_up();
+        }
+    }
+
+    pub fn is_auto_start_up(&self) -> bool {
+        self.desktop_file_path.exists()
+    }
+
+    pub fn make_auto_start_up(&self) {
+        let content = if let Ok(existing) = fs::read_to_string(&self.desktop_file_path) {
+            let Some(refreshed) = refresh_linux_autostart_desktop(
+                &existing,
+                &self.executable_path,
+                self.appimage_extract_and_run,
+            ) else {
+                return;
+            };
+            if refreshed == existing {
+                return;
+            }
+            refreshed
+        } else {
+            render_linux_autostart_desktop(&self.executable_path, self.appimage_extract_and_run)
+        };
+        tracing::info!(
+            path = %self.desktop_file_path.display(),
+            "Make Linux auto startup"
+        );
+        if let Err(error) =
+            OneFilePersist::new(self.desktop_file_path.clone()).save_bytes(content.as_bytes())
+        {
+            tracing::error!(
+                path = %self.desktop_file_path.display(),
+                %error,
+                "Failed to make Linux auto startup"
+            );
+        }
+    }
+
+    pub fn remove_auto_start_up(&self) {
+        if !self.is_auto_start_up() {
+            return;
+        }
+        tracing::info!(
+            path = %self.desktop_file_path.display(),
+            "Remove Linux auto startup"
+        );
+        match fs::remove_file(&self.desktop_file_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::error!(
+                    path = %self.desktop_file_path.display(),
+                    %error,
+                    "Failed to remove Linux auto startup"
+                );
+            }
+        }
+    }
+}
+
+/// Resolved persistent Linux launch target plus AppImage runtime mode metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxPersistentExecutable {
+    pub path: PathBuf,
+    pub is_appimage: bool,
+    pub appimage_extract_and_run: bool,
+}
+
+/// Detects whether an AppImage process is running in extract-and-run mode (for environments
+/// without FUSE such as Ubuntu without `libfuse2` or containers), either via
+/// `APPIMAGE_EXTRACT_AND_RUN` or via the AppImage Type-2 runtime's `appimage_extracted_*` dir.
+pub fn is_appimage_extract_and_run(appdir: &Path, extract_env: Option<&std::ffi::OsStr>) -> bool {
+    if let Some(raw) = extract_env.and_then(|v| v.to_str()) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && trimmed != "0"
+            && !trimmed.eq_ignore_ascii_case("false")
+            && !trimmed.eq_ignore_ascii_case("no")
+        {
+            return true;
+        }
+    }
+    appdir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("appimage_extracted_"))
+}
+
+/// Resolves the persistent executable path and AppImage runtime flags for Linux autostart and
+/// AppImage-aware launchers.
+///
+/// When running inside an AppImage (`APPIMAGE` and `APPDIR` are set by the AppImage runtime and
+/// `current_exe` resides inside `APPDIR`), returns the validated outer `APPIMAGE` file path so the
+/// entry does not point at an ephemeral `/tmp/.mount_*` or `/tmp/appimage_extracted_*` path.
+pub fn resolve_linux_persistent_executable_info(
+    current_exe: &Path,
+    appimage: Option<&std::ffi::OsStr>,
+    appdir: Option<&std::ffi::OsStr>,
+    extract_env: Option<&std::ffi::OsStr>,
+) -> LinuxPersistentExecutable {
+    if let (Some(appimage_os), Some(appdir_os)) = (appimage, appdir)
+        && !appimage_os.is_empty()
+        && !appdir_os.is_empty()
+    {
+        let appimage_path = PathBuf::from(appimage_os);
+        let appdir_path = PathBuf::from(appdir_os);
+        if appimage_path.is_absolute()
+            && appimage_path.is_file()
+            && appdir_path.is_absolute()
+            && appdir_path.is_dir()
+        {
+            let exe_cmp =
+                fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf());
+            let dir_cmp = fs::canonicalize(&appdir_path).unwrap_or_else(|_| appdir_path.clone());
+            if exe_cmp.starts_with(&dir_cmp) {
+                let extract_and_run = is_appimage_extract_and_run(&appdir_path, extract_env);
+                return LinuxPersistentExecutable {
+                    path: appimage_path,
+                    is_appimage: true,
+                    appimage_extract_and_run: extract_and_run,
+                };
+            }
+        }
+    }
+    LinuxPersistentExecutable {
+        path: current_exe.to_path_buf(),
+        is_appimage: false,
+        appimage_extract_and_run: false,
+    }
+}
+
+/// Convenience wrapper returning only the persistent executable path.
+pub fn resolve_linux_persistent_executable(
+    current_exe: &Path,
+    appimage: Option<&std::ffi::OsStr>,
+    appdir: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    resolve_linux_persistent_executable_info(current_exe, appimage, appdir, None).path
+}
+
+const APPIMAGE_EXTRACT_AND_RUN_ARG: &str = "--appimage-extract-and-run";
+
+fn render_linux_autostart_exec_value(
+    executable_path: &Path,
+    appimage_extract_and_run: bool,
+) -> String {
+    let exe_arg = format_desktop_exec_arg(&executable_path.to_string_lossy());
+    let exec_cmd = if appimage_extract_and_run {
+        format!("{exe_arg} {APPIMAGE_EXTRACT_AND_RUN_ARG} {MINIMIZE_ARG}")
+    } else {
+        format!("{exe_arg} {MINIMIZE_ARG}")
+    };
+    escape_desktop_entry_string(&exec_cmd)
+}
+
+fn render_linux_autostart_desktop(
+    executable_path: &Path,
+    appimage_extract_and_run: bool,
+) -> String {
+    let exec_value = render_linux_autostart_exec_value(executable_path, appimage_extract_and_run);
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name={APP_NAME}\n\
+         Exec={exec_value}\n\
+         Categories=Utility;\n\
+         Terminal=false\n\
+         X-GNOME-Autostart-enabled=true\n\
+         X-GNOME-Autostart-Delay=10\n\
+         X-MATE-Autostart-Delay=10\n\
+         X-KDE-autostart-after=panel"
+    )
+}
+
+/// Refreshes only app-managed keys (`Exec` and legacy semicolon-less `Categories=Utility`) inside
+/// an existing CrossPaste `[Desktop Entry]` autostart file, preserving desktop-environment or user
+/// keys such as `Hidden=true` and `X-GNOME-Autostart-enabled=false`.
+///
+/// Returns `None` when `existing` is not a CrossPaste-managed desktop entry so unrelated custom
+/// files are left untouched.
+fn refresh_linux_autostart_desktop(
+    existing: &str,
+    executable_path: &Path,
+    appimage_extract_and_run: bool,
+) -> Option<String> {
+    let expected_name = format!("Name={APP_NAME}");
+    let mut in_desktop_entry = false;
+    let mut saw_desktop_entry = false;
+    let mut is_crosspaste_name = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_desktop_entry = trimmed == "[Desktop Entry]";
+            if in_desktop_entry {
+                saw_desktop_entry = true;
+            }
+            continue;
+        }
+        if in_desktop_entry && trimmed == expected_name {
+            is_crosspaste_name = true;
+        }
+    }
+    if !saw_desktop_entry || !is_crosspaste_name {
+        return None;
+    }
+
+    let exec_line = format!(
+        "Exec={}",
+        render_linux_autostart_exec_value(executable_path, appimage_extract_and_run)
+    );
+    let mut in_group = false;
+    let mut saw_exec = false;
+    let mut out_lines: Vec<String> = Vec::new();
+
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_group && !saw_exec {
+                out_lines.push(exec_line.clone());
+                saw_exec = true;
+            }
+            in_group = trimmed == "[Desktop Entry]";
+            out_lines.push(line.to_owned());
+            continue;
+        }
+        if in_group {
+            if trimmed.starts_with("Exec=") {
+                if !saw_exec {
+                    out_lines.push(exec_line.clone());
+                    saw_exec = true;
+                }
+                continue;
+            }
+            if trimmed == "Categories=Utility" {
+                out_lines.push("Categories=Utility;".to_owned());
+                continue;
+            }
+        }
+        out_lines.push(line.to_owned());
+    }
+    if in_group && !saw_exec {
+        out_lines.push(exec_line);
+    }
+
+    let mut refreshed = out_lines.join("\n");
+    if existing.ends_with('\n') {
+        refreshed.push('\n');
+    }
+    Some(refreshed)
+}
+
+/// Formats an executable path for the `Exec` command-line layer of the freedesktop Desktop Entry
+/// specification (before Desktop Entry `string` value escaping).
+///
+/// Leaves clean paths untouched (matching Kotlin's `Exec=/path/to/crosspaste --minimize`) and
+/// quotes/escapes paths containing whitespace or freedesktop reserved characters, plus escaping
+/// literal `%` as `%%` so it is not interpreted as a desktop field code.
+fn format_desktop_exec_arg(raw: &str) -> String {
+    let needs_quoting = raw.is_empty()
+        || raw.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\''
+                        | '\\'
+                        | '>'
+                        | '<'
+                        | '~'
+                        | '|'
+                        | '&'
+                        | ';'
+                        | '$'
+                        | '*'
+                        | '?'
+                        | '#'
+                        | '('
+                        | ')'
+                        | '`'
+                )
+        });
+    if !needs_quoting {
+        return raw.replace('%', "%%");
+    }
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' | '`' | '$' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Escapes a value according to the freedesktop Desktop Entry `string` type rules (`\\`, `\n`,
+/// `\r`, `\t`, and leading space `\s`), so parsers like GLib `GKeyFile` decode the exact `Exec`
+/// command string without rejecting command-layer escapes such as `\$` or `\"`.
+fn escape_desktop_entry_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ' ' if idx == 0 => out.push_str("\\s"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Cross-platform wrapper matching Kotlin `DesktopAppStartUpService`.
+///
+/// Operations are gated by `is_production` (`!cfg!(debug_assertions)`) so debug builds never
+/// touch OS login items.
+pub struct DesktopAppStartUpService {
+    is_production: bool,
+    macos: Option<MacAppStartUpService>,
+    windows: Option<WindowsAppStartUpService>,
+    linux: Option<LinuxAppStartUpService>,
+}
+
+impl DesktopAppStartUpService {
+    pub fn for_current_app() -> io::Result<Self> {
+        if cfg!(debug_assertions) {
+            return Ok(Self {
+                is_production: false,
+                macos: None,
+                windows: None,
+                linux: None,
+            });
+        }
+        let macos = if cfg!(target_os = "macos") {
+            Some(MacAppStartUpService::for_current_app()?)
+        } else {
+            None
+        };
+        let windows = if cfg!(windows) {
+            Some(WindowsAppStartUpService::for_current_app()?)
+        } else {
+            None
+        };
+        let linux = if cfg!(target_os = "linux") {
+            Some(LinuxAppStartUpService::for_current_app()?)
+        } else {
+            None
+        };
+        Ok(Self {
+            is_production: true,
+            macos,
+            windows,
+            linux,
+        })
+    }
+
+    #[cfg(test)]
+    fn with_macos(is_production: bool, macos: MacAppStartUpService) -> Self {
+        Self {
+            is_production,
+            macos: Some(macos),
+            windows: None,
+            linux: None,
+        }
+    }
+
+    #[cfg(all(test, windows))]
+    fn with_windows(is_production: bool, windows: WindowsAppStartUpService) -> Self {
+        Self {
+            is_production,
+            macos: None,
+            windows: Some(windows),
+            linux: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_linux(is_production: bool, linux: LinuxAppStartUpService) -> Self {
+        Self {
+            is_production,
+            macos: None,
+            windows: None,
+            linux: Some(linux),
+        }
+    }
+
+    pub fn follow_config(&self, enable_auto_start_up: bool) {
+        if !self.is_production {
+            return;
+        }
+        if let Some(macos) = &self.macos {
+            macos.follow_config(enable_auto_start_up);
+        }
+        if let Some(windows) = &self.windows {
+            windows.follow_config(enable_auto_start_up);
+        }
+        if let Some(linux) = &self.linux {
+            linux.follow_config(enable_auto_start_up);
+        }
+    }
+
+    pub fn is_auto_start_up(&self) -> bool {
+        if !self.is_production {
+            return false;
+        }
+        self.macos
+            .as_ref()
+            .is_some_and(MacAppStartUpService::is_auto_start_up)
+            || self
+                .windows
+                .as_ref()
+                .is_some_and(WindowsAppStartUpService::is_auto_start_up)
+            || self
+                .linux
+                .as_ref()
+                .is_some_and(LinuxAppStartUpService::is_auto_start_up)
+    }
+
+    pub fn make_auto_start_up(&self) {
+        if !self.is_production {
+            return;
+        }
+        if let Some(macos) = &self.macos {
+            macos.make_auto_start_up();
+        }
+        if let Some(windows) = &self.windows {
+            windows.make_auto_start_up();
+        }
+        if let Some(linux) = &self.linux {
+            linux.make_auto_start_up();
+        }
+    }
+
+    pub fn remove_auto_start_up(&self) {
+        if !self.is_production {
+            return;
+        }
+        if let Some(macos) = &self.macos {
+            macos.remove_auto_start_up();
+        }
+        if let Some(windows) = &self.windows {
+            windows.remove_auto_start_up();
+        }
+        if let Some(linux) = &self.linux {
+            linux.remove_auto_start_up();
+        }
+    }
+}
+
+fn render_launch_agent_plist(bundle_id: &str, executable_path: &Path) -> String {
+    let label = escape_xml(bundle_id);
+    let exe = escape_xml(&executable_path.to_string_lossy());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{label}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe}</string>
+        <string>{MINIMIZE_ARG}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>"#
+    )
+}
+
+fn escape_xml(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Matches Kotlin `MacAppStartUpService.makeAutoStartUp` (`DesktopAppStartUpService.kt:95-113`).
+    #[test]
+    fn plist_matches_kotlin_format() {
+        let home = tempfile::tempdir().unwrap();
+        let exe = Path::new("/Applications/CrossPaste.app/Contents/MacOS/CrossPaste");
+        let service = MacAppStartUpService::new(home.path(), MACOS_BUNDLE_ID, exe);
+
+        assert!(!service.is_auto_start_up());
+        service.make_auto_start_up();
+        assert!(service.is_auto_start_up());
+
+        let expected = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.crosspaste.mac</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Applications/CrossPaste.app/Contents/MacOS/CrossPaste</string>
+        <string>--minimize</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>"#;
+        assert_eq!(
+            service.plist_path(),
+            home.path()
+                .join("Library/LaunchAgents/com.crosspaste.mac.plist")
+        );
+        assert_eq!(fs::read_to_string(service.plist_path()).unwrap(), expected);
+    }
+
+    #[test]
+    fn make_does_not_overwrite_existing_plist() {
+        let home = tempfile::tempdir().unwrap();
+        let service = MacAppStartUpService::new(
+            home.path(),
+            MACOS_BUNDLE_ID,
+            "/Applications/CrossPaste.app/Contents/MacOS/CrossPaste",
+        );
+        fs::create_dir_all(service.plist_path().parent().unwrap()).unwrap();
+        fs::write(service.plist_path(), "custom").unwrap();
+
+        service.make_auto_start_up();
+
+        assert_eq!(fs::read_to_string(service.plist_path()).unwrap(), "custom");
+    }
+
+    #[test]
+    fn follow_config_enables_and_disables_launch_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let service = MacAppStartUpService::new(
+            home.path(),
+            MACOS_BUNDLE_ID,
+            "/Applications/CrossPaste.app/Contents/MacOS/CrossPaste",
+        );
+
+        service.follow_config(true);
+        assert!(service.is_auto_start_up());
+
+        service.follow_config(false);
+        assert!(!service.is_auto_start_up());
+
+        // Removing again when already absent is a no-op.
+        service.remove_auto_start_up();
+        assert!(!service.is_auto_start_up());
+    }
+
+    #[test]
+    fn xml_escapes_special_characters_in_executable_path() {
+        let home = tempfile::tempdir().unwrap();
+        let service = MacAppStartUpService::new(
+            home.path(),
+            MACOS_BUNDLE_ID,
+            "/Users/A&B/<Apps>/CrossPaste.app/Contents/MacOS/CrossPaste",
+        );
+
+        service.make_auto_start_up();
+        let expected = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.crosspaste.mac</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/A&amp;B/&lt;Apps&gt;/CrossPaste.app/Contents/MacOS/CrossPaste</string>
+        <string>--minimize</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>"#;
+        assert_eq!(fs::read_to_string(service.plist_path()).unwrap(), expected);
+    }
+
+    #[test]
+    fn production_service_delegates_to_backend() {
+        let home = tempfile::tempdir().unwrap();
+        let macos = MacAppStartUpService::new(
+            home.path(),
+            MACOS_BUNDLE_ID,
+            "/Applications/CrossPaste.app/Contents/MacOS/CrossPaste",
+        );
+        let plist_path = macos.plist_path().to_path_buf();
+        let prod = DesktopAppStartUpService::with_macos(true, macos);
+
+        assert!(!prod.is_auto_start_up());
+        prod.follow_config(true);
+        assert!(prod.is_auto_start_up());
+        assert!(plist_path.exists());
+
+        prod.follow_config(false);
+        assert!(!prod.is_auto_start_up());
+        assert!(!plist_path.exists());
+    }
+
+    #[test]
+    fn non_production_service_is_a_noop() {
+        let home = tempfile::tempdir().unwrap();
+        let macos = MacAppStartUpService::new(
+            home.path(),
+            MACOS_BUNDLE_ID,
+            "/Applications/CrossPaste.app/Contents/MacOS/CrossPaste",
+        );
+        let plist_path = macos.plist_path().to_path_buf();
+        let dev = DesktopAppStartUpService::with_macos(false, macos);
+
+        dev.follow_config(true);
+        dev.make_auto_start_up();
+        assert!(!dev.is_auto_start_up());
+        assert!(!plist_path.exists());
+
+        fs::create_dir_all(plist_path.parent().unwrap()).unwrap();
+        fs::write(&plist_path, "existing").unwrap();
+        dev.remove_auto_start_up();
+        assert!(!dev.is_auto_start_up());
+        assert_eq!(fs::read_to_string(&plist_path).unwrap(), "existing");
+    }
+
+    #[test]
+    fn sync_launch_at_login_reads_latest_committed_config_under_lock() {
+        use std::sync::Arc;
+        use std::sync::mpsc;
+
+        use crate::config::{AppConfig, ConfigValue};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = Arc::new(ConfigManager::for_user_dir(
+            dir.path(),
+            AppConfig {
+                enable_auto_start_up: true,
+                ..AppConfig::default()
+            },
+        ));
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let applied = Arc::new(Mutex::new(Vec::<bool>::new()));
+
+        let mgr_a = mgr.clone();
+        let applied_a = applied.clone();
+        let t1 = std::thread::spawn(move || {
+            sync_launch_at_login_with(&mgr_a, |enabled| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                applied_a.lock().unwrap().push(enabled);
+            });
+        });
+
+        // Wait until first sync holds the lock, then commit `false` and start a second sync.
+        entered_rx.recv().unwrap();
+        mgr.update_fields(&[("enableAutoStartUp", ConfigValue::Bool(false))])
+            .unwrap();
+
+        let mgr_b = mgr.clone();
+        let applied_b = applied.clone();
+        let t2 = std::thread::spawn(move || {
+            sync_launch_at_login_with(&mgr_b, |enabled| {
+                applied_b.lock().unwrap().push(enabled);
+            });
+        });
+
+        release_tx.send(()).unwrap();
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        // Final applied state must match the latest committed config (`false`), never the older
+        // `true` value out of order.
+        assert_eq!(*applied.lock().unwrap(), vec![true, false]);
+    }
+
+    #[test]
+    fn windows_microsoft_store_path_detection() {
+        assert!(is_windows_microsoft_store_path(Path::new(
+            r"C:\Program Files\WindowsApps\ShenzhenCompileFutureTech.CrossPaste_1.0\CrossPaste.exe"
+        )));
+        assert!(is_windows_microsoft_store_path(Path::new(
+            r"\\?\c:\program files\windowsapps\CrossPaste\CrossPaste.exe"
+        )));
+        assert!(!is_windows_microsoft_store_path(Path::new(
+            r"C:\Program Files\WindowsAppsOther\CrossPaste.exe"
+        )));
+        assert!(!is_windows_microsoft_store_path(Path::new(
+            r"C:\Program Files\CrossPaste\CrossPaste.exe"
+        )));
+        // Byte offset 28 falls inside a multi-byte UTF-8 character; must not panic.
+        assert!(!is_windows_microsoft_store_path(Path::new(
+            r"C:\Users\张三\Desktop\跨平台工具\CrossPaste.Windows.exe"
+        )));
+    }
+
+    #[test]
+    fn windows_expected_reg_value_for_standard_and_store_installs() {
+        let standard =
+            WindowsAppStartUpService::new(r"C:\Program Files\CrossPaste\CrossPaste.exe", false);
+        assert_eq!(
+            standard.expected_reg_value(),
+            r#""C:\Program Files\CrossPaste\CrossPaste.exe" --minimize"#
+        );
+
+        let store = WindowsAppStartUpService::new(
+            r"C:\Program Files\WindowsApps\CrossPaste\CrossPaste.exe",
+            true,
+        );
+        assert_eq!(
+            store.expected_reg_value(),
+            r"explorer.exe shell:appsFolder\ShenzhenCompileFutureTech.CrossPaste_gphsk9mrjnczc!CrossPaste"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_registry_round_trip_and_production_gating() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let test_subkey = format!(
+            r"Software\CrossPaste\TestAutoStartup-{}-{nanos}",
+            std::process::id()
+        );
+        struct CleanupKey(String);
+        impl Drop for CleanupKey {
+            fn drop(&mut self) {
+                win_reg::delete_hkcu_key(&self.0);
+            }
+        }
+        let _cleanup = CleanupKey(test_subkey.clone());
+
+        let exe = r"C:\Program Files\CrossPaste\CrossPaste.exe";
+        let service = WindowsAppStartUpService::with_registry_target(
+            test_subkey.clone(),
+            APP_NAME,
+            exe,
+            false,
+        );
+
+        assert!(!service.is_auto_start_up());
+        service.follow_config(true);
+        assert!(service.is_auto_start_up());
+        assert_eq!(
+            win_reg::read_hkcu_string(&test_subkey, APP_NAME).unwrap(),
+            Some(format!(r#""{exe}" --minimize"#))
+        );
+
+        // Stale/legacy entry is updated by `make_auto_start_up` and cleaned up by `remove_auto_start_up`.
+        win_reg::write_hkcu_string(&test_subkey, APP_NAME, r"C:\Old\CrossPaste.exe").unwrap();
+        assert!(!service.is_auto_start_up());
+        service.remove_auto_start_up();
+        assert_eq!(
+            win_reg::read_hkcu_string(&test_subkey, APP_NAME).unwrap(),
+            None
+        );
+
+        // Non-production wrapper is a no-op; production wrapper delegates.
+        let dev = DesktopAppStartUpService::with_windows(
+            false,
+            WindowsAppStartUpService::with_registry_target(
+                test_subkey.clone(),
+                APP_NAME,
+                exe,
+                false,
+            ),
+        );
+        dev.follow_config(true);
+        assert!(!dev.is_auto_start_up());
+        assert_eq!(
+            win_reg::read_hkcu_string(&test_subkey, APP_NAME).unwrap(),
+            None
+        );
+
+        let prod = DesktopAppStartUpService::with_windows(
+            true,
+            WindowsAppStartUpService::with_registry_target(
+                test_subkey.clone(),
+                APP_NAME,
+                exe,
+                false,
+            ),
+        );
+        prod.follow_config(true);
+        assert!(prod.is_auto_start_up());
+        prod.follow_config(false);
+        assert!(!prod.is_auto_start_up());
+    }
+
+    /// Matches Kotlin `LinuxAppStartUpService.makeAutoStartUp` (`DesktopAppStartUpService.kt:309-334`).
+    #[test]
+    fn linux_autostart_desktop_matches_kotlin_format() {
+        let home = tempfile::tempdir().unwrap();
+        let exe = Path::new("/opt/crosspaste/bin/crosspaste-linux");
+        let service = LinuxAppStartUpService::new(home.path(), exe);
+
+        assert!(!service.is_auto_start_up());
+        service.make_auto_start_up();
+        assert!(service.is_auto_start_up());
+
+        let expected = "\
+[Desktop Entry]
+Type=Application
+Name=CrossPaste
+Exec=/opt/crosspaste/bin/crosspaste-linux --minimize
+Categories=Utility;
+Terminal=false
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=10
+X-MATE-Autostart-Delay=10
+X-KDE-autostart-after=panel";
+        assert_eq!(
+            service.desktop_file_path(),
+            home.path().join(".config/autostart/crosspaste.desktop")
+        );
+        assert_eq!(
+            fs::read_to_string(service.desktop_file_path()).unwrap(),
+            expected
+        );
+
+        // Refreshes stale CrossPaste-managed entries (e.g. Kotlin upgrade or moved AppImage)
+        // while preserving desktop-environment disable flags (`Hidden=true`,
+        // `X-GNOME-Autostart-enabled=false`).
+        fs::write(
+            service.desktop_file_path(),
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=CrossPaste\n\
+             Exec=/usr/lib/crosspaste/bin/CrossPaste --minimize\n\
+             Categories=Utility\n\
+             Hidden=true\n\
+             X-GNOME-Autostart-enabled=false\n",
+        )
+        .unwrap();
+        service.make_auto_start_up();
+        assert_eq!(
+            fs::read_to_string(service.desktop_file_path()).unwrap(),
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=CrossPaste\n\
+             Exec=/opt/crosspaste/bin/crosspaste-linux --minimize\n\
+             Categories=Utility;\n\
+             Hidden=true\n\
+             X-GNOME-Autostart-enabled=false\n"
+        );
+
+        // Does not overwrite unrelated custom files.
+        fs::write(service.desktop_file_path(), "custom").unwrap();
+        service.make_auto_start_up();
+        assert_eq!(
+            fs::read_to_string(service.desktop_file_path()).unwrap(),
+            "custom"
+        );
+
+        service.follow_config(false);
+        assert!(!service.is_auto_start_up());
+        service.remove_auto_start_up();
+        assert!(!service.is_auto_start_up());
+    }
+
+    /// Strict freedesktop Desktop Entry `string` value unescaper (matching GLib `GKeyFile`):
+    /// only `\s`, `\n`, `\t`, `\r`, and `\\` are valid escape sequences.
+    fn unescape_desktop_entry_string(raw: &str) -> Result<String, String> {
+        let mut out = String::with_capacity(raw.len());
+        let mut chars = raw.chars();
+        while let Some(ch) = chars.next() {
+            if ch != '\\' {
+                out.push(ch);
+                continue;
+            }
+            match chars.next() {
+                Some('s') => out.push(' '),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                other => return Err(format!("invalid Desktop Entry escape: \\{other:?}")),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Parses a decoded freedesktop `Exec` command string into argv tokens (with `%%` → `%`).
+    fn parse_desktop_exec_args(exec_value: &str) -> Result<Vec<String>, String> {
+        let mut args = Vec::new();
+        let mut current = String::new();
+        let mut in_token = false;
+        let mut in_quotes = false;
+        let mut chars = exec_value.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if in_quotes {
+                match ch {
+                    '"' => in_quotes = false,
+                    '\\' => match chars.next() {
+                        Some(esc @ ('"' | '`' | '$' | '\\')) => current.push(esc),
+                        other => return Err(format!("invalid Exec quote escape: \\{other:?}")),
+                    },
+                    '%' => {
+                        if chars.next() != Some('%') {
+                            return Err("unescaped % field code in Exec".into());
+                        }
+                        current.push('%');
+                    }
+                    _ => current.push(ch),
+                }
+            } else {
+                match ch {
+                    '"' => {
+                        in_quotes = true;
+                        in_token = true;
+                    }
+                    c if c.is_ascii_whitespace() => {
+                        if in_token {
+                            args.push(std::mem::take(&mut current));
+                            in_token = false;
+                        }
+                    }
+                    '%' => {
+                        if chars.next() != Some('%') {
+                            return Err("unescaped % field code in Exec".into());
+                        }
+                        in_token = true;
+                        current.push('%');
+                    }
+                    _ => {
+                        in_token = true;
+                        current.push(ch);
+                    }
+                }
+            }
+        }
+        if in_quotes {
+            return Err("unterminated quote in Exec".into());
+        }
+        if in_token {
+            args.push(current);
+        }
+        Ok(args)
+    }
+
+    #[test]
+    fn linux_autostart_quotes_spaces_and_escapes_special_exec_chars() {
+        let cases = [
+            "/opt/crosspaste/bin/crosspaste-linux",
+            "/home/user/My Apps/100%$CrossPaste/crosspaste-linux",
+            r#"/home/user/a\b"c`d'e/crosspaste-linux"#,
+            "/home/user/tab\there/100%/crosspaste-linux",
+        ];
+
+        for raw_exe in cases {
+            let config_dir = tempfile::tempdir().unwrap();
+            let service = LinuxAppStartUpService::with_config_dir(config_dir.path(), raw_exe);
+            service.make_auto_start_up();
+            let content = fs::read_to_string(service.desktop_file_path()).unwrap();
+            let raw_exec = content
+                .lines()
+                .find_map(|line| line.strip_prefix("Exec="))
+                .expect("Exec= line missing");
+
+            // Layer 2 (GKeyFile string unescape) -> Layer 1 (Exec argument unquote)
+            let decoded_string = unescape_desktop_entry_string(raw_exec)
+                .unwrap_or_else(|e| panic!("GKeyFile rejected {raw_exec:?}: {e}"));
+            let argv = parse_desktop_exec_args(&decoded_string)
+                .unwrap_or_else(|e| panic!("Exec parser rejected {decoded_string:?}: {e}"));
+            assert_eq!(argv, vec![raw_exe.to_owned(), "--minimize".to_owned()]);
+        }
+
+        // Verify the exact serialized form for `$` + `%` + spaces includes double-backslash `\\$`.
+        let config_dir = tempfile::tempdir().unwrap();
+        let exe = Path::new("/home/user/My Apps/100%$CrossPaste/crosspaste-linux");
+        let service = LinuxAppStartUpService::with_config_dir(config_dir.path(), exe);
+        service.make_auto_start_up();
+        let content = fs::read_to_string(service.desktop_file_path()).unwrap();
+        assert!(content.contains(
+            "Exec=\"/home/user/My Apps/100%%\\\\$CrossPaste/crosspaste-linux\" --minimize"
+        ));
+    }
+
+    #[test]
+    fn linux_autostart_production_gating_delegates_and_dev_is_noop() {
+        let home = tempfile::tempdir().unwrap();
+        let dev = DesktopAppStartUpService::with_linux(
+            false,
+            LinuxAppStartUpService::new(home.path(), "/usr/bin/crosspaste-linux"),
+        );
+        dev.follow_config(true);
+        assert!(!dev.is_auto_start_up());
+        assert!(
+            !home
+                .path()
+                .join(".config/autostart/crosspaste.desktop")
+                .exists()
+        );
+
+        let prod = DesktopAppStartUpService::with_linux(
+            true,
+            LinuxAppStartUpService::new(home.path(), "/usr/bin/crosspaste-linux"),
+        );
+        prod.follow_config(true);
+        assert!(prod.is_auto_start_up());
+        assert!(
+            home.path()
+                .join(".config/autostart/crosspaste.desktop")
+                .exists()
+        );
+
+        prod.follow_config(false);
+        assert!(!prod.is_auto_start_up());
+        assert!(
+            !home
+                .path()
+                .join(".config/autostart/crosspaste.desktop")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn linux_persistent_executable_prefers_validated_appimage_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let appdir = dir.path().join("appimage_extracted");
+        let inner_bin = appdir.join("usr/bin/crosspaste-linux");
+        fs::create_dir_all(inner_bin.parent().unwrap()).unwrap();
+        fs::write(&inner_bin, b"inner").unwrap();
+
+        let outer_appimage = dir.path().join("CrossPaste-3.0.0.AppImage");
+        fs::write(&outer_appimage, b"appimage").unwrap();
+
+        // Valid APPIMAGE + APPDIR containing current_exe -> returns outer APPIMAGE
+        assert_eq!(
+            resolve_linux_persistent_executable(
+                &inner_bin,
+                Some(outer_appimage.as_os_str()),
+                Some(appdir.as_os_str()),
+            ),
+            outer_appimage
+        );
+
+        // Unrelated executable outside APPDIR -> ignores APPIMAGE
+        let other_bin = dir.path().join("other/crosspaste-linux");
+        fs::create_dir_all(other_bin.parent().unwrap()).unwrap();
+        fs::write(&other_bin, b"other").unwrap();
+        assert_eq!(
+            resolve_linux_persistent_executable(
+                &other_bin,
+                Some(outer_appimage.as_os_str()),
+                Some(appdir.as_os_str()),
+            ),
+            other_bin
+        );
+
+        // Missing or relative APPIMAGE -> falls back to current_exe
+        assert_eq!(
+            resolve_linux_persistent_executable(
+                &inner_bin,
+                Some(std::ffi::OsStr::new("relative.AppImage")),
+                Some(appdir.as_os_str()),
+            ),
+            inner_bin
+        );
+        assert_eq!(
+            resolve_linux_persistent_executable(&inner_bin, None, Some(appdir.as_os_str())),
+            inner_bin
+        );
+
+        // Extract-and-run detection: `appimage_extracted_*` dir or truthy env preserves flag,
+        // while FUSE `.mount_*` without env omits it.
+        let extracted_dir = dir.path().join("appimage_extracted_abc123");
+        let extracted_bin = extracted_dir.join("usr/bin/crosspaste-linux");
+        fs::create_dir_all(extracted_bin.parent().unwrap()).unwrap();
+        fs::write(&extracted_bin, b"inner").unwrap();
+        let extracted_info = resolve_linux_persistent_executable_info(
+            &extracted_bin,
+            Some(outer_appimage.as_os_str()),
+            Some(extracted_dir.as_os_str()),
+            None,
+        );
+        assert!(extracted_info.is_appimage);
+        assert!(extracted_info.appimage_extract_and_run);
+
+        let mount_dir = dir.path().join(".mount_CrossP123");
+        let mount_bin = mount_dir.join("usr/bin/crosspaste-linux");
+        fs::create_dir_all(mount_bin.parent().unwrap()).unwrap();
+        fs::write(&mount_bin, b"inner").unwrap();
+        let mount_info = resolve_linux_persistent_executable_info(
+            &mount_bin,
+            Some(outer_appimage.as_os_str()),
+            Some(mount_dir.as_os_str()),
+            None,
+        );
+        assert!(mount_info.is_appimage);
+        assert!(!mount_info.appimage_extract_and_run);
+
+        let mount_with_env = resolve_linux_persistent_executable_info(
+            &mount_bin,
+            Some(outer_appimage.as_os_str()),
+            Some(mount_dir.as_os_str()),
+            Some(std::ffi::OsStr::new("1")),
+        );
+        assert!(mount_with_env.appimage_extract_and_run);
+
+        // Autostart desktop entry includes `--appimage-extract-and-run` only when enabled.
+        let cfg = tempfile::tempdir().unwrap();
+        let svc = LinuxAppStartUpService::with_config_dir(cfg.path(), &outer_appimage)
+            .with_appimage_extract_and_run(true);
+        svc.make_auto_start_up();
+        let content = fs::read_to_string(svc.desktop_file_path()).unwrap();
+        assert!(content.contains("--appimage-extract-and-run --minimize"));
+    }
+}

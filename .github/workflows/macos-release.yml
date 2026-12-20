@@ -1,0 +1,426 @@
+name: macOS Release Packaging
+
+# Per CLAUDE.md, macOS runners are never triggered automatically on push/pull_request;
+# dispatch this workflow manually when cutting a macOS release or running clean-runner verification.
+# Secret names align directly with CrossPaste/crosspaste-desktop so this workflow drops into
+# that repository without re-creating Apple signing or notarization credentials.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional SemVer check (x.y.z). Must match Cargo.toml workspace version when provided."
+        required: false
+        default: ""
+      revision:
+        description: "Numeric release revision (0-65535) for CFBundleVersion x.y.z.<revision>."
+        required: false
+        default: "1"
+      arch_mode:
+        description: "Target architecture packaging mode"
+        required: true
+        type: choice
+        default: universal
+        options:
+          - universal
+          - split
+          - arm64
+          - x86_64
+      download_base_url:
+        description: "Public HTTPS base URL for appcast enclosures (default: https://oss.crosspaste.com/<full_version>)"
+        required: false
+        default: ""
+      emit_legacy_rss:
+        description: "Also emit legacy Conveyor appcast-{aarch64,amd64}.rss migration feeds"
+        required: false
+        type: boolean
+        default: true
+      notarize:
+        description: "Sign with Developer ID and notarize via Apple notarytool (auto-skipped if Apple secrets are absent)"
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      revision: ${{ steps.meta.outputs.revision }}
+      full_version: ${{ steps.meta.outputs.full_version }}
+      download_base_url: ${{ steps.meta.outputs.download_base_url }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve version and macOS build matrix
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_REVISION: ${{ inputs.revision }}
+          INPUT_ARCH_MODE: ${{ inputs.arch_mode }}
+          INPUT_BASE_URL: ${{ inputs.download_base_url }}
+        run: |
+          set -euo pipefail
+          WORKSPACE_VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [[ ! "${WORKSPACE_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid workspace version in Cargo.toml: ${WORKSPACE_VER}" >&2
+            exit 1
+          fi
+          REQ_VER="${INPUT_VERSION:-}"
+          if [[ -n "${REQ_VER}" && "${REQ_VER}" != "${WORKSPACE_VER}" ]]; then
+            echo "Requested version '${REQ_VER}' does not match Cargo.toml workspace version '${WORKSPACE_VER}'. Bump Cargo.toml first." >&2
+            exit 1
+          fi
+
+          REV="${INPUT_REVISION:-1}"
+          if [[ ! "${REV}" =~ ^(0|[1-9][0-9]*)$ ]] || (( 10#${REV} < 0 || 10#${REV} > 65535 )); then
+            echo "Invalid revision '${REV}' (expected canonical decimal integer 0..65535 without leading zeros)" >&2
+            exit 1
+          fi
+
+          FULL_VER="${WORKSPACE_VER}.${REV}"
+          BASE_URL="${INPUT_BASE_URL:-https://oss.crosspaste.com/${FULL_VER}}"
+
+          case "${INPUT_ARCH_MODE}" in
+            universal)
+              MATRIX='{"include":[{"arch":"universal","rust_targets":"aarch64-apple-darwin, x86_64-apple-darwin"}]}'
+              ;;
+            split)
+              MATRIX='{"include":[{"arch":"arm64","rust_targets":"aarch64-apple-darwin"},{"arch":"x86_64","rust_targets":"x86_64-apple-darwin"}]}'
+              ;;
+            arm64)
+              MATRIX='{"include":[{"arch":"arm64","rust_targets":"aarch64-apple-darwin"}]}'
+              ;;
+            x86_64)
+              MATRIX='{"include":[{"arch":"x86_64","rust_targets":"x86_64-apple-darwin"}]}'
+              ;;
+            *)
+              echo "Unsupported arch_mode: ${INPUT_ARCH_MODE}" >&2
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "version=${WORKSPACE_VER}"
+            echo "revision=${REV}"
+            echo "full_version=${FULL_VER}"
+            echo "download_base_url=${BASE_URL}"
+            echo "matrix=${MATRIX}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build-macos:
+    needs: [prepare]
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-release-${{ matrix.arch }}
+
+      - name: Resolve Sparkle 2 public Ed25519 key
+        id: sparkle_key
+        env:
+          SPARKLE_PRIV: ${{ secrets.MACOS_SPARKLE_PRIVATE_ED_KEY }}
+          SPARKLE_PUB: ${{ secrets.MACOS_SPARKLE_PUBLIC_ED_KEY }}
+        run: |
+          set -euo pipefail
+          RESOLVED_PUB=""
+          if [[ -n "${SPARKLE_PRIV}" ]]; then
+            DERIVED_PUB="$(printf '%s' "${SPARKLE_PRIV}" | python3 apps/macos/scripts/generate_appcast.py pubkey --private-key -)"
+            if [[ -n "${SPARKLE_PUB}" && "${SPARKLE_PUB}" != "${DERIVED_PUB}" ]]; then
+              echo "error: MACOS_SPARKLE_PUBLIC_ED_KEY does not match MACOS_SPARKLE_PRIVATE_ED_KEY" >&2
+              exit 1
+            fi
+            RESOLVED_PUB="${DERIVED_PUB}"
+          elif [[ -n "${SPARKLE_PUB}" ]]; then
+            RESOLVED_PUB="${SPARKLE_PUB}"
+          fi
+          if [[ -n "${RESOLVED_PUB}" ]]; then
+            echo "public_key=${RESOLVED_PUB}" >> "${GITHUB_OUTPUT}"
+            echo "has_key=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "has_key=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Import Developer ID certificate and notarization key into ephemeral keychain
+        id: apple_creds
+        env:
+          DEVELOPER_ID_APPLICATION: ${{ secrets.DEVELOPER_ID_APPLICATION }}
+          APPLE_ASP: ${{ secrets.APPLE_ASP }}
+          AUTH_KEY: ${{ secrets.AUTH_KEY }}
+          KEY_ID: ${{ secrets.KEY_ID }}
+          ISSUER_ID: ${{ secrets.ISSUER_ID }}
+          INPUT_NOTARIZE: ${{ inputs.notarize }}
+        run: |
+          set -euo pipefail
+          HAS_SIGNING="false"
+          HAS_NOTARY="false"
+          KEYCHAIN_PATH="${RUNNER_TEMP}/crosspaste-signing.keychain-db"
+          P12_PATH="${RUNNER_TEMP}/developerID_application.p12"
+          AUTH_KEY_PATH="${RUNNER_TEMP}/AuthKey.p8"
+
+          if [[ -n "${DEVELOPER_ID_APPLICATION}" && -n "${APPLE_ASP}" ]]; then
+            KEYCHAIN_PASS="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+            printf '%s' "${DEVELOPER_ID_APPLICATION}" | base64 --decode > "${P12_PATH}"
+            chmod 600 "${P12_PATH}"
+
+            security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security set-keychain-settings -lut 3600 "${KEYCHAIN_PATH}"
+            security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security import "${P12_PATH}" \
+              -k "${KEYCHAIN_PATH}" \
+              -P "${APPLE_ASP}" \
+              -T /usr/bin/codesign \
+              -T /usr/bin/security
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}" >/dev/null
+            # Add temporary keychain to search list so codesign and security find-identity see it.
+            EXISTING_KEYCHAINS=()
+            while IFS= read -r kc; do
+              EXISTING_KEYCHAINS+=("${kc}")
+            done < <(security list-keychains -d user | tr -d '"' | awk '{$1=$1; print}')
+            security list-keychains -d user -s "${KEYCHAIN_PATH}" "${EXISTING_KEYCHAINS[@]}"
+
+            IDENTITY="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" \
+              | awk -F'"' '/"Developer ID Application:/ { split($1, a, " "); print a[2]; exit }')"
+            if [[ -z "${IDENTITY}" ]]; then
+              echo "error: imported DEVELOPER_ID_APPLICATION .p12 does not contain a valid Developer ID Application identity" >&2
+              exit 1
+            fi
+            HAS_SIGNING="true"
+            {
+              echo "keychain_path=${KEYCHAIN_PATH}"
+              echo "identity=${IDENTITY}"
+            } >> "${GITHUB_OUTPUT}"
+            rm -f "${P12_PATH}"
+          fi
+
+          if [[ "${INPUT_NOTARIZE}" == "true" && "${HAS_SIGNING}" == "true" && -n "${AUTH_KEY}" && -n "${KEY_ID}" && -n "${ISSUER_ID}" ]]; then
+            printf '%s' "${AUTH_KEY}" | base64 --decode > "${AUTH_KEY_PATH}"
+            chmod 600 "${AUTH_KEY_PATH}"
+            HAS_NOTARY="true"
+            echo "auth_key_path=${AUTH_KEY_PATH}" >> "${GITHUB_OUTPUT}"
+          fi
+
+          {
+            echo "has_signing=${HAS_SIGNING}"
+            echo "has_notary=${HAS_NOTARY}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Build, sign, notarize, and package macOS artifacts (${{ matrix.arch }})
+        env:
+          META_VERSION: ${{ needs.prepare.outputs.version }}
+          META_REVISION: ${{ needs.prepare.outputs.revision }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+          SPARKLE_PUB: ${{ steps.sparkle_key.outputs.public_key }}
+          HAS_SIGNING: ${{ steps.apple_creds.outputs.has_signing }}
+          HAS_NOTARY: ${{ steps.apple_creds.outputs.has_notary }}
+          SIGN_IDENTITY: ${{ steps.apple_creds.outputs.identity }}
+          SIGN_KEYCHAIN: ${{ steps.apple_creds.outputs.keychain_path }}
+          AUTH_KEY_FILE_PATH: ${{ steps.apple_creds.outputs.auth_key_path }}
+          KEY_ID: ${{ secrets.KEY_ID }}
+          ISSUER_ID: ${{ secrets.ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          BUILD_ARGS=(
+            release
+            --arch "${MATRIX_ARCH}"
+            --formats all
+            --version "${META_VERSION}"
+            --revision "${META_REVISION}"
+            --dist-dir apps/macos/dist
+          )
+          if [[ -n "${SPARKLE_PUB}" ]]; then
+            BUILD_ARGS+=(--sparkle-public-ed-key "${SPARKLE_PUB}")
+          fi
+          if [[ "${HAS_SIGNING}" == "true" ]]; then
+            BUILD_ARGS+=(
+              --sign-identity "${SIGN_IDENTITY}"
+              --keychain "${SIGN_KEYCHAIN}"
+              --hardened-runtime
+              --strict-sign
+            )
+          else
+            BUILD_ARGS+=(--sign-identity "-")
+          fi
+          if [[ "${HAS_NOTARY}" == "true" ]]; then
+            BUILD_ARGS+=(--notarize)
+          fi
+
+          ./apps/macos/scripts/build.sh "${BUILD_ARGS[@]}"
+
+      - name: Verify packaged macOS bundle, Sparkle ZIP, and DMG (${{ matrix.arch }})
+        env:
+          META_VERSION: ${{ needs.prepare.outputs.version }}
+          META_FULL_VERSION: ${{ needs.prepare.outputs.full_version }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+          SPARKLE_PUB: ${{ steps.sparkle_key.outputs.public_key }}
+          HAS_KEY: ${{ steps.sparkle_key.outputs.has_key }}
+          HAS_SIGNING: ${{ steps.apple_creds.outputs.has_signing }}
+          HAS_NOTARY: ${{ steps.apple_creds.outputs.has_notary }}
+        run: |
+          set -euo pipefail
+          VERIFY_ARGS=(
+            --app "apps/macos/.build/release-${MATRIX_ARCH}/CrossPaste.app"
+            --zip "apps/macos/dist/CrossPaste-${META_VERSION}-macos-${MATRIX_ARCH}.zip"
+            --dmg "apps/macos/dist/CrossPaste-${META_VERSION}-macos-${MATRIX_ARCH}.dmg"
+            --version "${META_VERSION}"
+            --full-version "${META_FULL_VERSION}"
+            --arch "${MATRIX_ARCH}"
+            --run-smoke
+          )
+          if [[ "${HAS_KEY}" == "true" ]]; then
+            VERIFY_ARGS+=(--expect-sparkle-public-key --public-key "${SPARKLE_PUB}")
+          fi
+          if [[ "${HAS_SIGNING}" == "true" ]]; then
+            VERIFY_ARGS+=(--expect-hardened-runtime)
+          fi
+          if [[ "${HAS_NOTARY}" == "true" ]]; then
+            VERIFY_ARGS+=(--expect-notarized)
+          fi
+          ./apps/macos/scripts/verify-package.sh "${VERIFY_ARGS[@]}"
+
+      - name: Cleanup ephemeral Apple signing credentials
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/developerID_application.p12" "${RUNNER_TEMP}/AuthKey.p8"
+          if [[ -f "${RUNNER_TEMP}/crosspaste-signing.keychain-db" ]]; then
+            security delete-keychain "${RUNNER_TEMP}/crosspaste-signing.keychain-db" >/dev/null 2>&1 || true
+          fi
+
+      - name: Upload ${{ matrix.arch }} release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-dist-${{ matrix.arch }}
+          path: |
+            apps/macos/dist/CrossPaste-*-macos-${{ matrix.arch }}.dmg
+            apps/macos/dist/CrossPaste-*-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  appcast-and-metadata:
+    needs: [prepare, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: macos-dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate Sparkle 2 appcast, metadata, and checksums
+        env:
+          META_VERSION: ${{ needs.prepare.outputs.version }}
+          META_REVISION: ${{ needs.prepare.outputs.revision }}
+          META_FULL_VERSION: ${{ needs.prepare.outputs.full_version }}
+          DOWNLOAD_BASE_URL: ${{ needs.prepare.outputs.download_base_url }}
+          INPUT_ARCH_MODE: ${{ inputs.arch_mode }}
+          INPUT_EMIT_LEGACY_RSS: ${{ inputs.emit_legacy_rss }}
+          SPARKLE_PRIV: ${{ secrets.MACOS_SPARKLE_PRIVATE_ED_KEY }}
+          LEGACY_SPARKLE_PRIV: ${{ secrets.LEGACY_CONVEYOR_SPARKLE_PRIVATE_ED_KEY }}
+          LEGACY_SPARKLE_PUB: ${{ vars.LEGACY_CONVEYOR_SPARKLE_PUBLIC_ED_KEY || secrets.LEGACY_CONVEYOR_SPARKLE_PUBLIC_ED_KEY }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ZIPS=(dist/CrossPaste-*-macos-*.zip)
+          DMGS=(dist/CrossPaste-*-macos-*.dmg)
+          if [[ "${#ZIPS[@]}" -eq 0 ]]; then
+            echo "error: no macOS Sparkle .zip archives found in dist/" >&2
+            exit 1
+          fi
+
+          # Only universal or dual-arch split builds may emit the shared appcast-macos.xml feed.
+          # Single-architecture dispatches emit an arch-scoped feed so Apple Silicon clients can
+          # never accidentally receive an x86_64-only build from the shared feed URL.
+          if [[ "${INPUT_ARCH_MODE}" == "universal" || "${INPUT_ARCH_MODE}" == "split" ]]; then
+            APPCAST_OUT="dist/appcast-macos.xml"
+          else
+            APPCAST_OUT="dist/appcast-macos-${INPUT_ARCH_MODE}.xml"
+          fi
+
+          if [[ -n "${SPARKLE_PRIV}" ]]; then
+            GEN_ARGS=(
+              generate
+              --version "${META_VERSION}"
+              --revision "${META_REVISION}"
+              --cargo-toml Cargo.toml
+              --base-url "${DOWNLOAD_BASE_URL}"
+              --private-key -
+              --output "${APPCAST_OUT}"
+              --metadata-out dist/metadata.properties
+              --desktop-json-out dist/desktop.json
+              --checksum-out dist/checksum.txt
+            )
+            for z in "${ZIPS[@]}"; do
+              GEN_ARGS+=(--archive "$z")
+            done
+            for d in "${DMGS[@]}"; do
+              GEN_ARGS+=(--checksum-extra "$d")
+            done
+            if [[ "${INPUT_EMIT_LEGACY_RSS}" == "true" ]]; then
+              GEN_ARGS+=(--legacy-rss-dir dist)
+              if [[ -n "${LEGACY_SPARKLE_PRIV}" ]]; then
+                printf '%s' "${LEGACY_SPARKLE_PRIV}" > "${RUNNER_TEMP}/legacy-sparkle.key"
+                chmod 600 "${RUNNER_TEMP}/legacy-sparkle.key"
+                GEN_ARGS+=(--legacy-private-key "${RUNNER_TEMP}/legacy-sparkle.key")
+              fi
+            fi
+
+            printf '%s' "${SPARKLE_PRIV}" | python3 apps/macos/scripts/generate_appcast.py "${GEN_ARGS[@]}"
+
+            PUB_KEY="$(printf '%s' "${SPARKLE_PRIV}" | python3 apps/macos/scripts/generate_appcast.py pubkey --private-key -)"
+            VER_ARGS=(
+              verify
+              --appcast "${APPCAST_OUT}"
+              --public-key "${PUB_KEY}"
+              --artifacts-dir dist
+              --version "${META_VERSION}"
+              --full-version "${META_FULL_VERSION}"
+              --metadata dist/metadata.properties
+              --desktop-json dist/desktop.json
+              --checksum dist/checksum.txt
+            )
+            if [[ "${INPUT_EMIT_LEGACY_RSS}" == "true" ]]; then
+              VER_ARGS+=(--legacy-rss-dir dist)
+              if [[ -n "${LEGACY_SPARKLE_PRIV}" ]]; then
+                LEGACY_PUB="$(python3 apps/macos/scripts/generate_appcast.py pubkey --private-key "${RUNNER_TEMP}/legacy-sparkle.key")"
+                VER_ARGS+=(--legacy-public-key "${LEGACY_PUB}")
+              else
+                LEGACY_PUB="${PUB_KEY}"
+              fi
+              if [[ -n "${LEGACY_SPARKLE_PUB}" && "${LEGACY_PUB}" != "${LEGACY_SPARKLE_PUB}" ]]; then
+                echo "error: legacy RSS signing public key (${LEGACY_PUB}) does not match LEGACY_CONVEYOR_SPARKLE_PUBLIC_ED_KEY (${LEGACY_SPARKLE_PUB}); check LEGACY_CONVEYOR_SPARKLE_PRIVATE_ED_KEY" >&2
+                exit 1
+              fi
+            fi
+            python3 apps/macos/scripts/generate_appcast.py "${VER_ARGS[@]}"
+          else
+            echo "MACOS_SPARKLE_PRIVATE_ED_KEY is not set; skipping Sparkle appcast signing and emitting metadata/checksums only."
+            printf 'app.version = %s\napp.revision = %s\n' "${META_VERSION}" "${META_REVISION}" > dist/metadata.properties
+            printf '{\n  "version": "%s",\n  "revision": "%s"\n}\n' "${META_VERSION}" "${META_REVISION}" > dist/desktop.json
+            (cd dist && sha256sum CrossPaste-*-macos-* > checksum.txt)
+          fi
+
+      - name: Cleanup temporary Sparkle key file
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/legacy-sparkle.key"
+
+      - name: Upload unified macOS release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-release-${{ needs.prepare.outputs.full_version }}
+          path: dist/
+          if-no-files-found: error

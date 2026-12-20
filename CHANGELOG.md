@@ -2,6 +2,61 @@
 
 All notable changes to this project will be documented in this file.
 
+# [3.0.0] - 2026-12-19
+# Highlights 🌟
+
+- ⚡ **Native Rust desktop architecture (macOS, Windows & Linux)**
+  Rebuilt CrossPaste Desktop on a shared native Rust core (`crosspaste-core`,
+  `crosspaste-crypto`, `crosspaste-storage`, `crosspaste-platform`, `crosspaste-app`,
+  `crosspaste-ui-core`, `crosspaste-mcp`, `crosspaste-plugin`, `crosspaste-cli`)
+  with platform-native shells: SwiftUI + AppKit on macOS, C# + WinUI 3 on Windows
+  (x64 & ARM64), and GTK4 (`gtk4-rs`, Wayland & X11) on Linux. Virtualized card
+  strips, bounded LRU media caches, long-screenshot top-slicing, and idle memory
+  reclamation deliver dramatically faster startup, lower memory footprint, and
+  crisp native keyboard, IME, drag-and-drop, and focus handling — while staying
+  100% compatible with existing Kotlin 2.x databases, `appConfig.json`, and
+  paired device keys.
+
+- 🔒 **Sync Protocol v4 over TLS 1.3 / mTLS (dual-stack transition)**
+  Added single-port TLS 1.3 mutual authentication (`https://` / `wss://`) with
+  per-device P-256 certificates, SPKI SHA-256 pinning, Pairing v3 / QR TLS
+  binding, automatic certificate bootstrap for already-paired devices, and a
+  per-peer anti-downgrade ratchet — while remaining seamlessly backward-compatible
+  with Protocol v3 peers during the cross-platform transition.
+
+- 🌐 **Resilient peer connectivity & pairing UX**
+  Reuses the initiator's WebSocket as a reverse sync channel for peers behind
+  asymmetric firewalls/NATs, adds manual device pairing by hostname, fixes paired
+  peer reconnection when LAN discovery is disabled, auto-confirms 6-digit
+  Pairing v3 PINs on first completion, and unifies the Pairing v3 PIN dialog
+  across macOS, Windows, and Linux.
+
+- ⌨️ **Native `crosspaste` CLI, MCP server, OCR & plugins**
+  Rebuilt the `crosspaste` CLI and `--headless` sync daemon as native Rust
+  binaries bundled on every platform with shell completions (`bash`, `zsh`,
+  `fish`, `powershell`, `elvish`) and Linux `crosspaste-linux --trigger <action>`.
+  Includes the persistent Notification Center, storage statistics/auto-cleanup,
+  safe storage migration, Kotlin-compatible import/export, manual HTTP/SOCKS
+  proxy settings, native OCR language priority, Streamable HTTP MCP server,
+  process plugins, and a toggleable clipboard search window animation setting.
+
+- 📦 **Native distribution & seamless upgrades**
+  Ships notarized macOS Universal `.dmg` / Sparkle 2 updates (with seamless
+  Conveyor 2.x upgrade feeds), Certum-signed Windows Inno Setup installers
+  (`x64` & `ARM64`), Ed25519-signed Windows Portable ZIPs, multi-architecture
+  Microsoft Store `.msixbundle` (`x64` + `ARM64`), and Linux `.deb` / `.rpm` /
+  `.AppImage` / `.tar.gz` with signed APT and DNF repositories.
+
+## Upgrade Notes
+
+- Existing Kotlin 2.x installations on **macOS (Conveyor)**, **Windows Portable ZIP**,
+  **Microsoft Store**, and **Linux APT / DNF** upgrade in place while preserving
+  clipboard history, configuration, and paired devices without re-pairing.
+- Legacy Windows Conveyor self-signed `.appinstaller` installations are not
+  automatically bridged; please migrate to **Microsoft Store**, **Inno Setup**,
+  or **Windows Portable ZIP** (your existing user data and paired devices are
+  preserved automatically).
+
 # [2.3.2] - 2026-12-04
 # Highlights 🌟
 

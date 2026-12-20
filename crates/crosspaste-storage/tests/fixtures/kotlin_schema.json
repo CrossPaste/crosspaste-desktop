@@ -1,0 +1,209 @@
+{
+    "userVersion": 8,
+    "sqliteMaster": [
+        {
+            "type": "table",
+            "name": "PasteDataEntity",
+            "tblName": "PasteDataEntity",
+            "sql": "CREATE TABLE PasteDataEntity (\n    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,\n    appInstanceId TEXT NOT NULL,\n    favorite INTEGER NOT NULL,\n    pasteAppearItem TEXT,\n    pasteCollection TEXT NOT NULL,\n    pasteType INTEGER NOT NULL DEFAULT -1,\n    source TEXT,\n    size INTEGER NOT NULL,\n    hash TEXT NOT NULL,\n    createTime INTEGER NOT NULL,\n    pasteSearchContent TEXT,\n    pasteState INTEGER NOT NULL DEFAULT 0,\n    remote INTEGER NOT NULL\n)"
+        },
+        {
+            "type": "table",
+            "name": "sqlite_sequence",
+            "tblName": "sqlite_sequence",
+            "sql": "CREATE TABLE sqlite_sequence(name,seq)"
+        },
+        {
+            "type": "table",
+            "name": "PastePullCursorEntity",
+            "tblName": "PastePullCursorEntity",
+            "sql": "CREATE TABLE PastePullCursorEntity (\n    appInstanceId TEXT PRIMARY KEY NOT NULL,\n    maxCreateTime INTEGER NOT NULL\n)"
+        },
+        {
+            "type": "index",
+            "name": "sqlite_autoindex_PastePullCursorEntity_1",
+            "tblName": "PastePullCursorEntity",
+            "sql": null
+        },
+        {
+            "type": "table",
+            "name": "PasteRemoteCursorEntity",
+            "tblName": "PasteRemoteCursorEntity",
+            "sql": "CREATE TABLE PasteRemoteCursorEntity (\n    appInstanceId TEXT PRIMARY KEY NOT NULL,\n    remotePasteId INTEGER NOT NULL\n)"
+        },
+        {
+            "type": "index",
+            "name": "sqlite_autoindex_PasteRemoteCursorEntity_1",
+            "tblName": "PasteRemoteCursorEntity",
+            "sql": null
+        },
+        {
+            "type": "table",
+            "name": "PastePendingReceiveEntity",
+            "tblName": "PastePendingReceiveEntity",
+            "sql": "CREATE TABLE PastePendingReceiveEntity (\n    appInstanceId TEXT NOT NULL,\n    remotePasteId INTEGER NOT NULL,\n    localPasteId INTEGER,\n    PRIMARY KEY (appInstanceId, remotePasteId)\n)"
+        },
+        {
+            "type": "index",
+            "name": "sqlite_autoindex_PastePendingReceiveEntity_1",
+            "tblName": "PastePendingReceiveEntity",
+            "sql": null
+        },
+        {
+            "type": "table",
+            "name": "PasteTaskEntity",
+            "tblName": "PasteTaskEntity",
+            "sql": "CREATE TABLE PasteTaskEntity (\n    taskId INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,\n    pasteDataId INTEGER,\n    taskType INTEGER NOT NULL,\n    status INTEGER NOT NULL,\n    createTime INTEGER NOT NULL,\n    modifyTime INTEGER NOT NULL,\n    extraInfo TEXT NOT NULL\n)"
+        },
+        {
+            "type": "table",
+            "name": "PluginStateEntity",
+            "tblName": "PluginStateEntity",
+            "sql": "CREATE TABLE PluginStateEntity (\n    id TEXT PRIMARY KEY NOT NULL,\n    version TEXT NOT NULL,\n    enabled INTEGER NOT NULL DEFAULT 0,\n    source TEXT NOT NULL,\n    installedAt INTEGER NOT NULL\n)"
+        },
+        {
+            "type": "index",
+            "name": "sqlite_autoindex_PluginStateEntity_1",
+            "tblName": "PluginStateEntity",
+            "sql": null
+        },
+        {
+            "type": "table",
+            "name": "CryptPublicKey",
+            "tblName": "CryptPublicKey",
+            "sql": "CREATE TABLE CryptPublicKey (\n    appInstanceId TEXT PRIMARY KEY NOT NULL,\n    serialized BLOB NOT NULL\n)"
+        },
+        {
+            "type": "index",
+            "name": "sqlite_autoindex_CryptPublicKey_1",
+            "tblName": "CryptPublicKey",
+            "sql": null
+        },
+        {
+            "type": "table",
+            "name": "SyncRuntimeInfoEntity",
+            "tblName": "SyncRuntimeInfoEntity",
+            "sql": "CREATE TABLE SyncRuntimeInfoEntity (\n    appInstanceId TEXT PRIMARY KEY NOT NULL,\n    appVersion TEXT NOT NULL,\n    userName TEXT NOT NULL,\n    deviceId TEXT NOT NULL,\n    deviceName TEXT NOT NULL,\n    platformName TEXT NOT NULL,\n    platformArch TEXT NOT NULL,\n    platformBitMode INTEGER NOT NULL,\n    platformVersion TEXT NOT NULL,\n    hostInfo TEXT NOT NULL,\n    port INTEGER NOT NULL,\n    noteName TEXT,\n    connectNetworkPrefixLength INTEGER,\n    connectHostAddress TEXT,\n    connectState INTEGER NOT NULL,\n    allowSend INTEGER NOT NULL DEFAULT 1,\n    allowReceive INTEGER NOT NULL DEFAULT 1,\n    createTime INTEGER NOT NULL,\n    modifyTime INTEGER NOT NULL\n)"
+        },
+        {
+            "type": "index",
+            "name": "sqlite_autoindex_SyncRuntimeInfoEntity_1",
+            "tblName": "SyncRuntimeInfoEntity",
+            "sql": null
+        },
+        {
+            "type": "table",
+            "name": "TagEntity",
+            "tblName": "TagEntity",
+            "sql": "CREATE TABLE TagEntity (\n    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,\n    name TEXT NOT NULL,\n    color INTEGER NOT NULL,\n    sortOrder INTEGER NOT NULL DEFAULT 0\n)"
+        },
+        {
+            "type": "table",
+            "name": "PasteTagEntity",
+            "tblName": "PasteTagEntity",
+            "sql": "CREATE TABLE PasteTagEntity (\n    pasteId INTEGER NOT NULL,\n    tagId INTEGER NOT NULL,\n    PRIMARY KEY (pasteId, tagId),\n    FOREIGN KEY (pasteId) REFERENCES PasteDataEntity(id) ON DELETE CASCADE,\n    FOREIGN KEY (tagId) REFERENCES TagEntity(id) ON DELETE CASCADE\n)"
+        },
+        {
+            "type": "index",
+            "name": "sqlite_autoindex_PasteTagEntity_1",
+            "tblName": "PasteTagEntity",
+            "sql": null
+        },
+        {
+            "type": "trigger",
+            "name": "PasteDataEntityAI",
+            "tblName": "PasteDataEntity",
+            "sql": "CREATE TRIGGER PasteDataEntityAI AFTER INSERT ON PasteDataEntity BEGIN\n    INSERT INTO PasteDataEntityFts(rowid, pasteSearchContent)\n    VALUES (new.id, new.pasteSearchContent);\nEND"
+        },
+        {
+            "type": "trigger",
+            "name": "PasteData_AD",
+            "tblName": "PasteDataEntity",
+            "sql": "CREATE TRIGGER PasteData_AD AFTER DELETE ON PasteDataEntity BEGIN\n    INSERT INTO PasteDataEntityFts(PasteDataEntityFts, rowid, pasteSearchContent)\n    VALUES('delete', old.id, old.pasteSearchContent);\nEND"
+        },
+        {
+            "type": "index",
+            "name": "IdxPasteDataInstanceStateId",
+            "tblName": "PasteDataEntity",
+            "sql": "CREATE INDEX IdxPasteDataInstanceStateId ON PasteDataEntity(appInstanceId, pasteState, id)"
+        },
+        {
+            "type": "index",
+            "name": "IdxPasteDataStateCreateTime",
+            "tblName": "PasteDataEntity",
+            "sql": "CREATE INDEX IdxPasteDataStateCreateTime ON PasteDataEntity(pasteState, createTime)"
+        },
+        {
+            "type": "index",
+            "name": "IdxPasteDataFavorite",
+            "tblName": "PasteDataEntity",
+            "sql": "CREATE INDEX IdxPasteDataFavorite ON PasteDataEntity(favorite) WHERE pasteState != -1"
+        },
+        {
+            "type": "index",
+            "name": "IdxPasteDataHashType",
+            "tblName": "PasteDataEntity",
+            "sql": "CREATE INDEX IdxPasteDataHashType ON PasteDataEntity(hash, pasteType) WHERE pasteState != -1"
+        },
+        {
+            "type": "index",
+            "name": "IdxPasteDataInstancePasteId",
+            "tblName": "PasteDataEntity",
+            "sql": "CREATE INDEX IdxPasteDataInstancePasteId ON PasteDataEntity(appInstanceId) WHERE pasteState != -1"
+        },
+        {
+            "type": "index",
+            "name": "IdxPasteDataType",
+            "tblName": "PasteDataEntity",
+            "sql": "CREATE INDEX IdxPasteDataType ON PasteDataEntity(pasteType) WHERE pasteState != -1"
+        },
+        {
+            "type": "index",
+            "name": "IdxPasteDataActiveCreateTime",
+            "tblName": "PasteDataEntity",
+            "sql": "CREATE INDEX IdxPasteDataActiveCreateTime ON PasteDataEntity(createTime, id) WHERE pasteState != -1"
+        },
+        {
+            "type": "index",
+            "name": "IdxPasteTagTagId",
+            "tblName": "PasteTagEntity",
+            "sql": "CREATE INDEX IdxPasteTagTagId ON PasteTagEntity(tagId)"
+        },
+        {
+            "type": "table",
+            "name": "PasteDataEntityFts",
+            "tblName": "PasteDataEntityFts",
+            "sql": "CREATE VIRTUAL TABLE PasteDataEntityFts USING fts5(\n    pasteSearchContent,\n    content=PasteDataEntity,\n    content_rowid=id\n)"
+        },
+        {
+            "type": "table",
+            "name": "PasteDataEntityFts_data",
+            "tblName": "PasteDataEntityFts_data",
+            "sql": "CREATE TABLE 'PasteDataEntityFts_data'(id INTEGER PRIMARY KEY, block BLOB)"
+        },
+        {
+            "type": "table",
+            "name": "PasteDataEntityFts_idx",
+            "tblName": "PasteDataEntityFts_idx",
+            "sql": "CREATE TABLE 'PasteDataEntityFts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID"
+        },
+        {
+            "type": "table",
+            "name": "PasteDataEntityFts_docsize",
+            "tblName": "PasteDataEntityFts_docsize",
+            "sql": "CREATE TABLE 'PasteDataEntityFts_docsize'(id INTEGER PRIMARY KEY, sz BLOB)"
+        },
+        {
+            "type": "table",
+            "name": "PasteDataEntityFts_config",
+            "tblName": "PasteDataEntityFts_config",
+            "sql": "CREATE TABLE 'PasteDataEntityFts_config'(k PRIMARY KEY, v) WITHOUT ROWID"
+        },
+        {
+            "type": "trigger",
+            "name": "PasteData_AU",
+            "tblName": "PasteDataEntity",
+            "sql": "CREATE TRIGGER PasteData_AU AFTER UPDATE OF pasteSearchContent ON PasteDataEntity\nWHEN old.pasteSearchContent IS NOT new.pasteSearchContent BEGIN\n    INSERT INTO PasteDataEntityFts(PasteDataEntityFts, rowid, pasteSearchContent)\n    VALUES('delete', old.id, old.pasteSearchContent);\n    INSERT INTO PasteDataEntityFts(rowid, pasteSearchContent)\n    VALUES (new.id, new.pasteSearchContent);\nEND"
+        }
+    ]
+}

@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.crosspaste.desktop</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-or-later</project_license>
+  <name>CrossPaste</name>
+  <summary>Universal clipboard history and cross-device sync</summary>
+  <description>
+    <p>
+      CrossPaste is a native GTK4 desktop clipboard manager and cross-device
+      synchronization client for Linux. It provides a bottom-docked horizontal
+      search strip, floating quick paste panel, native rich-text bubble editor,
+      end-to-end encrypted LAN synchronization, Tesseract OCR integration,
+      command-line interface, and built-in MCP server.
+    </p>
+    <p>
+      Supports both X11 and Wayland desktop sessions with native
+      StatusNotifierItem tray integration, X11 global hotkeys and XTEST
+      auto-paste, and Wayland GlobalShortcuts and RemoteDesktop portals.
+    </p>
+  </description>
+  <launchable type="desktop-id">com.crosspaste.desktop.desktop</launchable>
+  <developer id="com.crosspaste">
+    <name>CrossPaste Team</name>
+  </developer>
+  <url type="homepage">https://crosspaste.com</url>
+  <url type="bugtracker">https://github.com/CrossPaste/crosspaste-desktop/issues</url>
+  <url type="help">https://crosspaste.com/en/docs/faq/</url>
+  <categories>
+    <category>Utility</category>
+  </categories>
+  <keywords>
+    <keyword>clipboard</keyword>
+    <keyword>paste</keyword>
+    <keyword>history</keyword>
+    <keyword>sync</keyword>
+  </keywords>
+  <provides>
+    <binary>crosspaste-linux</binary>
+    <binary>crosspaste</binary>
+  </provides>
+  <content_rating type="oars-1.1" />
+</component>

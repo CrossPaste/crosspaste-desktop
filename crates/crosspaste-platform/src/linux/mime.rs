@@ -1,0 +1,495 @@
+//! Shared Linux clipboard MIME selection, parsing, and serialization helpers.
+//!
+//! Used by both the native Wayland (`data-control`) and X11 (`XFixes` + ICCCM) backends,
+//! matching Kotlin's `WaylandClipboardSnapshot`, `WaylandClipboardContents`,
+//! `X11ClipboardReader.chooseHtmlTarget`, `PasswordManagerHints`, and `PasteDataFlavors`.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use url::Url;
+
+use crate::image::ImageWriter;
+use crate::pasteboard::markers::{
+    LINUX_CROSSPASTE_ORIGIN_MIME, LINUX_PASSWORD_MANAGER_HINT as MARKER_PASSWORD_MANAGER_HINT,
+};
+use crate::pasteboard::{PasteboardContents, Representation};
+
+use super::html_decoder;
+use super::image::{LinuxImageWriter, can_decode};
+
+/// MIME type attached to CrossPaste's own Linux clipboard writes (`local_only`) so capture loops
+/// recognize and skip the echo of CrossPaste's own writes (including across XWayland bridges).
+pub const CROSSPASTE_ORIGIN_MIME: &str = LINUX_CROSSPASTE_ORIGIN_MIME;
+
+/// Payload served under [`CROSSPASTE_ORIGIN_MIME`].
+pub const CROSSPASTE_ORIGIN_MARKER: &[u8] = b"crosspaste";
+
+/// Password-manager concealment hint on Linux (Bitwarden, KeePassXC, 1Password, Klipper).
+pub const LINUX_PASSWORD_MANAGER_HINT: &str = MARKER_PASSWORD_MANAGER_HINT;
+
+pub const URI_LIST_MIME: &str = "text/uri-list";
+pub const GNOME_COPIED_FILES_MIME: &str = "x-special/gnome-copied-files";
+
+/// Text MIME types in order of preference, paired with whether they use ISO-8859-1 instead of UTF-8.
+const TEXT_CANDIDATES: &[(&str, bool)] = &[
+    ("text/plain;charset=utf-8", false),
+    ("UTF8_STRING", false),
+    ("text/plain", false),
+    ("STRING", true),
+    ("TEXT", true),
+];
+
+const RTF_CANDIDATES: &[&str] = &["text/rtf", "application/rtf", "text/richtext"];
+
+/// Image MIME types in order of preference (lossless PNG first, then JPEG, then other raster
+/// formats supported by [`LinuxImageWriter`]).
+const IMAGE_CANDIDATES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/bmp",
+    "image/gif",
+    "image/tiff",
+    "image/webp",
+];
+
+/// UTF-8 text MIME types advertised when CrossPaste writes text to the Linux clipboard.
+/// Deliberately excludes ICCCM `STRING`/`TEXT` (Latin-1) to match Kotlin `WaylandClipboardContents`.
+const WRITE_TEXT_MIMES: &[&str] = &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+const WRITE_RTF_MIMES: &[&str] = &["text/rtf", "application/rtf"];
+
+/// Normalizes a MIME type for comparison (lowercase, stripping ASCII whitespace around parameters).
+pub fn normalize_mime(mime: &str) -> String {
+    mime.chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Returns `true` when any offered MIME type/target carries the Linux password manager hint.
+pub fn is_concealed(mime_types: &[String]) -> bool {
+    mime_types
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(LINUX_PASSWORD_MANAGER_HINT))
+}
+
+/// Returns `true` when any offered MIME type/target carries CrossPaste's own origin marker.
+pub fn is_from_crosspaste(mime_types: &[String]) -> bool {
+    mime_types
+        .iter()
+        .any(|m| normalize_mime(m) == CROSSPASTE_ORIGIN_MIME)
+}
+
+/// Picks the best `text/html` target among offered targets, returning `(exact_target, charset)`.
+///
+/// Mirrors Kotlin `X11ClipboardReader.chooseHtmlTarget`: prefers UTF-8, then bare `text/html`,
+/// then lossless UTF-16/UTF-32 variants, then legacy single-byte charsets.
+pub fn choose_html_target(targets: &[String]) -> Option<(String, Option<String>)> {
+    let mut best: Option<(i32, &str, Option<String>)> = None;
+    for target in targets {
+        let lower = target.to_ascii_lowercase();
+        if lower != "text/html" && !lower.starts_with("text/html;") {
+            continue;
+        }
+        let charset = extract_charset_param(target);
+        let score = match charset.as_deref() {
+            Some("utf-8") => 100,
+            None => 90,
+            Some("utf-16" | "unicode") => 82,
+            Some("utf-16le" | "utf-16be") => 80,
+            Some(c) if c.starts_with("utf-32") => 70,
+            Some(_) => 10,
+        };
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _, _)| score > *best_score)
+        {
+            best = Some((score, target.as_str(), charset));
+        }
+    }
+    best.map(|(_, target, charset)| (target.to_owned(), charset))
+}
+
+fn extract_charset_param(target: &str) -> Option<String> {
+    let (_, params) = target.split_once(';')?;
+    for param in params.split(';') {
+        let trimmed = param.trim();
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("charset") {
+            let clean = value
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim()
+                .to_ascii_lowercase();
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+/// Parses a `text/uri-list` or `x-special/gnome-copied-files` body into local file paths.
+///
+/// Comment lines (`#`), empty lines, `copy`/`cut` action verbs, and non-`file:` URIs are skipped.
+pub fn parse_file_uris(body: &str) -> Vec<PathBuf> {
+    body.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| {
+            let url = Url::parse(line).ok()?;
+            if !url.scheme().eq_ignore_ascii_case("file") {
+                return None;
+            }
+            url.to_file_path().ok()
+        })
+        .collect()
+}
+
+/// Formats file paths as RFC 2483 `text/uri-list` (`\r\n` terminated).
+pub fn format_uri_list(paths: &[PathBuf]) -> Option<Vec<u8>> {
+    let uris = encode_file_uris(paths);
+    if uris.is_empty() {
+        return None;
+    }
+    let mut out = uris.join("\r\n");
+    out.push_str("\r\n");
+    Some(out.into_bytes())
+}
+
+/// Formats file paths as `x-special/gnome-copied-files` (`copy\nfile://...`).
+pub fn format_gnome_copied_files(paths: &[PathBuf]) -> Option<Vec<u8>> {
+    let uris = encode_file_uris(paths);
+    if uris.is_empty() {
+        return None;
+    }
+    let mut out = String::from("copy\n");
+    out.push_str(&uris.join("\n"));
+    Some(out.into_bytes())
+}
+
+fn encode_file_uris(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .filter_map(|path| Url::from_file_path(path).ok().map(String::from))
+        .collect()
+}
+
+/// Reads the best offered MIME types into [`PasteboardContents`] using `read`.
+///
+/// Follows Kotlin `WaylandClipboardSnapshot.create`:
+/// 1. Files (`text/uri-list`, fallback `x-special/gnome-copied-files`).
+/// 2. Image (only when no files are present).
+/// 3. HTML (best target decoded via [`html_decoder::decode`]).
+/// 4. RTF.
+/// 5. Plain text.
+pub fn build_contents_from_reader<F>(
+    mime_types: &[String],
+    mut read: F,
+) -> Option<PasteboardContents>
+where
+    F: FnMut(&str) -> Option<Vec<u8>>,
+{
+    // Map normalized MIME -> exact offered spelling (first occurrence wins).
+    let mut offered: HashMap<String, &str> = HashMap::new();
+    for mime in mime_types {
+        offered
+            .entry(normalize_mime(mime))
+            .or_insert_with(|| mime.as_str());
+    }
+
+    let first_offered = |candidates: &[&str]| -> Option<&str> {
+        candidates
+            .iter()
+            .find_map(|c| offered.get(&normalize_mime(c)).copied())
+    };
+
+    let mut representations = Vec::new();
+
+    // 1. Files first
+    let files = first_offered(&[URI_LIST_MIME])
+        .and_then(&mut read)
+        .map(|bytes| parse_file_uris(&String::from_utf8_lossy(&bytes)))
+        .filter(|list| !list.is_empty())
+        .or_else(|| {
+            first_offered(&[GNOME_COPIED_FILES_MIME])
+                .and_then(&mut read)
+                .map(|bytes| parse_file_uris(&String::from_utf8_lossy(&bytes)))
+                .filter(|list| !list.is_empty())
+        });
+    let has_files = files.is_some();
+    if let Some(paths) = files {
+        representations.push(Representation::Files(paths));
+    }
+
+    // 2. Image (only when no files are on the clipboard)
+    if !has_files {
+        for candidate in IMAGE_CANDIDATES {
+            let Some(&exact_mime) = offered.get(&normalize_mime(candidate)) else {
+                continue;
+            };
+            if let Some(bytes) = read(exact_mime)
+                && !bytes.is_empty()
+                && can_decode(&bytes)
+            {
+                representations.push(Representation::Image(bytes));
+                break;
+            }
+        }
+    }
+
+    // 3. HTML
+    if let Some((exact_target, charset)) = choose_html_target(mime_types)
+        && let Some(bytes) = read(&exact_target)
+    {
+        let html = html_decoder::decode(&bytes, charset.as_deref());
+        if !html.is_empty() {
+            representations.push(Representation::Html(html));
+        }
+    }
+
+    // 4. RTF
+    if let Some(exact_mime) = first_offered(RTF_CANDIDATES)
+        && let Some(bytes) = read(exact_mime)
+    {
+        let rtf = decode_nul_trimmed_utf8(&bytes);
+        if !rtf.is_empty() {
+            representations.push(Representation::Rtf(rtf));
+        }
+    }
+
+    // 5. Text
+    for &(candidate, is_latin1) in TEXT_CANDIDATES {
+        let Some(&exact_mime) = offered.get(&normalize_mime(candidate)) else {
+            continue;
+        };
+        if let Some(bytes) = read(exact_mime) {
+            let text = if is_latin1 {
+                decode_latin1(&bytes)
+            } else {
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+            representations.push(Representation::Text(text));
+            break;
+        }
+    }
+
+    if representations.is_empty() {
+        None
+    } else {
+        Some(PasteboardContents { representations })
+    }
+}
+
+/// Converts [`PasteboardContents`] into ordered `(mime_type, bytes)` pairs for Linux clipboard
+/// writes (shared by Wayland data-control and X11 selection ownership).
+pub fn build_mime_payloads(
+    contents: &PasteboardContents,
+    local_only: bool,
+) -> Vec<(String, Vec<u8>)> {
+    let mut files: Option<&[PathBuf]> = None;
+    let mut image: Option<&[u8]> = None;
+    let mut html: Option<&str> = None;
+    let mut rtf: Option<&str> = None;
+    let mut text: Option<&str> = None;
+    let mut url: Option<&str> = None;
+
+    for rep in &contents.representations {
+        match rep {
+            Representation::Files(paths) if !paths.is_empty() => files = Some(paths.as_slice()),
+            Representation::Files(_) => {}
+            Representation::Image(bytes) if !bytes.is_empty() => image = Some(bytes.as_slice()),
+            Representation::Image(_) => {}
+            Representation::Html(s) if !s.is_empty() => html = Some(s.as_str()),
+            Representation::Html(_) => {}
+            Representation::Rtf(s) if !s.is_empty() => rtf = Some(s.as_str()),
+            Representation::Rtf(_) => {}
+            Representation::Text(s) => text = Some(s.as_str()),
+            Representation::Url(s) if !s.is_empty() => url = Some(s.as_str()),
+            Representation::Url(_) => {}
+        }
+    }
+
+    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut seen: HashMap<String, ()> = HashMap::new();
+    let mut push = |mime: &str, bytes: Vec<u8>| {
+        if seen.insert(mime.to_owned(), ()).is_none() {
+            out.push((mime.to_owned(), bytes));
+        }
+    };
+
+    if let Some(paths) = files {
+        if let Some(uri_list) = format_uri_list(paths) {
+            push(URI_LIST_MIME, uri_list);
+        }
+        if let Some(gnome) = format_gnome_copied_files(paths) {
+            push(GNOME_COPIED_FILES_MIME, gnome);
+        }
+    }
+
+    if let Some(img_bytes) = image
+        && let Some(png) = LinuxImageWriter.encode_png(img_bytes)
+    {
+        push("image/png", png);
+    }
+
+    if let Some(html_str) = html {
+        push("text/html", html_str.as_bytes().to_vec());
+    }
+
+    if let Some(rtf_str) = rtf {
+        let bytes = rtf_str.as_bytes().to_vec();
+        for mime in WRITE_RTF_MIMES {
+            push(mime, bytes.clone());
+        }
+    }
+
+    if let Some(text_str) = text.or(url) {
+        let bytes = text_str.as_bytes().to_vec();
+        for mime in WRITE_TEXT_MIMES {
+            push(mime, bytes.clone());
+        }
+    }
+
+    if local_only && !out.is_empty() {
+        out.push((
+            CROSSPASTE_ORIGIN_MIME.to_owned(),
+            CROSSPASTE_ORIGIN_MARKER.to_vec(),
+        ));
+    }
+
+    out
+}
+
+fn decode_latin1(bytes: &[u8]) -> String {
+    bytes.iter().map(|&b| char::from(b)).collect()
+}
+
+fn decode_nul_trimmed_utf8(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_password_manager_hint_and_crosspaste_origin() {
+        let secret = vec!["text/plain".into(), "x-kde-passwordManagerHint".into()];
+        assert!(is_concealed(&secret));
+        assert!(!is_from_crosspaste(&secret));
+
+        let own = vec![
+            "text/plain;charset=utf-8".into(),
+            "application/x-crosspaste-origin".into(),
+        ];
+        assert!(!is_concealed(&own));
+        assert!(is_from_crosspaste(&own));
+    }
+
+    #[test]
+    fn chooses_best_html_target() {
+        let targets = vec![
+            "text/html;charset=ISO-8859-1".into(),
+            "text/html;charset=UTF-16".into(),
+            "text/html".into(),
+            "text/html; charset=UTF-8".into(),
+        ];
+        assert_eq!(
+            choose_html_target(&targets),
+            Some(("text/html; charset=UTF-8".into(), Some("utf-8".into())))
+        );
+
+        let jbr_targets = vec![
+            "text/html;charset=ISO-8859-1".into(),
+            "text/html;charset=UTF-16".into(),
+        ];
+        assert_eq!(
+            choose_html_target(&jbr_targets),
+            Some(("text/html;charset=UTF-16".into(), Some("utf-16".into())))
+        );
+    }
+
+    #[test]
+    fn parses_uri_list_and_gnome_copied_files() {
+        let uri_list = "# comment\r\nfile:///tmp/hello%20world.txt\r\nhttps://example.com\r\nfile:///var/data.bin\r\n";
+        assert_eq!(
+            parse_file_uris(uri_list),
+            vec![
+                PathBuf::from("/tmp/hello world.txt"),
+                PathBuf::from("/var/data.bin")
+            ]
+        );
+
+        let gnome = "copy\nfile:///home/user/doc.pdf\n";
+        assert_eq!(
+            parse_file_uris(gnome),
+            vec![PathBuf::from("/home/user/doc.pdf")]
+        );
+    }
+
+    #[test]
+    fn formats_and_roundtrips_file_uris() {
+        let paths = vec![
+            PathBuf::from("/tmp/a b.txt"),
+            PathBuf::from("/tmp/plain.rs"),
+        ];
+        let uri_bytes = format_uri_list(&paths).unwrap();
+        let uri_str = String::from_utf8(uri_bytes).unwrap();
+        assert!(uri_str.ends_with("\r\n"));
+        assert_eq!(parse_file_uris(&uri_str), paths);
+
+        let gnome_bytes = format_gnome_copied_files(&paths).unwrap();
+        let gnome_str = String::from_utf8(gnome_bytes).unwrap();
+        assert!(gnome_str.starts_with("copy\n"));
+        assert_eq!(parse_file_uris(&gnome_str), paths);
+    }
+
+    #[test]
+    fn build_contents_skips_image_when_files_present() {
+        let mimes = vec![
+            "text/uri-list".into(),
+            "image/png".into(),
+            "UTF8_STRING".into(),
+        ];
+        let mut image_read = false;
+        let contents = build_contents_from_reader(&mimes, |mime| match mime {
+            "text/uri-list" => Some(b"file:///tmp/photo.png\r\n".to_vec()),
+            "image/png" => {
+                image_read = true;
+                Some(vec![1, 2, 3])
+            }
+            "UTF8_STRING" => Some(b"/tmp/photo.png".to_vec()),
+            _ => None,
+        })
+        .unwrap();
+
+        assert!(!image_read);
+        assert!(contents.has_files());
+        assert!(
+            contents
+                .representations
+                .iter()
+                .any(|r| matches!(r, Representation::Text(t) if t == "/tmp/photo.png"))
+        );
+    }
+
+    #[test]
+    fn build_mime_payloads_attaches_origin_marker_only_when_local_only() {
+        let contents = PasteboardContents {
+            representations: vec![Representation::Text("hello".into())],
+        };
+        let local = build_mime_payloads(&contents, true);
+        assert!(local.iter().any(|(m, _)| m == CROSSPASTE_ORIGIN_MIME));
+        assert!(local.iter().any(|(m, _)| m == "text/plain;charset=utf-8"));
+        assert!(local.iter().any(|(m, _)| m == "UTF8_STRING"));
+        assert!(!local.iter().any(|(m, _)| m == "STRING"));
+
+        let shared = build_mime_payloads(&contents, false);
+        assert!(!shared.iter().any(|(m, _)| m == CROSSPASTE_ORIGIN_MIME));
+    }
+}

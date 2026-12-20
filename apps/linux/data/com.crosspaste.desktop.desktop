@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=CrossPaste
+Comment=Universal clipboard history and cross-device sync
+Exec=crosspaste-linux
+Icon=com.crosspaste.desktop
+Terminal=false
+Categories=Utility;
+Keywords=clipboard;paste;history;sync;
+StartupWMClass=com.crosspaste.desktop

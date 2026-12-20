@@ -1,0 +1,147 @@
+//! Port of Kotlin `com.crosspaste.plugin.PluginManifest`.
+
+use std::collections::{HashMap, HashSet};
+
+use crosspaste_core::paste::PasteType;
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+
+/// The `manifest.json` at the root of a plugin directory.
+///
+/// `runtime`, `output`, and `paste_types` stay plain strings so a manifest written for a newer
+/// app still parses and can be reported as incompatible instead of unreadable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginManifest {
+    pub id: String,
+    pub version: String,
+    #[serde(default)]
+    pub min_app_version: Option<String>,
+    #[serde(default)]
+    pub name: IndexMap<String, String>,
+    #[serde(default)]
+    pub paste_types: Vec<String>,
+    pub runtime: String,
+    #[serde(default)]
+    pub headless: bool,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub platforms: HashMap<String, PluginPlatform>,
+    pub output: String,
+    /// When present, the menu entry becomes a submenu with one item per action.
+    #[serde(default)]
+    pub actions: Vec<PluginAction>,
+}
+
+impl PluginManifest {
+    /// Localized plugin title with Kotlin's exact fallback chain, falling back to [`Self::id`].
+    pub fn display_name<'a>(&'a self, language: &str) -> &'a str {
+        localized_name(&self.name, language).unwrap_or(&self.id)
+    }
+
+    /// Resolves public manifest paste type names onto internal [`PasteType`] values, ignoring
+    /// unknown future types.
+    pub fn supported_paste_types(&self) -> HashSet<PasteType> {
+        self.paste_types
+            .iter()
+            .filter_map(|name| public_paste_type(name))
+            .collect()
+    }
+}
+
+/// A submenu item; the chosen [`Self::id`] reaches the process as `CROSSPASTE_ACTION`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginAction {
+    pub id: String,
+    #[serde(default)]
+    pub name: IndexMap<String, String>,
+}
+
+impl PluginAction {
+    pub fn display_name<'a>(&'a self, language: &str) -> &'a str {
+        localized_name(&self.name, language).unwrap_or(&self.id)
+    }
+}
+
+/// Platform-specific execution recipe inside `manifest.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginPlatform {
+    /// Normalized architectures (`arm64`, `x64`); `None` means every architecture.
+    #[serde(default)]
+    pub arch: Option<Vec<String>>,
+    /// argv, never parsed by a shell; relative paths resolve against the plugin directory.
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// Executables that must be on PATH.
+    #[serde(default)]
+    pub requires: Vec<String>,
+}
+
+/// How stdout from a successful plugin run is applied by the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PluginOutput {
+    ReplaceClipboard,
+    NewPaste,
+    Notification,
+    OpenUrl,
+}
+
+impl PluginOutput {
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::ReplaceClipboard => "replaceClipboard",
+            Self::NewPaste => "newPaste",
+            Self::Notification => "notification",
+            Self::OpenUrl => "openUrl",
+        }
+    }
+
+    pub fn from_wire_name(wire_name: &str) -> Option<Self> {
+        match wire_name {
+            "replaceClipboard" => Some(Self::ReplaceClipboard),
+            "newPaste" => Some(Self::NewPaste),
+            "notification" => Some(Self::Notification),
+            "openUrl" => Some(Self::OpenUrl),
+            _ => None,
+        }
+    }
+}
+
+/// Public paste type identifiers published in the plugin manifest contract.
+/// Never rename these, even where internal [`PasteType::name`] differs (`url` vs `link`, `files` vs `file`).
+pub fn public_paste_type(name: &str) -> Option<PasteType> {
+    match name {
+        "text" => Some(PasteType::TEXT),
+        "html" => Some(PasteType::HTML),
+        "rtf" => Some(PasteType::RTF),
+        "url" => Some(PasteType::URL),
+        "color" => Some(PasteType::COLOR),
+        "image" => Some(PasteType::IMAGE),
+        "files" => Some(PasteType::FILE),
+        _ => None,
+    }
+}
+
+/// Label for `language` (such as `zh`, `zh_hant`, or `zh-Hant`): exact match, then underscore-
+/// normalized, then hyphenated, then base language, then English, then any declared name.
+fn localized_name<'a>(name: &'a IndexMap<String, String>, language: &str) -> Option<&'a str> {
+    let base_lang = language
+        .split('_')
+        .next()
+        .unwrap_or(language)
+        .split('-')
+        .next()
+        .unwrap_or(language);
+    let normalized = language.replace('-', "_");
+    let hyphenated = language.replace('_', "-");
+    name.get(language)
+        .or_else(|| name.get(&normalized))
+        .or_else(|| name.get(&hyphenated))
+        .or_else(|| name.get(base_lang))
+        .or_else(|| name.get("en"))
+        .or_else(|| name.values().next())
+        .map(String::as_str)
+}

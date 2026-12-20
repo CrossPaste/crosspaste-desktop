@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  IgnorableNamespaces="uap7 uap8"
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:desktop2="http://schemas.microsoft.com/appx/manifest/desktop/windows10/2"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:uap7="http://schemas.microsoft.com/appx/manifest/uap/windows10/7"
+  xmlns:uap8="http://schemas.microsoft.com/appx/manifest/uap/windows10/8">
+  <Identity
+    Name="__IDENTITY_NAME__"
+    Version="__VERSION__"
+    Publisher="__PUBLISHER__"
+    ProcessorArchitecture="__ARCH__" />
+  <Properties>
+    <DisplayName>CrossPaste</DisplayName>
+    <PublisherDisplayName>__PUBLISHER_DISPLAY_NAME__</PublisherDisplayName>
+    <Logo>Assets\Msix\StoreLogo.png</Logo>
+  </Properties>
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+  <Applications>
+    <Application
+      Id="Crosspaste"
+      EntryPoint="Windows.FullTrustApplication"
+      Executable="CrossPaste.exe">
+      <uap:VisualElements
+        AppListEntry="default"
+        DisplayName="CrossPaste"
+        Description="CrossPaste Universal Clipboard"
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Msix\Square150x150Logo.png"
+        Square44x44Logo="Assets\Msix\Square44x44Logo.png" />
+      <uap7:Properties>
+        <uap8:ActiveCodePage>UTF-8</uap8:ActiveCodePage>
+      </uap7:Properties>
+      <Extensions>
+        <uap:Extension Category="windows.protocol">
+          <uap:Protocol Name="crosspaste">
+            <uap:DisplayName>CrossPaste</uap:DisplayName>
+          </uap:Protocol>
+        </uap:Extension>
+        <uap3:Extension
+          Category="windows.appExecutionAlias"
+          Executable="bin\crosspaste-cli.exe"
+          EntryPoint="Windows.FullTrustApplication">
+          <uap3:AppExecutionAlias>
+            <uap8:ExecutionAlias Alias="crosspaste.exe" />
+            <uap8:ExecutionAlias Alias="crosspaste-cli.exe" />
+          </uap3:AppExecutionAlias>
+        </uap3:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+  <Extensions>
+    <desktop2:Extension Category="windows.firewallRules">
+      <desktop2:FirewallRules Executable="CrossPaste.exe">
+        <desktop2:Rule Direction="in" IPProtocol="TCP" Profile="domainAndPrivate" />
+        <desktop2:Rule Direction="in" IPProtocol="UDP" Profile="domainAndPrivate" />
+      </desktop2:FirewallRules>
+    </desktop2:Extension>
+  </Extensions>
+  <Dependencies>
+    <TargetDeviceFamily
+      Name="Windows.Desktop"
+      MinVersion="10.0.17763.0"
+      MaxVersionTested="10.0.26200.7623" />
+  </Dependencies>
+</Package>

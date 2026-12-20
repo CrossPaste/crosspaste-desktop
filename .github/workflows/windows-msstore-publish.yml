@@ -1,0 +1,59 @@
+name: Publish Windows Microsoft Store
+
+# Manual-only workflow (mirrors Kotlin msstore-publish.yml and adheres to CLAUDE.md).
+# Submits the combined multi-architecture (x64 + ARM64) .msixbundle built by
+# windows-release.yml in a single Microsoft Store submission.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Full release version (e.g. 3.0.0.1) published under OSS prefix"
+        required: true
+      dry_run:
+        description: "Validate bundle manifest and release notes without mutating the Store submission"
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: windows-msstore-publish
+  cancel-in-progress: false
+
+jobs:
+  msstore:
+    name: Publish to Microsoft Store (x64 + ARM64)
+    environment: msstore-publish
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install msstore-cli (pinned v0.4.4)
+        if: ${{ !inputs.dry_run }}
+        uses: microsoft/microsoft-store-apppublisher@v1.4
+        with:
+          version: v0.4.4
+
+      - name: Configure msstore-cli
+        if: ${{ !inputs.dry_run }}
+        shell: pwsh
+        run: |
+          msstore reconfigure `
+            --tenantId "${{ secrets.MSSTORE_TENANT_ID }}" `
+            --sellerId "${{ secrets.MSSTORE_SELLER_ID }}" `
+            --clientId "${{ secrets.MSSTORE_CLIENT_ID }}" `
+            --clientSecret "${{ secrets.MSSTORE_CLIENT_SECRET }}"
+
+      - name: Run Store publish script
+        shell: bash
+        env:
+          WINDOWS_STORE_ID: ${{ secrets.WINDOWS_STORE_ID }}
+          VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          ARGS=("$VERSION")
+          if [[ "$DRY_RUN" == "true" ]]; then
+            ARGS+=("--dry-run")
+          fi
+          bash apps/windows/scripts/publish-msstore.sh "${ARGS[@]}"

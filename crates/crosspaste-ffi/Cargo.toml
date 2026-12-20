@@ -1,0 +1,25 @@
+[package]
+name = "crosspaste-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Thin UniFFI bridge exposing crosspaste-ui-core to Swift and other foreign shells"
+
+[lib]
+name = "crosspaste_ffi"
+crate-type = ["staticlib", "cdylib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = []
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+crosspaste-ui-core = { path = "../crosspaste-ui-core" }
+uniffi = "0.32"

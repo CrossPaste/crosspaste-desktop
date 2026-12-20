@@ -5,27 +5,27 @@
       <b>Copie qualquer coisa e cole em qualquer dispositivo, sem interrupções</b>
       <br />
       <br />
-      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.md">English</a>
+      <a href="README.md">English</a>
        ·
-      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.zh-CN.md">简体中文</a>
+      <a href="README.zh-CN.md">简体中文</a>
        ·
-      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.zh-Hant.md">繁體中文</a>
+      <a href="README.zh-Hant.md">繁體中文</a>
        ·
-      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.ja.md">日本語</a>
+      <a href="README.ja.md">日本語</a>
        ·
-      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.ko.md">한국어</a>
+      <a href="README.ko.md">한국어</a>
        ·
-      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.de.md">Deutsch</a>
+      <a href="README.de.md">Deutsch</a>
        ·
-      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.es.md">Español</a>
+      <a href="README.es.md">Español</a>
        ·
-      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.fr.md">Français</a>
+      <a href="README.fr.md">Français</a>
        ·
       <b>Português</b>
        ·
-      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.tr.md">Türkçe</a>
+      <a href="README.tr.md">Türkçe</a>
        ·
-      <a href="https://github.com/CrossPaste/crosspaste-desktop/blob/main/README.fa.md">فارسی</a>
+      <a href="README.fa.md">فارسی</a>
       <br />
       <a href="https://crosspaste.com/en/" target="_blank">Site oficial</a>
        ·
@@ -38,17 +38,15 @@
    </p>
 
    <a href="https://trendshift.io/repositories/15491?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-15491" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/15491" alt="CrossPaste%2Fcrosspaste-desktop | Trendshift" width="250" height="55"/></a>
-   <a href="https://trendshift.io/repositories/15491?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-15491" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/15491/weekly?language=Kotlin" alt="CrossPaste%2Fcrosspaste-desktop | Trendshift" width="250" height="55"/></a>
 
-   [![Main CI Test](https://github.com/CrossPaste/crosspaste-desktop/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CrossPaste/crosspaste-desktop/actions/workflows/ci.yml)
-   [![Build Release](https://github.com/CrossPaste/crosspaste-desktop/actions/workflows/build-release.yml/badge.svg)](https://github.com/CrossPaste/crosspaste-desktop/actions/workflows/build-release.yml)
+   [![CI](https://github.com/CrossPaste/crosspaste-desktop/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CrossPaste/crosspaste-desktop/actions/workflows/ci.yml)
    ![Dependabot](https://img.shields.io/badge/Dependabot-enabled-2cbe4e.svg?logo=dependabot&logoColor=white)
-   [![Compose-Multiplatform](https://img.shields.io/badge/UI-Compose%20Multiplatform-3a7af2?logo=jetpackcompose&logoColor=white)](https://github.com/JetBrains/compose-multiplatform)
-   [![Sqlite](https://img.shields.io/badge/Database-Sqlite-39477F?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
-   ![Kotlin](https://img.shields.io/badge/Lang-Kotlin-0095D5.svg?logo=kotlin&logoColor=white)
+   ![Rust](https://img.shields.io/badge/Core-Rust-dea584.svg?logo=rust&logoColor=white)
+   ![Native UI](https://img.shields.io/badge/UI-SwiftUI%20%7C%20WinUI%203%20%7C%20GTK4-3a7af2)
+   [![SQLite](https://img.shields.io/badge/Database-SQLite-39477F?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
    ![OS](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-2cbe4e)
-   [![Download](https://img.shields.io/badge/Download-v2.3.2-2cbe4e?logo=download&link=https://crosspaste.com/en/download)](https://crosspaste.com/en/download)
-   [![AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-2cbe4e.svg)](https://github.com/CrossPaste/crosspaste-desktop/blob/main/LICENSE)
+   [![Download](https://img.shields.io/badge/Download-CrossPaste-2cbe4e?logo=download&link=https://crosspaste.com/en/download)](https://crosspaste.com/en/download)
+   [![AGPL-3.0](https://img.shields.io/badge/License-AGPL%20v3-2cbe4e.svg)](LICENSE)
    [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/crosspaste/crosspaste-desktop)
    [![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-2cbe4e)](https://deepwiki.com/CrossPaste/crosspaste-desktop)
 
@@ -58,89 +56,68 @@
 
 ## ✨ Recursos
 
+- **⚡ Arquitetura nativa (v3.0)**: Núcleo compartilhado em Rust com interfaces nativas para macOS (SwiftUI + AppKit), Windows (WinUI 3) e Linux (GTK4 / Wayland e X11) para inicialização rápida, baixo consumo de memória e compatibilidade total com dados e dispositivos pareados do Kotlin 2.x.
 - **🔄 Compartilhamento em tempo real**: Compartilhe o conteúdo da área de transferência entre dispositivos instantaneamente e sem atritos.
-- **🖥️ Multiplataforma unificada**: Interface consistente no Mac, Windows e Linux. Não é preciso mudar seus hábitos.
+- **🖥️ Multiplataforma unificada**: Interface consistente no macOS, Windows e Linux. Não é preciso mudar seus hábitos.
 - **📋 Suporte a tipos ricos**: Lida com diversos tipos de dados da área de transferência: Texto, Cor, URL, HTML, RTF, Imagem e Arquivo.
-- **🔒 Criptografia de ponta a ponta**: Usa criptografia assimétrica para proteger totalmente a segurança dos seus dados.
+- **🔒 Criptografia de ponta a ponta**: Usa criptografia assimétrica e pareamento PAKE (v3) para proteger totalmente os seus dados.
 - **🌐 Somente em LAN e sem servidor**: Armazenamento local e arquitetura sem servidor. Proteção de privacidade sob seu controle.
-- **🧹 Gerenciamento inteligente de espaço**: Opções de limpeza automática gerenciam o armazenamento da área de transferência sem esforço manual.
+- **🧹 Gerenciamento inteligente de espaço**: Estatísticas de uso, limpeza automática, migração segura de armazenamento e importação/exportação.
 - **🔍 OCR integrado**: Extraia texto de imagens localmente — sem chamadas de rede; suas capturas de tela nunca saem do dispositivo.
-- **🤖 Servidor MCP**: Exponha o histórico da sua área de transferência para assistentes de IA (Claude, etc.) via Model Context Protocol.
-- **🌍 Extensão do Chrome**: Gerencie o histórico local da área de transferência direto no navegador — use os aplicativos nativos para sincronização entre dispositivos.
-- **⌨️ Linha de comando**: Copie, cole e pesquise seu histórico pelo terminal e por scripts. Veja o [guia da CLI](doc/en/CLI.md).
+- **🤖 Servidor MCP**: Exponha o histórico da sua área de transferência para assistentes de IA (Claude, etc.) via Model Context Protocol (Streamable HTTP e SSE legado).
+- **🧩 Sistema de plugins**: Estenda o menu de contexto da área de transferência com scripts personalizados e plugins de processo. Veja o [guia de plugins](doc/plugins/README.md).
+- **⌨️ Linha de comando**: Copie, cole, pesquise, acompanhe em tempo real, pareie dispositivos e execute um daemon headless pelo terminal. Veja o [guia da CLI](doc/en/CLI.md).
 
 ## 🏗 Primeiros passos no desenvolvimento
+
+Requer Rust `1.89+` (via [rustup](https://rustup.rs/)).
 
 1. Clone o repositório
 
    ```bash
    git clone https://github.com/CrossPaste/crosspaste-desktop.git
-   ```
-
-2. Compile e execute o aplicativo
-
-   ```bash
    cd crosspaste-desktop
-   ./gradlew app:run
    ```
 
-Na primeira execução, serão baixadas as dependências do [JBR](https://github.com/JetBrains/JetBrainsRuntime) e do Gradle.
-
-Se você encontrar o seguinte erro:
-```log
-FAILURE: Build failed with an exception.
-
-* What went wrong:
-java.net.SocketException: Connection reset
-> java.net.SocketException: Connection reset
-```
-talvez seja necessário usar uma VPN para baixar essas dependências.
-
-Para configurar um proxy para o Gradle, adicione as configurações abaixo em [gradle.properties](./gradle.properties) e ajuste os parâmetros conforme o seu proxy:
-```properties
-systemProp.https.proxyHost=localhost
-systemProp.https.proxyPort=8080
-systemProp.https.proxyUser=userid
-systemProp.https.proxyPassword=password
-systemProp.http.nonProxyHosts=*.nonproxyrepos.com|localhost
-```
-
-Além disso, estamos publicando uma série de [artigos técnicos](https://crosspaste.com/en/blog/introduction) sobre o CrossPaste (aproximadamente um artigo por semana). Se você se interessa por desenvolvimento de aplicativos multiplataforma, fique à vontade para lê-los.
-
-### 🌍 Compilando a extensão do Chrome
-
-A extensão do Chrome fica em [`web/`](./web) e é compilada via Gradle. É necessário ter Node.js (>= 20) — a tarefa `npmInstall` baixará as dependências na primeira compilação.
-
-1. Compile a extensão
+2. Compile, teste e valide o núcleo compartilhado em Rust e a CLI
 
    ```bash
-   ./gradlew :web:build
+   cargo build
+   cargo test
+   cargo clippy --all-targets
    ```
 
-   A extensão descompactada será gerada em `web/dist/`.
+3. Compile e execute a interface nativa da sua plataforma (ou o daemon headless)
 
-2. Carregue-a no Chrome
+   - **macOS** (SwiftUI + AppKit): `./apps/macos/scripts/build.sh debug` — veja [apps/macos/README.md](apps/macos/README.md)
+   - **Windows** (C# + WinUI 3): `pwsh apps/windows/scripts/build.ps1` — veja [apps/windows/README.md](apps/windows/README.md)
+   - **Linux** (GTK4): `./apps/linux/scripts/build.sh debug` — veja [apps/linux/README.md](apps/linux/README.md)
+   - **Daemon headless & CLI** (builds debug usam `.dev-data/` isolado):
+     ```bash
+     cargo run -p crosspaste-cli -- --headless
+     cargo run -p crosspaste-cli -- status
+     ```
 
-   - Abra `chrome://extensions/`
-   - Ative o **Modo do desenvolvedor (Developer mode)** no canto superior direito
-   - Clique em **Carregar sem compactação (Load unpacked)** e selecione o diretório `web/dist/`
-
-A extensão funciona no Chrome como um gerenciador independente de histórico local da área de transferência e pausa automaticamente sua captura quando detecta um aplicativo desktop do CrossPaste em execução na mesma máquina (use os aplicativos nativos para sincronização entre dispositivos). Para iterar rapidamente no código da extensão, execute `npm run dev` dentro de `web/` para um ciclo rápido de desenvolvimento com Vite e depois recarregue a extensão no Chrome. A extensão importa uma biblioteca Kotlin/JS `core` gerada por `./gradlew :core:jsBrowserProductionLibraryDistribution` (também executada como parte de `:web:build`) — execute essa tarefa novamente sempre que alterar os arquivos em `core/`.
+Para detalhes de arquitetura, fluxo de lançamento e histórico de versões, consulte [docs/REWRITE.md](docs/REWRITE.md), [docs/release.md](docs/release.md), [docs/LICENSING.md](docs/LICENSING.md) e [CHANGELOG.md](CHANGELOG.md). Também publicamos [artigos técnicos](https://crosspaste.com/en/blog/introduction) em nosso blog.
 
 ## 🗺️ Roteiro (Roadmap)
-O CrossPaste está em constante evolução! A versão **v2.2** traz um modo completo de linha de comando para copiar, colar e pesquisar seu histórico diretamente do terminal. Veja no que estamos trabalhando a seguir:
 
-- [ ] **Sistema de plugins** — permitir que a comunidade estenda o CrossPaste com tipos de colagem e integrações personalizados
+O CrossPaste **v3.0** traz a reescrita nativa de desktop em Rust junto com OCR, servidor MCP, CLI e sistema de plugins. Veja no que estamos trabalhando a seguir:
 
-Isso é apenas uma pequena parte dos nossos planos. Quer saber mais detalhes e planos de longo prazo? Confira nosso [roteiro completo](doc/en/Roadmap.md).
+- [ ] **Área de transferência na nuvem e sincronização da extensão de navegador** — sincronização criptografada entre redes e nova cooperação desktop/extensão
+- [ ] **Melhorias pós-migração de armazenamento e configuração** — formato atômico de configuração e retenção ampliada de imagens web (HEIC/SVG)
+
+Confira nosso [roteiro completo](doc/en/Roadmap.md) para mais detalhes.
 
 ## 🙋 Perguntas frequentes (FAQ)
+
 Aqui estão algumas [perguntas frequentes](doc/en/FQA.md) reunidas. Se você tiver outras dúvidas, crie uma [issue](https://github.com/CrossPaste/crosspaste-desktop/issues/new/choose) para nos avisar.
 
 ## 🤝 Apoie o projeto
+
 - **🌟 Dê uma estrela a este repositório**: É a forma mais fácil de apoiar o CrossPaste e não custa nada.
 - **🪲 Reporte bugs**: Relate qualquer erro encontrado no [rastreador de issues](https://github.com/CrossPaste/crosspaste-desktop/issues/new/choose).
-- **📖 Traduza**: Ajude a traduzir e aprimorar o CrossPaste para o seu [idioma](https://github.com/CrossPaste/crosspaste-desktop/tree/main/app/src/desktopMain/resources/i18n).
+- **📖 Traduza**: Ajude a traduzir e aprimorar o CrossPaste para o seu [idioma](crates/crosspaste-ui-core/i18n) (veja o [guia de estilo i18n](doc/en/I18nStyleGuide.md)).
 - **📝 Contribua**: [Código](doc/en/Contributing.md), comentários em issues e quaisquer contribuições que ajudem o projeto são muito bem-vindos.
 - **💖 Patrocine**: Apoie financeiramente pelo [GitHub Sponsors](https://github.com/sponsors/CrossPaste) para ajudar no desenvolvimento e manutenção contínuos.
 

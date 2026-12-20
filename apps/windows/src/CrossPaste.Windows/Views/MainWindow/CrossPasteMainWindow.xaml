@@ -1,0 +1,285 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="CrossPaste.Windows.CrossPasteMainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:icons="using:CrossPaste.Windows.Icons"
+    Title="CrossPaste">
+
+    <Grid
+        x:Name="RootGrid"
+        AllowDrop="True"
+        DragEnter="RootGrid_DragEnter"
+        DragOver="RootGrid_DragOver"
+        DragLeave="RootGrid_DragLeave"
+        Drop="RootGrid_Drop"
+        PreviewKeyDown="RootGrid_PreviewKeyDown">
+        <!-- Base Two-Column Layout: 160 Sidebar + 1 Divider + 439 Content -->
+        <Grid x:Name="SplitGrid">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="160" />
+                <ColumnDefinition Width="1" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Left Sidebar (160 epx) -->
+            <Grid x:Name="SidebarColumn" Grid.Column="0">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="64" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <!-- Top 64 epx sidebar drag handle strip -->
+                <Grid
+                    x:Name="SidebarDragStrip"
+                    Grid.Row="0"
+                    Background="Transparent"
+                    PointerPressed="DragStrip_PointerPressed" />
+
+                <ScrollViewer
+                    x:Name="SidebarScrollViewer"
+                    Grid.Row="1"
+                    HorizontalScrollMode="Disabled"
+                    HorizontalScrollBarVisibility="Disabled"
+                    VerticalScrollMode="Auto"
+                    VerticalScrollBarVisibility="Auto"
+                    SizeChanged="SidebarScrollViewer_SizeChanged">
+                    <Grid x:Name="SidebarInnerGrid" Padding="8,0,8,16">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" MinHeight="16" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+
+                        <!-- Top primary navigation group -->
+                        <StackPanel
+                            x:Name="PrimaryNavStack"
+                            Grid.Row="0"
+                            Orientation="Vertical"
+                            Spacing="2" />
+
+                        <!-- Bottom secondary navigation group -->
+                        <StackPanel
+                            x:Name="SecondaryNavStack"
+                            Grid.Row="2"
+                            Orientation="Vertical"
+                            Spacing="2" />
+                    </Grid>
+                </ScrollViewer>
+            </Grid>
+
+            <!-- 1 epx Vertical Divider -->
+            <Border x:Name="ColumnDivider" Grid.Column="1" />
+
+            <!-- Right Content Column (439 epx) -->
+            <Grid x:Name="ContentColumn" Grid.Column="2">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="64" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <!-- Top 64 epx Decoration Bar: Route Title / Back Button + Drag Strip + Actions + Windows Close -->
+                <Grid
+                    x:Name="TopDecorationBar"
+                    Grid.Row="0"
+                    Height="64"
+                    Background="Transparent"
+                    PointerPressed="DragStrip_PointerPressed">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="48" />
+                    </Grid.ColumnDefinitions>
+
+                    <!-- Route title / clickable back header -->
+                    <Border
+                        x:Name="HeaderTitleBorder"
+                        Grid.Column="0"
+                        Height="48"
+                        Margin="16,0,8,0"
+                        CornerRadius="8"
+                        Background="Transparent"
+                        VerticalAlignment="Center"
+                        PointerEntered="HeaderTitleBorder_PointerEntered"
+                        PointerExited="HeaderTitleBorder_PointerExited"
+                        Tapped="HeaderTitleBorder_Tapped">
+                        <StackPanel
+                            x:Name="HeaderTitleStack"
+                            Orientation="Horizontal"
+                            Spacing="4"
+                            VerticalAlignment="Center"
+                            Padding="0,6,16,6">
+                            <icons:CrossPasteIconView
+                                x:Name="HeaderBackIcon"
+                                Icon="ChevronLeft"
+                                IconSize="24"
+                                Visibility="Collapsed" />
+                            <TextBlock
+                                x:Name="HeaderTitleText"
+                                FontSize="24"
+                                VerticalAlignment="Center"
+                                TextTrimming="CharacterEllipsis"
+                                MaxLines="1" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Notification Center Bell Button -->
+                    <Button
+                        x:Name="NotificationBellButton"
+                        Grid.Column="2"
+                        Width="32"
+                        Height="32"
+                        MinWidth="32"
+                        MinHeight="32"
+                        Padding="0"
+                        Margin="0,16,4,0"
+                        VerticalAlignment="Top"
+                        CornerRadius="6"
+                        BorderThickness="0"
+                        Background="Transparent"
+                        Click="NotificationBellButton_Click">
+                        <Grid Width="32" Height="32">
+                            <icons:CrossPasteIconView
+                                x:Name="NotificationBellIcon"
+                                Icon="Notifications"
+                                IconSize="20"
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center" />
+                            <Ellipse
+                                x:Name="NotificationBadgeDot"
+                                Width="7"
+                                Height="7"
+                                HorizontalAlignment="Right"
+                                VerticalAlignment="Top"
+                                Margin="0,5,5,0"
+                                Visibility="Collapsed" />
+                        </Grid>
+                    </Button>
+
+                    <!-- Always-on-Top Pin Button -->
+                    <Button
+                        x:Name="PinTopButton"
+                        Grid.Column="3"
+                        Width="32"
+                        Height="32"
+                        MinWidth="32"
+                        MinHeight="32"
+                        Padding="0"
+                        Margin="0,16,8,0"
+                        VerticalAlignment="Top"
+                        CornerRadius="8"
+                        BorderThickness="0"
+                        Background="Transparent"
+                        Click="PinTopButton_Click">
+                        <icons:CrossPasteIconView
+                            x:Name="PinTopIcon"
+                            Icon="PushPin"
+                            IconSize="20" />
+                    </Button>
+
+                    <!-- Windows Undecorated Full-Height Close (Hide) Button (48 x 64) -->
+                    <Border
+                        x:Name="CloseWindowButton"
+                        Grid.Column="4"
+                        Width="48"
+                        Height="64"
+                        Background="Transparent"
+                        PointerEntered="CloseWindowButton_PointerEntered"
+                        PointerExited="CloseWindowButton_PointerExited"
+                        Tapped="CloseWindowButton_Tapped">
+                        <icons:CrossPasteIconView
+                            x:Name="CloseWindowIcon"
+                            Icon="Close"
+                            IconSize="20"
+                            HorizontalAlignment="Center"
+                            VerticalAlignment="Center" />
+                    </Border>
+                </Grid>
+
+                <!-- Dismissible Settings Error Banner -->
+                <Border
+                    x:Name="ErrorBannerBorder"
+                    Grid.Row="1"
+                    Margin="16,0,16,8"
+                    Padding="12,8"
+                    CornerRadius="8"
+                    Visibility="Collapsed">
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <icons:CrossPasteIconView
+                            x:Name="ErrorBannerIcon"
+                            Grid.Column="0"
+                            Icon="WarningFilled"
+                            IconSize="15"
+                            VerticalAlignment="Center" />
+                        <TextBlock
+                            x:Name="ErrorBannerText"
+                            Grid.Column="1"
+                            FontSize="12"
+                            TextWrapping="Wrap"
+                            MaxLines="2"
+                            VerticalAlignment="Center" />
+                        <Button
+                            x:Name="ErrorBannerDismissButton"
+                            Grid.Column="2"
+                            Padding="4"
+                            MinWidth="24"
+                            MinHeight="24"
+                            BorderThickness="0"
+                            Background="Transparent"
+                            Click="ErrorBannerDismissButton_Click">
+                            <icons:CrossPasteIconView
+                                x:Name="ErrorBannerCloseIcon"
+                                Icon="Close"
+                                IconSize="14" />
+                        </Button>
+                    </Grid>
+                </Border>
+
+                <!-- Active Route Content Host -->
+                <ContentPresenter
+                    x:Name="RouteContentHost"
+                    Grid.Row="2"
+                    HorizontalContentAlignment="Stretch"
+                    VerticalContentAlignment="Stretch" />
+            </Grid>
+        </Grid>
+
+        <!-- Full-Window Drag-and-Drop Overlay (`DragTargetContentView.kt` 1:1, click/hit-test transparent) -->
+        <Grid
+            x:Name="DragTargetOverlayHost"
+            Visibility="Collapsed"
+            IsHitTestVisible="False" />
+
+        <!-- Devices & Pairing Modal Dialogs Overlay (scrim + centered 380 epx modal card) -->
+        <Grid x:Name="DevicesModalOverlayHost" />
+
+        <!-- Global Shortcut Capture Modal Overlay (scrim + centered 360 epx modal card) -->
+        <Grid x:Name="ShortcutsModalOverlayHost" />
+
+        <!-- Storage Cleanup & Migration Modal Overlay (scrim + centered 360 epx modal card) -->
+        <Grid x:Name="StorageModalOverlayHost" />
+
+        <!-- Windows Network / Firewall Discovery Warning Modal Overlay (`NetworkWarningDialogHost`) -->
+        <Grid x:Name="NetworkWarningModalOverlayHost" />
+
+        <!-- Update Available & Notification Center Clear Confirmation Modal Overlay -->
+        <Grid x:Name="UpdateModalOverlayHost" />
+
+        <!-- Plugin First-Enable Consent Modal Overlay -->
+        <Grid x:Name="PluginsModalOverlayHost" />
+
+        <!-- Notification Toasts Overlay (mounted at top of Main Window below decoration) -->
+        <Grid x:Name="NotificationOverlayHost" />
+
+        <!-- Incoming Pairing v3 Acceptor PIN Token Cards Overlay (highest Z-order, click-through outside cards) -->
+        <Grid x:Name="TokenPopupOverlayHost" />
+    </Grid>
+</Window>
