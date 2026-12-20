@@ -6,13 +6,12 @@ from __future__ import annotations
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
 from unittest import mock
-
-import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import translate_issue  # noqa: E402
@@ -28,7 +27,7 @@ class FakeHttpResponse:
     def __enter__(self) -> "FakeHttpResponse":
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
         return None
 
 
@@ -71,7 +70,9 @@ class LanguagePreFilterTests(unittest.TestCase):
         self.assertTrue(translate_issue.needs_translation_check("クリップボードが同期されない"))
         self.assertTrue(translate_issue.needs_translation_check("클립보드 동기화 오류"))
         self.assertTrue(translate_issue.needs_translation_check("Ça ne marche pas sur macOS"))
-        # Diacritic-free non-English inside English bug form template
+        self.assertTrue(translate_issue.needs_translation_check("Funktioniert nicht"))
+        self.assertTrue(translate_issue.needs_translation_check("Tidak bisa"))
+        self.assertTrue(translate_issue.needs_translation_check("No funciona en Windows"))
         self.assertTrue(
             translate_issue.needs_translation_check(
                 "### Description\n\nWenn ich Text in Chrome kopiere, erscheint er nicht in der Liste.\n\n"
@@ -129,6 +130,25 @@ class CodeBlockAndSanitizationTests(unittest.TestCase):
 
 
 class LlmAndWorkflowIntegrationTests(unittest.TestCase):
+    def _run_with_event(self, event_name: str, payload: dict, extra_env: dict[str, str] | None = None):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+            json.dump(payload, tf)
+            event_path = tf.name
+        env = {
+            "GITHUB_EVENT_NAME": event_name,
+            "GITHUB_REPOSITORY": "CrossPaste/crosspaste-desktop",
+            "GITHUB_EVENT_PATH": event_path,
+            "GITHUB_TOKEN": "ghs_test",
+            "TRANSLATE_API_KEY": "sk-test",
+        }
+        if extra_env:
+            env.update(extra_env)
+        try:
+            with mock.patch.dict(os.environ, env, clear=True):
+                return translate_issue.main()
+        finally:
+            os.unlink(event_path)
+
     def test_parse_llm_json_handles_fenced_output(self) -> None:
         parsed = translate_issue.parse_llm_json_content(
             '```json\n{"title_needs_translation": true, "translated_title": "Hello"}\n```'
@@ -140,6 +160,7 @@ class LlmAndWorkflowIntegrationTests(unittest.TestCase):
         calls: list[dict] = []
 
         def fake_urlopen(req, timeout=0):
+            _ = timeout
             body = json.loads(req.data.decode("utf-8"))
             calls.append(body)
             if "response_format" in body:
@@ -186,43 +207,37 @@ class LlmAndWorkflowIntegrationTests(unittest.TestCase):
         self.assertFalse(res.body_needs_translation)
 
     def test_missing_api_key_exits_zero_on_issue_event_and_nonzero_on_dispatch(self) -> None:
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
-            json.dump({"action": "opened", "issue": {"number": 1, "title": "测试", "body": ""}}, tf)
-            event_path = tf.name
-        try:
-            env_base = {
-                "GITHUB_REPOSITORY": "CrossPaste/crosspaste-desktop",
-                "GITHUB_EVENT_PATH": event_path,
-                "GITHUB_TOKEN": "ghs_test",
-                "TRANSLATE_API_KEY": "",
-            }
-            with mock.patch.dict(os.environ, {**env_base, "GITHUB_EVENT_NAME": "issues"}, clear=True):
-                self.assertEqual(translate_issue.main(), 0)
-            with mock.patch.dict(
-                os.environ,
-                {**env_base, "GITHUB_EVENT_NAME": "workflow_dispatch", "INPUT_ISSUE_NUMBER": "1"},
-                clear=True,
-            ):
-                self.assertEqual(translate_issue.main(), 1)
-        finally:
-            os.unlink(event_path)
+        payload = {"action": "opened", "issue": {"number": 1, "title": "测试", "body": ""}}
+        self.assertEqual(self._run_with_event("issues", payload, {"TRANSLATE_API_KEY": ""}), 0)
+        self.assertEqual(
+            self._run_with_event(
+                "workflow_dispatch",
+                payload,
+                {"TRANSLATE_API_KEY": "", "INPUT_ISSUE_NUMBER": "1"},
+            ),
+            1,
+        )
 
     def test_end_to_end_issue_opened_updates_title_and_posts_comment_once(self) -> None:
+        title = "软件打开的情况下，excel表格复制粘贴只能粘贴一个单元格"
+        body = "### Description\n\n如视频中所示 @guiyanakuang\n```shell\necho 中文日志\n```"
         event_payload = {
             "action": "opened",
             "issue": {
                 "number": 5323,
                 "user": {"login": "abchook", "type": "User"},
-                "title": "软件打开的情况下，excel表格复制粘贴只能粘贴一个单元格",
-                "body": "### Description\n\n如视频中所示 @guiyanakuang\n```shell\necho 中文日志\n```",
+                "title": title,
+                "body": body,
             },
         }
         github_calls: list[tuple[str, str, dict | None]] = []
 
-        def fake_github_request(method: str, path: str, token: str, payload=None):
+        def fake_github_request(method: str, path: str, _token: str, payload=None):
             github_calls.append((method, path, payload))
             if method == "GET" and "/comments" in path:
                 return []
+            if method == "GET" and path.endswith("/issues/5323"):
+                return {"number": 5323, "title": title, "body": body}
             return {"ok": True}
 
         llm_result = translate_issue.TranslationResult(
@@ -232,37 +247,95 @@ class LlmAndWorkflowIntegrationTests(unittest.TestCase):
             translated_body="### Description\n\nAs shown in the video `@guiyanakuang`\n```shell\necho 中文日志\n```",
         )
 
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
-            json.dump(event_payload, tf)
-            event_path = tf.name
-        try:
-            env = {
-                "GITHUB_EVENT_NAME": "issues",
-                "GITHUB_REPOSITORY": "CrossPaste/crosspaste-desktop",
-                "GITHUB_EVENT_PATH": event_path,
-                "GITHUB_TOKEN": "ghs_test",
-                "TRANSLATE_API_KEY": "sk-test",
-            }
-            with (
-                mock.patch.dict(os.environ, env, clear=True),
-                mock.patch.object(translate_issue, "call_openai_compatible_api", return_value=llm_result),
-                mock.patch.object(translate_issue, "github_request", side_effect=fake_github_request),
-            ):
-                self.assertEqual(translate_issue.main(), 0)
+        with (
+            mock.patch.object(translate_issue, "call_openai_compatible_api", return_value=llm_result),
+            mock.patch.object(translate_issue, "github_request", side_effect=fake_github_request),
+        ):
+            self.assertEqual(self._run_with_event("issues", event_payload), 0)
 
-            self.assertEqual(github_calls[0][0], "GET")
-            self.assertEqual(github_calls[1][0], "PATCH")
-            self.assertEqual(
-                github_calls[1][2],
-                {"title": "When the app is open, Excel copy-paste only pastes a single cell"},
-            )
-            self.assertEqual(github_calls[2][0], "POST")
-            posted_body = github_calls[2][2]["body"]
-            self.assertIn(translate_issue.ISSUE_MARKER, posted_body)
-            self.assertIn("**Original title:** 软件打开的情况下，excel表格复制粘贴只能粘贴一个单元格", posted_body)
-            self.assertIn("As shown in the video", posted_body)
-        finally:
-            os.unlink(event_path)
+        self.assertEqual([c[0] for c in github_calls], ["GET", "GET", "PATCH", "POST"])
+        self.assertEqual(
+            github_calls[2][2],
+            {"title": "When the app is open, Excel copy-paste only pastes a single cell"},
+        )
+        posted_body = github_calls[3][2]["body"]
+        self.assertIn(translate_issue.ISSUE_MARKER, posted_body)
+        self.assertIn(f"**Original title:** {title}", posted_body)
+        self.assertIn("As shown in the video", posted_body)
+
+    def test_skips_stale_title_overwrite_when_user_edited_title(self) -> None:
+        event_payload = {
+            "action": "opened",
+            "issue": {
+                "number": 5323,
+                "user": {"login": "abchook", "type": "User"},
+                "title": "旧中文标题",
+                "body": "未修改的中文正文",
+            },
+        }
+        github_calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_github_request(method: str, path: str, _token: str, payload=None):
+            github_calls.append((method, path, payload))
+            if method == "GET" and "/comments" in path:
+                return []
+            if method == "GET" and path.endswith("/issues/5323"):
+                return {"number": 5323, "title": "User edited English title", "body": "未修改的中文正文"}
+            return {"ok": True}
+
+        llm_result = translate_issue.TranslationResult(
+            title_needs_translation=True,
+            translated_title="Stale translated title",
+            body_needs_translation=True,
+            translated_body="Unmodified Chinese body",
+        )
+
+        with (
+            mock.patch.object(translate_issue, "call_openai_compatible_api", return_value=llm_result),
+            mock.patch.object(translate_issue, "github_request", side_effect=fake_github_request),
+        ):
+            self.assertEqual(self._run_with_event("issues", event_payload), 0)
+
+        self.assertEqual([c[0] for c in github_calls], ["GET", "GET", "POST"])
+        posted_body = github_calls[2][2]["body"]
+        self.assertNotIn("Original title", posted_body)
+        self.assertIn("Unmodified Chinese body", posted_body)
+
+    def test_skips_reposting_when_source_comment_was_deleted(self) -> None:
+        event_payload = {
+            "action": "created",
+            "issue": {"number": 5323},
+            "comment": {
+                "id": 98765,
+                "user": {"login": "abchook", "type": "User"},
+                "body": "不小心贴了敏感日志，已删除",
+                "html_url": "https://github.com/CrossPaste/crosspaste-desktop/issues/5323#issuecomment-98765",
+            },
+        }
+        github_calls: list[tuple[str, str]] = []
+
+        def fake_github_request(method: str, path: str, _token: str, _payload=None):
+            github_calls.append((method, path))
+            if method == "GET" and "/issues/5323/comments" in path:
+                return []
+            if method == "GET" and path.endswith("/issues/comments/98765"):
+                raise translate_issue.GitHubApiError(404, "Not Found")
+            return {"ok": True}
+
+        llm_result = translate_issue.TranslationResult(
+            title_needs_translation=False,
+            translated_title=None,
+            body_needs_translation=True,
+            translated_body="Accidentally pasted sensitive log, deleted",
+        )
+
+        with (
+            mock.patch.object(translate_issue, "call_openai_compatible_api", return_value=llm_result),
+            mock.patch.object(translate_issue, "github_request", side_effect=fake_github_request),
+        ):
+            self.assertEqual(self._run_with_event("issue_comment", event_payload), 0)
+
+        self.assertEqual([c[0] for c in github_calls], ["GET", "GET"])
 
     def test_skips_when_marker_already_exists_on_rerun(self) -> None:
         event_payload = {
@@ -276,7 +349,7 @@ class LlmAndWorkflowIntegrationTests(unittest.TestCase):
         }
         github_calls: list[tuple[str, str]] = []
 
-        def fake_github_request(method: str, path: str, token: str, payload=None):
+        def fake_github_request(method: str, path: str, _token: str, _payload=None):
             github_calls.append((method, path))
             if method == "GET" and "/comments" in path:
                 return [{"body": f"{translate_issue.ISSUE_MARKER}\n> Automated English translation by bot."}]
@@ -289,29 +362,15 @@ class LlmAndWorkflowIntegrationTests(unittest.TestCase):
             translated_body="Chinese body",
         )
 
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
-            json.dump(event_payload, tf)
-            event_path = tf.name
-        try:
-            env = {
-                "GITHUB_EVENT_NAME": "issues",
-                "GITHUB_REPOSITORY": "CrossPaste/crosspaste-desktop",
-                "GITHUB_EVENT_PATH": event_path,
-                "GITHUB_TOKEN": "ghs_test",
-                "TRANSLATE_API_KEY": "sk-test",
-            }
-            with (
-                mock.patch.dict(os.environ, env, clear=True),
-                mock.patch.object(translate_issue, "call_openai_compatible_api", return_value=llm_result) as mock_llm,
-                mock.patch.object(translate_issue, "github_request", side_effect=fake_github_request),
-            ):
-                self.assertEqual(translate_issue.main(), 0)
+        with (
+            mock.patch.object(translate_issue, "call_openai_compatible_api", return_value=llm_result) as mock_llm,
+            mock.patch.object(translate_issue, "github_request", side_effect=fake_github_request),
+        ):
+            self.assertEqual(self._run_with_event("issues", event_payload), 0)
 
-            mock_llm.assert_not_called()
-            self.assertEqual(len(github_calls), 1)
-            self.assertEqual(github_calls[0][0], "GET")
-        finally:
-            os.unlink(event_path)
+        mock_llm.assert_not_called()
+        self.assertEqual(len(github_calls), 1)
+        self.assertEqual(github_calls[0][0], "GET")
 
 
 if __name__ == "__main__":

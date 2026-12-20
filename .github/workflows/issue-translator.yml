@@ -28,7 +28,7 @@ on:
         type: boolean
 
 concurrency:
-  group: issue-translator-${{ github.event.issue.number || inputs.issue_number || github.run_id }}
+  group: issue-translator-${{ github.event_name == 'issue_comment' && format('comment-{0}', github.event.comment.id) || format('issue-{0}', github.event.issue.number || inputs.issue_number || github.run_id) }}
   cancel-in-progress: false
 
 jobs:

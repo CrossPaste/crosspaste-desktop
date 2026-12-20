@@ -10,7 +10,6 @@ import sys
 import time
 import unicodedata
 import urllib.error
-import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
@@ -65,31 +64,50 @@ MENTION_OR_ISSUE_REF_RE = re.compile(r"(?<![A-Za-z0-9._%+-])(?:@[A-Za-z0-9-]+|#[
 ASCII_WORD_RE = re.compile(r"\b[a-z]+\b")
 FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
-# High-frequency non-English Latin-script function words (excluding words that
-# collide with common English words/abbreviations). Used to catch diacritic-free
-# European / Indonesian / Turkish text without triggering on English tech titles.
-NON_ENGLISH_LATIN_WORDS = frozenset(
+# Unambiguous non-English Latin-script words that virtually never appear in
+# English issue text. Even a single hit in a short phrase warrants an LLM check.
+STRONG_NON_ENGLISH_LATIN_WORDS = frozenset(
     (
         # German
-        "aber auch auf beim bitte danke das dem den der des ein eine einem einen "
-        "einer funktioniert haben ich ist kann keine kopieren mit nach nicht oder "
-        "sehr sind und von wenn wird zum zur "
+        "bitte danke funktioniert keine kopieren nicht "
         # French
-        "avec bonjour cette dans des est fonctionne les mais marche merci nous pas "
-        "peut pour quand que qui sans sur tous une vous "
+        "avec bonjour cette fonctionne merci quand "
         # Spanish
-        "como con copiar cuando desde donde esta este esto funciona gracias las los "
-        "para pegar pero por puede tiene todo una "
+        "copiar cuando funciona gracias pegar puede tiene "
         # Portuguese
-        "colar com dos isso mas nao obrigado pela pelo pode uma "
+        "colar obrigado "
         # Italian
-        "anche della delle funziona gli grazie questo questa sono "
+        "anche funziona grazie questa questo "
         # Dutch
-        "bedankt deze een het maar naar niet ook voor wanneer werkt "
+        "bedankt niet wanneer werkt "
         # Indonesian / Malay
-        "bisa dari dengan gagal ini itu kasih mohon pada saat terima tetapi tidak untuk yang "
+        "bisa dengan gagal kasih mohon terima tidak untuk "
         # Turkish (ASCII spelling)
-        "calismiyor degil gibi icin lutfen olarak tesekkurler veya"
+        "calismiyor degil lutfen olarak tesekkurler"
+    ).split()
+)
+
+# High-frequency non-English Latin-script function words (excluding words that
+# collide with common English words/abbreviations).
+NON_ENGLISH_LATIN_WORDS = STRONG_NON_ENGLISH_LATIN_WORDS | frozenset(
+    (
+        # German
+        "aber auch auf beim das dem den der des ein eine einem einen einer "
+        "haben ich ist kann mit nach oder sehr sind und von wenn wird zum zur "
+        # French
+        "dans des est les mais marche nous pas peut pour que qui sans sur tous une vous "
+        # Spanish
+        "como con desde donde esta este esto las los para pero por todo una "
+        # Portuguese
+        "com dos isso mas nao pela pelo pode uma "
+        # Italian
+        "della delle gli sono "
+        # Dutch
+        "deze een het maar naar ook voor "
+        # Indonesian / Malay
+        "dari ini itu pada saat tetapi yang "
+        # Turkish (ASCII spelling)
+        "gibi icin veya"
     ).split()
 )
 
@@ -159,6 +177,12 @@ Return ONLY a valid JSON object matching this exact schema:
 }"""
 
 
+class GitHubApiError(RuntimeError):
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
 @dataclass(frozen=True)
 class TranslationResult:
     title_needs_translation: bool
@@ -173,6 +197,17 @@ class ExtractedBlocks:
     blocks: list[tuple[str, str]]
 
 
+@dataclass(frozen=True)
+class EventTarget:
+    kind: str  # "issue" or "comment"
+    issue_number: int
+    title: str | None
+    body: str
+    marker: str
+    comment_id: int | None = None
+    source_comment_url: str | None = None
+
+
 def is_bot_user(user: dict[str, Any] | None) -> bool:
     if not isinstance(user, dict):
         return False
@@ -180,6 +215,22 @@ def is_bot_user(user: dict[str, Any] | None) -> bool:
         return True
     login = str(user.get("login", "")).strip().lower()
     return login.endswith("[bot]")
+
+
+def _find_closing_fence(lines: list[str], start: int, fence_char: str, fence_len: int) -> int | None:
+    close_re = re.compile(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$")
+    for idx in range(start, len(lines)):
+        if close_re.match(lines[idx].rstrip("\r\n")):
+            return idx
+    return None
+
+
+def _split_trailing_newline(text: str) -> tuple[str, str]:
+    if text.endswith("\r\n"):
+        return text[:-2], "\r\n"
+    if text.endswith("\n"):
+        return text[:-1], "\n"
+    return text, ""
 
 
 def extract_fenced_code_blocks(text: str) -> ExtractedBlocks:
@@ -198,56 +249,27 @@ def extract_fenced_code_blocks(text: str) -> ExtractedBlocks:
     blocks: list[tuple[str, str]] = []
 
     i = 0
-    n = len(lines)
-    while i < n:
+    while i < len(lines):
         line = lines[i]
         match = FENCE_OPEN_RE.match(line.rstrip("\r\n"))
-        if not match:
+        if not match or (match.group(1)[0] == "`" and "`" in match.group(2)):
             out.append(line)
             i += 1
             continue
 
         fence = match.group(1)
-        fence_char = fence[0]
-        fence_len = len(fence)
-        info_string = match.group(2)
-        # CommonMark: backtick info strings cannot contain backticks.
-        if fence_char == "`" and "`" in info_string:
-            out.append(line)
-            i += 1
-            continue
-
-        close_re = re.compile(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$")
-        j = i + 1
-        found_close = False
-        while j < n:
-            if close_re.match(lines[j].rstrip("\r\n")):
-                found_close = True
-                break
-            j += 1
-
-        if not found_close:
+        close_idx = _find_closing_fence(lines, i + 1, fence[0], len(fence))
+        if close_idx is None:
             # Leave unclosed fences untouched so we never swallow user prose.
             out.append(line)
             i += 1
             continue
 
-        block_lines = lines[i : j + 1]
-        raw_block = "".join(block_lines)
-        trailing_newline = ""
-        if raw_block.endswith("\r\n"):
-            raw_block_no_nl = raw_block[:-2]
-            trailing_newline = "\r\n"
-        elif raw_block.endswith("\n"):
-            raw_block_no_nl = raw_block[:-1]
-            trailing_newline = "\n"
-        else:
-            raw_block_no_nl = raw_block
-
+        raw_no_nl, trailing_nl = _split_trailing_newline("".join(lines[i : close_idx + 1]))
         placeholder = f"[[{prefix}_{len(blocks)}]]"
-        blocks.append((placeholder, raw_block_no_nl))
-        out.append(placeholder + trailing_newline)
-        i = j + 1
+        blocks.append((placeholder, raw_no_nl))
+        out.append(placeholder + trailing_nl)
+        i = close_idx + 1
 
     return ExtractedBlocks(text="".join(out), blocks=blocks)
 
@@ -282,16 +304,38 @@ def strip_non_prose_for_detection(text: str) -> str:
     cleaned = EMAIL_RE.sub(" ", cleaned)
     cleaned = MENTION_OR_ISSUE_REF_RE.sub(" ", cleaned)
 
-    kept_lines: list[str] = []
-    for raw_line in cleaned.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        if TEMPLATE_HEADING_RE.match(line) or TEMPLATE_OPTION_RE.match(line):
-            continue
-        kept_lines.append(line)
-
+    kept_lines = [
+        line
+        for raw_line in cleaned.splitlines()
+        if (line := raw_line.strip())
+        and not TEMPLATE_HEADING_RE.match(line)
+        and not TEMPLATE_OPTION_RE.match(line)
+    ]
     return "\n".join(kept_lines)
+
+
+def _classify_scripts(prose: str) -> tuple[bool, bool, bool]:
+    """Return (has_any_letter, has_non_latin, has_extended_latin)."""
+    has_any_letter = False
+    has_extended_latin = False
+    other_non_latin_count = 0
+
+    for ch in prose:
+        if not unicodedata.category(ch).startswith("L"):
+            continue
+        has_any_letter = True
+        name = unicodedata.name(ch, "")
+        if name.startswith("LATIN "):
+            if ord(ch) > 127:
+                has_extended_latin = True
+            continue
+        if any(name.startswith(prefix) for prefix in SINGLE_CHAR_NON_ENGLISH_SCRIPTS):
+            return True, True, has_extended_latin
+        other_non_latin_count += 1
+        if other_non_latin_count >= 2:
+            return True, True, has_extended_latin
+
+    return has_any_letter, False, has_extended_latin
 
 
 def needs_translation_check(text: str | None) -> bool:
@@ -303,46 +347,25 @@ def needs_translation_check(text: str | None) -> bool:
     if not prose:
         return False
 
-    non_latin_other_count = 0
-    has_extended_latin = False
-    has_any_letter = False
-
-    for ch in prose:
-        cat = unicodedata.category(ch)
-        if not cat.startswith("L"):
-            continue
-        has_any_letter = True
-        name = unicodedata.name(ch, "")
-        if name.startswith("LATIN "):
-            if ord(ch) > 127:
-                has_extended_latin = True
-            continue
-        if any(name.startswith(prefix) for prefix in SINGLE_CHAR_NON_ENGLISH_SCRIPTS):
-            return True
-        non_latin_other_count += 1
-        if non_latin_other_count >= 2:
-            return True
-
+    has_any_letter, has_non_latin, has_extended_latin = _classify_scripts(prose)
     if not has_any_letter:
         return False
-
-    if has_extended_latin:
+    if has_non_latin or has_extended_latin:
         return True
 
-    # Pure ASCII prose: catch diacritic-free non-English languages via common
-    # foreign function words, or longer natural-language text with zero English
-    # function words, while skipping clear English technical titles/comments.
     words = ASCII_WORD_RE.findall(prose.lower())
-    if len(words) < 3:
+    if not words:
         return False
 
+    strong_hits = sum(1 for w in words if w in STRONG_NON_ENGLISH_LATIN_WORDS)
     foreign_hits = sum(1 for w in words if w in NON_ENGLISH_LATIN_WORDS)
     english_hits = sum(1 for w in words if w in COMMON_ENGLISH_WORDS)
-    if foreign_hits >= 2 and foreign_hits >= english_hits:
+
+    if strong_hits >= 1 and english_hits <= strong_hits * 2:
         return True
-    if len(words) >= 6 and english_hits == 0:
+    if len(words) >= 2 and foreign_hits >= 2 and foreign_hits >= english_hits:
         return True
-    return False
+    return len(words) >= 6 and english_hits == 0
 
 
 def neutralize_mentions(text: str) -> str:
@@ -350,13 +373,11 @@ def neutralize_mentions(text: str) -> str:
     if not text:
         return text
 
-    # Split on inline code spans so we never touch text inside backticks.
     parts = re.split(r"(`+[^`\n]+`+)", text)
     mention_re = re.compile(
         r"(?<![A-Za-z0-9._%+-/`])(@[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)(?![A-Za-z0-9_/`-])"
     )
     for idx in range(0, len(parts), 2):
-        # Also skip markdown link URLs like ](https://.../@user) by protecting ](...)
         subparts = re.split(r"(\]\([^)]+\))", parts[idx])
         for sub_idx in range(0, len(subparts), 2):
             subparts[sub_idx] = mention_re.sub(r"`\1`", subparts[sub_idx])
@@ -419,6 +440,126 @@ def truncate_prose(text: str) -> str:
     return text[:MAX_PROSE_CHARS].rstrip() + "\n\n... (truncated for translation)"
 
 
+def _compute_retry_delay(err: urllib.error.HTTPError, attempt: int) -> float:
+    retry_after_raw = err.headers.get("Retry-After") if err.headers else None
+    if retry_after_raw:
+        try:
+            return min(max(float(retry_after_raw), 0.0), 15.0)
+        except ValueError:
+            pass
+    return float(2 * (attempt + 1))
+
+
+def _post_chat_completions(
+    *,
+    url: str,
+    api_key: str,
+    model: str,
+    user_payload: dict[str, str | None],
+    use_response_format: bool,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "model": model,
+        "temperature": 0.1,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+        ],
+    }
+    if use_response_format:
+        payload["response_format"] = {"type": "json_object"}
+
+    req_data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "User-Agent": "crosspaste-issue-translator",
+    }
+
+    last_err: Exception | None = None
+    for attempt in range(MAX_RETRIES + 1):
+        req = urllib.request.Request(url, data=req_data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            try:
+                err_body = err.read().decode("utf-8", errors="replace")[:500]
+            finally:
+                err.close()
+            if err.code == 400 and use_response_format:
+                print(
+                    f"API returned 400 with response_format; retrying without response_format: {err_body}",
+                    file=sys.stderr,
+                )
+                return _post_chat_completions(
+                    url=url,
+                    api_key=api_key,
+                    model=model,
+                    user_payload=user_payload,
+                    use_response_format=False,
+                )
+            if err.code in (429, 500, 502, 503, 504) and attempt < MAX_RETRIES:
+                delay = _compute_retry_delay(err, attempt)
+                print(
+                    f"Transient LLM HTTP {err.code} (attempt {attempt + 1}/{MAX_RETRIES + 1}); retrying in {delay:.1f}s",
+                    file=sys.stderr,
+                )
+                time.sleep(delay)
+                last_err = RuntimeError(f"LLM HTTP {err.code}: {err_body}")
+                continue
+            raise RuntimeError(f"LLM API request failed with HTTP {err.code}: {err_body}") from err
+        except (urllib.error.URLError, TimeoutError) as err:
+            if attempt < MAX_RETRIES:
+                delay = float(2 * (attempt + 1))
+                print(
+                    f"Transient LLM network error (attempt {attempt + 1}/{MAX_RETRIES + 1}): {err}; retrying in {delay:.1f}s",
+                    file=sys.stderr,
+                )
+                time.sleep(delay)
+                last_err = err
+                continue
+            raise RuntimeError(f"LLM API network error: {err}") from err
+
+    assert last_err is not None
+    raise last_err
+
+
+def _build_translation_result(
+    parsed: dict[str, Any],
+    *,
+    title: str | None,
+    body: str | None,
+    extracted_body: ExtractedBlocks | None,
+) -> TranslationResult:
+    title_needs = bool(parsed.get("title_needs_translation")) and title is not None
+    translated_title = normalize_title(parsed.get("translated_title")) if title_needs else None
+    if translated_title is None or (title is not None and translated_title == title.strip()):
+        title_needs = False
+        translated_title = None
+
+    body_needs = bool(parsed.get("body_needs_translation")) and body is not None
+    raw_translated_body = parsed.get("translated_body") if body_needs else None
+    translated_body: str | None = None
+    if isinstance(raw_translated_body, str) and raw_translated_body.strip():
+        assert extracted_body is not None
+        raw_restored = restore_fenced_code_blocks(raw_translated_body.strip(), extracted_body.blocks)
+        if body is not None and raw_restored.strip() != body.strip():
+            sanitized = neutralize_mentions(raw_translated_body.strip())
+            translated_body = restore_fenced_code_blocks(sanitized, extracted_body.blocks)
+        else:
+            body_needs = False
+    else:
+        body_needs = False
+
+    return TranslationResult(
+        title_needs_translation=title_needs,
+        translated_title=translated_title,
+        body_needs_translation=body_needs,
+        translated_body=translated_body,
+    )
+
+
 def call_openai_compatible_api(
     *,
     api_key: str,
@@ -430,110 +571,19 @@ def call_openai_compatible_api(
     extracted_body = extract_fenced_code_blocks(body) if body is not None else None
     body_for_llm = truncate_prose(extracted_body.text) if extracted_body is not None else None
 
-    user_payload = {
-        "title": title,
-        "body": body_for_llm,
-    }
-    url = build_completions_url(base_url)
-
-    def send_request(use_response_format: bool) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "model": model,
-            "temperature": 0.1,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
-            ],
-        }
-        if use_response_format:
-            payload["response_format"] = {"type": "json_object"}
-
-        req_data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "User-Agent": "crosspaste-issue-translator",
-        }
-
-        last_err: Exception | None = None
-        for attempt in range(MAX_RETRIES + 1):
-            req = urllib.request.Request(url, data=req_data, headers=headers, method="POST")
-            try:
-                with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
-            except urllib.error.HTTPError as err:
-                try:
-                    err_body = err.read().decode("utf-8", errors="replace")[:500]
-                finally:
-                    err.close()
-                if err.code == 400 and use_response_format:
-                    print(
-                        f"API returned 400 with response_format; retrying without response_format: {err_body}",
-                        file=sys.stderr,
-                    )
-                    return send_request(use_response_format=False)
-                if err.code in (429, 500, 502, 503, 504) and attempt < MAX_RETRIES:
-                    retry_after_raw = err.headers.get("Retry-After") if err.headers else None
-                    try:
-                        delay = min(float(retry_after_raw), 15.0) if retry_after_raw else float(2 * (attempt + 1))
-                    except ValueError:
-                        delay = float(2 * (attempt + 1))
-                    print(
-                        f"Transient LLM HTTP {err.code} (attempt {attempt + 1}/{MAX_RETRIES + 1}); retrying in {delay:.1f}s",
-                        file=sys.stderr,
-                    )
-                    time.sleep(delay)
-                    last_err = RuntimeError(f"LLM HTTP {err.code}: {err_body}")
-                    continue
-                raise RuntimeError(f"LLM API request failed with HTTP {err.code}: {err_body}") from err
-            except (urllib.error.URLError, TimeoutError) as err:
-                if attempt < MAX_RETRIES:
-                    delay = float(2 * (attempt + 1))
-                    print(
-                        f"Transient LLM network error (attempt {attempt + 1}/{MAX_RETRIES + 1}): {err}; retrying in {delay:.1f}s",
-                        file=sys.stderr,
-                    )
-                    time.sleep(delay)
-                    last_err = err
-                    continue
-                raise RuntimeError(f"LLM API network error: {err}") from err
-        assert last_err is not None
-        raise last_err
-
-    response_json = send_request(use_response_format=True)
+    response_json = _post_chat_completions(
+        url=build_completions_url(base_url),
+        api_key=api_key,
+        model=model,
+        user_payload={"title": title, "body": body_for_llm},
+        use_response_format=True,
+    )
     choices = response_json.get("choices")
     if not isinstance(choices, list) or not choices:
         raise RuntimeError(f"Unexpected LLM response (missing choices): {response_json}")
 
-    message = choices[0].get("message", {})
-    parsed = parse_llm_json_content(message.get("content"))
-
-    raw_title_needs = bool(parsed.get("title_needs_translation")) and title is not None
-    translated_title = normalize_title(parsed.get("translated_title")) if raw_title_needs else None
-    if translated_title is None or (title is not None and translated_title == title.strip()):
-        raw_title_needs = False
-        translated_title = None
-
-    raw_body_needs = bool(parsed.get("body_needs_translation")) and body is not None
-    raw_translated_body = parsed.get("translated_body") if raw_body_needs else None
-    translated_body: str | None = None
-    if isinstance(raw_translated_body, str) and raw_translated_body.strip():
-        assert extracted_body is not None
-        raw_restored = restore_fenced_code_blocks(raw_translated_body.strip(), extracted_body.blocks)
-        if body is not None and raw_restored.strip() != body.strip():
-            sanitized = neutralize_mentions(raw_translated_body.strip())
-            translated_body = restore_fenced_code_blocks(sanitized, extracted_body.blocks)
-        else:
-            raw_body_needs = False
-    else:
-        raw_body_needs = False
-
-    return TranslationResult(
-        title_needs_translation=raw_title_needs,
-        translated_title=translated_title,
-        body_needs_translation=raw_body_needs,
-        translated_body=translated_body,
-    )
+    parsed = parse_llm_json_content(choices[0].get("message", {}).get("content"))
+    return _build_translation_result(parsed, title=title, body=body, extracted_body=extracted_body)
 
 
 def github_request(
@@ -564,13 +614,15 @@ def github_request(
             err_body = err.read().decode("utf-8", errors="replace")[:500]
         finally:
             err.close()
-        raise RuntimeError(f"GitHub API {method} {path} failed with HTTP {err.code}: {err_body}") from err
+        raise GitHubApiError(
+            err.code,
+            f"GitHub API {method} {path} failed with HTTP {err.code}: {err_body}",
+        ) from err
 
 
 def comment_marker_exists(repo: str, issue_number: int, marker: str, token: str) -> bool:
     """Check whether the issue already contains a translation comment with the given marker."""
-    page = 1
-    while page <= 10:
+    for page in range(1, 11):
         comments = github_request(
             "GET",
             f"/repos/{repo}/issues/{issue_number}/comments?per_page=100&page={page}",
@@ -578,13 +630,10 @@ def comment_marker_exists(repo: str, issue_number: int, marker: str, token: str)
         )
         if not isinstance(comments, list) or not comments:
             return False
-        for item in comments:
-            body = item.get("body") if isinstance(item, dict) else None
-            if isinstance(body, str) and marker in body:
-                return True
+        if any(isinstance(item, dict) and isinstance(item.get("body"), str) and marker in item["body"] for item in comments):
+            return True
         if len(comments) < 100:
             return False
-        page += 1
     return False
 
 
@@ -635,6 +684,187 @@ def parse_bool_env(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _resolve_dispatch_target(repo: str, github_token: str) -> tuple[EventTarget | None, int]:
+    raw_num = os.environ.get("INPUT_ISSUE_NUMBER", "").strip()
+    if not raw_num.isdigit():
+        emit_annotation("error", f"Invalid issue_number input: {raw_num!r}")
+        return None, 1
+    if not github_token:
+        emit_annotation("error", "GITHUB_TOKEN is required to fetch issue details.")
+        return None, 1
+    issue_number = int(raw_num)
+    issue = github_request("GET", f"/repos/{repo}/issues/{issue_number}", github_token)
+    if not isinstance(issue, dict):
+        emit_annotation("error", f"Failed to fetch issue #{issue_number}.")
+        return None, 1
+    if "pull_request" in issue:
+        print(f"#{issue_number} is a pull request, skipping.")
+        return None, 0
+    return EventTarget(
+        kind="issue",
+        issue_number=issue_number,
+        title=issue.get("title") or "",
+        body=issue.get("body") or "",
+        marker=ISSUE_MARKER,
+    ), 0
+
+
+def _resolve_issue_target(event: dict[str, Any]) -> tuple[EventTarget | None, int]:
+    if event.get("action") != "opened":
+        print(f"Ignoring issues action={event.get('action')!r}.")
+        return None, 0
+    issue = event.get("issue") or {}
+    if is_bot_user(issue.get("user")):
+        print("Ignoring issue opened by a bot.")
+        return None, 0
+    issue_number = issue.get("number")
+    if not isinstance(issue_number, int):
+        emit_annotation("error", "Could not determine issue number from issues event payload.")
+        return None, 1
+    return EventTarget(
+        kind="issue",
+        issue_number=issue_number,
+        title=issue.get("title") or "",
+        body=issue.get("body") or "",
+        marker=ISSUE_MARKER,
+    ), 0
+
+
+def _resolve_comment_target(event: dict[str, Any]) -> tuple[EventTarget | None, int]:
+    if event.get("action") != "created":
+        print(f"Ignoring issue_comment action={event.get('action')!r}.")
+        return None, 0
+    issue = event.get("issue") or {}
+    if "pull_request" in issue:
+        print("Ignoring comment on pull request.")
+        return None, 0
+    comment = event.get("comment") or {}
+    if is_bot_user(comment.get("user")):
+        print("Ignoring comment posted by a bot.")
+        return None, 0
+    issue_number = issue.get("number")
+    comment_id = comment.get("id")
+    if not isinstance(issue_number, int) or not isinstance(comment_id, int):
+        emit_annotation("error", "Could not determine issue/comment id from issue_comment payload.")
+        return None, 1
+    return EventTarget(
+        kind="comment",
+        issue_number=issue_number,
+        title=None,
+        body=comment.get("body") or "",
+        marker=f"<!-- crosspaste-issue-translator:comment:{comment_id} -->",
+        comment_id=comment_id,
+        source_comment_url=comment.get("html_url"),
+    ), 0
+
+
+def resolve_event_target(
+    event_name: str,
+    repo: str,
+    github_token: str,
+) -> tuple[EventTarget | None, int]:
+    """Resolve the issue/comment target from the current GitHub Actions event."""
+    if event_name == "workflow_dispatch":
+        return _resolve_dispatch_target(repo, github_token)
+    if event_name == "issues":
+        return _resolve_issue_target(load_event())
+    if event_name == "issue_comment":
+        return _resolve_comment_target(load_event())
+    print(f"Unsupported event {event_name!r}, skipping.")
+    return None, 0
+
+
+def _verify_live_comment(repo: str, target: EventTarget, result: TranslationResult, github_token: str) -> tuple[bool, bool]:
+    assert target.comment_id is not None
+    try:
+        live_comment = github_request("GET", f"/repos/{repo}/issues/comments/{target.comment_id}", github_token)
+    except GitHubApiError as err:
+        if err.status_code == 404:
+            print(f"Comment {target.comment_id} was deleted; skipping translation.")
+            return False, False
+        raise
+    if not isinstance(live_comment, dict):
+        return False, False
+    if (live_comment.get("body") or "") != target.body:
+        print(f"Comment {target.comment_id} was edited since event snapshot; skipping stale translation.")
+        return False, False
+    return False, result.body_needs_translation
+
+
+def verify_live_target(
+    repo: str,
+    target: EventTarget,
+    result: TranslationResult,
+    github_token: str,
+) -> tuple[bool, bool]:
+    """Re-fetch the live issue or comment right before writing to avoid stale overwrites or reposting deleted text."""
+    if target.kind == "comment":
+        return _verify_live_comment(repo, target, result, github_token)
+
+    try:
+        live_issue = github_request("GET", f"/repos/{repo}/issues/{target.issue_number}", github_token)
+    except GitHubApiError as err:
+        if err.status_code in (404, 410):
+            print(f"Issue #{target.issue_number} no longer exists; skipping translation.")
+            return False, False
+        raise
+    if not isinstance(live_issue, dict) or "pull_request" in live_issue:
+        return False, False
+
+    apply_title = result.title_needs_translation and ((live_issue.get("title") or "") == (target.title or ""))
+    if result.title_needs_translation and not apply_title:
+        print(f"Issue #{target.issue_number}: title changed since event snapshot; skipping title update.")
+
+    apply_body = result.body_needs_translation and ((live_issue.get("body") or "") == target.body)
+    if result.body_needs_translation and not apply_body:
+        print(f"Issue #{target.issue_number}: body changed since event snapshot; skipping stale body translation.")
+
+    return apply_title, apply_body
+
+
+def _print_dry_run(target: EventTarget, result: TranslationResult) -> None:
+    comment_body = format_issue_comment(
+        marker=target.marker,
+        original_title=target.title if result.title_needs_translation else None,
+        translated_body=result.translated_body if result.body_needs_translation else None,
+        source_comment_url=target.source_comment_url,
+    )
+    print("--- DRY RUN RESULT ---")
+    if result.title_needs_translation and result.translated_title:
+        print(f"Translated title: {result.translated_title}")
+    print("Comment body:")
+    print(comment_body)
+
+
+def _apply_translation(repo: str, target: EventTarget, result: TranslationResult, github_token: str) -> None:
+    apply_title, apply_body = verify_live_target(repo, target, result, github_token)
+    if not apply_title and not apply_body:
+        return
+
+    comment_body = format_issue_comment(
+        marker=target.marker,
+        original_title=target.title if apply_title else None,
+        translated_body=result.translated_body if apply_body else None,
+        source_comment_url=target.source_comment_url,
+    )
+    if apply_title and result.translated_title:
+        github_request(
+            "PATCH",
+            f"/repos/{repo}/issues/{target.issue_number}",
+            github_token,
+            {"title": result.translated_title},
+        )
+        print(f"Issue #{target.issue_number}: updated title to English.")
+
+    github_request(
+        "POST",
+        f"/repos/{repo}/issues/{target.issue_number}/comments",
+        github_token,
+        {"body": comment_body},
+    )
+    print(f"Issue #{target.issue_number}: posted English translation comment.")
+
+
 def main() -> int:
     event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
@@ -653,141 +883,47 @@ def main() -> int:
             "TRANSLATE_API_KEY (or GEMINI_API_KEY) secret is not configured; "
             "skipping automated issue translation. Add it in Repository Settings -> Secrets and variables -> Actions."
         )
-        if event_name == "workflow_dispatch":
-            emit_annotation("error", msg)
-            return 1
-        emit_annotation("notice", msg)
-        return 0
+        emit_annotation("error" if event_name == "workflow_dispatch" else "notice", msg)
+        return 1 if event_name == "workflow_dispatch" else 0
 
-    event = load_event()
-    issue_number: int | None = None
-    title: str | None = None
-    body: str | None = None
-    marker: str
-    source_comment_url: str | None = None
+    target, exit_code = resolve_event_target(event_name, repo, github_token)
+    if target is None:
+        return exit_code
 
-    if event_name == "workflow_dispatch":
-        raw_num = os.environ.get("INPUT_ISSUE_NUMBER", "").strip()
-        if not raw_num.isdigit():
-            emit_annotation("error", f"Invalid issue_number input: {raw_num!r}")
-            return 1
-        issue_number = int(raw_num)
-        if not github_token:
-            emit_annotation("error", "GITHUB_TOKEN is required to fetch issue details.")
-            return 1
-        issue = github_request("GET", f"/repos/{repo}/issues/{issue_number}", github_token)
-        if not isinstance(issue, dict):
-            emit_annotation("error", f"Failed to fetch issue #{issue_number}.")
-            return 1
-        if "pull_request" in issue:
-            print(f"#{issue_number} is a pull request, skipping.")
-            return 0
-        title = issue.get("title") or ""
-        body = issue.get("body") or ""
-        marker = ISSUE_MARKER
-    elif event_name == "issues":
-        if event.get("action") != "opened":
-            print(f"Ignoring issues action={event.get('action')!r}.")
-            return 0
-        issue = event.get("issue") or {}
-        if is_bot_user(issue.get("user")):
-            print("Ignoring issue opened by a bot.")
-            return 0
-        issue_number = issue.get("number")
-        title = issue.get("title") or ""
-        body = issue.get("body") or ""
-        marker = ISSUE_MARKER
-    elif event_name == "issue_comment":
-        if event.get("action") != "created":
-            print(f"Ignoring issue_comment action={event.get('action')!r}.")
-            return 0
-        issue = event.get("issue") or {}
-        if "pull_request" in issue:
-            print("Ignoring comment on pull request.")
-            return 0
-        comment = event.get("comment") or {}
-        if is_bot_user(comment.get("user")):
-            print("Ignoring comment posted by a bot.")
-            return 0
-        issue_number = issue.get("number")
-        comment_id = comment.get("id")
-        body = comment.get("body") or ""
-        source_comment_url = comment.get("html_url")
-        marker = f"<!-- crosspaste-issue-translator:comment:{comment_id} -->"
-    else:
-        print(f"Unsupported event {event_name!r}, skipping.")
-        return 0
-
-    if not isinstance(issue_number, int):
-        emit_annotation("error", "Could not determine issue number from event payload.")
-        return 1
-
-    if body and MARKER_PREFIX in body:
+    if MARKER_PREFIX in target.body:
         print("Content already contains translator marker, skipping.")
         return 0
 
-    check_title = needs_translation_check(title) if title is not None else False
-    check_body = needs_translation_check(body) if body is not None else False
-
+    check_title = needs_translation_check(target.title) if target.title is not None else False
+    check_body = needs_translation_check(target.body)
     if not check_title and not check_body:
-        print(f"Issue #{issue_number}: local pre-filter detected English/non-prose content; skipping LLM call.")
+        print(f"Issue #{target.issue_number}: local pre-filter detected English/non-prose content; skipping LLM call.")
         return 0
 
     if not dry_run:
         if not github_token:
             emit_annotation("error", "GITHUB_TOKEN is required to update issues or post comments.")
             return 1
-        if comment_marker_exists(repo, issue_number, marker, github_token):
-            print(f"Issue #{issue_number}: translation comment with marker {marker!r} already exists; skipping.")
+        if comment_marker_exists(repo, target.issue_number, target.marker, github_token):
+            print(f"Issue #{target.issue_number}: translation comment with marker {target.marker!r} already exists; skipping.")
             return 0
 
-    print(
-        f"Issue #{issue_number}: calling LLM ({model}) for "
-        f"title={check_title}, body={check_body} (dry_run={dry_run})."
-    )
+    print(f"Issue #{target.issue_number}: calling LLM ({model}) for title={check_title}, body={check_body} (dry_run={dry_run}).")
     result = call_openai_compatible_api(
         api_key=api_key,
         base_url=base_url,
         model=model,
-        title=title if check_title else None,
-        body=body if check_body else None,
+        title=target.title if check_title else None,
+        body=target.body if check_body else None,
     )
-
     if not result.title_needs_translation and not result.body_needs_translation:
-        print(f"Issue #{issue_number}: LLM determined content is already English; nothing to post.")
+        print(f"Issue #{target.issue_number}: LLM determined content is already English; nothing to post.")
         return 0
-
-    comment_body = format_issue_comment(
-        marker=marker,
-        original_title=title if result.title_needs_translation else None,
-        translated_body=result.translated_body if result.body_needs_translation else None,
-        source_comment_url=source_comment_url,
-    )
 
     if dry_run:
-        print("--- DRY RUN RESULT ---")
-        if result.title_needs_translation and result.translated_title:
-            print(f"Translated title: {result.translated_title}")
-        print("Comment body:")
-        print(comment_body)
-        return 0
-
-    if result.title_needs_translation and result.translated_title:
-        github_request(
-            "PATCH",
-            f"/repos/{repo}/issues/{issue_number}",
-            github_token,
-            {"title": result.translated_title},
-        )
-        print(f"Issue #{issue_number}: updated title to English.")
-
-    github_request(
-        "POST",
-        f"/repos/{repo}/issues/{issue_number}/comments",
-        github_token,
-        {"body": comment_body},
-    )
-    print(f"Issue #{issue_number}: posted English translation comment.")
+        _print_dry_run(target, result)
+    else:
+        _apply_translation(repo, target, result, github_token)
     return 0
 
 
