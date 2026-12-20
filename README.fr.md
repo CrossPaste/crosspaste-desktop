@@ -54,6 +54,9 @@
    <img src="https://img.shields.io/github/stars/CrossPaste/crosspaste-desktop?style=social" height="30px">
 </div>
 
+> [!NOTE]
+> La branche `main` héberge désormais la réécriture native en Rust (**v3.0**, en cours de peaufinage actif). L'ancienne base de code Kotlin Compose Desktop (**v2.x**, correspondant aux versions `2.3.x` actuelles) est archivée sur la branche [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2).
+
 ## ✨ Fonctionnalités
 
 - **⚡ Architecture native (v3.0)** : Noyau Rust partagé avec des interfaces natives pour macOS (SwiftUI + AppKit), Windows (WinUI 3) et Linux (GTK4 / Wayland et X11) offrant un démarrage rapide, une faible empreinte mémoire et une compatibilité totale avec les données et appareils appairés Kotlin 2.x.

@@ -54,6 +54,9 @@
    <img src="https://img.shields.io/github/stars/CrossPaste/crosspaste-desktop?style=social" height="30px">
 </div>
 
+> [!NOTE]
+> Der Branch `main` enthält jetzt die native Rust-Neuimplementierung (**v3.0**, derzeit im aktiven Feinschliff). Die bisherige Kotlin-Compose-Desktop-Codebasis (**v2.x**, entsprechend den aktuellen `2.3.x`-Releases) ist im Branch [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) archiviert.
+
 ## ✨ Funktionen
 
 - **⚡ Native Architektur (v3.0)**: Gemeinsamer Rust-Kern mit nativen Oberflächen für macOS (SwiftUI + AppKit), Windows (WinUI 3) und Linux (GTK4 / Wayland & X11) – für schnellen Start, geringen Speicherverbrauch und volle Kompatibilität mit bestehenden Kotlin-2.x-Daten und gekoppelten Geräten.
