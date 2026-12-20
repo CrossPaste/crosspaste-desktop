@@ -72,6 +72,7 @@ final class CrossPasteThemeTests: XCTestCase {
             let defaultIcon = SearchWindowMetrics.fallbackHeaderIconMetrics(forTitleHeight: 60)
             XCTAssertEqual(defaultIcon.slotWidth, 69)
             XCTAssertEqual(defaultIcon.slotHeight, 60)
+            XCTAssertGreaterThan(defaultIcon.leadingInset, 4.0)
             XCTAssertEqual(defaultIcon.glyphSize, 32)
             XCTAssertEqual(defaultIcon.borderWidth, 1.0)
 

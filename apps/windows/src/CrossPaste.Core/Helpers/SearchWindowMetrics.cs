@@ -141,15 +141,21 @@ public readonly record struct SearchWindowMetrics
         const double bleedCrop = 0.12;
         const double visibleHeightRatio = 1.0 - 2.0 * bleedCrop; // 0.76
         const double visibleWidthRatio = 1.0 - bleedCrop;        // 0.88
-        var virtualSize = safeH / visibleHeightRatio;
+        const double iconInsetFraction = 0.072;
+        var virtualCanvas = safeH / visibleHeightRatio;
         var slotWidth = Math.Round(safeH * (visibleWidthRatio / visibleHeightRatio), MidpointRounding.AwayFromZero);
-        var cornerRadius = virtualSize * 0.225;
+        var virtualSize = virtualCanvas * (1.0 - 2.0 * iconInsetFraction);
+        var bodyBleed = Math.Max(0.0, (virtualSize - safeH) * 0.5);
+        var visibleBodyWidth = virtualSize - bodyBleed;
+        var leadingInset = Math.Max(0.0, slotWidth - visibleBodyWidth);
+        var cornerRadius = virtualSize * 0.255;
         var glyphSize = Math.Round(safeH * 0.54, MidpointRounding.AwayFromZero);
-        var glyphTrailingPadding = virtualSize * bleedCrop * 0.42 * 2.0;
+        var glyphTrailingPadding = bodyBleed * 0.45 * 2.0;
         return new FallbackCardHeaderIconMetrics(
             SlotWidth: slotWidth,
             SlotHeight: safeH,
             VirtualSize: virtualSize,
+            LeadingInset: leadingInset,
             CornerRadius: cornerRadius,
             GlyphSize: glyphSize,
             GlyphTrailingPadding: glyphTrailingPadding,

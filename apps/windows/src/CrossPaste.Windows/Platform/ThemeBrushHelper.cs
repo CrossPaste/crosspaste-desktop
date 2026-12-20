@@ -141,7 +141,7 @@ internal static class ThemeBrushHelper
         });
 
         var bleedY = -(metrics.VirtualSize - metrics.SlotHeight) / 2.0;
-        var bleedTrailing = -(metrics.VirtualSize - metrics.SlotWidth);
+        var bleedTrailing = -(metrics.VirtualSize - (metrics.SlotWidth - metrics.LeadingInset));
         var squircle = new Border
         {
             Width = metrics.VirtualSize,
@@ -152,7 +152,7 @@ internal static class ThemeBrushHelper
             BorderThickness = new Thickness(metrics.BorderWidth),
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, bleedY, bleedTrailing, bleedY),
+            Margin = new Thickness(metrics.LeadingInset, bleedY, bleedTrailing, bleedY),
             Child = contentGrid,
         };
 
@@ -166,6 +166,31 @@ internal static class ThemeBrushHelper
                 Rect = new Rect(0, 0, metrics.SlotWidth, metrics.SlotHeight),
             },
         };
+
+        var shadowScale = Math.Clamp(metrics.LeadingInset / 5.2, 0.45, 1.0);
+        (double Spread, byte Alpha)[] shadowPasses = isDark
+            ? [(2.4 * shadowScale, 0x16), (1.1 * shadowScale, 0x24)]
+            : [(2.4 * shadowScale, 0x0B), (1.1 * shadowScale, 0x14)];
+        foreach (var (spread, alpha) in shadowPasses)
+        {
+            const double dy = 1.0;
+            slot.Children.Add(new Border
+            {
+                Width = metrics.VirtualSize + 2.0 * spread,
+                Height = metrics.VirtualSize + 2.0 * spread,
+                CornerRadius = new CornerRadius(metrics.CornerRadius + spread),
+                Background = BrushFromArgb((uint)alpha << 24),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(
+                    metrics.LeadingInset - spread,
+                    bleedY - spread + dy,
+                    bleedTrailing - spread,
+                    bleedY - spread - dy),
+                IsHitTestVisible = false,
+            });
+        }
+
         slot.Children.Add(squircle);
         return slot;
     }

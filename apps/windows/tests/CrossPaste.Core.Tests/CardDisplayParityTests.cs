@@ -632,6 +632,7 @@ public sealed class CardDisplayParityTests
         Assert.Equal(defaultIcon, SearchWindowMetrics.CreateFallbackHeaderIconMetrics(SearchWindowMetrics.DefaultCardTitleHeight));
         Assert.Equal(69.0, defaultIcon.SlotWidth);
         Assert.Equal(60.0, defaultIcon.SlotHeight);
+        Assert.True(defaultIcon.LeadingInset > 4.0);
         Assert.Equal(32.0, defaultIcon.GlyphSize);
         Assert.Equal(1.0, defaultIcon.BorderWidth);
 

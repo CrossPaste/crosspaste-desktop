@@ -165,8 +165,10 @@ pub(super) fn build_fallback_bleed_header_icon(
     area.set_can_target(false);
 
     let virtual_size = metrics.virtual_size;
+    let leading_inset = metrics.leading_inset;
     let corner_radius = metrics.corner_radius;
     let border_width = metrics.border_width;
+    let shadow_scale = (leading_inset / 5.2).clamp(0.45, 1.0);
     area.set_draw_func(move |widget, cr, width, height| {
         if width <= 0 || height <= 0 {
             return;
@@ -174,12 +176,43 @@ pub(super) fn build_fallback_bleed_header_icon(
         let alloc_w = f64::from(width);
         let alloc_h = f64::from(height);
         let is_rtl = widget.direction() == gtk4::TextDirection::Rtl;
-        let sq_x = if is_rtl { alloc_w - virtual_size } else { 0.0 };
+        let sq_x = if is_rtl {
+            alloc_w - leading_inset - virtual_size
+        } else {
+            leading_inset
+        };
         let sq_y = (alloc_h - virtual_size) * 0.5;
 
         let _ = cr.save();
         cr.rectangle(0.0, 0.0, alloc_w, alloc_h);
         cr.clip();
+
+        // Soft macOS-style drop shadow inside the transparent leading margin.
+        let shadow_passes: [(f64, f64); 3] = if is_dark {
+            [
+                (2.6 * shadow_scale, 0.08),
+                (1.5 * shadow_scale, 0.11),
+                (0.6 * shadow_scale, 0.14),
+            ]
+        } else {
+            [
+                (2.6 * shadow_scale, 0.04),
+                (1.5 * shadow_scale, 0.06),
+                (0.6 * shadow_scale, 0.08),
+            ]
+        };
+        for (spread, alpha) in shadow_passes {
+            cairo_rounded_rect_path(
+                cr,
+                sq_x - spread,
+                sq_y - spread + 1.0,
+                virtual_size + 2.0 * spread,
+                virtual_size + 2.0 * spread,
+                corner_radius + spread,
+            );
+            cr.set_source_rgba(0.0, 0.0, 0.0, alpha);
+            let _ = cr.fill();
+        }
 
         let (grad_start_x, grad_end_x) = if is_rtl {
             (sq_x + virtual_size, sq_x)
@@ -241,10 +274,13 @@ pub(super) fn build_fallback_bleed_header_icon(
     let glyph = icon_image(fallback_header_icon(kind), glyph_px);
     glyph.set_halign(gtk4::Align::Center);
     glyph.set_valign(gtk4::Align::Center);
-    // Match macOS/Windows optical centering inside the uncropped virtual square:
-    // `(slot_w + delta) / 2 == (virtual_size - glyph_trailing_padding) / 2` in both LTR and RTL.
-    let optical_start_margin =
-        (metrics.virtual_size - f64::from(slot_w) - metrics.glyph_trailing_padding).round() as i32;
+    // Match macOS/Windows optical centering inside the inset squircle body:
+    // `(slot_w + delta) / 2 == leading_inset + (virtual_size - glyph_trailing_padding) / 2` in LTR
+    // and `(slot_w - delta) / 2 == slot_w - leading_inset - (virtual_size - glyph_trailing_padding) / 2` in RTL.
+    let optical_start_margin = (2.0 * metrics.leading_inset + metrics.virtual_size
+        - f64::from(slot_w)
+        - metrics.glyph_trailing_padding)
+        .round() as i32;
     if optical_start_margin >= 0 {
         glyph.set_margin_start(optical_start_margin);
     } else {

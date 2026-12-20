@@ -74,7 +74,9 @@ public struct FallbackBleedHeaderIconView: View {
     public var body: some View {
         let style = SearchWindowMetrics.fallbackCardHeaderStyle(for: kind, isDark: isDark)
         let virtualSize = CGFloat(metrics.virtualSize)
+        let leadingInset = CGFloat(metrics.leadingInset)
         let cornerRadius = CGFloat(metrics.cornerRadius)
+        let shadowRadius = max(2.0, min(4.0, leadingInset * 0.65))
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
 
         ZStack(alignment: .leading) {
@@ -100,7 +102,12 @@ public struct FallbackBleedHeaderIconView: View {
                     .overlay(
                         shape.strokeBorder(Color(argb: style.badgeBorder), lineWidth: CGFloat(metrics.borderWidth))
                     )
-                    .shadow(color: .black.opacity(isDark ? 0.32 : 0.14), radius: 4, x: -1.5, y: 0)
+                    .shadow(
+                        color: .black.opacity(isDark ? 0.36 : 0.18),
+                        radius: shadowRadius,
+                        x: 0,
+                        y: 1.0
+                    )
 
                 CrossPasteIconView(
                     SearchWindowMetrics.fallbackHeaderIcon(for: kind),
@@ -110,6 +117,7 @@ public struct FallbackBleedHeaderIconView: View {
                 .padding(.trailing, CGFloat(metrics.glyphTrailingPadding))
             }
             .frame(width: virtualSize, height: virtualSize)
+            .padding(.leading, leadingInset)
         }
         .frame(width: CGFloat(metrics.slotWidth), height: CGFloat(metrics.slotHeight), alignment: .leading)
         .clipped()

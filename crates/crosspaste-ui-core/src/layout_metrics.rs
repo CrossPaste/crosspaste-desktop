@@ -104,15 +104,21 @@ pub const FALLBACK_HEADER_BLEED_CROP_FRACTION: f64 = 0.12;
 /// Visible vertical fraction of the virtual app-icon square (`1 - 2 * 0.12 = 0.76`).
 pub const FALLBACK_HEADER_VISIBLE_HEIGHT_RATIO: f64 =
     1.0 - 2.0 * FALLBACK_HEADER_BLEED_CROP_FRACTION;
-/// Visible horizontal fraction of the virtual app-icon square (`1 - 0.12 = 0.88`).
+/// Visible horizontal fraction of the trimmed virtual canvas (`1 - 0.12 = 0.88`).
 pub const FALLBACK_HEADER_VISIBLE_WIDTH_RATIO: f64 = 1.0 - FALLBACK_HEADER_BLEED_CROP_FRACTION;
-/// Continuous squircle corner radius ratio relative to the full virtual icon side (`0.225`).
-pub const FALLBACK_HEADER_SQUIRCLE_CORNER_RATIO: f64 = 0.225;
+/// Transparent padding inset around the macOS app-icon squircle body inside the trimmed virtual
+/// canvas (`0.072`), mirroring real `.icns` assets after `SourceIconCropper`'s symmetric alpha
+/// trim so top/bottom bleed trims only ~6% of the squircle body and preserves full macOS corner
+/// curvature plus a soft unclipped leading drop shadow.
+pub const FALLBACK_HEADER_ICON_INSET_FRACTION: f64 = 0.072;
+/// Continuous squircle corner radius ratio relative to the squircle body side (`0.255`), matching
+/// modern macOS app icons' full visible corner arc after `sideCardCrop`.
+pub const FALLBACK_HEADER_SQUIRCLE_CORNER_RATIO: f64 = 0.255;
 /// Optical Material Symbols glyph size ratio relative to `card_title_height` (`32 / 60 ≈ 0.54`).
 pub const FALLBACK_HEADER_GLYPH_HEIGHT_RATIO: f64 = 0.54;
-/// Fraction of the trailing bleed compensated toward the leading edge (`0.42`) so the glyph sits
-/// optically centered inside the visible uncropped window.
-pub const FALLBACK_HEADER_GLYPH_OPTICAL_CENTER_RATIO: f64 = 0.42;
+/// Fraction of the squircle body's trailing bleed compensated toward the leading edge (`0.45`) so
+/// the glyph sits optically centered inside the visible uncropped squircle.
+pub const FALLBACK_HEADER_GLYPH_OPTICAL_CENTER_RATIO: f64 = 0.45;
 /// Subtle inner rim stroke width for the bleed-cropped fallback header squircle (`1.0 dp`).
 pub const FALLBACK_HEADER_ICON_BORDER_WIDTH: f64 = 1.0;
 /// Bottom hairline divider thickness separating a quiet tinted fallback header from card body (`0.5 dp`).
@@ -219,22 +225,28 @@ pub struct FallbackCardHeaderIconMetrics {
     pub slot_width: f64,
     /// Visible slot height (`card_title_height`).
     pub slot_height: f64,
-    /// Full uncropped virtual app-icon square side (`card_title_height / 0.76`).
+    /// Full uncropped squircle body side inside the trimmed macOS icon canvas
+    /// (`(card_title_height / 0.76) * (1 - 2 * 0.072)`).
     pub virtual_size: f64,
-    /// Continuous squircle corner radius (`virtual_size * 0.225`).
+    /// Transparent leading margin inside `slot_width` before the squircle body begins, matching
+    /// real macOS `.icns` icon padding so the soft drop shadow renders unclipped and the trailing
+    /// bleed matches the top/bottom bleed.
+    pub leading_inset: f64,
+    /// Continuous squircle corner radius (`virtual_size * 0.255`).
     pub corner_radius: f64,
     /// Optical Material Symbols glyph size (`round(card_title_height * 0.54)`).
     pub glyph_size: f64,
-    /// Trailing padding inside the virtual square (`2 * virtual_size * 0.12 * 0.42`) so a centered
-    /// glyph shifts optically toward the leading edge in both LTR and RTL layouts.
+    /// Trailing padding inside the squircle body (`2 * body_bleed * 0.45`) so a centered glyph
+    /// shifts optically toward the leading edge in both LTR and RTL layouts.
     pub glyph_trailing_padding: f64,
     /// Subtle inner rim stroke width (`1.0`).
     pub border_width: f64,
 }
 
 /// Computes `sideCardCrop`-matched fallback card header icon geometry for `card_title_height`
-/// (`40.5..=81 dp`) so fallback cards share the exact trailing silhouette and width of real
-/// source-recognized app icons across compact, default, and tall search window heights.
+/// (`40.5..=81 dp`) so fallback cards share the exact trailing silhouette, macOS corner curvature,
+/// and width of real source-recognized app icons across compact, default, and tall search window
+/// heights.
 pub fn compute_fallback_header_icon_metrics(
     card_title_height: f64,
 ) -> FallbackCardHeaderIconMetrics {
@@ -243,18 +255,22 @@ pub fn compute_fallback_header_icon_metrics(
     } else {
         SEARCH_WINDOW_DEFAULT_CARD_TITLE_HEIGHT
     };
-    let virtual_size = safe_h / FALLBACK_HEADER_VISIBLE_HEIGHT_RATIO;
+    let virtual_canvas = safe_h / FALLBACK_HEADER_VISIBLE_HEIGHT_RATIO;
     let slot_width = (safe_h
         * (FALLBACK_HEADER_VISIBLE_WIDTH_RATIO / FALLBACK_HEADER_VISIBLE_HEIGHT_RATIO))
         .round();
+    let virtual_size = virtual_canvas * (1.0 - 2.0 * FALLBACK_HEADER_ICON_INSET_FRACTION);
+    let body_bleed = ((virtual_size - safe_h) * 0.5).max(0.0);
+    let visible_body_width = virtual_size - body_bleed;
+    let leading_inset = (slot_width - visible_body_width).max(0.0);
     let corner_radius = virtual_size * FALLBACK_HEADER_SQUIRCLE_CORNER_RATIO;
     let glyph_size = (safe_h * FALLBACK_HEADER_GLYPH_HEIGHT_RATIO).round();
-    let bleed_right = virtual_size * FALLBACK_HEADER_BLEED_CROP_FRACTION;
-    let glyph_trailing_padding = bleed_right * FALLBACK_HEADER_GLYPH_OPTICAL_CENTER_RATIO * 2.0;
+    let glyph_trailing_padding = body_bleed * FALLBACK_HEADER_GLYPH_OPTICAL_CENTER_RATIO * 2.0;
     FallbackCardHeaderIconMetrics {
         slot_width,
         slot_height: safe_h,
         virtual_size,
+        leading_inset,
         corner_radius,
         glyph_size,
         glyph_trailing_padding,
@@ -1558,9 +1574,14 @@ mod tests {
     #[test]
     fn fallback_header_icon_metrics_match_side_card_crop_proportions_across_heights() {
         let default = compute_fallback_header_icon_metrics(60.0);
+        let expected_body = (60.0 / 0.76) * (1.0 - 2.0 * FALLBACK_HEADER_ICON_INSET_FRACTION);
+        let expected_bleed = (expected_body - 60.0) * 0.5;
         assert_eq!(default.slot_width, 69.0);
         assert_eq!(default.slot_height, 60.0);
-        assert!((default.virtual_size - (60.0 / 0.76)).abs() < 1e-6);
+        assert!((default.virtual_size - expected_body).abs() < 1e-6);
+        assert!((default.leading_inset - (69.0 - (expected_body - expected_bleed))).abs() < 1e-6);
+        assert!(default.leading_inset > 4.0);
+        assert!(default.corner_radius > expected_bleed * 4.0);
         assert_eq!(default.glyph_size, 32.0);
         assert_eq!(default.border_width, FALLBACK_HEADER_ICON_BORDER_WIDTH);
         assert!(default.glyph_trailing_padding > 0.0);
@@ -1569,12 +1590,14 @@ mod tests {
         let compact = compute_fallback_header_icon_metrics(compact_h);
         assert_eq!(compact.slot_width, 47.0);
         assert_eq!(compact.glyph_size, 22.0);
+        assert!(compact.leading_inset > 2.5);
         assert!((compact.slot_height - compact_h).abs() < 1e-6);
 
         let tall_h = compute_search_window_metrics(420.0).card_title_height;
         let tall = compute_fallback_header_icon_metrics(tall_h);
         assert_eq!(tall.slot_width, 94.0);
         assert_eq!(tall.glyph_size, 44.0);
+        assert!(tall.leading_inset > 6.0);
 
         assert_eq!(compute_fallback_header_icon_metrics(f64::NAN), default);
         assert_eq!(compute_fallback_header_icon_metrics(0.0), default);
