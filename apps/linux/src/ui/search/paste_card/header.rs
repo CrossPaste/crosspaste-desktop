@@ -43,7 +43,7 @@ pub(super) fn build_header_style_css(
         let title_fg = ArgbColor::from_u32(colors.title_color);
         let subtitle_fg = ArgbColor::from_u32(colors.subtitle_color);
         let header_css = format!(
-            "box.cp-card-header {{ background-image: none; background-color: {}; color: {}; box-shadow: none; padding-left: 16px; }}",
+            "box.cp-card-header {{ background-image: none; background-color: {}; color: {}; box-shadow: none; }}",
             bg.to_css_rgba(),
             title_fg.to_css_rgba(),
         );
@@ -60,7 +60,7 @@ pub(super) fn build_header_style_css(
         let subtitle_fg = ArgbColor::from_u32(style.subtitle_color);
         let divider = ArgbColor::from_u32(style.divider_color);
         let header_css = format!(
-            "box.cp-card-header {{ background-image: linear-gradient(to bottom, {}, {}); background-color: {}; color: {}; box-shadow: inset 0 -1px 0 0 {}; padding-left: 16px; }}",
+            "box.cp-card-header {{ background-image: linear-gradient(to bottom, {}, {}); background-color: {}; color: {}; box-shadow: inset 0 -1px 0 0 {}; }}",
             bg_top.to_css_rgba(),
             bg_bottom.to_css_rgba(),
             bg_bottom.to_css_rgba(),
@@ -181,9 +181,14 @@ pub(super) fn build_fallback_bleed_header_icon(
         cr.rectangle(0.0, 0.0, alloc_w, alloc_h);
         cr.clip();
 
+        let (grad_start_x, grad_end_x) = if is_rtl {
+            (sq_x + virtual_size, sq_x)
+        } else {
+            (sq_x, sq_x + virtual_size)
+        };
         cairo_rounded_rect_path(cr, sq_x, sq_y, virtual_size, virtual_size, corner_radius);
         let grad =
-            gtk4::cairo::LinearGradient::new(sq_x, sq_y, sq_x + virtual_size, sq_y + virtual_size);
+            gtk4::cairo::LinearGradient::new(grad_start_x, sq_y, grad_end_x, sq_y + virtual_size);
         grad.add_color_stop_rgba(
             0.0,
             f64::from(badge_top.r) / 255.0,
@@ -202,7 +207,7 @@ pub(super) fn build_fallback_bleed_header_icon(
         let _ = cr.fill_preserve();
 
         let sheen = gtk4::cairo::LinearGradient::new(
-            sq_x,
+            grad_start_x,
             sq_y,
             sq_x + virtual_size * 0.5,
             sq_y + virtual_size * 0.5,
@@ -236,6 +241,15 @@ pub(super) fn build_fallback_bleed_header_icon(
     let glyph = icon_image(fallback_header_icon(kind), glyph_px);
     glyph.set_halign(gtk4::Align::Center);
     glyph.set_valign(gtk4::Align::Center);
+    // Match macOS/Windows optical centering inside the uncropped virtual square:
+    // `(slot_w + delta) / 2 == (virtual_size - glyph_trailing_padding) / 2` in both LTR and RTL.
+    let optical_start_margin =
+        (metrics.virtual_size - f64::from(slot_w) - metrics.glyph_trailing_padding).round() as i32;
+    if optical_start_margin >= 0 {
+        glyph.set_margin_start(optical_start_margin);
+    } else {
+        glyph.set_margin_end(-optical_start_margin);
+    }
     glyph.set_can_target(false);
     apply_inline_css(
         &glyph,
@@ -269,6 +283,7 @@ pub(super) fn build_card_header(ctx: &CardRenderContext<'_>) -> CardHeaderParts 
     );
     left_col.set_hexpand(true);
     left_col.set_valign(gtk4::Align::Center);
+    left_col.set_margin_start(16);
 
     let display_title = card
         .title
@@ -424,9 +439,9 @@ pub(super) fn build_card_header(ctx: &CardRenderContext<'_>) -> CardHeaderParts 
 
     header.append(&left_col);
 
-    // Right slot: cropped source app icon flush to top-right (`SideAppSourceIcon`), else the
-    // floating app-style solid squircle badge matching macOS and Windows. Wrapped in a stable slot
-    // so late-arriving icons can swap in-place without rebuilding the card.
+    // Right slot: cropped source app icon flush to the trailing edge (`SideAppSourceIcon`), else
+    // the full-height bleed-cropped fallback squircle icon matching macOS and Windows. Wrapped in
+    // a stable slot so late-arriving icons can swap in-place without rebuilding the card.
     let right_slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     right_slot.set_vexpand(true);
     right_slot.set_valign(gtk4::Align::Fill);
