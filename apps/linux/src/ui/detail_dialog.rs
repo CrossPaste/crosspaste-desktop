@@ -15,7 +15,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crosspaste_ui_core::{
-    DETAIL_TEXT_PREVIEW_MAX_CHARS, PasteDetailViewModel, PasteKind, PasteTagViewModel,
+    DETAIL_FALLBACK_BADGE_CORNER_RADIUS, DETAIL_FALLBACK_BADGE_GLYPH_SIZE,
+    DETAIL_FALLBACK_BADGE_SIZE, DETAIL_TEXT_PREVIEW_MAX_CHARS, FALLBACK_HEADER_BADGE_BORDER_WIDTH,
+    FallbackCardHeaderBadgeMetrics, PasteDetailViewModel, PasteKind, PasteTagViewModel,
     ThemePalette, sanitize_bounded_display_text_cow,
 };
 use gtk4::gdk;
@@ -34,7 +36,7 @@ use crate::ui::media_cache::{
 };
 use crate::ui::search::paste_card::{
     MAX_GTK_DETAIL_URL_LABEL_CHARS, MAX_GTK_LABEL_DISPLAY_CHARS, build_checkerboard_canvas,
-    sanitize_bounded_gtk_label, sanitize_for_gtk_label,
+    build_fallback_type_badge, sanitize_bounded_gtk_label, sanitize_for_gtk_label,
 };
 
 const DETAIL_WINDOW_WIDTH: i32 = 600;
@@ -109,32 +111,50 @@ pub fn open_paste_detail_dialog(
     root.set_hexpand(true);
     root.set_vexpand(true);
 
-    // 1. Colored Header
-    let default_bg = ArgbColor::from_u32(input.palette.header_background_for_kind(detail.kind));
-    let header_bg = input
+    // 1. Colored Header (extracted source color when present, else Quiet Tinted Surface fallback)
+    let source_bg = input
         .cached_source_icon
-        .and_then(|icon| icon.dominant_color)
-        .unwrap_or(default_bg);
-    let header_fg = header_bg.best_text_color();
+        .and_then(|icon| icon.dominant_color);
+    let fallback_style = input.palette.fallback_card_header_for_kind(detail.kind);
+    let detail_icon_size = DETAIL_FALLBACK_BADGE_SIZE.round() as i32;
 
     let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
     header.add_css_class("cp-detail-header");
     header.set_valign(gtk4::Align::Start);
-    apply_inline_css(
-        &header,
-        &format!(
-            "box.cp-detail-header {{ background-color: {}; color: {}; }}",
-            header_bg.to_css_rgba(),
-            header_fg.to_css_rgba()
-        ),
-    );
+    if let Some(bg) = source_bg {
+        let header_fg = bg.best_text_color();
+        apply_inline_css(
+            &header,
+            &format!(
+                "box.cp-detail-header {{ background-image: none; background-color: {}; color: {}; box-shadow: none; }}",
+                bg.to_css_rgba(),
+                header_fg.to_css_rgba(),
+            ),
+        );
+    } else {
+        let bg_top = ArgbColor::from_u32(fallback_style.bg_top);
+        let bg_bottom = ArgbColor::from_u32(fallback_style.bg_bottom);
+        let title_fg = ArgbColor::from_u32(fallback_style.title_color);
+        let divider = ArgbColor::from_u32(fallback_style.divider_color);
+        apply_inline_css(
+            &header,
+            &format!(
+                "box.cp-detail-header {{ background-image: linear-gradient(to bottom, {}, {}); background-color: {}; color: {}; box-shadow: inset 0 -1px 0 0 {}; }}",
+                bg_top.to_css_rgba(),
+                bg_bottom.to_css_rgba(),
+                bg_bottom.to_css_rgba(),
+                title_fg.to_css_rgba(),
+                divider.to_css_rgba(),
+            ),
+        );
+    }
 
     if let Some(icon) = input.cached_source_icon
         && let Some(surface) = icon.surface.clone()
     {
         let area = gtk4::DrawingArea::new();
-        area.set_content_width(28);
-        area.set_content_height(28);
+        area.set_content_width(detail_icon_size);
+        area.set_content_height(detail_icon_size);
         area.set_valign(gtk4::Align::Center);
         let sw = icon.width.max(1) as f64;
         let sh = icon.height.max(1) as f64;
@@ -151,9 +171,19 @@ pub fn open_paste_detail_dialog(
         });
         header.append(&area);
     } else {
-        let icon_img = icon_image(kind_icon(detail.kind), 24);
-        icon_img.set_valign(gtk4::Align::Center);
-        header.append(&icon_img);
+        let badge = build_fallback_type_badge(
+            detail.kind,
+            input.palette.is_dark,
+            FallbackCardHeaderBadgeMetrics {
+                badge_size: DETAIL_FALLBACK_BADGE_SIZE,
+                corner_radius: DETAIL_FALLBACK_BADGE_CORNER_RADIUS,
+                glyph_size: DETAIL_FALLBACK_BADGE_GLYPH_SIZE,
+                trailing_padding: 0.0,
+                border_width: FALLBACK_HEADER_BADGE_BORDER_WIDTH,
+            },
+        );
+        badge.set_halign(gtk4::Align::Start);
+        header.append(&badge);
     }
 
     let header_text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
@@ -198,6 +228,15 @@ pub fn open_paste_detail_dialog(
         sub.add_css_class("cp-detail-subtitle");
         sub.set_xalign(0.0);
         sub.set_ellipsize(pango::EllipsizeMode::End);
+        if source_bg.is_none() {
+            apply_inline_css(
+                &sub,
+                &format!(
+                    "label.cp-detail-subtitle {{ color: {}; opacity: 1.0; }}",
+                    ArgbColor::from_u32(fallback_style.subtitle_color).to_css_rgba(),
+                ),
+            );
+        }
         header_text_col.append(&sub);
     }
     header.append(&header_text_col);
@@ -912,18 +951,5 @@ const fn kind_i18n_key(kind: PasteKind) -> &'static str {
         PasteKind::Url => "paste_type_url",
         PasteKind::Color => "paste_type_color",
         PasteKind::Unknown => "paste_type_text",
-    }
-}
-
-const fn kind_icon(kind: PasteKind) -> CrossPasteIcon {
-    match kind {
-        PasteKind::Text => CrossPasteIcon::Article,
-        PasteKind::Html => CrossPasteIcon::Code,
-        PasteKind::Rtf => CrossPasteIcon::Article,
-        PasteKind::Image => CrossPasteIcon::Image,
-        PasteKind::File => CrossPasteIcon::Folder,
-        PasteKind::Url => CrossPasteIcon::Link,
-        PasteKind::Color => CrossPasteIcon::Palette,
-        PasteKind::Unknown => CrossPasteIcon::Article,
     }
 }

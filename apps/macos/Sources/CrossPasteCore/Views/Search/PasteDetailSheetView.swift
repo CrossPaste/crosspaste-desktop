@@ -19,6 +19,7 @@ public struct PasteDetailSheetView: View {
     @Environment(\.crossPasteTheme) private var theme
     @Environment(\.displayScale) private var displayScale
     @State private var imageMetadata: ImageFileMetadata?
+    @State private var extractedHeaderArgb: Int32?
 
     @MainActor
     public init(
@@ -46,7 +47,6 @@ public struct PasteDetailSheetView: View {
     public var body: some View {
         VStack(spacing: 0) {
             header
-            Divider()
             contentBody
             if !tags.isEmpty {
                 Divider()
@@ -58,77 +58,144 @@ public struct PasteDetailSheetView: View {
         .frame(width: 520, height: 420)
         .background(.regularMaterial)
         .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
+        .task(id: detail.sourceIconPath) {
+            guard let iconPath = detail.sourceIconPath, !iconPath.isEmpty else {
+                extractedHeaderArgb = nil
+                return
+            }
+            if let cached = IconColorExtractor.shared.cachedColorArgb(forPath: iconPath) {
+                extractedHeaderArgb = cached
+                return
+            }
+            extractedHeaderArgb = nil
+            let expectedPath = iconPath
+            let tokenBox = DetailColorTokenBox()
+            let argb: Int32? = await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    let resumed = DetailContinuationGate()
+                    let token = IconColorExtractor.shared.extractColorArgb(forPath: expectedPath) { value in
+                        if resumed.tryResume() {
+                            continuation.resume(returning: value)
+                        }
+                    }
+                    tokenBox.set(token: token, onCancel: {
+                        if resumed.tryResume() {
+                            continuation.resume(returning: nil)
+                        }
+                    })
+                }
+            } onCancel: {
+                tokenBox.cancel()
+            }
+            if !Task.isCancelled, detail.sourceIconPath == expectedPath {
+                extractedHeaderArgb = argb
+            }
+        }
     }
 
     private var header: some View {
         let isDark = colorScheme == .dark
-        let bgArgb = SearchWindowMetrics.headerBackgroundArgb(for: detail.kind, isDark: isDark)
-        let fg = SearchWindowMetrics.bestTextColor(forBackgroundArgb: bgArgb)
+        let cachedArgb: Int32? = detail.sourceIconPath.flatMap {
+            IconColorExtractor.shared.cachedColorArgb(forPath: $0) ?? nil
+        }
+        let sourceBgArgb: Int32? = (detail.sourceIconPath?.isEmpty == false)
+            ? (cachedArgb ?? extractedHeaderArgb)
+            : nil
+        let fallbackStyle = SearchWindowMetrics.fallbackCardHeaderStyle(for: detail.kind, isDark: isDark)
 
-        return HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(DisplayTextBounds.boundedLabel(detail.title ?? localeStore.pasteKindTitle(for: detail.kind)))
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(fg)
-                    .lineLimit(1)
+        let titleColor: Color
+        let subtitleColor: Color
+        if let sourceBgArgb {
+            let fg = SearchWindowMetrics.bestTextColor(forBackgroundArgb: sourceBgArgb)
+            titleColor = fg
+            subtitleColor = fg.opacity(0.85)
+        } else {
+            titleColor = Color(argb: fallbackStyle.titleColor)
+            subtitleColor = Color(argb: fallbackStyle.subtitleColor)
+        }
 
-                HStack(spacing: 8) {
-                    if !relativeTime.isEmpty {
-                        Text(relativeTime)
-                    }
-                    if let source = detail.sourceApp, !source.isEmpty {
-                        Text("· \(source)")
-                    }
-                    let resolvedWidth = imageMetadata?.pixelWidth ?? detail.imageWidth.map { Int($0) }
-                    let resolvedHeight = imageMetadata?.pixelHeight ?? detail.imageHeight.map { Int($0) }
-                    if let width = resolvedWidth, let height = resolvedHeight, width > 0, height > 0 {
-                        Text("· \(width) × \(height)")
-                    }
-                    let effectiveBytes: Int64 = {
-                        if let fileBytes = imageMetadata?.fileSizeBytes, fileBytes > 0 {
-                            return fileBytes
+        let fallbackBadge = FallbackTypeBadgeView(
+            kind: detail.kind,
+            isDark: isDark,
+            badgeSize: SearchWindowMetrics.detailFallbackBadgeSize,
+            cornerRadius: SearchWindowMetrics.detailFallbackBadgeCornerRadius,
+            glyphSize: SearchWindowMetrics.detailFallbackBadgeGlyphSize
+        )
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(DisplayTextBounds.boundedLabel(detail.title ?? localeStore.pasteKindTitle(for: detail.kind)))
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(titleColor)
+                        .lineLimit(1)
+
+                    HStack(spacing: 8) {
+                        if !relativeTime.isEmpty {
+                            Text(relativeTime)
                         }
-                        return detail.sizeBytes
-                    }()
-                    let sizeText = ColorFormatting.formatByteCount(effectiveBytes)
-                    if !sizeText.isEmpty {
-                        Text("· \(sizeText)")
+                        if let source = detail.sourceApp, !source.isEmpty {
+                            Text("· \(source)")
+                        }
+                        let resolvedWidth = imageMetadata?.pixelWidth ?? detail.imageWidth.map { Int($0) }
+                        let resolvedHeight = imageMetadata?.pixelHeight ?? detail.imageHeight.map { Int($0) }
+                        if let width = resolvedWidth, let height = resolvedHeight, width > 0, height > 0 {
+                            Text("· \(width) × \(height)")
+                        }
+                        let effectiveBytes: Int64 = {
+                            if let fileBytes = imageMetadata?.fileSizeBytes, fileBytes > 0 {
+                                return fileBytes
+                            }
+                            return detail.sizeBytes
+                        }()
+                        let sizeText = ColorFormatting.formatByteCount(effectiveBytes)
+                        if !sizeText.isEmpty {
+                            Text("· \(sizeText)")
+                        }
                     }
+                    .font(.system(size: 11))
+                    .foregroundStyle(subtitleColor)
+                    .lineLimit(1)
                 }
-                .font(.system(size: 11))
-                .foregroundStyle(fg.opacity(0.85))
-                .lineLimit(1)
+
+                Spacer(minLength: 0)
+
+                if let iconPath = detail.sourceIconPath, !iconPath.isEmpty {
+                    let sizePx = max(Int((SearchWindowMetrics.detailFallbackBadgeSize * displayScale).rounded()), 1)
+                    AsyncCachedImage(
+                        path: iconPath,
+                        maxPixelSize: SourceIconCropper.trimRequestSize(sizePx: sizePx),
+                        transform: .alphaTrim,
+                        placeholder: { fallbackBadge },
+                        failure: { fallbackBadge }
+                    )
+                    .frame(width: SearchWindowMetrics.detailFallbackBadgeSize, height: SearchWindowMetrics.detailFallbackBadgeSize)
+                } else {
+                    fallbackBadge
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background {
+                if let sourceBgArgb {
+                    ColorFormatting.swiftUIColor(fromArgb: sourceBgArgb)
+                } else {
+                    LinearGradient(
+                        colors: [Color(argb: fallbackStyle.bgTop), Color(argb: fallbackStyle.bgBottom)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
             }
 
-            Spacer(minLength: 0)
-
-            if let iconPath = detail.sourceIconPath {
-                let sizePx = max(Int((28 * displayScale).rounded()), 1)
-                AsyncCachedImage(
-                    path: iconPath,
-                    maxPixelSize: SourceIconCropper.trimRequestSize(sizePx: sizePx),
-                    transform: .alphaTrim,
-                    placeholder: {
-                        Image(systemName: SearchWindowMetrics.symbolName(for: detail.kind))
-                            .font(.system(size: 18))
-                            .foregroundStyle(fg)
-                    },
-                    failure: {
-                        Image(systemName: SearchWindowMetrics.symbolName(for: detail.kind))
-                            .font(.system(size: 18))
-                            .foregroundStyle(fg)
-                    }
-                )
-                .frame(width: 28, height: 28)
+            if sourceBgArgb == nil {
+                Rectangle()
+                    .fill(Color(argb: fallbackStyle.dividerColor))
+                    .frame(height: SearchWindowMetrics.fallbackHeaderDividerHeight)
             } else {
-                Image(systemName: SearchWindowMetrics.symbolName(for: detail.kind))
-                    .font(.system(size: 18))
-                    .foregroundStyle(fg)
+                Divider()
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(ColorFormatting.swiftUIColor(fromArgb: bgArgb))
     }
 
     @ViewBuilder
@@ -344,5 +411,50 @@ public struct PasteDetailSheetView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
+    }
+}
+
+private final class DetailContinuationGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resumed = false
+
+    func tryResume() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if resumed { return false }
+        resumed = true
+        return true
+    }
+}
+
+private final class DetailColorTokenBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var token: ImageLoadToken?
+    private var onCancelAction: (() -> Void)?
+
+    func set(token: ImageLoadToken?, onCancel: @escaping () -> Void) {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            token?.cancel()
+            onCancel()
+            return
+        }
+        self.token = token
+        self.onCancelAction = onCancel
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let tok = token
+        let action = onCancelAction
+        token = nil
+        onCancelAction = nil
+        lock.unlock()
+        tok?.cancel()
+        action?()
     }
 }

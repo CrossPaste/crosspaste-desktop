@@ -98,6 +98,32 @@ pub const SEARCH_WINDOW_DEFAULT_SIDE_ICON_HORIZONTAL_PADDING: f64 = 8.0;
 pub const SEARCH_WINDOW_DEFAULT_SIDE_ICON_SIZE: f64 = 48.0;
 /// Maximum fraction of `card_size` a top-right source icon may occupy.
 pub const SEARCH_WINDOW_MAX_SIDE_ICON_WIDTH_RATIO: f64 = 0.45;
+/// Ratio of floating fallback type badge size to card header height (`36 / 60 = 0.60`).
+pub const FALLBACK_HEADER_BADGE_HEIGHT_RATIO: f64 = 0.60;
+/// Minimum floating fallback badge size (`26 dp` at `40.5 dp` compact header).
+pub const FALLBACK_HEADER_BADGE_MIN_SIZE: f64 = 26.0;
+/// Maximum floating fallback badge size (`46 dp` at `81 dp` max header).
+pub const FALLBACK_HEADER_BADGE_MAX_SIZE: f64 = 46.0;
+/// Squircle corner radius ratio relative to `badge_size` (`10 / 36 ≈ 0.27`).
+pub const FALLBACK_HEADER_BADGE_CORNER_RADIUS_RATIO: f64 = 0.27;
+/// Optical Material Symbols glyph size ratio inside the badge (`22 / 36 ≈ 0.61`).
+pub const FALLBACK_HEADER_BADGE_GLYPH_RATIO: f64 = 0.61;
+/// Trailing margin ratio relative to header height (`12 / 60 = 0.20`).
+pub const FALLBACK_HEADER_TRAILING_PADDING_RATIO: f64 = 0.20;
+/// Minimum trailing margin for the floating fallback badge (`8 dp`).
+pub const FALLBACK_HEADER_TRAILING_PADDING_MIN: f64 = 8.0;
+/// Maximum trailing margin for the floating fallback badge (`14 dp`).
+pub const FALLBACK_HEADER_TRAILING_PADDING_MAX: f64 = 14.0;
+/// Subtle inner highlight border width for the floating squircle badge (`0.75 dp`).
+pub const FALLBACK_HEADER_BADGE_BORDER_WIDTH: f64 = 0.75;
+/// Bottom hairline divider thickness separating a quiet tinted fallback header from card body (`0.5 dp`).
+pub const FALLBACK_HEADER_DIVIDER_HEIGHT: f64 = 0.5;
+/// Subtitle opacity over recognized app-sourced colored headers to preserve visual hierarchy.
+pub const SOURCE_HEADER_SUBTITLE_ALPHA: f64 = 0.78;
+/// Detail dialog fallback squircle badge metrics (`32×32`, radius `9`, glyph `19`).
+pub const DETAIL_FALLBACK_BADGE_SIZE: f64 = 32.0;
+pub const DETAIL_FALLBACK_BADGE_CORNER_RADIUS: f64 = 9.0;
+pub const DETAIL_FALLBACK_BADGE_GLYPH_SIZE: f64 = 19.0;
 /// Unified pill height for tag chips and the trailing `+` button (`xxLarge = 32 dp`).
 pub const TAG_CHIP_HEIGHT: f64 = 32.0;
 /// Minimum width for the pill-shaped `+` add-tag button (`44 dp`).
@@ -179,6 +205,48 @@ pub fn compute_search_window_metrics(search_window_height: f64) -> SearchWindowL
         card_time_font_size,
         card_title_spacing,
         card_title_editor_height,
+    }
+}
+
+/// Proportional layout metrics for the floating squircle type badge rendered in the top-right of
+/// clipboard cards when no source app icon is available.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FallbackCardHeaderBadgeMetrics {
+    pub badge_size: f64,
+    pub corner_radius: f64,
+    pub glyph_size: f64,
+    pub trailing_padding: f64,
+    pub border_width: f64,
+}
+
+/// Computes proportional squircle badge dimensions for `card_title_height` (`40.5..=81 dp`),
+/// guaranteeing balanced top/bottom/trailing breathing room across compact, default, and tall heights.
+pub fn compute_fallback_header_badge_metrics(
+    card_title_height: f64,
+) -> FallbackCardHeaderBadgeMetrics {
+    let safe_h = if card_title_height.is_finite() && card_title_height > 0.0 {
+        card_title_height
+    } else {
+        SEARCH_WINDOW_DEFAULT_CARD_TITLE_HEIGHT
+    };
+    let badge_size = (safe_h * FALLBACK_HEADER_BADGE_HEIGHT_RATIO).round().clamp(
+        FALLBACK_HEADER_BADGE_MIN_SIZE,
+        FALLBACK_HEADER_BADGE_MAX_SIZE,
+    );
+    let corner_radius = (badge_size * FALLBACK_HEADER_BADGE_CORNER_RADIUS_RATIO).round();
+    let glyph_size = (badge_size * FALLBACK_HEADER_BADGE_GLYPH_RATIO).round();
+    let trailing_padding = (safe_h * FALLBACK_HEADER_TRAILING_PADDING_RATIO)
+        .round()
+        .clamp(
+            FALLBACK_HEADER_TRAILING_PADDING_MIN,
+            FALLBACK_HEADER_TRAILING_PADDING_MAX,
+        );
+    FallbackCardHeaderBadgeMetrics {
+        badge_size,
+        corner_radius,
+        glyph_size,
+        trailing_padding,
+        border_width: FALLBACK_HEADER_BADGE_BORDER_WIDTH,
     }
 }
 
@@ -1473,5 +1541,33 @@ mod tests {
         assert_eq!(theme_mode_slider_index(ThemeMode::System), 1);
         assert_eq!(theme_mode_slider_index(ThemeMode::Dark), 2);
         assert!((theme_mode_slider_thumb_offset_x(ThemeMode::Dark) - 92.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fallback_header_badge_metrics_scale_and_clamp_across_window_heights() {
+        let default = compute_fallback_header_badge_metrics(60.0);
+        assert_eq!(default.badge_size, 36.0);
+        assert_eq!(default.corner_radius, 10.0);
+        assert_eq!(default.glyph_size, 22.0);
+        assert_eq!(default.trailing_padding, 12.0);
+        assert_eq!(default.border_width, FALLBACK_HEADER_BADGE_BORDER_WIDTH);
+
+        let compact_h = compute_search_window_metrics(250.0).card_title_height;
+        let compact = compute_fallback_header_badge_metrics(compact_h);
+        assert_eq!(compact.badge_size, 26.0);
+        assert_eq!(compact.corner_radius, 7.0);
+        assert_eq!(compact.glyph_size, 16.0);
+        assert_eq!(compact.trailing_padding, 8.0);
+        assert!(compact.badge_size < compact_h - 10.0);
+
+        let tall_h = compute_search_window_metrics(420.0).card_title_height;
+        let tall = compute_fallback_header_badge_metrics(tall_h);
+        assert_eq!(tall.badge_size, 46.0);
+        assert_eq!(tall.corner_radius, 12.0);
+        assert_eq!(tall.glyph_size, 28.0);
+        assert_eq!(tall.trailing_padding, 14.0);
+
+        assert_eq!(compute_fallback_header_badge_metrics(f64::NAN), default);
+        assert_eq!(compute_fallback_header_badge_metrics(0.0), default);
     }
 }

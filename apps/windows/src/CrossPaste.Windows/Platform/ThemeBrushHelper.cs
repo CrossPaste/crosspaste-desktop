@@ -1,7 +1,10 @@
 using CrossPaste.Core;
 using CrossPaste.FFI;
 using CrossPaste.Windows.Icons;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Windows.Foundation;
 using Windows.UI;
 
 namespace CrossPaste.Windows;
@@ -68,6 +71,66 @@ internal static class ThemeBrushHelper
         return BrushFromArgb(packed);
     }
 
+    public static LinearGradientBrush VerticalGradientBrush(uint topArgb, uint bottomArgb)
+    {
+        var brush = new LinearGradientBrush
+        {
+            StartPoint = new Point(0.5, 0.0),
+            EndPoint = new Point(0.5, 1.0),
+        };
+        brush.GradientStops.Add(new GradientStop { Color = ColorFromArgb(topArgb), Offset = 0.0 });
+        brush.GradientStops.Add(new GradientStop { Color = ColorFromArgb(bottomArgb), Offset = 1.0 });
+        return brush;
+    }
+
+    public static LinearGradientBrush DiagonalGradientBrush(uint topLeadingArgb, uint bottomTrailingArgb)
+    {
+        var brush = new LinearGradientBrush
+        {
+            StartPoint = new Point(0.0, 0.0),
+            EndPoint = new Point(1.0, 1.0),
+        };
+        brush.GradientStops.Add(new GradientStop { Color = ColorFromArgb(topLeadingArgb), Offset = 0.0 });
+        brush.GradientStops.Add(new GradientStop { Color = ColorFromArgb(bottomTrailingArgb), Offset = 1.0 });
+        return brush;
+    }
+
+    /// <summary>
+    /// Builds the floating app-style solid squircle type badge rendered in fallback card and
+    /// detail dialog headers when no source app icon is available.
+    /// </summary>
+    public static Border BuildFallbackTypeBadge(
+        PasteKind kind,
+        bool isDark,
+        double badgeSize,
+        double cornerRadius,
+        double glyphSize,
+        double borderWidth = 0.75,
+        double trailingMargin = 0.0)
+    {
+        var style = ThemePaletteHelper.FallbackCardHeaderStyle(kind, isDark);
+        return new Border
+        {
+            Width = badgeSize,
+            Height = badgeSize,
+            CornerRadius = new CornerRadius(cornerRadius),
+            Background = DiagonalGradientBrush(style.BadgeBgTop, style.BadgeBgBottom),
+            BorderBrush = BrushFromArgb(style.BadgeBorder),
+            BorderThickness = new Thickness(borderWidth),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, trailingMargin, 0),
+            Child = new CrossPasteIconView
+            {
+                Icon = FallbackHeaderIconForKind(kind),
+                IconSize = glyphSize,
+                Foreground = BrushFromArgb(style.BadgeIconColor),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        };
+    }
+
     public static FontFamily ResolveFontFamily(string? fontUri)
     {
         var family = FontUriHelper.FamilyNameFromUri(fontUri);
@@ -114,6 +177,16 @@ internal static class ThemeBrushHelper
         PasteKind.Html => CrossPasteIcon.Code,
         PasteKind.Rtf => CrossPasteIcon.Article,
         _ => CrossPasteIcon.Title,
+    };
+
+    /// <summary>
+    /// Icon rendered inside fallback card and detail header squircle badges, giving
+    /// <see cref="PasteKind.Unknown"/> its own clipboard glyph distinct from <see cref="PasteKind.Text"/>.
+    /// </summary>
+    public static CrossPasteIcon FallbackHeaderIconForKind(PasteKind kind) => kind switch
+    {
+        PasteKind.Unknown => CrossPasteIcon.ContentPaste,
+        _ => IconForKind(kind),
     };
 
     /// <summary>

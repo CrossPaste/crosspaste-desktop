@@ -54,8 +54,90 @@ public static class ThemePaletteHelper
         PasteKind.Rtf => palette.PasteTypeSideBar.Rtf,
         PasteKind.Text => palette.PasteTypeSideBar.Text,
         PasteKind.Url => palette.PasteTypeSideBar.Url,
-        _ => palette.IsDark ? 0xFF26_2E3Bu : 0xFFE2_E8F0u,
+        _ => palette.IsDark ? 0xFF20_252Fu : 0xFFEB_EEF3u,
     };
+
+    /// <summary>
+    /// Resolves the fallback card/detail header visual style (Quiet Tinted Surface + floating
+    /// app-style solid squircle badge) from <c>crosspaste-ui-core::theme</c>, with a managed
+    /// fallback for offline unit tests running without <c>crosspaste_ffi.dll</c>.
+    /// </summary>
+    public static FallbackCardHeaderStyle FallbackCardHeaderStyle(PasteKind kind, bool isDark)
+    {
+        try
+        {
+            return CrosspasteFfiMethods.FallbackCardHeaderStyle(kind, isDark);
+        }
+        catch (Exception ex) when (
+            ex is DllNotFoundException
+            || (ex is TypeInitializationException tie
+                && tie.InnerException is DllNotFoundException or EntryPointNotFoundException))
+        {
+            return CreateFallbackCardHeaderStyle(kind, isDark);
+        }
+    }
+
+    public static FallbackCardHeaderStyle CreateFallbackCardHeaderStyle(PasteKind kind, bool isDark)
+    {
+        var (badgeTop, badgeBottom) = kind switch
+        {
+            PasteKind.Text => (0xFF4B_8DF8u, 0xFF25_63EBu),
+            PasteKind.Image => (0xFFF2_5779u, 0xFFD4_2A54u),
+            PasteKind.File => (0xFF6E_72F5u, 0xFF4C_44DEu),
+            PasteKind.Url => (0xFF16_A378u, 0xFF05_855Cu),
+            PasteKind.Color => (0xFFB0_58F5u, 0xFF8E_2EE3u),
+            PasteKind.Html => (0xFFE8_721Eu, 0xFFCA_4E0Eu),
+            PasteKind.Rtf => (0xFF11_9DB5u, 0xFF06_7F9Bu),
+            _ => (0xFF76_859Bu, 0xFF52_6075u),
+        };
+
+        if (!isDark)
+        {
+            var (bgTop, bgBottom, divider) = kind switch
+            {
+                PasteKind.Text => (0xFFF1_F6FFu, 0xFFE8_F0FEu, 0xFFD8_E6FCu),
+                PasteKind.Image => (0xFFFF_F2F5u, 0xFFFD_E9EEu, 0xFFF7_D5DEu),
+                PasteKind.File => (0xFFF2_F3FFu, 0xFFE9_EBFEu, 0xFFDA_DDFBu),
+                PasteKind.Url => (0xFFED_FAF5u, 0xFFE3_F6EEu, 0xFFCC_EDE0u),
+                PasteKind.Color => (0xFFF7_F1FFu, 0xFFF1_E7FEu, 0xFFE5_D4FBu),
+                PasteKind.Html => (0xFFFF_F5ECu, 0xFFFD_EDE0u, 0xFFF7_DEC6u),
+                PasteKind.Rtf => (0xFFED_F9FCu, 0xFFE3_F4F8u, 0xFFCA_EAF1u),
+                _ => (0xFFF3_F5F8u, 0xFFEB_EEF3u, 0xFFDD_E2EAu),
+            };
+            return new FallbackCardHeaderStyle(
+                BgTop: bgTop,
+                BgBottom: bgBottom,
+                TitleColor: 0xFF14_1922u,
+                SubtitleColor: 0xFF5E_697Bu,
+                DividerColor: divider,
+                BadgeBgTop: badgeTop,
+                BadgeBgBottom: badgeBottom,
+                BadgeBorder: 0x29FF_FFFFu,
+                BadgeIconColor: 0xFFFF_FFFFu);
+        }
+
+        var (darkTop, darkBottom, darkDivider) = kind switch
+        {
+            PasteKind.Text => (0xFF20_2D42u, 0xFF1A_2537u, 0xFF2D_405Eu),
+            PasteKind.Image => (0xFF37_212Bu, 0xFF2E_1B23u, 0xFF4F_2F3Du),
+            PasteKind.File => (0xFF26_2845u, 0xFF1F_213Au, 0xFF37_3A63u),
+            PasteKind.Url => (0xFF19_332Du, 0xFF14_2A25u, 0xFF24_4A41u),
+            PasteKind.Color => (0xFF31_2240u, 0xFF28_1C35u, 0xFF47_315Cu),
+            PasteKind.Html => (0xFF39_271Cu, 0xFF30_2017u, 0xFF52_3828u),
+            PasteKind.Rtf => (0xFF19_313Bu, 0xFF14_2831u, 0xFF24_4654u),
+            _ => (0xFF27_2D38u, 0xFF20_252Fu, 0xFF38_404Fu),
+        };
+        return new FallbackCardHeaderStyle(
+            BgTop: darkTop,
+            BgBottom: darkBottom,
+            TitleColor: 0xFFF4_F7FBu,
+            SubtitleColor: 0xFF9A_A7BAu,
+            DividerColor: darkDivider,
+            BadgeBgTop: badgeTop,
+            BadgeBgBottom: badgeBottom,
+            BadgeBorder: 0x30FF_FFFFu,
+            BadgeIconColor: 0xFFFF_FFFFu);
+    }
 
     public static IconColorPair DefaultTypeIconColors(ThemePalette palette, PasteKind kind) => kind switch
     {
@@ -137,11 +219,11 @@ public static class ThemePaletteHelper
 
         var sideBar = isDark
             ? new PasteTypeColorSet(
-                Color: 0xFF42_144Au, File: 0xFF1F_2252u, Html: 0xFF47_240Eu,
-                Image: 0xFF45_1724u, Rtf: 0xFF10_3A4Au, Text: 0xFF17_2B4Du, Url: 0xFF10_3626u)
+                Color: 0xFF28_1C35u, File: 0xFF1F_213Au, Html: 0xFF30_2017u,
+                Image: 0xFF2E_1B23u, Rtf: 0xFF14_2831u, Text: 0xFF1A_2537u, Url: 0xFF14_2A25u)
             : new PasteTypeColorSet(
-                Color: 0xFFF5_D0FEu, File: 0xFFC7_D2FEu, Html: 0xFFFE_D7AAu,
-                Image: 0xFFFE_CDD3u, Rtf: 0xFFB4_EEFAu, Text: 0xFFC7_DFFEu, Url: 0xFFB6_F0D2u);
+                Color: 0xFFF1_E7FEu, File: 0xFFE9_EBFEu, Html: 0xFFFD_EDE0u,
+                Image: 0xFFFD_E9EEu, Rtf: 0xFFE3_F4F8u, Text: 0xFFE8_F0FEu, Url: 0xFFE3_F6EEu);
 
         var sideIcon = new PasteTypeColorSet(
             Color: 0xFFA2_1CAFu, File: 0xFF43_38CAu, Html: 0xFFC2_410Cu,

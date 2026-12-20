@@ -1,5 +1,6 @@
 use crosspaste_ui_core as ui;
 
+use crate::history::PasteKind;
 use crate::settings::ThemeMode;
 
 // MARK: - Unified CrossPaste Theme Palette
@@ -305,9 +306,43 @@ pub fn theme_palette(is_dark: bool) -> ThemePalette {
     ui::theme_palette(is_dark).into()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FallbackCardHeaderStyle {
+    pub bg_top: u32,
+    pub bg_bottom: u32,
+    pub title_color: u32,
+    pub subtitle_color: u32,
+    pub divider_color: u32,
+    pub badge_bg_top: u32,
+    pub badge_bg_bottom: u32,
+    pub badge_border: u32,
+    pub badge_icon_color: u32,
+}
+
+impl From<ui::FallbackCardHeaderStyle> for FallbackCardHeaderStyle {
+    fn from(s: ui::FallbackCardHeaderStyle) -> Self {
+        Self {
+            bg_top: s.bg_top,
+            bg_bottom: s.bg_bottom,
+            title_color: s.title_color,
+            subtitle_color: s.subtitle_color,
+            divider_color: s.divider_color,
+            badge_bg_top: s.badge_bg_top,
+            badge_bg_bottom: s.badge_bg_bottom,
+            badge_border: s.badge_border,
+            badge_icon_color: s.badge_icon_color,
+        }
+    }
+}
+
 #[uniffi::export]
 pub fn resolve_theme_palette(theme_mode: ThemeMode, is_system_dark: bool) -> ThemePalette {
     ui::resolve_theme_palette(theme_mode.into(), is_system_dark).into()
+}
+
+#[uniffi::export]
+pub fn fallback_card_header_style(kind: PasteKind, is_dark: bool) -> FallbackCardHeaderStyle {
+    ui::fallback_card_header_style(kind.into(), is_dark).into()
 }
 
 // MARK: - Color Formatting, Accessibility, Icon Extraction & Source Icon Cropping

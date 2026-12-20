@@ -486,8 +486,100 @@ impl PasteTypeIconColorSet {
     }
 }
 
+/// Visual token set for clipboard card and detail headers when no recognized source app icon
+/// is available (Quiet Tinted Surface + floating app-style solid squircle badge).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FallbackCardHeaderStyle {
+    pub bg_top: ArgbColor,
+    pub bg_bottom: ArgbColor,
+    pub title_color: ArgbColor,
+    pub subtitle_color: ArgbColor,
+    pub divider_color: ArgbColor,
+    pub badge_bg_top: ArgbColor,
+    pub badge_bg_bottom: ArgbColor,
+    pub badge_border: ArgbColor,
+    pub badge_icon_color: ArgbColor,
+}
+
+impl FallbackCardHeaderStyle {
+    pub const LIGHT_TITLE_COLOR: ArgbColor = 0xFF14_1922;
+    pub const LIGHT_SUBTITLE_COLOR: ArgbColor = 0xFF5E_697B;
+    pub const DARK_TITLE_COLOR: ArgbColor = 0xFFF4_F7FB;
+    pub const DARK_SUBTITLE_COLOR: ArgbColor = 0xFF9A_A7BA;
+    pub const LIGHT_BADGE_BORDER: ArgbColor = 0x29FF_FFFF;
+    pub const DARK_BADGE_BORDER: ArgbColor = 0x30FF_FFFF;
+    pub const BADGE_ICON_COLOR: ArgbColor = 0xFFFF_FFFF;
+
+    /// Resolves the fallback card/detail header visual tokens for `kind` in light or dark mode.
+    pub fn for_kind(kind: PasteKind, is_dark: bool) -> Self {
+        // App-style solid squircle gradient (WCAG 1.4.11 non-text contrast >= 3.0:1 against white glyph).
+        let (badge_bg_top, badge_bg_bottom) = match kind {
+            PasteKind::Text => (0xFF4B_8DF8, 0xFF25_63EB),
+            PasteKind::Image => (0xFFF2_5779, 0xFFD4_2A54),
+            PasteKind::File => (0xFF6E_72F5, 0xFF4C_44DE),
+            PasteKind::Url => (0xFF16_A378, 0xFF05_855C),
+            PasteKind::Color => (0xFFB0_58F5, 0xFF8E_2EE3),
+            PasteKind::Html => (0xFFE8_721E, 0xFFCA_4E0E),
+            PasteKind::Rtf => (0xFF11_9DB5, 0xFF06_7F9B),
+            PasteKind::Unknown => (0xFF76_859B, 0xFF52_6075),
+        };
+
+        if !is_dark {
+            let (bg_top, bg_bottom, divider_color) = match kind {
+                PasteKind::Text => (0xFFF1_F6FF, 0xFFE8_F0FE, 0xFFD8_E6FC),
+                PasteKind::Image => (0xFFFF_F2F5, 0xFFFD_E9EE, 0xFFF7_D5DE),
+                PasteKind::File => (0xFFF2_F3FF, 0xFFE9_EBFE, 0xFFDA_DDFB),
+                PasteKind::Url => (0xFFED_FAF5, 0xFFE3_F6EE, 0xFFCC_EDE0),
+                PasteKind::Color => (0xFFF7_F1FF, 0xFFF1_E7FE, 0xFFE5_D4FB),
+                PasteKind::Html => (0xFFFF_F5EC, 0xFFFD_EDE0, 0xFFF7_DEC6),
+                PasteKind::Rtf => (0xFFED_F9FC, 0xFFE3_F4F8, 0xFFCA_EAF1),
+                PasteKind::Unknown => (0xFFF3_F5F8, 0xFFEB_EEF3, 0xFFDD_E2EA),
+            };
+            Self {
+                bg_top,
+                bg_bottom,
+                title_color: Self::LIGHT_TITLE_COLOR,
+                subtitle_color: Self::LIGHT_SUBTITLE_COLOR,
+                divider_color,
+                badge_bg_top,
+                badge_bg_bottom,
+                badge_border: Self::LIGHT_BADGE_BORDER,
+                badge_icon_color: Self::BADGE_ICON_COLOR,
+            }
+        } else {
+            let (bg_top, bg_bottom, divider_color) = match kind {
+                PasteKind::Text => (0xFF20_2D42, 0xFF1A_2537, 0xFF2D_405E),
+                PasteKind::Image => (0xFF37_212B, 0xFF2E_1B23, 0xFF4F_2F3D),
+                PasteKind::File => (0xFF26_2845, 0xFF1F_213A, 0xFF37_3A63),
+                PasteKind::Url => (0xFF19_332D, 0xFF14_2A25, 0xFF24_4A41),
+                PasteKind::Color => (0xFF31_2240, 0xFF28_1C35, 0xFF47_315C),
+                PasteKind::Html => (0xFF39_271C, 0xFF30_2017, 0xFF52_3828),
+                PasteKind::Rtf => (0xFF19_313B, 0xFF14_2831, 0xFF24_4654),
+                PasteKind::Unknown => (0xFF27_2D38, 0xFF20_252F, 0xFF38_404F),
+            };
+            Self {
+                bg_top,
+                bg_bottom,
+                title_color: Self::DARK_TITLE_COLOR,
+                subtitle_color: Self::DARK_SUBTITLE_COLOR,
+                divider_color,
+                badge_bg_top,
+                badge_bg_bottom,
+                badge_border: Self::DARK_BADGE_BORDER,
+                badge_icon_color: Self::BADGE_ICON_COLOR,
+            }
+        }
+    }
+}
+
+/// Resolves the fallback card/detail header visual style for `kind` in light or dark mode.
+#[inline]
+pub fn fallback_card_header_style(kind: PasteKind, is_dark: bool) -> FallbackCardHeaderStyle {
+    FallbackCardHeaderStyle::for_kind(kind, is_dark)
+}
+
 /// Per-`PasteKind` single-color palette for card headers (`LIGHT_SIDE_BAR` / `DARK_SIDE_BAR`)
-/// and accent tint (`SIDE_ICON`), hue-aligned with [`PasteTypeIconColorSet`].
+/// and accent tint (`SIDE_ICON`), aligned with [`FallbackCardHeaderStyle`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PasteTypeColorSet {
     pub color: ArgbColor,
@@ -501,23 +593,23 @@ pub struct PasteTypeColorSet {
 
 impl PasteTypeColorSet {
     pub const LIGHT_SIDE_BAR: Self = Self {
-        color: 0xFFF5_D0FE,
-        file: 0xFFC7_D2FE,
-        html: 0xFFFE_D7AA,
-        image: 0xFFFE_CDD3,
-        rtf: 0xFFB4_EEFA,
-        text: 0xFFC7_DFFE,
-        url: 0xFFB6_F0D2,
+        color: 0xFFF1_E7FE,
+        file: 0xFFE9_EBFE,
+        html: 0xFFFD_EDE0,
+        image: 0xFFFD_E9EE,
+        rtf: 0xFFE3_F4F8,
+        text: 0xFFE8_F0FE,
+        url: 0xFFE3_F6EE,
     };
 
     pub const DARK_SIDE_BAR: Self = Self {
-        color: 0xFF42_144A,
-        file: 0xFF1F_2252,
-        html: 0xFF47_240E,
-        image: 0xFF45_1724,
-        rtf: 0xFF10_3A4A,
-        text: 0xFF17_2B4D,
-        url: 0xFF10_3626,
+        color: 0xFF28_1C35,
+        file: 0xFF1F_213A,
+        html: 0xFF30_2017,
+        image: 0xFF2E_1B23,
+        rtf: 0xFF14_2831,
+        text: 0xFF1A_2537,
+        url: 0xFF14_2A25,
     };
 
     pub const SIDE_ICON: Self = Self {
@@ -578,8 +670,8 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    pub const LIGHT_UNKNOWN_SIDE_BAR: ArgbColor = 0xFFE2_E8F0;
-    pub const DARK_UNKNOWN_SIDE_BAR: ArgbColor = 0xFF26_2E3B;
+    pub const LIGHT_UNKNOWN_SIDE_BAR: ArgbColor = 0xFFEB_EEF3;
+    pub const DARK_UNKNOWN_SIDE_BAR: ArgbColor = 0xFF20_252F;
 
     pub const LIGHT_UNKNOWN_ICON: IconColorPair = IconColorPair {
         bg_color: 0xFFF1_F5F9,
@@ -590,6 +682,12 @@ impl ThemePalette {
         bg_color: 0xFF33_3E4F,
         color: 0xFFCB_D5E1,
     };
+
+    /// Resolves the fallback card/detail header visual style for any [`PasteKind`].
+    #[inline]
+    pub fn fallback_card_header_for_kind(&self, kind: PasteKind) -> FallbackCardHeaderStyle {
+        fallback_card_header_style(kind, self.is_dark)
+    }
 
     /// Resolves the fallback card header background ARGB for any [`PasteKind`],
     /// returning the neutral Slate fallback for [`PasteKind::Unknown`].
@@ -808,9 +906,29 @@ mod tests {
             for kind in kinds {
                 let bar = palette.header_background_for_kind(kind);
                 let icon = palette.type_icon_for_kind(kind);
+                let header = palette.fallback_card_header_for_kind(kind);
+                assert_eq!(
+                    bar, header.bg_bottom,
+                    "flat header fallback must stay aligned with FallbackCardHeaderStyle::bg_bottom for {kind:?} (is_dark={is_dark})"
+                );
                 assert!(
                     contrast(bar, text_fg) >= 12.0,
                     "header text contrast too low for {kind:?} (is_dark={is_dark})"
+                );
+                assert!(
+                    contrast(header.bg_top, header.title_color) >= 12.0
+                        && contrast(header.bg_bottom, header.title_color) >= 12.0,
+                    "fallback header title contrast too low for {kind:?} (is_dark={is_dark})"
+                );
+                assert!(
+                    contrast(header.bg_top, header.subtitle_color) >= 4.5
+                        && contrast(header.bg_bottom, header.subtitle_color) >= 4.5,
+                    "fallback header subtitle contrast too low for {kind:?} (is_dark={is_dark})"
+                );
+                assert!(
+                    contrast(header.badge_bg_top, header.badge_icon_color) >= 3.0
+                        && contrast(header.badge_bg_bottom, header.badge_icon_color) >= 4.2,
+                    "fallback header squircle badge glyph contrast too low for {kind:?} (is_dark={is_dark})"
                 );
                 assert!(
                     contrast(icon.bg_color, icon.color) >= 4.5,

@@ -1,48 +1,143 @@
 //! Card colored title header, inline rename entry, and source/type icon canvas.
 
+use crosspaste_ui_core::{
+    FallbackCardHeaderBadgeMetrics, SOURCE_HEADER_SUBTITLE_ALPHA,
+    compute_fallback_header_badge_metrics,
+};
+
 use super::*;
 
 // ============================================================================
-// Card Header (SidePasteTitleView.kt + SidePasteTypeIconView.kt)
+// Card Header (SidePasteTitleView.kt + Fallback B1 Header)
 // ============================================================================
 
 pub(super) struct CardHeaderParts {
     pub(super) header: gtk4::Box,
     pub(super) css_provider: gtk4::CssProvider,
+    pub(super) time_label: Option<gtk4::Label>,
+    pub(super) time_css_provider: Option<gtk4::CssProvider>,
     pub(super) fg: Rc<Cell<ArgbColor>>,
     pub(super) right_slot: gtk4::Box,
     pub(super) editing_title: Rc<Cell<bool>>,
 }
 
+/// Maps `PasteKind` to its fallback card/detail header glyph (`Unknown` uses the neutral
+/// clipboard glyph `ContentPaste` so it stays visually distinct from `Text`'s `Title` glyph).
+pub(crate) fn fallback_header_icon(kind: PasteKind) -> CrossPasteIcon {
+    match kind {
+        PasteKind::Unknown => CrossPasteIcon::ContentPaste,
+        _ => kind_to_icon(Some(kind)),
+    }
+}
+
+/// Computes inline CSS for the card header box, its relative-time label, and the active title ink.
+pub(super) fn build_header_style_css(
+    source_bg: Option<ArgbColor>,
+    kind: PasteKind,
+    palette: ThemePalette,
+) -> (String, String, ArgbColor) {
+    if let Some(bg) = source_bg {
+        let fg = bg.best_text_color();
+        let header_css = format!(
+            "box.cp-card-header {{ background-image: none; background-color: {}; color: {}; box-shadow: none; padding-left: 16px; }}",
+            bg.to_css_rgba(),
+            fg.to_css_rgba(),
+        );
+        let time_css = format!(
+            "label.cp-card-header-time {{ color: {}; font-weight: 300; opacity: {:.2}; }}",
+            fg.to_css_rgba(),
+            SOURCE_HEADER_SUBTITLE_ALPHA,
+        );
+        (header_css, time_css, fg)
+    } else {
+        let style = palette.fallback_card_header_for_kind(kind);
+        let bg_top = ArgbColor::from_u32(style.bg_top);
+        let bg_bottom = ArgbColor::from_u32(style.bg_bottom);
+        let title_fg = ArgbColor::from_u32(style.title_color);
+        let subtitle_fg = ArgbColor::from_u32(style.subtitle_color);
+        let divider = ArgbColor::from_u32(style.divider_color);
+        let header_css = format!(
+            "box.cp-card-header {{ background-image: linear-gradient(to bottom, {}, {}); background-color: {}; color: {}; box-shadow: inset 0 -1px 0 0 {}; padding-left: 16px; }}",
+            bg_top.to_css_rgba(),
+            bg_bottom.to_css_rgba(),
+            bg_bottom.to_css_rgba(),
+            title_fg.to_css_rgba(),
+            divider.to_css_rgba(),
+        );
+        let time_css = format!(
+            "label.cp-card-header-time {{ color: {}; font-weight: 400; opacity: 1.0; }}",
+            subtitle_fg.to_css_rgba(),
+        );
+        (header_css, time_css, title_fg)
+    }
+}
+
+/// Builds the floating app-style solid squircle badge shared by fallback card headers and the
+/// Paste Detail dialog when no source app icon is available.
+pub(crate) fn build_fallback_type_badge(
+    kind: PasteKind,
+    is_dark: bool,
+    metrics: FallbackCardHeaderBadgeMetrics,
+) -> gtk4::Box {
+    let badge_size = metrics.badge_size.round() as i32;
+    let corner_radius = metrics.corner_radius.round() as i32;
+    let glyph_size = metrics.glyph_size.round() as i32;
+    let trailing_margin = metrics.trailing_padding.round() as i32;
+    let border_width = metrics.border_width;
+
+    let style = crosspaste_ui_core::fallback_card_header_style(kind, is_dark);
+    let badge_top = ArgbColor::from_u32(style.badge_bg_top);
+    let badge_bottom = ArgbColor::from_u32(style.badge_bg_bottom);
+    let badge_border = ArgbColor::from_u32(style.badge_border);
+    let badge_icon = ArgbColor::from_u32(style.badge_icon_color);
+    let shadow_alpha = if is_dark { 0.30 } else { 0.16 };
+
+    let badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    badge.add_css_class("cp-card-fallback-badge");
+    badge.set_size_request(badge_size, badge_size);
+    badge.set_halign(gtk4::Align::End);
+    badge.set_valign(gtk4::Align::Center);
+    badge.set_hexpand(false);
+    badge.set_vexpand(false);
+    if trailing_margin > 0 {
+        badge.set_margin_end(trailing_margin);
+    }
+    apply_inline_css(
+        &badge,
+        &format!(
+            "box.cp-card-fallback-badge {{ min-width: {badge_size}px; min-height: {badge_size}px; border-radius: {corner_radius}px; background-image: linear-gradient(135deg, {}, {}); background-color: {}; color: {}; box-shadow: inset 0 0 0 {border_width:.2}px {}, 0 1.5px 3px rgba(0, 0, 0, {shadow_alpha:.2}); }}",
+            badge_top.to_css_rgba(),
+            badge_bottom.to_css_rgba(),
+            badge_bottom.to_css_rgba(),
+            badge_icon.to_css_rgba(),
+            badge_border.to_css_rgba(),
+        ),
+    );
+
+    let glyph = icon_image(fallback_header_icon(kind), glyph_size);
+    glyph.set_halign(gtk4::Align::Center);
+    glyph.set_valign(gtk4::Align::Center);
+    glyph.set_hexpand(true);
+    glyph.set_vexpand(true);
+    badge.append(&glyph);
+    badge
+}
+
 pub(super) fn build_card_header(ctx: &CardRenderContext<'_>) -> CardHeaderParts {
     let card = ctx.card;
     let palette = ctx.palette;
-    let default_bg = ArgbColor::from_u32(palette.header_background_for_kind(card.kind));
-    let header_bg = ctx
-        .cached_source_icon
-        .and_then(|icon| icon.dominant_color)
-        .unwrap_or(default_bg);
-    let fg = header_bg.best_text_color();
+    let source_bg = ctx.cached_source_icon.and_then(|icon| icon.dominant_color);
+    let (header_css, time_css, fg) = build_header_style_css(source_bg, card.kind, palette);
     let fg_cell = Rc::new(Cell::new(fg));
 
     let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     header.add_css_class("cp-card-header");
     header.set_size_request(-1, ctx.metrics.card_title_height);
     header.set_hexpand(true);
-    // Prevent `icon_box.set_vexpand(true)` from propagating upward and expanding the
-    // header to half the card height on cards using the default type icon badge.
     header.set_vexpand(false);
     // Clip flush top-right source icons cleanly to the header's top-right corner radius.
     header.set_overflow(gtk4::Overflow::Hidden);
-    let css_provider = replace_inline_css(
-        &header,
-        None,
-        &format!(
-            "box.cp-card-header {{ background-color: {}; color: {}; padding-left: 16px; }}",
-            header_bg.to_css_rgba(),
-            fg.to_css_rgba()
-        ),
-    );
+    let css_provider = replace_inline_css(&header, None, &header_css);
 
     // Left column: lazily-editable Title + Relative Time
     let left_col = gtk4::Box::new(
@@ -106,11 +201,14 @@ pub(super) fn build_card_header(ctx: &CardRenderContext<'_>) -> CardHeaderParts 
             entry.add_css_class("cp-card-title-entry");
             entry.set_hexpand(true);
             entry.set_text(&orig_ref.borrow());
+            let active_fg = fg_ref.get();
             apply_inline_css(
                 &entry,
                 &format!(
-                    "entry.cp-card-title-entry {{ color: {}; }}",
-                    fg_ref.get().to_css_rgba()
+                    "entry.cp-card-title-entry {{ color: {}; background-color: {}; border-color: {}; }}",
+                    active_fg.to_css_rgba(),
+                    active_fg.with_alpha(0.08).to_css_rgba(),
+                    active_fg.with_alpha(0.32).to_css_rgba(),
                 ),
             );
 
@@ -189,19 +287,23 @@ pub(super) fn build_card_header(ctx: &CardRenderContext<'_>) -> CardHeaderParts 
 
     left_col.append(&title_host);
 
-    if let Some(rel) = ctx.relative_time_text {
-        let time_label = gtk4::Label::new(Some(rel));
-        time_label.add_css_class("cp-card-header-time");
-        time_label.set_xalign(0.0);
-        time_label.set_ellipsize(pango::EllipsizeMode::End);
-        left_col.append(&time_label);
-    }
+    let (time_label, time_css_provider) = if let Some(rel) = ctx.relative_time_text {
+        let lbl = gtk4::Label::new(Some(rel));
+        lbl.add_css_class("cp-card-header-time");
+        lbl.set_xalign(0.0);
+        lbl.set_ellipsize(pango::EllipsizeMode::End);
+        let provider = replace_inline_css(&lbl, None, &time_css);
+        left_col.append(&lbl);
+        (Some(lbl), Some(provider))
+    } else {
+        (None, None)
+    };
 
     header.append(&left_col);
 
-    // Right slot: cropped source app icon flush to top-right (Kotlin `SideAppSourceIcon`),
-    // else Kotlin `SideDefaultPasteTypeIcon` (rounded-left badge). Wrapped in a stable slot so
-    // late-arriving icons can swap in-place without rebuilding the card.
+    // Right slot: cropped source app icon flush to top-right (`SideAppSourceIcon`), else the
+    // floating app-style solid squircle badge matching macOS and Windows. Wrapped in a stable slot
+    // so late-arriving icons can swap in-place without rebuilding the card.
     let right_slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     right_slot.set_vexpand(true);
     right_slot.set_valign(gtk4::Align::Fill);
@@ -213,30 +315,18 @@ pub(super) fn build_card_header(ctx: &CardRenderContext<'_>) -> CardHeaderParts 
             build_source_icon_canvas(surface.clone(), icon.width, icon.height, ctx.metrics);
         right_slot.append(&canvas);
     } else {
-        let pair = palette.type_icon_for_kind(card.kind);
-        let icon_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        icon_box.add_css_class("cp-card-type-icon-box");
-        icon_box.set_vexpand(true);
-        icon_box.set_valign(gtk4::Align::Fill);
-        apply_inline_css(
-            &icon_box,
-            &format!(
-                "box.cp-card-type-icon-box {{ background-color: {}; color: {}; }}",
-                ArgbColor::from_u32(pair.bg_color).to_css_rgba(),
-                ArgbColor::from_u32(pair.color).to_css_rgba(),
-            ),
-        );
-        let glyph_px = (ctx.metrics.card_title_height - 16).clamp(28, 42);
-        let glyph = icon_image(kind_to_icon(Some(card.kind)), glyph_px);
-        glyph.set_valign(gtk4::Align::Center);
-        icon_box.append(&glyph);
-        right_slot.append(&icon_box);
+        let badge_metrics =
+            compute_fallback_header_badge_metrics(f64::from(ctx.metrics.card_title_height));
+        let badge = build_fallback_type_badge(card.kind, palette.is_dark, badge_metrics);
+        right_slot.append(&badge);
     }
     header.append(&right_slot);
 
     CardHeaderParts {
         header,
         css_provider,
+        time_label,
+        time_css_provider,
         fg: fg_cell,
         right_slot,
         editing_title,
