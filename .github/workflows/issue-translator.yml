@@ -12,7 +12,7 @@ jobs:
     permissions:
       issues: write
     steps:
-      - uses: dromara/issues-translate-action@v2.7
+      - uses: dromara/issues-translate-action@v2.8
         with:
           IS_MODIFY_TITLE: true
           # not require, default false. Decide whether to modify the issue title
