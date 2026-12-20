@@ -611,4 +611,42 @@ public sealed class CardDisplayParityTests
         Assert.Equal(15.0, ImageCardDisplayHelper.ResolveTextCardFontSize(new SearchWindowMetrics(250).CardContentHeight));
         Assert.Equal(16.0, ImageCardDisplayHelper.ResolveTextCardFontSize(new SearchWindowMetrics(332).CardContentHeight));
     }
+
+    [Fact]
+    [Trait("Category", "FfiSmoke")]
+    public void FallbackCardHeaderStyleAndBadgeMetrics_MatchBetweenFfiAndManagedFallback()
+    {
+        foreach (var isDark in new[] { false, true })
+        {
+            var palette = ThemePaletteHelper.Resolve(isDark ? ThemeMode.Dark : ThemeMode.Light, isDark);
+            foreach (var kind in Enum.GetValues<PasteKind>())
+            {
+                var ffi = ThemePaletteHelper.FallbackCardHeaderStyle(kind, isDark);
+                var managed = ThemePaletteHelper.CreateFallbackCardHeaderStyle(kind, isDark);
+                Assert.Equal(ffi, managed);
+                Assert.Equal(ffi.BgBottom, ThemePaletteHelper.HeaderBackgroundArgb(palette, kind));
+            }
+        }
+
+        var defaultBadge = SearchWindowMetrics.ComputeFallbackHeaderBadgeMetrics(SearchWindowMetrics.DefaultCardTitleHeight);
+        Assert.Equal(36.0, defaultBadge.BadgeSize);
+        Assert.Equal(10.0, defaultBadge.CornerRadius);
+        Assert.Equal(22.0, defaultBadge.GlyphSize);
+        Assert.Equal(12.0, defaultBadge.TrailingPadding);
+        Assert.Equal(0.75, defaultBadge.BorderWidth);
+
+        var compactBadge = SearchWindowMetrics.ComputeFallbackHeaderBadgeMetrics(new SearchWindowMetrics(250).CardTitleHeight);
+        Assert.Equal(26.0, compactBadge.BadgeSize);
+        Assert.Equal(8.0, compactBadge.TrailingPadding);
+
+        // Source-colored headers select higher-contrast ink and boost subtitle opacity to >= 4.5:1.
+        foreach (var (bg, alpha) in new[] { (0xFF44_A5E5u, 0.85), (0xFF3D_60CCu, 0.78), (0xFF76_7676u, 0.78) })
+        {
+            var ffiColors = ThemePaletteHelper.SourceCardHeaderTextColors(bg, alpha);
+            var managedColors = ThemePaletteHelper.CreateSourceCardHeaderTextColors(bg, alpha);
+            Assert.Equal(ffiColors, managedColors);
+            Assert.True(CardColorAccessibility.ContrastRatio(ffiColors.TitleColor, bg) >= 4.5);
+            Assert.True(CardColorAccessibility.ContrastRatio(ffiColors.SubtitleColor, bg) >= 4.5);
+        }
+    }
 }

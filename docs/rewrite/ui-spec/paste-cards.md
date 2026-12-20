@@ -36,15 +36,19 @@ Every item in the bottom horizontal search strip renders as a square card (`card
 
 ## Card Header (`SidePasteTitleView.kt`, Height = `cardSize * 60 / 252`, Default `60`)
 
-- **Background color**:
-  1. Default: `lightSideBarColors` / `darkSideBarColors` for `pasteData.getType()` (see [README.md](README.md#paste-type-header-colors)).
-  2. Override: if `pasteData.source` has a cached app icon, `DesktopIconColorExtractor` extracts an adaptive header background color for the current light/dark theme.
-- **Foreground text color**: Computed automatically for contrast against the header background (`ColorAccessibility.getBestTextColor()`).
+- **Source-recognized header** (when `pasteData.source` has a cached app icon and dominant color extraction succeeds):
+  - **Background color**: Adaptive solid color extracted by `DesktopIconColorExtractor`.
+  - **Foreground text color**: Resolved via shared `source_card_header_text_colors(background_argb, preferred_subtitle_alpha)` — picks whichever of black or white achieves higher WCAG contrast (`>= 4.58:1` across all sRGB colors), then composites the subtitle at `0.78` (cards) / `0.85` (detail) and raises opacity automatically up to `1.0` whenever needed so both title and subtitle satisfy WCAG AA (`>= 4.5:1`).
+  - **Right (`SideAppSourceIcon`)**: Alpha-trimmed, 12%-bleed-cropped source app icon flush against the top-right edge spanning full `cardTitleHeight` (width capped at `0.45 × cardSize`).
+- **Fallback header** (when no source app icon / dominant color is available — intentional v3 visual upgrade shared via `crosspaste-ui-core::FallbackCardHeaderStyle` & `compute_fallback_header_badge_metrics` across macOS, Windows, and Linux cards and detail views):
+  - **Surface**: Subtle vertical quiet tinted gradient (`bg_top → bg_bottom`) per `PasteKind` in Light & Dark themes, separated from the card body by a `0.5` hairline `divider_color` stroke.
+  - **Typography**: High-contrast neutral `title_color` (semibold) and muted `subtitle_color` (regular) meeting WCAG AA across all 8 `PasteKind`s.
+  - **Right (`FallbackTypeBadge`)**: Floating app-style solid squircle badge (`36 × 36`, radius `10`, `22` optical white glyph, `12` trailing inset at default `60` height; proportionally clamped down to `26 × 26` / `16` glyph / `8` inset at compact `40.5` height; `32 × 32` / radius `9` / `19` glyph in detail dialogs) with a 135° tonal gradient, crisp inner highlight border, and soft elevation shadow. `PasteKind::Unknown` maps to `ContentPaste` to stay distinct from `PasteKind::Text` (`Title`).
 - **Layout (`padding(start = 16)`)**:
   - Left column (`weight(1f)`, vertically centered):
-    - **Title**: `userEditName ?: localizedTypeName` (`sidePasteTitleTextStyle`, `15 pt` medium at default `60 pt` header height, scaled proportionally with `cardTitleHeight`; 1 line, ellipsis, tooltip on overflow). Clicking enters **inline single-line text editing** (auto-focused, select-all; `Enter` or blur commits via CAS `TitleEditCommitter`; blank reverts).
-    - **Relative time**: `DateUtils.getRelativeTime(createTime)` (`sidePasteTimeTextStyle`, `12 pt` light at default `60 pt` header height, scaled proportionally with `cardTitleHeight`), refreshed on window show without republishing history.
-  - Right (`SidePasteTypeIconView`): cached source app icon, falling back to the paste type icon.
+    - **Title**: `userEditName ?: localizedTypeName` (`sidePasteTitleTextStyle`, `15 pt` at default `60 pt` header height, scaled proportionally with `cardTitleHeight`; 1 line, ellipsis, tooltip on overflow). Clicking enters **inline single-line text editing** (auto-focused, select-all; `Enter` or blur commits via CAS `TitleEditCommitter`; blank reverts).
+    - **Relative time**: `DateUtils.getRelativeTime(createTime)` (`sidePasteTimeTextStyle`, `12 pt` at default `60 pt` header height, scaled proportionally with `cardTitleHeight`), refreshed on window show without republishing history.
+  - Right: Cropped source app icon or floating fallback squircle badge.
 
 ## Content Area (`SidePreviewView.kt`, Height = `cardSize - cardTitleHeight`, Default `192`)
 

@@ -128,7 +128,7 @@ internal sealed partial class PasteCardControl : UserControl
     private double _appliedTitleHeight = -1;
     private bool? _appliedThemeIsDark;
     private string? _appliedFontUri;
-    private uint? _appliedHeaderBgArgb;
+    private HeaderAppearanceState? _appliedHeaderState;
     private string? _appliedDisplayTitle;
     private string? _appliedRelativeTime;
     private int _appliedTop9Index = -1;
@@ -136,6 +136,11 @@ internal sealed partial class PasteCardControl : UserControl
     private HeaderIconSignature? _appliedHeaderIconSig;
     private BodyContentSignature? _appliedBodySig;
     private BorderVisualState? _appliedBorderState;
+
+    private readonly record struct HeaderAppearanceState(
+        uint? SourceBgArgb,
+        PasteKind Kind,
+        bool IsDark);
 
     private readonly record struct HeaderIconSignature(
         string? SourceIconPath,
@@ -508,7 +513,7 @@ internal sealed partial class PasteCardControl : UserControl
             }
             else
             {
-                ApplyHeaderColors(ResolveEffectiveHeaderBackgroundArgb(card, palette));
+                ApplyHeaderAppearance(ResolveExtractedSourceHeaderArgb(card), card.Kind, palette.IsDark);
             }
 
             var localeSnap = localeStore.Snapshot;
@@ -611,7 +616,7 @@ internal sealed partial class PasteCardControl : UserControl
         EndDragState();
         _isHovered = false;
         _extractedHeaderArgb = null;
-        _appliedHeaderBgArgb = null;
+        _appliedHeaderState = null;
         _appliedHeaderIconSig = null;
         _appliedBodySig = null;
         _appliedBorderState = null;
@@ -702,7 +707,7 @@ internal sealed partial class PasteCardControl : UserControl
             ? _localeStore.PasteKindTitle(_card.Kind)
             : _card.Title!;
 
-    private uint ResolveEffectiveHeaderBackgroundArgb(PasteCardViewModel card, ThemePalette palette)
+    private uint? ResolveExtractedSourceHeaderArgb(PasteCardViewModel card)
     {
         if (!string.IsNullOrWhiteSpace(card.SourceIconPath))
         {
@@ -716,24 +721,50 @@ internal sealed partial class PasteCardControl : UserControl
             }
         }
 
-        return ThemePaletteHelper.HeaderBackgroundArgb(palette, card.Kind);
+        return null;
     }
 
-    private void ApplyHeaderColors(uint headerBgArgb, bool force = false)
+    private void ApplyHeaderAppearance(uint? sourceBgArgb, PasteKind kind, bool isDark, bool force = false)
     {
-        if (!force && _appliedHeaderBgArgb == headerBgArgb)
+        var nextState = new HeaderAppearanceState(sourceBgArgb, kind, isDark);
+        if (!force && _appliedHeaderState == nextState)
         {
             return;
         }
 
-        _appliedHeaderBgArgb = headerBgArgb;
-        var headerFgArgb = SearchWindowMetrics.BestTextColorArgb(headerBgArgb);
-        _headerBorder.Background = ThemeBrushHelper.BrushFromArgb(headerBgArgb);
-        var fgBrush = ThemeBrushHelper.BrushFromArgb(headerFgArgb);
-        _titleText.Foreground = fgBrush;
-        _titleEditBox.Foreground = fgBrush;
-        _titleEditBox.SelectionHighlightColor = ThemeBrushHelper.BrushFromArgb(headerFgArgb, 0.30);
-        _relativeTimeText.Foreground = fgBrush;
+        _appliedHeaderState = nextState;
+        if (sourceBgArgb is uint extractedBg)
+        {
+            var headerColors = ThemePaletteHelper.SourceCardHeaderTextColors(
+                extractedBg,
+                SearchWindowMetrics.SourceHeaderSubtitleAlpha);
+            _headerBorder.Background = ThemeBrushHelper.BrushFromArgb(extractedBg);
+            _headerBorder.BorderThickness = new Thickness(0);
+            _headerBorder.BorderBrush = null;
+            var fgBrush = ThemeBrushHelper.BrushFromArgb(headerColors.TitleColor);
+            _titleText.FontWeight = FontWeights.Medium;
+            _titleText.Foreground = fgBrush;
+            _titleEditBox.FontWeight = FontWeights.Medium;
+            _titleEditBox.Foreground = fgBrush;
+            _titleEditBox.SelectionHighlightColor = ThemeBrushHelper.BrushFromArgb(headerColors.TitleColor, 0.30);
+            _relativeTimeText.FontWeight = FontWeights.Light;
+            _relativeTimeText.Foreground = ThemeBrushHelper.BrushFromArgb(headerColors.SubtitleColor);
+        }
+        else
+        {
+            var style = ThemePaletteHelper.FallbackCardHeaderStyle(kind, isDark);
+            _headerBorder.Background = ThemeBrushHelper.VerticalGradientBrush(style.BgTop, style.BgBottom);
+            _headerBorder.BorderThickness = new Thickness(0, 0, 0, SearchWindowMetrics.FallbackHeaderDividerHeight);
+            _headerBorder.BorderBrush = ThemeBrushHelper.BrushFromArgb(style.DividerColor);
+            var titleBrush = ThemeBrushHelper.BrushFromArgb(style.TitleColor);
+            _titleText.FontWeight = FontWeights.SemiBold;
+            _titleText.Foreground = titleBrush;
+            _titleEditBox.FontWeight = FontWeights.SemiBold;
+            _titleEditBox.Foreground = titleBrush;
+            _titleEditBox.SelectionHighlightColor = ThemeBrushHelper.BrushFromArgb(style.TitleColor, 0.30);
+            _relativeTimeText.FontWeight = FontWeights.Normal;
+            _relativeTimeText.Foreground = ThemeBrushHelper.BrushFromArgb(style.SubtitleColor);
+        }
     }
 
     private void UpdateBorderVisual(bool force = false)

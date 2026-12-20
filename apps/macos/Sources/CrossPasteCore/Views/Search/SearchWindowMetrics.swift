@@ -21,12 +21,16 @@ public struct SearchWindowMetrics: Equatable, Sendable {
     public static let cardCornerRadius: CGFloat = 10
     public static let selectionBorderWidth: CGFloat = 3
     public static let bottomBarHeight: CGFloat = 60
-    /// Kotlin `SideDefaultPasteTypeIcon.kt`: `RoundedCornerShape(topStart = tiny2X, bottomStart = tiny2X)` (`tiny2X = 6.dp`).
-    public static let defaultSideIconCornerRadius: CGFloat = 6
-    /// Kotlin `SideDefaultPasteTypeIcon.kt`: `padding(start = tiny, end = tiny)` (`tiny = 8.dp`).
-    public static let defaultSideIconHorizontalPadding: CGFloat = 8
-    /// Kotlin `SideDefaultPasteTypeIcon.kt`: `size(xxxxLarge)` (`xxxxLarge = 48.dp`).
-    public static let defaultSideIconSize: CGFloat = 48
+    /// Subtle bottom hairline divider separating quiet tinted fallback headers from card body.
+    public static let fallbackHeaderDividerHeight: CGFloat = 0.5
+    /// Preferred subtitle opacity over recognized app-sourced colored headers.
+    public static let sourceHeaderSubtitleAlpha: Double = 0.78
+    /// Preferred metadata/subtitle opacity over recognized app-sourced colored detail headers.
+    public static let detailSourceHeaderSubtitleAlpha: Double = 0.85
+    /// Detail sheet fallback squircle badge geometry (`32×32`, radius `9`, glyph `19`).
+    public static let detailFallbackBadgeSize: CGFloat = 32
+    public static let detailFallbackBadgeCornerRadius: CGFloat = 9
+    public static let detailFallbackBadgeGlyphSize: CGFloat = 19
     /// Maximum fraction of `cardSize` a top-right source icon may occupy so wide/panoramic icons
     /// still leave room for the card title and relative time.
     public static let maxSideIconWidthRatio: CGFloat = 0.45
@@ -70,22 +74,34 @@ public struct SearchWindowMetrics: Equatable, Sendable {
         )
     }
 
+    /// Contrast-verified (`>= 4.5:1`) title and subtitle foreground colors for a source-recognized
+    /// card or detail header painted with `argb`, sourced directly from `crosspaste-ui-core::theme`.
+    public static func sourceCardHeaderTextColors(
+        forBackgroundArgb argb: Int32,
+        preferredSubtitleAlpha: Double
+    ) -> SourceCardHeaderTextColors {
+        CrossPasteFFI.sourceCardHeaderTextColors(
+            backgroundArgb: UInt32(bitPattern: argb),
+            preferredSubtitleAlpha: preferredSubtitleAlpha
+        )
+    }
+
+    /// Fallback card/detail header visual style (Quiet Tinted Surface + floating squircle badge)
+    /// sourced directly from `crosspaste-ui-core::theme`.
+    public static func fallbackCardHeaderStyle(for kind: PasteKind, isDark: Bool) -> FallbackCardHeaderStyle {
+        CrossPasteFFI.fallbackCardHeaderStyle(kind: kind, isDark: isDark)
+    }
+
+    /// Proportional floating squircle badge geometry for `titleHeight` sourced directly from
+    /// `crosspaste-ui-core::layout_metrics`.
+    public static func fallbackHeaderBadgeMetrics(forTitleHeight titleHeight: CGFloat) -> FallbackCardHeaderBadgeMetrics {
+        CrossPasteFFI.computeFallbackHeaderBadgeMetrics(cardTitleHeight: Double(titleHeight))
+    }
+
     /// Fallback card header ARGB values sourced from the shared Rust `ThemePalette`
-    /// (`crosspaste-ui-core::theme`), preserving a neutral Slate fallback for `.unknown` cards.
+    /// (`crosspaste-ui-core::theme`), aligned with `FallbackCardHeaderStyle.bgBottom`.
     public static func headerBackgroundArgb(for kind: PasteKind, isDark: Bool) -> Int32 {
-        let sideBar = CrossPasteTheme.resolve(isDark: isDark).palette.pasteTypeSideBar
-        let bits: UInt32
-        switch kind {
-        case .color: bits = sideBar.color
-        case .file: bits = sideBar.file
-        case .html: bits = sideBar.html
-        case .image: bits = sideBar.image
-        case .rtf: bits = sideBar.rtf
-        case .text: bits = sideBar.text
-        case .url: bits = sideBar.url
-        case .unknown: bits = isDark ? 0xFF26_2E3B : 0xFFE2_E8F0
-        }
-        return Int32(bitPattern: bits)
+        Int32(bitPattern: fallbackCardHeaderStyle(for: kind, isDark: isDark).bgBottom)
     }
 
     public static func headerBackgroundColor(for kind: PasteKind, isDark: Bool) -> Color {
@@ -151,6 +167,15 @@ public struct SearchWindowMetrics: Equatable, Sendable {
         case .color: return .palette
         case .html: return .code
         case .rtf: return .article
+        }
+    }
+
+    /// Icon rendered inside fallback card and detail header squircle badges, giving `.unknown`
+    /// its own clipboard glyph (`.contentPaste`) distinct from `.text` (`.title`).
+    public static func fallbackHeaderIcon(for kind: PasteKind) -> CrossPasteIcon {
+        switch kind {
+        case .unknown: return .contentPaste
+        default: return icon(for: kind)
         }
     }
 

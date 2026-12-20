@@ -156,6 +156,11 @@ fn theme_palette_ffi_helpers_match_ui_core() {
     assert!(dark.is_dark);
     assert_eq!(dark.ui.content_background, 0xFF0A_0A0A);
     assert_eq!(dark.ui.section_card_background, 0xFF1F_1F1F);
+
+    let sky_blue = source_card_header_text_colors(0xFF44_A5E5, 0.85);
+    let expected_sky = crosspaste_ui_core::source_card_header_text_colors(0xFF44_A5E5, 0.85);
+    assert_eq!(sky_blue.title_color, expected_sky.title_color);
+    assert_eq!(sky_blue.subtitle_color, expected_sky.subtitle_color);
 }
 
 #[test]

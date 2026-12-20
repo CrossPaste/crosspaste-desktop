@@ -27,10 +27,13 @@ public readonly record struct SearchWindowMetrics
     public const double SelectionBorderWidth = 3.0;
     public const double BottomBarHeight = 60.0;
 
-    public const double DefaultSideIconCornerRadius = 6.0;
-    public const double DefaultSideIconHorizontalPadding = 8.0;
-    public const double DefaultSideIconSize = 48.0;
     public const double MaxSideIconWidthRatio = 0.45;
+    public const double FallbackHeaderDividerHeight = 0.5;
+    public const double SourceHeaderSubtitleAlpha = 0.78;
+    public const double DetailSourceHeaderSubtitleAlpha = 0.85;
+    public const double DetailFallbackBadgeSize = 32.0;
+    public const double DetailFallbackBadgeCornerRadius = 9.0;
+    public const double DetailFallbackBadgeGlyphSize = 19.0;
 
     public const double TagChipHeight = 32.0;
     public const double TagAddChipMinWidth = 44.0;
@@ -110,6 +113,37 @@ public readonly record struct SearchWindowMetrics
 
     public static double ClampHeight(double height) =>
         double.IsNaN(height) ? DefaultHeight : Math.Clamp(height, MinHeight, MaxHeight);
+
+    /// <summary>
+    /// Computes proportional floating squircle badge metrics for fallback card headers from
+    /// <c>crosspaste-ui-core::layout_metrics</c>, with a managed fallback when running offline tests.
+    /// </summary>
+    public static FallbackCardHeaderBadgeMetrics ComputeFallbackHeaderBadgeMetrics(double cardTitleHeight)
+    {
+        try
+        {
+            return CrosspasteFfiMethods.ComputeFallbackHeaderBadgeMetrics(cardTitleHeight);
+        }
+        catch (Exception ex) when (
+            ex is DllNotFoundException
+            || (ex is TypeInitializationException tie
+                && tie.InnerException is DllNotFoundException or EntryPointNotFoundException))
+        {
+            var safeH = double.IsFinite(cardTitleHeight) && cardTitleHeight > 0.0
+                ? cardTitleHeight
+                : DefaultCardTitleHeight;
+            var badgeSize = Math.Clamp(Math.Round(safeH * 0.60, MidpointRounding.AwayFromZero), 26.0, 46.0);
+            var cornerRadius = Math.Round(badgeSize * 0.27, MidpointRounding.AwayFromZero);
+            var glyphSize = Math.Round(badgeSize * 0.61, MidpointRounding.AwayFromZero);
+            var trailingPadding = Math.Clamp(Math.Round(safeH * 0.20, MidpointRounding.AwayFromZero), 8.0, 14.0);
+            return new FallbackCardHeaderBadgeMetrics(
+                BadgeSize: badgeSize,
+                CornerRadius: cornerRadius,
+                GlyphSize: glyphSize,
+                TrailingPadding: trailingPadding,
+                BorderWidth: 0.75);
+        }
+    }
 
     /// <summary>
     /// Computes the bottom-docked, full-width window rectangle in physical screen pixels

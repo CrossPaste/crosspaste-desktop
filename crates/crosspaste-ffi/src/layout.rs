@@ -84,6 +84,27 @@ impl From<ui::SearchWindowLayoutMetrics> for SearchWindowLayoutMetrics {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FallbackCardHeaderBadgeMetrics {
+    pub badge_size: f64,
+    pub corner_radius: f64,
+    pub glyph_size: f64,
+    pub trailing_padding: f64,
+    pub border_width: f64,
+}
+
+impl From<ui::FallbackCardHeaderBadgeMetrics> for FallbackCardHeaderBadgeMetrics {
+    fn from(value: ui::FallbackCardHeaderBadgeMetrics) -> Self {
+        Self {
+            badge_size: value.badge_size,
+            corner_radius: value.corner_radius,
+            glyph_size: value.glyph_size,
+            trailing_padding: value.trailing_padding,
+            border_width: value.border_width,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
 pub struct TopBarColumnWidths {
     pub side_width: f64,
     pub search_width: f64,
@@ -509,6 +530,13 @@ pub fn compute_segmented_indicator_geometry(
 #[uniffi::export]
 pub fn theme_mode_slider_index(mode: ThemeMode) -> i32 {
     ui::theme_mode_slider_index(mode.into())
+}
+
+#[uniffi::export]
+pub fn compute_fallback_header_badge_metrics(
+    card_title_height: f64,
+) -> FallbackCardHeaderBadgeMetrics {
+    ui::compute_fallback_header_badge_metrics(card_title_height).into()
 }
 
 #[uniffi::export]

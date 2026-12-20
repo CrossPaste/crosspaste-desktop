@@ -3,6 +3,56 @@ import CrossPasteFFI
 import ObjectiveC
 import SwiftUI
 
+/// Floating app-style solid squircle badge rendered in the top-right of clipboard cards and
+/// detail sheets when no recognized source app icon is available.
+public struct FallbackTypeBadgeView: View {
+    public let kind: PasteKind
+    public let isDark: Bool
+    public let badgeSize: CGFloat
+    public let cornerRadius: CGFloat
+    public let glyphSize: CGFloat
+    public let borderWidth: CGFloat
+
+    public init(
+        kind: PasteKind,
+        isDark: Bool,
+        badgeSize: CGFloat,
+        cornerRadius: CGFloat,
+        glyphSize: CGFloat,
+        borderWidth: CGFloat = 0.75
+    ) {
+        self.kind = kind
+        self.isDark = isDark
+        self.badgeSize = badgeSize
+        self.cornerRadius = cornerRadius
+        self.glyphSize = glyphSize
+        self.borderWidth = borderWidth
+    }
+
+    public var body: some View {
+        let style = SearchWindowMetrics.fallbackCardHeaderStyle(for: kind, isDark: isDark)
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        ZStack {
+            shape
+                .fill(
+                    LinearGradient(
+                        colors: [Color(argb: style.badgeBgTop), Color(argb: style.badgeBgBottom)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .shadow(color: .black.opacity(isDark ? 0.30 : 0.16), radius: 3, y: 1.5)
+
+            shape
+                .strokeBorder(Color(argb: style.badgeBorder), lineWidth: borderWidth)
+
+            CrossPasteIconView(SearchWindowMetrics.fallbackHeaderIcon(for: kind), size: glyphSize)
+                .foregroundStyle(Color(argb: style.badgeIconColor))
+        }
+        .frame(width: badgeSize, height: badgeSize)
+    }
+}
+
 extension PasteCardRowView {
     // MARK: - Colored Title Header + Dynamic Icon Color + Inline Title Rename
 
@@ -15,91 +65,138 @@ extension PasteCardRowView {
         let cachedHeaderArgb: Int32? = card.sourceIconPath.flatMap {
             IconColorExtractor.shared.cachedColorArgb(forPath: $0) ?? nil
         }
-        let bgArgb = cachedHeaderArgb ?? headerArgbOverride ?? SearchWindowMetrics.headerBackgroundArgb(for: card.kind, isDark: isDark)
-        let fg = CardColorAccessibility.bestTextColor(forBackgroundArgb: bgArgb)
-        let nsFg = CardColorAccessibility.bestNSColor(forBackgroundArgb: bgArgb)
+        let sourceBgArgb: Int32? = card.sourceIconPath != nil ? (cachedHeaderArgb ?? headerArgbOverride) : nil
+        let fallbackStyle = SearchWindowMetrics.fallbackCardHeaderStyle(for: card.kind, isDark: isDark)
 
-        return HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: metrics.cardTitleSpacing) {
-                if isEditingTitle && !forDragSnapshot {
-                    InlineTitleTextField(
-                        text: $editedTitleText,
-                        textColor: nsFg,
-                        fontSize: metrics.cardTitleFontSize,
-                        onCommit: {
-                            titleCommitter.commit(
-                                text: editedTitleText,
-                                originalTitle: displayTitle,
-                                updateName: onCommitTitle,
-                                onRevert: {
-                                    editedTitleText = displayTitle
-                                    onEndTitleEdit()
-                                },
-                                onSaved: { _ in
-                                    onEndTitleEdit()
-                                },
-                                onFailure: {
-                                    // Keep edit mode unlocked so user can retry or press Esc.
-                                }
-                            )
-                        },
-                        onCancel: {
-                            titleCommitter.reset()
-                            editedTitleText = displayTitle
-                            onEndTitleEdit()
-                        }
-                    )
-                    .frame(height: metrics.cardTitleEditorHeight)
-                } else if forDragSnapshot {
-                    Text(boundedDisplayTitle)
-                        .crossPasteFont(size: metrics.cardTitleFontSize, weight: .medium)
-                        .foregroundStyle(fg)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                } else {
-                    Text(boundedDisplayTitle)
-                        .crossPasteFont(size: metrics.cardTitleFontSize, weight: .medium)
-                        .foregroundStyle(fg)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .background(
-                            GeometryReader { titleGeo in
-                                let _ = {
-                                    titleFrameBox.swiftUIFrameInCard = titleGeo.frame(in: .named("PasteCardLocalSpace"))
-                                }()
-                                Color.clear
+        let titleColor: Color
+        let subtitleColor: Color
+        let editorNSColor: NSColor
+        let titleWeight: Font.Weight
+        let subtitleWeight: Font.Weight
+        if let sourceBgArgb {
+            let colors = SearchWindowMetrics.sourceCardHeaderTextColors(
+                forBackgroundArgb: sourceBgArgb,
+                preferredSubtitleAlpha: SearchWindowMetrics.sourceHeaderSubtitleAlpha
+            )
+            titleColor = Color(argb: colors.titleColor)
+            subtitleColor = Color(argb: colors.subtitleColor)
+            editorNSColor = NSColor(argb: colors.titleColor)
+            titleWeight = .medium
+            subtitleWeight = .light
+        } else {
+            titleColor = Color(argb: fallbackStyle.titleColor)
+            subtitleColor = Color(argb: fallbackStyle.subtitleColor)
+            editorNSColor = NSColor(argb: fallbackStyle.titleColor)
+            titleWeight = .semibold
+            subtitleWeight = .regular
+        }
+
+        let headerShape = UnevenRoundedRectangle(
+            topLeadingRadius: SearchWindowMetrics.cardCornerRadius,
+            bottomLeadingRadius: 0,
+            bottomTrailingRadius: 0,
+            topTrailingRadius: SearchWindowMetrics.cardCornerRadius,
+            style: .continuous
+        )
+
+        return ZStack(alignment: .bottom) {
+            HStack(spacing: sourceBgArgb == nil ? 10 : 0) {
+                VStack(alignment: .leading, spacing: metrics.cardTitleSpacing) {
+                    if isEditingTitle && !forDragSnapshot {
+                        InlineTitleTextField(
+                            text: $editedTitleText,
+                            textColor: editorNSColor,
+                            fontSize: metrics.cardTitleFontSize,
+                            onCommit: {
+                                titleCommitter.commit(
+                                    text: editedTitleText,
+                                    originalTitle: displayTitle,
+                                    updateName: onCommitTitle,
+                                    onRevert: {
+                                        editedTitleText = displayTitle
+                                        onEndTitleEdit()
+                                    },
+                                    onSaved: { _ in
+                                        onEndTitleEdit()
+                                    },
+                                    onFailure: {
+                                        // Keep edit mode unlocked so user can retry or press Esc.
+                                    }
+                                )
+                            },
+                            onCancel: {
+                                titleCommitter.reset()
+                                editedTitleText = displayTitle
+                                onEndTitleEdit()
                             }
                         )
-                }
+                        .frame(height: metrics.cardTitleEditorHeight)
+                    } else if forDragSnapshot {
+                        Text(boundedDisplayTitle)
+                            .crossPasteFont(size: metrics.cardTitleFontSize, weight: titleWeight)
+                            .foregroundStyle(titleColor)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } else {
+                        Text(boundedDisplayTitle)
+                            .crossPasteFont(size: metrics.cardTitleFontSize, weight: titleWeight)
+                            .foregroundStyle(titleColor)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .background(
+                                GeometryReader { titleGeo in
+                                    let _ = {
+                                        titleFrameBox.swiftUIFrameInCard = titleGeo.frame(in: .named("PasteCardLocalSpace"))
+                                    }()
+                                    Color.clear
+                                }
+                            )
+                    }
 
-                if !relativeTime.isEmpty {
-                    Text(relativeTime)
-                        .crossPasteFont(size: metrics.cardTimeFontSize, weight: .light)
-                        .foregroundStyle(fg)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .allowsHitTesting(false)
+                    if !relativeTime.isEmpty {
+                        Text(relativeTime)
+                            .crossPasteFont(size: metrics.cardTimeFontSize, weight: subtitleWeight)
+                            .foregroundStyle(subtitleColor)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+
+                sourceOrTypeIcon(isDark: isDark, displayScale: targetDisplayScale)
+                    .layoutPriority(1)
+                    .allowsHitTesting(false)
+            }
+            .padding(.leading, 16)
+            .frame(width: metrics.cardSize, height: metrics.cardTitleHeight)
+
+            if sourceBgArgb == nil {
+                Rectangle()
+                    .fill(Color(argb: fallbackStyle.dividerColor))
+                    .frame(height: SearchWindowMetrics.fallbackHeaderDividerHeight)
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(width: metrics.cardSize, height: metrics.cardTitleHeight)
+        .background {
+            Group {
+                if let sourceBgArgb {
+                    headerShape
+                        .fill(ColorFormatting.swiftUIColor(fromArgb: sourceBgArgb))
+                } else {
+                    headerShape
+                        .fill(
+                            LinearGradient(
+                                colors: [Color(argb: fallbackStyle.bgTop), Color(argb: fallbackStyle.bgBottom)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-
-            sourceOrTypeIcon(isDark: isDark, displayScale: targetDisplayScale)
-                .layoutPriority(1)
-                .allowsHitTesting(false)
-        }
-        .padding(.leading, 16)
-        .frame(width: metrics.cardSize, height: metrics.cardTitleHeight)
-        .background(
-            UnevenRoundedRectangle(
-                topLeadingRadius: SearchWindowMetrics.cardCornerRadius,
-                bottomLeadingRadius: 0,
-                bottomTrailingRadius: 0,
-                topTrailingRadius: SearchWindowMetrics.cardCornerRadius,
-                style: .continuous
-            )
-            .fill(ColorFormatting.swiftUIColor(fromArgb: bgArgb))
             .allowsHitTesting(false)
-        )
+        }
     }
 
     @ViewBuilder
@@ -127,22 +224,16 @@ extension PasteCardRowView {
     }
 
     private func defaultSideTypeIcon(isDark: Bool) -> some View {
-        let iconColors = SearchWindowMetrics.defaultTypeIconColors(for: card.kind, isDark: isDark)
-        let iconBoxSize = min(SearchWindowMetrics.defaultSideIconSize, metrics.cardTitleHeight)
-        return CrossPasteIconView(SearchWindowMetrics.icon(for: card.kind), size: iconBoxSize)
-            .foregroundStyle(ColorFormatting.swiftUIColor(fromArgb: iconColors.foregroundArgb))
-            .padding(.horizontal, SearchWindowMetrics.defaultSideIconHorizontalPadding)
-            .frame(height: metrics.cardTitleHeight)
-            .background(
-                UnevenRoundedRectangle(
-                    topLeadingRadius: SearchWindowMetrics.defaultSideIconCornerRadius,
-                    bottomLeadingRadius: SearchWindowMetrics.defaultSideIconCornerRadius,
-                    bottomTrailingRadius: 0,
-                    topTrailingRadius: 0,
-                    style: .continuous
-                )
-                .fill(ColorFormatting.swiftUIColor(fromArgb: iconColors.backgroundArgb))
-            )
+        let badgeMetrics = SearchWindowMetrics.fallbackHeaderBadgeMetrics(forTitleHeight: metrics.cardTitleHeight)
+        return FallbackTypeBadgeView(
+            kind: card.kind,
+            isDark: isDark,
+            badgeSize: CGFloat(badgeMetrics.badgeSize),
+            cornerRadius: CGFloat(badgeMetrics.cornerRadius),
+            glyphSize: CGFloat(badgeMetrics.glyphSize),
+            borderWidth: CGFloat(badgeMetrics.borderWidth)
+        )
+        .padding(.trailing, CGFloat(badgeMetrics.trailingPadding))
     }
 
     // MARK: - Content Area (7 types)

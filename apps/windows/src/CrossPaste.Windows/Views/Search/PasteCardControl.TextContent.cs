@@ -34,7 +34,7 @@ internal sealed partial class PasteCardControl
         if (string.IsNullOrWhiteSpace(iconPath))
         {
             _extractedHeaderArgb = null;
-            ApplyHeaderColors(ThemePaletteHelper.HeaderBackgroundArgb(palette, card.Kind), force: true);
+            ApplyHeaderAppearance(sourceBgArgb: null, card.Kind, palette.IsDark, force: true);
             _headerIconHost.Content = BuildDefaultSideTypeIcon(card.Kind, palette, metrics);
             return;
         }
@@ -48,13 +48,13 @@ internal sealed partial class PasteCardControl
             if (cachedEntry is not null)
             {
                 _extractedHeaderArgb = cachedEntry.ExtractedHeaderArgb;
-                ApplyHeaderColors(ResolveEffectiveHeaderBackgroundArgb(card, palette), force: true);
+                ApplyHeaderAppearance(ResolveExtractedSourceHeaderArgb(card), card.Kind, palette.IsDark, force: true);
                 _headerIconHost.Content = BuildCroppedSourceIcon(cachedEntry, metrics);
             }
             else
             {
                 _extractedHeaderArgb = null;
-                ApplyHeaderColors(ThemePaletteHelper.HeaderBackgroundArgb(palette, card.Kind), force: true);
+                ApplyHeaderAppearance(sourceBgArgb: null, card.Kind, palette.IsDark, force: true);
                 _headerIconHost.Content = BuildDefaultSideTypeIcon(card.Kind, palette, metrics);
             }
             return;
@@ -64,7 +64,7 @@ internal sealed partial class PasteCardControl
         _extractedHeaderArgb = CardImageCache.TryGetExtractedHeaderColor(iconPath, out var cachedColor)
             ? cachedColor
             : null;
-        ApplyHeaderColors(ResolveEffectiveHeaderBackgroundArgb(card, palette), force: true);
+        ApplyHeaderAppearance(ResolveExtractedSourceHeaderArgb(card), card.Kind, palette.IsDark, force: true);
         _headerIconHost.Content = BuildDefaultSideTypeIcon(card.Kind, palette, metrics);
 
         if (DispatcherQueue is null)
@@ -91,7 +91,7 @@ internal sealed partial class PasteCardControl
         if (entry is not null)
         {
             _extractedHeaderArgb = entry.ExtractedHeaderArgb;
-            ApplyHeaderColors(ResolveEffectiveHeaderBackgroundArgb(_card, _palette));
+            ApplyHeaderAppearance(ResolveExtractedSourceHeaderArgb(_card), _card.Kind, _palette.IsDark);
             _headerIconHost.Content = BuildCroppedSourceIcon(entry, metrics);
         }
     }
@@ -119,31 +119,15 @@ internal sealed partial class PasteCardControl
 
     private static UIElement BuildDefaultSideTypeIcon(PasteKind kind, ThemePalette palette, SearchWindowMetrics metrics)
     {
-        // 1:1 port of Kotlin SideDefaultPasteTypeIcon.kt:
-        // full title-bar height, 6 epx left corners, opaque bgColor, 8 epx horizontal padding,
-        // and 48 epx (clamped to title height) Material Symbols icon.
-        var iconColors = ThemePaletteHelper.DefaultTypeIconColors(palette, kind);
-        var iconSize = Math.Min(SearchWindowMetrics.DefaultSideIconSize, metrics.CardTitleHeight);
-        return new Border
-        {
-            Height = metrics.CardTitleHeight,
-            VerticalAlignment = VerticalAlignment.Stretch,
-            CornerRadius = new CornerRadius(
-                SearchWindowMetrics.DefaultSideIconCornerRadius, 0,
-                0, SearchWindowMetrics.DefaultSideIconCornerRadius),
-            Background = ThemeBrushHelper.BrushFromArgb(iconColors.BgColor),
-            Padding = new Thickness(
-                SearchWindowMetrics.DefaultSideIconHorizontalPadding, 0,
-                SearchWindowMetrics.DefaultSideIconHorizontalPadding, 0),
-            Child = new CrossPasteIconView
-            {
-                Icon = ThemeBrushHelper.IconForKind(kind),
-                IconSize = iconSize,
-                Foreground = ThemeBrushHelper.BrushFromArgb(iconColors.Color),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-            },
-        };
+        var badgeMetrics = SearchWindowMetrics.ComputeFallbackHeaderBadgeMetrics(metrics.CardTitleHeight);
+        return ThemeBrushHelper.BuildFallbackTypeBadge(
+            kind: kind,
+            isDark: palette.IsDark,
+            badgeSize: badgeMetrics.BadgeSize,
+            cornerRadius: badgeMetrics.CornerRadius,
+            glyphSize: badgeMetrics.GlyphSize,
+            borderWidth: badgeMetrics.BorderWidth,
+            trailingMargin: badgeMetrics.TrailingPadding);
     }
 
     private UIElement BuildContentArea(

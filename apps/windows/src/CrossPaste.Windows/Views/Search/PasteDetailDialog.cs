@@ -63,10 +63,8 @@ internal static class PasteDetailDialog
         var layout = PasteDetailLayoutMetrics.Compute(xamlRoot.Size.Width, xamlRoot.Size.Height);
 
         // --- Header ---
-        var headerBgArgb = ThemePaletteHelper.HeaderBackgroundArgb(palette, detail.Kind);
-        var headerFgArgb = CardColorAccessibility.BestTextColorArgb(headerBgArgb);
-        var headerFgBrush = ThemeBrushHelper.BrushFromArgb(headerFgArgb);
-        var headerSubtleFgBrush = ThemeBrushHelper.BrushFromArgb(headerFgArgb, 0.85);
+        var fallbackHeaderStyle = ThemePaletteHelper.FallbackCardHeaderStyle(detail.Kind, palette.IsDark);
+        var topDivider = CreateDivider(palette);
 
         var titleText = new TextBlock
         {
@@ -76,7 +74,6 @@ internal static class PasteDetailDialog
                     : detail.Title),
             FontSize = 15,
             FontWeight = FontWeights.SemiBold,
-            Foreground = headerFgBrush,
             MaxLines = 1,
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
@@ -85,7 +82,6 @@ internal static class PasteDetailDialog
         var metaText = new TextBlock
         {
             FontSize = 11,
-            Foreground = headerSubtleFgBrush,
             MaxLines = 1,
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
@@ -130,22 +126,65 @@ internal static class PasteDetailDialog
 
         var sourceIconHost = new ContentPresenter
         {
-            Width = 28,
-            Height = 28,
+            Width = SearchWindowMetrics.DetailFallbackBadgeSize,
+            Height = SearchWindowMetrics.DetailFallbackBadgeSize,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
-            Content = new CrossPasteIconView
-            {
-                Icon = ThemeBrushHelper.IconForKind(detail.Kind),
-                IconSize = 18,
-                Foreground = headerFgBrush,
-            },
+            Content = ThemeBrushHelper.BuildFallbackTypeBadge(
+                kind: detail.Kind,
+                isDark: palette.IsDark,
+                badgeSize: SearchWindowMetrics.DetailFallbackBadgeSize,
+                cornerRadius: SearchWindowMetrics.DetailFallbackBadgeCornerRadius,
+                glyphSize: SearchWindowMetrics.DetailFallbackBadgeGlyphSize),
         };
+
+        var headerGrid = new Grid
+        {
+            ColumnSpacing = 12,
+            Padding = new Thickness(16, 12, 16, 12),
+        };
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(headerTextStack, 0);
+        Grid.SetColumn(sourceIconHost, 1);
+        headerGrid.Children.Add(headerTextStack);
+        headerGrid.Children.Add(sourceIconHost);
+
+        void ApplyDetailHeaderAppearance(uint? sourceBgArgb)
+        {
+            if (sourceBgArgb is uint extractedBg)
+            {
+                var headerColors = ThemePaletteHelper.SourceCardHeaderTextColors(
+                    extractedBg,
+                    SearchWindowMetrics.DetailSourceHeaderSubtitleAlpha);
+                headerGrid.Background = ThemeBrushHelper.BrushFromArgb(extractedBg);
+                titleText.Foreground = ThemeBrushHelper.BrushFromArgb(headerColors.TitleColor);
+                metaText.Foreground = ThemeBrushHelper.BrushFromArgb(headerColors.SubtitleColor);
+                topDivider.Height = 1;
+                topDivider.Background = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OutlineVariant, 0.55);
+            }
+            else
+            {
+                headerGrid.Background = ThemeBrushHelper.VerticalGradientBrush(
+                    fallbackHeaderStyle.BgTop,
+                    fallbackHeaderStyle.BgBottom);
+                titleText.Foreground = ThemeBrushHelper.BrushFromArgb(fallbackHeaderStyle.TitleColor);
+                metaText.Foreground = ThemeBrushHelper.BrushFromArgb(fallbackHeaderStyle.SubtitleColor);
+                topDivider.Height = SearchWindowMetrics.FallbackHeaderDividerHeight;
+                topDivider.Background = ThemeBrushHelper.BrushFromArgb(fallbackHeaderStyle.DividerColor);
+            }
+        }
+
+        uint? initialSourceBg = !string.IsNullOrWhiteSpace(detail.SourceIconPath)
+            && CardImageCache.TryGetExtractedHeaderColor(detail.SourceIconPath, out var cachedHeaderColor)
+            ? cachedHeaderColor
+            : null;
+        ApplyDetailHeaderAppearance(initialSourceBg);
 
         if (!string.IsNullOrWhiteSpace(detail.SourceIconPath))
         {
             var iconPath = detail.SourceIconPath;
-            var sizePx = Math.Max((int)Math.Round(28.0 * dpiScale), 1);
+            var sizePx = Math.Max((int)Math.Round(SearchWindowMetrics.DetailFallbackBadgeSize * dpiScale), 1);
             var requestSizePx = SourceIconCropper.SideCardRequestSize(sizePx);
 
             void ApplySourceIcon(SideSourceIconEntry? entry)
@@ -154,11 +193,12 @@ internal static class PasteDetailDialog
                 {
                     return;
                 }
+                ApplyDetailHeaderAppearance(entry.ExtractedHeaderArgb);
                 sourceIconHost.Content = new Image
                 {
                     Source = entry.Bitmap,
-                    Width = 28,
-                    Height = 28,
+                    Width = SearchWindowMetrics.DetailFallbackBadgeSize,
+                    Height = SearchWindowMetrics.DetailFallbackBadgeSize,
                     Stretch = Stretch.Uniform,
                 };
             }
@@ -172,19 +212,6 @@ internal static class PasteDetailDialog
                 _ = LoadSourceIconAsync(iconPath, requestSizePx, dispatcherQueue, () => isClosed, ApplySourceIcon);
             }
         }
-
-        var headerGrid = new Grid
-        {
-            ColumnSpacing = 12,
-            Padding = new Thickness(16, 12, 16, 12),
-            Background = ThemeBrushHelper.BrushFromArgb(headerBgArgb),
-        };
-        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        Grid.SetColumn(headerTextStack, 0);
-        Grid.SetColumn(sourceIconHost, 1);
-        headerGrid.Children.Add(headerTextStack);
-        headerGrid.Children.Add(sourceIconHost);
 
         // --- Body ---
         var bodyStack = new StackPanel
@@ -626,7 +653,6 @@ internal static class PasteDetailDialog
         Grid.SetRow(headerGrid, 0);
         rootGrid.Children.Add(headerGrid);
 
-        var topDivider = CreateDivider(palette);
         Grid.SetRow(topDivider, 1);
         rootGrid.Children.Add(topDivider);
 

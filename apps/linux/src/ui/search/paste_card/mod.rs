@@ -49,6 +49,7 @@ pub(crate) use body::clear_rich_text_doc_cache;
 pub(super) use context_menu::ContextMenuCoordinator;
 pub(super) use context_menu::show_paste_context_menu;
 pub(super) use drag::{build_card_drag_preview_paintable, build_drag_content_provider};
+pub(crate) use header::build_fallback_type_badge;
 pub(crate) use paintables::build_checkerboard_canvas;
 #[cfg(test)]
 pub(super) use tests::{
@@ -58,7 +59,7 @@ pub(super) use tests::{
 use body::{
     build_broken_image_fallback, build_card_body, build_file_body_parts, build_image_info_col,
 };
-use header::{build_card_header, build_source_icon_canvas};
+use header::{build_card_header, build_header_style_css, build_source_icon_canvas};
 use paintables::{SmartImagePaintable, build_smart_image_picture};
 
 pub type TranslateArgFn = Rc<dyn Fn(&str, &str, &str) -> String>;
@@ -139,6 +140,8 @@ pub struct RenderedCardHandle {
     pub card_size: i32,
     header_box: Option<gtk4::Box>,
     header_css_provider: RefCell<Option<gtk4::CssProvider>>,
+    header_time_label: Option<gtk4::Label>,
+    header_time_css_provider: RefCell<Option<gtk4::CssProvider>>,
     header_fg: Rc<Cell<ArgbColor>>,
     header_right_slot: Option<gtk4::Box>,
     pub source_icon_path: Option<String>,
@@ -229,19 +232,25 @@ impl RenderedCardHandle {
         let Some(header) = self.header_box.as_ref() else {
             return;
         };
-        let default_bg = ArgbColor::from_u32(palette.header_background_for_kind(self.card.kind));
-        let header_bg = icon.dominant_color.unwrap_or(default_bg);
-        let fg = header_bg.best_text_color();
-        self.header_fg.set(fg);
+        let (header_css, time_css, title_fg) =
+            build_header_style_css(icon.dominant_color, self.card.kind, palette);
+        self.header_fg.set(title_fg);
 
-        let css = format!(
-            "box.cp-card-header {{ background-color: {}; color: {}; padding-left: 16px; }}",
-            header_bg.to_css_rgba(),
-            fg.to_css_rgba()
+        let next_provider = replace_inline_css(
+            header,
+            self.header_css_provider.borrow().as_ref(),
+            &header_css,
         );
-        let next_provider =
-            replace_inline_css(header, self.header_css_provider.borrow().as_ref(), &css);
         *self.header_css_provider.borrow_mut() = Some(next_provider);
+
+        if let Some(time_label) = self.header_time_label.as_ref() {
+            let next_time_provider = replace_inline_css(
+                time_label,
+                self.header_time_css_provider.borrow().as_ref(),
+                &time_css,
+            );
+            *self.header_time_css_provider.borrow_mut() = Some(next_time_provider);
+        }
 
         if let Some(right_slot) = self.header_right_slot.as_ref()
             && let Some(surface) = icon.surface.as_ref()
@@ -426,6 +435,8 @@ pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
     let mut shimmer_bar = None;
     let mut header_box = None;
     let mut header_css_provider = None;
+    let mut header_time_label = None;
+    let mut header_time_css_provider = None;
     let mut header_fg = Rc::new(Cell::new(ArgbColor::WHITE));
     let mut header_right_slot = None;
     let mut media_slot = CardMediaSlot::None;
@@ -454,6 +465,8 @@ pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
         card_col.append(&header_parts.header);
         header_box = Some(header_parts.header);
         header_css_provider = Some(header_parts.css_provider);
+        header_time_label = header_parts.time_label;
+        header_time_css_provider = header_parts.time_css_provider;
         header_fg = header_parts.fg;
         header_right_slot = Some(header_parts.right_slot);
         editing_title = header_parts.editing_title;
@@ -517,6 +530,8 @@ pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
         card_size: metrics.card_size,
         header_box,
         header_css_provider: RefCell::new(header_css_provider),
+        header_time_label,
+        header_time_css_provider: RefCell::new(header_time_css_provider),
         header_fg,
         header_right_slot,
         source_icon_path: card.source_icon_path.clone(),
