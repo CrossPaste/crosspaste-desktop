@@ -38,7 +38,7 @@ Every item in the bottom horizontal search strip renders as a square card (`card
 
 - **Source-recognized header** (when `pasteData.source` has a cached app icon and dominant color extraction succeeds):
   - **Background color**: Adaptive solid color extracted by `DesktopIconColorExtractor`.
-  - **Foreground text color**: Computed automatically for WCAG contrast (`ColorAccessibility.getBestTextColor()`); title uses medium weight and relative time uses light weight at `0.78` alpha.
+  - **Foreground text color**: Resolved via shared `source_card_header_text_colors(background_argb, preferred_subtitle_alpha)` — picks whichever of black or white achieves higher WCAG contrast (`>= 4.58:1` across all sRGB colors), then composites the subtitle at `0.78` (cards) / `0.85` (detail) and raises opacity automatically up to `1.0` whenever needed so both title and subtitle satisfy WCAG AA (`>= 4.5:1`).
   - **Right (`SideAppSourceIcon`)**: Alpha-trimmed, 12%-bleed-cropped source app icon flush against the top-right edge spanning full `cardTitleHeight` (width capped at `0.45 × cardSize`).
 - **Fallback header** (when no source app icon / dominant color is available — intentional v3 visual upgrade shared via `crosspaste-ui-core::FallbackCardHeaderStyle` & `compute_fallback_header_badge_metrics` across macOS, Windows, and Linux cards and detail views):
   - **Surface**: Subtle vertical quiet tinted gradient (`bg_top → bg_bottom`) per `PasteKind` in Light & Dark themes, separated from the card body by a `0.5` hairline `divider_color` stroke.

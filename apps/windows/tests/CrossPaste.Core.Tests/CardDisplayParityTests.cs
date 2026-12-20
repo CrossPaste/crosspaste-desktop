@@ -638,5 +638,15 @@ public sealed class CardDisplayParityTests
         var compactBadge = SearchWindowMetrics.ComputeFallbackHeaderBadgeMetrics(new SearchWindowMetrics(250).CardTitleHeight);
         Assert.Equal(26.0, compactBadge.BadgeSize);
         Assert.Equal(8.0, compactBadge.TrailingPadding);
+
+        // Source-colored headers select higher-contrast ink and boost subtitle opacity to >= 4.5:1.
+        foreach (var (bg, alpha) in new[] { (0xFF44_A5E5u, 0.85), (0xFF3D_60CCu, 0.78), (0xFF76_7676u, 0.78) })
+        {
+            var ffiColors = ThemePaletteHelper.SourceCardHeaderTextColors(bg, alpha);
+            var managedColors = ThemePaletteHelper.CreateSourceCardHeaderTextColors(bg, alpha);
+            Assert.Equal(ffiColors, managedColors);
+            Assert.True(CardColorAccessibility.ContrastRatio(ffiColors.TitleColor, bg) >= 4.5);
+            Assert.True(CardColorAccessibility.ContrastRatio(ffiColors.SubtitleColor, bg) >= 4.5);
+        }
     }
 }

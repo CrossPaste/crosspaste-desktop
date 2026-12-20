@@ -735,20 +735,20 @@ internal sealed partial class PasteCardControl : UserControl
         _appliedHeaderState = nextState;
         if (sourceBgArgb is uint extractedBg)
         {
-            var headerFgArgb = SearchWindowMetrics.BestTextColorArgb(extractedBg);
+            var headerColors = ThemePaletteHelper.SourceCardHeaderTextColors(
+                extractedBg,
+                SearchWindowMetrics.SourceHeaderSubtitleAlpha);
             _headerBorder.Background = ThemeBrushHelper.BrushFromArgb(extractedBg);
             _headerBorder.BorderThickness = new Thickness(0);
             _headerBorder.BorderBrush = null;
-            var fgBrush = ThemeBrushHelper.BrushFromArgb(headerFgArgb);
+            var fgBrush = ThemeBrushHelper.BrushFromArgb(headerColors.TitleColor);
             _titleText.FontWeight = FontWeights.Medium;
             _titleText.Foreground = fgBrush;
             _titleEditBox.FontWeight = FontWeights.Medium;
             _titleEditBox.Foreground = fgBrush;
-            _titleEditBox.SelectionHighlightColor = ThemeBrushHelper.BrushFromArgb(headerFgArgb, 0.30);
+            _titleEditBox.SelectionHighlightColor = ThemeBrushHelper.BrushFromArgb(headerColors.TitleColor, 0.30);
             _relativeTimeText.FontWeight = FontWeights.Light;
-            _relativeTimeText.Foreground = ThemeBrushHelper.BrushFromArgb(
-                headerFgArgb,
-                SearchWindowMetrics.SourceHeaderSubtitleAlpha);
+            _relativeTimeText.Foreground = ThemeBrushHelper.BrushFromArgb(headerColors.SubtitleColor);
         }
         else
         {

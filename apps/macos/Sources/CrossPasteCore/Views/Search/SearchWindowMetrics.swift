@@ -23,8 +23,10 @@ public struct SearchWindowMetrics: Equatable, Sendable {
     public static let bottomBarHeight: CGFloat = 60
     /// Subtle bottom hairline divider separating quiet tinted fallback headers from card body.
     public static let fallbackHeaderDividerHeight: CGFloat = 0.5
-    /// Subtitle opacity over recognized app-sourced colored headers.
+    /// Preferred subtitle opacity over recognized app-sourced colored headers.
     public static let sourceHeaderSubtitleAlpha: Double = 0.78
+    /// Preferred metadata/subtitle opacity over recognized app-sourced colored detail headers.
+    public static let detailSourceHeaderSubtitleAlpha: Double = 0.85
     /// Detail sheet fallback squircle badge geometry (`32×32`, radius `9`, glyph `19`).
     public static let detailFallbackBadgeSize: CGFloat = 32
     public static let detailFallbackBadgeCornerRadius: CGFloat = 9
@@ -69,6 +71,18 @@ public struct SearchWindowMetrics: Equatable, Sendable {
             y: screenFrame.minY,
             width: screenFrame.width,
             height: metrics.windowHeight
+        )
+    }
+
+    /// Contrast-verified (`>= 4.5:1`) title and subtitle foreground colors for a source-recognized
+    /// card or detail header painted with `argb`, sourced directly from `crosspaste-ui-core::theme`.
+    public static func sourceCardHeaderTextColors(
+        forBackgroundArgb argb: Int32,
+        preferredSubtitleAlpha: Double
+    ) -> SourceCardHeaderTextColors {
+        CrossPasteFFI.sourceCardHeaderTextColors(
+            backgroundArgb: UInt32(bitPattern: argb),
+            preferredSubtitleAlpha: preferredSubtitleAlpha
         )
     }
 

@@ -345,6 +345,29 @@ pub fn fallback_card_header_style(kind: PasteKind, is_dark: bool) -> FallbackCar
     ui::fallback_card_header_style(kind.into(), is_dark).into()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct SourceCardHeaderTextColors {
+    pub title_color: u32,
+    pub subtitle_color: u32,
+}
+
+impl From<ui::SourceCardHeaderTextColors> for SourceCardHeaderTextColors {
+    fn from(value: ui::SourceCardHeaderTextColors) -> Self {
+        Self {
+            title_color: value.title_color,
+            subtitle_color: value.subtitle_color,
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn source_card_header_text_colors(
+    background_argb: u32,
+    preferred_subtitle_alpha: f64,
+) -> SourceCardHeaderTextColors {
+    ui::source_card_header_text_colors(background_argb, preferred_subtitle_alpha).into()
+}
+
 // MARK: - Color Formatting, Accessibility, Icon Extraction & Source Icon Cropping
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]

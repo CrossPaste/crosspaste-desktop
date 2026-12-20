@@ -505,7 +505,7 @@ scrollbar.horizontal.cp-strip-scrollbar > range > trough > slider:active {{
 .cp-card-header-time {{
     font-size: {card_time_font_px:.2}px;
     font-weight: 300;
-    opacity: 0.78;
+    opacity: 1.0;
 }}
 
 entry.cp-card-title-entry {{

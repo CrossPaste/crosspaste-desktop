@@ -118,8 +118,11 @@ pub const FALLBACK_HEADER_TRAILING_PADDING_MAX: f64 = 14.0;
 pub const FALLBACK_HEADER_BADGE_BORDER_WIDTH: f64 = 0.75;
 /// Bottom hairline divider thickness separating a quiet tinted fallback header from card body (`0.5 dp`).
 pub const FALLBACK_HEADER_DIVIDER_HEIGHT: f64 = 0.5;
-/// Subtitle opacity over recognized app-sourced colored headers to preserve visual hierarchy.
+/// Preferred subtitle opacity over recognized app-sourced colored card headers (raised
+/// automatically by `source_card_header_text_colors` when needed to satisfy WCAG AA 4.5:1).
 pub const SOURCE_HEADER_SUBTITLE_ALPHA: f64 = 0.78;
+/// Preferred metadata/subtitle opacity over recognized app-sourced colored detail headers.
+pub const DETAIL_SOURCE_HEADER_SUBTITLE_ALPHA: f64 = 0.85;
 /// Detail dialog fallback squircle badge metrics (`32×32`, radius `9`, glyph `19`).
 pub const DETAIL_FALLBACK_BADGE_SIZE: f64 = 32.0;
 pub const DETAIL_FALLBACK_BADGE_CORNER_RADIUS: f64 = 9.0;

@@ -15,6 +15,7 @@
 //! - `app/src/commonMain/kotlin/com/crosspaste/ui/base/PasteTypeColors.kt`
 //! - `app/src/commonMain/kotlin/com/crosspaste/paste/PasteTypeExt.kt`
 
+use crate::color::{BLACK_ARGB, WHITE_ARGB, composite_over, contrast_ratio};
 use crate::model::PasteKind;
 use crate::settings::ThemeMode;
 
@@ -578,6 +579,75 @@ pub fn fallback_card_header_style(kind: PasteKind, is_dark: bool) -> FallbackCar
     FallbackCardHeaderStyle::for_kind(kind, is_dark)
 }
 
+/// Contrast-verified title and subtitle foreground colors for a source-recognized card or detail
+/// header painted with an extracted dominant app-icon background color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceCardHeaderTextColors {
+    /// Higher-contrast opaque black or white title foreground (`>= 4.58:1` on every sRGB color).
+    pub title_color: ArgbColor,
+    /// Opaque composited subtitle foreground guaranteed to meet WCAG AA (`>= 4.5:1`) over
+    /// `background_argb`, raising alpha from `preferred_subtitle_alpha` up to `1.0` when needed.
+    pub subtitle_color: ArgbColor,
+}
+
+/// Resolves WCAG AA (`>= 4.5:1`) title and subtitle foreground colors for a source-recognized
+/// header painted with `background_argb`.
+///
+/// Picks whichever of pure black or pure white yields higher WCAG contrast on `background_argb`,
+/// then composites that foreground at `preferred_subtitle_alpha` over the opaque background and
+/// increases alpha toward `1.0` only as much as needed to reach `4.5:1`.
+pub fn source_card_header_text_colors(
+    background_argb: ArgbColor,
+    preferred_subtitle_alpha: f64,
+) -> SourceCardHeaderTextColors {
+    const MIN_CONTRAST: f64 = 4.5;
+    let opaque_bg = background_argb | 0xFF00_0000;
+    let black_contrast = contrast_ratio(opaque_bg, BLACK_ARGB);
+    let white_contrast = contrast_ratio(opaque_bg, WHITE_ARGB);
+    let title_color = if black_contrast > white_contrast {
+        BLACK_ARGB
+    } else {
+        WHITE_ARGB
+    };
+
+    let start_alpha = if preferred_subtitle_alpha.is_finite() {
+        preferred_subtitle_alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let start_byte = (start_alpha * 255.0).round() as u32;
+    let initial = composite_over((start_byte << 24) | (title_color & 0x00FF_FFFF), opaque_bg);
+    if contrast_ratio(initial, opaque_bg) >= MIN_CONTRAST {
+        return SourceCardHeaderTextColors {
+            title_color,
+            subtitle_color: initial,
+        };
+    }
+
+    // Contrast against `opaque_bg` increases monotonically as alpha steps from `start_byte` to 255.
+    let mut lo = start_byte;
+    let mut hi = 255u32;
+    let mut best = title_color;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = composite_over((mid << 24) | (title_color & 0x00FF_FFFF), opaque_bg);
+        if contrast_ratio(candidate, opaque_bg) >= MIN_CONTRAST {
+            best = candidate;
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        } else {
+            lo = mid + 1;
+        }
+    }
+
+    SourceCardHeaderTextColors {
+        title_color,
+        subtitle_color: best,
+    }
+}
+
 /// Per-`PasteKind` single-color palette for card headers (`LIGHT_SIDE_BAR` / `DARK_SIDE_BAR`)
 /// and accent tint (`SIDE_ICON`), aligned with [`FallbackCardHeaderStyle`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -936,5 +1006,35 @@ mod tests {
                 );
             }
         }
+
+        // Source-recognized extracted header backgrounds must satisfy WCAG AA (>= 4.5:1) for both
+        // title and subtitle across bright blues, medium blues, mid-grays, and extremes.
+        for bg in [
+            0xFF44_A5E5u32, // #0099FF extracted sky blue (black gives 7.76:1 vs white 2.71:1)
+            0xFF3D_60CCu32, // #0033CC extracted blue (white 5.61:1; 0.78 alpha needs boost)
+            0xFF76_7676u32, // mid-gray near WCAG crossover
+            0xFFFF_FFFFu32,
+            0xFF00_0000u32,
+        ] {
+            for alpha in [0.78, 0.85] {
+                let colors = source_card_header_text_colors(bg, alpha);
+                assert!(
+                    contrast_ratio(colors.title_color, bg) >= 4.5,
+                    "source title contrast below 4.5:1 for #{bg:08X}"
+                );
+                assert!(
+                    contrast_ratio(colors.subtitle_color, bg) >= 4.5,
+                    "source subtitle contrast below 4.5:1 for #{bg:08X} at alpha={alpha}"
+                );
+            }
+        }
+        assert_eq!(
+            source_card_header_text_colors(0xFF44_A5E5, 0.85).title_color,
+            BLACK_ARGB
+        );
+        assert_eq!(
+            source_card_header_text_colors(0xFF3D_60CC, 0.78).title_color,
+            WHITE_ARGB
+        );
     }
 }

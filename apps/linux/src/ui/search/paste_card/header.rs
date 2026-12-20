@@ -2,7 +2,7 @@
 
 use crosspaste_ui_core::{
     FallbackCardHeaderBadgeMetrics, SOURCE_HEADER_SUBTITLE_ALPHA,
-    compute_fallback_header_badge_metrics,
+    compute_fallback_header_badge_metrics, source_card_header_text_colors,
 };
 
 use super::*;
@@ -37,18 +37,19 @@ pub(super) fn build_header_style_css(
     palette: ThemePalette,
 ) -> (String, String, ArgbColor) {
     if let Some(bg) = source_bg {
-        let fg = bg.best_text_color();
+        let colors = source_card_header_text_colors(bg.to_u32(), SOURCE_HEADER_SUBTITLE_ALPHA);
+        let title_fg = ArgbColor::from_u32(colors.title_color);
+        let subtitle_fg = ArgbColor::from_u32(colors.subtitle_color);
         let header_css = format!(
             "box.cp-card-header {{ background-image: none; background-color: {}; color: {}; box-shadow: none; padding-left: 16px; }}",
             bg.to_css_rgba(),
-            fg.to_css_rgba(),
+            title_fg.to_css_rgba(),
         );
         let time_css = format!(
-            "label.cp-card-header-time {{ color: {}; font-weight: 300; opacity: {:.2}; }}",
-            fg.to_css_rgba(),
-            SOURCE_HEADER_SUBTITLE_ALPHA,
+            "label.cp-card-header-time {{ color: {}; font-weight: 300; opacity: 1.0; }}",
+            subtitle_fg.to_css_rgba(),
         );
-        (header_css, time_css, fg)
+        (header_css, time_css, title_fg)
     } else {
         let style = palette.fallback_card_header_for_kind(kind);
         let bg_top = ArgbColor::from_u32(style.bg_top);

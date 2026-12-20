@@ -30,6 +30,7 @@ public readonly record struct SearchWindowMetrics
     public const double MaxSideIconWidthRatio = 0.45;
     public const double FallbackHeaderDividerHeight = 0.5;
     public const double SourceHeaderSubtitleAlpha = 0.78;
+    public const double DetailSourceHeaderSubtitleAlpha = 0.85;
     public const double DetailFallbackBadgeSize = 32.0;
     public const double DetailFallbackBadgeCornerRadius = 9.0;
     public const double DetailFallbackBadgeGlyphSize = 19.0;

@@ -106,9 +106,12 @@ public struct PasteDetailSheetView: View {
         let titleColor: Color
         let subtitleColor: Color
         if let sourceBgArgb {
-            let fg = SearchWindowMetrics.bestTextColor(forBackgroundArgb: sourceBgArgb)
-            titleColor = fg
-            subtitleColor = fg.opacity(0.85)
+            let colors = SearchWindowMetrics.sourceCardHeaderTextColors(
+                forBackgroundArgb: sourceBgArgb,
+                preferredSubtitleAlpha: SearchWindowMetrics.detailSourceHeaderSubtitleAlpha
+            )
+            titleColor = Color(argb: colors.titleColor)
+            subtitleColor = Color(argb: colors.subtitleColor)
         } else {
             titleColor = Color(argb: fallbackStyle.titleColor)
             subtitleColor = Color(argb: fallbackStyle.subtitleColor)

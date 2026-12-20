@@ -16,9 +16,10 @@ use std::time::Duration;
 
 use crosspaste_ui_core::{
     DETAIL_FALLBACK_BADGE_CORNER_RADIUS, DETAIL_FALLBACK_BADGE_GLYPH_SIZE,
-    DETAIL_FALLBACK_BADGE_SIZE, DETAIL_TEXT_PREVIEW_MAX_CHARS, FALLBACK_HEADER_BADGE_BORDER_WIDTH,
-    FallbackCardHeaderBadgeMetrics, PasteDetailViewModel, PasteKind, PasteTagViewModel,
-    ThemePalette, sanitize_bounded_display_text_cow,
+    DETAIL_FALLBACK_BADGE_SIZE, DETAIL_SOURCE_HEADER_SUBTITLE_ALPHA, DETAIL_TEXT_PREVIEW_MAX_CHARS,
+    FALLBACK_HEADER_BADGE_BORDER_WIDTH, FallbackCardHeaderBadgeMetrics, PasteDetailViewModel,
+    PasteKind, PasteTagViewModel, ThemePalette, sanitize_bounded_display_text_cow,
+    source_card_header_text_colors,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -121,16 +122,19 @@ pub fn open_paste_detail_dialog(
     let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
     header.add_css_class("cp-detail-header");
     header.set_valign(gtk4::Align::Start);
-    if let Some(bg) = source_bg {
-        let header_fg = bg.best_text_color();
+    let subtitle_fg = if let Some(bg) = source_bg {
+        let colors =
+            source_card_header_text_colors(bg.to_u32(), DETAIL_SOURCE_HEADER_SUBTITLE_ALPHA);
+        let title_fg = ArgbColor::from_u32(colors.title_color);
         apply_inline_css(
             &header,
             &format!(
                 "box.cp-detail-header {{ background-image: none; background-color: {}; color: {}; box-shadow: none; }}",
                 bg.to_css_rgba(),
-                header_fg.to_css_rgba(),
+                title_fg.to_css_rgba(),
             ),
         );
+        ArgbColor::from_u32(colors.subtitle_color)
     } else {
         let bg_top = ArgbColor::from_u32(fallback_style.bg_top);
         let bg_bottom = ArgbColor::from_u32(fallback_style.bg_bottom);
@@ -147,7 +151,8 @@ pub fn open_paste_detail_dialog(
                 divider.to_css_rgba(),
             ),
         );
-    }
+        ArgbColor::from_u32(fallback_style.subtitle_color)
+    };
 
     if let Some(icon) = input.cached_source_icon
         && let Some(surface) = icon.surface.clone()
@@ -228,15 +233,13 @@ pub fn open_paste_detail_dialog(
         sub.add_css_class("cp-detail-subtitle");
         sub.set_xalign(0.0);
         sub.set_ellipsize(pango::EllipsizeMode::End);
-        if source_bg.is_none() {
-            apply_inline_css(
-                &sub,
-                &format!(
-                    "label.cp-detail-subtitle {{ color: {}; opacity: 1.0; }}",
-                    ArgbColor::from_u32(fallback_style.subtitle_color).to_css_rgba(),
-                ),
-            );
-        }
+        apply_inline_css(
+            &sub,
+            &format!(
+                "label.cp-detail-subtitle {{ color: {}; opacity: 1.0; }}",
+                subtitle_fg.to_css_rgba(),
+            ),
+        );
         header_text_col.append(&sub);
     }
     header.append(&header_text_col);

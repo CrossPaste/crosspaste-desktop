@@ -154,10 +154,12 @@ internal static class PasteDetailDialog
         {
             if (sourceBgArgb is uint extractedBg)
             {
-                var fgArgb = CardColorAccessibility.BestTextColorArgb(extractedBg);
+                var headerColors = ThemePaletteHelper.SourceCardHeaderTextColors(
+                    extractedBg,
+                    SearchWindowMetrics.DetailSourceHeaderSubtitleAlpha);
                 headerGrid.Background = ThemeBrushHelper.BrushFromArgb(extractedBg);
-                titleText.Foreground = ThemeBrushHelper.BrushFromArgb(fgArgb);
-                metaText.Foreground = ThemeBrushHelper.BrushFromArgb(fgArgb, 0.85);
+                titleText.Foreground = ThemeBrushHelper.BrushFromArgb(headerColors.TitleColor);
+                metaText.Foreground = ThemeBrushHelper.BrushFromArgb(headerColors.SubtitleColor);
                 topDivider.Height = 1;
                 topDivider.Background = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OutlineVariant, 0.55);
             }

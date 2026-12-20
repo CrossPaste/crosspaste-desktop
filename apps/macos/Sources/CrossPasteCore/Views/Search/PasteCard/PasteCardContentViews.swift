@@ -74,10 +74,13 @@ extension PasteCardRowView {
         let titleWeight: Font.Weight
         let subtitleWeight: Font.Weight
         if let sourceBgArgb {
-            let fg = CardColorAccessibility.bestTextColor(forBackgroundArgb: sourceBgArgb)
-            titleColor = fg
-            subtitleColor = fg.opacity(SearchWindowMetrics.sourceHeaderSubtitleAlpha)
-            editorNSColor = CardColorAccessibility.bestNSColor(forBackgroundArgb: sourceBgArgb)
+            let colors = SearchWindowMetrics.sourceCardHeaderTextColors(
+                forBackgroundArgb: sourceBgArgb,
+                preferredSubtitleAlpha: SearchWindowMetrics.sourceHeaderSubtitleAlpha
+            )
+            titleColor = Color(argb: colors.titleColor)
+            subtitleColor = Color(argb: colors.subtitleColor)
+            editorNSColor = NSColor(argb: colors.titleColor)
             titleWeight = .medium
             subtitleWeight = .light
         } else {

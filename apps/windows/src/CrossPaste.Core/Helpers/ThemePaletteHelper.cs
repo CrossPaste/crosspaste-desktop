@@ -58,6 +58,108 @@ public static class ThemePaletteHelper
     };
 
     /// <summary>
+    /// Resolves contrast-verified (&gt;= 4.5:1) title and subtitle colors for a source-recognized
+    /// header painted with <paramref name="backgroundArgb"/>, sourced from
+    /// <c>crosspaste-ui-core::theme</c> with a managed offline fallback.
+    /// </summary>
+    public static SourceCardHeaderTextColors SourceCardHeaderTextColors(
+        uint backgroundArgb,
+        double preferredSubtitleAlpha)
+    {
+        try
+        {
+            return CrosspasteFfiMethods.SourceCardHeaderTextColors(backgroundArgb, preferredSubtitleAlpha);
+        }
+        catch (Exception ex) when (
+            ex is DllNotFoundException
+            || (ex is TypeInitializationException tie
+                && tie.InnerException is DllNotFoundException or EntryPointNotFoundException))
+        {
+            return CreateSourceCardHeaderTextColors(backgroundArgb, preferredSubtitleAlpha);
+        }
+    }
+
+    public static SourceCardHeaderTextColors CreateSourceCardHeaderTextColors(
+        uint backgroundArgb,
+        double preferredSubtitleAlpha)
+    {
+        const double MinContrast = 4.5;
+        const uint BlackArgb = 0xFF00_0000u;
+        const uint WhiteArgb = 0xFFFF_FFFFu;
+
+        static double SrgbToLinear(double c) =>
+            c <= 0.04045 ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4);
+
+        static double RelativeLuminance(uint argb)
+        {
+            var r = ((argb >> 16) & 0xFF) / 255.0;
+            var g = ((argb >> 8) & 0xFF) / 255.0;
+            var b = (argb & 0xFF) / 255.0;
+            return 0.2126 * SrgbToLinear(r) + 0.7152 * SrgbToLinear(g) + 0.0722 * SrgbToLinear(b);
+        }
+
+        static double Contrast(uint a, uint b)
+        {
+            var l1 = RelativeLuminance(a);
+            var l2 = RelativeLuminance(b);
+            return (Math.Max(l1, l2) + 0.05) / (Math.Min(l1, l2) + 0.05);
+        }
+
+        static uint CompositeOverOpaque(uint fgWithAlpha, uint opaqueBg)
+        {
+            var fa = ((fgWithAlpha >> 24) & 0xFF) / 255.0;
+            if (fa >= 1.0) return fgWithAlpha;
+            if (fa <= 0.0) return opaqueBg;
+            var fr = ((fgWithAlpha >> 16) & 0xFF) / 255.0;
+            var fg = ((fgWithAlpha >> 8) & 0xFF) / 255.0;
+            var fb = (fgWithAlpha & 0xFF) / 255.0;
+            var br = ((opaqueBg >> 16) & 0xFF) / 255.0;
+            var bg = ((opaqueBg >> 8) & 0xFF) / 255.0;
+            var bb = (opaqueBg & 0xFF) / 255.0;
+            var outR = (uint)Math.Round(Math.Clamp(fr * fa + br * (1.0 - fa), 0.0, 1.0) * 255.0, MidpointRounding.AwayFromZero);
+            var outG = (uint)Math.Round(Math.Clamp(fg * fa + bg * (1.0 - fa), 0.0, 1.0) * 255.0, MidpointRounding.AwayFromZero);
+            var outB = (uint)Math.Round(Math.Clamp(fb * fa + bb * (1.0 - fa), 0.0, 1.0) * 255.0, MidpointRounding.AwayFromZero);
+            return 0xFF00_0000u | (outR << 16) | (outG << 8) | outB;
+        }
+
+        var opaqueBg = backgroundArgb | 0xFF00_0000u;
+        var titleColor = Contrast(opaqueBg, BlackArgb) > Contrast(opaqueBg, WhiteArgb)
+            ? BlackArgb
+            : WhiteArgb;
+
+        var startAlpha = double.IsFinite(preferredSubtitleAlpha)
+            ? Math.Clamp(preferredSubtitleAlpha, 0.0, 1.0)
+            : 1.0;
+        var startByte = (uint)Math.Round(startAlpha * 255.0, MidpointRounding.AwayFromZero);
+        var initial = CompositeOverOpaque((startByte << 24) | (titleColor & 0x00FF_FFFFu), opaqueBg);
+        if (Contrast(initial, opaqueBg) >= MinContrast)
+        {
+            return new SourceCardHeaderTextColors(titleColor, initial);
+        }
+
+        var lo = startByte;
+        var hi = 255u;
+        var best = titleColor;
+        while (lo <= hi)
+        {
+            var mid = lo + (hi - lo) / 2;
+            var candidate = CompositeOverOpaque((mid << 24) | (titleColor & 0x00FF_FFFFu), opaqueBg);
+            if (Contrast(candidate, opaqueBg) >= MinContrast)
+            {
+                best = candidate;
+                if (mid == 0) break;
+                hi = mid - 1;
+            }
+            else
+            {
+                lo = mid + 1;
+            }
+        }
+
+        return new SourceCardHeaderTextColors(titleColor, best);
+    }
+
+    /// <summary>
     /// Resolves the fallback card/detail header visual style (Quiet Tinted Surface + floating
     /// app-style solid squircle badge) from <c>crosspaste-ui-core::theme</c>, with a managed
     /// fallback for offline unit tests running without <c>crosspaste_ffi.dll</c>.
