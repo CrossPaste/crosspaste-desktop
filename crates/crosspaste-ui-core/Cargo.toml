@@ -29,6 +29,5 @@ uuid = { workspace = true }
 [dev-dependencies]
 crosspaste-crypto = { path = "../crosspaste-crypto" }
 crosspaste-storage = { path = "../crosspaste-storage" }
-fluent-syntax = { workspace = true }
 indexmap = { workspace = true }
 tempfile = { workspace = true }

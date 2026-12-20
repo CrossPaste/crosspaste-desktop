@@ -14,8 +14,8 @@ publish = false
 base64 = "0.22"
 ego-tree = "0.11"
 encoding_rs = "0.8"
-fluent-bundle = "0.15"
-fluent-syntax = "0.11"
+fluent-bundle = "0.16"
+fluent-syntax = "0.12"
 html5ever = "0.40"
 idna = "1"
 indexmap = { version = "2", features = ["serde"] }
