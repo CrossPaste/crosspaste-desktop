@@ -315,7 +315,7 @@ jobs:
           python-version: "3.12"
 
       - name: Download macOS artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: macos-dist-*
           merge-multiple: true
