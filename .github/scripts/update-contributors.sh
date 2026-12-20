@@ -4,9 +4,15 @@ set -euo pipefail
 REPO="${1:-CrossPaste/crosspaste-desktop}"
 cd "$(dirname "$0")/../.."
 
+# Contributors omitted by GitHub's /contributors API (e.g. co-authored commits
+# with unlinked noreply emails). Kept here so future runs do not drop them.
+EXTRA_LOGINS=(
+  "Pandas886" # Co-authored-by in #4351
+)
+
 logins=()
-while read -r login; do
-  logins+=("$login")
+while IFS= read -r login; do
+  [ -n "$login" ] && logins+=("$login")
 done < <(gh api "repos/${REPO}/contributors?per_page=100" --paginate --jq '.[] | select(.type == "User") | .login')
 
 if [ ${#logins[@]} -eq 0 ]; then
@@ -14,9 +20,19 @@ if [ ${#logins[@]} -eq 0 ]; then
   exit 1
 fi
 
-if [ -n "${ENSURE_LOGIN:-}" ] && ! printf '%s\n' "${logins[@]}" | grep -qxF "$ENSURE_LOGIN"; then
-  logins+=("$ENSURE_LOGIN")
-fi
+add_login_if_missing() {
+  local candidate="$1"
+  [ -n "$candidate" ] || return 0
+  if ! grep -iFx -- "$candidate" >/dev/null <<< "$(printf '%s\n' "${logins[@]}")"; then
+    logins+=("$candidate")
+  fi
+}
+
+for login in "${EXTRA_LOGINS[@]+"${EXTRA_LOGINS[@]}"}"; do
+  add_login_if_missing "$login"
+done
+
+add_login_if_missing "${ENSURE_LOGIN:-}"
 
 html=""
 for login in "${logins[@]}"; do
