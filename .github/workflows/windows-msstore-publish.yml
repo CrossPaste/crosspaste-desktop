@@ -38,12 +38,35 @@ jobs:
       - name: Configure msstore-cli
         if: ${{ !inputs.dry_run }}
         shell: pwsh
+        env:
+          MSSTORE_TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID || secrets.WINDOWS_TENANT_ID }}
+          MSSTORE_SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID || secrets.WINDOWS_SELLER_ID }}
+          MSSTORE_CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID || secrets.WINDOWS_CLIENT_ID }}
+          MSSTORE_CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET || secrets.WINDOWS_CLIENT_SECRET }}
         run: |
+          $missing = @()
+          foreach ($entry in @(
+            @{ Env = "MSSTORE_TENANT_ID"; Fallback = "WINDOWS_TENANT_ID" },
+            @{ Env = "MSSTORE_SELLER_ID"; Fallback = "WINDOWS_SELLER_ID" },
+            @{ Env = "MSSTORE_CLIENT_ID"; Fallback = "WINDOWS_CLIENT_ID" },
+            @{ Env = "MSSTORE_CLIENT_SECRET"; Fallback = "WINDOWS_CLIENT_SECRET" }
+          )) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($entry.Env))) {
+              $missing += "$($entry.Env) (or legacy $($entry.Fallback))"
+            }
+          }
+          if ($missing.Count -gt 0) {
+            throw "Missing required Microsoft Store secret(s): $($missing -join ', ')"
+          }
+
           msstore reconfigure `
-            --tenantId "${{ secrets.MSSTORE_TENANT_ID }}" `
-            --sellerId "${{ secrets.MSSTORE_SELLER_ID }}" `
-            --clientId "${{ secrets.MSSTORE_CLIENT_ID }}" `
-            --clientSecret "${{ secrets.MSSTORE_CLIENT_SECRET }}"
+            --tenantId $env:MSSTORE_TENANT_ID `
+            --sellerId $env:MSSTORE_SELLER_ID `
+            --clientId $env:MSSTORE_CLIENT_ID `
+            --clientSecret $env:MSSTORE_CLIENT_SECRET
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
 
       - name: Run Store publish script
         shell: bash
