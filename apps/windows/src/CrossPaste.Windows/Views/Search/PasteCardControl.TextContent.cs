@@ -119,15 +119,11 @@ internal sealed partial class PasteCardControl
 
     private static UIElement BuildDefaultSideTypeIcon(PasteKind kind, ThemePalette palette, SearchWindowMetrics metrics)
     {
-        var badgeMetrics = SearchWindowMetrics.ComputeFallbackHeaderBadgeMetrics(metrics.CardTitleHeight);
-        return ThemeBrushHelper.BuildFallbackTypeBadge(
+        var iconMetrics = SearchWindowMetrics.ComputeFallbackHeaderIconMetrics(metrics.CardTitleHeight);
+        return ThemeBrushHelper.BuildFallbackBleedHeaderIcon(
             kind: kind,
             isDark: palette.IsDark,
-            badgeSize: badgeMetrics.BadgeSize,
-            cornerRadius: badgeMetrics.CornerRadius,
-            glyphSize: badgeMetrics.GlyphSize,
-            borderWidth: badgeMetrics.BorderWidth,
-            trailingMargin: badgeMetrics.TrailingPadding);
+            metrics: iconMetrics);
     }
 
     private UIElement BuildContentArea(

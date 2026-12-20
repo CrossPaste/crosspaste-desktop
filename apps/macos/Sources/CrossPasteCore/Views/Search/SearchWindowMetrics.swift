@@ -92,10 +92,10 @@ public struct SearchWindowMetrics: Equatable, Sendable {
         CrossPasteFFI.fallbackCardHeaderStyle(kind: kind, isDark: isDark)
     }
 
-    /// Proportional floating squircle badge geometry for `titleHeight` sourced directly from
-    /// `crosspaste-ui-core::layout_metrics`.
-    public static func fallbackHeaderBadgeMetrics(forTitleHeight titleHeight: CGFloat) -> FallbackCardHeaderBadgeMetrics {
-        CrossPasteFFI.computeFallbackHeaderBadgeMetrics(cardTitleHeight: Double(titleHeight))
+    /// Exact `sideCardCrop`-proportioned bleed squircle icon metrics for `titleHeight`, matching
+    /// `SideAppSourceIcon`'s trailing `88:76` footprint (`crosspaste-ui-core::layout_metrics`).
+    public static func fallbackHeaderIconMetrics(forTitleHeight titleHeight: CGFloat) -> FallbackCardHeaderIconMetrics {
+        CrossPasteFFI.computeFallbackHeaderIconMetrics(cardTitleHeight: Double(titleHeight))
     }
 
     /// Fallback card header ARGB values sourced from the shared Rust `ThemePalette`

@@ -15,11 +15,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crosspaste_ui_core::{
-    DETAIL_FALLBACK_BADGE_CORNER_RADIUS, DETAIL_FALLBACK_BADGE_GLYPH_SIZE,
     DETAIL_FALLBACK_BADGE_SIZE, DETAIL_SOURCE_HEADER_SUBTITLE_ALPHA, DETAIL_TEXT_PREVIEW_MAX_CHARS,
-    FALLBACK_HEADER_BADGE_BORDER_WIDTH, FallbackCardHeaderBadgeMetrics, PasteDetailViewModel,
-    PasteKind, PasteTagViewModel, ThemePalette, sanitize_bounded_display_text_cow,
-    source_card_header_text_colors,
+    PasteDetailViewModel, PasteKind, PasteTagViewModel, ThemePalette,
+    sanitize_bounded_display_text_cow, source_card_header_text_colors,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -176,18 +174,7 @@ pub fn open_paste_detail_dialog(
         });
         header.append(&area);
     } else {
-        let badge = build_fallback_type_badge(
-            detail.kind,
-            input.palette.is_dark,
-            FallbackCardHeaderBadgeMetrics {
-                badge_size: DETAIL_FALLBACK_BADGE_SIZE,
-                corner_radius: DETAIL_FALLBACK_BADGE_CORNER_RADIUS,
-                glyph_size: DETAIL_FALLBACK_BADGE_GLYPH_SIZE,
-                trailing_padding: 0.0,
-                border_width: FALLBACK_HEADER_BADGE_BORDER_WIDTH,
-            },
-        );
-        badge.set_halign(gtk4::Align::Start);
+        let badge = build_fallback_type_badge(detail.kind, input.palette.is_dark);
         header.append(&badge);
     }
 

@@ -115,34 +115,51 @@ public readonly record struct SearchWindowMetrics
         double.IsNaN(height) ? DefaultHeight : Math.Clamp(height, MinHeight, MaxHeight);
 
     /// <summary>
-    /// Computes proportional floating squircle badge metrics for fallback card headers from
-    /// <c>crosspaste-ui-core::layout_metrics</c>, with a managed fallback when running offline tests.
+    /// Computes exact <c>sideCardCrop</c>-proportioned bleed squircle icon metrics for fallback
+    /// card headers from <c>crosspaste-ui-core::layout_metrics</c>, with a managed offline fallback.
     /// </summary>
-    public static FallbackCardHeaderBadgeMetrics ComputeFallbackHeaderBadgeMetrics(double cardTitleHeight)
+    public static FallbackCardHeaderIconMetrics ComputeFallbackHeaderIconMetrics(double cardTitleHeight)
     {
         try
         {
-            return CrosspasteFfiMethods.ComputeFallbackHeaderBadgeMetrics(cardTitleHeight);
+            return CrosspasteFfiMethods.ComputeFallbackHeaderIconMetrics(cardTitleHeight);
         }
         catch (Exception ex) when (
             ex is DllNotFoundException
             || (ex is TypeInitializationException tie
                 && tie.InnerException is DllNotFoundException or EntryPointNotFoundException))
         {
-            var safeH = double.IsFinite(cardTitleHeight) && cardTitleHeight > 0.0
-                ? cardTitleHeight
-                : DefaultCardTitleHeight;
-            var badgeSize = Math.Clamp(Math.Round(safeH * 0.60, MidpointRounding.AwayFromZero), 26.0, 46.0);
-            var cornerRadius = Math.Round(badgeSize * 0.27, MidpointRounding.AwayFromZero);
-            var glyphSize = Math.Round(badgeSize * 0.61, MidpointRounding.AwayFromZero);
-            var trailingPadding = Math.Clamp(Math.Round(safeH * 0.20, MidpointRounding.AwayFromZero), 8.0, 14.0);
-            return new FallbackCardHeaderBadgeMetrics(
-                BadgeSize: badgeSize,
-                CornerRadius: cornerRadius,
-                GlyphSize: glyphSize,
-                TrailingPadding: trailingPadding,
-                BorderWidth: 0.75);
+            return CreateFallbackHeaderIconMetrics(cardTitleHeight);
         }
+    }
+
+    public static FallbackCardHeaderIconMetrics CreateFallbackHeaderIconMetrics(double cardTitleHeight)
+    {
+        var safeH = double.IsFinite(cardTitleHeight) && cardTitleHeight > 0.0
+            ? cardTitleHeight
+            : DefaultCardTitleHeight;
+        const double bleedCrop = 0.12;
+        const double visibleHeightRatio = 1.0 - 2.0 * bleedCrop; // 0.76
+        const double visibleWidthRatio = 1.0 - bleedCrop;        // 0.88
+        const double iconInsetFraction = 0.072;
+        var virtualCanvas = safeH / visibleHeightRatio;
+        var slotWidth = Math.Round(safeH * (visibleWidthRatio / visibleHeightRatio), MidpointRounding.AwayFromZero);
+        var virtualSize = virtualCanvas * (1.0 - 2.0 * iconInsetFraction);
+        var bodyBleed = Math.Max(0.0, (virtualSize - safeH) * 0.5);
+        var visibleBodyWidth = virtualSize - bodyBleed;
+        var leadingInset = Math.Max(0.0, slotWidth - visibleBodyWidth);
+        var cornerRadius = virtualSize * 0.255;
+        var glyphSize = Math.Round(safeH * 0.54, MidpointRounding.AwayFromZero);
+        var glyphTrailingPadding = bodyBleed * 0.45 * 2.0;
+        return new FallbackCardHeaderIconMetrics(
+            SlotWidth: slotWidth,
+            SlotHeight: safeH,
+            VirtualSize: virtualSize,
+            LeadingInset: leadingInset,
+            CornerRadius: cornerRadius,
+            GlyphSize: glyphSize,
+            GlyphTrailingPadding: glyphTrailingPadding,
+            BorderWidth: 1.0);
     }
 
     /// <summary>

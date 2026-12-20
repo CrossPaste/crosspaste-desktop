@@ -84,21 +84,27 @@ impl From<ui::SearchWindowLayoutMetrics> for SearchWindowLayoutMetrics {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
-pub struct FallbackCardHeaderBadgeMetrics {
-    pub badge_size: f64,
+pub struct FallbackCardHeaderIconMetrics {
+    pub slot_width: f64,
+    pub slot_height: f64,
+    pub virtual_size: f64,
+    pub leading_inset: f64,
     pub corner_radius: f64,
     pub glyph_size: f64,
-    pub trailing_padding: f64,
+    pub glyph_trailing_padding: f64,
     pub border_width: f64,
 }
 
-impl From<ui::FallbackCardHeaderBadgeMetrics> for FallbackCardHeaderBadgeMetrics {
-    fn from(value: ui::FallbackCardHeaderBadgeMetrics) -> Self {
+impl From<ui::FallbackCardHeaderIconMetrics> for FallbackCardHeaderIconMetrics {
+    fn from(value: ui::FallbackCardHeaderIconMetrics) -> Self {
         Self {
-            badge_size: value.badge_size,
+            slot_width: value.slot_width,
+            slot_height: value.slot_height,
+            virtual_size: value.virtual_size,
+            leading_inset: value.leading_inset,
             corner_radius: value.corner_radius,
             glyph_size: value.glyph_size,
-            trailing_padding: value.trailing_padding,
+            glyph_trailing_padding: value.glyph_trailing_padding,
             border_width: value.border_width,
         }
     }
@@ -533,10 +539,10 @@ pub fn theme_mode_slider_index(mode: ThemeMode) -> i32 {
 }
 
 #[uniffi::export]
-pub fn compute_fallback_header_badge_metrics(
+pub fn compute_fallback_header_icon_metrics(
     card_title_height: f64,
-) -> FallbackCardHeaderBadgeMetrics {
-    ui::compute_fallback_header_badge_metrics(card_title_height).into()
+) -> FallbackCardHeaderIconMetrics {
+    ui::compute_fallback_header_icon_metrics(card_title_height).into()
 }
 
 #[uniffi::export]

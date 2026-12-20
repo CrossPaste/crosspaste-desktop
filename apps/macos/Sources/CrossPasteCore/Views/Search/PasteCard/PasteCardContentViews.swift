@@ -3,8 +3,8 @@ import CrossPasteFFI
 import ObjectiveC
 import SwiftUI
 
-/// Floating app-style solid squircle badge rendered in the top-right of clipboard cards and
-/// detail sheets when no recognized source app icon is available.
+/// Floating app-style solid squircle badge rendered in detail sheets when no recognized source
+/// app icon is available (matching detail sheets' uncropped `32×32` source icon presentation).
 public struct FallbackTypeBadgeView: View {
     public let kind: PasteKind
     public let isDark: Bool
@@ -50,6 +50,77 @@ public struct FallbackTypeBadgeView: View {
                 .foregroundStyle(Color(argb: style.badgeIconColor))
         }
         .frame(width: badgeSize, height: badgeSize)
+    }
+}
+
+/// Source-style full-height bleed-cropped squircle icon rendered flush against the trailing edge
+/// of fallback clipboard card headers, matching `SideAppSourceIcon`'s `88:76` (`12%` top/bottom/
+/// trailing crop) footprint across compact, default, and tall card heights.
+public struct FallbackBleedHeaderIconView: View {
+    public let kind: PasteKind
+    public let isDark: Bool
+    public let metrics: FallbackCardHeaderIconMetrics
+
+    public init(
+        kind: PasteKind,
+        isDark: Bool,
+        metrics: FallbackCardHeaderIconMetrics
+    ) {
+        self.kind = kind
+        self.isDark = isDark
+        self.metrics = metrics
+    }
+
+    public var body: some View {
+        let style = SearchWindowMetrics.fallbackCardHeaderStyle(for: kind, isDark: isDark)
+        let virtualSize = CGFloat(metrics.virtualSize)
+        let leadingInset = CGFloat(metrics.leadingInset)
+        let cornerRadius = CGFloat(metrics.cornerRadius)
+        let shadowRadius = max(2.0, min(4.0, leadingInset * 0.65))
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
+        ZStack(alignment: .leading) {
+            ZStack {
+                shape
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(argb: style.badgeBgTop), Color(argb: style.badgeBgBottom)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .overlay(
+                        shape
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(isDark ? 0.16 : 0.22), Color.clear],
+                                    startPoint: .topLeading,
+                                    endPoint: .center
+                                )
+                            )
+                    )
+                    .overlay(
+                        shape.strokeBorder(Color(argb: style.badgeBorder), lineWidth: CGFloat(metrics.borderWidth))
+                    )
+                    .shadow(
+                        color: .black.opacity(isDark ? 0.36 : 0.18),
+                        radius: shadowRadius,
+                        x: 0,
+                        y: 1.0
+                    )
+
+                CrossPasteIconView(
+                    SearchWindowMetrics.fallbackHeaderIcon(for: kind),
+                    size: CGFloat(metrics.glyphSize)
+                )
+                .foregroundStyle(Color(argb: style.badgeIconColor))
+                .padding(.trailing, CGFloat(metrics.glyphTrailingPadding))
+            }
+            .frame(width: virtualSize, height: virtualSize)
+            .padding(.leading, leadingInset)
+        }
+        .frame(width: CGFloat(metrics.slotWidth), height: CGFloat(metrics.slotHeight), alignment: .leading)
+        .clipped()
     }
 }
 
@@ -100,7 +171,7 @@ extension PasteCardRowView {
         )
 
         return ZStack(alignment: .bottom) {
-            HStack(spacing: sourceBgArgb == nil ? 10 : 0) {
+            HStack(spacing: sourceBgArgb == nil ? 8 : 0) {
                 VStack(alignment: .leading, spacing: metrics.cardTitleSpacing) {
                     if isEditingTitle && !forDragSnapshot {
                         InlineTitleTextField(
@@ -197,6 +268,7 @@ extension PasteCardRowView {
             }
             .allowsHitTesting(false)
         }
+        .clipShape(headerShape)
     }
 
     @ViewBuilder
@@ -224,16 +296,12 @@ extension PasteCardRowView {
     }
 
     private func defaultSideTypeIcon(isDark: Bool) -> some View {
-        let badgeMetrics = SearchWindowMetrics.fallbackHeaderBadgeMetrics(forTitleHeight: metrics.cardTitleHeight)
-        return FallbackTypeBadgeView(
+        let iconMetrics = SearchWindowMetrics.fallbackHeaderIconMetrics(forTitleHeight: metrics.cardTitleHeight)
+        return FallbackBleedHeaderIconView(
             kind: card.kind,
             isDark: isDark,
-            badgeSize: CGFloat(badgeMetrics.badgeSize),
-            cornerRadius: CGFloat(badgeMetrics.cornerRadius),
-            glyphSize: CGFloat(badgeMetrics.glyphSize),
-            borderWidth: CGFloat(badgeMetrics.borderWidth)
+            metrics: iconMetrics
         )
-        .padding(.trailing, CGFloat(badgeMetrics.trailingPadding))
     }
 
     // MARK: - Content Area (7 types)
