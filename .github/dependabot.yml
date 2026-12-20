@@ -9,6 +9,12 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    groups:
+      # `fluent-bundle` exposes `fluent-syntax` AST types in its public API,
+      # so both crates must move together to avoid duplicate `fluent-syntax` versions.
+      fluent:
+        patterns:
+          - "fluent-*"
     ignore:
       # `uniffi` minor bumps change FFI metadata/module conventions and must move
       # in lockstep with `NordSecurity/uniffi-bindgen-cs` (pinned to 0.32.x in
