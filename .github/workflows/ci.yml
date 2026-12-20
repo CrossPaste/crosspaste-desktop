@@ -32,6 +32,8 @@ jobs:
         run: python3 -m unittest discover -s apps/macos/scripts -p "test_*.py"
       - name: Verify unified release staging and OSS publish tooling
         run: python3 -m unittest discover -s tools/release -p "test_*.py"
+      - name: Verify GitHub Actions helper scripts
+        run: python3 -m unittest discover -s .github/scripts -p "test_*.py"
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       # macOS has no C toolchain that runs here, so the whole graph cannot be linted for it.
