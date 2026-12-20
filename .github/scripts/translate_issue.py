@@ -18,6 +18,8 @@ DEFAULT_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 MARKER_PREFIX = "<!-- crosspaste-issue-translator"
 ISSUE_MARKER = "<!-- crosspaste-issue-translator:issue -->"
+ISSUE_TITLE_MARKER = "<!-- crosspaste-issue-translator:issue:title -->"
+ISSUE_BODY_MARKER = "<!-- crosspaste-issue-translator:issue:body -->"
 MAX_TITLE_LENGTH = 256
 MAX_PROSE_CHARS = 16_000
 HTTP_TIMEOUT_SECONDS = 45
@@ -620,8 +622,14 @@ def github_request(
         ) from err
 
 
-def comment_marker_exists(repo: str, issue_number: int, marker: str, token: str) -> bool:
-    """Check whether the issue already contains a translation comment with the given marker."""
+def fetch_existing_markers(
+    repo: str,
+    issue_number: int,
+    candidates: set[str],
+    token: str,
+) -> set[str]:
+    """Return the subset of candidate translation markers already present on the issue."""
+    found: set[str] = set()
     for page in range(1, 11):
         comments = github_request(
             "GET",
@@ -629,29 +637,45 @@ def comment_marker_exists(repo: str, issue_number: int, marker: str, token: str)
             token,
         )
         if not isinstance(comments, list) or not comments:
-            return False
-        if any(isinstance(item, dict) and isinstance(item.get("body"), str) and marker in item["body"] for item in comments):
-            return True
-        if len(comments) < 100:
-            return False
-    return False
+            break
+        for item in comments:
+            body = item.get("body") if isinstance(item, dict) else None
+            if not isinstance(body, str):
+                continue
+            for marker in candidates:
+                if marker in body:
+                    found.add(marker)
+        if found == candidates or len(comments) < 100:
+            break
+    return found
+
+
+def build_comment_markers(target: EventTarget, apply_title: bool, apply_body: bool) -> list[str]:
+    if target.kind == "comment":
+        return [target.marker]
+    markers: list[str] = []
+    if apply_title:
+        markers.append(ISSUE_TITLE_MARKER)
+    if apply_body:
+        markers.append(ISSUE_BODY_MARKER)
+    return markers
 
 
 def format_issue_comment(
     *,
-    marker: str,
+    markers: list[str],
     original_title: str | None,
     translated_body: str | None,
     source_comment_url: str | None = None,
 ) -> str:
     if source_comment_url:
         header_lines = [
-            marker,
+            *markers,
             f"> Automated English translation of [comment]({source_comment_url}) by bot.",
         ]
     else:
         header_lines = [
-            marker,
+            *markers,
             "> Automated English translation by bot.",
         ]
         if original_title:
@@ -822,9 +846,41 @@ def verify_live_target(
     return apply_title, apply_body
 
 
+def _filter_already_translated_fields(
+    repo: str,
+    target: EventTarget,
+    check_title: bool,
+    check_body: bool,
+    github_token: str,
+) -> tuple[bool, bool]:
+    if target.kind == "comment":
+        found = fetch_existing_markers(repo, target.issue_number, {target.marker}, github_token)
+        if target.marker in found:
+            print(f"Issue #{target.issue_number}: translation comment with marker {target.marker!r} already exists; skipping.")
+            return False, False
+        return False, check_body
+
+    found = fetch_existing_markers(
+        repo,
+        target.issue_number,
+        {ISSUE_MARKER, ISSUE_TITLE_MARKER, ISSUE_BODY_MARKER},
+        github_token,
+    )
+    if ISSUE_MARKER in found:
+        print(f"Issue #{target.issue_number}: full issue translation marker already exists; skipping.")
+        return False, False
+    if check_title and ISSUE_TITLE_MARKER in found:
+        print(f"Issue #{target.issue_number}: title translation marker already exists; skipping title.")
+        check_title = False
+    if check_body and ISSUE_BODY_MARKER in found:
+        print(f"Issue #{target.issue_number}: body translation marker already exists; skipping body.")
+        check_body = False
+    return check_title, check_body
+
+
 def _print_dry_run(target: EventTarget, result: TranslationResult) -> None:
     comment_body = format_issue_comment(
-        marker=target.marker,
+        markers=build_comment_markers(target, result.title_needs_translation, result.body_needs_translation),
         original_title=target.title if result.title_needs_translation else None,
         translated_body=result.translated_body if result.body_needs_translation else None,
         source_comment_url=target.source_comment_url,
@@ -842,7 +898,7 @@ def _apply_translation(repo: str, target: EventTarget, result: TranslationResult
         return
 
     comment_body = format_issue_comment(
-        marker=target.marker,
+        markers=build_comment_markers(target, apply_title, apply_body),
         original_title=target.title if apply_title else None,
         translated_body=result.translated_body if apply_body else None,
         source_comment_url=target.source_comment_url,
@@ -904,8 +960,10 @@ def main() -> int:
         if not github_token:
             emit_annotation("error", "GITHUB_TOKEN is required to update issues or post comments.")
             return 1
-        if comment_marker_exists(repo, target.issue_number, target.marker, github_token):
-            print(f"Issue #{target.issue_number}: translation comment with marker {target.marker!r} already exists; skipping.")
+        check_title, check_body = _filter_already_translated_fields(
+            repo, target, check_title, check_body, github_token
+        )
+        if not check_title and not check_body:
             return 0
 
     print(f"Issue #{target.issue_number}: calling LLM ({model}) for title={check_title}, body={check_body} (dry_run={dry_run}).")

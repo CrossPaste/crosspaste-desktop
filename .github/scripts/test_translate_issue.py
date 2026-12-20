@@ -259,7 +259,8 @@ class LlmAndWorkflowIntegrationTests(unittest.TestCase):
             {"title": "When the app is open, Excel copy-paste only pastes a single cell"},
         )
         posted_body = github_calls[3][2]["body"]
-        self.assertIn(translate_issue.ISSUE_MARKER, posted_body)
+        self.assertIn(translate_issue.ISSUE_TITLE_MARKER, posted_body)
+        self.assertIn(translate_issue.ISSUE_BODY_MARKER, posted_body)
         self.assertIn(f"**Original title:** {title}", posted_body)
         self.assertIn("As shown in the video", posted_body)
 
@@ -298,8 +299,50 @@ class LlmAndWorkflowIntegrationTests(unittest.TestCase):
 
         self.assertEqual([c[0] for c in github_calls], ["GET", "GET", "POST"])
         posted_body = github_calls[2][2]["body"]
+        self.assertNotIn(translate_issue.ISSUE_TITLE_MARKER, posted_body)
+        self.assertIn(translate_issue.ISSUE_BODY_MARKER, posted_body)
         self.assertNotIn("Original title", posted_body)
         self.assertIn("Unmodified Chinese body", posted_body)
+
+    def test_partial_title_translation_allows_subsequent_manual_body_translation(self) -> None:
+        live_issue = {"number": 5323, "title": "旧中文标题", "body": "用户编辑后的新中文正文"}
+        posted_comments: list[dict] = []
+
+        def fake_github_request(method: str, path: str, _token: str, payload=None):
+            if method == "GET" and "/comments" in path:
+                return list(posted_comments)
+            if method == "GET" and path.endswith("/issues/5323"):
+                return dict(live_issue)
+            if method == "PATCH" and path.endswith("/issues/5323"):
+                live_issue["title"] = payload["title"]
+            elif method == "POST" and "/comments" in path:
+                posted_comments.append({"body": payload["body"]})
+            return {"ok": True}
+
+        first_event = {
+            "action": "opened",
+            "issue": {"number": 5323, "user": {"login": "abchook", "type": "User"}, "title": "旧中文标题", "body": "旧中文正文"},
+        }
+        first_llm = translate_issue.TranslationResult(True, "Translated English title", True, "Stale translated body")
+        second_llm = translate_issue.TranslationResult(False, None, True, "Updated Chinese body translation")
+        dispatch_env = {"INPUT_ISSUE_NUMBER": "5323", "INPUT_DRY_RUN": "false"}
+
+        with mock.patch.object(translate_issue, "github_request", side_effect=fake_github_request):
+            with mock.patch.object(translate_issue, "call_openai_compatible_api", return_value=first_llm):
+                self.assertEqual(self._run_with_event("issues", first_event), 0)
+            self.assertEqual(len(posted_comments), 1)
+            self.assertIn(translate_issue.ISSUE_TITLE_MARKER, posted_comments[0]["body"])
+            self.assertNotIn(translate_issue.ISSUE_BODY_MARKER, posted_comments[0]["body"])
+
+            with mock.patch.object(translate_issue, "call_openai_compatible_api", return_value=second_llm) as mock_llm:
+                self.assertEqual(self._run_with_event("workflow_dispatch", {}, dispatch_env), 0)
+                mock_llm.assert_called_once()
+            self.assertEqual(len(posted_comments), 2)
+            self.assertIn(translate_issue.ISSUE_BODY_MARKER, posted_comments[1]["body"])
+
+            with mock.patch.object(translate_issue, "call_openai_compatible_api", return_value=second_llm) as mock_llm:
+                self.assertEqual(self._run_with_event("workflow_dispatch", {}, dispatch_env), 0)
+                mock_llm.assert_not_called()
 
     def test_skips_reposting_when_source_comment_was_deleted(self) -> None:
         event_payload = {
