@@ -1,23 +1,61 @@
 name: 'issue-translator'
+
+# Translates non-English issues and issue comments to English using an
+# OpenAI-compatible LLM endpoint (defaults to Google Gemini API free tier).
+#
+# Configuration in Repository Settings -> Secrets and variables -> Actions:
+#   Required secret:
+#     TRANSLATE_API_KEY (or GEMINI_API_KEY)
+#   Optional variables (override to switch provider/model without editing code):
+#     TRANSLATE_API_BASE_URL (default: https://generativelanguage.googleapis.com/v1beta/openai)
+#     TRANSLATE_MODEL        (default: gemini-3.5-flash-lite)
+
 on:
-  issue_comment:
-    types: [created]
   issues:
     types: [opened]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: 'Issue number to translate'
+        required: true
+        type: number
+      dry_run:
+        description: 'Print translation output without updating the issue or posting a comment'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: issue-translator-${{ github.event.issue.number || inputs.issue_number || github.run_id }}
+  cancel-in-progress: false
 
 jobs:
-  build:
-    if: ${{ github.event.repository.private == false }}
+  translate:
+    if: >-
+      github.event.repository.private == false &&
+      (
+        github.event_name == 'workflow_dispatch' ||
+        (
+          !(github.event_name == 'issue_comment' && github.event.issue.pull_request) &&
+          !endsWith(github.actor, '[bot]')
+        )
+      )
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       issues: write
     steps:
-      - uses: dromara/issues-translate-action@v2.7
+      - uses: actions/checkout@v7
         with:
-          IS_MODIFY_TITLE: true
-          # not require, default false. Decide whether to modify the issue title
-          CUSTOM_BOT_NOTE: Bot detected the issue body's language is not English, translate it automatically. 👯👭🏻🧑‍🤝‍🧑👫🧑🏿‍🤝‍🧑🏻👩🏾‍🤝‍👨🏿👬🏿
-          # not require. Customize the translation robot prefix message.
-          BOT_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # GITHUB_TOKEN cannot call GET /user, so the bot login must be given explicitly
-          BOT_LOGIN_NAME: github-actions[bot]
+          sparse-checkout: .github/scripts
+      - name: Translate non-English issue content
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TRANSLATE_API_KEY: ${{ secrets.TRANSLATE_API_KEY || secrets.GEMINI_API_KEY }}
+          TRANSLATE_API_BASE_URL: ${{ vars.TRANSLATE_API_BASE_URL }}
+          TRANSLATE_MODEL: ${{ vars.TRANSLATE_MODEL }}
+          INPUT_ISSUE_NUMBER: ${{ inputs.issue_number }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: python3 .github/scripts/translate_issue.py
