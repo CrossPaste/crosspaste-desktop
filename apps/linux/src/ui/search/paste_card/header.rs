@@ -1,8 +1,10 @@
 //! Card colored title header, inline rename entry, and source/type icon canvas.
 
 use crosspaste_ui_core::{
-    FallbackCardHeaderBadgeMetrics, SOURCE_HEADER_SUBTITLE_ALPHA,
-    compute_fallback_header_badge_metrics, source_card_header_text_colors,
+    DETAIL_FALLBACK_BADGE_BORDER_WIDTH, DETAIL_FALLBACK_BADGE_CORNER_RADIUS,
+    DETAIL_FALLBACK_BADGE_GLYPH_SIZE, DETAIL_FALLBACK_BADGE_SIZE, FallbackCardHeaderIconMetrics,
+    SOURCE_HEADER_SUBTITLE_ALPHA, compute_fallback_header_icon_metrics,
+    source_card_header_text_colors,
 };
 
 use super::*;
@@ -73,18 +75,13 @@ pub(super) fn build_header_style_css(
     }
 }
 
-/// Builds the floating app-style solid squircle badge shared by fallback card headers and the
-/// Paste Detail dialog when no source app icon is available.
-pub(crate) fn build_fallback_type_badge(
-    kind: PasteKind,
-    is_dark: bool,
-    metrics: FallbackCardHeaderBadgeMetrics,
-) -> gtk4::Box {
-    let badge_size = metrics.badge_size.round() as i32;
-    let corner_radius = metrics.corner_radius.round() as i32;
-    let glyph_size = metrics.glyph_size.round() as i32;
-    let trailing_margin = metrics.trailing_padding.round() as i32;
-    let border_width = metrics.border_width;
+/// Builds the floating `32×32` app-style solid squircle badge rendered in the Paste Detail
+/// dialog when no source app icon is available.
+pub(crate) fn build_fallback_type_badge(kind: PasteKind, is_dark: bool) -> gtk4::Box {
+    let badge_size = DETAIL_FALLBACK_BADGE_SIZE.round() as i32;
+    let corner_radius = DETAIL_FALLBACK_BADGE_CORNER_RADIUS.round() as i32;
+    let glyph_size = DETAIL_FALLBACK_BADGE_GLYPH_SIZE.round() as i32;
+    let border_width = DETAIL_FALLBACK_BADGE_BORDER_WIDTH;
 
     let style = crosspaste_ui_core::fallback_card_header_style(kind, is_dark);
     let badge_top = ArgbColor::from_u32(style.badge_bg_top);
@@ -96,13 +93,10 @@ pub(crate) fn build_fallback_type_badge(
     let badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     badge.add_css_class("cp-card-fallback-badge");
     badge.set_size_request(badge_size, badge_size);
-    badge.set_halign(gtk4::Align::End);
+    badge.set_halign(gtk4::Align::Start);
     badge.set_valign(gtk4::Align::Center);
     badge.set_hexpand(false);
     badge.set_vexpand(false);
-    if trailing_margin > 0 {
-        badge.set_margin_end(trailing_margin);
-    }
     apply_inline_css(
         &badge,
         &format!(
@@ -122,6 +116,134 @@ pub(crate) fn build_fallback_type_badge(
     glyph.set_vexpand(true);
     badge.append(&glyph);
     badge
+}
+
+fn cairo_rounded_rect_path(cr: &gtk4::cairo::Context, x: f64, y: f64, w: f64, h: f64, radius: f64) {
+    let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
+    let pi = std::f64::consts::PI;
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -0.5 * pi, 0.0);
+    cr.arc(x + w - r, y + h - r, r, 0.0, 0.5 * pi);
+    cr.arc(x + r, y + h - r, r, 0.5 * pi, pi);
+    cr.arc(x + r, y + r, r, pi, 1.5 * pi);
+    cr.close_path();
+}
+
+/// Builds the source-style full-height bleed-cropped squircle icon rendered flush against the
+/// trailing edge of fallback clipboard card headers, matching `SideAppSourceIcon`'s `88:76`
+/// (`12%` top/bottom/trailing crop) footprint across compact, default, and tall heights.
+pub(super) fn build_fallback_bleed_header_icon(
+    kind: PasteKind,
+    is_dark: bool,
+    metrics: FallbackCardHeaderIconMetrics,
+) -> gtk4::Overlay {
+    let slot_w = metrics.slot_width.round().max(1.0) as i32;
+    let slot_h = metrics.slot_height.round().max(1.0) as i32;
+    let glyph_px = metrics.glyph_size.round().max(1.0) as i32;
+    let style = crosspaste_ui_core::fallback_card_header_style(kind, is_dark);
+    let badge_top = ArgbColor::from_u32(style.badge_bg_top);
+    let badge_bottom = ArgbColor::from_u32(style.badge_bg_bottom);
+    let badge_border = ArgbColor::from_u32(style.badge_border);
+    let badge_icon = ArgbColor::from_u32(style.badge_icon_color);
+    let sheen_alpha = if is_dark { 0.16 } else { 0.22 };
+
+    let overlay = gtk4::Overlay::new();
+    overlay.add_css_class("cp-card-fallback-bleed");
+    overlay.set_size_request(slot_w, slot_h);
+    overlay.set_hexpand(false);
+    overlay.set_vexpand(false);
+    overlay.set_halign(gtk4::Align::End);
+    overlay.set_valign(gtk4::Align::Fill);
+    overlay.set_overflow(gtk4::Overflow::Hidden);
+    overlay.set_can_target(false);
+
+    let area = gtk4::DrawingArea::new();
+    area.set_content_width(slot_w);
+    area.set_content_height(slot_h);
+    area.set_hexpand(false);
+    area.set_vexpand(false);
+    area.set_can_target(false);
+
+    let virtual_size = metrics.virtual_size;
+    let corner_radius = metrics.corner_radius;
+    let border_width = metrics.border_width;
+    area.set_draw_func(move |widget, cr, width, height| {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let alloc_w = f64::from(width);
+        let alloc_h = f64::from(height);
+        let is_rtl = widget.direction() == gtk4::TextDirection::Rtl;
+        let sq_x = if is_rtl { alloc_w - virtual_size } else { 0.0 };
+        let sq_y = (alloc_h - virtual_size) * 0.5;
+
+        let _ = cr.save();
+        cr.rectangle(0.0, 0.0, alloc_w, alloc_h);
+        cr.clip();
+
+        cairo_rounded_rect_path(cr, sq_x, sq_y, virtual_size, virtual_size, corner_radius);
+        let grad =
+            gtk4::cairo::LinearGradient::new(sq_x, sq_y, sq_x + virtual_size, sq_y + virtual_size);
+        grad.add_color_stop_rgba(
+            0.0,
+            f64::from(badge_top.r) / 255.0,
+            f64::from(badge_top.g) / 255.0,
+            f64::from(badge_top.b) / 255.0,
+            f64::from(badge_top.a) / 255.0,
+        );
+        grad.add_color_stop_rgba(
+            1.0,
+            f64::from(badge_bottom.r) / 255.0,
+            f64::from(badge_bottom.g) / 255.0,
+            f64::from(badge_bottom.b) / 255.0,
+            f64::from(badge_bottom.a) / 255.0,
+        );
+        let _ = cr.set_source(&grad);
+        let _ = cr.fill_preserve();
+
+        let sheen = gtk4::cairo::LinearGradient::new(
+            sq_x,
+            sq_y,
+            sq_x + virtual_size * 0.5,
+            sq_y + virtual_size * 0.5,
+        );
+        sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, sheen_alpha);
+        sheen.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0);
+        let _ = cr.set_source(&sheen);
+        let _ = cr.fill();
+
+        let half_b = border_width * 0.5;
+        cairo_rounded_rect_path(
+            cr,
+            sq_x + half_b,
+            sq_y + half_b,
+            virtual_size - border_width,
+            virtual_size - border_width,
+            (corner_radius - half_b).max(0.0),
+        );
+        cr.set_source_rgba(
+            f64::from(badge_border.r) / 255.0,
+            f64::from(badge_border.g) / 255.0,
+            f64::from(badge_border.b) / 255.0,
+            f64::from(badge_border.a) / 255.0,
+        );
+        cr.set_line_width(border_width);
+        let _ = cr.stroke();
+        let _ = cr.restore();
+    });
+    overlay.set_child(Some(&area));
+
+    let glyph = icon_image(fallback_header_icon(kind), glyph_px);
+    glyph.set_halign(gtk4::Align::Center);
+    glyph.set_valign(gtk4::Align::Center);
+    glyph.set_can_target(false);
+    apply_inline_css(
+        &glyph,
+        &format!("image {{ color: {}; }}", badge_icon.to_css_rgba()),
+    );
+    overlay.add_overlay(&glyph);
+    overlay.set_measure_overlay(&glyph, false);
+    overlay
 }
 
 pub(super) fn build_card_header(ctx: &CardRenderContext<'_>) -> CardHeaderParts {
@@ -316,10 +438,10 @@ pub(super) fn build_card_header(ctx: &CardRenderContext<'_>) -> CardHeaderParts 
             build_source_icon_canvas(surface.clone(), icon.width, icon.height, ctx.metrics);
         right_slot.append(&canvas);
     } else {
-        let badge_metrics =
-            compute_fallback_header_badge_metrics(f64::from(ctx.metrics.card_title_height));
-        let badge = build_fallback_type_badge(card.kind, palette.is_dark, badge_metrics);
-        right_slot.append(&badge);
+        let icon_metrics =
+            compute_fallback_header_icon_metrics(f64::from(ctx.metrics.card_title_height));
+        let icon_view = build_fallback_bleed_header_icon(card.kind, palette.is_dark, icon_metrics);
+        right_slot.append(&icon_view);
     }
     header.append(&right_slot);
 

@@ -69,11 +69,11 @@ final class CrossPasteThemeTests: XCTestCase {
             XCTAssertEqual(SearchWindowMetrics.fallbackHeaderIcon(for: .unknown), .contentPaste)
             XCTAssertEqual(SearchWindowMetrics.fallbackHeaderIcon(for: .text), .title)
 
-            let defaultBadge = SearchWindowMetrics.fallbackHeaderBadgeMetrics(forTitleHeight: 60)
-            XCTAssertEqual(defaultBadge.badgeSize, 36)
-            XCTAssertEqual(defaultBadge.cornerRadius, 10)
-            XCTAssertEqual(defaultBadge.glyphSize, 22)
-            XCTAssertEqual(defaultBadge.trailingPadding, 12)
+            let defaultIcon = SearchWindowMetrics.fallbackHeaderIconMetrics(forTitleHeight: 60)
+            XCTAssertEqual(defaultIcon.slotWidth, 69)
+            XCTAssertEqual(defaultIcon.slotHeight, 60)
+            XCTAssertEqual(defaultIcon.glyphSize, 32)
+            XCTAssertEqual(defaultIcon.borderWidth, 1.0)
 
             let textIcon = SearchWindowMetrics.defaultTypeIconColors(for: .text, isDark: isDark)
             XCTAssertEqual(UInt32(bitPattern: textIcon.foregroundArgb), palette.pasteTypeIcons.text.color)

@@ -96,8 +96,83 @@ internal static class ThemeBrushHelper
     }
 
     /// <summary>
-    /// Builds the floating app-style solid squircle type badge rendered in fallback card and
-    /// detail dialog headers when no source app icon is available.
+    /// Builds the source-style full-height bleed-cropped squircle icon rendered flush against the
+    /// trailing edge of fallback clipboard card headers, matching <c>SideAppSourceIcon</c>'s
+    /// <c>88:76</c> (<c>12%</c> top/bottom/trailing crop) footprint.
+    /// </summary>
+    public static UIElement BuildFallbackBleedHeaderIcon(
+        PasteKind kind,
+        bool isDark,
+        FallbackCardHeaderIconMetrics metrics)
+    {
+        var style = ThemePaletteHelper.FallbackCardHeaderStyle(kind, isDark);
+        var sheenAlpha = isDark ? 0x29u : 0x38u; // ~16% dark / ~22% light top-leading gloss
+        var sheenBrush = new LinearGradientBrush
+        {
+            StartPoint = new Point(0.0, 0.0),
+            EndPoint = new Point(0.5, 0.5),
+        };
+        sheenBrush.GradientStops.Add(new GradientStop
+        {
+            Color = ColorFromArgb((sheenAlpha << 24) | 0x00FF_FFFFu),
+            Offset = 0.0,
+        });
+        sheenBrush.GradientStops.Add(new GradientStop
+        {
+            Color = ColorFromArgb(0x00FF_FFFFu),
+            Offset = 1.0,
+        });
+
+        var contentGrid = new Grid();
+        contentGrid.Children.Add(new Border
+        {
+            CornerRadius = new CornerRadius(metrics.CornerRadius),
+            Background = sheenBrush,
+            IsHitTestVisible = false,
+        });
+        contentGrid.Children.Add(new CrossPasteIconView
+        {
+            Icon = FallbackHeaderIconForKind(kind),
+            IconSize = metrics.GlyphSize,
+            Foreground = BrushFromArgb(style.BadgeIconColor),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, metrics.GlyphTrailingPadding, 0),
+        });
+
+        var bleedY = -(metrics.VirtualSize - metrics.SlotHeight) / 2.0;
+        var bleedTrailing = -(metrics.VirtualSize - metrics.SlotWidth);
+        var squircle = new Border
+        {
+            Width = metrics.VirtualSize,
+            Height = metrics.VirtualSize,
+            CornerRadius = new CornerRadius(metrics.CornerRadius),
+            Background = DiagonalGradientBrush(style.BadgeBgTop, style.BadgeBgBottom),
+            BorderBrush = BrushFromArgb(style.BadgeBorder),
+            BorderThickness = new Thickness(metrics.BorderWidth),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, bleedY, bleedTrailing, bleedY),
+            Child = contentGrid,
+        };
+
+        var slot = new Grid
+        {
+            Width = metrics.SlotWidth,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            Clip = new RectangleGeometry
+            {
+                Rect = new Rect(0, 0, metrics.SlotWidth, metrics.SlotHeight),
+            },
+        };
+        slot.Children.Add(squircle);
+        return slot;
+    }
+
+    /// <summary>
+    /// Builds the floating app-style solid squircle type badge rendered in detail dialog headers
+    /// when no source app icon is available.
     /// </summary>
     public static Border BuildFallbackTypeBadge(
         PasteKind kind,
