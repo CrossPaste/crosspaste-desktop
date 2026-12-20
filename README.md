@@ -54,12 +54,13 @@
    <img src="https://img.shields.io/github/stars/CrossPaste/crosspaste-desktop?style=social" height="30px">
 </div>
 
-> [!NOTE]
-> The `main` branch now hosts the native Rust rewrite (**v3.0**, currently under active polish). The previous Kotlin Compose Desktop codebase (**v2.x**, corresponding to the current `2.3.x` releases) is archived on the [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) branch.
+> [!IMPORTANT]
+> **⚡ Native Architecture (v3.0 — Active Development)**: The `main` branch now hosts the native Rust rewrite — a shared Rust core with native SwiftUI + AppKit (macOS), WinUI 3 (Windows), and GTK4 (Linux Wayland & X11) shells for fast startup, low memory usage, and full compatibility with existing Kotlin 2.x data and paired devices.
+>
+> The previous Kotlin Compose Desktop codebase (**v2.x**, corresponding to the current `2.3.x` releases) is archived on the [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) branch.
 
 ## ✨ Features
 
-- **⚡ Native Architecture (v3.0)**: Shared Rust core with native SwiftUI + AppKit (macOS), WinUI 3 (Windows), and GTK4 (Linux Wayland & X11) shells for fast startup, low memory usage, and full compatibility with existing Kotlin 2.x data and paired devices.
 - **🔄 Real-time Sharing**: Instantly share clipboard content across devices, seamlessly.
 - **🖥️ Unified Cross-platform**: Consistent interface on macOS, Windows, and Linux. No need to change habits.
 - **📋 Rich Type Support**: Handle various clipboard types: Text, Color, URL, HTML, RTF, Image, and File.

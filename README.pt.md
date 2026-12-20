@@ -54,12 +54,13 @@
    <img src="https://img.shields.io/github/stars/CrossPaste/crosspaste-desktop?style=social" height="30px">
 </div>
 
-> [!NOTE]
-> A branch `main` agora hospeda a reescrita nativa em Rust (**v3.0**, em refinamento ativo). A base de código anterior em Kotlin Compose Desktop (**v2.x**, correspondente às versões `2.3.x` atuais) está arquivada na branch [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2).
+> [!IMPORTANT]
+> **⚡ Arquitetura nativa (v3.0 — desenvolvimento ativo)**: A branch `main` agora hospeda a reescrita nativa em Rust — um núcleo compartilhado em Rust com interfaces nativas para macOS (SwiftUI + AppKit), Windows (WinUI 3) e Linux (GTK4 / Wayland e X11) para inicialização rápida, baixo consumo de memória e compatibilidade total com dados e dispositivos pareados do Kotlin 2.x.
+>
+> A base de código anterior em Kotlin Compose Desktop (**v2.x**, correspondente às versões `2.3.x` atuais) está arquivada na branch [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2).
 
 ## ✨ Recursos
 
-- **⚡ Arquitetura nativa (v3.0)**: Núcleo compartilhado em Rust com interfaces nativas para macOS (SwiftUI + AppKit), Windows (WinUI 3) e Linux (GTK4 / Wayland e X11) para inicialização rápida, baixo consumo de memória e compatibilidade total com dados e dispositivos pareados do Kotlin 2.x.
 - **🔄 Compartilhamento em tempo real**: Compartilhe o conteúdo da área de transferência entre dispositivos instantaneamente e sem atritos.
 - **🖥️ Multiplataforma unificada**: Interface consistente no macOS, Windows e Linux. Não é preciso mudar seus hábitos.
 - **📋 Suporte a tipos ricos**: Lida com diversos tipos de dados da área de transferência: Texto, Cor, URL, HTML, RTF, Imagem e Arquivo.
