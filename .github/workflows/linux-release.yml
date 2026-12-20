@@ -136,7 +136,7 @@ jobs:
             apps/linux/packaging
 
       - name: Restore Cargo cache for EL9 build (${{ matrix.arch }})
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             .el9-cargo/registry/index

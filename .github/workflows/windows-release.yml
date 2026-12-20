@@ -120,7 +120,7 @@ jobs:
           python-version: "3.12"
 
       - name: Cache uniffi-bindgen-cs
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/uniffi-bindgen-cs.exe
           key: uniffi-bindgen-cs-v0.12.0+v0.32.0-${{ runner.os }}
