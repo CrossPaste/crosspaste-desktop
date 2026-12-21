@@ -685,49 +685,62 @@ BEGIN SELECT RAISE(ABORT, 'injected push cleanup failure'); END;",
             desktop.secure_store.secure_key_pair().clone(),
             &external_config(&external),
         );
-        // Metadata accepts valid <=255-byte nested components, but the combined path (>5000 bytes)
-        // exceeds OS path limits (PATH_MAX / MAX_PATH), failing mid-preallocation so rollback must
-        // clean up any partially created external directories, slots, and receipts.
-        let segment = "d".repeat(200);
-        let mut tree = FileInfoTree::File {
-            size: 2,
-            hash: "deep-leaf".into(),
-        };
-        for depth in (0..25).rev() {
-            let child_name = if depth == 24 {
-                "leaf.bin".to_owned()
-            } else {
-                segment.clone()
-            };
-            let mut children = indexmap::IndexMap::new();
-            children.insert(child_name, tree);
-            tree = FileInfoTree::Dir {
-                tree: children,
+        // Fail deterministically right after external directory + file preallocation creates
+        // entries in `external` and writes `.crosspaste-landing`, verifying rollback deletes the
+        // preallocated external entries, managed record, loading row, slot, and pull receipt on
+        // every OS (including Windows long-path NTFS).
+        let mut dir_children = indexmap::IndexMap::new();
+        dir_children.insert(
+            "child:bad.bin".into(),
+            FileInfoTree::File {
                 size: 2,
-                hash: format!("dir-{depth}"),
-            };
-        }
-        let deep_files = create::files(
+                hash: "sanitized-child".into(),
+            },
+        );
+        let failing_files = create::files(
             Vec::new(),
             None,
-            vec![segment.clone()],
-            [(segment, tree)].into_iter().collect(),
+            vec!["incoming".into()],
+            [(
+                "incoming".into(),
+                FileInfoTree::Dir {
+                    tree: dir_children,
+                    size: 2,
+                    hash: "incoming-dir".into(),
+                },
+            )]
+            .into_iter()
+            .collect(),
             None,
         );
-        let oversized_path = PasteData {
+        let failing_external = PasteData {
             id: 11,
             app_instance_id: "phone".into(),
             remote: true,
             paste_type: PasteType::FILE.code,
-            hash: deep_files.hash.clone(),
-            size: deep_files.size,
-            paste_appear_item: Some(PasteItem::Files(deep_files)),
+            hash: failing_files.hash.clone(),
+            size: failing_files.size,
+            paste_appear_item: Some(PasteItem::Files(failing_files)),
             ..PasteData::default()
         };
+        desktop
+            .database
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_external_prepare_commit BEFORE UPDATE ON PasteDataEntity
+WHEN NEW.pasteAppearItem LIKE '%child_bad.bin%'
+BEGIN SELECT RAISE(ABORT, 'injected external preallocation commit failure'); END;",
+            )
+            .unwrap();
         assert!(matches!(
-            sessions.prepare(oversized_path),
+            sessions.prepare(failing_external),
             Err(Code::PUSH_SESSION_REJECTED)
         ));
+        desktop
+            .database
+            .connection()
+            .execute_batch("DROP TRIGGER fail_external_prepare_commit")
+            .unwrap();
         assert!(fs::read_dir(&external).unwrap().next().is_none());
         assert!(dao.get_paste_data_list(10).unwrap().is_empty());
         assert_eq!(sessions.slots.available_permits(), MAX_ACTIVE);

@@ -16,6 +16,7 @@ encoding_rs = { workspace = true }
 fluent-bundle = { workspace = true }
 fluent-syntax = { workspace = true }
 html5ever = { workspace = true }
+icu_segmenter = { workspace = true }
 idna = { workspace = true }
 scraper = { workspace = true }
 serde = { workspace = true }
@@ -24,6 +25,7 @@ sys-locale = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 tracing = { workspace = true }
 unic-langid = { workspace = true }
+unicode-width = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]

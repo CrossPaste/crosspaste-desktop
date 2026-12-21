@@ -404,6 +404,8 @@ fn sanitize_component_for_os(value: &str, is_windows: bool) -> String {
     }
 }
 
+const MAX_PRESERVED_EXTENSION_BYTES: usize = 64;
+
 fn truncate_component_utf8_bytes(name: &str, max_bytes: usize) -> String {
     if name.len() <= max_bytes {
         return name.to_owned();
@@ -412,7 +414,7 @@ fn truncate_component_utf8_bytes(name: &str, max_bytes: usize) -> String {
         && dot > 0
     {
         let (stem, ext) = name.split_at(dot);
-        if ext.len() < max_bytes && ext.len() <= 64 {
+        if ext.len() < max_bytes && ext.len() <= MAX_PRESERVED_EXTENSION_BYTES {
             let max_stem = max_bytes - ext.len();
             let trimmed_stem = truncate_utf8_bytes(stem, max_stem).trim_end_matches([' ', '.']);
             let effective_stem = if trimmed_stem.is_empty() {
@@ -449,14 +451,23 @@ pub fn resolve_non_conflict_component_with(
             value.to_owned()
         }
     };
-    let (stem, extension) = match name.rfind('.') {
+    let (raw_stem, raw_extension) = match name.rfind('.') {
         Some(dot) if dot > 0 => name.split_at(dot),
         _ => (name, ""),
     };
     let mut candidate = name.to_owned();
     let mut counter = 1u64;
     while taken.contains(&key(&candidate)) || !is_free_on_disk(&candidate) {
-        let suffix = format!("({counter}){extension}");
+        let counter_suffix = format!("({counter})");
+        let preserve_ext = !raw_extension.is_empty()
+            && raw_extension.len() + counter_suffix.len() < 255
+            && (raw_extension.len() <= MAX_PRESERVED_EXTENSION_BYTES
+                || name.len() + counter_suffix.len() <= 255);
+        let (stem, suffix) = if preserve_ext {
+            (raw_stem, format!("{counter_suffix}{raw_extension}"))
+        } else {
+            (name, counter_suffix)
+        };
         let max_stem = 255usize.saturating_sub(suffix.len());
         let truncated_stem = truncate_utf8_bytes(stem, max_stem);
         candidate = format!("{truncated_stem}{suffix}");
@@ -1679,5 +1690,24 @@ mod tests {
         assert!(unix_cjk.len() <= 255);
         assert!(unix_cjk.ends_with(".txt"));
         assert!(is_safe_storage_component_for_os(&unix_cjk, false));
+
+        // Colliding long-extension names (valid on Windows NTFS, truncated to the same 255-byte
+        // Unix name) must remain <= 255 UTF-8 bytes after conflict suffixing.
+        let win_a = format!("a.{}bx", "中".repeat(84));
+        let win_b = format!("a.{}by", "中".repeat(84));
+        let mut taken = HashSet::new();
+        let first = resolve_non_conflict_component(
+            &sanitize_component_for_os(&win_a, false),
+            &mut taken,
+            true,
+        );
+        let second = resolve_non_conflict_component(
+            &sanitize_component_for_os(&win_b, false),
+            &mut taken,
+            true,
+        );
+        assert_ne!(first, second);
+        assert!(first.len() <= 255 && is_safe_storage_component_for_os(&first, false));
+        assert!(second.len() <= 255 && is_safe_storage_component_for_os(&second, false));
     }
 }

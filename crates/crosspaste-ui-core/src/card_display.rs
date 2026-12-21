@@ -13,6 +13,8 @@ use std::collections::HashMap;
 use crosspaste_core::codec;
 use crosspaste_core::file_utils::format_bytes;
 use encoding_rs::Encoding;
+use icu_segmenter::GraphemeClusterSegmenter;
+use unicode_width::UnicodeWidthStr;
 
 use crate::layout_metrics::LogicalSize;
 use crate::rich_text::{
@@ -1155,40 +1157,6 @@ pub fn format_url_middle_ellipsis_for_width(
     middle_ellipsis_by_display_width(&clamped, budget, ellipsis_position)
 }
 
-fn is_url_combining_or_modifier(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x0300..=0x036F
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x20D0..=0x20FF
-            | 0xFE00..=0xFE0F
-            | 0xFE20..=0xFE2F
-            | 0x1F3FB..=0x1F3FF
-            | 0xE0100..=0xE01EF
-    )
-}
-
-fn is_wide_url_display_char(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x1100..=0x115F
-            | 0x2E80..=0x303E
-            | 0x3041..=0x33FF
-            | 0x3400..=0x4DBF
-            | 0x4E00..=0xA4CF
-            | 0xA960..=0xA97F
-            | 0xAC00..=0xD7FF
-            | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE19
-            | 0xFE30..=0xFE6F
-            | 0xFF01..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x1F300..=0x1FAFF
-            | 0x20000..=0x3FFFD
-    )
-}
-
 fn middle_ellipsis_by_display_width(
     text: &str,
     max_cells: usize,
@@ -1198,47 +1166,22 @@ fn middle_ellipsis_by_display_width(
         return text.to_owned();
     }
 
-    // Group combining marks, variation selectors, skin-tone modifiers, and ZWJ emoji chains into
-    // atomic clusters so truncation never breaks inside a grapheme cluster.
+    // Segment by full Unicode UAX #29 extended grapheme clusters and measure each cluster via
+    // UAX #11 East Asian / emoji width so truncation never splits combining marks (including
+    // non-Latin marks such as Japanese U+3099), ZWJ emoji chains, or regional indicator flags.
+    let segmenter = GraphemeClusterSegmenter::new();
+    let mut breakpoints = segmenter.segment_str(text);
+    let Some(mut prev) = breakpoints.next() else {
+        return text.to_owned();
+    };
     let mut clusters: Vec<(usize, usize, usize)> = Vec::new();
-    let mut iter = text.char_indices().peekable();
     let mut total_cells = 0usize;
-    while let Some((start, base)) = iter.next() {
-        let mut end = start + base.len_utf8();
-        let mut wide = is_wide_url_display_char(base);
-        // Keep Regional Indicator flag pairs (e.g. `🇨🇳`) as a single width-2 cluster.
-        if (0x1F1E6..=0x1F1FF).contains(&(base as u32)) {
-            wide = true;
-            if let Some((next_idx, next_ch)) = iter.peek().copied()
-                && (0x1F1E6..=0x1F1FF).contains(&(next_ch as u32))
-            {
-                iter.next();
-                end = next_idx + next_ch.len_utf8();
-            }
-        }
-        loop {
-            match iter.peek().copied() {
-                Some((_, '\u{200D}')) => {
-                    let (zwj_idx, zwj) = iter.next().unwrap();
-                    end = zwj_idx + zwj.len_utf8();
-                    wide = true;
-                    if let Some((next_idx, next_ch)) = iter.next() {
-                        end = next_idx + next_ch.len_utf8();
-                    }
-                }
-                Some((_, next_ch)) if is_url_combining_or_modifier(next_ch) => {
-                    let (mod_idx, m) = iter.next().unwrap();
-                    end = mod_idx + m.len_utf8();
-                    if m == '\u{FE0F}' {
-                        wide = true;
-                    }
-                }
-                _ => break,
-            }
-        }
-        let width = if wide { 2 } else { 1 };
+    for end in breakpoints {
+        let cluster = &text[prev..end];
+        let width = UnicodeWidthStr::width(cluster).max(1);
         total_cells += width;
-        clusters.push((start, end, width));
+        clusters.push((prev, end, width));
+        prev = end;
     }
 
     if total_cells <= max_cells || clusters.len() <= 2 {
@@ -2076,6 +2019,15 @@ pub fn truncate_rtf_for_preview(
                     || (is_ignorable && !is_header)
                 {
                     let after_group = skip_rtf_balanced_group(bytes, i)?;
+                    if skip_fallback > 0 {
+                        if out.len() + 2 > max_total_bytes {
+                            truncated_early = true;
+                            break;
+                        }
+                        out.extend_from_slice(b"{}");
+                        skip_fallback = 0;
+                    }
+                    pending_high_surrogate_mark = None;
                     i = after_group;
                     continue;
                 }
@@ -2086,6 +2038,8 @@ pub fn truncate_rtf_for_preview(
                         return None;
                     }
                     out.extend_from_slice(&bytes[i..after_group]);
+                    skip_fallback = 0;
+                    pending_high_surrogate_mark = None;
                     i = after_group;
                     continue;
                 }
@@ -2203,7 +2157,14 @@ pub fn truncate_rtf_for_preview(
 
                 if word.eq_ignore_ascii_case("bin") {
                     let after_bin = skip_rtf_binary_payload(param_bytes, j, bytes.len())?;
-                    skip_fallback = skip_fallback.saturating_sub(1);
+                    if skip_fallback > 0 {
+                        if out.len() + 1 > max_total_bytes {
+                            truncated_early = true;
+                            break;
+                        }
+                        out.push(b'?');
+                        skip_fallback -= 1;
+                    }
                     i = after_bin;
                     continue;
                 }
@@ -2310,8 +2271,7 @@ pub fn truncate_rtf_for_preview(
         let ch_len = if b < 0x80 {
             1
         } else {
-            std::str::from_utf8(&bytes[i..])
-                .ok()
+            rtf.get(i..)
                 .and_then(|s| s.chars().next())
                 .map_or(1, char::len_utf8)
         };
@@ -2394,14 +2354,22 @@ fn scan_rtf_multibyte_hex_sequence(
     };
 
     let mut pos = first_end;
+    let mut last_byte_end = first_end;
     let mut second_byte: Option<u8> = None;
     let mut consumed_trail = 0usize;
     while consumed_trail < needed_trail && pos < bytes.len() {
+        while pos < bytes.len() && matches!(bytes[pos], b'\r' | b'\n') {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
         if let Some(b) = parse_rtf_hex_escape(bytes, pos) {
             if consumed_trail == 0 {
                 second_byte = Some(b);
             }
             pos += 4;
+            last_byte_end = pos;
         } else if enc != encoding_rs::UTF_8
             && bytes[pos] == b'\\'
             && pos + 1 < bytes.len()
@@ -2411,13 +2379,13 @@ fn scan_rtf_multibyte_hex_sequence(
                 second_byte = Some(bytes[pos + 1]);
             }
             pos += 2;
-        } else if enc != encoding_rs::UTF_8
-            && !matches!(bytes[pos], b'{' | b'}' | b'\\' | b'\r' | b'\n')
-        {
+            last_byte_end = pos;
+        } else if enc != encoding_rs::UTF_8 && !matches!(bytes[pos], b'{' | b'}' | b'\\') {
             if consumed_trail == 0 {
                 second_byte = Some(bytes[pos]);
             }
             pos += 1;
+            last_byte_end = pos;
         } else {
             break;
         }
@@ -2429,7 +2397,7 @@ fn scan_rtf_multibyte_hex_sequence(
             needed_trail = 3;
         }
     }
-    pos
+    last_byte_end
 }
 
 fn pending_hex_needs_trail_byte(bytes: &[u8], enc: &'static Encoding) -> bool {
@@ -2983,9 +2951,10 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
                 ) {
                     return None;
                 }
-                let ch = if let Ok(s) = std::str::from_utf8(&bytes[i..])
-                    && let Some(c) = s.chars().next()
-                {
+                let ch = if b < 0x80 {
+                    i += 1;
+                    char::from(b)
+                } else if let Some(c) = rtf.get(i..).and_then(|s| s.chars().next()) {
                     i += c.len_utf8();
                     c
                 } else {
@@ -3717,10 +3686,7 @@ mod tests {
         assert!(formatted_cjk.starts_with("example.com/"));
         assert!(formatted_cjk.contains('…'));
         assert!(formatted_cjk.ends_with("末端"));
-        let cjk_cells: usize = formatted_cjk
-            .chars()
-            .map(|c| if is_wide_url_display_char(c) { 2 } else { 1 })
-            .sum();
+        let cjk_cells = UnicodeWidthStr::width(formatted_cjk.as_str());
         assert!(cjk_cells <= url_char_budget(260, 1));
 
         let zwj_url = format!(
@@ -3732,6 +3698,18 @@ mod tests {
         assert!(!formatted_zwj.contains("\u{200D}…"));
         assert!(!formatted_zwj.contains("…\u{0301}"));
         assert!(!formatted_zwj.contains("…\u{200D}"));
+
+        // Non-Latin combining marks (e.g. Japanese voiced sound mark U+3099) must stay attached to
+        // their base kana rather than detaching onto the ellipsis.
+        let jp_nfd_url = format!(
+            "https://example.com/{}か\u{3099}{}",
+            "x".repeat(32),
+            "y".repeat(12)
+        );
+        let formatted_jp = format_url_middle_ellipsis_for_width(&jp_nfd_url, 260, 1, 0.6);
+        assert!(formatted_jp.contains('…'));
+        assert!(!formatted_jp.contains("…\u{3099}"));
+        assert!(!formatted_jp.contains("か…"));
     }
 
     #[test]
@@ -3943,6 +3921,37 @@ mod tests {
         assert_eq!(
             parse_rtf_to_rich_text(&gbk_trunc).unwrap().plain_text(),
             "你"
+        );
+
+        // Raw CR/LF between multibyte hex escape bytes must not split the character at max_chars.
+        let gbk_crlf_rtf = format!(
+            "{{\\rtf1\\ansi\\ansicpg936\\bin0 {}\\'c4\r\n\\'e3tail}}",
+            "a".repeat(599)
+        );
+        let gbk_crlf_trunc =
+            truncate_rtf_for_preview(&gbk_crlf_rtf, 20, 600, 4096).expect("crlf gbk rtf");
+        let gbk_crlf_text = parse_rtf_to_rich_text(&gbk_crlf_trunc)
+            .unwrap()
+            .plain_text();
+        assert_eq!(gbk_crlf_text.chars().count(), 600);
+        assert!(gbk_crlf_text.ends_with('你'));
+
+        // Stripping \binN fallbacks or skipped groups after \uN must not eat subsequent body text.
+        let bin_fallback =
+            truncate_rtf_for_preview(r#"{\rtf1\ansi\uc1 \u123\bin3 xyzword}"#, 20, 10, 4096)
+                .expect("bin fallback rtf");
+        assert_eq!(
+            parse_rtf_to_rich_text(&bin_fallback).unwrap().plain_text(),
+            "{word"
+        );
+        let pict_after_unicode =
+            truncate_rtf_for_preview(r#"{\rtf1\ansi\uc1 \u20013{\pict 00}BC}"#, 20, 10, 4096)
+                .expect("pict after unicode rtf");
+        assert_eq!(
+            parse_rtf_to_rich_text(&pict_after_unicode)
+                .unwrap()
+                .plain_text(),
+            "中BC"
         );
 
         let injected =
