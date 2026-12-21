@@ -54,6 +54,16 @@ pub use crate::protocol::{HEADER_APP_INSTANCE_ID, HEADER_SECURE, HEADER_TARGET_A
 
 /// Kotlin `HttpTimeout.requestTimeoutMillis` and the `post`/`get` default.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(3000);
+/// Bounded connect + TLS handshake timeout for fast TLS-First probes (e.g. 500 ms `/sync/telnet`),
+/// leaving the remaining half of the caller's budget for plaintext fallback against legacy v3
+/// plaintext HTTP servers that buffer binary TLS ClientHello bytes instead of returning HTTP 400
+/// (such as HarmonyOS 2.3.0's ArkTS `HttpServer`).
+const FAST_TLS_PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+/// Bounded connect + TLS handshake timeout for standard/slow TLS-First probes (e.g. 2–3 s
+/// `/sync/telnet`, `/sync/syncInfo`, `/sync/showPairingCode`, `/sync/pairing/v3/intent`).
+const STANDARD_TLS_PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+/// Threshold separating fast probes (`FAST_TIMEOUT`) from standard/slow probes.
+const FAST_TLS_PROBE_THRESHOLD: Duration = Duration::from_millis(1000);
 
 /// The peer a sync request is for: Kotlin's `targetAppInstanceId` header, plus `secure: 1`
 /// when encrypted sync is enabled on a plaintext v3 transport.
@@ -98,6 +108,7 @@ pub struct PasteClient {
     app_instance_id: String,
     secure_store: Arc<SecureStore>,
     plaintext_client: reqwest::Client,
+    unpinned_tls_fast_client: reqwest::Client,
     unpinned_tls_client: reqwest::Client,
     peer_tls_clients: Mutex<PeerTlsPool>,
 }
@@ -111,9 +122,18 @@ impl PasteClient {
             .build()
             .expect("plaintext HTTP client always builds");
 
+        let (unpinned_tls_fast_config, _) =
+            build_unpinned_client_config(None).expect("unpinned TLS 1.3 client config builds");
+        let unpinned_tls_fast_client = base_client_builder(true)
+            .connect_timeout(FAST_TLS_PROBE_CONNECT_TIMEOUT)
+            .tls_backend_preconfigured(unpinned_tls_fast_config)
+            .build()
+            .expect("fast unpinned TLS HTTP client always builds");
+
         let (unpinned_tls_config, _) =
             build_unpinned_client_config(None).expect("unpinned TLS 1.3 client config builds");
         let unpinned_tls_client = base_client_builder(true)
+            .connect_timeout(STANDARD_TLS_PROBE_CONNECT_TIMEOUT)
             .tls_backend_preconfigured(unpinned_tls_config)
             .build()
             .expect("unpinned TLS HTTP client always builds");
@@ -123,6 +143,7 @@ impl PasteClient {
             app_instance_id,
             secure_store,
             plaintext_client,
+            unpinned_tls_fast_client,
             unpinned_tls_client,
             peer_tls_clients: Mutex::new(PeerTlsPool {
                 revision,
@@ -432,8 +453,12 @@ impl PasteClient {
         url: &str,
         timeout: Duration,
     ) -> Result<PasteResponse, TlsProbeError> {
-        let request = self
-            .unpinned_tls_client
+        let client = if timeout <= FAST_TLS_PROBE_THRESHOLD {
+            &self.unpinned_tls_fast_client
+        } else {
+            &self.unpinned_tls_client
+        };
+        let request = client
             .get(url)
             .headers(headers)
             .header(HEADER_APP_INSTANCE_ID, &self.app_instance_id)
@@ -559,6 +584,7 @@ impl PasteClient {
                 TlsProbeError::Terminal(ClientApiError::UnknownError)
             })?;
         let client = base_client_builder(true)
+            .connect_timeout(tls_probe_connect_timeout(timeout))
             .tls_backend_preconfigured(tls_config)
             .build()
             .map_err(|e| {
@@ -573,7 +599,7 @@ impl PasteClient {
             .body(json)
             .timeout(timeout);
         let response = request.send().await.map_err(|error| {
-            let eligible = is_tls_fallback_eligible(&error);
+            let eligible = recorder.observed_spki().is_none() && is_tls_fallback_eligible(&error);
             let classified = classify(error);
             if eligible {
                 TlsProbeError::FallbackEligible(classified)
@@ -824,12 +850,23 @@ fn ensure_https_parsed_url(mut url: reqwest::Url) -> ClientApiResult<reqwest::Ur
     Ok(url)
 }
 
+fn tls_probe_connect_timeout(timeout: Duration) -> Duration {
+    let cap = if timeout <= FAST_TLS_PROBE_THRESHOLD {
+        FAST_TLS_PROBE_CONNECT_TIMEOUT
+    } else {
+        STANDARD_TLS_PROBE_CONNECT_TIMEOUT
+    };
+    (timeout / 2).min(cap).max(Duration::from_millis(1))
+}
+
 /// Returns `true` only when a TLS request failed during the connection/TLS handshake phase on a
-/// reachable host (e.g. dialing a legacy v3 plaintext HTTP server), excluding post-handshake
-/// request/response errors (`!error.is_connect()`), timeouts, builder errors, TCP-level
-/// refusal/unreachable errors, and DNS lookup failures.
+/// potentially reachable host (e.g. dialing a legacy v3 plaintext HTTP server that either rejects
+/// binary TLS ClientHello bytes immediately or buffers them silently waiting for `\r\n\r\n` until
+/// the bounded TLS connect timeout expires), excluding post-handshake request/response errors and
+/// timeouts (`!error.is_connect()`), builder errors, TCP-level refusal/unreachable errors, and DNS
+/// lookup failures.
 fn is_tls_fallback_eligible(error: &reqwest::Error) -> bool {
-    if !error.is_connect() || error.is_timeout() || error.is_builder() {
+    if !error.is_connect() || error.is_builder() {
         return false;
     }
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
@@ -842,7 +879,6 @@ fn is_tls_fallback_eligible(error: &reqwest::Error) -> bool {
                     | ErrorKind::AddrNotAvailable
                     | ErrorKind::NetworkUnreachable
                     | ErrorKind::HostUnreachable
-                    | ErrorKind::TimedOut
             ) {
                 return false;
             }

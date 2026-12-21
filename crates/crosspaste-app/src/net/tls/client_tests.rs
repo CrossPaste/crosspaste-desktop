@@ -1299,3 +1299,228 @@ async fn tls_first_does_not_fallback_to_http_after_tls_handshake_succeeds() {
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn tls_first_falls_back_when_plaintext_server_buffers_tls_client_hello() {
+    use crosspaste_core::dto::pairing_v3::{PairingIntentV3, PairingOfferV3};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::net::client_api::pairing_v3::{PairingV3ClientApi, PairingV3Transport};
+
+    const HARMONY_ID: &str = "harmony-v3-buffering-peer";
+    let sample_offer = PairingOfferV3 {
+        protocol_version: 3,
+        selected_ciphersuite: "SPAKE2-P256-SHA256-HKDF-HMAC".to_owned(),
+        session_id: vec![2; 16],
+        request_hash: vec![1; 32],
+        token_generation: 1,
+        pin_expires_at: 1_800_000_000_000,
+        initiator_app_instance_id: "desktop".to_owned(),
+        acceptor_app_instance_id: HARMONY_ID.to_owned(),
+        acceptor_sign_public_key: vec![3; 32],
+        acceptor_crypt_public_key: vec![4; 32],
+        acceptor_nonce: vec![5; 32],
+        acceptor_pake_share: vec![6; 65],
+        signature: vec![7; 64],
+        acceptor_tls_spki_sha256: None,
+    };
+    let offer_json = serde_json::to_string(&sample_offer).unwrap();
+
+    // Emulate HarmonyOS 2.3.0's ArkTS plaintext HttpServer: binary TLS ClientHello bytes contain
+    // no `\r\n\r\n`, so the server buffers them silently without sending HTTP 400 or closing the
+    // socket, while answering plaintext HTTP requests immediately with 200 OK.
+    let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stalled_tls_hits = Arc::new(AtomicUsize::new(0));
+    let stalled_hits_clone = stalled_tls_hits.clone();
+    let offer_json_clone = offer_json.clone();
+    let server_task = tokio::spawn(async move {
+        let telnet_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n{HEADER_APP_INSTANCE_ID}: {HARMONY_ID}\r\nConnection: close\r\n\r\n{VERSION}"
+        );
+        let ok_empty = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let intent_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            offer_json_clone.len(),
+            offer_json_clone
+        );
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let stalled_hits = stalled_hits_clone.clone();
+            let telnet_resp = telnet_resp.clone();
+            let intent_resp = intent_resp.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n >= 2 && buf[0] == 0x16 && buf[1] == 0x03 {
+                    stalled_hits.fetch_add(1, Ordering::SeqCst);
+                    // Buffer silently until the client closes the connection.
+                    while matches!(stream.read(&mut buf).await, Ok(k) if k > 0) {}
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.starts_with("GET /sync/telnet ") {
+                    telnet_resp.as_str()
+                } else if req.starts_with("GET /sync/showPairingCode ") {
+                    ok_empty
+                } else if req.starts_with("POST /sync/pairing/v3/intent ") {
+                    intent_resp.as_str()
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let desktop = Device::new("desktop");
+    let paste_client = Arc::new(PasteClient::new(
+        desktop.id().to_owned(),
+        desktop.secure_store.clone(),
+    ));
+    let sync_api = SyncClientApi::new(paste_client.clone());
+    let pairing_api = PairingV3ClientApi::new(paste_client.clone());
+    let telnet = TelnetHelper::new(
+        desktop.network_interface_service.clone(),
+        paste_client.clone(),
+        desktop.sync_info_factory.clone(),
+    );
+    let addr = HostAndPort::new(LOOPBACK, port);
+
+    // 1. `/sync/telnet` with FAST_TIMEOUT (500ms) must time out the stalled TLS probe quickly
+    //    (250ms), fall back to plaintext HTTP within the same 500ms budget, and cache plaintext.
+    let res = telnet
+        .telnet_for_peer(LOOPBACK, port, Some(HARMONY_ID), FAST_TIMEOUT)
+        .await
+        .expect("telnet must fall back to plaintext HTTP when peer buffers TLS ClientHello");
+    assert!(!res.used_tls);
+    assert_eq!(res.peer_app_instance_id.as_deref(), Some(HARMONY_ID));
+    assert!(telnet.is_plaintext_cached(&addr));
+
+    // 2. `/sync/showPairingCode` (`get_tls_first`) must also fall back to plaintext HTTP.
+    sync_api
+        .show_pairing_code(&addr)
+        .await
+        .expect("show_pairing_code must fall back to plaintext HTTP on stalled TLS ClientHello");
+
+    // 3. `/sync/pairing/v3/intent` (`post_recording_mtls`) must fall back to plaintext HTTP for an
+    //    unratcheted v3 peer and return `observed_server_spki = None`.
+    let intent = PairingIntentV3 {
+        protocol_version: 3,
+        request_id: vec![1; 16],
+        initiator_app_instance_id: desktop.id().to_owned(),
+        target_app_instance_id: HARMONY_ID.to_owned(),
+        initiator_display_name: "Desktop".to_owned(),
+        initiator_sign_public_key: vec![8; 32],
+        initiator_crypt_public_key: vec![9; 32],
+        initiator_nonce: vec![10; 32],
+        supported_ciphersuites: vec!["SPAKE2-P256-SHA256-HKDF-HMAC".to_owned()],
+        signature: vec![11; 64],
+        initiator_tls_spki_sha256: None,
+    };
+    let intent_resp = pairing_api
+        .send_intent_with_tls(&intent, &addr, None)
+        .await
+        .expect("Pairing v3 intent must fall back to plaintext HTTP on stalled TLS ClientHello");
+    assert!(intent_resp.observed_server_spki.is_none());
+    assert_eq!(intent_resp.offer.acceptor_app_instance_id, HARMONY_ID);
+    assert!(
+        stalled_tls_hits.load(Ordering::SeqCst) >= 3,
+        "all three probes must have attempted TLS-First before falling back"
+    );
+
+    // 4. Ratcheted v4 peers MUST still refuse plaintext fallback even when ClientHello stalls.
+    let dummy_identity = TlsIdentity::generate();
+    desktop
+        .secure_store
+        .save_peer_tls_pin(
+            HARMONY_ID,
+            dummy_identity.spki_sha256(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+    let ratcheted_err = pairing_api.send_intent_with_tls(&intent, &addr, None).await;
+    assert!(
+        ratcheted_err.is_err(),
+        "ratcheted v4 peer must refuse plaintext fallback even on stalled TLS ClientHello"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn tls_first_does_not_fallback_on_post_handshake_response_timeout() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    let server_identity = TlsIdentity::generate();
+    let tls_acceptor =
+        TlsAcceptor::from(crate::net::tls::build_server_config(&server_identity).unwrap());
+    let tls_requests = Arc::new(AtomicUsize::new(0));
+    let plaintext_requests = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let tls_hits = tls_requests.clone();
+    let plain_hits = plaintext_requests.clone();
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let acceptor = tls_acceptor.clone();
+            let tls_hits = tls_hits.clone();
+            let plain_hits = plain_hits.clone();
+            tokio::spawn(async move {
+                let mut peek_buf = [0u8; 3];
+                let Ok(n) = stream.peek(&mut peek_buf).await else {
+                    return;
+                };
+                let is_tls = n >= 2 && peek_buf[0] == 0x16 && peek_buf[1] == 0x03;
+                if is_tls {
+                    if let Ok(mut tls_stream) = acceptor.accept(stream).await {
+                        let mut req_buf = [0u8; 1024];
+                        if tls_stream.read(&mut req_buf).await.unwrap_or(0) > 0 {
+                            tls_hits.fetch_add(1, Ordering::SeqCst);
+                        }
+                        // Hold open past the client's request timeout without answering.
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    }
+                } else {
+                    plain_hits.fetch_add(1, Ordering::SeqCst);
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n3",
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    let desktop = Device::new("desktop");
+    let paste_client = Arc::new(PasteClient::new(
+        desktop.id().to_owned(),
+        desktop.secure_store.clone(),
+    ));
+    let telnet = TelnetHelper::new(
+        desktop.network_interface_service.clone(),
+        paste_client,
+        desktop.sync_info_factory.clone(),
+    );
+    let addr = HostAndPort::new(LOOPBACK, port);
+
+    assert_eq!(telnet.telnet(LOOPBACK, port, FAST_TIMEOUT).await, None);
+    assert_eq!(tls_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        plaintext_requests.load(Ordering::SeqCst),
+        0,
+        "post-handshake response timeout must never fall back to plaintext HTTP"
+    );
+    assert!(!telnet.is_plaintext_cached(&addr));
+
+    server_task.abort();
+}

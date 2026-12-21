@@ -16,7 +16,7 @@ use crosspaste_core::net::sync_info_header;
 use crosspaste_crypto::SpkiSha256;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
-use super::{ClientApiResult, request_json, request_unit};
+use super::{ClientApiError, ClientApiResult, request_json, request_unit};
 use crate::net::HostAndPort;
 use crate::net::paste_client::{DEFAULT_TIMEOUT, PasteClient, PasteResponse, TlsProbeError};
 use crate::net::sync_api::MAX_TRANSPORT_VERSION;
@@ -136,6 +136,19 @@ impl PairingV3ClientApi {
             .await
     }
 
+    async fn post_with_timeout<T: serde::Serialize>(
+        &self,
+        message: &T,
+        to: &HostAndPort,
+        endpoint: &str,
+        timeout: std::time::Duration,
+    ) -> ClientApiResult<PasteResponse> {
+        let url = to.url(&format!("sync/pairing/v3/{endpoint}"));
+        self.paste_client
+            .post_json(message, None, &url, timeout, HeaderMap::new(), None)
+            .await
+    }
+
     async fn post_with_headers<T: serde::Serialize>(
         &self,
         message: &T,
@@ -213,6 +226,7 @@ impl PairingV3Transport for PairingV3ClientApi {
                     observed_server_spki: Some(spki),
                 });
             }
+            let deadline = tokio::time::Instant::now() + DEFAULT_TIMEOUT;
             match self
                 .paste_client
                 .post_recording_mtls(intent, HeaderMap::new(), &https_url, DEFAULT_TIMEOUT)
@@ -234,7 +248,14 @@ impl PairingV3Transport for PairingV3ClientApi {
                     {
                         return Err(err);
                     }
-                    let offer = request_json(self.post(intent, to, "intent").await)?;
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(ClientApiError::RequestTimeout);
+                    }
+                    let offer = request_json(
+                        self.post_with_timeout(intent, to, "intent", remaining)
+                            .await,
+                    )?;
                     Ok(PairingIntentResponse {
                         offer,
                         observed_server_spki: None,
