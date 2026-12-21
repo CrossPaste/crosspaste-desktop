@@ -233,11 +233,47 @@ WHERE id = :id AND
     }
 
     /// Kotlin `updateCreateTime`: moves the row to now, so it lists first.
+    /// When the new timestamp falls on a different local calendar date, best-effort relocates
+    /// coordinate-derived auxiliary directories (OpenGraph previews and external-receive markers)
+    /// so lookups and subsequent deletion stay aligned with the updated `createTime`.
     pub fn update_create_time(&self, id: i64) -> Result<()> {
-        self.database.connection().execute(
-            "UPDATE PasteDataEntity\nSET createTime = ?\nWHERE id = ?",
-            params![now_epoch_millis(), id],
-        )?;
+        let new_create_time = now_epoch_millis();
+        let relocated = {
+            let conn = self.database.connection();
+            let previous: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT appInstanceId, createTime FROM PasteDataEntity WHERE id = ?",
+                    params![id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let changed = conn.execute(
+                "UPDATE PasteDataEntity\nSET createTime = ?\nWHERE id = ?",
+                params![new_create_time, id],
+            )?;
+            if changed > 0 {
+                previous.map(|(app_instance_id, old_create_time)| {
+                    (
+                        crosspaste_core::paste::PasteCoordinate {
+                            id,
+                            app_instance_id: app_instance_id.clone(),
+                            create_time: old_create_time,
+                        },
+                        crosspaste_core::paste::PasteCoordinate {
+                            id,
+                            app_instance_id,
+                            create_time: new_create_time,
+                        },
+                    )
+                })
+            } else {
+                None
+            }
+        };
+        if let Some((old_coord, new_coord)) = relocated {
+            self.user_data_path_provider
+                .relocate_coordinate_auxiliary_dirs(&old_coord, &new_coord);
+        }
         Ok(())
     }
 

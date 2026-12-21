@@ -822,15 +822,15 @@ internal static class DevicesPagesBuilder
                         }
 
                         isManuallyRefreshing = true;
-                        var startedAt = DateTime.UtcNow;
+                        var startedAt = System.Diagnostics.Stopwatch.StartNew();
                         spinStory ??= AttachSpinAnimation(iconView, ctx.RegisterCleanup);
                         try
                         {
                             await ctx.DevicesStore.RefreshDeviceAsync(device.AppInstanceId);
-                            var elapsed = DateTime.UtcNow - startedAt;
-                            if (elapsed < TimeSpan.FromSeconds(1))
+                            var remaining = TimeSpan.FromSeconds(1) - startedAt.Elapsed;
+                            if (remaining > TimeSpan.Zero)
                             {
-                                await Task.Delay(TimeSpan.FromSeconds(1) - elapsed);
+                                await Task.Delay(remaining);
                             }
                         }
                         finally

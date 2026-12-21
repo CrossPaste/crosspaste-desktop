@@ -24,6 +24,7 @@ use crate::path::{
 const OPEN_GRAPH_IMAGE: &str = "openGraphImage.png";
 const PUSH_DIRECTORY: &str = ".crosspaste-push";
 const PULL_DIRECTORY: &str = ".crosspaste-pull";
+const DAY_MILLIS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ExternalReceiveKind {
@@ -168,11 +169,20 @@ fn external_record_directories(
     if !paste.remote || external_receive_base(paste).is_none() {
         return Vec::new();
     }
-    kinds
-        .iter()
-        .filter_map(|kind| external_record_directory(paste, provider, *kind))
-        .filter(|directory| fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.is_dir()))
-        .collect()
+    let mut dirs = Vec::new();
+    for delta in [0, -DAY_MILLIS, DAY_MILLIS] {
+        let mut shifted = paste.clone();
+        shifted.create_time = paste.create_time.saturating_add(delta);
+        for kind in kinds {
+            if let Some(directory) = external_record_directory(&shifted, provider, *kind)
+                && fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir())
+                && !dirs.contains(&directory)
+            {
+                dirs.push(directory);
+            }
+        }
+    }
+    dirs
 }
 
 fn external_receive_base(paste: &PasteData) -> Option<&Path> {
@@ -875,10 +885,7 @@ pub fn url_legacy_rendering_path(
     generated_rendering_file_path(coordinate, provider, OPEN_GRAPH_IMAGE)
 }
 
-/// Kotlin `UrlPasteItem.getRenderingFilePath`: returns the existing OpenGraph preview image path
-/// (preferring the content-addressed `openGraphImage-<hash>.png` and falling back to legacy
-/// `openGraphImage.png`), or `None` when no preview image has been generated yet.
-pub fn url_rendering_file_path(
+fn url_rendering_file_path_exact(
     item: &PasteItem,
     coordinate: &PasteCoordinate,
     provider: &UserDataPathProvider,
@@ -890,6 +897,37 @@ pub fn url_rendering_file_path(
     let legacy = url_legacy_rendering_path(item, coordinate, provider)?;
     if legacy.is_file() {
         return Some(legacy);
+    }
+    None
+}
+
+/// Kotlin `UrlPasteItem.getRenderingFilePath`: returns the existing OpenGraph preview image path
+/// (preferring the content-addressed `openGraphImage-<hash>.png` and falling back to legacy
+/// `openGraphImage.png`), or `None` when no preview image has been generated yet.
+///
+/// Checks the paste's exact local-date directory first, then ±1-day adjacent directories so
+/// OS timezone shifts across midnight do not orphan existing preview images.
+pub fn url_rendering_file_path(
+    item: &PasteItem,
+    coordinate: &PasteCoordinate,
+    provider: &UserDataPathProvider,
+) -> Option<PathBuf> {
+    if let Some(found) = url_rendering_file_path_exact(item, coordinate, provider) {
+        return Some(found);
+    }
+    let base_date = crosspaste_core::time::local_ymd(coordinate.create_time);
+    for delta in [-DAY_MILLIS, DAY_MILLIS] {
+        let shifted = PasteCoordinate {
+            id: coordinate.id,
+            app_instance_id: coordinate.app_instance_id.clone(),
+            create_time: coordinate.create_time.saturating_add(delta),
+        };
+        if crosspaste_core::time::local_ymd(shifted.create_time) == base_date {
+            continue;
+        }
+        if let Some(found) = url_rendering_file_path_exact(item, &shifted, provider) {
+            return Some(found);
+        }
     }
     None
 }

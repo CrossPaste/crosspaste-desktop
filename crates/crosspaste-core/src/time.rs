@@ -8,13 +8,21 @@ pub fn now_epoch_millis() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+/// Fallback date directory used when an out-of-range `epoch_millis` (e.g. from a corrupt or
+/// adversarial archive) cannot be represented by `chrono::NaiveDate`, preserving the 4-segment
+/// `<appInstanceId>/<yyyy-MM-dd>/<id>/<fileName>` layout.
+const FALLBACK_YMD: &str = "1970-01-01";
+
 /// Kotlin `DateUtils.getYMD(epochMillisecondsToLocalDateTime(epoch_millis))`: the date in the
 /// system time zone as `yyyy-MM-dd`.
 pub fn local_ymd(epoch_millis: i64) -> String {
     Local
         .timestamp_millis_opt(epoch_millis)
         .earliest()
-        .map_or_else(String::new, |time| time.format("%Y-%m-%d").to_string())
+        .map_or_else(
+            || FALLBACK_YMD.to_owned(),
+            |time| time.format("%Y-%m-%d").to_string(),
+        )
 }
 
 #[cfg(test)]
@@ -29,5 +37,7 @@ mod tests {
             ["2024-03-01", "2024-03-02"].contains(&date.as_str()),
             "{date}"
         );
+        assert_eq!(local_ymd(i64::MIN), FALLBACK_YMD);
+        assert_eq!(local_ymd(i64::MAX), FALLBACK_YMD);
     }
 }

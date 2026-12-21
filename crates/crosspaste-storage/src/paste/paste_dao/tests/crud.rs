@@ -73,6 +73,87 @@ fn update_create_time_moves_to_now() {
 }
 
 #[test]
+fn update_create_time_relocates_open_graph_and_handles_tz_shift_and_size_saturation() {
+    let f = fixture();
+    let url_item = PasteItem::Url(create::url(Vec::new(), "https://example.com/s4", None));
+    let old_time = 1_700_000_000_000_i64; // 2023-11-14
+    let id = f.insert(PasteData {
+        paste_type: PasteType::URL.code,
+        paste_appear_item: Some(url_item.clone()),
+        paste_collection: PasteCollection {
+            paste_items: vec![url_item.clone()],
+        },
+        create_time: old_time,
+        size: i64::MAX,
+        ..text_paste("s4")
+    });
+    let old_paste = f.dao.get_no_delete_paste_data(id).unwrap().unwrap();
+    let old_og = crate::paste::files::url_rendering_target_path(
+        &url_item,
+        &old_paste.paste_coordinate(),
+        f.dao.user_data_path_provider(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(old_og.parent().unwrap()).unwrap();
+    std::fs::write(&old_og, b"png").unwrap();
+
+    // Updating create_time across a date boundary relocates the OpenGraph preview directory.
+    f.dao.update_create_time(id).unwrap();
+    let updated = f.dao.get_no_delete_paste_data(id).unwrap().unwrap();
+    assert!(!old_og.exists());
+    let resolved = crate::paste::files::url_rendering_file_path(
+        &url_item,
+        &updated.paste_coordinate(),
+        f.dao.user_data_path_provider(),
+    )
+    .expect("relocated OpenGraph image must remain discoverable");
+    assert_eq!(std::fs::read(&resolved).unwrap(), b"png");
+
+    // Timezone ±1-day shift lookup & cleanup: query with +1 day coordinate still resolves & cleans.
+    let mut shifted_coord = updated.paste_coordinate();
+    shifted_coord.create_time += 24 * 60 * 60 * 1000;
+    assert_eq!(
+        crate::paste::files::url_rendering_file_path(
+            &url_item,
+            &shifted_coord,
+            f.dao.user_data_path_provider(),
+        ),
+        Some(resolved.clone())
+    );
+    let mut shifted_paste = updated.clone();
+    shifted_paste.create_time = shifted_coord.create_time;
+    f.dao
+        .user_data_path_provider()
+        .delete_paste_directories(&shifted_paste);
+    assert!(!resolved.exists());
+
+    // Extreme sizes saturate cleanly in stats and cumulative cleanup cursor instead of overflowing.
+    let mut huge_text = create::text(Vec::new(), "huge".into(), None);
+    huge_text.size = i64::MAX;
+    let huge_item = PasteItem::Text(huge_text);
+    for _ in 0..2 {
+        f.insert(PasteData {
+            paste_type: PasteType::TEXT.code,
+            paste_appear_item: Some(huge_item.clone()),
+            paste_collection: PasteCollection {
+                paste_items: vec![huge_item.clone()],
+            },
+            size: i64::MAX,
+            ..text_paste("huge")
+        });
+    }
+    let stats = f.dao.get_paste_resource_info(None).unwrap();
+    assert_eq!(stats.paste_size, i64::MAX);
+    assert_eq!(stats.text_size, i64::MAX);
+    assert!(
+        f.dao
+            .find_clean_boundary_by_cumulative_size(1_024)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
 fn unreadable_appear_item_reads_as_none() {
     let f = fixture();
     let id = f.insert_text("hello");

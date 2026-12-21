@@ -320,22 +320,12 @@ public readonly record struct SearchWindowMetrics
     public static string DefaultTypeTitle(PasteKind kind) =>
         CrosspasteFfiMethods.DefaultPasteKindTitle(kind);
 
-    public static string FormatFileSize(long sizeBytes)
-    {
-        if (sizeBytes < 1024)
-        {
-            return $"{Math.Max(0, sizeBytes)} B";
-        }
-        if (sizeBytes < 1024 * 1024)
-        {
-            return $"{sizeBytes / 1024.0:0.#} KB";
-        }
-        if (sizeBytes < 1024L * 1024 * 1024)
-        {
-            return $"{sizeBytes / (1024.0 * 1024.0):0.#} MB";
-        }
-        return $"{sizeBytes / (1024.0 * 1024.0 * 1024.0):0.##} GB";
-    }
+    /// <summary>
+    /// Formats a byte count using the shared Rust/Kotlin formatter (<c>format_card_bytes</c>:
+    /// invariant decimal separator, 1-decimal truncation, binary B/KB/MB/GB/TB units).
+    /// </summary>
+    public static string FormatFileSize(long sizeBytes) =>
+        CardDisplayParity.FormatBytes(sizeBytes);
 }
 
 public enum TagChipEdge

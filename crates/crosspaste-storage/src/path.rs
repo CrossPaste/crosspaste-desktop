@@ -52,6 +52,10 @@ impl AppFileType {
     }
 }
 
+/// One calendar day in milliseconds, used for ±1-day timezone-shift fallback lookups/cleanup.
+const DAY_MILLIS: i64 = 24 * 60 * 60 * 1000;
+const EXTERNAL_RECEIVE_MARKERS: [&str; 2] = [".crosspaste-push", ".crosspaste-pull"];
+
 /// The roots that lay files out per paste (`<appInstanceId>/<date>/<id>`).
 const PASTE_DIRECTORY_FILE_TYPES: [AppFileType; 3] = [
     AppFileType::File,
@@ -130,12 +134,30 @@ impl UserDataPathProvider {
                 paste_dirs.push(dir);
             }
         }
+        // Also check ±1-day coordinate directories so OpenGraph / external-receive artifacts remain
+        // reclaimable if the system timezone shifted across midnight after creation.
+        let mut tz_adjacent_dirs: Vec<PathBuf> = Vec::new();
+        for delta in [-DAY_MILLIS, DAY_MILLIS] {
+            let shifted = PasteCoordinate {
+                id: paste_coordinate.id,
+                app_instance_id: paste_coordinate.app_instance_id.clone(),
+                create_time: paste_coordinate.create_time.saturating_add(delta),
+            };
+            if let Some(dir) = Path::new(&create_paste_relative_path(&shifted, "_"))
+                .parent()
+                .map(Path::to_path_buf)
+                && !paste_dirs.contains(&dir)
+                && !tz_adjacent_dirs.contains(&dir)
+            {
+                tz_adjacent_dirs.push(dir);
+            }
+        }
         for app_file_type in PASTE_DIRECTORY_FILE_TYPES {
             let root = self.resolve(app_file_type);
             if !root.exists() {
                 continue;
             }
-            for paste_dir in &paste_dirs {
+            for paste_dir in paste_dirs.iter().chain(tz_adjacent_dirs.iter()) {
                 if paste_dir
                     .iter()
                     .any(|segment| segment == ".." || segment == ".")
@@ -169,6 +191,89 @@ impl UserDataPathProvider {
             }
         }
     }
+
+    /// Best-effort relocation of coordinate-derived auxiliary directories (OpenGraph preview
+    /// images and external-receive marker directories) when `update_create_time` moves a paste
+    /// across a local-date boundary. Managed file/image payloads stay at their persisted
+    /// `relativePathList` paths untouched.
+    pub fn relocate_coordinate_auxiliary_dirs(&self, old: &PasteCoordinate, new: &PasteCoordinate) {
+        if old.id <= 0
+            || old.id != new.id
+            || old.app_instance_id != new.app_instance_id
+            || !is_normal_single_component(&old.app_instance_id)
+        {
+            return;
+        }
+        let old_date = local_ymd(old.create_time);
+        let new_date = local_ymd(new.create_time);
+        if old_date == new_date {
+            return;
+        }
+        let id_str = old.id.to_string();
+
+        // 1. OpenGraph preview directory: `opengraph/<app>/<old_date>/<id>` -> `<new_date>/<id>`.
+        let og_root = self.resolve(AppFileType::OpenGraph);
+        let old_og = og_root
+            .join(&old.app_instance_id)
+            .join(&old_date)
+            .join(&id_str);
+        let new_og = og_root
+            .join(&old.app_instance_id)
+            .join(&new_date)
+            .join(&id_str);
+        relocate_dir_strictly_under(&og_root, &old_og, &new_og);
+
+        // 2. External-receive marker subdirectories under `files/` and `images/`.
+        for file_type in [AppFileType::File, AppFileType::Image] {
+            let root = self.resolve(file_type);
+            let old_paste_dir = root
+                .join(&old.app_instance_id)
+                .join(&old_date)
+                .join(&id_str);
+            let new_paste_dir = root
+                .join(&old.app_instance_id)
+                .join(&new_date)
+                .join(&id_str);
+            let mut moved_any = false;
+            for marker in EXTERNAL_RECEIVE_MARKERS {
+                let old_marker = old_paste_dir.join(marker);
+                let new_marker = new_paste_dir.join(marker);
+                if relocate_dir_strictly_under(&root, &old_marker, &new_marker) {
+                    moved_any = true;
+                }
+            }
+            if moved_any {
+                // Remove old `<id>` directory only if empty (managed files, if any, stay intact).
+                let _ = std::fs::remove_dir(&old_paste_dir);
+            }
+        }
+    }
+}
+
+fn relocate_dir_strictly_under(root: &Path, old_dir: &Path, new_dir: &Path) -> bool {
+    let Ok(old_meta) = std::fs::symlink_metadata(old_dir) else {
+        return false;
+    };
+    if !old_meta.is_dir() || old_meta.file_type().is_symlink() {
+        return false;
+    }
+    if std::fs::symlink_metadata(new_dir).is_ok() {
+        return false;
+    }
+    if !is_inside(old_dir, root)
+        || is_inside(root, old_dir)
+        || !is_inside(new_dir, root)
+        || is_inside(root, new_dir)
+    {
+        return false;
+    }
+    let Some(new_parent) = new_dir.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(new_parent).is_err() {
+        return false;
+    }
+    std::fs::rename(old_dir, new_dir).is_ok()
 }
 
 /// Kotlin `FileUtils.createPasteRelativePath`: `<appInstanceId>/<yyyy-MM-dd>/<id>/<fileName>`,

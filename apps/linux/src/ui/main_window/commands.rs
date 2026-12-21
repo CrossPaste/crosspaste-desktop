@@ -866,7 +866,7 @@ impl MainWindowController {
             return;
         }
         self.render_content();
-        let started_at_ms = now_epoch_ms();
+        let started_at = std::time::Instant::now();
         if !self.shell.is_host_running() {
             self.finish_device_manual_refresh(&app_instance_id);
             return;
@@ -877,7 +877,7 @@ impl MainWindowController {
             let _ = shell.refresh_device(&app_instance_id);
             events.post(MainEvent::DeviceRefreshFinished {
                 app_instance_id,
-                started_at_ms,
+                started_at,
             });
         });
     }

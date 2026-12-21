@@ -541,8 +541,8 @@ public sealed class PasteActionController
     {
         if (areShortcutModifiersDown())
         {
-            var deadline = DateTime.UtcNow + timeout;
-            while (DateTime.UtcNow < deadline && areShortcutModifiersDown())
+            var elapsed = System.Diagnostics.Stopwatch.StartNew();
+            while (elapsed.Elapsed < timeout && areShortcutModifiersDown())
             {
                 await Task.Delay(pollInterval, ct).ConfigureAwait(false);
             }
@@ -568,8 +568,8 @@ public sealed class PasteActionController
             return true;
         }
 
-        var deadline = DateTime.UtcNow + _focusRestoreTimeout;
-        while (DateTime.UtcNow < deadline)
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        while (elapsed.Elapsed < _focusRestoreTimeout)
         {
             await Task.Delay(_focusPollInterval, ct).ConfigureAwait(false);
             if (isTargetForeground())

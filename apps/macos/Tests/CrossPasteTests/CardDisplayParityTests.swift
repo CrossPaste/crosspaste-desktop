@@ -21,6 +21,61 @@ final class CardDisplayParityTests: XCTestCase {
         XCTAssertEqual(ColorFormatting.kotlinColorHexString(fromArgb: pureWhite), "#FFFFFFFF")
     }
 
+    @MainActor
+    func testCardDragProviderDeliversRgbaHexOrderForColorCards() {
+        func makeColorCard(id: Int64, argb: UInt32, preview: String) -> PasteCardViewModel {
+            PasteCardViewModel(
+                id: id,
+                createdAtMs: 1_000,
+                kind: .color,
+                preview: preview,
+                title: nil,
+                sourceApp: nil,
+                sourceIconPath: nil,
+                thumbnailPath: nil,
+                colorArgb: Int32(bitPattern: argb),
+                fileCount: nil,
+                charCount: nil,
+                urlTitle: nil,
+                urlRaw: nil,
+                primaryFileName: nil,
+                primaryFilePath: nil,
+                externalFolderName: nil,
+                isRefFiles: false,
+                imageWidth: nil,
+                imageHeight: nil,
+                richBackgroundArgb: nil,
+                richPreviewHtml: nil,
+                richPreviewRtf: nil,
+                sizeBytes: 9,
+                favorite: false,
+                isRemote: false,
+                isLoading: false
+            )
+        }
+
+        let opaque = makeColorCard(id: 101, argb: 0xFF33_6699, preview: "#336699FF")
+        let translucent = makeColorCard(id: 102, argb: 0x8033_6699, preview: "#33669980")
+
+        let opaqueItems = CardDragProvider.makeDraggingItems(
+            for: opaque,
+            cachedMultiFileURLs: [],
+            loadDetailAsync: { $0(nil) },
+            at: NSPoint(x: 50, y: 50)
+        )
+        let opaqueWriter = opaqueItems.first?.item as? NSPasteboardItem
+        XCTAssertEqual(opaqueWriter?.string(forType: .string), "#336699FF")
+
+        let translucentItems = CardDragProvider.makeDraggingItems(
+            for: translucent,
+            cachedMultiFileURLs: [],
+            loadDetailAsync: { $0(nil) },
+            at: NSPoint(x: 50, y: 50)
+        )
+        let translucentWriter = translucentItems.first?.item as? NSPasteboardItem
+        XCTAssertEqual(translucentWriter?.string(forType: .string), "#33669980")
+    }
+
     // MARK: - CardColorAccessibility (1:1 with ColorAccessibility.kt + RichTextSidePreviewView.kt)
 
     func testColorAccessibilityLuminanceAndBestTextColorMatchKotlin() {

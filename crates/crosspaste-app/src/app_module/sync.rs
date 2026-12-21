@@ -34,8 +34,8 @@ use crate::pairing::qr_token_service::QrTokenService;
 use crate::pairing::rate_limiter::PairingRateLimiter;
 use crate::pairing::receipt_cache::PairingReceiptCache;
 use crate::pairing::session_store::PairingSessionStore;
-use crate::pairing::system_clock;
 use crate::pairing::version_coordinator::PairingVersionCoordinator;
+use crate::pairing::{monotonic_clock, system_clock};
 use crate::platform_utils::platform;
 use crate::routing::control_challenge_store::ControlChallengeStore;
 use crate::routing::paste::PasteRouting;
@@ -163,15 +163,19 @@ impl SyncNetworkCore {
         // Kotlin `PairingCapabilityFlag`: one immutable snapshot for the process, derived from the
         // advertised pairing version.
         let pairing_v3_enabled = PAIRING_VERSION >= PROTOCOL_VERSION;
+        let mono_clock = monotonic_clock();
         let pairing_protocol_v3_service = Arc::new(PairingProtocolV3Service::new(
             app_info.clone(),
             pairing_v3_client_api,
             Arc::new(Spake2PakeProvider::new()),
-            Arc::new(PairingReceiptCache::with_defaults(clock.clone())),
-            Arc::new(PairingRateLimiter::with_defaults(clock.clone())),
+            Arc::new(PairingReceiptCache::with_defaults(mono_clock.clone())),
+            Arc::new(PairingRateLimiter::with_defaults(mono_clock.clone())),
             storage.secure_store.clone(),
             Arc::new(PairingSessionStore::with_defaults(clock.clone())),
-            Arc::new(PairingAcceptanceWindow::with_defaults(clock.clone())),
+            Arc::new(
+                PairingAcceptanceWindow::with_defaults(clock.clone())
+                    .with_monotonic_clock(mono_clock),
+            ),
             Arc::new(move || pairing_v3_enabled),
             PairingV3Timings::default(),
             clock.clone(),
@@ -320,7 +324,7 @@ impl SyncSubsystem {
             )
             .with_tls_spki_sha256(*storage.secure_store.tls_identity().spki_sha256()),
         );
-        let qr_rate_limiter = Arc::new(PairingRateLimiter::with_defaults(core.clock));
+        let qr_rate_limiter = Arc::new(PairingRateLimiter::with_defaults(monotonic_clock()));
         let version_coordinator = Arc::new(PairingVersionCoordinator::new());
 
         let pull_routing = Arc::new(

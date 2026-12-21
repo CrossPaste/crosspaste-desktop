@@ -754,15 +754,14 @@ impl MainWindowController {
                 }
                 MainEvent::DeviceRefreshFinished {
                     app_instance_id,
-                    started_at_ms,
+                    started_at,
                 } => {
-                    let elapsed = now_epoch_ms().saturating_sub(started_at_ms);
-                    let remaining = (1_000 - elapsed).max(0) as u64;
-                    if remaining == 0 {
+                    let remaining = Duration::from_secs(1).saturating_sub(started_at.elapsed());
+                    if remaining.is_zero() {
                         self.finish_device_manual_refresh(&app_instance_id);
                     } else {
                         let ctrl_weak = Rc::downgrade(self);
-                        glib::timeout_add_local_once(Duration::from_millis(remaining), move || {
+                        glib::timeout_add_local_once(remaining, move || {
                             if let Some(ctrl) = ctrl_weak.upgrade() {
                                 ctrl.finish_device_manual_refresh(&app_instance_id);
                             }

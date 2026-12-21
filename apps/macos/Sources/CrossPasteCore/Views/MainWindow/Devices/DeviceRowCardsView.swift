@@ -98,7 +98,7 @@ struct PairedDeviceRowCard: View {
     @Environment(\.crossPasteTheme) private var theme
     @State private var isManuallyRefreshing = false
     @State private var connectingVisible = false
-    @State private var connectingSince: Date?
+    @State private var connectingSinceUptime: TimeInterval?
     @State private var holdTask: Task<Void, Never>?
 
     private var rawConnecting: Bool {
@@ -215,10 +215,11 @@ struct PairedDeviceRowCard: View {
     private func syncConnectingIndicator(_ connecting: Bool) {
         holdTask?.cancel()
         if connecting {
-            connectingSince = Date()
+            connectingSinceUptime = ProcessInfo.processInfo.systemUptime
             connectingVisible = true
         } else if connectingVisible {
-            let elapsed = Date().timeIntervalSince(connectingSince ?? Date())
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            let elapsed = max(0, nowUptime - (connectingSinceUptime ?? nowUptime))
             let remaining = max(0, 1.0 - elapsed)
             if remaining > 0 {
                 holdTask = Task { @MainActor in

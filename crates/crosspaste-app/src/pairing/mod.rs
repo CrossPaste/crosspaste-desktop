@@ -14,7 +14,8 @@ pub mod session_store;
 pub mod test_support;
 pub mod version_coordinator;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 pub(crate) use crate::concurrency::{lock, publish_latest};
 
@@ -40,6 +41,15 @@ pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 pub fn system_clock() -> Clock {
     Arc::new(crosspaste_core::time::now_epoch_millis)
+}
+
+/// Process-local monotonic milliseconds for internal TTL, rate-limit, and authorization windows
+/// so wall-clock jumps (NTP adjustments, sleep/wake, manual clock changes) cannot prematurely
+/// expire tokens or extend lockout windows.
+pub fn monotonic_clock() -> Clock {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    let origin = *ORIGIN.get_or_init(Instant::now);
+    Arc::new(move || origin.elapsed().as_millis().min(i64::MAX as u128) as i64)
 }
 
 #[cfg(test)]

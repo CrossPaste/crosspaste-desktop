@@ -167,7 +167,17 @@ impl PairingProtocolV3Service {
             RotationDecision::Stop => return None,
             RotationDecision::WaitMillis(wait_ms) => {
                 let runtime = self.runtime(session_id)?;
-                return Some(RotationStep::Wait(Duration::from_millis(wait_ms), runtime));
+                // Cap any single sleep so a backward wall-clock jump cannot stall PIN rotation
+                // indefinitely; waking early re-evaluates `decide_rotation_step`.
+                let max_wait_ms = self
+                    .timings
+                    .pin_lifetime_millis
+                    .saturating_add(self.timings.generation_grace_millis)
+                    .max(1_000) as u64;
+                return Some(RotationStep::Wait(
+                    Duration::from_millis(wait_ms.min(max_wait_ms)),
+                    runtime,
+                ));
             }
             RotationDecision::Rotate { next_generation } => next_generation,
         };

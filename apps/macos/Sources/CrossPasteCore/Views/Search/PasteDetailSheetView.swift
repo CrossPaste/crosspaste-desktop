@@ -216,7 +216,7 @@ public struct PasteDetailSheetView: View {
                         ZStack {
                             CheckerboardPatternView()
                             color
-                            Text(ColorFormatting.hexString(fromArgb: argb))
+                            Text(ColorFormatting.kotlinColorHexString(fromArgb: argb))
                                 .font(.system(size: 24, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(previewStyle.textColor)
                                 .textSelection(.enabled)

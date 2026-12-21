@@ -123,7 +123,7 @@ public enum CardDragProvider {
             return provider
 
         case .color:
-            let hex = card.colorArgb.map { ColorFormatting.hexString(fromArgb: $0) } ?? card.preview
+            let hex = card.colorArgb.map { ColorFormatting.kotlinColorHexString(fromArgb: $0) } ?? card.preview
             return NSItemProvider(object: hex as NSString)
 
         case .html:
@@ -259,7 +259,7 @@ public enum CardDragProvider {
 
         let pasteboardItem = NSPasteboardItem()
         if card.kind == .color {
-            let hex = card.colorArgb.map { ColorFormatting.hexString(fromArgb: $0) } ?? card.preview
+            let hex = card.colorArgb.map { ColorFormatting.kotlinColorHexString(fromArgb: $0) } ?? card.preview
             pasteboardItem.setString(hex, forType: .string)
         } else {
             let provider = LazyCardPasteboardProvider(
@@ -439,7 +439,7 @@ private final class LazyCardPasteboardProvider: NSObject, NSPasteboardItemDataPr
                 item.setString(text, forType: .string)
             }
         case .color:
-            let hex = card.colorArgb.map { ColorFormatting.hexString(fromArgb: $0) } ?? card.preview
+            let hex = card.colorArgb.map { ColorFormatting.kotlinColorHexString(fromArgb: $0) } ?? card.preview
             item.setString(hex, forType: .string)
         case .text, .unknown:
             if let fullText = detail?.fullText {
