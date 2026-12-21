@@ -597,6 +597,11 @@ fn create_file_paste_item(
     if paste_type == PasteType::IMAGE && metadata.is_dir() {
         return Err(format!("'{file_path}' is a directory, not an image file."));
     }
+    if metadata.is_file() && metadata.len() == 0 {
+        return Err(format!(
+            "{not_found_label} '{file_path}' is empty and cannot be added to clipboard."
+        ));
+    }
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -674,6 +679,21 @@ mod tests {
             build_paste_data("inst", empty_png.to_str().unwrap(), "image").is_err(),
             "0-byte image must be rejected"
         );
+        #[cfg(unix)]
+        {
+            let empty_file_link = dir.path().join("alias.txt");
+            std::os::unix::fs::symlink(&empty_file, &empty_file_link).unwrap();
+            assert!(
+                build_paste_data("inst", empty_file_link.to_str().unwrap(), "file").is_err(),
+                "symlink to 0-byte file must be rejected"
+            );
+            let empty_png_link = dir.path().join("alias.png");
+            std::os::unix::fs::symlink(&empty_png, &empty_png_link).unwrap();
+            assert!(
+                build_paste_data("inst", empty_png_link.to_str().unwrap(), "image").is_err(),
+                "symlink to 0-byte image must be rejected"
+            );
+        }
         assert!(
             !"\u{001C}\u{001F}".trim().is_empty(),
             "Rust str::trim leaves ASCII separators intact"
