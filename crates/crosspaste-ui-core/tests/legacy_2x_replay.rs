@@ -26,12 +26,15 @@ use crosspaste_app::paste::paste_service::{PasteAssetResolver, PastePageQuery, P
 use crosspaste_app::paste::plugin::process_plugin::process_plugins;
 use crosspaste_app::persist::OneFilePersist;
 use crosspaste_core::app_info::AppInfo;
+use crosspaste_core::dto::sync::HostInfo;
 use crosspaste_core::paste::{
     PasteCollection, PasteData, PasteItem, PasteType, paste_state, reader,
 };
 use crosspaste_core::time::local_ymd;
 use crosspaste_storage::Database;
-use crosspaste_storage::paste::{SourceIcon, SqlPasteDao, SqlPasteTagDao};
+use crosspaste_storage::paste::{
+    SourceIcon, SqlPasteDao, SqlPasteTagDao, rewrite_managed_base_paths,
+};
 use crosspaste_storage::path::{AppFileType, UserDataPathProvider};
 use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 use crosspaste_storage::task::{PasteTaskExtraInfo, SqlTaskDao, SyncExtraInfo, task_type};
@@ -101,8 +104,19 @@ fn copy_backup_to_temp(backup_dir: &Path, temp_root: &Path) -> PathBuf {
     if src_cfg.is_file() {
         fs::copy(&src_cfg, temp_root.join(CONFIG_FILE_NAME)).unwrap();
     }
+    let mut migrated_dirs = Vec::new();
     for sub in ["images", "files", "opengraph", "icons"] {
-        copy_dir_recursive(&backup_dir.join(sub), &temp_root.join(sub));
+        let src_sub = backup_dir.join(sub);
+        let dst_sub = temp_root.join(sub);
+        if src_sub.exists() {
+            copy_dir_recursive(&src_sub, &dst_sub);
+            migrated_dirs.push((src_sub, dst_sub));
+        }
+    }
+    let rebound = rewrite_managed_base_paths(&dst_db, &migrated_dirs)
+        .expect("rebind managed basePath entries on temporary database copy");
+    if rebound > 0 {
+        println!("rebound {rebound} managed basePath rows to temporary copy");
     }
 
     dst_db
@@ -272,15 +286,40 @@ fn verify_config_and_metadata(temp_root: &Path, database: &Arc<Database>) {
         assert_eq!(loaded, strict);
     }
 
+    let raw_devices: HashMap<String, String> = {
+        let conn = database.connection();
+        let mut stmt = conn
+            .prepare("SELECT appInstanceId, hostInfo FROM SyncRuntimeInfoEntity")
+            .unwrap();
+        stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    };
     let devices = SqlSyncRuntimeInfoDao::new(database.clone())
         .get_all_sync_runtime_infos()
         .unwrap();
+    assert_eq!(devices.len(), raw_devices.len());
     for device in &devices {
         assert!(!device.app_instance_id.is_empty());
-        let reencoded = serde_json::to_string(&device.host_info_list).unwrap();
-        assert!(
-            !reencoded.is_empty(),
-            "device {} host_info_list failed to re-encode",
+        let raw_host_info = raw_devices.get(&device.app_instance_id).unwrap_or_else(|| {
+            panic!(
+                "missing raw SyncRuntimeInfoEntity row for {}",
+                device.app_instance_id
+            )
+        });
+        let expected_hosts: Vec<HostInfo> =
+            serde_json::from_str(raw_host_info).unwrap_or_else(|err| {
+                panic!(
+                    "device {} has undecodable hostInfo JSON {raw_host_info:?}: {err}",
+                    device.app_instance_id
+                )
+            });
+        assert_eq!(
+            device.host_info_list, expected_hosts,
+            "device {} host_info_list diverged from stored hostInfo (possible silent fallback)",
             device.app_instance_id
         );
     }
@@ -360,15 +399,30 @@ fn verify_stored_json_integrity(database: &Database) {
                 .unwrap_or_else(|| panic!("LOADED row {id} has NULL pasteAppearItem"));
             let decoded = PasteItem::from_stored_json(appear_str)
                 .unwrap_or_else(|| panic!("LOADED row {id} pasteAppearItem failed to decode"));
-            if decoded.to_stored_json() != appear_str {
+            let reencoded = decoded.to_stored_json();
+            if reencoded != appear_str {
                 normalized_rows += 1;
             }
+            let redecoded = PasteItem::from_stored_json(&reencoded).unwrap_or_else(|| {
+                panic!("LOADED row {id} re-encoded pasteAppearItem failed to decode")
+            });
+            assert_eq!(
+                redecoded, decoded,
+                "LOADED row {id} pasteAppearItem lost semantics across stored JSON round-trip"
+            );
         }
         let decoded_col = PasteCollection::from_stored_json(&collection)
             .unwrap_or_else(|| panic!("row {id} pasteCollection failed to decode"));
-        if decoded_col.to_stored_json() != collection {
+        let reencoded_col = decoded_col.to_stored_json();
+        if reencoded_col != collection {
             normalized_rows += 1;
         }
+        let redecoded_col = PasteCollection::from_stored_json(&reencoded_col)
+            .unwrap_or_else(|| panic!("row {id} re-encoded pasteCollection failed to decode"));
+        assert_eq!(
+            redecoded_col, decoded_col,
+            "row {id} pasteCollection lost semantics across stored JSON round-trip"
+        );
         checked += 1;
     }
     println!(
@@ -945,6 +999,23 @@ fn legacy_2x_backup_full_lifecycle_replay() {
     }
 
     // 4. Tagged-only `.data` export -> import into a second empty DB.
+    //    `only_tagged: true` exports every active row linked to ANY tag (including pre-existing
+    //    tags in the backup), not just the newly created `replay_tag`.
+    let mut expected_tagged_signatures: HashMap<(i32, String), usize> = HashMap::new();
+    let mut expected_tagged_count = 0usize;
+    for row in &pre_export_rows {
+        if !tag_dao.get_paste_tags(row.id).unwrap().is_empty() {
+            *expected_tagged_signatures
+                .entry((row.paste_type, row.hash.clone()))
+                .or_default() += 1;
+            expected_tagged_count += 1;
+        }
+    }
+    assert!(
+        expected_tagged_count >= tagged_ids.len(),
+        "every newly tagged sample must be included in the tagged export set"
+    );
+
     let tagged_export_dir = workspace.path().join("exports-tagged");
     fs::create_dir_all(&tagged_export_dir).unwrap();
     let tagged_export = service.export_pastes(
@@ -963,7 +1034,7 @@ fn legacy_2x_backup_full_lifecycle_replay() {
         } => (file_name, exported_count),
         other => panic!("expected tagged export Success, got {other:?}"),
     };
-    assert_eq!(tagged_exported_count as usize, tagged_ids.len());
+    assert_eq!(tagged_exported_count as usize, expected_tagged_count);
 
     let tagged_root = workspace.path().join("fresh-tagged-import");
     fs::create_dir_all(tagged_root.join("data")).unwrap();
@@ -977,9 +1048,24 @@ fn legacy_2x_backup_full_lifecycle_replay() {
             total_count: tagged_exported_count,
         }
     );
+    let imported_tagged_rows = tagged_dao.get_paste_data_list(i64::MAX).unwrap();
+    assert_eq!(imported_tagged_rows.len(), expected_tagged_count);
+    let mut imported_tagged_signatures: HashMap<(i32, String), usize> = HashMap::new();
+    for paste in &imported_tagged_rows {
+        assert_eq!(paste.paste_state, paste_state::LOADED);
+        assert!(
+            paste.is_valid(),
+            "imported tagged row {} (type={}) is invalid",
+            paste.id,
+            paste.paste_type
+        );
+        *imported_tagged_signatures
+            .entry((paste.paste_type, paste.hash.clone()))
+            .or_default() += 1;
+    }
     assert_eq!(
-        tagged_dao.get_paste_data_list(i64::MAX).unwrap().len(),
-        tagged_ids.len()
+        imported_tagged_signatures, expected_tagged_signatures,
+        "tagged export vs import (paste_type, hash) multiset mismatch"
     );
 
     println!(
