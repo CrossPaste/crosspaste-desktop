@@ -1,4 +1,4 @@
-# Rewrite Plan and Progress
+# Native Architecture & Kotlin Compatibility
 
 This repository rewrites [crosspaste-desktop](https://github.com/CrossPaste/crosspaste-desktop) (Kotlin / Compose Desktop on the JVM) as a native Rust application, targeting native-level install size and memory on macOS, Windows, and Linux.
 
@@ -10,7 +10,7 @@ This repository rewrites [crosspaste-desktop](https://github.com/CrossPaste/cros
 4. **Existing user data must migrate.** The Rust app reads the legacy SQLite database and stored JSON formats. Users must not need to re-pair devices.
 5. **No code sharing with mobile.** Mobile keeps its Kotlin code. Desktop and mobile share only the protocol.
 6. **Mirror the Kotlin structure, not its DI framework.** Porting should be a line-by-line translation, so:
-   - Within every area the [Kotlin → Rust map](rewrite/port-map/README.md) covers (one row per file or area, not per class), each Kotlin class maps to one Rust struct with the same or an obviously matching name. A Kotlin `object`, companion object, or set of top-level functions maps to a Rust module with free functions (as `codec`, `secure_data`).
+   - Each Kotlin class maps to one Rust struct with the same or an obviously matching name. A Kotlin `object`, companion object, or set of top-level functions maps to a Rust module with free functions (as `codec`, `secure_data`).
    - A struct's `new(...)` takes the same dependencies as the Kotlin constructor, injected by the caller. Services do not look up their own dependencies.
    - There is no DI container. One composition module in `crosspaste-app`, grouped like the Kotlin Koin modules (`DesktopModule.kt`: app, SQL, network, security, …), wires every long-lived service. Kotlin's `single { X(get(), get()) }` becomes `let x = Arc::new(X::new(a.clone(), b.clone()));`. The module is added with the first long-lived services (phase 3); until then, `bootstrap` plays the role of Kotlin's pre-Koin startup.
    - Three orders are written out and commented, never left implicit: **construction** (what Koin's lazy creation gives, such as the single-instance lock before the `SecureStore`), **start** (Kotlin `startApplication()`: pasteboard service, sync manager, paste server, …), and **shutdown** (Kotlin `shutdownAllServices`: its own explicit order, not simply the reverse of start, and only for services this run actually created, which is what the `ManagedService` registry tracks).
@@ -19,7 +19,7 @@ This repository rewrites [crosspaste-desktop](https://github.com/CrossPaste/cros
 
 ## First release scope
 
-The first release supports **pairing protocol v3 only**. A peer that advertises `pairingVersion < 3` cannot pair with the Rust desktop; without trust it cannot sync. Pairing v1 (QR token) and v2 (SAS) are deferred (see [Decisions](rewrite/plan.md#decisions)). Once paired, every client uses the unchanged `SyncApi.VERSION = 3` HTTP/WebSocket protocol; there is no separate v1/v2 sync implementation.
+The first release supports **pairing protocol v3 only**. A peer that advertises `pairingVersion < 3` cannot pair with the Rust desktop; without trust it cannot sync. Pairing v1 (QR token) and v2 (SAS) are deferred (see [Design decisions](#design-decisions)). Once paired, every client uses the unchanged `SyncApi.VERSION = 3` HTTP/WebSocket protocol; there is no separate v1/v2 sync implementation.
 
 | Client | First release |
 |---|---|
@@ -31,7 +31,7 @@ Migration keeps the existing identity and trust (`appInstanceId`, `secure.data`)
 
 Older clients that only implement pairing v1/v2 must update to a v3 build before they can pair with the Rust desktop.
 
-## Architecture (target)
+## Architecture
 
 | Layer | Crate / choice |
 |---|---|
@@ -47,17 +47,37 @@ Older clients that only implement pairing v1/v2 must update to a v3 build before
 | OS service adapters (keychain, DPAPI, clipboard) | `crosspaste-platform` |
 | Platform | security-framework (Keychain), objc2 (other macOS APIs), windows-rs (Windows), x11rb + Wayland (Linux) |
 
+## Design decisions
+
+- **Reuse the existing identity.** The Rust app reads the Kotlin `appInstanceId`, `secure.data`, and the platform key store. No new identity, no forced re-pair.
+- **Pairing v3 only for the first release.** v2 (SAS) fallback for older mobile apps and the browser extension is deferred; those clients pair with the Rust desktop once they ship v3. The browser extension is therefore not a first-release client: its production build advertises pairing v2, so a new extension pairing is refused (see [First release scope](#first-release-scope)).
+- **Develop against a copy of the legacy database, never the live one.** Reads and writes go to the gitignored copy; breaking it is fine, re-copy it.
+- **The schema stays identical to Kotlin's until migration is complete.** Same tables, columns, indexes, FTS setup, and `user_version`. Schema changes are allowed only after the Rust app has fully replaced the Kotlin desktop for existing users.
+- **Extend golden fixtures to crypto.** The Kotlin generator also emits `secure.data` samples, key DER (to settle PKCS#8/SPKI vs SEC1 by bytes, not by guessing), CBC vectors, HMAC vectors, and SPAKE2 intermediates (scalar `w` reduction, M/N point encoding).
+- **Use native shells for desktop integration.** SwiftUI + AppKit, WinUI 3, and GTK4 give each shell direct control over focus, input methods, drag and drop, and accessibility. Rust shares the behavior and data those shells display. The lifecycle and presentation API are in [Native UI architecture](rewrite/ui-architecture.md).
+
+## Development database
+
+Debug builds always use `.dev-data/` (gitignored) at the repository root as both the user directory and the storage root: a custom `storagePath` in the snapshot's `appConfig.json` is ignored with a warning, because it would point at the installed app's live data. Release builds use the platform directory and honor `storagePath`. It holds a snapshot of real Kotlin data, laid out like the Kotlin user directory. The installed Kotlin app is at schema `user_version` 8. To (re)create the snapshot on macOS (`.backup` is safe while CrossPaste is running):
+
+```
+src="$HOME/Library/Application Support/CrossPaste"
+mkdir -p .dev-data/data
+mkdir -p .dev-data/encrypt
+cp "$src/.metadata" "$src/appConfig.json" .dev-data/
+cp "$src/encrypt/secure.data" .dev-data/encrypt/
+sqlite3 "$src/data/crosspaste.db" ".backup '.dev-data/data/crosspaste.db'"
+```
+
+The Kotlin app names the Keychain entry after its environment (`crosspaste-PRODUCTION-<appInstanceId>`, account = home directory name), so a debug build reads that production entry. For the macOS app bundle (`apps/macos/scripts/build.sh`), signing with a local `Apple Development` certificate gives a stable Designated Requirement so choosing "Always Allow" once persists across launches and rebuilds; unsigned/ad-hoc binaries (e.g. `cargo run -p crosspaste-cli`) still prompt once per rebuild. Denying access stops startup without touching anything.
+
 ## Documents
 
 | Document | Contents |
 |---|---|
-| [Native UI architecture](rewrite/ui-architecture.md) | Process lifecycle, shared presentation API, platform integration, and Phase 7 verification. |
-| [Three-platform UI design patterns](rewrite/ui-patterns.md) | Shared 4-layer UI architecture, UDF + coalescing mailbox contract, canonical Store/Controller catalog, and `crosspaste-ui-core` pure-logic sinking roadmap across macOS, Windows, and Linux. |
+| [Native UI architecture](rewrite/ui-architecture.md) | Process lifecycle, shared presentation API, localization, and platform integration. |
+| [Three-platform UI design patterns](rewrite/ui-patterns.md) | Shared 4-layer UI architecture, UDF + coalescing mailbox contract, canonical Store/Controller catalog, and `crosspaste-ui-core` shared presentation modules across macOS, Windows, and Linux. |
 | [UI 1:1 parity specs](rewrite/ui-spec/README.md) | Per-window Kotlin UI specifications, design tokens, and Kotlin source maps for macOS, Windows, and Linux. |
-| [Kotlin → Rust map](rewrite/port-map/README.md) | Every ported Kotlin file or area, its Rust counterpart, and its status. Update it when porting a type. |
 | [Golden fixtures](rewrite/golden-fixtures.md) | The Kotlin-generated fixtures that gate every wire and storage format, and how to regenerate them. |
 | [Known, intentional divergences](rewrite/divergences/README.md) | Every deliberate behavior difference from Kotlin, split by area. |
-| [Steps](rewrite/plan.md) | The phases, their gates and status, the decisions behind the order, and the development database. |
-| [Verification](rewrite/verification.md) | Dated interop checks against real Kotlin builds. |
-| [Kotlin parity & sync tasks](rewrite/kotlin-sync-tasks.md) | Prioritized checklist of remaining core, macOS, and Windows parity tasks against Kotlin desktop. |
-| [After the migration](rewrite/after-migration.md) | Improvements over Kotlin deferred until the Rust desktop replaces it. |
+| [Release & OSS publishing runbook](release.md) | Unified cross-platform release packaging, OSS staging, publishing, rollback, and legacy upgrade compatibility. |

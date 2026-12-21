@@ -32,6 +32,6 @@ graph LR
 ## Upcoming
 
 - **Cloud Clipboard & browser extension sync** — cross-network encrypted sync and renewed desktop/browser-extension cooperation.
-- **Post-migration storage & config improvements** — atomic config storage format, broader web-image format retention (HEIC/SVG), and further performance refinements tracked in [after-migration.md](../../docs/rewrite/after-migration.md).
+- **Post-migration storage & config improvements** — atomic config storage format, broader web-image format retention (HEIC/SVG), and further performance refinements.
 
 **Note**: This roadmap represents our current development plans and vision for the project. As development progresses, adjustments may be made based on community feedback and changing priorities. Check out our [Contributing Guidelines](Contributing.md) to learn how you can participate.
