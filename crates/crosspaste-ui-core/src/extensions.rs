@@ -216,6 +216,55 @@ fn is_valid_dns_hostname(host: &str) -> bool {
     !labels.iter().all(|l| l.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Returns `true` when `host` is a syntactically valid bare domain name (including IDNA / Unicode
+/// combining-mark domains such as `हिन्दी.भारत`, `தமிழ்.இந்தியா`, and NFD `cafe\u{0301}.fr`) or
+/// strict IPv4 address, rejecting relative paths (`reports`, `.`, `..`, `.hidden`), version-like
+/// tokens (`v1.0`), and invalid host characters.
+pub fn is_valid_bare_domain_host(host: &str) -> bool {
+    if host.is_empty()
+        || host.contains(':')
+        || host.contains('@')
+        || host.contains('\\')
+        || host.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let ascii: Cow<'_, str> = if host.is_ascii() {
+        Cow::Borrowed(host)
+    } else {
+        let Ok(converted) = idna::domain_to_ascii(host) else {
+            return false;
+        };
+        Cow::Owned(converted)
+    };
+    if ascii.is_empty() || ascii.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = ascii.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    if labels.iter().any(|l| l.is_empty() || l.len() > 63) {
+        return false;
+    }
+    if labels.len() == 4 && labels.iter().all(|l| l.bytes().all(|b| b.is_ascii_digit())) {
+        return Ipv4Addr::from_str(ascii.as_ref()).is_ok();
+    }
+    for label in &labels {
+        let bytes = label.as_bytes();
+        if bytes.first() == Some(&b'-')
+            || bytes.last() == Some(&b'-')
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return false;
+        }
+    }
+    let tld = labels[labels.len() - 1];
+    tld.len() >= 2 && tld.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
 // ---------------------------------------------------------------------------
 // Kotlin-Compatible `system:` Font URI Helpers
 // ---------------------------------------------------------------------------
@@ -567,5 +616,46 @@ mod tests {
                 path: "/tmp/backup.data".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn bare_domain_host_accepts_idn_combining_marks_and_rejects_relative_paths() {
+        for valid in [
+            "crosspaste.com",
+            "sub.example.co.uk",
+            "192.168.1.10",
+            "हिन्दी.भारत",
+            "தமிழ்.இந்தியா",
+            "cafe\u{0301}.fr",
+            "café.fr",
+            "例子.中国",
+        ] {
+            assert!(
+                is_valid_bare_domain_host(valid),
+                "expected bare domain to be accepted: {valid:?}"
+            );
+        }
+
+        for rejected in [
+            "",
+            "reports",
+            ".",
+            "..",
+            ".hidden",
+            "foo.",
+            "foo..bar",
+            "v1.0",
+            "999.999.999.999",
+            "-bad.com",
+            "bad-.com",
+            "a@b.com",
+            "a:80.com",
+            "a\\b.com",
+        ] {
+            assert!(
+                !is_valid_bare_domain_host(rejected),
+                "expected invalid bare domain to be rejected: {rejected:?}"
+            );
+        }
     }
 }

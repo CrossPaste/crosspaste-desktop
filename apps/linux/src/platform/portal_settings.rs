@@ -219,50 +219,14 @@ const fn classify_portal_open_response(response_code: u32) -> PortalOpenOutcome 
     }
 }
 
-/// Returns `true` when `host` is a syntactically valid bare domain name (e.g. `crosspaste.com`,
-/// `sub.example.co.uk`) or IPv4 address, rejecting relative filesystem paths (`reports`, `.`, `..`,
-/// `.hidden`), version-like tokens (`v1.0`), and invalid host characters.
-fn is_valid_bare_domain_host(host: &str) -> bool {
-    if host.is_empty()
-        || host.len() > 253
-        || host.contains(':')
-        || host.contains('@')
-        || host.contains('\\')
-    {
-        return false;
-    }
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() < 2 {
-        return false;
-    }
-    if labels.len() == 4
-        && labels.iter().all(|l| {
-            !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()) && l.parse::<u8>().is_ok()
-        })
-    {
-        return true;
-    }
-    for label in &labels {
-        if label.is_empty()
-            || label.len() > 63
-            || label.starts_with('-')
-            || label.ends_with('-')
-            || !label.chars().all(|c| c.is_alphanumeric() || c == '-')
-        {
-            return false;
-        }
-    }
-    let tld = labels[labels.len() - 1];
-    tld.chars().count() >= 2 && tld.chars().any(char::is_alphabetic)
-}
-
 /// Validates and normalizes an external URL before opening it via the XDG OpenURI portal or
 /// `xdg-open`, enforcing an explicit scheme whitelist (`http://`, `https://`, `mailto:`, `ftp://`)
 /// matching Windows `OpenTargetResolver` and macOS `PasteFileKindHelper`.
 ///
-/// Bare host/path strings without a scheme (e.g. `"crosspaste.com/docs"` or
-/// `"example.com/docs?next=https://other.example"`) are normalized to `https://...` only when
-/// the authority before the first `/`, `?`, or `#` is a valid domain/IPv4 host. Relative paths
+/// Bare host/path strings without a scheme (e.g. `"crosspaste.com/docs"`,
+/// `"example.com/docs?next=https://other.example"`, or IDN hosts like `"हिन्दी.भारत"`) are
+/// normalized to `https://...` only when the authority before the first `/`, `?`, or `#` passes
+/// IDNA-aware [`crosspaste_ui_core::is_valid_bare_domain_host`]. Relative paths
 /// (`reports/summary.pdf`, `../notes.txt`), disallowed schemes (`file://`, `smb://`, `javascript:`),
 /// control characters, and local filesystem paths are rejected and never routed to local file opening.
 pub fn normalize_external_url(raw_url: &str) -> Result<String, String> {
@@ -291,7 +255,7 @@ pub fn normalize_external_url(raw_url: &str) -> Result<String, String> {
     // like `?next=https://other.example` are allowed while explicit disallowed schemes and
     // relative paths (`reports/summary.pdf`, `../notes.txt`) are rejected.
     let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("");
-    if is_valid_bare_domain_host(authority) {
+    if crosspaste_ui_core::is_valid_bare_domain_host(authority) {
         return Ok(format!("https://{trimmed}"));
     }
     Err(format!("Disallowed URL scheme: {trimmed}"))
@@ -686,6 +650,18 @@ mod tests {
         assert_eq!(
             normalize_external_url("192.168.1.10/status").unwrap(),
             "https://192.168.1.10/status"
+        );
+        assert_eq!(
+            normalize_external_url("हिन्दी.भारत/मार्ग").unwrap(),
+            "https://हिन्दी.भारत/मार्ग"
+        );
+        assert_eq!(
+            normalize_external_url("தமிழ்.இந்தியா").unwrap(),
+            "https://தமிழ்.இந்தியா"
+        );
+        assert_eq!(
+            normalize_external_url("cafe\u{0301}.fr/menu").unwrap(),
+            "https://cafe\u{0301}.fr/menu"
         );
 
         for rejected in [

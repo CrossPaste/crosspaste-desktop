@@ -138,8 +138,9 @@ pub use extensions::{
     MCP_DEFAULT_PORT, MCP_HTTP_PATH, MCP_MAX_PORT, MCP_MIN_PORT, MainWindowDropDecision,
     PROXY_PROTOCOL_HTTP, PROXY_PROTOCOL_SOCKS, SYSTEM_FONT_URI_PREFIX, ValidatedManualProxy,
     build_manual_proxy_url, decide_main_window_drop, encode_system_font_uri, font_display_name,
-    is_supported_import_archive_path, mcp_claude_command, mcp_endpoint_url, mcp_parse_valid_port,
-    mcp_resolve_port, resolve_font_family_name, validate_manual_proxy,
+    is_supported_import_archive_path, is_valid_bare_domain_host, mcp_claude_command,
+    mcp_endpoint_url, mcp_parse_valid_port, mcp_resolve_port, resolve_font_family_name,
+    validate_manual_proxy,
 };
 pub use glyph::{
     CrossPasteGlyphGeometry, DebugTapOutcome, DebugTapTracker, GLYPH_DEBUG_TAP_REQUIRED_COUNT,
