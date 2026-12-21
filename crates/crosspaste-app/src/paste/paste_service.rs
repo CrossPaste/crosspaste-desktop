@@ -411,11 +411,12 @@ impl PasteService {
             ));
         }
         for _ in 0..3 {
-            let paste = self
+            let snapshot = self
                 .paste_dao
-                .get_loaded_paste_data(paste_id)?
+                .get_no_delete_paste_snapshot(paste_id)?
+                .filter(|s| s.paste.paste_state == paste_state::LOADED)
                 .ok_or(PasteServiceError::PasteNotFound { paste_id })?;
-            let Some(mut updated_item) = paste.paste_appear_item.clone() else {
+            let Some(mut updated_item) = snapshot.paste.paste_appear_item.clone() else {
                 return Err(PasteServiceError::PasteNotFound { paste_id });
             };
             updated_item.set_user_edit_name(trimmed.to_owned());
@@ -425,9 +426,10 @@ impl PasteService {
             if let Some(body) = body_content.as_deref() {
                 search_parts.push(body);
             }
-            let search_content = create_search_content(paste.source.as_deref(), search_parts);
-            if self.paste_dao.update_paste_appear_item_if_unchanged(
-                &paste,
+            let search_content =
+                create_search_content(snapshot.paste.source.as_deref(), search_parts);
+            if self.paste_dao.update_paste_appear_item_if_unchanged_raw(
+                &snapshot,
                 &updated_item,
                 &search_content,
                 0,

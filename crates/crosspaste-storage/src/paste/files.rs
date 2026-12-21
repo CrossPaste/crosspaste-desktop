@@ -754,7 +754,10 @@ pub fn external_folder_name(item: &PasteItem, provider: &UserDataPathProvider) -
     let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
         return None;
     };
-    let base_str = files.base_path.as_deref()?;
+    let base_str = files
+        .base_path
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())?;
     let base = Path::new(base_str);
     let managed = provider.resolve(app_file_type(item));
     if base == managed || base.starts_with(&managed) {
@@ -803,6 +806,7 @@ pub fn file_base_path(item: &PasteItem, provider: &UserDataPathProvider) -> Opti
         files
             .base_path
             .as_deref()
+            .filter(|path| !path.trim().is_empty())
             .map_or_else(|| provider.resolve(app_file_type(item)), PathBuf::from),
     )
 }
@@ -1342,5 +1346,26 @@ mod tests {
             owned_managed_relative_segments("app/2026-12-08/7", &coord),
             None
         );
+    }
+
+    #[test]
+    fn blank_base_path_falls_back_to_managed_storage_and_has_no_external_folder() {
+        let (_storage, provider) = setup();
+        let rel = relative_path(24, DAY, "sample_photo.png");
+        for blank in ["", "   "] {
+            let mut item = files_item(std::slice::from_ref(&rel), None);
+            if let PasteItem::Files(files) = &mut item {
+                files.base_path = Some(blank.to_owned());
+            }
+            assert_eq!(external_folder_name(&item, &provider), None);
+            assert_eq!(
+                file_base_path(&item, &provider),
+                Some(provider.resolve(AppFileType::File))
+            );
+            assert_eq!(
+                get_file_paths(&item, &provider),
+                vec![provider.resolve(AppFileType::File).join(&rel)]
+            );
+        }
     }
 }
