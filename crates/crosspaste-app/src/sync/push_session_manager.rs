@@ -728,7 +728,7 @@ BEGIN SELECT RAISE(ABORT, 'injected push cleanup failure'); END;",
             .connection()
             .execute_batch(
                 "CREATE TRIGGER fail_external_prepare_commit BEFORE UPDATE ON PasteDataEntity
-WHEN NEW.pasteAppearItem LIKE '%child_bad.bin%'
+WHEN instr(NEW.pasteAppearItem, 'child_bad.bin') > 0
 BEGIN SELECT RAISE(ABORT, 'injected external preallocation commit failure'); END;",
             )
             .unwrap();
@@ -741,6 +741,9 @@ BEGIN SELECT RAISE(ABORT, 'injected external preallocation commit failure'); END
             .connection()
             .execute_batch("DROP TRIGGER fail_external_prepare_commit")
             .unwrap();
+        // Confirm execution actually entered external landing/preallocation (creating the managed
+        // date parent) before the trigger aborted and rollback cleaned up all external entries.
+        assert!(base.join("managed").join("files").join("phone").exists());
         assert!(fs::read_dir(&external).unwrap().next().is_none());
         assert!(dao.get_paste_data_list(10).unwrap().is_empty());
         assert_eq!(sessions.slots.available_permits(), MAX_ACTIVE);
@@ -751,6 +754,10 @@ BEGIN SELECT RAISE(ABORT, 'injected external preallocation commit failure'); END
         fs::write(&existing, b"user").unwrap();
         let paste = remote_file(11, "test.bin");
         let session = sessions.prepare(paste.clone()).unwrap();
+        assert!(
+            session.paste_id > 1,
+            "failed external prepare must have committed and then rolled back its loading row"
+        );
         let row = dao
             .get_loading_paste_data(session.paste_id)
             .unwrap()
