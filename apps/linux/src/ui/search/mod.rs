@@ -22,9 +22,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crosspaste_ui_core::{
-    DEFAULT_HISTORY_LIMIT, DEFAULT_NOTIFICATION_DURATION_MS, LayoutDirection, LocaleSnapshot,
-    NotificationMessageType, PasteCardViewModel, PasteEditOutcome, PasteKind, PasteTagViewModel,
-    PasteWriteMode, PluginItemViewModel, PluginRunResult, SettingsPatch, SettingsSnapshot,
+    DEFAULT_HISTORY_LIMIT, LayoutDirection, LocaleSnapshot, NotificationMessageType,
+    PasteCardViewModel, PasteEditOutcome, PasteKind, PasteTagViewModel, PasteWriteMode,
+    PluginItemViewModel, PluginRunResult, RichTextDocument, SettingsPatch, SettingsSnapshot,
     ShortcutAction, ShortcutPasteKind, ShortcutsSnapshot, TextArg, ThemeMode, ThemePalette,
     UiError, UiNotification, UpdateCheckEvaluation, load_search_window_startup_prefs,
     resolve_theme_palette, translate_for_locale,
@@ -84,7 +84,8 @@ use crate::ui::media_cache::{MediaCache, MediaRequest, MediaResult, MediaWorker}
 use crate::ui::paste_panel::{PastePanelCallbacks, PastePanelController};
 use crate::ui::search::card_strip::{CardBuilderFn, CardStripCallbacks, HorizontalCardStrip};
 use crate::ui::search::paste_card::{
-    CardCallbacks, CardRenderContext, build_paste_card, clear_rich_text_doc_cache,
+    CardCallbacks, CardRenderContext, build_paste_card, cached_large_rtf_doc,
+    clear_rich_text_doc_cache, insert_large_rtf_doc, parse_large_rtf_preview_off_thread,
     sanitize_for_gtk_label,
 };
 use crate::ui::search::top_bar::{SearchTopBar, TopBarCallbacks};
@@ -219,6 +220,11 @@ enum UiEvent {
     },
     PasteFinished(PasteDispatchResult),
     Media(MediaResult),
+    LargeRtfPreviewLoaded {
+        paste_id: i64,
+        size_bytes: i64,
+        doc: Option<RichTextDocument>,
+    },
     LocalNotification(UiNotification),
     TagsLoaded(Vec<PasteTagViewModel>),
     CutScheduled {
@@ -563,6 +569,7 @@ struct ShellController {
     events: Arc<EventBridge>,
     media_worker: MediaWorker,
     media_cache: RefCell<MediaCache>,
+    large_rtf_in_flight: RefCell<HashSet<(i64, i64)>>,
     render_epoch: Cell<u64>,
     last_render_epoch: Cell<u64>,
     cached_search_geometry: Cell<Option<(WindowBounds, Option<i32>, i32)>>,

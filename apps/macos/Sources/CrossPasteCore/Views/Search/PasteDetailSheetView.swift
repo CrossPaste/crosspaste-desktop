@@ -312,7 +312,9 @@ public struct PasteDetailSheetView: View {
                     }
 
                 case .text, .html, .rtf, .unknown:
-                    let rawBodyText = detail.fullText ?? detail.html ?? detail.rtf ?? ""
+                    let rawBodyText = [detail.fullText, detail.html, detail.rtf]
+                        .compactMap { $0 }
+                        .first { !$0.isEmpty } ?? ""
                     if rawBodyText.isEmpty {
                         Text(localeStore.t("no_text_preview_available"))
                             .font(.system(size: 13))

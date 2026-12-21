@@ -159,14 +159,24 @@ public struct PasteCardRowView: View {
         DisplayTextBounds.boundedLabel(displayTitle)
     }
 
-    var richPreviewCacheKey: String? {
+    var richPreviewContentKey: String? {
         guard card.kind == .html || card.kind == .rtf else { return nil }
+        return CrossPasteFFI.computeRichTextPreviewCacheKey(
+            cardId: card.id,
+            sizeBytes: card.sizeBytes,
+            html: card.richPreviewHtml,
+            rtf: card.richPreviewRtf
+        )
+    }
+
+    var richPreviewCacheKey: String? {
+        guard let contentKey = richPreviewContentKey else { return nil }
         let resolvedColors = CardColorAccessibility.resolveRichTextColors(
             richBackgroundArgb: card.richBackgroundArgb,
             theme: theme
         )
         let defaultTextColorArgb = Int32(bitPattern: resolvedColors.textArgb)
-        return "\(card.id)-\(card.sizeBytes)-\(defaultTextColorArgb)-\(theme.isDark ? "d" : "l")-\(theme.fontFamily ?? "")"
+        return "\(contentKey)-\(defaultTextColorArgb)-\(theme.isDark ? "d" : "l")-\(theme.fontFamily ?? "")"
     }
 
     var resolvedRichPreview: AttributedString? {
@@ -224,8 +234,7 @@ public struct PasteCardRowView: View {
         let fileCount: UInt32?
         let sourceIconPath: String?
         let sizeBytes: Int64
-        let richHtmlCount: Int
-        let richRtfCount: Int
+        let richPreviewContentKey: String?
         let richBackgroundArgb: Int32?
         let isDark: Bool
         let fontFamily: String?
@@ -243,8 +252,7 @@ public struct PasteCardRowView: View {
             fileCount: card.fileCount,
             sourceIconPath: card.sourceIconPath,
             sizeBytes: card.sizeBytes,
-            richHtmlCount: card.richPreviewHtml?.count ?? 0,
-            richRtfCount: card.richPreviewRtf?.count ?? 0,
+            richPreviewContentKey: richPreviewContentKey,
             richBackgroundArgb: card.richBackgroundArgb,
             isDark: theme.isDark,
             fontFamily: theme.fontFamily,
@@ -345,7 +353,7 @@ public struct PasteCardRowView: View {
             )
             let defaultTextColorArgb = Int32(bitPattern: resolvedColors.textArgb)
             let fontFamily = theme.fontFamily
-            let key = "\(card.id)-\(card.sizeBytes)-\(defaultTextColorArgb)-\(theme.isDark ? "d" : "l")-\(fontFamily ?? "")"
+            guard let key = richPreviewCacheKey else { break }
             if RichTextPreviewCache.shared.cachedAttributedString(key: key) == nil {
                 let expectedCardId = card.id
                 if card.richPreviewHtml != nil || card.richPreviewRtf != nil {

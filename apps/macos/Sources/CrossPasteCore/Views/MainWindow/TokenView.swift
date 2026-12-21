@@ -152,9 +152,11 @@ struct PairingV3SessionTokenCard: View {
 
     private var fingerprintText: String? {
         guard !session.peerKeyFingerprintDisplay.isEmpty else { return nil }
+        // Isolate hex/alphanumeric fingerprint tokens left-to-right inside RTL locales (e.g. Persian).
+        let isolatedFingerprint = "\u{2066}\(session.peerKeyFingerprintDisplay)\u{2069}"
         return localeStore.t(
             "pairing_v3_key_fingerprint",
-            ["fingerprint": session.peerKeyFingerprintDisplay]
+            ["fingerprint": isolatedFingerprint]
         )
     }
 
@@ -356,6 +358,8 @@ private struct OTPCodeBox: View {
                     TokenDisplayBox(char: char)
                 }
             }
+            // Keep 6-digit PIN order strictly left-to-right even under RTL locales (e.g. Persian).
+            .environment(\.layoutDirection, .leftToRight)
             .padding(.vertical, CrossPasteUISize.small2X)
 
             Spacer()

@@ -380,6 +380,16 @@ impl HorizontalCardStrip {
         }
     }
 
+    /// Patches a newly parsed on-demand large (>16 KiB) RTF preview onto a rendered card in-place.
+    pub fn apply_large_rtf_preview(&self, paste_id: i64, size_bytes: i64, doc: &RichTextDocument) {
+        let handles = self.handles.borrow();
+        for handle in handles.iter() {
+            if handle.paste_id == paste_id {
+                handle.update_large_rtf_preview(size_bytes, doc);
+            }
+        }
+    }
+
     pub fn clear_scroll_anchor(&self) {
         self.pending_scroll_anchor.borrow_mut().take();
         self.suppress_next_removal_animation.set(true);

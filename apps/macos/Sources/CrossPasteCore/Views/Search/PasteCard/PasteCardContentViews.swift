@@ -563,8 +563,10 @@ extension PasteCardRowView {
             VStack {
                 Spacer(minLength: 0)
                 ImageInfoLabelsView(
-                    externalFolderLabel: card.externalFolderName.map {
-                        localeStore.t("in_folder", ["folder": $0])
+                    externalFolderLabel: card.externalFolderName.flatMap { folder in
+                        folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? nil
+                            : localeStore.t("in_folder", ["folder": folder])
                     },
                     fileFormat: fileFormat,
                     pixelWidth: effectivePixelWidth,

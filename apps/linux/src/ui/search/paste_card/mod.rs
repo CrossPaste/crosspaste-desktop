@@ -13,8 +13,9 @@ use std::time::Duration;
 use crosspaste_ui_core::{
     CARD_RICH_TEXT_PREVIEW_MAX_CHARS, CARD_RICH_TEXT_PREVIEW_MAX_LINES, ConnectedDeviceViewModel,
     DETAIL_URL_LABEL_MAX_CHARS, DISPLAY_LABEL_MAX_CHARS, PasteCardViewModel, PasteDetailViewModel,
-    PasteKind, PasteTagViewModel, PluginItemViewModel, RichTextDocument, ThemePalette,
-    parse_html_preview, sanitize_bounded_display_text_cow, truncate_rich_text_for_preview,
+    PasteKind, PasteTagViewModel, PluginItemViewModel, RTF_PREVIEW_MAX_OUTPUT_BYTES,
+    RichTextDocument, ThemePalette, parse_html_preview, sanitize_bounded_display_text_cow,
+    truncate_rich_text_for_preview, truncate_rtf_for_preview,
 };
 use gtk4::gdk;
 use gtk4::gio;
@@ -44,7 +45,10 @@ mod paintables;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use body::clear_rich_text_doc_cache;
+pub(crate) use body::{
+    cached_large_rtf_doc, clear_rich_text_doc_cache, insert_large_rtf_doc,
+    parse_large_rtf_preview_off_thread,
+};
 #[cfg(test)]
 pub(super) use context_menu::ContextMenuCoordinator;
 pub(super) use context_menu::show_paste_context_menu;
@@ -57,7 +61,8 @@ pub(super) use tests::{
 };
 
 use body::{
-    build_broken_image_fallback, build_card_body, build_file_body_parts, build_image_info_col,
+    apply_rich_text_doc_to_label, build_broken_image_fallback, build_card_body,
+    build_file_body_parts, build_image_info_col,
 };
 use header::{build_card_header, build_header_style_css, build_source_icon_canvas};
 use paintables::{SmartImagePaintable, build_smart_image_picture};
@@ -122,6 +127,9 @@ enum CardMediaSlot {
     },
     File {
         body_holder: gtk4::Box,
+    },
+    RichText {
+        label: gtk4::Label,
     },
 }
 
@@ -326,7 +334,20 @@ impl RenderedCardHandle {
                     );
                 }
             }
-            CardMediaSlot::None => {}
+            CardMediaSlot::None | CardMediaSlot::RichText { .. } => {}
+        }
+    }
+
+    /// Patches an on-demand large (>16 KiB) RTF preview into an existing RTF card in-place.
+    pub fn update_large_rtf_preview(&self, size_bytes: i64, doc: &RichTextDocument) {
+        if self.card.kind != PasteKind::Rtf
+            || self.card.rich_preview_rtf.is_some()
+            || self.card.size_bytes != size_bytes
+        {
+            return;
+        }
+        if let CardMediaSlot::RichText { label } = &self.media_slot {
+            apply_rich_text_doc_to_label(label, doc, &self.card.preview);
         }
     }
 

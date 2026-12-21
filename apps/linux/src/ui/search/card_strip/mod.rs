@@ -12,7 +12,7 @@ use gtk4::glib;
 use gtk4::prelude::*;
 
 use crosspaste_ui_core::{
-    PasteCardViewModel, ThemePalette, VIRTUAL_STRIP_DEFAULT_OVERSCAN_CARDS,
+    PasteCardViewModel, RichTextDocument, ThemePalette, VIRTUAL_STRIP_DEFAULT_OVERSCAN_CARDS,
     VIRTUAL_STRIP_UNMEASURED_FALLBACK_CARDS, VirtualStripMetrics, VirtualStripWindow,
     compute_virtual_card_origin_x, compute_virtual_strip_content_width,
     compute_virtual_strip_window, should_trigger_virtual_pagination,

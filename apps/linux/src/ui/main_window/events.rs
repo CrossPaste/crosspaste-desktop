@@ -304,6 +304,16 @@ impl MainWindowController {
         kind: NotificationMessageType,
         duration_ms: u64,
     ) {
+        self.show_toast_with_duration(title, message, kind, Some(duration_ms));
+    }
+
+    pub fn show_toast_with_duration(
+        &self,
+        title: &str,
+        message: Option<&str>,
+        kind: NotificationMessageType,
+        duration_ms: Option<u64>,
+    ) {
         if !self.window.is_visible() {
             return;
         }
@@ -337,11 +347,22 @@ impl MainWindowController {
 
         let stack_weak = self.toast_stack.downgrade();
         let card_weak = card.downgrade();
-        glib::timeout_add_local_once(Duration::from_millis(duration_ms.max(1_500)), move || {
-            if let (Some(stack), Some(c)) = (stack_weak.upgrade(), card_weak.upgrade()) {
-                stack.remove(&c);
-            }
-        });
+        if let Some(ms) = duration_ms {
+            glib::timeout_add_local_once(Duration::from_millis(ms.max(1_500)), move || {
+                if let (Some(stack), Some(c)) = (stack_weak.upgrade(), card_weak.upgrade()) {
+                    stack.remove(&c);
+                }
+            });
+        } else {
+            // Persistent notification (`duration_ms == None`): stay visible until clicked.
+            let click = gtk4::GestureClick::new();
+            click.connect_released(move |_, _, _, _| {
+                if let (Some(stack), Some(c)) = (stack_weak.upgrade(), card_weak.upgrade()) {
+                    stack.remove(&c);
+                }
+            });
+            card.add_controller(click);
+        }
     }
 
     /// Refreshes the sidebar indicator and ChangeLog update banner when [`UpdateCheckStore`]
@@ -801,9 +822,12 @@ impl MainWindowController {
                         self.render_content();
                     }
                 }
-                MainEvent::MigrateFinished(res) => {
+                MainEvent::MigrateFinished {
+                    result,
+                    host_stopped,
+                } => {
                     self.stores.storage.borrow_mut().set_migrating(false);
-                    match res {
+                    match result {
                         Ok(()) => {
                             if let Err(err) =
                                 crate::controllers::launch::relaunch_current_executable_after_exit()
@@ -815,16 +839,24 @@ impl MainWindowController {
                             (self.callbacks.on_quit)();
                         }
                         Err(err) => {
+                            let message = match &err {
+                                UiError::InvalidInput(key) => self.translate_or_raw(key),
+                                _ => err.to_string(),
+                            };
                             if !self.should_skip_background_render() {
                                 self.render_sidebar();
                                 self.render_content();
                             }
-                            self.show_toast(
-                                &self.translate("save_failed"),
-                                Some(&err.to_string()),
-                                NotificationMessageType::Error,
-                                4_500,
-                            );
+                            if host_stopped {
+                                (self.callbacks.on_recover_after_migration_failure)(message);
+                            } else {
+                                self.show_toast_with_duration(
+                                    &self.translate("save_failed"),
+                                    Some(&message),
+                                    NotificationMessageType::Error,
+                                    None,
+                                );
+                            }
                         }
                     }
                 }

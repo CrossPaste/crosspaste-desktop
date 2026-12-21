@@ -835,6 +835,8 @@ fn build_text_detail_body(
         .full_text
         .as_deref()
         .filter(|s| !s.is_empty())
+        .or_else(|| detail.html.as_deref().filter(|s| !s.is_empty()))
+        .or_else(|| detail.rtf.as_deref().filter(|s| !s.is_empty()))
         .or_else(|| detail.url.as_deref().filter(|s| !s.is_empty()));
 
     let Some(text) = raw_text else {

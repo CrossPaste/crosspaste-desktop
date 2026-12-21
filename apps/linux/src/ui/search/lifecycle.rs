@@ -178,6 +178,9 @@ impl ShellController {
         self.card_strip.close_context_menu();
         self.top_bar.cancel_tag_editing();
         self.store.borrow_mut().reset_for_window_open();
+        self.top_bar.set_active_kind(None);
+        let tags = self.tags.borrow().clone();
+        self.top_bar.set_tags(tags, None);
         self.card_strip.scroll_to_start();
         self.card_strip.reset_scrollbar_visibility();
 
@@ -502,6 +505,7 @@ impl ShellController {
         self.card_strip.clear_cards();
         self.store.borrow_mut().detach_and_clear();
         self.media_cache.borrow_mut().clear_transient();
+        self.large_rtf_in_flight.borrow_mut().clear();
         clear_rich_text_doc_cache();
         self.shell_coordinator.reclaim_idle_memory();
     }
@@ -619,6 +623,23 @@ impl ShellController {
         kind: NotificationMessageType,
         duration_ms: u64,
     ) {
+        self.notify_visible_or_desktop_with_duration(
+            desktop_id,
+            title,
+            message,
+            kind,
+            Some(duration_ms),
+        );
+    }
+
+    pub(super) fn notify_visible_or_desktop_with_duration(
+        &self,
+        desktop_id: &str,
+        title: &str,
+        message: Option<&str>,
+        kind: NotificationMessageType,
+        duration_ms: Option<u64>,
+    ) {
         let search_visible = self.window.is_visible();
         let main_visible = self
             .main_window
@@ -627,10 +648,10 @@ impl ShellController {
             .is_some_and(|mw| mw.window.is_visible());
 
         if search_visible {
-            self.show_toast(title, message, kind, duration_ms);
+            self.show_toast_with_duration(title, message, kind, duration_ms);
         }
         if main_visible && let Some(mw) = self.main_window.borrow().as_ref() {
-            mw.show_toast(title, message, kind, duration_ms);
+            mw.show_toast_with_duration(title, message, kind, duration_ms);
         }
         if !search_visible && !main_visible {
             let notif = gio::Notification::new(title);

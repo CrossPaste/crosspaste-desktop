@@ -226,10 +226,28 @@ public sealed partial class HistoryStore
             return new HashSet<long>();
         }
 
+        var epoch = _subscriptionEpoch;
+        long version;
+        lock (_pasteTagGatesLock)
+        {
+            version = _pasteTagVersions.GetValueOrDefault(pasteId);
+        }
+
         try
         {
             var tagIds = await Task.Run(() => host.GetPasteTags(pasteId));
             var set = new HashSet<long>(tagIds);
+            long currentVersion;
+            lock (_pasteTagGatesLock)
+            {
+                currentVersion = _pasteTagVersions.GetValueOrDefault(pasteId);
+            }
+            if (epoch != _subscriptionEpoch || currentVersion != version)
+            {
+                return _pasteTagsByPasteId.TryGetValue(pasteId, out var current)
+                    ? current
+                    : set;
+            }
             _pasteTagsByPasteId[pasteId] = set;
             return set;
         }
@@ -263,7 +281,16 @@ public sealed partial class HistoryStore
                 return null;
             }
 
+            var epoch = _subscriptionEpoch;
+            lock (_pasteTagGatesLock)
+            {
+                _pasteTagVersions[pasteId] = _pasteTagVersions.GetValueOrDefault(pasteId) + 1;
+            }
             var updated = await Task.Run(() => host.TogglePasteTag(pasteId, tagId));
+            if (epoch != _subscriptionEpoch)
+            {
+                return null;
+            }
             var set = new HashSet<long>(updated);
             _pasteTagsByPasteId[pasteId] = set;
             NotifyChanged();

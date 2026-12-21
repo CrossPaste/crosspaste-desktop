@@ -764,7 +764,11 @@ public struct FileCardDisplayInfo: Equatable, Sendable {
         folderLabel: String,
         inFolderFormatter: (String) -> String
     ) -> FileCardDisplayInfo {
-        let inFolderLabel = externalFolderName.flatMap { $0.isEmpty ? nil : inFolderFormatter($0) }
+        let inFolderLabel = externalFolderName.flatMap { folder in
+            folder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? nil
+                : inFolderFormatter(folder)
+        }
         let resolved = CrossPasteFFI.resolveFileCardDisplayInfo(
             fileCount: UInt32(max(0, fileCount)),
             primaryFileName: primaryFileName,

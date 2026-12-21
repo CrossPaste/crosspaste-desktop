@@ -1293,6 +1293,16 @@ impl ShellController {
         kind: NotificationMessageType,
         duration_ms: u64,
     ) {
+        self.show_toast_with_duration(title, message, kind, Some(duration_ms));
+    }
+
+    pub(super) fn show_toast_with_duration(
+        &self,
+        title: &str,
+        message: Option<&str>,
+        kind: NotificationMessageType,
+        duration_ms: Option<u64>,
+    ) {
         let toast = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         let css_class = match kind {
             NotificationMessageType::Info => "cp-toast-info",
@@ -1322,11 +1332,22 @@ impl ShellController {
 
         let stack_weak = self.toast_stack.downgrade();
         let toast_weak = toast.downgrade();
-        glib::timeout_add_local_once(Duration::from_millis(duration_ms.max(800)), move || {
-            if let (Some(stack), Some(node)) = (stack_weak.upgrade(), toast_weak.upgrade()) {
-                stack.remove(&node);
-            }
-        });
+        if let Some(ms) = duration_ms {
+            glib::timeout_add_local_once(Duration::from_millis(ms.max(800)), move || {
+                if let (Some(stack), Some(node)) = (stack_weak.upgrade(), toast_weak.upgrade()) {
+                    stack.remove(&node);
+                }
+            });
+        } else {
+            // Persistent notification (`duration_ms == None`): stay visible until clicked.
+            let click = gtk4::GestureClick::new();
+            click.connect_released(move |_, _, _, _| {
+                if let (Some(stack), Some(node)) = (stack_weak.upgrade(), toast_weak.upgrade()) {
+                    stack.remove(&node);
+                }
+            });
+            toast.add_controller(click);
+        }
     }
 
     pub(super) fn translate(&self, key: &str) -> String {

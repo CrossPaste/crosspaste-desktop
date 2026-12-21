@@ -248,11 +248,6 @@ pub struct ProxySettingsHelper;
 impl ProxySettingsHelper {
     pub fn validate_manual_proxy(raw_host: &str, raw_port: &str) -> Option<(String, String)> {
         let validated = crosspaste_ui_core::validate_manual_proxy(raw_host, raw_port)?;
-        // `DesktopResourcesClient` constructs proxies via `reqwest::Proxy::all`, which rejects
-        // IPv6 zone/scope IDs (`%...`) and would otherwise fall back to a direct connection.
-        if validated.host.contains('%') {
-            return None;
-        }
         Some((validated.host, validated.port))
     }
 }

@@ -113,9 +113,30 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     private var _dismissedPairingSessions: [String] = []
     private var _acceptanceWindowEvents: [String] = []
     private var _qrEvents: [String] = []
+    private var _deviceMutationEvents: [String] = []
     private var _onCloseAcceptanceWindow: (@Sendable () -> Void)?
+    private var _onUpdateDeviceAllowSend: (@Sendable (String, Bool) -> Void)?
     var ignoredVerifyPeers: [String] = []
     var pairingStartHandler: (@Sendable (String) -> PairingV3UiResult)?
+
+    var deviceMutationEvents: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _deviceMutationEvents
+    }
+
+    var onUpdateDeviceAllowSend: (@Sendable (String, Bool) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onUpdateDeviceAllowSend
+        }
+        set {
+            lock.lock()
+            _onUpdateDeviceAllowSend = newValue
+            lock.unlock()
+        }
+    }
 
     var rejectedPairingSessions: [String] {
         lock.lock()
@@ -579,9 +600,23 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     func blockNearbyDevice(appInstanceId: String) throws {}
     func unblockDevice(appInstanceId: String) throws -> Bool { false }
     func addDeviceManually(ip: String, port: UInt16) throws -> AddDeviceOutcome { .added }
-    func updateDeviceNoteName(appInstanceId: String, noteName: String) throws {}
-    func updateDeviceAllowSend(appInstanceId: String, allowSend: Bool) throws {}
-    func updateDeviceAllowReceive(appInstanceId: String, allowReceive: Bool) throws {}
+    func updateDeviceNoteName(appInstanceId: String, noteName: String) throws {
+        lock.lock()
+        _deviceMutationEvents.append("note:\(appInstanceId):\(noteName)")
+        lock.unlock()
+    }
+    func updateDeviceAllowSend(appInstanceId: String, allowSend: Bool) throws {
+        let hook = onUpdateDeviceAllowSend
+        hook?(appInstanceId, allowSend)
+        lock.lock()
+        _deviceMutationEvents.append("send:\(appInstanceId):\(allowSend)")
+        lock.unlock()
+    }
+    func updateDeviceAllowReceive(appInstanceId: String, allowReceive: Bool) throws {
+        lock.lock()
+        _deviceMutationEvents.append("recv:\(appInstanceId):\(allowReceive)")
+        lock.unlock()
+    }
     func removeDevice(appInstanceId: String) throws {}
     func toVerifyDevice(appInstanceId: String) throws {}
     func ignoreVerifyDevice(appInstanceId: String) throws {
@@ -6891,5 +6926,70 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertTrue(PairingTokenCardLogic.isCompleteAsciiPin(pastedComplete))
         XCTAssertTrue(pasteGate.tryConsume(canAutoConfirm: PairingTokenCardLogic.isCompleteAsciiPin(pastedComplete)))
         XCTAssertTrue(pasteGate.consumed)
+    }
+
+    @MainActor
+    func testDevicesStoreSerializesPerDevicePermissionMutationsInOrder() async {
+        let host = FakeAppHost()
+        let firstEntered = DispatchSemaphore(value: 0)
+        let allowFirstFinish = DispatchSemaphore(value: 0)
+        host.onUpdateDeviceAllowSend = { peerId, allowSend in
+            if peerId == "peer-1" && allowSend == false {
+                firstEntered.signal()
+                _ = allowFirstFinish.wait(timeout: .now() + 2)
+            }
+        }
+
+        let store = DevicesStore()
+        store.attach(host: host)
+
+        // Rapidly flip allowSend false -> true and allowReceive false -> true on the same device.
+        store.updateAllowSend(appInstanceId: "peer-1", allowSend: false)
+        store.updateAllowSend(appInstanceId: "peer-1", allowSend: true)
+        store.updateAllowReceive(appInstanceId: "peer-1", allowReceive: false)
+        store.updateAllowReceive(appInstanceId: "peer-1", allowReceive: true)
+
+        XCTAssertEqual(firstEntered.wait(timeout: .now() + 2), .success)
+        // Brief pause while first call is held: later calls for peer-1 must wait behind it.
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(host.deviceMutationEvents.isEmpty)
+
+        allowFirstFinish.signal()
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while host.deviceMutationEvents.count < 4 && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(
+            host.deviceMutationEvents,
+            [
+                "send:peer-1:false",
+                "send:peer-1:true",
+                "recv:peer-1:false",
+                "recv:peer-1:true",
+            ]
+        )
+        store.detach()
+    }
+
+    func testRichTextCacheKeyChangesOnEqualLengthEditsAndProxyRejectsScopedIpv6() {
+        let keyA = CrossPasteFFI.computeRichTextPreviewCacheKey(
+            cardId: 42,
+            sizeBytes: 12,
+            html: "<p>AAAA</p>",
+            rtf: nil
+        )
+        let keyB = CrossPasteFFI.computeRichTextPreviewCacheKey(
+            cardId: 42,
+            sizeBytes: 12,
+            html: "<p>BBBB</p>",
+            rtf: nil
+        )
+        XCTAssertNotEqual(keyA, keyB)
+
+        // IPv6 scope IDs (`%...`) must be rejected centrally to align with `reqwest::Proxy`.
+        XCTAssertNil(CrossPasteFFI.validateManualProxy(rawHost: "fe80::1%12", rawPort: "7890"))
+        XCTAssertNil(CrossPasteFFI.validateManualProxy(rawHost: "[fe80::1%12]", rawPort: "7890"))
+        XCTAssertNotNil(CrossPasteFFI.validateManualProxy(rawHost: "::1", rawPort: "1080"))
     }
 }
