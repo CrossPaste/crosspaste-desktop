@@ -274,14 +274,6 @@ All deterministic cross-platform UI logic now lives in `crates/crosspaste-ui-cor
 | `editor.rs`, `extensions.rs`, `plugins.rs`, `share.rs`, `shortcuts.rs`, `settings.rs`, `storage.rs`, `notifications.rs`, `notification_center.rs`, `sync_progress.rs`, `changelog.rs`, `updates.rs`, `cli_tool.rs`, `guide.rs` | Matching domain modules in `crates/crosspaste-ffi/src/` | Typed snapshots, command/validation DTOs, changelog inline markdown parsing, update-check metadata, CLI installer & share helpers |
 | `host/` | `host.rs` | `AppHost` query/command/subscription facade consumed by Linux L3 `AppShellCoordinator` directly and by macOS/Windows via UniFFI |
 
-### Architecture Refactoring Series — Completed
-
-The incremental convergence series is now complete across the Rust workspace and all three desktop shells:
-
-- **Workspace & Backend Decoupling (PRs #299–#303, #306–#308, #311)**: Modularized `crosspaste-ffi` and `AppHost`, eliminated internal module cycles and late bindings in `crosspaste-app`, split `SqlPasteDao` and sync/pairing/routing services into cohesive submodules, extracted standalone `crosspaste-cli`, `crosspaste-mcp`, and `crosspaste-plugin` crates, sealed `crosspaste-platform` behind explicit OS boundaries, and extracted Sans-I/O protocol/pairing/routing state machines.
-- **L1/L3/L4 Stratification & View Decomposition (PRs #304–#305, #309–#310, #312)**: Decoupled `crosspaste-ui-core` from `crosspaste-storage`, isolated Linux (`controllers/app_shell.rs`) and Windows (`Controllers/AppShellCoordinator.cs`, `TrayController.cs`, `PastePanelWindowController.cs`) L3/L4 boundaries, split monolithic Search/MainWindow/PasteCard views across all three shells, sank remaining shared pure UI helpers into `crosspaste-ui-core`/`crosspaste-ffi`, and stratified macOS `Platform/` media/cache services from `Views/`.
-- **Three-Platform L2 Store/Mailbox Convergence & Guardrails (Closing PR)**: Unified generic listener bridges and `ManagedSubscription` / `CoalescedSubscription` / `QueuedSubscription` lifecycle primitives across macOS, Windows, and Linux; modularized `HistoryStore` across all three shells; introduced `CrossPasteErrorFormatter` on macOS; added `ArchitectureBoundaryTests.swift` on macOS plus strengthened Windows and Linux boundary suites to lock in all four layers against regression.
-
 ---
 
 ## Checklist for New UI Features & Reviews

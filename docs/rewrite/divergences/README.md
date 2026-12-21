@@ -1,6 +1,6 @@
 # Known, intentional divergences
 
-Every deliberate behavior difference from the Kotlin desktop is recorded here, one bullet per difference, in the file for its area. During the migration the port matches Kotlin unless a difference is recorded; improvements that can wait are listed in [After the migration](../after-migration.md) instead.
+Every deliberate behavior difference from the Kotlin desktop is recorded here, one bullet per difference, in the file for its area.
 
 | File | Covers |
 |---|---|

@@ -80,4 +80,3 @@ Note: When a paste has a cached `source` app icon, Kotlin overrides the header b
 2. Read the exact Kotlin source files listed in that doc's **Kotlin Source Map**.
 3. Check whether any missing data/command belongs in `crosspaste-ui-core` + `crosspaste-ffi` first so all three shells share it.
 4. Implement in the target shell (`apps/macos`, `apps/windows`, or `apps/linux`), keeping window placement, sizing, and content 1:1 while using native leaf controls.
-5. Update the parity status checkboxes in the corresponding spec doc when landing a PR.

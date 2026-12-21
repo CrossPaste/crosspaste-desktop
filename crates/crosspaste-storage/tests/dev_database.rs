@@ -1,7 +1,7 @@
 //! Repeats the queries the Kotlin DAOs ran on a copy of a real database and compares the
 //! results (the phase 4 gate). It needs local data, so it is ignored by default:
 //!
-//! 1. Copy the development database (see "Development database" in `docs/rewrite/plan.md`).
+//! 1. Copy the development database (see "Development database" in `docs/REWRITE.md`).
 //! 2. Run the Kotlin `checkDevDatabase` test in `tools/fixture-gen` on the copy, with
 //!    `CROSSPASTE_DEV_DB`, `CROSSPASTE_DEV_DB_CHECK_OUT`, and `CROSSPASTE_DEV_APP_INSTANCE_ID`.
 //! 3. With the same `CROSSPASTE_DEV_DB` and `CROSSPASTE_DEV_DB_CHECK_OUT`, run

@@ -1,8 +1,6 @@
 # CrossPaste Desktop Release & OSS Publishing Runbook
 
-This document describes the unified cross-platform release, OSS staging, atomic two-pass site publish, rollback, and future `CrossPaste/crosspaste-desktop` production cutover workflow.
-
-For the step-by-step zero-impact `native-preview` pre-cutover drill playbook (including exact `gh workflow run` commands, dry-run audit checklist, real-machine upgrade matrix, and remaining real-device acceptance items for [#163](https://github.com/CrossPaste/crosspaste-native-desktop/issues/163)), see [release-drill.md](release-drill.md).
+This document describes the unified cross-platform release, OSS staging, atomic two-pass site publish, rollback, and legacy Kotlin 2.x upgrade compatibility workflow.
 
 ## Isolation Guarantee (Safe Alongside Legacy Kotlin Production)
 
@@ -102,15 +100,15 @@ Because `download_base_url` only configures the enclosure URLs inside the genera
   ```
   (Linux packages built with `rpm_repo_url=https://oss.crosspaste.com/site-native/rpm/` and `apt_repo_url=https://oss.crosspaste.com/site-native/debian` already subscribe their system package manager to `site-native/`.)
 
-## Kotlin 2.x → Native 3.0.0 Direct Upgrade Pre-Cutover Checklist
+## Legacy Kotlin 2.x Upgrade Compatibility
 
-Before flipping `channel: production` to migrate existing `CrossPaste/crosspaste-desktop` Kotlin users directly onto native 3.0.0:
+When publishing to `channel: production`, the release pipeline preserves direct in-place upgrades from Kotlin 2.3.x installations and instant rollback to legacy staged snapshots:
 
-- [ ] **macOS (Conveyor → Native Sparkle 2)**: Export the existing 96-byte Conveyor `sparkle.key` via `conveyor keys export` and configure `LEGACY_CONVEYOR_SPARKLE_PRIVATE_ED_KEY` so `appcast-aarch64.rss` and `appcast-amd64.rss` upgrade existing 2.3.x installs seamlessly; verify one real 2.3.x → 3.0.0 in-place upgrade on Apple Silicon and Intel. *(Apple Silicon `2.3.2.2845 → 3.0.0.3` in-place upgrade, `3.0.0.2 → 3.0.0.3` Sparkle 2 self-update, and `appcast-amd64.rss` Ed25519 signature verified on 2026-12-10; physical Intel Mac check still pending.)*
-- [x] **Windows Portable ZIP (`WindowsZipUpdater.kt` + native Ed25519 self-update)**: Native packaging emits `crosspaste-<version>-<revision>-windows-amd64.zip` (and `...-windows-arm64.zip`) with the WinUI 3 payload under `bin/` (`bin/CrossPaste.exe`, `bin/crosspaste_ffi.dll`, `bin/NetSparkle_Ed25519.pub`), the standalone CLI under `app/bin/crosspaste-cli.exe` (preserving existing `<install_dir>\app\bin` user `PATH` entries), and a signed `appcast-windows-portable.xml` feed for native 3.0.0 → 3.0.1+ in-place ZIP self-updates with backup & rollback. Verified real Kotlin `2.3.2.2845 → 3.0.0.3` portable ZIP upgrade and native `3.0.0.2 → 3.0.0.3` Ed25519-signed portable ZIP self-update on Windows 11 x64 (`docs/rewrite/verification.md`).
-- [ ] **Windows Installed / Microsoft Store**: Verify Microsoft Store MSIX submission (`windows-msstore-publish.yml`) against an installed Kotlin 2.3.x Store copy and Inno Setup (`CrossPaste-<ver>-windows-x64-setup.exe`) lifecycle. *(Inno Setup install, `3.0.0.2 → 3.0.0.3` NetSparkle 3 update, clean uninstall, and locally signed `crosspaste-3.0.0-store.x64.msix` sideload + `resources.pri` fix verified on 2026-12-10; Certum SimplySign Cloud Authenticode signing via `jsign` verified in `windows-release.yml` Run `48981649020` on 2026-12-12 across `CrossPaste.exe`, `crosspaste_ffi.dll`, `crosspaste-cli.exe`, and `CrossPaste-3.0.0-windows-x64-setup.exe`. Partner Center Package Flight Store-to-Store upgrade and final real-machine smoke of the Certum-signed installer remain before cutover.)* Note: legacy Conveyor self-signed `.appinstaller` Windows installs are intentionally not bridged; note the migration to Microsoft Store / Inno Setup / Portable ZIP in release notes.
-- [x] **Linux APT & DNF**: Verify `apt upgrade` (Debian/Ubuntu) and `dnf upgrade` (EL9/Fedora) from Kotlin 2.3.x to native 3.0.0 using the existing `APT_SIGNING_KEY` / `RPM_SIGNING_KEY` (and `LEGACY_CONVEYOR_APT_SIGNING_KEY` flat APT bridge). Verified on 2026-12-10 across Debian 12 (`2.3.2-2845 → 3.0.0-3` legacy bridge + `3.0.0-2 → 3.0.0-3`) and Fedora 44 (`2.3.2-2845 → 3.0.0-2 → 3.0.0-3`).
-- [x] **Legacy Rollback Dry-Run**: Confirmed on 2026-12-10 that Kotlin `site-staging/2.3.2.2845/staging-complete` and `meta/metadata.properties` remain intact on OSS (and verified `site-native/` atomic rollback `3.0.0.3 → 3.0.0.2` via `publish-release.yml`) so `publish-release.yml` with `allow_legacy_rollback: true` can restore `site/` immediately if needed.
+- **macOS (Conveyor → Native Sparkle 2)**: Configure `LEGACY_CONVEYOR_SPARKLE_PRIVATE_ED_KEY` (exported 96-byte Conveyor `sparkle.key` via `conveyor keys export`) so `appcast-aarch64.rss` and `appcast-amd64.rss` upgrade existing 2.3.x installs seamlessly onto the native Universal Sparkle 2 bundle.
+- **Windows Portable ZIP (`WindowsZipUpdater.kt` + native Ed25519 self-update)**: Native packaging emits `crosspaste-<version>-<revision>-windows-amd64.zip` (and `...-windows-arm64.zip`) with the WinUI 3 payload under `bin/` (`bin/CrossPaste.exe`, `bin/crosspaste_ffi.dll`, `bin/NetSparkle_Ed25519.pub`), the standalone CLI under `app/bin/crosspaste-cli.exe` (preserving existing `<install_dir>\app\bin` user `PATH` entries), and a signed `appcast-windows-portable.xml` feed for native in-place ZIP self-updates with backup & rollback.
+- **Windows Installed / Microsoft Store**: Desktop installers (`CrossPaste-<ver>-windows-{x64,arm64}-setup.exe`) use Inno Setup with NetSparkle 3 (`appcast-windows.xml`), while Microsoft Store submissions use `windows-msstore-publish.yml` with the unsigned multi-arch `.msixbundle`. Legacy Conveyor self-signed `.appinstaller` Windows installs are intentionally not bridged; users migrate via Microsoft Store, Inno Setup, or Portable ZIP.
+- **Linux APT & DNF**: `apt upgrade` (Debian/Ubuntu) and `dnf upgrade` (EL9/Fedora) upgrade directly from Kotlin 2.3.x to native 3.x using `APT_SIGNING_KEY`, `RPM_SIGNING_KEY`, and the `LEGACY_CONVEYOR_APT_SIGNING_KEY` flat APT migration bridge.
+- **Legacy Rollback**: Retaining legacy `site-staging/<kotlin_ver>/` snapshots on OSS allows `publish-release.yml` with `allow_legacy_rollback: true` to restore `site/` immediately if needed.
 
 ## Local Dry-Run & Verification
 
