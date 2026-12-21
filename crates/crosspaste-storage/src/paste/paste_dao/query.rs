@@ -5,7 +5,7 @@ use crosspaste_core::paste::{PasteData, PasteItem};
 use rusqlite::types::Value;
 use rusqlite::{Result, params};
 
-use super::SqlPasteDao;
+use super::{RawPasteSnapshot, SqlPasteDao, raw_paste_snapshot_from_row};
 use crate::paste::paste_search_fts_query;
 
 /// The `WHERE` filters shared by `simpleSearch`, `simpleSearchAsc`, and `complexSearch`.
@@ -331,6 +331,18 @@ LIMIT :number"
             "SELECT PasteDataEntity.*\nFROM PasteDataEntity\nWHERE\n    pasteState != -1 AND\n    source = :source",
             [source],
         )
+    }
+
+    /// Like [`Self::search_by_source`], preserving each row's exact stored `pasteAppearItem`
+    /// and `pasteCollection` column texts for raw-JSON CAS updates.
+    pub fn search_by_source_snapshots(&self, source: &str) -> Result<Vec<RawPasteSnapshot>> {
+        let conn = self.database.connection();
+        let mut statement = conn.prepare(
+            "SELECT PasteDataEntity.*\nFROM PasteDataEntity\nWHERE\n    pasteState != -1 AND\n    source = :source",
+        )?;
+        statement
+            .query_map([source], raw_paste_snapshot_from_row)?
+            .collect()
     }
 
     /// The source apps of this device's rows not marked deleted.

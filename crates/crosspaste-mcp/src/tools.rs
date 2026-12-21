@@ -483,10 +483,13 @@ fn build_paste_data(
     item_type: &str,
 ) -> Result<PasteData, String> {
     let (paste_item, paste_type) = match item_type {
-        "url" => (
-            PasteItem::Url(create::url(vec![type_ids::URL.to_owned()], content, None)),
-            PasteType::URL,
-        ),
+        "url" => {
+            let item = PasteItem::Url(create::url(vec![type_ids::URL.to_owned()], content, None));
+            if !item.is_valid() {
+                return Err("Invalid URL content: URL must not be blank.".to_owned());
+            }
+            (item, PasteType::URL)
+        }
         "html" => {
             let extracted = get_html_text(content);
             if extracted.as_deref().is_none_or(|s| s.trim().is_empty()) {
@@ -554,7 +557,7 @@ fn build_paste_data(
 
     let size = paste_item.size();
     let hash = paste_item.hash().to_owned();
-    Ok(PasteData {
+    let paste_data = PasteData {
         id: -1,
         app_instance_id: app_instance_id.to_owned(),
         favorite: false,
@@ -568,7 +571,13 @@ fn build_paste_data(
         paste_search_content: None,
         paste_state: paste_state::LOADED,
         remote: false,
-    })
+    };
+    if !paste_data.is_valid() {
+        return Err(format!(
+            "Invalid {item_type} content: item cannot be stored in clipboard history."
+        ));
+    }
+    Ok(paste_data)
 }
 
 fn create_file_paste_item(
@@ -587,6 +596,11 @@ fn create_file_paste_item(
     };
     if paste_type == PasteType::IMAGE && metadata.is_dir() {
         return Err(format!("'{file_path}' is a directory, not an image file."));
+    }
+    if metadata.is_file() && metadata.len() == 0 {
+        return Err(format!(
+            "{not_found_label} '{file_path}' is empty and cannot be added to clipboard."
+        ));
     }
     let file_name = path
         .file_name()
@@ -616,6 +630,11 @@ fn create_file_paste_item(
             None,
         ))
     };
+    if !item.is_valid() {
+        return Err(format!(
+            "{not_found_label} '{file_path}' is empty and cannot be added to clipboard."
+        ));
+    }
     Ok((item, paste_type))
 }
 
@@ -631,5 +650,57 @@ fn primitive_string(arguments: Option<&Map<String, Value>>, key: &str) -> Option
         Value::Number(n) => Some(n.to_string()),
         Value::Bool(b) => Some(b.to_string()),
         Value::Null | Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_paste_data_rejects_empty_files_empty_dirs_and_control_only_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty_dir = dir.path().join("empty_dir");
+        std::fs::create_dir(&empty_dir).unwrap();
+        let empty_file = dir.path().join("empty.txt");
+        std::fs::write(&empty_file, b"").unwrap();
+        let empty_png = dir.path().join("empty.png");
+        std::fs::write(&empty_png, b"").unwrap();
+
+        assert!(
+            build_paste_data("inst", empty_dir.to_str().unwrap(), "file").is_err(),
+            "empty directory must be rejected"
+        );
+        assert!(
+            build_paste_data("inst", empty_file.to_str().unwrap(), "file").is_err(),
+            "0-byte file must be rejected"
+        );
+        assert!(
+            build_paste_data("inst", empty_png.to_str().unwrap(), "image").is_err(),
+            "0-byte image must be rejected"
+        );
+        #[cfg(unix)]
+        {
+            let empty_file_link = dir.path().join("alias.txt");
+            std::os::unix::fs::symlink(&empty_file, &empty_file_link).unwrap();
+            assert!(
+                build_paste_data("inst", empty_file_link.to_str().unwrap(), "file").is_err(),
+                "symlink to 0-byte file must be rejected"
+            );
+            let empty_png_link = dir.path().join("alias.png");
+            std::os::unix::fs::symlink(&empty_png, &empty_png_link).unwrap();
+            assert!(
+                build_paste_data("inst", empty_png_link.to_str().unwrap(), "image").is_err(),
+                "symlink to 0-byte image must be rejected"
+            );
+        }
+        assert!(
+            !"\u{001C}\u{001F}".trim().is_empty(),
+            "Rust str::trim leaves ASCII separators intact"
+        );
+        assert!(
+            build_paste_data("inst", "\u{001C}\u{001F}", "url").is_err(),
+            "ASCII-separator-only URL trimming to empty via kotlin_trim must be rejected"
+        );
     }
 }

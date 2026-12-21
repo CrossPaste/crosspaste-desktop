@@ -19,8 +19,8 @@ use crosspaste_storage::paste::files::{
     external_folder_name, get_file_paths, url_rendering_file_path,
 };
 use crosspaste_storage::paste::{
-    PasteCursor, PasteResourceInfo, PasteSearch, SourceIcon, SqlPasteDao, SqlPasteTagDao,
-    SwitchPinOutcome,
+    PasteCursor, PasteResourceInfo, PasteSearch, RawPasteSnapshot, SourceIcon, SqlPasteDao,
+    SqlPasteTagDao, SwitchPinOutcome,
 };
 use crosspaste_storage::path::{AppFileType, UserDataPathProvider};
 use tokio::runtime::Handle;
@@ -382,6 +382,13 @@ impl PasteService {
         Ok(self.paste_dao.search_by_source(source)?)
     }
 
+    pub fn search_by_source_snapshots(
+        &self,
+        source: &str,
+    ) -> Result<Vec<RawPasteSnapshot>, PasteServiceError> {
+        Ok(self.paste_dao.search_by_source_snapshots(source)?)
+    }
+
     pub fn update_appear_item_if_unchanged(
         &self,
         paste: &PasteData,
@@ -391,6 +398,21 @@ impl PasteService {
     ) -> Result<bool, PasteServiceError> {
         Ok(self.paste_dao.update_paste_appear_item_if_unchanged(
             paste,
+            new_item,
+            search_content,
+            added_size,
+        )?)
+    }
+
+    pub fn update_appear_item_if_unchanged_raw(
+        &self,
+        snapshot: &RawPasteSnapshot,
+        new_item: &PasteItem,
+        search_content: &str,
+        added_size: i64,
+    ) -> Result<bool, PasteServiceError> {
+        Ok(self.paste_dao.update_paste_appear_item_if_unchanged_raw(
+            snapshot,
             new_item,
             search_content,
             added_size,

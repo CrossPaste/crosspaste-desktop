@@ -17,11 +17,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crosspaste_core::paste::search_content::create_search_content;
 use crosspaste_core::paste::{PasteData, PasteItem, UrlPasteItem, reader};
-use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::paste::files::{
     clear_rendering_files, url_legacy_rendering_path, url_rendering_file_path,
     url_rendering_target_path,
 };
+use crosspaste_storage::paste::{RawPasteSnapshot, SqlPasteDao};
 use crosspaste_storage::path::UserDataPathProvider;
 use scraper::{Html, Selector};
 use serde_json::Value;
@@ -361,10 +361,11 @@ impl OpenGraphService {
         }
         let _guard = self.paste_locks.lock(&paste_id).await;
         let dao = self.paste_dao.clone();
-        let paste_data =
-            match tokio::task::spawn_blocking(move || dao.get_no_delete_paste_data(paste_id)).await
+        let snapshot =
+            match tokio::task::spawn_blocking(move || dao.get_no_delete_paste_snapshot(paste_id))
+                .await
             {
-                Ok(Ok(Some(paste))) => paste,
+                Ok(Ok(Some(snapshot))) => snapshot,
                 Ok(Ok(None)) => return,
                 Ok(Err(error)) => {
                     warn!(paste_id, %error, "Failed to load paste for OpenGraph render");
@@ -375,7 +376,8 @@ impl OpenGraphService {
                     return;
                 }
             };
-        self.render_paste_locked(&paste_data).await;
+        self.render_paste_locked(&snapshot.paste, Some(&snapshot))
+            .await;
     }
 
     /// Direct entry point matching Kotlin `OpenGraphService.render(pasteData)` (used by tests and
@@ -385,10 +387,14 @@ impl OpenGraphService {
             return;
         }
         let _guard = self.paste_locks.lock(&paste_data.id).await;
-        self.render_paste_locked(paste_data).await;
+        self.render_paste_locked(paste_data, None).await;
     }
 
-    async fn render_paste_locked(&self, paste_data: &PasteData) {
+    async fn render_paste_locked(
+        &self,
+        paste_data: &PasteData,
+        raw_snapshot: Option<&RawPasteSnapshot>,
+    ) {
         let Some(url_item) = find_url_item(paste_data) else {
             return;
         };
@@ -449,7 +455,8 @@ impl OpenGraphService {
             .unwrap_or_default();
 
         if let Some(title) = metadata.title {
-            self.apply_title_update(paste_data, url_item, &title).await;
+            self.apply_title_update(paste_data, raw_snapshot, url_item, &title)
+                .await;
         }
 
         let Some(image_url) = metadata.image_url else {
@@ -538,6 +545,7 @@ impl OpenGraphService {
     async fn apply_title_update(
         &self,
         paste_data: &PasteData,
+        raw_snapshot: Option<&RawPasteSnapshot>,
         url_item: &UrlPasteItem,
         title: &str,
     ) {
@@ -547,12 +555,7 @@ impl OpenGraphService {
             return;
         }
 
-        let old_title_bytes = url_item
-            .extra_info
-            .as_ref()
-            .and_then(|info| info.get("title"))
-            .and_then(Value::as_str)
-            .map_or(0i64, |s| s.len() as i64);
+        let old_title_bytes = url_item.title().map_or(0i64, |s| s.len() as i64);
         let new_title_bytes = title.len() as i64;
         let added_size = new_title_bytes - old_title_bytes;
 
@@ -576,14 +579,21 @@ impl OpenGraphService {
         let search_content = create_search_content(paste_data.source.as_deref(), search_parts);
 
         let dao = self.paste_dao.clone();
+        let raw_snapshot = raw_snapshot.cloned();
         let expected = paste_data.clone();
-        match tokio::task::spawn_blocking(move || {
-            dao.update_paste_appear_item_if_unchanged(
+        match tokio::task::spawn_blocking(move || match raw_snapshot {
+            Some(snapshot) => dao.update_paste_appear_item_if_unchanged_raw(
+                &snapshot,
+                &updated_item,
+                &search_content,
+                added_size,
+            ),
+            None => dao.update_paste_appear_item_if_unchanged(
                 &expected,
                 &updated_item,
                 &search_content,
                 added_size,
-            )
+            ),
         })
         .await
         {
@@ -1096,5 +1106,77 @@ mod tests {
         let raw_ctrl = "<html><head><meta property=\"og:title\" content=\"\x01\x02 \"><title>Clean Fallback</title></head></html>";
         let meta_fallback = extract_open_graph(raw_ctrl);
         assert_eq!(meta_fallback.title.as_deref(), Some("Clean Fallback"));
+    }
+
+    #[tokio::test]
+    async fn render_by_id_writes_title_onto_legacy_row_with_string_encoded_extra_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(UserDataPathProvider::new(dir.path().join("storage")));
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        let app_info = AppInfo {
+            app_instance_id: "instance".into(),
+            app_version: "3.0.0".into(),
+            app_revision: "test".into(),
+            user_name: "user".into(),
+            pairing_version: None,
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
+        };
+        let dao = Arc::new(SqlPasteDao::new(
+            app_info,
+            database.clone(),
+            storage.clone(),
+        ));
+        let page_url = "https://example.com/legacy";
+        let mut responses = HashMap::new();
+        responses.insert(
+            page_url.to_owned(),
+            Ok(ResourceResponse {
+                body: br#"<meta property="og:title" content="Fetched Legacy Title">"#.to_vec(),
+                content_type: Some("text/html; charset=utf-8".into()),
+                fetched_from_public: true,
+            }),
+        );
+        let config_manager = Arc::new(ConfigManager::for_user_dir(
+            dir.path(),
+            AppConfig {
+                enable_url_preview: true,
+                ..AppConfig::default()
+            },
+        ));
+        let service = OpenGraphService::new(
+            config_manager,
+            dao.clone(),
+            storage,
+            Arc::new(DesktopImageHandler::new(Arc::new(FakeImageWriter))),
+            Arc::new(FakeResourcesClient::new(responses)),
+        );
+
+        let paste = insert_url_paste(&dao, page_url);
+        let legacy_appear = format!(
+            r#"{{"type":1,"identifiers":"","hash":"{}","size":{},"url":"{}","extraInfo":"{{\"title\":404}}"}}"#,
+            paste.hash,
+            page_url.len() + 3,
+            page_url,
+        );
+        database
+            .connection()
+            .execute(
+                "UPDATE PasteDataEntity SET pasteAppearItem = ?1, size = ?2 WHERE id = ?3",
+                (&legacy_appear, (page_url.len() + 3) as i64, paste.id),
+            )
+            .unwrap();
+
+        service.render_by_id(paste.id).await;
+
+        let updated = dao.get_loaded_paste_data(paste.id).unwrap().unwrap();
+        let PasteItem::Url(url_item) = updated.paste_appear_item.as_ref().unwrap() else {
+            panic!("expected Url item");
+        };
+        assert_eq!(url_item.title().as_deref(), Some("Fetched Legacy Title"));
+        assert_eq!(
+            updated.size,
+            (page_url.len() + "Fetched Legacy Title".len()) as i64
+        );
     }
 }

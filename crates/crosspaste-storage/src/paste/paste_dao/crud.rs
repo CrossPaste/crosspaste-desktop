@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Result, params, params_from_iter};
 
 use super::{
     DAY_MILLIS, SqlPasteDao, insert_paste_data, mark_deleted_and_queue_delete_tasks,
-    paste_data_from_row, update_file_path,
+    paste_data_from_row, raw_paste_snapshot_from_row, update_file_path,
 };
 use crate::database::immediate;
 use crate::paste::in_list;
@@ -298,16 +298,7 @@ WHERE id = :id",
             .query_row(
                 "SELECT * FROM PasteDataEntity WHERE id = ?1 AND pasteState IN (?2, ?3)",
                 rusqlite::params![id, paste_state::LOADING, paste_state::LOADED],
-                |row| {
-                    let paste = paste_data_from_row(row)?;
-                    let raw_appear_item: Option<String> = row.get("pasteAppearItem")?;
-                    let raw_collection: String = row.get("pasteCollection")?;
-                    Ok(RawPasteSnapshot {
-                        paste,
-                        raw_appear_item,
-                        raw_collection,
-                    })
-                },
+                raw_paste_snapshot_from_row,
             )
             .optional()
     }

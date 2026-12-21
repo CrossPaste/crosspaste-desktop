@@ -12,7 +12,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use crosspaste_core::app_info::AppInfo;
-use crosspaste_core::paste::properties;
 use crosspaste_core::paste::search_content::create_search_terms;
 use crosspaste_core::paste::{PasteData, PasteItem, PasteType, create, paste_state, reader};
 use crosspaste_crypto::pairing::key_schedule::constant_time_equals;
@@ -529,15 +528,11 @@ async fn handle_paste_update(
     match outcome {
         Ok(Ok(EditOutcome::Updated { url_changed, .. })) => {
             if url_changed && let Some(old_url) = old_url_item {
-                let has_marketing_path = old_url
-                    .extra_info
-                    .as_ref()
-                    .and_then(|info| info.get(properties::MARKETING_PATH))
-                    .is_some();
-                if !has_marketing_path {
+                let old_url_paste_item = PasteItem::Url(old_url);
+                if old_url_paste_item.marketing_path().is_none() {
                     let path_provider = state.user_data_path_provider.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        clear_rendering_files(&PasteItem::Url(old_url), &coordinate, &path_provider)
+                        clear_rendering_files(&old_url_paste_item, &coordinate, &path_provider)
                     })
                     .await;
                 }
