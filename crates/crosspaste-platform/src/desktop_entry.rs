@@ -51,10 +51,11 @@ pub fn read_desktop_file_icon_png(desktop_path: &Path) -> Option<Vec<u8>> {
 }
 
 fn strip_desktop_suffix(file_name: &str) -> &str {
-    if file_name.len() >= ".desktop".len()
-        && file_name[file_name.len() - ".desktop".len()..].eq_ignore_ascii_case(".desktop")
+    const SUFFIX: &[u8] = b".desktop";
+    if file_name.len() >= SUFFIX.len()
+        && file_name.as_bytes()[file_name.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
     {
-        &file_name[..file_name.len() - ".desktop".len()]
+        &file_name[..file_name.len() - SUFFIX.len()]
     } else {
         file_name
     }
@@ -90,6 +91,16 @@ Icon=window-new
         assert_eq!(
             parse_linux_desktop_source_name(content, "org.gnome.Terminal.DESKTOP"),
             "org.gnome.Terminal"
+        );
+        // Non-.desktop multibyte filenames whose `len() - 8` falls inside a UTF-8 char must not panic.
+        assert_eq!(parse_linux_desktop_source_name("", "中文应用"), "中文应用");
+        assert_eq!(
+            parse_linux_desktop_source_name("", "测试文件.txt"),
+            "测试文件.txt"
+        );
+        assert_eq!(
+            parse_linux_desktop_source_name("", "🚀工具.desktop"),
+            "🚀工具"
         );
     }
 }

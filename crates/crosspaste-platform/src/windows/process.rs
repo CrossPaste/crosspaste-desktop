@@ -182,7 +182,8 @@ pub(crate) fn fallback_app_name(exe_path: &Path) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
+    let bytes = name.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
         name[..name.len() - 4].to_owned()
     } else {
         name
@@ -286,6 +287,14 @@ mod tests {
             "NOTEPAD"
         );
         assert_eq!(fallback_app_name(Path::new(r"C:\Tools\script")), "script");
+        // Non-ASCII names whose `len() - 4` falls inside a multibyte UTF-8 sequence must not panic.
+        assert_eq!(
+            fallback_app_name(Path::new(r"C:\Tools\测试程序")),
+            "测试程序"
+        );
+        assert_eq!(fallback_app_name(Path::new(r"C:\Tools\工具.js")), "工具.js");
+        assert_eq!(fallback_app_name(Path::new(r"C:\Tools\🚀app")), "🚀app");
+        assert_eq!(fallback_app_name(Path::new(r"C:\Tools\测试.EXE")), "测试");
     }
 
     #[test]

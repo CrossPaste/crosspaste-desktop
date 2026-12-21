@@ -528,6 +528,20 @@ public sealed class BubbleEditorTests
         Assert.Equal(2, parsedBlank.Paragraphs.Length);
         Assert.Equal("Line 1", parsedBlank.Paragraphs[0].Runs[0].Text);
         Assert.Empty(parsedBlank.Paragraphs[1].Runs);
+
+        // Preview charLimit landing between a UTF-16 surrogate pair must not emit a lone high surrogate.
+        const string emojiEscapeRtf = @"{\rtf1\ansi\uc1 A\u-10179?\u-8704?B}";
+        var clampedBeforeEmoji = RichTextRtfCodec.FromRtf(emojiEscapeRtf, stripTrailingRichEditPar: false, maxChars: 2);
+        Assert.Equal("A", clampedBeforeEmoji.Paragraphs[0].Runs[0].Text);
+        var clampedWithEmoji = RichTextRtfCodec.FromRtf(emojiEscapeRtf, stripTrailingRichEditPar: false, maxChars: 3);
+        Assert.Equal("A😀", clampedWithEmoji.Paragraphs[0].Runs[0].Text);
+
+        // Entering a nested RTF group resets any pending \uN ANSI fallback skip count.
+        const string groupAfterUnicode = @"{\rtf1\ansi\uc1 \u20013{\b word}}";
+        var parsedGroup = RichTextRtfCodec.FromRtf(groupAfterUnicode, stripTrailingRichEditPar: false);
+        Assert.Equal("中", parsedGroup.Paragraphs[0].Runs[0].Text);
+        Assert.Equal("word", parsedGroup.Paragraphs[0].Runs[1].Text);
+        Assert.True(parsedGroup.Paragraphs[0].Runs[1].Style.Bold);
     }
 
     [Fact]

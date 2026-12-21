@@ -566,15 +566,19 @@ fn build_url_body(ctx: &CardRenderContext<'_>, viewport_active: bool) -> CardBod
 
     let raw_url = ctx.card.url_raw.as_deref().unwrap_or(&ctx.card.preview);
     let max_lines = if has_title { 1 } else { 2 };
-    let budget = url_char_budget(ctx.metrics.card_size, max_lines);
-    let formatted_url = middle_ellipsis_url(raw_url, budget, 0.6);
+    let formatted_url =
+        format_url_middle_ellipsis_for_width(raw_url, ctx.metrics.card_size, max_lines, 0.6);
     let url_lbl = gtk4::Label::new(Some(sanitize_for_gtk_label(&formatted_url).as_ref()));
     url_lbl.add_css_class("cp-bottom-solid-sub");
     url_lbl.set_xalign(0.0);
     url_lbl.set_wrap(max_lines > 1);
     url_lbl.set_wrap_mode(pango::WrapMode::Char);
     url_lbl.set_lines(max_lines as i32);
-    url_lbl.set_ellipsize(pango::EllipsizeMode::None);
+    url_lbl.set_ellipsize(if max_lines == 1 {
+        pango::EllipsizeMode::End
+    } else {
+        pango::EllipsizeMode::None
+    });
     inner_col.append(&url_lbl);
 
     bottom.append(&inner_col);

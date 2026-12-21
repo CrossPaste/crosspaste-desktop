@@ -685,12 +685,65 @@ BEGIN SELECT RAISE(ABORT, 'injected push cleanup failure'); END;",
             desktop.secure_store.secure_key_pair().clone(),
             &external_config(&external),
         );
-        // Metadata accepts this component, but the filesystem cannot preallocate it.
-        let oversized_name = remote_file(11, &"x".repeat(300));
+        // Fail deterministically right after external directory + file preallocation creates
+        // entries in `external` and writes `.crosspaste-landing`, verifying rollback deletes the
+        // preallocated external entries, managed record, loading row, slot, and pull receipt on
+        // every OS (including Windows long-path NTFS).
+        let mut dir_children = indexmap::IndexMap::new();
+        dir_children.insert(
+            "child:bad.bin".into(),
+            FileInfoTree::File {
+                size: 2,
+                hash: "sanitized-child".into(),
+            },
+        );
+        let failing_files = create::files(
+            Vec::new(),
+            None,
+            vec!["incoming".into()],
+            [(
+                "incoming".into(),
+                FileInfoTree::Dir {
+                    tree: dir_children,
+                    size: 2,
+                    hash: "incoming-dir".into(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            None,
+        );
+        let failing_external = PasteData {
+            id: 11,
+            app_instance_id: "phone".into(),
+            remote: true,
+            paste_type: PasteType::FILE.code,
+            hash: failing_files.hash.clone(),
+            size: failing_files.size,
+            paste_appear_item: Some(PasteItem::Files(failing_files)),
+            ..PasteData::default()
+        };
+        desktop
+            .database
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_external_prepare_commit BEFORE UPDATE ON PasteDataEntity
+WHEN instr(NEW.pasteAppearItem, 'child_bad.bin') > 0
+BEGIN SELECT RAISE(ABORT, 'injected external preallocation commit failure'); END;",
+            )
+            .unwrap();
         assert!(matches!(
-            sessions.prepare(oversized_name),
+            sessions.prepare(failing_external),
             Err(Code::PUSH_SESSION_REJECTED)
         ));
+        desktop
+            .database
+            .connection()
+            .execute_batch("DROP TRIGGER fail_external_prepare_commit")
+            .unwrap();
+        // Confirm execution actually entered external landing/preallocation (creating the managed
+        // date parent) before the trigger aborted and rollback cleaned up all external entries.
+        assert!(base.join("managed").join("files").join("phone").exists());
         assert!(fs::read_dir(&external).unwrap().next().is_none());
         assert!(dao.get_paste_data_list(10).unwrap().is_empty());
         assert_eq!(sessions.slots.available_permits(), MAX_ACTIVE);
@@ -701,6 +754,10 @@ BEGIN SELECT RAISE(ABORT, 'injected push cleanup failure'); END;",
         fs::write(&existing, b"user").unwrap();
         let paste = remote_file(11, "test.bin");
         let session = sessions.prepare(paste.clone()).unwrap();
+        assert!(
+            session.paste_id > 1,
+            "failed external prepare must have committed and then rolled back its loading row"
+        );
         let row = dao
             .get_loading_paste_data(session.paste_id)
             .unwrap()

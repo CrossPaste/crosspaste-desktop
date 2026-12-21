@@ -25,8 +25,8 @@ use gtk4::subclass::prelude::*;
 
 use crate::card_helpers::{
     TitleEditDecision, decide_title_edit, format_count_badge, format_file_bytes,
-    image_format_label, middle_ellipsis_url, parse_rtf_to_rich_text,
-    resolve_file_card_display_info, url_char_budget,
+    format_url_middle_ellipsis_for_width, image_format_label, parse_rtf_to_rich_text,
+    resolve_file_card_display_info,
 };
 use crate::color::ArgbColor;
 use crate::icons::CrossPasteIcon;

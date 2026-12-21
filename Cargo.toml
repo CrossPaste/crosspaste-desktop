@@ -17,6 +17,7 @@ encoding_rs = "0.8"
 fluent-bundle = "0.16"
 fluent-syntax = "0.12"
 html5ever = "0.40"
+icu_segmenter = { version = "2", default-features = false, features = ["compiled_data"] }
 idna = "1"
 indexmap = { version = "2", features = ["serde"] }
 scraper = "0.29"
@@ -29,6 +30,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unic-langid = "0.9"
+unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tempfile = "3"

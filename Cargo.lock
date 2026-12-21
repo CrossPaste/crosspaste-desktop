@@ -990,6 +990,7 @@ dependencies = [
  "fluent-bundle",
  "fluent-syntax",
  "html5ever",
+ "icu_segmenter",
  "idna",
  "indexmap",
  "scraper",
@@ -1000,6 +1001,7 @@ dependencies = [
  "tokio",
  "tracing",
  "unic-langid",
+ "unicode-width",
  "uuid",
 ]
 
