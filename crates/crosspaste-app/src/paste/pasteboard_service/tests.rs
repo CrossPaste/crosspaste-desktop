@@ -1523,3 +1523,99 @@ async fn legacy_software_compatibility_config_forwards_supplement_ansi_text_opti
 
     assert_eq!(*recorded.lock().unwrap(), vec![false, true]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pasteboard_service_resumes_polling_and_remote_writes_after_stop_and_restart() {
+    let f = fixture(
+        PasteboardConfig {
+            enable_pasteboard_listening: true,
+            last_pasteboard_change_count: 0,
+            paste_write_scope: PasteWriteScope::PrimaryCategory,
+        },
+        "[]",
+    );
+
+    // First lifecycle: start, observe baseline, capture a new local copy, then stop.
+    f.service.start();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    f.pasteboard.copy("before-stop");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(latest) = f.dao.get_latest_loaded_paste_data().unwrap()
+            && latest.paste_appear_item.as_ref().is_some_and(
+                |item| matches!(item, PasteItem::Text(text) if text.text == "before-stop"),
+            )
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "first start() failed to capture clipboard text"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    f.service.stop();
+    // Allow aborted tasks to finish dropping all prior `stop_rx` receivers.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Second lifecycle on the same instance: `start()` must reset `stop_tx` even with zero
+    // receivers so both the polling loop and remote writer resume normally.
+    f.service.start();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    f.pasteboard.copy("after-restart");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(latest) = f.dao.get_latest_loaded_paste_data().unwrap()
+            && latest.paste_appear_item.as_ref().is_some_and(
+                |item| matches!(item, PasteItem::Text(text) if text.text == "after-restart"),
+            )
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "restarted PasteboardService failed to capture clipboard text"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let remote_paste = PasteData {
+        id: 999,
+        app_instance_id: "remote-peer".into(),
+        remote: true,
+        paste_type: crosspaste_core::paste::PasteType::TEXT.code,
+        paste_appear_item: Some(PasteItem::Text(crosspaste_core::paste::create::text(
+            vec!["Unicode String".into()],
+            "remote-after-restart".into(),
+            None,
+        ))),
+        ..PasteData::default()
+    };
+    f.service.enqueue_remote_paste(remote_paste);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if f.pasteboard
+            .state
+            .lock()
+            .unwrap()
+            .contents
+            .as_ref()
+            .is_some_and(|contents| {
+                contents
+                    .representations
+                    .iter()
+                    .any(|rep| matches!(rep, Representation::Text(text) if text == "remote-after-restart"))
+            })
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "restarted PasteboardService failed to write remote paste"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    f.service.stop();
+}

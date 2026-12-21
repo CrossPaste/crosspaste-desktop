@@ -301,7 +301,7 @@ impl SyncManager {
         self.real_time_sync_runtime_infos.send_replace(list);
         // Only after publishing the list, which discovery reads to tell whether a device is
         // still paired.
-        lock(&self.removing_devices).retain(|id| current.contains(id));
+        lock(&self.removing_devices).finish_absent(&current);
     }
 
     /// Resets polling backoff and triggers immediate reconnect for every disconnected paired peer

@@ -45,6 +45,34 @@ pub enum UpsertUnpairedOutcome {
     Skipped,
 }
 
+#[derive(Default)]
+pub(super) struct RemovalState {
+    pub(super) in_flight: HashSet<String>,
+    /// Monotonic counter incremented each time a removal starts for a peer so an async
+    /// `SyncInfo` write queued before or during a removal is rejected even if the removal
+    /// finishes (and clears `in_flight`) before the blocking worker runs.
+    generations: HashMap<String, u64>,
+}
+
+impl RemovalState {
+    pub(super) fn begin_removal(&mut self, app_instance_id: &str) {
+        self.in_flight.insert(app_instance_id.to_owned());
+        let generation = self
+            .generations
+            .entry(app_instance_id.to_owned())
+            .or_insert(0);
+        *generation = generation.wrapping_add(1);
+    }
+
+    pub(super) fn generation(&self, app_instance_id: &str) -> u64 {
+        self.generations.get(app_instance_id).copied().unwrap_or(0)
+    }
+
+    pub(super) fn finish_absent(&mut self, present: &HashSet<String>) {
+        self.in_flight.retain(|id| present.contains(id));
+    }
+}
+
 pub struct SyncManager {
     sync_resolver: Arc<SyncResolver>,
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
@@ -57,12 +85,12 @@ pub struct SyncManager {
     discovery_sender: mpsc::Sender<DiscoveryHint>,
     discovery_receiver: Mutex<Option<mpsc::Receiver<DiscoveryHint>>>,
     started: AtomicBool,
-    /// Devices with a removal in flight, from the remove request until the device list
-    /// drops the row. Removal tells the peer over the network before deleting, so an
-    /// automatic write started in that window (an inbound heartbeat's `SyncInfo`) would
-    /// otherwise land after the delete and bring the device back. Writes hold this lock, so
-    /// checking the marker and writing are atomic with respect to marking.
-    removing_devices: Arc<Mutex<HashSet<String>>>,
+    /// Tracks devices with a removal in flight and their monotonic removal generations.
+    /// Removal tells the peer over the network before deleting, so an automatic write started
+    /// before or during that window would otherwise land after the delete and bring the device
+    /// back. Writes hold this lock so checking the marker/generation and writing are atomic with
+    /// respect to marking.
+    removing_devices: Arc<Mutex<RemovalState>>,
     /// The event loop and the device-list watcher. This lock also serializes `start` and `stop`.
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }

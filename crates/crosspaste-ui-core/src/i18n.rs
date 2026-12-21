@@ -548,7 +548,7 @@ impl LocaleSubscriptionHandle {
     /// Cancels this subscription and stops further locale notifications. Safe to call more than once.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        let _ = self.cancel_tx.send(true);
+        let _ = self.cancel_tx.send_replace(true);
         if let Some(task) = self
             .task
             .lock()
@@ -607,7 +607,7 @@ impl LocalizationService {
     }
 
     pub fn shutdown(&self) {
-        let _ = self.host_cancel_tx.send(true);
+        let _ = self.host_cancel_tx.send_replace(true);
     }
 
     pub fn current_locale(&self) -> LocaleSnapshot {

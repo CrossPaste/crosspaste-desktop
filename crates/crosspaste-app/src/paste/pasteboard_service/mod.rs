@@ -298,7 +298,17 @@ impl PasteboardService {
     }
 
     pub fn start(self: &Arc<Self>) {
-        let _ = self.stop_tx.send(false);
+        // Use `send_if_modified` so restarting after `stop()` (when all prior receivers have been
+        // dropped) still resets the stored stop flag from `true` back to `false`, while idempotent
+        // `start()` calls when already running do not disturb active tasks.
+        self.stop_tx.send_if_modified(|stopped| {
+            if *stopped {
+                *stopped = false;
+                true
+            } else {
+                false
+            }
+        });
         let mut watcher = crate::concurrency::lock(&self.change_watcher);
         if watcher.is_none() {
             let notify = self.change_notify.clone();
@@ -324,7 +334,7 @@ impl PasteboardService {
     }
 
     pub fn stop(&self) {
-        let _ = self.stop_tx.send(true);
+        let _ = self.stop_tx.send_replace(true);
         if let Some(watcher) = crate::concurrency::lock(&self.change_watcher).take() {
             drop(watcher);
         }

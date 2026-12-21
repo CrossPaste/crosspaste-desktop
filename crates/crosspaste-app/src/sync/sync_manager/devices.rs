@@ -29,6 +29,14 @@ impl SyncManager {
             return UpsertUnpairedOutcome::Skipped;
         }
         let app_instance_id = sync_info.app_info.app_instance_id.clone();
+        let observed_removal_gen = {
+            let removing = lock(&self.removing_devices);
+            if removing.in_flight.contains(&app_instance_id) {
+                tracing::info!("Drop SyncInfo upsert for {app_instance_id}: removal in progress");
+                return UpsertUnpairedOutcome::Skipped;
+            }
+            removing.generation(&app_instance_id)
+        };
         // Serialize with in-flight resolver passes for this peer so a stale probe finishing
         // against the old port cannot overwrite the newly committed endpoint.
         let _peer_guard = self.sync_resolver.lock_device(&app_instance_id).await;
@@ -39,9 +47,11 @@ impl SyncManager {
         let peer_id_for_blocking = app_instance_id.clone();
         let outcome = match tokio::task::spawn_blocking(move || {
             let removing = lock(&removing_devices);
-            if removing.contains(&peer_id_for_blocking) {
+            if removing.in_flight.contains(&peer_id_for_blocking)
+                || removing.generation(&peer_id_for_blocking) != observed_removal_gen
+            {
                 tracing::info!(
-                    "Drop SyncInfo upsert for {peer_id_for_blocking}: removal in progress"
+                    "Drop SyncInfo upsert for {peer_id_for_blocking}: removal in progress or superseded"
                 );
                 return UpsertUnpairedOutcome::Skipped;
             }
@@ -149,7 +159,7 @@ impl SyncManager {
     /// Forgets a device, telling it first: asked by the user, or by the peer itself.
     pub fn remove_sync_handler(&self, app_instance_id: &str) {
         if let Some(handler) = self.get_sync_handler(app_instance_id) {
-            lock(&self.removing_devices).insert(app_instance_id.to_owned());
+            lock(&self.removing_devices).begin_removal(app_instance_id);
             handler.remove_device();
         }
     }
@@ -187,7 +197,7 @@ impl SyncManager {
         let app_instance_id = &sync_info.app_info.app_instance_id;
         let written = {
             let removing = lock(&self.removing_devices);
-            if removing.contains(app_instance_id) {
+            if removing.in_flight.contains(app_instance_id) {
                 tracing::info!("Drop SyncInfo write for {app_instance_id}: removal in progress");
                 false
             } else {
@@ -245,24 +255,28 @@ impl SyncManager {
         let effective_sync_info = plan.effective_sync_info.into_owned();
         let connect_info = plan.connect_info;
         let peer_id = effective_sync_info.app_info.app_instance_id.clone();
+        let observed_removal_gen = {
+            let removing = lock(&self.removing_devices);
+            if removing.in_flight.contains(&peer_id) {
+                tracing::info!("Drop SyncInfo write for {peer_id}: removal in progress");
+                return;
+            }
+            removing.generation(&peer_id)
+        };
         let removing_devices = self.removing_devices.clone();
+        let sync_resolver = self.sync_resolver.clone();
         let dao = self.sync_runtime_info_dao.clone();
         let peer_id_for_blocking = peer_id.clone();
         let write_outcome = tokio::task::spawn_blocking(move || {
-            let removing = lock(&removing_devices);
-            if removing.contains(&peer_id_for_blocking) {
-                tracing::info!(
-                    "Drop SyncInfo write for {peer_id_for_blocking}: removal in progress"
-                );
-                return None;
-            }
-            match dao.insert_or_update_sync_info(&effective_sync_info, connect_info.as_ref()) {
-                Ok(()) => Some(true),
-                Err(e) => {
-                    tracing::error!("failed to save the sync info of {peer_id_for_blocking}: {e}");
-                    Some(false)
-                }
-            }
+            persist_trusted_sync_info_guarded(
+                &removing_devices,
+                &sync_resolver,
+                &dao,
+                &peer_id_for_blocking,
+                observed_removal_gen,
+                &effective_sync_info,
+                connect_info.as_ref(),
+            )
         })
         .await;
         let written = match write_outcome {
@@ -320,7 +334,7 @@ impl SyncManager {
         let app_instance_id = &plan.effective_sync_info.app_info.app_instance_id;
         let written = {
             let removing = lock(&self.removing_devices);
-            if removing.contains(app_instance_id) {
+            if removing.in_flight.contains(app_instance_id) {
                 tracing::info!("Drop SyncInfo write for {app_instance_id}: removal in progress");
                 return;
             }
@@ -346,6 +360,46 @@ impl SyncManager {
                 || (newly_noted_v4 && self.sync_resolver.needs_v4_bootstrap(app_instance_id)))
         {
             handler.fast_reconnect();
+        }
+    }
+}
+
+/// Persists a trusted peer's `SyncInfo` inside a `spawn_blocking` worker only if:
+/// 1. No removal is currently in flight for `peer_id`,
+/// 2. No removal started after the caller captured `observed_removal_gen`, and
+/// 3. The peer's pairing key is still present in `SecureStore` (prevents a delayed pre-removal
+///    heartbeat from recreating a deleted device row after removal clears `in_flight`).
+pub(super) fn persist_trusted_sync_info_guarded(
+    removing_devices: &std::sync::Mutex<super::RemovalState>,
+    sync_resolver: &crate::sync::sync_resolver::SyncResolver,
+    dao: &crosspaste_storage::sync::SqlSyncRuntimeInfoDao,
+    peer_id: &str,
+    observed_removal_gen: u64,
+    effective_sync_info: &SyncInfo,
+    connect_info: Option<&crosspaste_storage::sync::ConnectInfo>,
+) -> Option<bool> {
+    let removing = lock(removing_devices);
+    if removing.in_flight.contains(peer_id) || removing.generation(peer_id) != observed_removal_gen
+    {
+        tracing::info!("Drop SyncInfo write for {peer_id}: removal in progress or superseded");
+        return None;
+    }
+    match sync_resolver.is_paired(peer_id) {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::info!("Drop SyncInfo write for {peer_id}: peer is no longer paired");
+            return None;
+        }
+        Err(e) => {
+            tracing::error!("failed to verify pairing key for {peer_id}: {e}");
+            return Some(false);
+        }
+    }
+    match dao.insert_or_update_sync_info(effective_sync_info, connect_info) {
+        Ok(()) => Some(true),
+        Err(e) => {
+            tracing::error!("failed to save the sync info of {peer_id}: {e}");
+            Some(false)
         }
     }
 }

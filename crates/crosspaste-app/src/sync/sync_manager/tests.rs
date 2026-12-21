@@ -534,6 +534,82 @@ mod lifecycle {
     }
 
     #[tokio::test]
+    async fn delayed_async_trust_sync_info_after_removal_does_not_recreate_device() {
+        let local = Device::new("local");
+        let peer = Device::new("peer");
+        local.pair(&peer);
+        let (peer_served, _recorded) = recording_peer(Duration::from_millis(80)).await;
+        let info = local.know(
+            &peer,
+            peer_served.port,
+            Vec::new(),
+            sync_state::DISCONNECTED,
+            Some(LOOPBACK),
+        );
+        let manager = local.sync_manager();
+        manager.start();
+        wait_until(|| manager.get_sync_handler(peer.id()).is_some()).await;
+        let sync_info = SyncInfo {
+            app_info: AppInfo {
+                app_instance_id: peer.id().into(),
+                ..peer.app_info.clone()
+            },
+            endpoint_info: EndpointInfo {
+                device_id: "device".into(),
+                device_name: "Renamed".into(),
+                platform: info.platform.clone(),
+                host_info_list: vec![host(LOOPBACK, 1)],
+                port: info.port,
+            },
+        };
+
+        let pre_removal_gen = super::super::lock(&manager.removing_devices).generation(peer.id());
+        manager.remove_sync_handler(peer.id());
+        // In-flight async write is dropped immediately.
+        manager
+            .trust_sync_info_async(&sync_info, Some(LOOPBACK), None)
+            .await;
+        assert_eq!(local.stored(peer.id()).device_name, info.device_name);
+
+        // Wait until removal finishes (DB row deleted, key removed, in_flight marker cleared).
+        wait_until(|| !known(&local, peer.id())).await;
+        wait_until(|| manager.get_sync_handler(peer.id()).is_none()).await;
+        assert!(!local.trusts(peer.id()));
+
+        // A delayed heartbeat arriving after removal finished and cleared `in_flight` must NOT
+        // recreate the device while the pairing key is absent.
+        manager
+            .trust_sync_info_async(&sync_info, Some(LOOPBACK), None)
+            .await;
+        assert!(!known(&local, peer.id()));
+        assert!(manager.get_sync_handler(peer.id()).is_none());
+
+        // Even if the peer re-pairs afterward, a stale pre-removal blocking write carrying the
+        // earlier removal generation must still be rejected.
+        local.pair(&peer);
+        assert_eq!(
+            super::super::devices::persist_trusted_sync_info_guarded(
+                &manager.removing_devices,
+                &manager.sync_resolver,
+                &manager.sync_runtime_info_dao,
+                peer.id(),
+                pre_removal_gen,
+                &sync_info,
+                None,
+            ),
+            None
+        );
+        assert!(!known(&local, peer.id()));
+
+        // A fresh post-removal pairing write succeeds cleanly.
+        manager
+            .trust_sync_info_async(&sync_info, Some(LOOPBACK), None)
+            .await;
+        assert!(known(&local, peer.id()));
+        manager.stop();
+    }
+
+    #[tokio::test]
     async fn shutdown_tells_connected_peers_and_stops_their_handlers() {
         let local = Device::new("local");
         let peer = Device::new("peer");

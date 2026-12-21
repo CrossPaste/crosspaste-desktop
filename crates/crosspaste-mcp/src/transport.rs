@@ -89,7 +89,7 @@ impl TransportState {
     /// Closes all active SSE streams immediately by dropping every channel sender, and stops
     /// any background idle-session reaper task.
     pub(crate) fn close_all_streams(&self) {
-        let _ = self.reaper_shutdown.send(true);
+        let _ = self.reaper_shutdown.send_replace(true);
         lock_or_recover(&self.sse_sessions).clear();
         lock_or_recover(&self.unscoped_streams).clear();
         lock_or_recover(&self.streamable_sessions).clear();

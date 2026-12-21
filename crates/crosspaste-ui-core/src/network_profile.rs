@@ -170,7 +170,11 @@ pub struct NetworkProfileService {
     runtime: Handle,
     detect: DetectFn,
     open_settings: OpenSettingsFn,
-    state: Mutex<InnerState>,
+    /// Serializes dismissal persistence against diagnosis fingerprint reconciliation + state
+    /// publication without ever holding `state` across config disk I/O (lock order:
+    /// `config_write_lock` -> `state`).
+    config_write_lock: Arc<Mutex<()>>,
+    state: Arc<Mutex<InnerState>>,
     snapshot_tx: watch::Sender<NetworkProfileSnapshot>,
     attention_tx: watch::Sender<bool>,
     nudge_tx: watch::Sender<u64>,
@@ -235,7 +239,8 @@ impl NetworkProfileService {
             runtime: runtime.clone(),
             detect,
             open_settings,
-            state: Mutex::new(initial_state),
+            config_write_lock: Arc::new(Mutex::new(())),
+            state: Arc::new(Mutex::new(initial_state)),
             snapshot_tx,
             attention_tx,
             nudge_tx,
@@ -392,8 +397,9 @@ impl NetworkProfileService {
     }
 
     /// Runs a detection pass asynchronously (off the Tokio executor via `spawn_blocking`),
-    /// including any `appConfig.json` dismissal-fingerprint reset so disk I/O never runs on a Tokio
-    /// worker thread or under `self.state`.
+    /// serializing `appConfig.json` dismissal-fingerprint reconciliation and state publication
+    /// against `dismiss_warning()` via `config_write_lock` without holding `self.state` during
+    /// probe or disk I/O.
     pub async fn refresh_async(&self) {
         if !self.is_windows {
             self.set_not_applicable();
@@ -401,21 +407,31 @@ impl NetworkProfileService {
         }
         let detect = Arc::clone(&self.detect);
         let config_manager = Arc::clone(&self.config_manager);
+        let config_write_lock = Arc::clone(&self.config_write_lock);
+        let state = Arc::clone(&self.state);
+        let snapshot_tx = self.snapshot_tx.clone();
         match self
             .runtime
             .spawn_blocking(move || {
-                detect().map(|diagnosis| {
-                    let (stored, effective_stored) =
-                        reconcile_dismissed_fingerprint(&config_manager, diagnosis);
-                    (diagnosis, stored, effective_stored)
-                })
+                let diagnosis = detect()?;
+                tracing::info!(?diagnosis, "Network diagnosis");
+                let _write_guard = config_write_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (stored, effective_stored) =
+                    reconcile_dismissed_fingerprint(&config_manager, diagnosis);
+                apply_detected_state_in(
+                    &state,
+                    &snapshot_tx,
+                    diagnosis,
+                    &stored,
+                    &effective_stored,
+                );
+                Ok::<(), String>(())
             })
             .await
         {
-            Ok(Ok((diagnosis, stored, effective_stored))) => {
-                tracing::info!(?diagnosis, "Network diagnosis");
-                self.apply_detected_state(diagnosis, &stored, &effective_stored);
-            }
+            Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 tracing::warn!(error = %err, "Failed to run Windows network diagnosis");
                 self.publish_probe_failure();
@@ -469,6 +485,10 @@ impl NetworkProfileService {
     /// Hides the warning dialog and persists the current blocking diagnosis fingerprint so the
     /// same blocking state stays quiet across polls and restarts.
     pub fn dismiss_warning(&self) {
+        let _write_guard = self
+            .config_write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let fingerprint_to_persist = {
             let mut guard = self
                 .state
@@ -491,7 +511,8 @@ impl NetworkProfileService {
             return;
         };
 
-        // Persist outside `self.state` so file I/O never stalls readers or poll state updates.
+        // Persist outside `self.state` so file I/O never stalls readers, while `config_write_lock`
+        // keeps dismissal writes strictly ordered with concurrent diagnosis reconciliation.
         match self.config_manager.update_fields(&[(
             DISMISSED_FINGERPRINT_KEY,
             ConfigValue::String(fingerprint.clone()),
@@ -535,7 +556,7 @@ impl NetworkProfileService {
 
     /// Stops background polling. Safe to call more than once.
     pub fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        let _ = self.shutdown_tx.send_replace(true);
         if let Some(handle) = self
             .poller_task
             .lock()
@@ -593,59 +614,73 @@ impl NetworkProfileService {
     ///   the stored dismissal fingerprint.
     #[cfg(test)]
     fn publish_detected(&self, diagnosis: NetworkDiagnosis) {
-        let (stored, effective_stored) =
-            reconcile_dismissed_fingerprint(&self.config_manager, diagnosis);
-        self.apply_detected_state(diagnosis, &stored, &effective_stored);
-    }
-
-    /// Commits a detection result into in-memory state (never performing config disk I/O under
-    /// `self.state`).
-    fn apply_detected_state(
-        &self,
-        diagnosis: NetworkDiagnosis,
-        stored: &str,
-        effective_stored: &str,
-    ) {
-        let mut guard = self
-            .state
+        let _write_guard = self
+            .config_write_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        let fingerprint = diagnosis.fingerprint();
-        let previous = guard.diagnosis;
-        let previous_visible = guard.is_warning_dialog_visible;
-        let previous_dismissed = guard.is_warning_dismissed;
-
-        let is_new_state = previous.fingerprint() != fingerprint;
-        let mut next_visible = if diagnosis.is_likely_blocking() {
-            previous_visible
-        } else {
-            false
-        };
-        if diagnosis.is_likely_blocking() && is_new_state && stored != fingerprint {
-            next_visible = true;
-        }
-        let next_dismissed = !effective_stored.is_empty() && effective_stored == fingerprint;
-
-        guard.diagnosis = diagnosis;
-        guard.is_warning_dismissed = next_dismissed;
-        guard.is_warning_dialog_visible = next_visible;
-
-        if previous != diagnosis
-            || previous_visible != next_visible
-            || previous_dismissed != next_dismissed
-        {
-            self.commit_snapshot(&mut guard);
-        }
+        let (stored, effective_stored) =
+            reconcile_dismissed_fingerprint(&self.config_manager, diagnosis);
+        apply_detected_state_in(
+            &self.state,
+            &self.snapshot_tx,
+            diagnosis,
+            &stored,
+            &effective_stored,
+        );
     }
 
     /// Increments the revision and publishes the resulting snapshot into `snapshot_tx` while still
     /// holding the state mutex, guaranteeing that revision order and `watch` channel publication
     /// order can never invert across concurrent poll/dismiss callers.
     fn commit_snapshot(&self, guard: &mut InnerState) {
-        guard.revision = guard.revision.wrapping_add(1);
-        let _ = self.snapshot_tx.send_replace(guard.snapshot());
+        commit_snapshot_in(&self.snapshot_tx, guard);
     }
+}
+
+/// Commits a detection result into in-memory state (never performing config disk I/O under
+/// `state`).
+fn apply_detected_state_in(
+    state: &Mutex<InnerState>,
+    snapshot_tx: &watch::Sender<NetworkProfileSnapshot>,
+    diagnosis: NetworkDiagnosis,
+    stored: &str,
+    effective_stored: &str,
+) {
+    let mut guard = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let fingerprint = diagnosis.fingerprint();
+    let previous = guard.diagnosis;
+    let previous_visible = guard.is_warning_dialog_visible;
+    let previous_dismissed = guard.is_warning_dismissed;
+
+    let is_new_state = previous.fingerprint() != fingerprint;
+    let mut next_visible = if diagnosis.is_likely_blocking() {
+        previous_visible
+    } else {
+        false
+    };
+    if diagnosis.is_likely_blocking() && is_new_state && stored != fingerprint {
+        next_visible = true;
+    }
+    let next_dismissed = !effective_stored.is_empty() && effective_stored == fingerprint;
+
+    guard.diagnosis = diagnosis;
+    guard.is_warning_dismissed = next_dismissed;
+    guard.is_warning_dialog_visible = next_visible;
+
+    if previous != diagnosis
+        || previous_visible != next_visible
+        || previous_dismissed != next_dismissed
+    {
+        commit_snapshot_in(snapshot_tx, &mut guard);
+    }
+}
+
+fn commit_snapshot_in(snapshot_tx: &watch::Sender<NetworkProfileSnapshot>, guard: &mut InnerState) {
+    guard.revision = guard.revision.wrapping_add(1);
+    let _ = snapshot_tx.send_replace(guard.snapshot());
 }
 
 impl Drop for NetworkProfileService {
@@ -1198,6 +1233,114 @@ mod tests {
             assert_eq!(snap.revision, inner.revision);
         }
 
+        service.shutdown();
+    }
+
+    #[test]
+    fn slow_dismiss_warning_write_cannot_clobber_concurrent_network_recovery() {
+        use crosspaste_app::config::ConfigStore;
+        use std::sync::Condvar;
+
+        struct PausableConfigStore {
+            inner: JsonConfigStore,
+            pause_value: String,
+            gate: Arc<(Mutex<(bool, bool)>, Condvar)>, // (entered, released)
+        }
+
+        impl ConfigStore for PausableConfigStore {
+            fn load(&self) -> std::io::Result<AppConfig> {
+                self.inner.load()
+            }
+
+            fn update_fields(&self, updates: &[(&str, ConfigValue)]) -> std::io::Result<AppConfig> {
+                let should_pause = updates.iter().any(|(key, val)| {
+                    *key == DISMISSED_FINGERPRINT_KEY
+                        && matches!(val, ConfigValue::String(s) if *s == self.pause_value)
+                });
+                if should_pause {
+                    let (lock, cv) = &*self.gate;
+                    let mut state = lock.lock().unwrap();
+                    state.0 = true;
+                    cv.notify_all();
+                    while !state.1 {
+                        state = cv.wait(state).unwrap();
+                    }
+                }
+                self.inner.update_fields(updates)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let store = Arc::new(PausableConfigStore {
+            inner: JsonConfigStore::new(dir.path().join("appConfig.json")),
+            pause_value: PUBLIC_BLOCKING.fingerprint(),
+            gate: gate.clone(),
+        });
+        let cfg = Arc::new(ConfigManager::new(store, AppConfig::default()));
+        let notif = Arc::new(NotificationService::new(rt.handle().clone()));
+        let i18n = Arc::new(LocalizationService::new(Some("en"), rt.handle().clone()));
+        let next_diagnosis = Arc::new(Mutex::new(PUBLIC_BLOCKING));
+        let detect_state = next_diagnosis.clone();
+        let service = new_service(cfg.clone(), notif, i18n, rt.handle().clone(), move || {
+            Ok(*detect_state.lock().unwrap())
+        });
+
+        // 1. Detect PUBLIC_BLOCKING so warning dialog is visible.
+        service.refresh_sync();
+        assert!(service.current_snapshot().is_warning_dialog_visible);
+
+        // 2. Start dismiss_warning on a background thread and pause it mid-disk-write.
+        let dismiss_service = service.clone();
+        let dismiss_thread = std::thread::spawn(move || dismiss_service.dismiss_warning());
+        {
+            let (lock, cv) = &*gate;
+            let mut state = lock.lock().unwrap();
+            while !state.0 {
+                state = cv.wait(state).unwrap();
+            }
+        }
+
+        // Snapshot readers must remain non-blocking while disk I/O is paused.
+        assert!(!service.current_snapshot().is_warning_dialog_visible);
+        assert_eq!(service.current_diagnosis(), PUBLIC_BLOCKING);
+
+        // 3. Concurrently detect network recovery (PRIVATE_ALLOWED) via refresh_async.
+        *next_diagnosis.lock().unwrap() = PRIVATE_ALLOWED;
+        let recovery_service = service.clone();
+        let recovery_handle = rt.spawn(async move {
+            recovery_service.refresh_async().await;
+        });
+
+        // Give the recovery task a moment to complete `detect()` and block on `config_write_lock`.
+        std::thread::sleep(Duration::from_millis(40));
+
+        // 4. Release the paused dismiss write and wait for both operations to finish.
+        {
+            let (lock, cv) = &*gate;
+            let mut state = lock.lock().unwrap();
+            state.1 = true;
+            cv.notify_all();
+        }
+        dismiss_thread.join().unwrap();
+        rt.block_on(recovery_handle).unwrap();
+
+        // Recovery must win after serialized dismiss, leaving persisted fingerprint cleared.
+        assert_eq!(stored_fingerprint(&cfg), "");
+        assert_eq!(service.current_diagnosis(), PRIVATE_ALLOWED);
+        assert!(!service.current_snapshot().is_warning_dismissed);
+
+        // 5. Returning to PUBLIC_BLOCKING later must resurface the warning dialog.
+        *next_diagnosis.lock().unwrap() = PUBLIC_BLOCKING;
+        rt.block_on(service.refresh_async());
+        let snap = service.current_snapshot();
+        assert!(!snap.is_warning_dismissed);
+        assert!(snap.is_warning_dialog_visible);
         service.shutdown();
     }
 }
