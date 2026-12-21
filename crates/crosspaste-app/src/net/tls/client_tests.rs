@@ -1705,3 +1705,83 @@ async fn slow_dns_resolution_does_not_skip_tls_or_trigger_plaintext_fallback() {
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn fast_ip_telnet_probes_reuse_prebuilt_tls_client_connection() {
+    use crate::net::telnet_helper::FAST_TIMEOUT;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const PEER_ID: &str = "tls-keepalive-peer";
+    let peer = Device::new(PEER_ID);
+    let tls_acceptor = tokio_rustls::TlsAcceptor::from(
+        crate::net::tls::build_server_config(peer.secure_store.tls_identity()).unwrap(),
+    );
+
+    let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let tls_handshakes = Arc::new(AtomicUsize::new(0));
+    let requests_served = Arc::new(AtomicUsize::new(0));
+    let tls_handshakes_clone = tls_handshakes.clone();
+    let requests_served_clone = requests_served.clone();
+    let server_task = tokio::spawn(async move {
+        let telnet_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n{HEADER_APP_INSTANCE_ID}: {PEER_ID}\r\n{HEADER_MAX_TRANSPORT_VERSION}: {MAX_TRANSPORT_VERSION}\r\nConnection: keep-alive\r\n\r\n{VERSION}"
+        );
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = tls_acceptor.clone();
+            let tls_handshakes = tls_handshakes_clone.clone();
+            let requests_served = requests_served_clone.clone();
+            let telnet_resp = telnet_resp.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls_stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                tls_handshakes.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 4096];
+                while let Ok(n) = tls_stream.read(&mut req_buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    requests_served.fetch_add(1, Ordering::SeqCst);
+                    if tls_stream.write_all(telnet_resp.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    if tls_stream.flush().await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let desktop = Device::new("desktop");
+    let paste_client = Arc::new(PasteClient::new(
+        desktop.id().to_owned(),
+        desktop.secure_store.clone(),
+    ));
+    let telnet = TelnetHelper::new(
+        desktop.network_interface_service.clone(),
+        paste_client,
+        desktop.sync_info_factory.clone(),
+    );
+
+    let first = telnet
+        .telnet(LOOPBACK, port, FAST_TIMEOUT)
+        .await
+        .expect("first FAST_TIMEOUT IP probe must succeed over TLS");
+    let second = telnet
+        .telnet(LOOPBACK, port, FAST_TIMEOUT)
+        .await
+        .expect("second FAST_TIMEOUT IP probe must succeed over TLS");
+    assert!(first.used_tls);
+    assert!(second.used_tls);
+    assert_eq!(requests_served.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        tls_handshakes.load(Ordering::SeqCst),
+        1,
+        "sequential FAST_TIMEOUT IP probes must reuse the prebuilt unpinned_tls_fast_client pool"
+    );
+
+    server_task.abort();
+}

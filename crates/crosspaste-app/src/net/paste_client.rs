@@ -242,9 +242,15 @@ impl PasteClient {
     fn unpinned_tls_client_for_probe(
         &self,
         resolved: &ResolvedProbeTarget,
-        timeout: Duration,
+        connect_timeout_basis: Duration,
+        request_timeout: Duration,
     ) -> Result<Cow<'_, reqwest::Client>, TlsProbeError> {
-        let connect_budget = tls_probe_connect_timeout(timeout);
+        let basis_connect = tls_probe_connect_timeout(connect_timeout_basis);
+        let connect_budget = if request_timeout > basis_connect {
+            basis_connect
+        } else {
+            tls_probe_connect_timeout(request_timeout)
+        };
         match resolved {
             ResolvedProbeTarget::IpLiteral if connect_budget == FAST_TLS_PROBE_CONNECT_TIMEOUT => {
                 Ok(Cow::Borrowed(&self.unpinned_tls_fast_client))
@@ -602,19 +608,25 @@ impl PasteClient {
 
     /// Sends an unpinned TLS GET request against an already-resolved target and classifies whether
     /// a failure is eligible for a legacy v3 plaintext fallback.
+    ///
+    /// `connect_timeout_basis` selects the connect-timeout tier (and matching prebuilt TLS client
+    /// pool for IP literals) before microsecond deadline deductions on an initial IP probe, while
+    /// `request_timeout` always caps total request duration.
     pub(crate) async fn get_unpinned_tls_probe_resolved(
         &self,
         headers: HeaderMap,
         url: &str,
         resolved: &ResolvedProbeTarget,
-        timeout: Duration,
+        connect_timeout_basis: Duration,
+        request_timeout: Duration,
     ) -> Result<PasteResponse, TlsProbeError> {
-        let client = self.unpinned_tls_client_for_probe(resolved, timeout)?;
+        let client =
+            self.unpinned_tls_client_for_probe(resolved, connect_timeout_basis, request_timeout)?;
         let request = client
             .get(url)
             .headers(headers)
             .header(HEADER_APP_INSTANCE_ID, &self.app_instance_id)
-            .timeout(timeout);
+            .timeout(request_timeout);
         let response = request.send().await.map_err(|error| {
             let eligible = is_tls_fallback_eligible(&error);
             let classified = classify(error);
@@ -861,8 +873,19 @@ impl PasteClient {
             return Err(ClientApiError::RequestTimeout);
         }
         let https_url = to.https_url(path);
+        let connect_basis = if matches!(resolved, ResolvedProbeTarget::IpLiteral) {
+            timeout
+        } else {
+            remaining
+        };
         match self
-            .get_unpinned_tls_probe_resolved(headers.clone(), &https_url, &resolved, remaining)
+            .get_unpinned_tls_probe_resolved(
+                headers.clone(),
+                &https_url,
+                &resolved,
+                connect_basis,
+                remaining,
+            )
             .await
         {
             Ok(response) => Ok((response, true)),

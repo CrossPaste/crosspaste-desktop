@@ -321,7 +321,7 @@ impl TelnetHelper {
                         match self
                             .paste_client
                             .get_unpinned_tls_probe_resolved(
-                                headers, &https_url, &resolved, remaining,
+                                headers, &https_url, &resolved, remaining, remaining,
                             )
                             .await
                         {
@@ -334,12 +334,21 @@ impl TelnetHelper {
                     }
                 }
             } else {
+                let connect_basis = if matches!(
+                    resolved,
+                    crate::net::paste_client::ResolvedProbeTarget::IpLiteral
+                ) {
+                    timeout
+                } else {
+                    remaining
+                };
                 match self
                     .paste_client
                     .get_unpinned_tls_probe_resolved(
                         headers.clone(),
                         &https_url,
                         &resolved,
+                        connect_basis,
                         remaining,
                     )
                     .await
