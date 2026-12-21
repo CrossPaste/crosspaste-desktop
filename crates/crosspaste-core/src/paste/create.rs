@@ -100,9 +100,15 @@ pub fn files(
         .collect();
     FilesPasteItem {
         identifiers,
-        count: file_info_tree_map.values().map(FileInfoTree::count).sum(),
+        count: file_info_tree_map
+            .values()
+            .map(FileInfoTree::count)
+            .fold(0i64, i64::saturating_add),
         hash: codec::hash_strings(&hashes),
-        size: file_info_tree_map.values().map(FileInfoTree::size).sum(),
+        size: file_info_tree_map
+            .values()
+            .map(FileInfoTree::size)
+            .fold(0i64, i64::saturating_add),
         base_path: base_path.filter(|path| !path.trim().is_empty()),
         file_info_tree_map,
         relative_path_list,

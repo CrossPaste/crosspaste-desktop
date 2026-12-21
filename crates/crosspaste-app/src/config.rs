@@ -1082,4 +1082,125 @@ mod tests {
         let raw = std::fs::read_to_string(dir.path().join(CONFIG_FILE_NAME)).unwrap();
         assert!(raw.contains("\"linuxRemoteDesktopRestoreToken\""));
     }
+
+    #[test]
+    fn adversarial_config_mutations_and_recovery() {
+        use crate::paste::source_exclusion::DesktopSourceExclusionService;
+        use crosspaste_core::paste::FileInfoTree;
+        use indexmap::IndexMap;
+
+        // 1. Explicit null on `language` decodes to None (never "null"), unknown legacy/future
+        //    keys are ignored on load and preserved across updates, and non-BMP/RTL strings work.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join(CONFIG_FILE_NAME);
+        let persist = OneFilePersist::new(cfg_path.clone());
+        persist
+            .save_bytes(
+                r#"{
+                    "language": null,
+                    "font": "Noto😀 \u202Ertl",
+                    "storagePath": "/tmp/存储😀",
+                    "ocrLanguage": "eng+chi_sim",
+                    "port": 2147483647,
+                    "maxStorage": -9223372036854775808,
+                    "maxSyncFileSize": 9223372036854775807,
+                    "sourceExclusions": "null",
+                    "sourceExclusionPatterns": "[null, 123]",
+                    "legacyUnknown": {"nested": [true, null]}
+                }"#
+                .as_bytes(),
+            )
+            .unwrap();
+        let cfg = load_app_config_readonly(&persist);
+        assert_eq!(cfg.language, None);
+        assert_eq!(cfg.port, i32::MAX);
+        assert_eq!(cfg.max_storage, i64::MIN);
+        assert_eq!(cfg.paste_sync.max_sync_file_size, i64::MAX);
+
+        // Malformed JSON-in-string exclusion lists exclude nothing and never panic.
+        let excl = DesktopSourceExclusionService::new(
+            &cfg.source_exclusions,
+            &cfg.source_exclusion_patterns,
+        );
+        assert!(!excl.is_excluded(Some("Bitwarden")));
+
+        // Extreme max_sync_file_size never panics in allows_paste.
+        let file_paste = PasteData {
+            paste_type: PasteType::FILE.code,
+            paste_appear_item: Some(PasteItem::Files(crosspaste_core::paste::create::files(
+                Vec::new(),
+                None,
+                vec!["a.bin".into()],
+                IndexMap::from([(
+                    "a.bin".to_owned(),
+                    FileInfoTree::File {
+                        size: 1024,
+                        hash: "h".into(),
+                    },
+                )]),
+                None,
+            ))),
+            ..PasteData::default()
+        };
+        let _ = cfg.paste_sync.allows_paste(&file_paste);
+        let min_sync = PasteSyncConfig {
+            max_sync_file_size: i64::MIN,
+            ..PasteSyncConfig::default()
+        };
+        let _ = min_sync.allows_paste(&file_paste);
+
+        // Updating a field preserves unknown legacy keys without clobbering them.
+        let store = JsonConfigStore::for_user_dir(dir.path());
+        store
+            .update_fields(&[("port", ConfigValue::Int(13129))])
+            .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(saved["port"], 13129);
+        assert_eq!(
+            saved["legacyUnknown"],
+            serde_json::json!({"nested": [true, null]})
+        );
+
+        // 2. Explicit null on non-optional fields, type mismatches, and non-object JSON are
+        //    rejected by serde, fall back cleanly on readonly load, and quarantine on owner load.
+        for corrupt in [
+            b"".as_slice(),
+            b"   ",
+            b"null",
+            b"[]",
+            br#"{"port":null}"#,
+            br#"{"maxStorage":null}"#,
+            br#"{"enableSyncText":null}"#,
+            br#"{"font":null}"#,
+            br#"{"port":"13129"}"#,
+            br#"{"enableDiscovery":"true"}"#,
+            br#"{"port":4294967296}"#,
+        ] {
+            assert!(
+                serde_json::from_slice::<AppConfig>(corrupt).is_err(),
+                "AppConfig should reject {:?}",
+                String::from_utf8_lossy(corrupt)
+            );
+            let case_dir = tempfile::tempdir().unwrap();
+            let case_persist = OneFilePersist::new(case_dir.path().join(CONFIG_FILE_NAME));
+            case_persist.save_bytes(corrupt).unwrap();
+            assert_eq!(
+                load_app_config_readonly(&case_persist),
+                AppConfig::default()
+            );
+            // Readonly load must not quarantine or overwrite disk.
+            assert_eq!(std::fs::read(case_persist.path()).unwrap(), corrupt);
+
+            assert_eq!(load_app_config(&case_persist), AppConfig::default());
+            assert!(
+                case_dir
+                    .path()
+                    .join(format!("{CONFIG_FILE_NAME}.corrupt"))
+                    .is_file(),
+                "corrupt config must be quarantined"
+            );
+            assert_eq!(std::fs::read_to_string(case_persist.path()).unwrap(), "{}");
+        }
+    }
 }

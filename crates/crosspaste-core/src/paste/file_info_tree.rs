@@ -38,7 +38,10 @@ impl FileInfoTree {
     pub fn count(&self) -> i64 {
         match self {
             FileInfoTree::File { .. } => 1,
-            FileInfoTree::Dir { tree, .. } => tree.values().map(FileInfoTree::count).sum(),
+            FileInfoTree::Dir { tree, .. } => tree
+                .values()
+                .map(FileInfoTree::count)
+                .fold(0i64, i64::saturating_add),
         }
     }
 
