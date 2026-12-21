@@ -188,11 +188,11 @@ where
 
         let exported_count = next_index - 1;
         if exported_count > 0 {
-            add_path_to_zip(&mut zip, "paste.data", &paste_data_file)?;
+            add_file_to_zip(&mut zip, "paste.data", &paste_data_file)?;
             let count_name = format!("{exported_count}.count");
             let count_file = temp_base.join(&count_name);
             File::create(&count_file)?;
-            add_path_to_zip(&mut zip, &count_name, &count_file)?;
+            add_file_to_zip(&mut zip, &count_name, &count_file)?;
         }
         let mut inner = zip.finish()?;
         inner.flush()?;
@@ -233,14 +233,21 @@ where
     }
 }
 
+enum PlannedZipEntry {
+    Dir(String),
+    File { entry_name: String, path: PathBuf },
+}
+
 /// Streams one paste's files and appends its Base64 JSON line to `paste.data`.
-/// Returns `Ok(1)` if exported, `Ok(0)` if skipped (oversized/missing/duplicate names), or `Err`
-/// if writing to the ZIP stream fails.
+/// Returns `Ok(1)` if exported, `Ok(0)` if skipped (oversized/missing/duplicate/stale invalid
+/// names), or `Err` if writing to the ZIP stream fails.
 ///
-/// Any file or nested directory component that is not a valid transfer component (for example,
-/// Unix filenames containing literal `\` or ASCII control characters) is sanitized and
+/// Any existing file or nested directory component that is not a valid transfer component (for
+/// example, Unix filenames containing literal `\` or ASCII control characters) is sanitized and
 /// deduplicated in the exported ZIP entries and exported `PasteData` copy so the resulting `.data`
 /// archive always re-imports cleanly across platforms without modifying the local database row.
+/// If a stale non-portable `file_info_tree_map` entry no longer exists on disk, the paste is
+/// skipped before writing anything to the archive.
 fn export_single_paste<W: Write + io::Seek>(
     zip: &mut ZipWriter<W>,
     provider: &UserDataPathProvider,
@@ -302,7 +309,6 @@ fn export_single_paste<W: Write + io::Seek>(
         .collect();
     let mut top_export_names: HashMap<String, String> = HashMap::with_capacity(seen_names.len());
     let mut segment_map: HashMap<(Vec<String>, String), String> = HashMap::new();
-    let mut dir_taken: HashMap<Vec<String>, HashSet<String>> = HashMap::new();
 
     for path in item_paths.iter().flatten() {
         let orig_name = path
@@ -319,8 +325,8 @@ fn export_single_paste<W: Write + io::Seek>(
         };
         top_export_names.insert(orig_name.to_owned(), export_name);
     }
-    dir_taken.insert(Vec::new(), top_taken);
 
+    let mut planned_entries = Vec::new();
     for file_path in item_paths.iter().flatten() {
         let orig_top = file_path
             .file_name()
@@ -328,13 +334,12 @@ fn export_single_paste<W: Write + io::Seek>(
             .unwrap_or_default();
         let export_top = &top_export_names[orig_top];
         let entry_prefix = format!("{}/{index}/{export_top}", paste_data.app_instance_id);
-        add_path_to_zip_mapped(
-            zip,
+        plan_zip_entries(
             &entry_prefix,
             file_path,
             &[orig_top.to_owned()],
             &mut segment_map,
-            &mut dir_taken,
+            &mut planned_entries,
         )?;
     }
 
@@ -373,11 +378,32 @@ fn export_single_paste<W: Write + io::Seek>(
                 }
             }
             let old_trees = std::mem::take(&mut files.file_info_tree_map);
-            files.file_info_tree_map =
-                rewrite_export_tree_map(old_trees, &[], &segment_map, &mut dir_taken);
+            let Some(rewritten) = rewrite_export_tree_map(old_trees, &[], &segment_map) else {
+                warn!(
+                    id = paste_data.id,
+                    "Export skips paste with stale non-portable file tree entries"
+                );
+                return Ok(0);
+            };
+            files.file_info_tree_map = rewritten;
         }
         exported_paste.to_stored_json()
     };
+
+    for entry in planned_entries {
+        match entry {
+            PlannedZipEntry::Dir(dir_entry) => {
+                zip.add_directory(
+                    dir_entry,
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+                )
+                .map_err(io::Error::other)?;
+            }
+            PlannedZipEntry::File { entry_name, path } => {
+                add_file_to_zip(zip, &entry_name, &path)?;
+            }
+        }
+    }
 
     let encoded = STANDARD.encode(stored_json.as_bytes());
     paste_data_sink.write_all(encoded.as_bytes())?;
@@ -411,12 +437,14 @@ fn has_invalid_export_tree_component(paste_data: &PasteData) -> bool {
     false
 }
 
+/// Rewrites `entries` using only mappings built from actual archived resources. Returns `None` if
+/// an invalid (non-transferable) tree key has no archived counterpart on disk, so stale referenced
+/// directories never fabricate non-existent tree nodes.
 fn rewrite_export_tree_map(
     entries: IndexMap<String, FileInfoTree>,
     parent_orig: &[String],
     segment_map: &HashMap<(Vec<String>, String), String>,
-    dir_taken: &mut HashMap<Vec<String>, HashSet<String>>,
-) -> IndexMap<String, FileInfoTree> {
+) -> Option<IndexMap<String, FileInfoTree>> {
     let mut rewritten = IndexMap::with_capacity(entries.len());
     for (orig_name, tree) in entries {
         let export_name =
@@ -425,9 +453,7 @@ fn rewrite_export_tree_map(
             } else if is_valid_transfer_component(&orig_name) {
                 orig_name.clone()
             } else {
-                let sanitized = sanitize_local_component(&orig_name);
-                let taken = dir_taken.entry(parent_orig.to_vec()).or_default();
-                resolve_non_conflict_component(&sanitized, taken, false)
+                return None;
             };
         let updated_tree = match tree {
             FileInfoTree::File { size, hash } => FileInfoTree::File { size, hash },
@@ -439,7 +465,7 @@ fn rewrite_export_tree_map(
                 let mut child_parent = parent_orig.to_vec();
                 child_parent.push(orig_name);
                 FileInfoTree::Dir {
-                    tree: rewrite_export_tree_map(children, &child_parent, segment_map, dir_taken),
+                    tree: rewrite_export_tree_map(children, &child_parent, segment_map)?,
                     size,
                     hash,
                 }
@@ -447,7 +473,7 @@ fn rewrite_export_tree_map(
         };
         rewritten.insert(export_name, updated_tree);
     }
-    rewritten
+    Some(rewritten)
 }
 
 /// Files at or above this uncompressed size (4 GiB minus a 16 MiB deflate-expansion margin) use
@@ -455,46 +481,33 @@ fn rewrite_export_tree_map(
 /// abort the entire export archive.
 const ZIP64_LARGE_FILE_THRESHOLD: u64 = u32::MAX as u64 - 16 * 1024 * 1024;
 
-fn add_path_to_zip<W: Write + io::Seek>(
-    zip: &mut ZipWriter<W>,
-    entry_name: &str,
-    path: &Path,
-) -> io::Result<()> {
-    let mut segment_map = HashMap::new();
-    let mut dir_taken = HashMap::new();
-    add_path_to_zip_mapped(zip, entry_name, path, &[], &mut segment_map, &mut dir_taken)
-}
-
-fn add_path_to_zip_mapped<W: Write + io::Seek>(
-    zip: &mut ZipWriter<W>,
+fn plan_zip_entries(
     entry_name: &str,
     path: &Path,
     orig_parent: &[String],
     segment_map: &mut HashMap<(Vec<String>, String), String>,
-    dir_taken: &mut HashMap<Vec<String>, HashSet<String>>,
+    planned: &mut Vec<PlannedZipEntry>,
 ) -> io::Result<()> {
     if fs::symlink_metadata(path)?.is_dir() {
-        add_dir_entries_to_zip_mapped(zip, entry_name, path, orig_parent, segment_map, dir_taken)
+        plan_dir_entries(entry_name, path, orig_parent, segment_map, planned)
     } else {
-        add_file_to_zip(zip, entry_name, path)
+        planned.push(PlannedZipEntry::File {
+            entry_name: entry_name.to_owned(),
+            path: path.to_path_buf(),
+        });
+        Ok(())
     }
 }
 
-fn add_dir_entries_to_zip_mapped<W: Write + io::Seek>(
-    zip: &mut ZipWriter<W>,
+fn plan_dir_entries(
     entry_prefix: &str,
     current: &Path,
     orig_parent: &[String],
     segment_map: &mut HashMap<(Vec<String>, String), String>,
-    dir_taken: &mut HashMap<Vec<String>, HashSet<String>>,
+    planned: &mut Vec<PlannedZipEntry>,
 ) -> io::Result<()> {
     let trimmed_prefix = entry_prefix.trim_end_matches('/');
-    let dir_entry = format!("{trimmed_prefix}/");
-    zip.add_directory(
-        dir_entry,
-        SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
-    )
-    .map_err(io::Error::other)?;
+    planned.push(PlannedZipEntry::Dir(format!("{trimmed_prefix}/")));
 
     let mut children: Vec<(PathBuf, String)> = Vec::new();
     for entry in fs::read_dir(current)? {
@@ -523,19 +536,14 @@ fn add_dir_entries_to_zip_mapped<W: Write + io::Seek>(
         if fs::symlink_metadata(&child_path)?.is_dir() {
             let mut next_parent = orig_parent.to_vec();
             next_parent.push(orig_name);
-            add_dir_entries_to_zip_mapped(
-                zip,
-                &full_entry,
-                &child_path,
-                &next_parent,
-                segment_map,
-                dir_taken,
-            )?;
+            plan_dir_entries(&full_entry, &child_path, &next_parent, segment_map, planned)?;
         } else {
-            add_file_to_zip(zip, &full_entry, &child_path)?;
+            planned.push(PlannedZipEntry::File {
+                entry_name: full_entry,
+                path: child_path,
+            });
         }
     }
-    dir_taken.insert(orig_parent.to_vec(), child_taken);
     Ok(())
 }
 
@@ -1981,5 +1989,23 @@ mod tests {
             fs::read(paths[2].join("sub_note(1).txt")).unwrap(),
             b"bs-child"
         );
+
+        // If the referenced backslash child is renamed/removed on disk before export, the stale
+        // record is skipped instead of fabricating a non-existent tree node in the archive.
+        fs::remove_file(bs_dir.join(r"sub\note.txt")).unwrap();
+        let stale_export_dir = src.dir.path().join("stale_exports");
+        fs::create_dir_all(&stale_export_dir).unwrap();
+        let stale_outcome = export_pastes(
+            &src.dao,
+            &PasteExportRequest {
+                types: all_types(),
+                only_tagged: false,
+                max_file_size_bytes: None,
+                export_dir: stale_export_dir.clone(),
+            },
+            |_| {},
+        );
+        assert_eq!(stale_outcome, PasteExportOutcome::Empty);
+        assert_eq!(fs::read_dir(&stale_export_dir).unwrap().count(), 0);
     }
 }
