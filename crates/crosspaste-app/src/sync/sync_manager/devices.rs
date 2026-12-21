@@ -199,25 +199,36 @@ impl SyncManager {
             return;
         }
         let app_instance_id = &sync_info.app_info.app_instance_id;
+        let observed_removal_gen = {
+            let removing = lock(&self.removing_devices);
+            if removing.in_flight.contains(app_instance_id) {
+                tracing::info!("Drop SyncInfo write for {app_instance_id}: removal in progress");
+                return;
+            }
+            removing.generation(app_instance_id)
+        };
         let peer_write_gate = self.sync_resolver.peer_write_gate();
         let written = {
             let _write_gate = lock(&peer_write_gate);
-            let is_removing = lock(&self.removing_devices)
-                .in_flight
-                .contains(app_instance_id);
-            if is_removing {
-                tracing::info!("Drop SyncInfo write for {app_instance_id}: removal in progress");
-                false
-            } else {
-                match self
-                    .sync_runtime_info_dao
-                    .insert_or_update_sync_info(sync_info, None)
+            {
+                let removing = lock(&self.removing_devices);
+                if removing.in_flight.contains(app_instance_id)
+                    || removing.generation(app_instance_id) != observed_removal_gen
                 {
-                    Ok(()) => true,
-                    Err(e) => {
-                        tracing::error!("failed to save the sync info of {app_instance_id}: {e}");
-                        false
-                    }
+                    tracing::info!(
+                        "Drop SyncInfo write for {app_instance_id}: removal in progress or superseded"
+                    );
+                    return;
+                }
+            }
+            match self
+                .sync_runtime_info_dao
+                .insert_or_update_sync_info(sync_info, None)
+            {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::error!("failed to save the sync info of {app_instance_id}: {e}");
+                    false
                 }
             }
         };
@@ -342,15 +353,27 @@ impl SyncManager {
         };
 
         let app_instance_id = &plan.effective_sync_info.app_info.app_instance_id;
+        let observed_removal_gen = {
+            let removing = lock(&self.removing_devices);
+            if removing.in_flight.contains(app_instance_id) {
+                tracing::info!("Drop SyncInfo write for {app_instance_id}: removal in progress");
+                return;
+            }
+            removing.generation(app_instance_id)
+        };
         let peer_write_gate = self.sync_resolver.peer_write_gate();
         let written = {
             let _write_gate = lock(&peer_write_gate);
-            if lock(&self.removing_devices)
-                .in_flight
-                .contains(app_instance_id)
             {
-                tracing::info!("Drop SyncInfo write for {app_instance_id}: removal in progress");
-                return;
+                let removing = lock(&self.removing_devices);
+                if removing.in_flight.contains(app_instance_id)
+                    || removing.generation(app_instance_id) != observed_removal_gen
+                {
+                    tracing::info!(
+                        "Drop SyncInfo write for {app_instance_id}: removal in progress or superseded"
+                    );
+                    return;
+                }
             }
             match self
                 .sync_runtime_info_dao

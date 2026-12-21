@@ -185,15 +185,14 @@ async fn commit(
                     if let Some(rx) = flushed {
                         let _ = rx.await;
                     }
-                    let _ = tokio::task::spawn_blocking(move || {
-                        sync_routing.trust_peer_from_pairing(
+                    sync_routing
+                        .trust_peer_from_pairing_async(
                             &caller,
                             remote_address.as_deref(),
                             client_sync_info,
                             remote_address.as_deref(),
-                        );
-                    })
-                    .await;
+                        )
+                        .await;
                 });
             }
             success_json(ack)

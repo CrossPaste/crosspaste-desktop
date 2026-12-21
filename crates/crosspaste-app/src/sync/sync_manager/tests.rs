@@ -686,6 +686,93 @@ mod lifecycle {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_writes_waiting_on_peer_write_gate_do_not_recreate_removed_device_after_marker_clears()
+     {
+        let local = Device::new("local");
+        let peer = Device::new("peer");
+        local.pair(&peer);
+        let (peer_served, _recorded) = recording_peer(Duration::ZERO).await;
+        let info = local.know(
+            &peer,
+            peer_served.port,
+            Vec::new(),
+            sync_state::DISCONNECTED,
+            Some(LOOPBACK),
+        );
+        let manager = local.sync_manager();
+        manager.start();
+        wait_until(|| manager.get_sync_handler(peer.id()).is_some()).await;
+        let sync_info = SyncInfo {
+            app_info: AppInfo {
+                app_instance_id: peer.id().into(),
+                ..peer.app_info.clone()
+            },
+            endpoint_info: EndpointInfo {
+                device_id: "device".into(),
+                device_name: "StaleSyncWrite".into(),
+                platform: info.platform.clone(),
+                host_info_list: vec![host(LOOPBACK, 1)],
+                port: info.port,
+            },
+        };
+
+        // Hold `peer_write_gate` so both synchronous writers snapshot the pre-removal generation
+        // and block waiting for the gate.
+        let gate = manager.sync_resolver.peer_write_gate();
+        let (gate_locked_tx, gate_locked_rx) = std::sync::mpsc::channel();
+        let (gate_release_tx, gate_release_rx) = std::sync::mpsc::channel();
+        let gate_holder = std::thread::spawn(move || {
+            let _guard = super::super::lock(&gate);
+            gate_locked_tx.send(()).unwrap();
+            let _ = gate_release_rx.recv();
+        });
+        gate_locked_rx.recv().unwrap();
+
+        let mgr_trust = manager.clone();
+        let info_trust = sync_info.clone();
+        let trust_thread = std::thread::spawn(move || {
+            mgr_trust.trust_sync_info(&info_trust, Some(LOOPBACK), None);
+        });
+
+        let mgr_reconnect = manager.clone();
+        let info_reconnect = sync_info.clone();
+        let reconnect_thread = std::thread::spawn(move || {
+            mgr_reconnect.update_sync_info_and_reconnect(&info_reconnect);
+        });
+
+        // Give both threads time to snapshot `observed_removal_gen` and park on `peer_write_gate`.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Mark removal and clear the in-flight marker via `apply_sync_runtime_infos(vec![])`
+        // BEFORE releasing `peer_write_gate` (simulating watcher cleanup finishing while blocked).
+        local
+            .secure_store
+            .delete_crypt_public_key(peer.id())
+            .unwrap();
+        local.dao.delete_sync_runtime_info(peer.id()).unwrap();
+        manager.remove_sync_handler(peer.id());
+        manager.apply_sync_runtime_infos(Vec::new());
+        assert!(!known(&local, peer.id()));
+        assert!(
+            !super::super::lock(&manager.removing_devices)
+                .in_flight
+                .contains(peer.id())
+        );
+
+        // Release `peer_write_gate`: both parked sync writes must observe the bumped generation
+        // and refuse to recreate the deleted device.
+        gate_release_tx.send(()).unwrap();
+        gate_holder.join().unwrap();
+        trust_thread.join().unwrap();
+        reconnect_thread.join().unwrap();
+
+        assert!(!known(&local, peer.id()));
+        assert!(manager.get_sync_handler(peer.id()).is_none());
+        assert!(!local.trusts(peer.id()));
+        manager.stop();
+    }
+
     #[tokio::test]
     async fn shutdown_tells_connected_peers_and_stops_their_handlers() {
         let local = Device::new("local");
