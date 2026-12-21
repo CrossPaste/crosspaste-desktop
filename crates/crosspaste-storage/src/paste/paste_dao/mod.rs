@@ -192,6 +192,17 @@ pub(super) fn paste_data_from_row(row: &Row) -> Result<PasteData> {
     })
 }
 
+pub(super) fn raw_paste_snapshot_from_row(row: &Row) -> Result<RawPasteSnapshot> {
+    let paste = paste_data_from_row(row)?;
+    let raw_appear_item: Option<String> = row.get("pasteAppearItem")?;
+    let raw_collection: String = row.get("pasteCollection")?;
+    Ok(RawPasteSnapshot {
+        paste,
+        raw_appear_item,
+        raw_collection,
+    })
+}
+
 pub(super) fn mark_delete_paste_data(conn: &Connection, ids: &[i64]) -> Result<()> {
     let sql = format!(
         "UPDATE PasteDataEntity\nSET pasteState = -1\nWHERE id IN {}",

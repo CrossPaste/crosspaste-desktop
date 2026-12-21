@@ -91,9 +91,12 @@ impl DesktopGuidePasteDataService {
     /// Refreshes unmodified guide cards in the active UI language (matching Kotlin
     /// `GuidePasteDataService.updateData` + `SwitchLanguageTaskExecutor`).
     pub fn update_data(&self) -> Result<usize, UiError> {
-        let paste_data_list = self.paste_service.search_by_source(CROSSPASTE_GUIDE)?;
+        let snapshots = self
+            .paste_service
+            .search_by_source_snapshots(CROSSPASTE_GUIDE)?;
         let mut updated_count = 0usize;
-        for paste_data in &paste_data_list {
+        for snapshot in &snapshots {
+            let paste_data = &snapshot.paste;
             let Some(old_item) = &paste_data.paste_appear_item else {
                 continue;
             };
@@ -116,8 +119,8 @@ impl DesktopGuidePasteDataService {
                 reader::get_search_content(&new_item).as_deref(),
             );
             let added_size = new_item.size() - old_size;
-            if self.paste_service.update_appear_item_if_unchanged(
-                paste_data,
+            if self.paste_service.update_appear_item_if_unchanged_raw(
+                snapshot,
                 &new_item,
                 &search_content,
                 added_size,
@@ -457,6 +460,70 @@ mod tests {
         match after.items[5].paste_appear_item.as_ref().unwrap() {
             PasteItem::Url(u) => assert_eq!(u.url, "https://example.com/my-custom-bookmark"),
             other => panic!("expected legacy edited URL preserved at index 5, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_data_refreshes_legacy_guide_cards_with_string_encoded_extra_info() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let paths = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let app_info = AppInfo {
+            app_instance_id: "guide-test-instance".into(),
+            app_version: "3.0.0".into(),
+            app_revision: "1".into(),
+            user_name: "tester".into(),
+            pairing_version: Some(3),
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
+        };
+        let dao = Arc::new(SqlPasteDao::new(app_info, db.clone(), paths.clone()));
+        let paste_service =
+            crate::build_test_paste_service("guide-test-instance", db.clone(), dao.clone(), paths);
+        let i18n = Arc::new(LocalizationService::new(Some("en"), rt.handle().clone()));
+        let service = DesktopGuidePasteDataService::new(
+            "guide-test-instance",
+            true,
+            i18n.clone(),
+            paste_service,
+        );
+
+        service.init_data();
+        let seeded = dao
+            .search_paste_data_page(&PasteSearch::new(Vec::new(), 20), None)
+            .unwrap();
+        let card0 = &seeded.items[0];
+        let PasteItem::Text(text0) = card0.paste_appear_item.as_ref().unwrap() else {
+            panic!("expected Text guide item");
+        };
+        let legacy_appear = serde_json::json!({
+            "type": PasteType::TEXT.code,
+            "identifiers": "",
+            "hash": text0.hash,
+            "size": text0.size,
+            "text": text0.text,
+            "extraInfo": r#"{"guideIndex":0}"#,
+        })
+        .to_string();
+        db.connection()
+            .execute(
+                "UPDATE PasteDataEntity SET pasteAppearItem = ?1 WHERE id = ?2",
+                (&legacy_appear, card0.id),
+            )
+            .unwrap();
+
+        i18n.set_locale("zh").unwrap();
+        let updated = service.update_data().unwrap();
+        assert_eq!(updated, 6);
+
+        let refreshed = dao.get_loaded_paste_data(card0.id).unwrap().unwrap();
+        match refreshed.paste_appear_item.as_ref().unwrap() {
+            PasteItem::Text(t) => assert_eq!(
+                t.text,
+                i18n.translate("desktop_guide_0", &[]).replace("\\n", "\n")
+            ),
+            other => panic!("expected localized text item, got {other:?}"),
         }
     }
 }

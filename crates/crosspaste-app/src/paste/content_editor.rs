@@ -238,25 +238,16 @@ pub(crate) fn update_paste_color(
     )
 }
 
-fn apply_edit(
-    paste_dao: &SqlPasteDao,
-    snapshot: &RawPasteSnapshot,
-    main_item: &PasteItem,
-    new_main: PasteItem,
-    derived_text_override: Option<String>,
-    original_content_hash: &str,
-) -> Result<PasteEditOutcome, PasteServiceError> {
-    let paste = &snapshot.paste;
-    let derived_text = derived_text_override.unwrap_or_else(|| reader::get_text(&new_main));
-
-    // Rebuild the raw `pasteCollection` JSON array element by element so any unknown/future
-    // companion flavor that this build cannot decode is preserved verbatim instead of being
-    // silently dropped by `PasteCollection::from_stored_json_tolerant`. Refuse to overwrite
-    // if the stored collection is not a valid JSON array.
-    let Ok(raw_entries) = serde_json::from_str::<Vec<Value>>(&snapshot.raw_collection) else {
-        return Ok(PasteEditOutcome::Conflict);
-    };
-
+/// Rebuilds a stored `pasteCollection` JSON array element-by-element after an in-place content
+/// edit: plain-text companions are re-derived from `derived_text` (or dropped when empty), stale
+/// text-like companions (`Html`, `Rtf`, `Url`, `Color`) are dropped, file/image companions are
+/// kept intact, and unknown/undecodable companion entries are preserved verbatim so newer formats
+/// survive edits. Returns `None` if `raw_collection` is not a valid JSON array.
+pub(crate) fn rebuild_raw_collection_for_edit(
+    raw_collection: &str,
+    derived_text: &str,
+) -> Option<(String, i64)> {
+    let raw_entries = serde_json::from_str::<Vec<Value>>(raw_collection).ok()?;
     let mut new_raw_entries: Vec<Value> = Vec::with_capacity(raw_entries.len());
     let mut companions_size_delta: i64 = 0;
 
@@ -266,7 +257,7 @@ fn apply_edit(
                 if !derived_text.is_empty() {
                     let rebuilt = PasteItem::Text(create::text(
                         text_item.identifiers.clone(),
-                        derived_text.clone(),
+                        derived_text.to_owned(),
                         text_item.extra_info.clone(),
                     ));
                     companions_size_delta += rebuilt.size() - text_item.size;
@@ -295,8 +286,31 @@ fn apply_edit(
         }
     }
 
+    Some((
+        Value::Array(new_raw_entries).to_string(),
+        companions_size_delta,
+    ))
+}
+
+fn apply_edit(
+    paste_dao: &SqlPasteDao,
+    snapshot: &RawPasteSnapshot,
+    main_item: &PasteItem,
+    new_main: PasteItem,
+    derived_text_override: Option<String>,
+    original_content_hash: &str,
+) -> Result<PasteEditOutcome, PasteServiceError> {
+    let paste = &snapshot.paste;
+    let derived_text = derived_text_override.unwrap_or_else(|| reader::get_text(&new_main));
+
+    // Refuse to overwrite if the stored collection is not a valid JSON array.
+    let Some((new_collection_json, companions_size_delta)) =
+        rebuild_raw_collection_for_edit(&snapshot.raw_collection, &derived_text)
+    else {
+        return Ok(PasteEditOutcome::Conflict);
+    };
+
     let added_size = (new_main.size() - main_item.size()) + companions_size_delta;
-    let new_collection_json = Value::Array(new_raw_entries).to_string();
 
     let mut search_parts: Vec<String> = Vec::new();
     if let Some(title) = new_main.user_edit_name() {

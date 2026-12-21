@@ -7,6 +7,8 @@ use crosspaste_core::paste::search_content::create_search_content;
 use crosspaste_core::paste::{PasteCollection, PasteData, PasteItem, UrlPasteItem, create, reader};
 use crosspaste_storage::paste::{RawPasteSnapshot, SqlPasteDao};
 
+use crate::paste::content_editor::{rebuild_raw_collection_for_edit, strip_guide_index};
+
 /// Outcome of an in-place content update, matching Kotlin `PasteContentEditor.EditOutcome`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EditOutcome {
@@ -84,7 +86,7 @@ fn update_content_inner(
             PasteItem::Text(create::text(
                 item.identifiers.clone(),
                 new_content.to_owned(),
-                item.extra_info.clone(),
+                strip_guide_index(item.extra_info.as_ref()),
             )),
             false,
         ),
@@ -92,7 +94,7 @@ fn update_content_inner(
             PasteItem::Html(create::html(
                 item.identifiers.clone(),
                 new_content.to_owned(),
-                item.extra_info.clone(),
+                strip_guide_index(item.extra_info.as_ref()),
             )),
             false,
         ),
@@ -100,7 +102,7 @@ fn update_content_inner(
             PasteItem::Rtf(create::rtf(
                 item.identifiers.clone(),
                 new_content.to_owned(),
-                item.extra_info.clone(),
+                strip_guide_index(item.extra_info.as_ref()),
             )),
             false,
         ),
@@ -126,7 +128,7 @@ fn update_content_inner(
                 PasteItem::Color(create::color(
                     item.identifiers.clone(),
                     color,
-                    item.extra_info.clone(),
+                    strip_guide_index(item.extra_info.as_ref()),
                 )),
                 false,
             )
@@ -134,30 +136,7 @@ fn update_content_inner(
         PasteItem::Files(_) | PasteItem::Images(_) => return Ok(EditOutcome::NotEditable),
     };
 
-    let old_companions = &paste_data.paste_collection.paste_items;
     let derived_text = reader::get_text(&new_main_item);
-    let new_companions: Vec<PasteItem> = old_companions
-        .iter()
-        .filter_map(|item| match item {
-            PasteItem::Text(text_item) => (!derived_text.is_empty()).then(|| {
-                PasteItem::Text(create::text(
-                    text_item.identifiers.clone(),
-                    derived_text.clone(),
-                    text_item.extra_info.clone(),
-                ))
-            }),
-            PasteItem::Html(_) | PasteItem::Rtf(_) | PasteItem::Url(_) | PasteItem::Color(_) => {
-                None
-            }
-            PasteItem::Files(_) | PasteItem::Images(_) => Some(item.clone()),
-        })
-        .collect();
-
-    let old_companions_size: i64 = old_companions.iter().map(PasteItem::size).sum();
-    let new_companions_size: i64 = new_companions.iter().map(PasteItem::size).sum();
-    let added_size =
-        (new_main_item.size() - main_item.size()) + (new_companions_size - old_companions_size);
-
     let mut search_parts: Vec<String> = Vec::new();
     if let PasteItem::Url(url_item) = &new_main_item
         && let Some(title) = url_item.title()
@@ -177,26 +156,58 @@ fn update_content_inner(
     let search_refs: Vec<&str> = search_parts.iter().map(String::as_str).collect();
     let search_content = create_search_content(paste_data.source.as_deref(), search_refs);
 
-    let new_collection = PasteCollection {
-        paste_items: new_companions,
-    };
     let applied = match raw_snapshot {
-        Some(snapshot) => paste_dao.update_paste_content_raw(
-            snapshot,
-            &new_main_item,
-            &new_collection,
-            &search_content,
-            added_size,
-            expected_hash,
-        )?,
-        None => paste_dao.update_paste_content(
-            paste_data,
-            &new_main_item,
-            &new_collection,
-            &search_content,
-            added_size,
-            expected_hash,
-        )?,
+        Some(snapshot) => {
+            let Some((new_collection_json, companions_size_delta)) =
+                rebuild_raw_collection_for_edit(&snapshot.raw_collection, &derived_text)
+            else {
+                return Ok(EditOutcome::Conflict);
+            };
+            let added_size = (new_main_item.size() - main_item.size()) + companions_size_delta;
+            paste_dao.update_paste_content_raw_json(
+                snapshot,
+                &new_main_item,
+                &new_collection_json,
+                &search_content,
+                added_size,
+                expected_hash,
+            )?
+        }
+        None => {
+            let old_companions = &paste_data.paste_collection.paste_items;
+            let new_companions: Vec<PasteItem> = old_companions
+                .iter()
+                .filter_map(|item| match item {
+                    PasteItem::Text(text_item) => (!derived_text.is_empty()).then(|| {
+                        PasteItem::Text(create::text(
+                            text_item.identifiers.clone(),
+                            derived_text.clone(),
+                            text_item.extra_info.clone(),
+                        ))
+                    }),
+                    PasteItem::Html(_)
+                    | PasteItem::Rtf(_)
+                    | PasteItem::Url(_)
+                    | PasteItem::Color(_) => None,
+                    PasteItem::Files(_) | PasteItem::Images(_) => Some(item.clone()),
+                })
+                .collect();
+            let old_companions_size: i64 = old_companions.iter().map(PasteItem::size).sum();
+            let new_companions_size: i64 = new_companions.iter().map(PasteItem::size).sum();
+            let added_size = (new_main_item.size() - main_item.size())
+                + (new_companions_size - old_companions_size);
+            let new_collection = PasteCollection {
+                paste_items: new_companions,
+            };
+            paste_dao.update_paste_content(
+                paste_data,
+                &new_main_item,
+                &new_collection,
+                &search_content,
+                added_size,
+                expected_hash,
+            )?
+        }
     };
 
     if applied {
@@ -210,16 +221,16 @@ fn update_content_inner(
 }
 
 fn rebuild_url_item(url_item: &UrlPasteItem, new_url: &str) -> PasteItem {
-    let extra_info = url_item.extra_info.as_ref().and_then(|info| {
+    let base_extra = strip_guide_index(url_item.extra_info.as_ref());
+    let extra_info = base_extra.and_then(|info| {
         if new_url == url_item.url {
-            Some(info.clone())
+            Some(info)
         } else {
             let filtered: serde_json::Map<String, serde_json::Value> = info
-                .iter()
+                .into_iter()
                 .filter(|(k, _)| {
                     k.as_str() != properties::TITLE && k.as_str() != properties::MARKETING_PATH
                 })
-                .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             (!filtered.is_empty()).then_some(filtered)
         }
@@ -242,5 +253,83 @@ mod tests {
         assert_eq!(parse_color_hex("  00ffaa  "), Some(0xFF00_FFAA_u32 as i32));
         assert_eq!(parse_color_hex("#FFF"), None);
         assert_eq!(parse_color_hex("#GGGGGG"), None);
+    }
+
+    #[test]
+    fn update_content_raw_preserves_unknown_companions_and_strips_guide_index() {
+        use std::sync::Arc;
+
+        use crosspaste_core::app_info::AppInfo;
+        use crosspaste_core::paste::{PasteType, paste_state};
+        use crosspaste_storage::Database;
+        use crosspaste_storage::path::UserDataPathProvider;
+
+        use crate::paste::content_editor::GUIDE_INDEX_KEY;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let storage = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let app_info = AppInfo {
+            app_instance_id: "cli-edit-test".into(),
+            app_version: "3.0.0".into(),
+            app_revision: "1".into(),
+            user_name: "tester".into(),
+            pairing_version: None,
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
+        };
+        let dao = SqlPasteDao::new(app_info, db.clone(), storage);
+
+        let mut extra = serde_json::Map::new();
+        extra.insert(GUIDE_INDEX_KEY.to_owned(), serde_json::json!(0));
+        let appear = PasteItem::Text(create::text(
+            vec!["text/plain".into()],
+            "Original guide".into(),
+            Some(extra),
+        ));
+        let expected_hash = appear.hash().to_owned();
+        let paste = PasteData {
+            id: 0,
+            app_instance_id: "cli-edit-test".into(),
+            paste_appear_item: Some(appear.clone()),
+            paste_collection: PasteCollection::default(),
+            paste_type: PasteType::TEXT.code,
+            source: Some("CrossPaste Guide".into()),
+            size: appear.size(),
+            hash: expected_hash.clone(),
+            create_time: 100,
+            paste_state: paste_state::LOADED,
+            ..PasteData::default()
+        };
+        let id = dao
+            .create_paste_data(&paste, Some(paste_state::LOADED))
+            .unwrap();
+
+        let unknown_companion = r#"{"type":999,"hash":"future","payload":"keep-me"}"#;
+        let raw_collection =
+            serde_json::Value::Array(vec![serde_json::Value::String(unknown_companion.into())])
+                .to_string();
+        db.connection()
+            .execute(
+                "UPDATE PasteDataEntity SET pasteCollection = ?1 WHERE id = ?2",
+                (&raw_collection, id),
+            )
+            .unwrap();
+
+        let snapshot = dao.get_no_delete_paste_snapshot(id).unwrap().unwrap();
+        let outcome = update_content_raw(&dao, &snapshot, "Edited text", &expected_hash).unwrap();
+        assert!(matches!(outcome, EditOutcome::Updated { .. }));
+
+        let updated = dao.get_no_delete_paste_snapshot(id).unwrap().unwrap();
+        assert_eq!(updated.raw_collection, raw_collection);
+        assert!(
+            updated
+                .paste
+                .paste_appear_item
+                .as_ref()
+                .and_then(PasteItem::extra_info)
+                .is_none(),
+            "guideIndex must be stripped after CLI edit"
+        );
     }
 }

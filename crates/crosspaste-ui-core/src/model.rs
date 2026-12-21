@@ -1,8 +1,7 @@
 use crosspaste_app::SyncStartupState;
 use crosspaste_app::paste::paste_service::{PasteAssetResolver, PastePageCursor, PastePageQuery};
 use crosspaste_core::paste::{
-    PasteCoordinate, PasteData, PasteItem, PasteTag, PasteType, paste_state, properties, reader,
-    search_content,
+    PasteCoordinate, PasteData, PasteItem, PasteTag, PasteType, paste_state, reader, search_content,
 };
 
 use crate::image_size::read_image_size;
@@ -247,10 +246,8 @@ impl PasteCardViewModel {
         let (url_title, url_raw) = match appear {
             Some(PasteItem::Url(url)) => {
                 let title = url
-                    .extra_info
-                    .as_ref()
-                    .and_then(|extra| extra.get(properties::TITLE))
-                    .and_then(|value| value.as_str())
+                    .title()
+                    .as_deref()
                     .and_then(|value| bounded_text(value, MAX_URL_TITLE_CHARS));
                 (title, Some(url.url.clone()))
             }
@@ -415,10 +412,8 @@ impl PasteDetailViewModel {
                 }
                 if url_title.is_none() {
                     url_title = u
-                        .extra_info
-                        .as_ref()
-                        .and_then(|extra| extra.get(properties::TITLE))
-                        .and_then(|value| value.as_str())
+                        .title()
+                        .as_deref()
                         .and_then(|value| bounded_text(value, MAX_URL_TITLE_CHARS));
                 }
             }
@@ -644,6 +639,8 @@ fn bounded_preview(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crosspaste_core::paste::properties;
+
     use super::*;
 
     #[test]
