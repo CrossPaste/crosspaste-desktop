@@ -100,10 +100,21 @@ pub struct PasteboardService {
     config_manager: OnceLock<Arc<crate::config::ConfigManager>>,
     icon_saver: Option<Arc<SourceIconSaver>>,
     universal_clipboard_tx: tokio::sync::watch::Sender<u64>,
+    stop_tx: tokio::sync::watch::Sender<bool>,
     job: Mutex<Option<JoinHandle<()>>>,
     remote_writer_job: Mutex<Option<JoinHandle<()>>>,
     change_notify: Arc<Notify>,
     change_watcher: Mutex<Option<Box<dyn Send + Sync>>>,
+}
+
+/// Aborts an owned [`JoinHandle`] when dropped so cooperative cancellation or aborting an outer
+/// task never leaves nested spawned tasks detached.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Runs a pasteboard call on the blocking pool: platform clipboard APIs can wait on the window
@@ -192,6 +203,7 @@ impl PasteboardService {
             config_manager: OnceLock::new(),
             icon_saver: None,
             universal_clipboard_tx: tokio::sync::watch::channel(0).0,
+            stop_tx: tokio::sync::watch::channel(false).0,
             job: Mutex::new(None),
             remote_writer_job: Mutex::new(None),
             change_notify: Arc::new(Notify::new()),
@@ -286,10 +298,18 @@ impl PasteboardService {
     }
 
     pub fn start(self: &Arc<Self>) {
-        let mut watcher = self
-            .change_watcher
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Use `send_if_modified` so restarting after `stop()` (when all prior receivers have been
+        // dropped) still resets the stored stop flag from `true` back to `false`, while idempotent
+        // `start()` calls when already running do not disturb active tasks.
+        self.stop_tx.send_if_modified(|stopped| {
+            if *stopped {
+                *stopped = false;
+                true
+            } else {
+                false
+            }
+        });
+        let mut watcher = crate::concurrency::lock(&self.change_watcher);
         if watcher.is_none() {
             let notify = self.change_notify.clone();
             *watcher = self.pasteboard.subscribe_changes(Box::new(move || {
@@ -298,12 +318,12 @@ impl PasteboardService {
         }
         drop(watcher);
 
-        let mut job = self.job.lock().unwrap();
+        let mut job = crate::concurrency::lock(&self.job);
         if job.as_ref().is_none_or(JoinHandle::is_finished) {
             *job = Some(tokio::spawn(self.clone().run()));
         }
         drop(job);
-        let mut remote_job = self.remote_writer_job.lock().unwrap();
+        let mut remote_job = crate::concurrency::lock(&self.remote_writer_job);
         if remote_job.as_ref().is_none_or(JoinHandle::is_finished) {
             *remote_job = Some(tokio::spawn(self.clone().run_remote_writer()));
         }
@@ -314,18 +334,14 @@ impl PasteboardService {
     }
 
     pub fn stop(&self) {
-        if let Some(watcher) = self
-            .change_watcher
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
+        let _ = self.stop_tx.send_replace(true);
+        if let Some(watcher) = crate::concurrency::lock(&self.change_watcher).take() {
             drop(watcher);
         }
-        if let Some(job) = self.job.lock().unwrap().take() {
+        if let Some(job) = crate::concurrency::lock(&self.job).take() {
             job.abort();
         }
-        if let Some(job) = self.remote_writer_job.lock().unwrap().take() {
+        if let Some(job) = crate::concurrency::lock(&self.remote_writer_job).take() {
             job.abort();
         }
         if let Some(saver) = &self.icon_saver {
@@ -338,7 +354,7 @@ impl PasteboardService {
     /// the polling/watcher loop, so an external copy can leave this `true` until the next check.
     #[allow(dead_code)] // Used by the UI and clipboard ownership checks once wired.
     pub fn is_owner(&self) -> bool {
-        self.owner_change_count.lock().unwrap().is_some()
+        crate::concurrency::lock(&self.owner_change_count).is_some()
     }
 
     /// Lists distinct running desktop application identifiers exposed by the active platform
@@ -445,11 +461,8 @@ impl PasteboardService {
         .await;
         match written {
             Some(new_change_count) => {
-                *self.owner_change_count.lock().unwrap() = Some(new_change_count);
-                *self
-                    .current_paste
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                *crate::concurrency::lock(&self.owner_change_count) = Some(new_change_count);
+                *crate::concurrency::lock(&self.current_paste) =
                     paste_id.map(|id| (new_change_count, id));
                 true
             }
@@ -467,57 +480,109 @@ impl PasteboardService {
         if !self.is_listening() {
             return;
         }
-        *self.remote_write_slot.lock().unwrap() = Some(paste);
+        *crate::concurrency::lock(&self.remote_write_slot) = Some(paste);
         self.remote_write_notify.notify_one();
     }
 
     async fn run_remote_writer(self: Arc<Self>) {
+        let mut stop_rx = self.stop_tx.subscribe();
         loop {
-            let next = { self.remote_write_slot.lock().unwrap().take() };
+            if *stop_rx.borrow_and_update() {
+                break;
+            }
+            let next = { crate::concurrency::lock(&self.remote_write_slot).take() };
             match next {
                 Some(paste) => {
                     if self.is_listening() {
                         // Run each write in its own task so a panic in a platform clipboard call
-                        // is logged and does not kill the remote writer loop.
+                        // is logged and does not kill the remote writer loop, while `AbortOnDrop`
+                        // ensures stopping/aborting the writer does not detach the nested task.
                         let service = self.clone();
-                        if let Err(e) = tokio::spawn(async move {
+                        let mut task = AbortOnDrop(tokio::spawn(async move {
                             service.try_write_pasteboard(&paste, true, None).await;
-                        })
-                        .await
-                        {
-                            error!("Failed to write remote paste to the pasteboard: {e}");
+                        }));
+                        tokio::select! {
+                            biased;
+                            changed = stop_rx.changed() => {
+                                if changed.is_err() || *stop_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            res = &mut task.0 => {
+                                if let Err(e) = res {
+                                    error!("Failed to write remote paste to the pasteboard: {e}");
+                                }
+                            }
                         }
                     }
                 }
-                None => self.remote_write_notify.notified().await,
+                None => {
+                    tokio::select! {
+                        biased;
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = self.remote_write_notify.notified() => {}
+                    }
+                }
             }
         }
     }
 
     async fn run(self: Arc<Self>) {
+        let mut stop_rx = self.stop_tx.subscribe();
         let mut first_read = true;
         loop {
+            if *stop_rx.borrow_and_update() {
+                break;
+            }
             // Each poll runs as its own task, so a panic in it (a platform clipboard call or the
             // code around it) is logged and the next poll still runs, as Kotlin's `runCatching`
-            // around each poll does. A capture runs on its own; the poll only waits for the
-            // decision.
+            // around each poll does. `AbortOnDrop` guarantees stopping the service aborts any
+            // in-flight poll instead of detaching it.
             let service = self.clone();
-            match tokio::spawn(async move { service.poll_pasteboard(first_read).await }).await {
-                Ok(_) => first_read = false,
-                Err(e) => error!("Failed to poll the pasteboard: {e}"),
+            let mut poll_task = AbortOnDrop(tokio::spawn(async move {
+                service.poll_pasteboard(first_read).await
+            }));
+            tokio::select! {
+                biased;
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                res = &mut poll_task.0 => match res {
+                    Ok(_) => first_read = false,
+                    Err(e) => error!("Failed to poll the pasteboard: {e}"),
+                }
             }
-            let has_watcher = self
-                .change_watcher
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .is_some();
+            if *stop_rx.borrow_and_update() {
+                break;
+            }
+            let has_watcher = crate::concurrency::lock(&self.change_watcher).is_some();
             if has_watcher {
                 tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
                     _ = self.change_notify.notified() => {}
                     _ = sleep(WATCHER_FALLBACK_POLL_INTERVAL) => {}
                 }
             } else {
-                sleep(POLL_INTERVAL).await;
+                tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = sleep(POLL_INTERVAL) => {}
+                }
             }
         }
     }
@@ -561,15 +626,12 @@ impl PasteboardService {
                 .store(change.change_count, Ordering::Relaxed);
 
             let is_own_write = {
-                let mut owner = self.owner_change_count.lock().unwrap();
+                let mut owner = crate::concurrency::lock(&self.owner_change_count);
                 if *owner == Some(change.change_count) {
                     true
                 } else {
                     *owner = None;
-                    let mut current = self
-                        .current_paste
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut current = crate::concurrency::lock(&self.current_paste);
                     if current.is_some_and(|(count, _)| count != change.change_count) {
                         *current = None;
                     }
@@ -661,16 +723,21 @@ impl PasteboardService {
         )
         .await?;
 
+        if *self.stop_tx.borrow() {
+            return None;
+        }
         let consumer = self.consumer.clone();
         let pasteboard = self.pasteboard.clone();
         let current_paste = self.current_paste.clone();
+        let stop_rx = self.stop_tx.subscribe();
         Some(tokio::task::spawn_blocking(move || {
+            if *stop_rx.borrow() {
+                return;
+            }
             match consumer.consume(&contents, context) {
                 Ok(Some(released_id)) => {
-                    if pasteboard.change_count() == expected_change_count {
-                        *current_paste
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    if !*stop_rx.borrow() && pasteboard.change_count() == expected_change_count {
+                        *crate::concurrency::lock(&current_paste) =
                             Some((expected_change_count, released_id));
                     }
                 }

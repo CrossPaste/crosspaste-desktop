@@ -6,7 +6,7 @@
 //! Not to be confused with [`crate::secure_store`], which loads the identity files from disk at
 //! startup.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,12 +46,57 @@ impl fmt::Display for MessageProcessorError {
 #[derive(Default)]
 struct SecureCache {
     processors: HashMap<String, Arc<SecureMessageProcessor>>,
+    crypt_key_peers: HashSet<String>,
+    crypt_keys_generation: Option<u64>,
     transport_by_peer: HashMap<String, PeerTransportSecurity>,
     peer_by_spki: HashMap<SpkiSha256, String>,
     transport_loaded: bool,
 }
 
 impl SecureCache {
+    fn ensure_crypt_keys_loaded(
+        &mut self,
+        secure_io: &SqlSecureDao,
+    ) -> Result<(), crosspaste_storage::Error> {
+        let current_gen = secure_io.crypt_key_generation();
+        if self.crypt_keys_generation == Some(current_gen) {
+            return Ok(());
+        }
+        let (ids, loaded_gen) = secure_io.list_crypt_public_key_ids_with_generation()?;
+        self.crypt_key_peers = ids.into_iter().collect();
+        self.crypt_keys_generation = Some(loaded_gen);
+        Ok(())
+    }
+
+    fn note_crypt_key_inserted(&mut self, app_instance_id: &str, secure_io: &SqlSecureDao) {
+        if let Some(prev_gen) = self.crypt_keys_generation {
+            let next_gen = secure_io.crypt_key_generation();
+            if next_gen == prev_gen.wrapping_add(1) {
+                self.crypt_key_peers.insert(app_instance_id.to_owned());
+                self.crypt_keys_generation = Some(next_gen);
+            } else {
+                self.invalidate_crypt_keys();
+            }
+        }
+    }
+
+    fn note_crypt_key_removed(&mut self, app_instance_id: &str, secure_io: &SqlSecureDao) {
+        if let Some(prev_gen) = self.crypt_keys_generation {
+            let next_gen = secure_io.crypt_key_generation();
+            if next_gen == prev_gen.wrapping_add(1) {
+                self.crypt_key_peers.remove(app_instance_id);
+                self.crypt_keys_generation = Some(next_gen);
+            } else {
+                self.invalidate_crypt_keys();
+            }
+        }
+    }
+
+    fn invalidate_crypt_keys(&mut self) {
+        self.crypt_key_peers.clear();
+        self.crypt_keys_generation = None;
+    }
+
     fn ensure_transport_loaded(
         &mut self,
         secure_io: &SqlSecureDao,
@@ -177,8 +222,15 @@ impl SecureStore {
     ) -> Result<(), crosspaste_storage::Error> {
         let mut cache = lock(&self.cache);
         cache.processors.remove(app_instance_id);
-        self.secure_io
+        if let Err(err) = self
+            .secure_io
             .save_crypt_public_key(app_instance_id, crypt_public_key)
+        {
+            cache.invalidate_crypt_keys();
+            return Err(err);
+        }
+        cache.note_crypt_key_inserted(app_instance_id, &self.secure_io);
+        Ok(())
     }
 
     /// Atomically persists both the peer's crypt public key and its Protocol v4 TLS SPKI pin /
@@ -192,14 +244,22 @@ impl SecureStore {
     ) -> Result<PeerTransportSecurity, crosspaste_storage::Error> {
         let updated_at = now_epoch_millis();
         let mut cache = lock(&self.cache);
-        let saved = self.secure_io.save_crypt_public_key_with_tls_pin(
+        let saved = match self.secure_io.save_crypt_public_key_with_tls_pin(
             app_instance_id,
             crypt_public_key,
             spki_sha256,
             min_transport_version,
             updated_at,
-        )?;
+        ) {
+            Ok(saved) => saved,
+            Err(err) => {
+                cache.invalidate_crypt_keys();
+                cache.invalidate_transport();
+                return Err(err);
+            }
+        };
         cache.processors.remove(app_instance_id);
+        cache.note_crypt_key_inserted(app_instance_id, &self.secure_io);
         cache.upsert_transport_if_loaded(saved.clone());
         self.bump_transport_revision();
         Ok(saved)
@@ -209,7 +269,9 @@ impl SecureStore {
         &self,
         app_instance_id: &str,
     ) -> Result<bool, crosspaste_storage::Error> {
-        self.secure_io.exist_crypt_public_key(app_instance_id)
+        let mut cache = lock(&self.cache);
+        cache.ensure_crypt_keys_loaded(&self.secure_io)?;
+        Ok(cache.crypt_key_peers.contains(app_instance_id))
     }
 
     pub fn delete_crypt_public_key(
@@ -219,9 +281,11 @@ impl SecureStore {
         let mut cache = lock(&self.cache);
         cache.processors.remove(app_instance_id);
         if let Err(err) = self.secure_io.delete_crypt_public_key(app_instance_id) {
+            cache.invalidate_crypt_keys();
             cache.invalidate_transport();
             return Err(err);
         }
+        cache.note_crypt_key_removed(app_instance_id, &self.secure_io);
         cache.remove_transport_if_loaded(app_instance_id);
         self.bump_transport_revision();
         Ok(())
@@ -554,5 +618,40 @@ mod tests {
         assert_eq!(store.transport_revision(), rev_after_repin + 1);
         assert_eq!(store.get_peer_transport_security(PEER).unwrap(), None);
         assert_eq!(store.find_peer_by_spki_sha256(&spki).unwrap(), None);
+    }
+
+    #[test]
+    fn exist_crypt_public_key_cache_hydrates_updates_and_evicts() {
+        let database = Arc::new(crosspaste_storage::Database::open_in_memory().unwrap());
+        let dao = Arc::new(SqlSecureDao::new(database));
+        let key_pair = Arc::new(SecureKeyPair::generate());
+        let peer_a = SecureKeyPair::generate();
+        let peer_b = SecureKeyPair::generate();
+
+        // Seed peer-a before creating a fresh SecureStore so first lookup hydrates from SQLite.
+        let initial = SecureStore::new(key_pair.clone(), dao.clone());
+        initial
+            .save_crypt_public_key("peer-a", &peer_a.crypt_public_key_bytes())
+            .unwrap();
+
+        let store = SecureStore::new(key_pair, dao);
+        assert!(store.exist_crypt_public_key("peer-a").unwrap());
+        assert!(!store.exist_crypt_public_key("peer-b").unwrap());
+        assert!(!store.exist_crypt_public_key("spoofed-peer").unwrap());
+
+        // Loaded cache updates on both plain save and save-with-TLS-pin, and evicts on delete.
+        store
+            .save_crypt_public_key_with_tls_pin(
+                "peer-b",
+                &peer_b.crypt_public_key_bytes(),
+                &[0x77; 32],
+                4,
+            )
+            .unwrap();
+        assert!(store.exist_crypt_public_key("peer-b").unwrap());
+
+        store.delete_crypt_public_key("peer-a").unwrap();
+        assert!(!store.exist_crypt_public_key("peer-a").unwrap());
+        assert!(store.exist_crypt_public_key("peer-b").unwrap());
     }
 }

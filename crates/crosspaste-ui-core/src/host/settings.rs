@@ -52,6 +52,10 @@ impl AppHost {
             ));
         }
 
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _mcp_guard = self
             .mcp_update_lock
             .lock()

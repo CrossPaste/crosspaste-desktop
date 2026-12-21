@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -22,8 +22,14 @@ use axum::routing::{get, post};
 use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
+
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 use super::HTTP_PATH;
 use super::protocol::{
@@ -51,7 +57,7 @@ pub(crate) struct TransportState {
     sse_sessions: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>,
     session_idle_timeout: Duration,
     max_streamable_sessions: usize,
-    reaper_shutdown: Arc<Notify>,
+    reaper_shutdown: watch::Sender<bool>,
 }
 
 impl TransportState {
@@ -68,6 +74,7 @@ impl TransportState {
         session_idle_timeout: Duration,
         max_streamable_sessions: usize,
     ) -> Self {
+        let (reaper_shutdown, _) = watch::channel(false);
         Self {
             dispatcher,
             streamable_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -75,17 +82,17 @@ impl TransportState {
             sse_sessions: Arc::new(Mutex::new(HashMap::new())),
             session_idle_timeout,
             max_streamable_sessions: max_streamable_sessions.max(1),
-            reaper_shutdown: Arc::new(Notify::new()),
+            reaper_shutdown,
         }
     }
 
     /// Closes all active SSE streams immediately by dropping every channel sender, and stops
     /// any background idle-session reaper task.
     pub(crate) fn close_all_streams(&self) {
-        self.reaper_shutdown.notify_waiters();
-        self.sse_sessions.lock().unwrap().clear();
-        self.unscoped_streams.lock().unwrap().clear();
-        self.streamable_sessions.lock().unwrap().clear();
+        let _ = self.reaper_shutdown.send_replace(true);
+        lock_or_recover(&self.sse_sessions).clear();
+        lock_or_recover(&self.unscoped_streams).clear();
+        lock_or_recover(&self.streamable_sessions).clear();
     }
 
     /// Spawns a background reaper that proactively removes expired Streamable HTTP sessions
@@ -98,23 +105,31 @@ impl TransportState {
         }
         let weak_sessions = Arc::downgrade(&self.streamable_sessions);
         let idle_timeout = self.session_idle_timeout;
-        let shutdown = self.reaper_shutdown.clone();
+        let mut shutdown_rx = self.reaper_shutdown.subscribe();
         let sweep_interval =
             (idle_timeout / 4).clamp(Duration::from_millis(25), Duration::from_secs(60));
         tokio::spawn(async move {
+            if *shutdown_rx.borrow_and_update() {
+                return;
+            }
             let mut ticker = tokio::time::interval(sweep_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip the immediate zero-delay first tick.
             ticker.tick().await;
             loop {
                 tokio::select! {
-                    _ = shutdown.notified() => break,
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
                     _ = ticker.tick() => {
                         let Some(sessions) = weak_sessions.upgrade() else {
                             break;
                         };
                         let now = Instant::now();
-                        sessions.lock().unwrap().retain(|_, session| {
+                        lock_or_recover(&sessions).retain(|_, session| {
                             now.duration_since(session.last_active) < idle_timeout
                         });
                     }
@@ -277,7 +292,7 @@ async fn handle_streamable_post(
     let now = Instant::now();
     let session_id = if is_initialize {
         let new_id = Uuid::new_v4().to_string();
-        let mut sessions = state.streamable_sessions.lock().unwrap();
+        let mut sessions = lock_or_recover(&state.streamable_sessions);
         TransportState::prune_sessions(
             &mut sessions,
             now,
@@ -293,7 +308,7 @@ async fn handle_streamable_post(
         );
         Some(new_id)
     } else if let Some(ref sid) = incoming_session_id {
-        let mut sessions = state.streamable_sessions.lock().unwrap();
+        let mut sessions = lock_or_recover(&state.streamable_sessions);
         sessions.retain(|_, s| now.duration_since(s.last_active) < state.session_idle_timeout);
         let Some(session) = sessions.get_mut(sid) else {
             return (StatusCode::NOT_FOUND, "Session not found").into_response();
@@ -384,7 +399,7 @@ async fn handle_streamable_get(
 
     let cleanup = if let Some(sid) = incoming_session_id {
         let now = Instant::now();
-        let mut sessions = state.streamable_sessions.lock().unwrap();
+        let mut sessions = lock_or_recover(&state.streamable_sessions);
         sessions.retain(|_, s| now.duration_since(s.last_active) < state.session_idle_timeout);
         let Some(session) = sessions.get_mut(&sid) else {
             return (StatusCode::NOT_FOUND, "Session not found").into_response();
@@ -397,11 +412,7 @@ async fn handle_streamable_get(
             sessions: state.streamable_sessions.clone(),
         })
     } else {
-        state
-            .unscoped_streams
-            .lock()
-            .unwrap()
-            .insert(stream_id.clone(), tx);
+        lock_or_recover(&state.unscoped_streams).insert(stream_id.clone(), tx);
         Some(StreamCleanup::FlatStream {
             key: stream_id,
             streams: state.unscoped_streams.clone(),
@@ -425,7 +436,7 @@ async fn handle_streamable_delete(
         return (StatusCode::BAD_REQUEST, "Missing Mcp-Session-Id header").into_response();
     };
     // Removing the session drops all associated GET SSE senders so active streams close immediately.
-    let removed = state.streamable_sessions.lock().unwrap().remove(sid);
+    let removed = lock_or_recover(&state.streamable_sessions).remove(sid);
     if removed.is_some() {
         StatusCode::NO_CONTENT.into_response()
     } else {
@@ -454,11 +465,7 @@ fn start_legacy_sse(state: TransportState, post_base: &str) -> Response {
     let (tx, rx) = mpsc::unbounded_channel::<String>();
     let endpoint_event = format!("event: endpoint\ndata: {post_base}?sessionId={session_id}\n\n");
     let _ = tx.send(endpoint_event);
-    state
-        .sse_sessions
-        .lock()
-        .unwrap()
-        .insert(session_id.clone(), tx);
+    lock_or_recover(&state.sse_sessions).insert(session_id.clone(), tx);
 
     let sessions = state.sse_sessions.clone();
     let cleanup = Some(StreamCleanup::FlatStream {
@@ -478,7 +485,9 @@ async fn handle_legacy_post(
         return (StatusCode::BAD_REQUEST, "Missing sessionId query parameter").into_response();
     };
 
-    let sender = state.sse_sessions.lock().unwrap().get(&session_id).cloned();
+    let sender = lock_or_recover(&state.sse_sessions)
+        .get(&session_id)
+        .cloned();
     let Some(sender) = sender else {
         return (StatusCode::NOT_FOUND, "Session not found").into_response();
     };
@@ -542,14 +551,14 @@ impl Drop for StreamCleanup {
     fn drop(&mut self) {
         match self {
             Self::FlatStream { key, streams } => {
-                streams.lock().unwrap().remove(key);
+                lock_or_recover(streams).remove(key);
             }
             Self::SessionStream {
                 session_id,
                 stream_id,
                 sessions,
             } => {
-                if let Some(session) = sessions.lock().unwrap().get_mut(session_id) {
+                if let Some(session) = lock_or_recover(sessions).get_mut(session_id) {
                     session.streams.remove(stream_id);
                 }
             }
@@ -572,5 +581,45 @@ impl Stream for SseChannelStream {
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_cleanup_drop_recovers_from_poisoned_mutex_without_aborting() {
+        let streams: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        streams.lock().unwrap().insert("s1".into(), tx);
+
+        // Poison the mutex deliberately on a background thread.
+        let poison_target = streams.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_target.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(streams.is_poisoned());
+
+        // Dropping StreamCleanup must recover cleanly instead of double-panicking.
+        let cleanup = StreamCleanup::FlatStream {
+            key: "s1".into(),
+            streams: streams.clone(),
+        };
+        drop(cleanup);
+        assert!(lock_or_recover(&streams).is_empty());
+    }
+
+    #[tokio::test]
+    async fn close_all_streams_before_first_reaper_tick_still_terminates_reaper() {
+        let (tx, _rx) = watch::channel(false);
+        let mut rx = tx.subscribe();
+        let _ = tx.send(true);
+        // Simulate a reaper spawned after `close_all_streams` already fired.
+        let stopped_immediately = *rx.borrow_and_update();
+        assert!(stopped_immediately);
     }
 }

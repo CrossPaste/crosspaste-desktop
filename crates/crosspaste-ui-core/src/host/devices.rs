@@ -211,8 +211,8 @@ impl AppHost {
 
     /// Sends a single local paste directly to a specific paired peer device ("Sync to"),
     /// routing file/image pastes through `send_file_paste` and non-file pastes through
-    /// `send_paste`. Holds only a shared read lock on `service_host` so concurrent UI reads
-    /// (`get_paste_detail`, history queries, device list) never block during network transfer.
+    /// `send_paste`. Releases `service_host` before awaiting network transfer and cancels
+    /// promptly if `AppHost` shuts down or migrates storage.
     pub fn sync_paste_to_device(
         &self,
         paste_id: i64,
@@ -224,32 +224,63 @@ impl AppHost {
                 "target device id cannot be empty".into(),
             ));
         }
-        let guard = self
-            .service_host
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let host = guard.as_ref().ok_or(UiError::HostStopped)?;
-        let app = host.app().ok_or(UiError::HostStopped)?;
-        let paste = app
-            .paste_service()
-            .get_loaded_paste(paste_id)?
-            .ok_or(UiError::PasteNotFound { paste_id })?;
-        if paste.remote {
-            return Err(UiError::InvalidInput(
-                "only local pastes can be sent to another device".into(),
-            ));
+        let (sender, runtime, paste_type, mut host_cancel_rx) = {
+            let _storage_guard = self
+                .storage_lifecycle_lock
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let guard = self
+                .service_host
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+            let app = host.app().ok_or(UiError::HostStopped)?;
+            let runtime = host.runtime_handle().ok_or(UiError::HostStopped)?;
+            let host_cancel_rx = self.host_cancel_tx.subscribe();
+            if *host_cancel_rx.borrow() {
+                return Err(UiError::HostStopped);
+            }
+            let paste = app
+                .paste_service()
+                .get_loaded_paste(paste_id)?
+                .ok_or(UiError::PasteNotFound { paste_id })?;
+            if paste.remote {
+                return Err(UiError::InvalidInput(
+                    "only local pastes can be sent to another device".into(),
+                ));
+            }
+            (
+                app.paste_sender(),
+                runtime,
+                paste.paste_type(),
+                host_cancel_rx,
+            )
+        };
+        if *host_cancel_rx.borrow() {
+            return Err(UiError::HostStopped);
         }
-        let runtime = host.runtime_handle().ok_or(UiError::HostStopped)?;
-        let paste_type = paste.paste_type();
-        if paste_type == PasteType::FILE || paste_type == PasteType::IMAGE {
-            runtime
-                .block_on(app.send_file_paste(paste_id, target))
-                .map(|_| ())
-                .map_err(|err| UiError::SyncFailed(format!("{err:?}")))
-        } else {
-            runtime
-                .block_on(app.send_paste(paste_id, target))
-                .map_err(|err| UiError::SyncFailed(format!("{err:?}")))
-        }
+        let target = target.to_owned();
+        runtime.block_on(async move {
+            tokio::select! {
+                biased;
+                _ = crate::subscription::wait_cancelled(&mut host_cancel_rx) => {
+                    Err(UiError::HostStopped)
+                }
+                res = async {
+                    if paste_type == PasteType::FILE || paste_type == PasteType::IMAGE {
+                        sender
+                            .send_file_paste(paste_id, &target)
+                            .await
+                            .map(|_| ())
+                            .map_err(|err| UiError::SyncFailed(format!("{err:?}")))
+                    } else {
+                        sender
+                            .send_paste(paste_id, &target)
+                            .await
+                            .map_err(|err| UiError::SyncFailed(format!("{err:?}")))
+                    }
+                } => res,
+            }
+        })
     }
 }

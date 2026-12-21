@@ -534,6 +534,246 @@ mod lifecycle {
     }
 
     #[tokio::test]
+    async fn delayed_async_trust_sync_info_after_removal_does_not_recreate_device() {
+        let local = Device::new("local");
+        let peer = Device::new("peer");
+        local.pair(&peer);
+        let (peer_served, _recorded) = recording_peer(Duration::from_millis(80)).await;
+        let info = local.know(
+            &peer,
+            peer_served.port,
+            Vec::new(),
+            sync_state::DISCONNECTED,
+            Some(LOOPBACK),
+        );
+        let manager = local.sync_manager();
+        manager.start();
+        wait_until(|| manager.get_sync_handler(peer.id()).is_some()).await;
+        let sync_info = SyncInfo {
+            app_info: AppInfo {
+                app_instance_id: peer.id().into(),
+                ..peer.app_info.clone()
+            },
+            endpoint_info: EndpointInfo {
+                device_id: "device".into(),
+                device_name: "Renamed".into(),
+                platform: info.platform.clone(),
+                host_info_list: vec![host(LOOPBACK, 1)],
+                port: info.port,
+            },
+        };
+
+        let pre_removal_gen = super::super::lock(&manager.removing_devices).generation(peer.id());
+        manager.remove_sync_handler(peer.id());
+        // In-flight async write is dropped immediately.
+        manager
+            .trust_sync_info_async(&sync_info, Some(LOOPBACK), None)
+            .await;
+        assert_eq!(local.stored(peer.id()).device_name, info.device_name);
+
+        // Wait until removal finishes (DB row deleted, key removed, in_flight marker cleared).
+        wait_until(|| !known(&local, peer.id())).await;
+        wait_until(|| manager.get_sync_handler(peer.id()).is_none()).await;
+        assert!(!local.trusts(peer.id()));
+
+        // A delayed heartbeat arriving after removal finished and cleared `in_flight` must NOT
+        // recreate the device while the pairing key is absent.
+        manager
+            .trust_sync_info_async(&sync_info, Some(LOOPBACK), None)
+            .await;
+        assert!(!known(&local, peer.id()));
+        assert!(manager.get_sync_handler(peer.id()).is_none());
+
+        // Even if the peer re-pairs afterward, a stale pre-removal blocking write carrying the
+        // earlier removal generation must still be rejected.
+        local.pair(&peer);
+        let peer_write_gate = manager.sync_resolver.peer_write_gate();
+        assert_eq!(
+            super::super::devices::persist_trusted_sync_info_guarded(
+                &peer_write_gate,
+                &manager.removing_devices,
+                &manager.sync_resolver,
+                &manager.sync_runtime_info_dao,
+                peer.id(),
+                pre_removal_gen,
+                &sync_info,
+                None,
+            ),
+            None
+        );
+        assert!(!known(&local, peer.id()));
+
+        // A fresh post-removal pairing write succeeds cleanly.
+        manager
+            .trust_sync_info_async(&sync_info, Some(LOOPBACK), None)
+            .await;
+        assert!(known(&local, peer.id()));
+        manager.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_async_trust_writes_under_sqlite_contention_do_not_block_tokio_workers() {
+        let local = Device::new("local");
+        let peers = [Device::new("p1"), Device::new("p2"), Device::new("p3")];
+        for peer in &peers {
+            local.pair(peer);
+            // Warm the in-memory paired-key cache so lookups don't touch SQLite.
+            assert!(local.trusts(peer.id()));
+        }
+        let manager = local.sync_manager();
+
+        let sync_infos: Vec<SyncInfo> = peers
+            .iter()
+            .enumerate()
+            .map(|(i, peer)| SyncInfo {
+                app_info: AppInfo {
+                    app_instance_id: peer.id().into(),
+                    ..peer.app_info.clone()
+                },
+                endpoint_info: EndpointInfo {
+                    device_id: format!("dev-{i}"),
+                    device_name: format!("Peer {i}"),
+                    platform: crate::platform_utils::platform().clone(),
+                    host_info_list: vec![host(LOOPBACK, 1)],
+                    port: 14_000 + i as i32,
+                },
+            })
+            .collect();
+
+        // Hold SQLite's connection lock on an external thread so the blocking pool writes stall.
+        let db = local.database.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _conn = db.connection();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        // Kick off 3 concurrent heartbeats on a 2-worker Tokio runtime; none may block workers.
+        let mut writes = Vec::new();
+        for info in sync_infos {
+            let mgr = manager.clone();
+            writes.push(tokio::spawn(async move {
+                mgr.trust_sync_info_async(&info, Some(LOOPBACK), None).await;
+            }));
+        }
+        // Let all 3 tasks enter `trust_sync_info_async` and enqueue onto `spawn_blocking`.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // An unrelated async task must execute promptly even while all 3 DB writes are stalled.
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_millis(120), tokio::spawn(async {}))
+            .await
+            .expect(
+                "unrelated async task stalled because Tokio workers blocked on removing_devices",
+            )
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(120),
+            "unrelated async task took {:?} while SQLite lock was held",
+            started.elapsed()
+        );
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        for handle in writes {
+            handle.await.unwrap();
+        }
+        for peer in &peers {
+            assert!(known(&local, peer.id()));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_writes_waiting_on_peer_write_gate_do_not_recreate_removed_device_after_marker_clears()
+     {
+        let local = Device::new("local");
+        let peer = Device::new("peer");
+        local.pair(&peer);
+        let (peer_served, _recorded) = recording_peer(Duration::ZERO).await;
+        let info = local.know(
+            &peer,
+            peer_served.port,
+            Vec::new(),
+            sync_state::DISCONNECTED,
+            Some(LOOPBACK),
+        );
+        let manager = local.sync_manager();
+        manager.start();
+        wait_until(|| manager.get_sync_handler(peer.id()).is_some()).await;
+        let sync_info = SyncInfo {
+            app_info: AppInfo {
+                app_instance_id: peer.id().into(),
+                ..peer.app_info.clone()
+            },
+            endpoint_info: EndpointInfo {
+                device_id: "device".into(),
+                device_name: "StaleSyncWrite".into(),
+                platform: info.platform.clone(),
+                host_info_list: vec![host(LOOPBACK, 1)],
+                port: info.port,
+            },
+        };
+
+        // Hold `peer_write_gate` so both synchronous writers snapshot the pre-removal generation
+        // and block waiting for the gate.
+        let gate = manager.sync_resolver.peer_write_gate();
+        let (gate_locked_tx, gate_locked_rx) = std::sync::mpsc::channel();
+        let (gate_release_tx, gate_release_rx) = std::sync::mpsc::channel();
+        let gate_holder = std::thread::spawn(move || {
+            let _guard = super::super::lock(&gate);
+            gate_locked_tx.send(()).unwrap();
+            let _ = gate_release_rx.recv();
+        });
+        gate_locked_rx.recv().unwrap();
+
+        let mgr_trust = manager.clone();
+        let info_trust = sync_info.clone();
+        let trust_thread = std::thread::spawn(move || {
+            mgr_trust.trust_sync_info(&info_trust, Some(LOOPBACK), None);
+        });
+
+        let mgr_reconnect = manager.clone();
+        let info_reconnect = sync_info.clone();
+        let reconnect_thread = std::thread::spawn(move || {
+            mgr_reconnect.update_sync_info_and_reconnect(&info_reconnect);
+        });
+
+        // Give both threads time to snapshot `observed_removal_gen` and park on `peer_write_gate`.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Mark removal and clear the in-flight marker via `apply_sync_runtime_infos(vec![])`
+        // BEFORE releasing `peer_write_gate` (simulating watcher cleanup finishing while blocked).
+        local
+            .secure_store
+            .delete_crypt_public_key(peer.id())
+            .unwrap();
+        local.dao.delete_sync_runtime_info(peer.id()).unwrap();
+        manager.remove_sync_handler(peer.id());
+        manager.apply_sync_runtime_infos(Vec::new());
+        assert!(!known(&local, peer.id()));
+        assert!(
+            !super::super::lock(&manager.removing_devices)
+                .in_flight
+                .contains(peer.id())
+        );
+
+        // Release `peer_write_gate`: both parked sync writes must observe the bumped generation
+        // and refuse to recreate the deleted device.
+        gate_release_tx.send(()).unwrap();
+        gate_holder.join().unwrap();
+        trust_thread.join().unwrap();
+        reconnect_thread.join().unwrap();
+
+        assert!(!known(&local, peer.id()));
+        assert!(manager.get_sync_handler(peer.id()).is_none());
+        assert!(!local.trusts(peer.id()));
+        manager.stop();
+    }
+
+    #[tokio::test]
     async fn shutdown_tells_connected_peers_and_stops_their_handlers() {
         let local = Device::new("local");
         let peer = Device::new("peer");

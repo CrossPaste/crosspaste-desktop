@@ -55,7 +55,13 @@ impl SyncResolver {
     pub(super) async fn refresh_endpoint(&self, hint: &DiscoveryHint) -> Result<()> {
         let peer = &hint.peer;
         // Only the final connection update needs the normal resolver's device lock.
-        let Some(info) = self.sync_runtime_info_dao.get_sync_runtime_info(peer)? else {
+        let dao = self.sync_runtime_info_dao.clone();
+        let peer_owned = peer.clone();
+        let Some(info) =
+            tokio::task::spawn_blocking(move || dao.get_sync_runtime_info(&peer_owned))
+                .await
+                .map_err(|e| super::blocking_join_error("sync runtime info lookup failed", e))??
+        else {
             return Ok(());
         };
         let has_crypt_key = self.secure_store.exist_crypt_public_key(peer)?;
@@ -153,17 +159,25 @@ impl SyncResolver {
                 last_seen: 0,
             };
             let _guard = self.device_mutex.lock(peer).await;
-            if (socket.is_none() || !self.ws_sessions().is_connected(peer))
+            let updated = if (socket.is_none() || !self.ws_sessions().is_connected(peer))
                 && self
                     .secure_store
                     .get_message_processor(peer)
                     .is_ok_and(|current| Arc::ptr_eq(&current, &key))
-                && self.sync_runtime_info_dao.update_discovered_endpoint(
-                    &info,
-                    &verified_host,
-                    hint.port,
-                )?
             {
+                let dao = self.sync_runtime_info_dao.clone();
+                let info_for_update = info.clone();
+                let host_for_update = verified_host.clone();
+                let hint_port = hint.port;
+                tokio::task::spawn_blocking(move || {
+                    dao.update_discovered_endpoint(&info_for_update, &host_for_update, hint_port)
+                })
+                .await
+                .map_err(|e| super::blocking_join_error("discovered endpoint update failed", e))??
+            } else {
+                false
+            };
+            if updated {
                 if let Some(socket) = socket {
                     self.ws_connector.use_verified_endpoint(peer, socket);
                 } else {

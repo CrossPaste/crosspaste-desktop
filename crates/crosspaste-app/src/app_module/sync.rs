@@ -6,7 +6,8 @@ use std::sync::Arc;
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::exception::StandardErrorCode as Code;
 use crosspaste_crypto::pairing::{PROTOCOL_VERSION, Spake2PakeProvider};
-use crosspaste_storage::sync::sync_state;
+use crosspaste_storage::paste::SqlPasteDao;
+use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, sync_state};
 
 use crate::app_info_factory::PAIRING_VERSION;
 use crate::config::{AppConfig, ConfigValue, PasteSyncConfig};
@@ -447,19 +448,31 @@ impl SyncSubsystem {
         }
         self.sync_manager.recover_after_wake();
     }
+}
 
-    pub(super) async fn send_paste(&self, paste_id: i64, peer: &str) -> ClientApiResult<()> {
+/// Cloneable handle for sending local pastes to a specific peer without borrowing `&AppModule`
+/// across async network I/O.
+#[derive(Clone)]
+pub struct PasteSender {
+    paste_sync: Arc<PasteSyncService>,
+    paste_dao: Arc<SqlPasteDao>,
+    sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
+    paste_sync_config: PasteSyncConfig,
+    file_push_service: Arc<FilePushService>,
+}
+
+impl PasteSender {
+    pub async fn send_paste(&self, paste_id: i64, peer: &str) -> ClientApiResult<()> {
         self.paste_sync.send_local(paste_id, peer).await
     }
 
-    pub(super) async fn send_file_paste(
+    pub async fn send_file_paste(
         &self,
-        storage: &StorageContext,
         paste_id: i64,
         peer: &str,
     ) -> ClientApiResult<FileSendOutcome> {
-        let dao = storage.paste_dao.clone();
-        let peer_dao = storage.sync_runtime_info_dao.clone();
+        let dao = self.paste_dao.clone();
+        let peer_dao = self.sync_runtime_info_dao.clone();
         let peer_id = peer.to_owned();
         let (paste, info) = tokio::task::spawn_blocking(move || {
             let info = peer_dao.get_sync_runtime_info(&peer_id)?;
@@ -513,6 +526,33 @@ impl SyncSubsystem {
         }
         self.file_push_service
             .push_files(paste, peer, &HostAndPort::new(host, port))
+            .await
+    }
+}
+
+impl SyncSubsystem {
+    pub(super) fn paste_sender(&self, storage: &StorageContext) -> PasteSender {
+        PasteSender {
+            paste_sync: self.paste_sync.clone(),
+            paste_dao: storage.paste_dao.clone(),
+            sync_runtime_info_dao: storage.sync_runtime_info_dao.clone(),
+            paste_sync_config: self.paste_sync_config.clone(),
+            file_push_service: self.file_push_service.clone(),
+        }
+    }
+
+    pub(super) async fn send_paste(&self, paste_id: i64, peer: &str) -> ClientApiResult<()> {
+        self.paste_sync.send_local(paste_id, peer).await
+    }
+
+    pub(super) async fn send_file_paste(
+        &self,
+        storage: &StorageContext,
+        paste_id: i64,
+        peer: &str,
+    ) -> ClientApiResult<FileSendOutcome> {
+        self.paste_sender(storage)
+            .send_file_paste(paste_id, peer)
             .await
     }
 

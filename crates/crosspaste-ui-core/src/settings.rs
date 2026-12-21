@@ -15,6 +15,7 @@ use crate::i18n::I18nCatalog;
 use crate::model::{
     DEFAULT_SEARCH_WINDOW_HEIGHT, MAX_SEARCH_WINDOW_HEIGHT, MIN_SEARCH_WINDOW_HEIGHT,
 };
+use crate::subscription::{dispatch_listener_blocking, wait_cancelled};
 use crate::updates::{is_valid_proxy_port, normalize_proxy_type};
 
 /// UI theme selection mapped to Kotlin `isFollowSystemTheme` + `isDarkTheme`.
@@ -282,6 +283,7 @@ pub struct SettingsService {
     apply_launch_at_login: bool,
     server_port: Option<watch::Receiver<u16>>,
     network_interfaces: Option<Arc<NetworkInterfaceService>>,
+    host_cancel_tx: watch::Sender<bool>,
     runtime: Handle,
 }
 
@@ -293,6 +295,7 @@ impl SettingsService {
         apply_launch_at_login: bool,
         runtime: Handle,
     ) -> Self {
+        let (host_cancel_tx, _) = watch::channel(false);
         Self {
             config_manager,
             effective_storage_path: effective_storage_root.to_string_lossy().into_owned(),
@@ -300,8 +303,14 @@ impl SettingsService {
             apply_launch_at_login,
             server_port: None,
             network_interfaces: None,
+            host_cancel_tx,
             runtime,
         }
+    }
+
+    /// Cancels all active subscriptions spawned by this service (called from `AppHost::shutdown`).
+    pub fn shutdown(&self) {
+        let _ = self.host_cancel_tx.send_replace(true);
     }
 
     /// Attaches the live paste server port channel so `SettingsSnapshot.port` reflects the
@@ -621,17 +630,38 @@ impl SettingsService {
             initial_unresolved,
         );
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut host_cancel_rx = self.host_cancel_tx.subscribe();
+        let cancelled = Arc::new(AtomicBool::new(*host_cancel_rx.borrow()));
+        if cancelled.load(Ordering::SeqCst) {
+            return SettingsSubscriptionHandle {
+                cancelled,
+                cancel_tx: None,
+            };
+        }
         let cancelled_for_task = cancelled.clone();
         let effective_storage_path = self.effective_storage_path.clone();
         let app_version = self.app_version.clone();
 
         self.runtime.spawn(async move {
-            if !cancelled_for_task.load(Ordering::SeqCst) {
-                listener.on_snapshot(initial);
+            if !dispatch_listener_blocking(
+                &listener,
+                &cancelled_for_task,
+                &mut cancel_rx,
+                &mut host_cancel_rx,
+                move |l| l.on_snapshot(initial),
+            )
+            .await
+            {
+                return;
             }
             loop {
-                tokio::select! {
+                let next_snap = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => break,
+                    _ = wait_cancelled(&mut host_cancel_rx) => {
+                        cancelled_for_task.store(true, Ordering::SeqCst);
+                        break;
+                    }
                     changed = rx.changed() => {
                         if changed.is_err() || cancelled_for_task.load(Ordering::SeqCst) {
                             break;
@@ -642,15 +672,14 @@ impl SettingsService {
                             .as_ref()
                             .map(|u| u.borrow().clone())
                             .unwrap_or_default();
-                        let snap = snapshot_from_config(
+                        snapshot_from_config(
                             &cfg,
                             rev,
                             &app_version,
                             &effective_storage_path,
                             live_port,
                             unresolved,
-                        );
-                        listener.on_snapshot(snap);
+                        )
                     }
                     port_changed = async {
                         match port_rx.as_mut() {
@@ -671,15 +700,14 @@ impl SettingsService {
                             .as_ref()
                             .map(|u| u.borrow().clone())
                             .unwrap_or_default();
-                        let snap = snapshot_from_config(
+                        snapshot_from_config(
                             &cfg,
                             rev,
                             &app_version,
                             &effective_storage_path,
                             live_port,
                             unresolved,
-                        );
-                        listener.on_snapshot(snap);
+                        )
                     }
                     unresolved_changed = async {
                         match unresolved_rx.as_mut() {
@@ -700,19 +728,26 @@ impl SettingsService {
                             .as_mut()
                             .map(|u| u.borrow_and_update().clone())
                             .unwrap_or_default();
-                        let snap = snapshot_from_config(
+                        snapshot_from_config(
                             &cfg,
                             rev,
                             &app_version,
                             &effective_storage_path,
                             live_port,
                             unresolved,
-                        );
-                        listener.on_snapshot(snap);
+                        )
                     }
-                    _ = cancel_rx.changed() => {
-                        break;
-                    }
+                };
+                if !dispatch_listener_blocking(
+                    &listener,
+                    &cancelled_for_task,
+                    &mut cancel_rx,
+                    &mut host_cancel_rx,
+                    move |l| l.on_snapshot(next_snap),
+                )
+                .await
+                {
+                    break;
                 }
             }
         });

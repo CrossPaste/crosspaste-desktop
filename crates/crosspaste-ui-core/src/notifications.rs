@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::runtime::Handle;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
+
+use crate::subscription::{dispatch_listener_blocking, wait_cancelled};
 
 /// Default toast duration matching Kotlin `NotificationManager.sendNotification`.
 pub const DEFAULT_NOTIFICATION_DURATION_MS: u64 = 3_000;
@@ -54,12 +56,16 @@ pub trait NotificationListener: Send + Sync + 'static {
 /// Active notification subscription. Dropping or calling [`Self::cancel`] stops delivery.
 pub struct NotificationSubscriptionHandle {
     cancelled: Arc<AtomicBool>,
+    cancel_tx: Option<watch::Sender<bool>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl NotificationSubscriptionHandle {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(tx) = &self.cancel_tx {
+            let _ = tx.send_replace(true);
+        }
         if let Some(task) = self
             .task
             .lock()
@@ -86,18 +92,26 @@ pub struct NotificationService {
     next_id: AtomicU64,
     sender: broadcast::Sender<UiNotification>,
     dedup: Mutex<DedupState>,
+    host_cancel_tx: watch::Sender<bool>,
     runtime: Handle,
 }
 
 impl NotificationService {
     pub fn new(runtime: Handle) -> Self {
         let (sender, _) = broadcast::channel(64);
+        let (host_cancel_tx, _) = watch::channel(false);
         Self {
             next_id: AtomicU64::new(1),
             sender,
             dedup: Mutex::new(DedupState { last_sent: None }),
+            host_cancel_tx,
             runtime,
         }
+    }
+
+    /// Cancels all active subscriptions spawned by this service (called from `AppHost::shutdown`).
+    pub fn shutdown(&self) {
+        let _ = self.host_cancel_tx.send_replace(true);
     }
 
     /// Emits a notification to all active subscribers, dropping duplicate content sent
@@ -140,24 +154,48 @@ impl NotificationService {
         listener: Arc<dyn NotificationListener>,
     ) -> NotificationSubscriptionHandle {
         let mut rx = self.sender.subscribe();
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let mut host_cancel_rx = self.host_cancel_tx.subscribe();
+        let cancelled = Arc::new(AtomicBool::new(*host_cancel_rx.borrow()));
+        if cancelled.load(Ordering::SeqCst) {
+            return NotificationSubscriptionHandle {
+                cancelled,
+                cancel_tx: None,
+                task: Mutex::new(None),
+            };
+        }
         let cancelled_clone = cancelled.clone();
         let task = self.runtime.spawn(async move {
             loop {
-                match rx.recv().await {
-                    Ok(notification) => {
-                        if cancelled_clone.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        listener.on_notification(notification);
+                let notification = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => break,
+                    _ = wait_cancelled(&mut host_cancel_rx) => {
+                        cancelled_clone.store(true, Ordering::SeqCst);
+                        break;
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    recv = rx.recv() => match recv {
+                        Ok(notification) => notification,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                };
+                if !dispatch_listener_blocking(
+                    &listener,
+                    &cancelled_clone,
+                    &mut cancel_rx,
+                    &mut host_cancel_rx,
+                    move |l| l.on_notification(notification),
+                )
+                .await
+                {
+                    break;
                 }
             }
         });
         NotificationSubscriptionHandle {
             cancelled,
+            cancel_tx: Some(cancel_tx),
             task: Mutex::new(Some(task)),
         }
     }

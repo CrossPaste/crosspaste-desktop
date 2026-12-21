@@ -120,6 +120,37 @@ impl SyncRouting {
         )
     }
 
+    /// Async counterpart to [`Self::trust_peer_from_pairing`] for axum request handlers so
+    /// SQLite writes execute on Tokio's blocking pool.
+    pub async fn trust_peer_from_pairing_async(
+        &self,
+        app_instance_id: &str,
+        host: Option<&str>,
+        pre_registered: Option<SyncInfo>,
+        observed_remote_address: Option<&str>,
+    ) {
+        let nearby_info = self
+            .nearby_devices
+            .as_ref()
+            .and_then(|rx| rx.borrow().get(app_instance_id).cloned());
+        let local_device_id = self.sync_info_factory.device_id();
+        if let Some(sync_info) = select_pairing_trust_sync_info(
+            &self.app_info.app_instance_id,
+            &local_device_id,
+            app_instance_id,
+            nearby_info,
+            pre_registered,
+        ) {
+            self.sync_manager
+                .trust_sync_info_async(&sync_info, host, observed_remote_address)
+                .await;
+        } else {
+            tracing::info!(
+                "trustSyncInfo: {app_instance_id} skipped or not yet in nearby devices/preRegistered"
+            );
+        }
+    }
+
     /// Registers a freshly paired peer's `SyncInfo` from nearby mDNS records or a verified
     /// client-supplied header (`crosspaste-sync-info`), forwarding the observed TCP source IP.
     /// Port of Kotlin `DefaultServerModule.trustSyncInfo`.

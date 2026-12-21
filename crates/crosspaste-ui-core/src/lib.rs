@@ -37,6 +37,7 @@ pub mod settings;
 pub mod share;
 pub mod shortcuts;
 pub mod storage;
+mod subscription;
 pub mod sync_progress;
 pub mod theme;
 pub mod updates;

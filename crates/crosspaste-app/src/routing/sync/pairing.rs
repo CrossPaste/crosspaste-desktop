@@ -165,24 +165,31 @@ pub(super) async fn trust(
         return fail_response(StandardErrorCode::TRUST_FAIL);
     }
 
-    let save_result = match bound_client_spki {
-        Some(spki) => routing
-            .secure_store
+    let secure_store = routing.secure_store.clone();
+    let peer_id = app_instance_id.clone();
+    let crypt_public_key = trust_request.pairing_request.crypt_public_key.clone();
+    let save_result = tokio::task::spawn_blocking(move || match bound_client_spki {
+        Some(spki) => secure_store
             .save_crypt_public_key_with_tls_pin(
-                &app_instance_id,
-                &trust_request.pairing_request.crypt_public_key,
+                &peer_id,
+                &crypt_public_key,
                 &spki,
                 sync_api::MAX_TRANSPORT_VERSION,
             )
             .map(drop),
-        None => routing.secure_store.save_crypt_public_key(
-            &app_instance_id,
-            &trust_request.pairing_request.crypt_public_key,
-        ),
-    };
-    if let Err(e) = save_result {
-        tracing::error!("Trust request failed saving key for {app_instance_id}: {e}");
-        return fail_response(StandardErrorCode::TRUST_FAIL);
+        None => secure_store.save_crypt_public_key(&peer_id, &crypt_public_key),
+    })
+    .await;
+    match save_result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::error!("Trust request failed saving key for {app_instance_id}: {e}");
+            return fail_response(StandardErrorCode::TRUST_FAIL);
+        }
+        Err(e) => {
+            tracing::error!("Trust request key save worker failed for {app_instance_id}: {e}");
+            return fail_response(StandardErrorCode::TRUST_FAIL);
+        }
     }
     if bound_client_spki.is_some() {
         routing.sync_manager.close_plaintext_ws(&app_instance_id);
@@ -204,12 +211,14 @@ pub(super) async fn trust(
     let host = headers
         .get("crosspaste-host")
         .and_then(|value| value.to_str().ok());
-    routing.trust_peer_from_pairing(
-        &app_instance_id,
-        host,
-        pre_registered,
-        remote_address.as_deref(),
-    );
+    routing
+        .trust_peer_from_pairing_async(
+            &app_instance_id,
+            host,
+            pre_registered,
+            remote_address.as_deref(),
+        )
+        .await;
 
     success_json(trust_response)
 }

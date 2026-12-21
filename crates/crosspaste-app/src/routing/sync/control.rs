@@ -97,11 +97,14 @@ pub(super) async fn heartbeat_sync_info(
         );
         sync_info.app_info.app_instance_id = app_instance_id.clone();
     }
-    routing.sync_manager.trust_sync_info(
-        &sync_info,
-        request_host(&headers).as_deref(),
-        remote_address.as_deref(),
-    );
+    routing
+        .sync_manager
+        .trust_sync_info_async(
+            &sync_info,
+            request_host(&headers).as_deref(),
+            remote_address.as_deref(),
+        )
+        .await;
     tracing::info!(
         "{app_instance_id} heartbeat to {} success",
         routing.app_info.app_instance_id

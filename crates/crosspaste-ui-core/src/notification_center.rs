@@ -25,6 +25,7 @@ use crate::i18n::{I18nCatalog, LocalizationService, TextArg};
 use crate::notifications::{
     DEFAULT_NOTIFICATION_DURATION_MS, NotificationMessageType, NotificationService,
 };
+use crate::subscription::{dispatch_listener_blocking, wait_cancelled};
 
 pub const NOTIFICATION_CENTER_FILE_NAME: &str = "notifications.json";
 const MAX_ENTRIES: usize = 100;
@@ -249,6 +250,7 @@ pub struct NotificationCenterService {
     state: Mutex<CenterState>,
     revision: AtomicU64,
     tx: watch::Sender<(u64, Option<Vec<SavedNotificationRecord>>)>,
+    host_cancel_tx: watch::Sender<bool>,
     runtime: Handle,
 }
 
@@ -271,14 +273,21 @@ impl NotificationCenterService {
         runtime: Handle,
     ) -> Self {
         let (tx, _) = watch::channel((0u64, None));
+        let (host_cancel_tx, _) = watch::channel(false);
         Self {
             storage,
             localization,
             state: Mutex::new(CenterState { history: None }),
             revision: AtomicU64::new(0),
             tx,
+            host_cancel_tx,
             runtime,
         }
+    }
+
+    /// Cancels all active subscriptions spawned by this service (called from `AppHost::shutdown`).
+    pub fn shutdown(&self) {
+        let _ = self.host_cancel_tx.send_replace(true);
     }
 
     /// Loads `notifications.json` from disk if not yet loaded, quarantining corrupt JSON.
@@ -387,31 +396,59 @@ impl NotificationCenterService {
         let initial_snapshot = self.current_snapshot();
         let localization = self.localization.clone();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut host_cancel_rx = self.host_cancel_tx.subscribe();
+        let cancelled = Arc::new(AtomicBool::new(*host_cancel_rx.borrow()));
+        if cancelled.load(Ordering::SeqCst) {
+            return NotificationCenterSubscriptionHandle {
+                cancelled,
+                cancel_tx: None,
+            };
+        }
         let cancelled_clone = cancelled.clone();
 
         self.runtime.spawn(async move {
-            if !cancelled_clone.load(Ordering::SeqCst) {
-                listener.on_snapshot(initial_snapshot);
+            if !dispatch_listener_blocking(
+                &listener,
+                &cancelled_clone,
+                &mut cancel_rx,
+                &mut host_cancel_rx,
+                move |l| l.on_snapshot(initial_snapshot),
+            )
+            .await
+            {
+                return;
             }
             loop {
-                tokio::select! {
+                let snap = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => break,
+                    _ = wait_cancelled(&mut host_cancel_rx) => {
+                        cancelled_clone.store(true, Ordering::SeqCst);
+                        break;
+                    }
                     changed = rx.changed() => {
                         if changed.is_err() || cancelled_clone.load(Ordering::SeqCst) {
                             break;
                         }
                         let (rev, records) = rx.borrow_and_update().clone();
-                        let snap = build_snapshot_with_locale(
+                        build_snapshot_with_locale(
                             &localization.current_locale().locale,
                             rev,
                             records.as_deref(),
                             now_epoch_millis(),
-                        );
-                        listener.on_snapshot(snap);
+                        )
                     }
-                    _ = cancel_rx.changed() => {
-                        break;
-                    }
+                };
+                if !dispatch_listener_blocking(
+                    &listener,
+                    &cancelled_clone,
+                    &mut cancel_rx,
+                    &mut host_cancel_rx,
+                    move |l| l.on_snapshot(snap),
+                )
+                .await
+                {
+                    break;
                 }
             }
         });

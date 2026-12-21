@@ -212,36 +212,34 @@ fn external_record_directories(
 /// Managed files and images (including managed `.crosspaste-push`/`.crosspaste-pull` receives
 /// where `base_path` is `None`) persist their full relative path in SQLite and are NEVER moved.
 pub(crate) fn relocate_paste_auxiliary_dirs(
-    old_paste: &PasteData,
+    id: i64,
+    app_instance_id: &str,
+    old_create_time: i64,
+    remote: bool,
+    appear_item: &PasteItem,
     new_create_time: i64,
     provider: &UserDataPathProvider,
 ) {
-    if old_paste.id <= 0 || !is_safe_single_path_segment(&old_paste.app_instance_id) {
+    if id <= 0 || !is_safe_single_path_segment(app_instance_id) {
         return;
     }
     let target_date = local_ymd(new_create_time);
-    let source_dates = local_ymd_with_neighbors(old_paste.create_time);
-    let id_str = old_paste.id.to_string();
+    let source_dates = local_ymd_with_neighbors(old_create_time);
+    let id_str = id.to_string();
 
     // 1. OpenGraph preview directory for URL pastes: search `[current, prev, next]` calendar dates
     //    so a prior timezone shift does not leave the preview stranded when re-timestamped later.
-    if old_paste
-        .appear_items()
-        .any(|item| matches!(item, PasteItem::Url(_)) && item.marketing_path().is_none())
-    {
+    if matches!(appear_item, PasteItem::Url(_)) && appear_item.marketing_path().is_none() {
         let og_root = provider.resolve(AppFileType::OpenGraph);
         let new_og = og_root
-            .join(&old_paste.app_instance_id)
+            .join(app_instance_id)
             .join(&target_date)
             .join(&id_str);
         for src_date in &source_dates {
             if src_date == &target_date {
                 continue;
             }
-            let old_og = og_root
-                .join(&old_paste.app_instance_id)
-                .join(src_date)
-                .join(&id_str);
+            let old_og = og_root.join(app_instance_id).join(src_date).join(&id_str);
             if relocate_dir_strictly_under(&og_root, &old_og, &new_og) {
                 break;
             }
@@ -249,28 +247,20 @@ pub(crate) fn relocate_paste_auxiliary_dirs(
     }
 
     // 2. External-receive ownership marker directories ONLY (never managed receives where
-    //    `external_receive_base` is `None`).
-    if old_paste.remote
-        && external_receive_base(old_paste).is_some()
-        && let Some(item) = old_paste
-            .appear_items()
-            .find(|item| matches!(item, PasteItem::Files(_) | PasteItem::Images(_)))
+    //    `base_path` is `None` or blank).
+    if remote
+        && external_receive_base_of_item(appear_item).is_some()
+        && matches!(appear_item, PasteItem::Files(_) | PasteItem::Images(_))
     {
-        let root = provider.resolve(app_file_type(item));
-        let new_paste_dir = root
-            .join(&old_paste.app_instance_id)
-            .join(&target_date)
-            .join(&id_str);
+        let root = provider.resolve(app_file_type(appear_item));
+        let new_paste_dir = root.join(app_instance_id).join(&target_date).join(&id_str);
         for kind in [ExternalReceiveKind::Push, ExternalReceiveKind::Pull] {
             let new_marker = new_paste_dir.join(kind.marker());
             for src_date in &source_dates {
                 if src_date == &target_date {
                     continue;
                 }
-                let old_paste_dir = root
-                    .join(&old_paste.app_instance_id)
-                    .join(src_date)
-                    .join(&id_str);
+                let old_paste_dir = root.join(app_instance_id).join(src_date).join(&id_str);
                 let old_marker = old_paste_dir.join(kind.marker());
                 if relocate_dir_strictly_under(&root, &old_marker, &new_marker) {
                     // Prune old `<id>` dir only if empty.
@@ -280,6 +270,17 @@ pub(crate) fn relocate_paste_auxiliary_dirs(
             }
         }
     }
+}
+
+fn external_receive_base_of_item(item: &PasteItem) -> Option<&Path> {
+    let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
+        return None;
+    };
+    files
+        .base_path
+        .as_deref()
+        .filter(|base| !base.trim().is_empty())
+        .map(Path::new)
 }
 
 fn external_receive_base(paste: &PasteData) -> Option<&Path> {

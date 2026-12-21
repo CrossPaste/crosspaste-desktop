@@ -5,7 +5,7 @@
 //! `showToken`), deferred with the v2 fallback, and `showPairingCode`, which comes with the
 //! pairing UI.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crosspaste_core::net::ws::message_type;
@@ -29,6 +29,10 @@ pub struct SyncDeviceManager {
     sync_client_api: Arc<SyncClientApi>,
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
     ws_sessions: Arc<WsSessionManager>,
+    /// Blocking-pool-only gate shared with [`crate::sync::sync_manager::SyncManager`] to serialize
+    /// peer-row inserts/updates against `remove_device` deletions without holding the in-memory
+    /// `removing_devices` lock across SQLite I/O.
+    peer_write_gate: Arc<Mutex<()>>,
 }
 
 impl SyncDeviceManager {
@@ -45,7 +49,13 @@ impl SyncDeviceManager {
             sync_client_api,
             sync_runtime_info_dao,
             ws_sessions,
+            peer_write_gate: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Returns the blocking-pool gate that serializes peer storage writes against device removal.
+    pub fn peer_write_gate(&self) -> Arc<Mutex<()>> {
+        self.peer_write_gate.clone()
     }
 
     pub fn update_allow_send(&self, info: &SyncRuntimeInfo, allow_send: bool) -> Result<()> {
@@ -128,9 +138,23 @@ impl SyncDeviceManager {
         }
 
         self.ws_sessions.close_peer(peer);
-        self.secure_store.delete_crypt_public_key(peer)?;
-        self.sync_runtime_info_dao.delete_sync_runtime_info(peer)?;
-        self.paste_dao.delete_remote_paste_cursors(peer)
+        let peer_owned = peer.clone();
+        let peer_write_gate = self.peer_write_gate.clone();
+        let secure_store = self.secure_store.clone();
+        let sync_runtime_info_dao = self.sync_runtime_info_dao.clone();
+        let paste_dao = self.paste_dao.clone();
+        tokio::task::spawn_blocking(move || {
+            let _gate = crate::concurrency::lock(&peer_write_gate);
+            secure_store.delete_crypt_public_key(&peer_owned)?;
+            sync_runtime_info_dao.delete_sync_runtime_info(&peer_owned)?;
+            paste_dao.delete_remote_paste_cursors(&peer_owned)
+        })
+        .await
+        .map_err(|e| {
+            crosspaste_storage::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                format!("remove_device storage worker failed: {e}"),
+            )))
+        })?
     }
 }
 

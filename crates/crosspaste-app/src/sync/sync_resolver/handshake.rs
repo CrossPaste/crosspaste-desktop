@@ -110,7 +110,8 @@ impl SyncResolver {
                 self.ws_sessions().close_peer(&info.app_instance_id);
             }
             return if decision.persist_state {
-                self.update_connect_state(info, decision.target_state)
+                self.update_connect_state_async(info, decision.target_state)
+                    .await
             } else {
                 Ok(decision.target_state)
             };
@@ -170,7 +171,9 @@ impl SyncResolver {
                     "{} unreachable outbound, marking CONNECTED via inbound WebSocket",
                     info.app_instance_id
                 );
-                return self.update_connect_state(info, sync_state::CONNECTED);
+                return self
+                    .update_connect_state_async(info, sync_state::CONNECTED)
+                    .await;
             }
         }
 
@@ -193,7 +196,8 @@ impl SyncResolver {
                 info.app_instance_id
             );
             if info.connect_state != sync_state::DISCONNECTED {
-                self.update_connect_state(info, sync_state::DISCONNECTED)?;
+                self.update_connect_state_async(info, sync_state::DISCONNECTED)
+                    .await?;
             }
             return Ok(sync_state::DISCONNECTED);
         }
@@ -210,7 +214,8 @@ impl SyncResolver {
                         info.app_instance_id,
                         info.host_info_list
                     );
-                    self.update_connect_state(info, sync_state::DISCONNECTED)?;
+                    self.update_connect_state_async(info, sync_state::DISCONNECTED)
+                        .await?;
                 }
                 Ok(sync_state::DISCONNECTED)
             }
@@ -226,7 +231,8 @@ impl SyncResolver {
                         info.app_instance_id
                     );
                 }
-                self.update_connect_state_at(info, sync_state::INCOMPATIBLE, &host, prefix)
+                self.update_connect_state_at_async(info, sync_state::INCOMPATIBLE, &host, prefix)
+                    .await
             }
             DiscoverOutcome::ProceedToAuthenticate => {
                 let (host_info, version_relation) =
@@ -235,7 +241,8 @@ impl SyncResolver {
                 let host = host_info.host_address;
                 let prefix = Some(host_info.network_prefix_length);
                 tracing::info!("{} {host} to connecting", info.app_instance_id);
-                self.update_connect_state_at(info, sync_state::CONNECTING, &host, prefix)?;
+                self.update_connect_state_at_async(info, sync_state::CONNECTING, &host, prefix)
+                    .await?;
                 self.authenticate(info, &host, prefix, callback).await
             }
         }
@@ -260,23 +267,32 @@ impl SyncResolver {
         match decide_authenticate_outcome(heartbeat_state) {
             AuthenticateDecision::MarkConnectedAndUpgradeWs => {
                 tracing::info!("heartbeat success {app_instance_id} {host} {}", info.port);
-                let state =
-                    self.update_connect_state_at(info, sync_state::CONNECTED, host, prefix)?;
+                let state = self
+                    .update_connect_state_at_async(info, sync_state::CONNECTED, host, prefix)
+                    .await?;
                 self.attempt_websocket_upgrade(info, host);
                 Ok(state)
             }
             AuthenticateDecision::RevokeKeyAndToUnverified => {
                 tracing::info!("heartbeat key mismatch {app_instance_id}, re-authenticating");
-                self.secure_store.delete_crypt_public_key(app_instance_id)?;
+                let store = self.secure_store.clone();
+                let peer_id = app_instance_id.to_owned();
+                tokio::task::spawn_blocking(move || store.delete_crypt_public_key(&peer_id))
+                    .await
+                    .map_err(|e| {
+                        super::blocking_join_error("delete_crypt_public_key worker failed", e)
+                    })??;
                 self.to_unverified(info, host, prefix).await
             }
             AuthenticateDecision::MarkIncompatible => {
-                self.update_connect_state_at(info, sync_state::INCOMPATIBLE, host, prefix)
+                self.update_connect_state_at_async(info, sync_state::INCOMPATIBLE, host, prefix)
+                    .await
             }
             // At the address actually tried: reverting to the snapshot's address would make
             // the address flip within one pass, which the handler reads as a change.
             AuthenticateDecision::MarkDisconnected => {
-                self.update_connect_state_at(info, sync_state::DISCONNECTED, host, prefix)
+                self.update_connect_state_at_async(info, sync_state::DISCONNECTED, host, prefix)
+                    .await
             }
         }
     }
@@ -291,7 +307,9 @@ impl SyncResolver {
     ) -> Result<i32> {
         let target_port = port(info);
         if self.is_self_endpoint(host, target_port) {
-            return self.update_connect_state(info, sync_state::DISCONNECTED);
+            return self
+                .update_connect_state_async(info, sync_state::DISCONNECTED)
+                .await;
         }
         let telnet = self
             .telnet_helper
@@ -312,7 +330,8 @@ impl SyncResolver {
                         telnet.and_then(|r| r.peer_app_instance_id),
                     );
                 }
-                self.update_connect_state(info, sync_state::DISCONNECTED)
+                self.update_connect_state_async(info, sync_state::DISCONNECTED)
+                    .await
             }
             ToUnverifiedDecision::Unverified => {
                 tracing::info!(
@@ -320,10 +339,12 @@ impl SyncResolver {
                     info.app_instance_id,
                     info.port
                 );
-                self.update_connect_state_at(info, sync_state::UNVERIFIED, host, prefix)
+                self.update_connect_state_at_async(info, sync_state::UNVERIFIED, host, prefix)
+                    .await
             }
             ToUnverifiedDecision::Incompatible => {
-                self.update_connect_state_at(info, sync_state::INCOMPATIBLE, host, prefix)
+                self.update_connect_state_at_async(info, sync_state::INCOMPATIBLE, host, prefix)
+                    .await
             }
         }
     }
@@ -336,11 +357,15 @@ impl SyncResolver {
         callback: &ResolveCallback,
     ) -> Result<i32> {
         let Some(host) = &info.connect_host_address else {
-            return self.update_connect_state(info, sync_state::DISCONNECTED);
+            return self
+                .update_connect_state_async(info, sync_state::DISCONNECTED)
+                .await;
         };
         let target_port = port(info);
         if self.is_self_endpoint(host, target_port) {
-            return self.update_connect_state(info, sync_state::DISCONNECTED);
+            return self
+                .update_connect_state_async(info, sync_state::DISCONNECTED)
+                .await;
         }
         let prefix = info.connect_network_prefix_length;
         // Pairing v3 saves the peer's key outside the resolver; the refresh that follows
@@ -370,7 +395,8 @@ impl SyncResolver {
                         telnet.and_then(|r| r.peer_app_instance_id),
                     );
                 }
-                self.update_connect_state(info, sync_state::DISCONNECTED)
+                self.update_connect_state_async(info, sync_state::DISCONNECTED)
+                    .await
             }
             ResolveUnverifiedDecision::KeepUnverified { relation } => {
                 callback.update_version_relation(relation);
@@ -378,7 +404,8 @@ impl SyncResolver {
             }
             ResolveUnverifiedDecision::MarkIncompatible { relation } => {
                 callback.update_version_relation(relation);
-                self.update_connect_state_at(info, sync_state::INCOMPATIBLE, host, prefix)
+                self.update_connect_state_at_async(info, sync_state::INCOMPATIBLE, host, prefix)
+                    .await
             }
         }
     }
@@ -513,11 +540,18 @@ impl SyncResolver {
             }
             VerifyHeartbeatDecision::RevokeKeyAndToUnverified => {
                 tracing::info!("connection key mismatch {app_instance_id}, re-authenticating");
-                self.secure_store.delete_crypt_public_key(app_instance_id)?;
+                let store = self.secure_store.clone();
+                let peer_id = app_instance_id.to_owned();
+                tokio::task::spawn_blocking(move || store.delete_crypt_public_key(&peer_id))
+                    .await
+                    .map_err(|e| {
+                        super::blocking_join_error("delete_crypt_public_key worker failed", e)
+                    })??;
                 self.to_unverified(info, host, prefix).await
             }
             VerifyHeartbeatDecision::MarkIncompatible => {
-                self.update_connect_state_at(info, sync_state::INCOMPATIBLE, host, prefix)
+                self.update_connect_state_at_async(info, sync_state::INCOMPATIBLE, host, prefix)
+                    .await
             }
             VerifyHeartbeatDecision::SwitchViaDiscovery => {
                 // Switch in the same pass instead of showing a disconnect first: an address

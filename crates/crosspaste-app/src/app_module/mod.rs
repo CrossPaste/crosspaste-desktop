@@ -9,6 +9,7 @@ mod control;
 mod paste;
 mod storage;
 mod sync;
+pub use self::sync::PasteSender;
 #[cfg(test)]
 mod tests;
 
@@ -352,6 +353,12 @@ impl AppModule {
     /// Explicitly send a loaded local non-file paste to one peer through this running
     /// application's peer sessions.
     #[allow(dead_code)] // Used for explicit per-peer sends once the UI exposes them.
+    /// Returns a cloned handle that can send local pastes to a specific peer without holding a
+    /// borrow on `AppModule` across async network I/O.
+    pub fn paste_sender(&self) -> PasteSender {
+        self.sync.paste_sender(&self.storage)
+    }
+
     pub async fn send_paste(&self, paste_id: i64, peer: &str) -> ClientApiResult<()> {
         self.sync.send_paste(paste_id, peer).await
     }

@@ -582,6 +582,10 @@ where
         match cancel {
             Some((flag, notify)) => {
                 let notified = notify.notified();
+                tokio::pin!(notified);
+                // Register waiter BEFORE checking `flag` so a concurrent `notify_waiters()`
+                // cannot be missed between the atomic load and the first poll.
+                notified.as_mut().enable();
                 if flag.load(Ordering::Acquire) {
                     return;
                 }

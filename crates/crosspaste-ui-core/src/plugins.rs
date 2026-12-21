@@ -27,6 +27,7 @@ use crate::model::PasteKind;
 use crate::notifications::{
     DEFAULT_NOTIFICATION_DURATION_MS, NotificationMessageType, NotificationService,
 };
+use crate::subscription::{dispatch_listener_blocking, wait_cancelled};
 
 /// One localized submenu action declared by a plugin manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,12 +88,16 @@ pub trait PluginsListener: Send + Sync + 'static {
 /// Active plugins subscription. Dropping or calling [`Self::cancel`] stops delivery.
 pub struct PluginsSubscriptionHandle {
     cancelled: Arc<AtomicBool>,
+    cancel_tx: Option<watch::Sender<bool>>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl PluginsSubscriptionHandle {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(tx) = &self.cancel_tx {
+            let _ = tx.send_replace(true);
+        }
         if let Some(task) = self
             .task
             .lock()
@@ -271,36 +276,54 @@ impl PluginsService {
     }
 
     pub fn subscribe(&self, listener: Arc<dyn PluginsListener>) -> PluginsSubscriptionHandle {
-        let cancelled = Arc::new(AtomicBool::new(false));
         let mut rx = self.snapshot_tx.subscribe();
-        let mut cancel_rx = self.host_cancel_tx.subscribe();
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let mut host_cancel_rx = self.host_cancel_tx.subscribe();
+        let cancelled = Arc::new(AtomicBool::new(*host_cancel_rx.borrow()));
+        if cancelled.load(Ordering::SeqCst) {
+            return PluginsSubscriptionHandle {
+                cancelled,
+                cancel_tx: None,
+                task: Mutex::new(None),
+            };
+        }
         let initial = rx.borrow_and_update().clone();
-        if !cancelled.load(Ordering::SeqCst) {
+        if !cancelled.load(Ordering::SeqCst) && !*host_cancel_rx.borrow() {
             listener.on_plugins_changed(initial);
         }
         let cancelled_for_task = cancelled.clone();
         let task = self.runtime.spawn(async move {
             loop {
-                tokio::select! {
-                    _ = cancel_rx.changed() => {
-                        if *cancel_rx.borrow() {
-                            break;
-                        }
+                let snapshot = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => break,
+                    _ = wait_cancelled(&mut host_cancel_rx) => {
+                        cancelled_for_task.store(true, Ordering::SeqCst);
+                        break;
                     }
                     changed = rx.changed() => {
                         if changed.is_err() || cancelled_for_task.load(Ordering::SeqCst) {
                             break;
                         }
-                        let snapshot = rx.borrow_and_update().clone();
-                        if !cancelled_for_task.load(Ordering::SeqCst) {
-                            listener.on_plugins_changed(snapshot);
-                        }
+                        rx.borrow_and_update().clone()
                     }
+                };
+                if !dispatch_listener_blocking(
+                    &listener,
+                    &cancelled_for_task,
+                    &mut cancel_rx,
+                    &mut host_cancel_rx,
+                    move |l| l.on_plugins_changed(snapshot),
+                )
+                .await
+                {
+                    break;
                 }
             }
         });
         PluginsSubscriptionHandle {
             cancelled,
+            cancel_tx: Some(cancel_tx),
             task: Mutex::new(Some(task)),
         }
     }

@@ -402,12 +402,15 @@ impl CleanScheduler {
     }
 }
 
+type PendingDeleteHandles = HashMap<i64, Vec<(u64, AbortHandle)>>;
+
 /// Manages delayed cut-paste deletions (`DELAYED_DELETE_PASTE_TASK`), including restart recovery,
 /// undo cancellation, and clean shutdown aborting.
 pub struct DelayedDeleteCoordinator {
     paste_dao: Arc<SqlPasteDao>,
     task_dao: Arc<SqlTaskDao>,
-    pending: Arc<StdMutex<HashMap<i64, Vec<AbortHandle>>>>,
+    next_token: std::sync::atomic::AtomicU64,
+    pending: Arc<StdMutex<PendingDeleteHandles>>,
 }
 
 impl DelayedDeleteCoordinator {
@@ -415,6 +418,7 @@ impl DelayedDeleteCoordinator {
         Self {
             paste_dao,
             task_dao,
+            next_token: std::sync::atomic::AtomicU64::new(1),
             pending: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
@@ -473,7 +477,7 @@ impl DelayedDeleteCoordinator {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&paste_id)
         {
-            for handle in handles {
+            for (_, handle) in handles {
                 handle.abort();
             }
         }
@@ -491,7 +495,7 @@ impl DelayedDeleteCoordinator {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
         for handles in pending.into_values() {
-            for handle in handles {
+            for (_, handle) in handles {
                 handle.abort();
             }
         }
@@ -505,9 +509,18 @@ impl DelayedDeleteCoordinator {
         delay: Duration,
         already_executing: bool,
     ) {
+        let token = self
+            .next_token
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let pending_map = self.pending.clone();
         let paste_dao = self.paste_dao.clone();
         let task_dao = self.task_dao.clone();
+        // Hold `self.pending` while spawning + inserting so a zero-delay task cannot complete and
+        // run its cleanup before its `(token, AbortHandle)` entry is recorded.
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let handle = runtime.spawn(async move {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
@@ -527,17 +540,20 @@ impl DelayedDeleteCoordinator {
                 }
             })
             .await;
-            pending_map
+            let mut map = pending_map
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&paste_id);
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entries) = map.get_mut(&paste_id) {
+                entries.retain(|(entry_token, _)| *entry_token != token);
+                if entries.is_empty() {
+                    map.remove(&paste_id);
+                }
+            }
         });
-        self.pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        pending
             .entry(paste_id)
             .or_default()
-            .push(handle.abort_handle());
+            .push((token, handle.abort_handle()));
     }
 }
 
@@ -1324,5 +1340,78 @@ mod tests {
         assert_eq!(reclaimed, 1_000);
         assert!(external_file.exists());
         assert!(f.paste_dao.get_deleted_paste_ids().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delayed_delete_coordinator_handles_zero_delay_and_preserves_newer_token() {
+        let f = Fixture::new(AppConfig::default());
+        let paste_id = f
+            .paste_dao
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: "local".into(),
+                    paste_type: PasteType::TEXT.code,
+                    paste_appear_item: Some(PasteItem::Text(create::text(
+                        Vec::new(),
+                        "delayed".into(),
+                        None,
+                    ))),
+                    size: 7,
+                    hash: "h-delayed-coord".into(),
+                    create_time: now_epoch_millis(),
+                    ..PasteData::default()
+                },
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+        let coord = DelayedDeleteCoordinator::new(f.paste_dao.clone(), f.task_dao.clone());
+        let handle = tokio::runtime::Handle::current();
+
+        // Schedule a long-lived task, then a zero-delay task for the same paste_id.
+        let long_task = f
+            .task_dao
+            .create_task(
+                Some(paste_id),
+                task_type::DELAYED_DELETE_PASTE_TASK,
+                &PasteTaskExtraInfo::Base(Default::default()),
+            )
+            .unwrap();
+        let fast_task = f
+            .task_dao
+            .create_task(
+                Some(paste_id),
+                task_type::DELAYED_DELETE_PASTE_TASK,
+                &PasteTaskExtraInfo::Base(Default::default()),
+            )
+            .unwrap();
+        coord.spawn_task(&handle, paste_id, long_task, Duration::from_secs(60), false);
+        coord.spawn_task(&handle, paste_id, fast_task, Duration::ZERO, false);
+
+        // Wait until the zero-delay task finishes and removes only its own token.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let count = coord
+                .pending
+                .lock()
+                .unwrap()
+                .get(&paste_id)
+                .map_or(0, Vec::len);
+            if count == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected fast task to clean up only its own entry, remaining={count}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // The long task's handle must still be tracked and abortable.
+        assert_eq!(
+            coord.pending.lock().unwrap().get(&paste_id).unwrap().len(),
+            1
+        );
+        coord.abort_all();
+        assert!(coord.pending.lock().unwrap().is_empty());
     }
 }
