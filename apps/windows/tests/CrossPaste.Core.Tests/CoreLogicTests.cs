@@ -3055,6 +3055,30 @@ public sealed class CoreLogicTests
     }
 
     [Fact]
+    public void UpdateCheckStore_TryValidateHttpUrl_RejectsNonHttpSchemesAndControlChars()
+    {
+        Assert.True(UpdateCheckStore.TryValidateHttpUrl("https://crosspaste.com/releases", out var httpsUrl));
+        Assert.Equal("https://crosspaste.com/releases", httpsUrl);
+        Assert.True(UpdateCheckStore.TryValidateHttpUrl("http://example.test/notes", out var httpUrl));
+        Assert.Equal("http://example.test/notes", httpUrl);
+
+        foreach (var bad in new[]
+        {
+            null,
+            "",
+            "   ",
+            "file:///C:/Windows/System32/cmd.exe",
+            "ms-msdt:/id PCWDiagnostic",
+            "javascript:alert(1)",
+            "ftp://files.example.com/pub",
+            "https://crosspaste.com/\r\nevil",
+        })
+        {
+            Assert.False(UpdateCheckStore.TryValidateHttpUrl(bad, out _));
+        }
+    }
+
+    [Fact]
     public void UpdateCheckStore_TryBuildManualProxyUri_HandlesHttpSocksIpv6AndInvalid()
     {
         var baseSettings = SettingsStore.DefaultSnapshot();

@@ -1,6 +1,8 @@
 //! Port of the desktop path providers (`DesktopAppPathProvider`,
 //! `DesktopUserDataPathProvider`, `UserDataPathProvider`).
 
+#[cfg(any(target_os = "linux", test))]
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -59,24 +61,52 @@ fn non_empty_home(home: Option<PathBuf>) -> io::Result<PathBuf> {
 pub fn downloads_dir() -> io::Result<PathBuf> {
     let home = home_dir()?;
     #[cfg(target_os = "linux")]
-    if let Ok(config) = std::fs::read_to_string(home.join(".config/user-dirs.dirs"))
-        && let Some(value) = config
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("XDG_DOWNLOAD_DIR="))
+    if let Some(dir) =
+        resolve_xdg_download_dir(&home, std::env::var_os("XDG_CONFIG_HOME").as_deref())
     {
-        let value = value
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .unwrap_or(value);
-        let value = value
-            .replace("${HOME}", &home.to_string_lossy())
-            .replace("$HOME", &home.to_string_lossy());
-        let path = PathBuf::from(value);
-        if path.is_absolute() {
-            return Ok(path);
-        }
+        return Ok(dir);
     }
     Ok(home.join("Downloads"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_xdg_download_dir(home: &Path, xdg_config_home: Option<&OsStr>) -> Option<PathBuf> {
+    let config_root = xdg_config_home
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join(".config"));
+    let config = std::fs::read_to_string(config_root.join("user-dirs.dirs")).ok()?;
+    parse_xdg_download_dir(&config, home)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_xdg_download_dir(config: &str, home: &Path) -> Option<PathBuf> {
+    let raw = config
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .find_map(|line| line.strip_prefix("XDG_DOWNLOAD_DIR="))?;
+    let value = raw
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(raw);
+    if value == "$HOME" || value == "${HOME}" {
+        return Some(home.to_path_buf());
+    }
+    if let Some(rel) = value
+        .strip_prefix("$HOME/")
+        .or_else(|| value.strip_prefix("${HOME}/"))
+    {
+        let rel = rel.trim_start_matches('/');
+        return Some(if rel.is_empty() {
+            home.to_path_buf()
+        } else {
+            home.join(rel)
+        });
+    }
+    let path = PathBuf::from(value);
+    path.is_absolute().then_some(path)
 }
 
 /// Kotlin `AppInfo.userName`: the last component of `user.home`. Names the keychain account.
@@ -218,5 +248,70 @@ mod tests {
             ..AppConfig::default()
         };
         assert_eq!(storage_root(user, &custom), user);
+    }
+
+    #[test]
+    fn resolve_xdg_download_dir_honors_absolute_xdg_config_home_and_expands_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let default_cfg = home.join(".config");
+        let custom_cfg = dir.path().join("custom-config");
+        std::fs::create_dir_all(&default_cfg).unwrap();
+        std::fs::create_dir_all(&custom_cfg).unwrap();
+
+        std::fs::write(
+            default_cfg.join("user-dirs.dirs"),
+            "# comment\nXDG_DOWNLOAD_DIR=\"$HOME/Default Downloads\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            custom_cfg.join("user-dirs.dirs"),
+            "XDG_DOWNLOAD_DIR=\"${HOME}/Custom Downloads\"\n",
+        )
+        .unwrap();
+
+        // Absolute XDG_CONFIG_HOME takes precedence over ~/.config.
+        assert_eq!(
+            resolve_xdg_download_dir(&home, Some(custom_cfg.as_os_str())),
+            Some(home.join("Custom Downloads"))
+        );
+        // Relative XDG_CONFIG_HOME is ignored per XDG Base Directory Specification.
+        assert_eq!(
+            resolve_xdg_download_dir(&home, Some(OsStr::new("relative/config"))),
+            Some(home.join("Default Downloads"))
+        );
+        assert_eq!(
+            resolve_xdg_download_dir(&home, None),
+            Some(home.join("Default Downloads"))
+        );
+
+        assert_eq!(
+            parse_xdg_download_dir("XDG_DOWNLOAD_DIR=\"$HOME\"", &home),
+            Some(home.clone())
+        );
+        assert_eq!(
+            parse_xdg_download_dir("XDG_DOWNLOAD_DIR=\"$HOME//Downloads\"", &home),
+            Some(home.join("Downloads"))
+        );
+        assert_eq!(
+            parse_xdg_download_dir("XDG_DOWNLOAD_DIR=\"${HOME}//Documents/Incoming\"", &home),
+            Some(home.join("Documents/Incoming"))
+        );
+        assert_eq!(
+            parse_xdg_download_dir("XDG_DOWNLOAD_DIR=\"$HOME//\"", &home),
+            Some(home.clone())
+        );
+        let abs_dir = dir.path().join("downloads");
+        assert_eq!(
+            parse_xdg_download_dir(
+                &format!("XDG_DOWNLOAD_DIR=\"{}\"", abs_dir.display()),
+                &home
+            ),
+            Some(abs_dir)
+        );
+        assert_eq!(
+            parse_xdg_download_dir("XDG_DOWNLOAD_DIR=\"relative/downloads\"", &home),
+            None
+        );
     }
 }

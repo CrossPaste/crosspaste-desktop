@@ -219,6 +219,64 @@ const fn classify_portal_open_response(response_code: u32) -> PortalOpenOutcome 
     }
 }
 
+/// Validates and normalizes an external URL before opening it via the XDG OpenURI portal or
+/// `xdg-open`, enforcing an explicit scheme whitelist (`http://`, `https://`, `mailto:`, `ftp://`)
+/// matching Windows `OpenTargetResolver` and macOS `PasteFileKindHelper`.
+///
+/// Bare host/path strings without a scheme (e.g. `"crosspaste.com/docs"`,
+/// `"example.com/docs?next=https://other.example"`, or IDN hosts like `"हिन्दी.भारत"`) are
+/// normalized to `https://...` only when the authority before the first `/`, `?`, or `#` passes
+/// IDNA-aware [`crosspaste_ui_core::is_valid_bare_domain_host`]. Relative paths
+/// (`reports/summary.pdf`, `../notes.txt`), disallowed schemes (`file://`, `smb://`, `javascript:`),
+/// control characters, and local filesystem paths are rejected and never routed to local file opening.
+pub fn normalize_external_url(raw_url: &str) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Invalid external URL".to_owned());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("mailto:") {
+        if rest.is_empty() {
+            return Err("Invalid mailto URL".to_owned());
+        }
+        return Ok(trimmed.to_owned());
+    }
+    for prefix in ["http://", "https://", "ftp://"] {
+        if lower.starts_with(prefix) {
+            let after_scheme = &trimmed[prefix.len()..];
+            let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+            if authority.is_empty() {
+                return Err("Invalid external URL authority".to_owned());
+            }
+            return Ok(trimmed.to_owned());
+        }
+    }
+    // Check only the authority segment (before the first '/', '?', or '#') so query parameters
+    // like `?next=https://other.example` are allowed while explicit disallowed schemes and
+    // relative paths (`reports/summary.pdf`, `../notes.txt`) are rejected.
+    let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    if crosspaste_ui_core::is_valid_bare_domain_host(authority) {
+        return Ok(format!("https://{trimmed}"));
+    }
+    Err(format!("Disallowed URL scheme: {trimmed}"))
+}
+
+/// Opens an external URL strictly using the whitelisted schemes (`http`, `https`, `mailto`, `ftp`),
+/// never falling back to local file opening (`OpenFile`).
+pub fn open_external_url(raw_url: &str) -> Result<(), String> {
+    let normalized = normalize_external_url(raw_url)?;
+    if try_open_via_portal(&normalized, PortalOpenKind::Uri) == PortalOpenOutcome::Handled {
+        return Ok(());
+    }
+    spawn_xdg_open(&normalized)
+}
+
+/// Opens a local file or directory via `org.freedesktop.portal.OpenURI.OpenFile` (falling back
+/// to `xdg-open`), passing `path` verbatim so filenames with leading/trailing spaces are preserved.
+pub fn open_local_path(path: &str) -> Result<(), String> {
+    open_local_path_raw(path)
+}
+
 /// Opens a URL or local file/directory directly, using `org.freedesktop.portal.OpenURI`
 /// (`OpenURI` for web links, `OpenFile` for local files and directories) and keeping the D-Bus
 /// connection alive until `Request.Response` completes, falling back to `xdg-open` on failure.
@@ -231,10 +289,7 @@ pub fn open_external_target(target: &str) -> Result<(), String> {
     }
     let trimmed = target.trim();
     if is_web_uri(trimmed) {
-        if try_open_via_portal(trimmed, PortalOpenKind::Uri) == PortalOpenOutcome::Handled {
-            return Ok(());
-        }
-        return spawn_xdg_open(trimmed);
+        return open_external_url(trimmed);
     }
     if trimmed.is_empty() && !Path::new(target).exists() {
         return Err("Empty target".to_owned());
@@ -361,7 +416,10 @@ fn normalize_xdg_open_arg(target: &str) -> String {
 
 fn is_web_uri(target: &str) -> bool {
     let lower = target.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("ftp://")
 }
 
 fn try_open_via_portal(target: &str, kind: PortalOpenKind) -> PortalOpenOutcome {
@@ -561,5 +619,73 @@ mod tests {
             started.elapsed() < Duration::from_millis(600),
             "long-running launched app must not block past verify_window"
         );
+    }
+
+    #[test]
+    fn normalize_external_url_enforces_scheme_whitelist_and_bare_domains() {
+        assert_eq!(
+            normalize_external_url("https://crosspaste.com/docs").unwrap(),
+            "https://crosspaste.com/docs"
+        );
+        assert_eq!(
+            normalize_external_url("HTTP://example.com").unwrap(),
+            "HTTP://example.com"
+        );
+        assert_eq!(
+            normalize_external_url("mailto:support@crosspaste.com").unwrap(),
+            "mailto:support@crosspaste.com"
+        );
+        assert_eq!(
+            normalize_external_url("ftp://files.example.com/pub").unwrap(),
+            "ftp://files.example.com/pub"
+        );
+        assert_eq!(
+            normalize_external_url("crosspaste.com/docs").unwrap(),
+            "https://crosspaste.com/docs"
+        );
+        assert_eq!(
+            normalize_external_url("example.com/docs?next=https://other.example").unwrap(),
+            "https://example.com/docs?next=https://other.example"
+        );
+        assert_eq!(
+            normalize_external_url("192.168.1.10/status").unwrap(),
+            "https://192.168.1.10/status"
+        );
+        assert_eq!(
+            normalize_external_url("हिन्दी.भारत/मार्ग").unwrap(),
+            "https://हिन्दी.भारत/मार्ग"
+        );
+        assert_eq!(
+            normalize_external_url("தமிழ்.இந்தியா").unwrap(),
+            "https://தமிழ்.இந்தியா"
+        );
+        assert_eq!(
+            normalize_external_url("cafe\u{0301}.fr/menu").unwrap(),
+            "https://cafe\u{0301}.fr/menu"
+        );
+
+        for rejected in [
+            "",
+            "   ",
+            "file:///usr/bin/sh",
+            "file:///etc/passwd",
+            "/usr/bin/sh",
+            "reports/summary.pdf",
+            "../notes.txt",
+            "./notes.txt",
+            ".hidden/file.txt",
+            "foo..bar/baz",
+            "v1.0/notes",
+            "smb://host/share",
+            "javascript:alert(1)",
+            "https://",
+            "mailto:",
+            "https://example.com/\nfoo",
+        ] {
+            assert!(
+                normalize_external_url(rejected).is_err(),
+                "expected URL to be rejected: {rejected:?}"
+            );
+        }
     }
 }

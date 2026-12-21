@@ -695,7 +695,7 @@ pub fn build_exclude_app_picker_modal(ctrl: &Rc<MainWindowController>) -> gtk4::
                 Some(("Desktop Entry (*.desktop)", "*.desktop")),
                 Some(std::path::Path::new("/usr/share/applications")),
                 Box::new(move |path| {
-                    let path_ref = std::path::Path::new(&path);
+                    let path_ref = path.as_path();
                     let resolved = c2.resolve_linux_desktop_source(path_ref).or_else(|| {
                         let file_name = path_ref.file_name()?.to_str()?;
                         let content = std::fs::read_to_string(path_ref).ok()?;

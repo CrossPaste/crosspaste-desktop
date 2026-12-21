@@ -96,9 +96,25 @@ public final class UpdateCheckStore: ObservableObject {
         showUpdateDialog = false
     }
 
+    public nonisolated static func validatedReleasePageURL(candidate: String?, fallback: String) -> URL? {
+        if let valid = SparkleUpdaterBridge.validatedHttpURLString(from: candidate),
+           let url = URL(string: valid)
+        {
+            return url
+        }
+        if let validFallback = SparkleUpdaterBridge.validatedHttpURLString(from: fallback),
+           let url = URL(string: validFallback)
+        {
+            return url
+        }
+        return nil
+    }
+
     public func openReleasePage() {
-        let urlString = latestEvaluation?.releaseUrl ?? updateEndpoints().releasesUrl
-        if let url = URL(string: urlString) {
+        if let url = Self.validatedReleasePageURL(
+            candidate: latestEvaluation?.releaseUrl,
+            fallback: updateEndpoints().releasesUrl
+        ) {
             NSWorkspace.shared.open(url)
         }
         showUpdateDialog = false

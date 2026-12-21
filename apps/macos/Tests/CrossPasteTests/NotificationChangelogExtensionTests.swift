@@ -254,6 +254,50 @@ final class NotificationChangelogExtensionTests: XCTestCase {
         XCTAssertEqual(fake.interactiveCheckCount, 2)
     }
 
+    func testSparkleAndUpdateCheckStoreRejectNonHttpReleaseURLs() {
+        XCTAssertEqual(
+            SparkleUpdaterBridge.validatedHttpURLString(from: "https://crosspaste.com/releases"),
+            "https://crosspaste.com/releases"
+        )
+        XCTAssertEqual(
+            SparkleUpdaterBridge.validatedHttpURLString(from: "http://example.test/notes"),
+            "http://example.test/notes"
+        )
+
+        for rejected in [
+            nil,
+            "",
+            "   ",
+            "file:///Applications/Calculator.app",
+            "javascript:alert(1)",
+            "smb://host/share",
+            "ftp://files.example.com/pub",
+            "https://",
+            "https://crosspaste.com/\nfoo",
+        ] {
+            XCTAssertNil(
+                SparkleUpdaterBridge.validatedHttpURLString(from: rejected),
+                "Expected release URL to be rejected: \(String(describing: rejected))"
+            )
+        }
+
+        let fallback = "https://github.com/CrossPaste/crosspaste-desktop/releases"
+        XCTAssertEqual(
+            UpdateCheckStore.validatedReleasePageURL(
+                candidate: "file:///Applications/Calculator.app",
+                fallback: fallback
+            ),
+            URL(string: fallback)
+        )
+        XCTAssertEqual(
+            UpdateCheckStore.validatedReleasePageURL(
+                candidate: "https://crosspaste.com/releases/3.1.0",
+                fallback: fallback
+            ),
+            URL(string: "https://crosspaste.com/releases/3.1.0")
+        )
+    }
+
     // MARK: - Native macOS Vision OCR
 
     func testImageOCRServiceDefaultsToSystemAutomaticLanguageDetection() {

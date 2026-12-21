@@ -154,6 +154,38 @@ final class MacOSUxParityTests: XCTestCase {
         XCTAssertEqual(resultPayload?.filePaths, [fileA.path, fileB.path])
     }
 
+    func testMainWindowDropExtractorRejectsRemoteFileURLHosts() {
+        XCTAssertTrue(MainWindowDropExtractor.isLocalFileURL(URL(string: "file:///tmp/a.txt")!))
+        XCTAssertTrue(MainWindowDropExtractor.isLocalFileURL(URL(string: "file://localhost/tmp/a.txt")!))
+        XCTAssertTrue(MainWindowDropExtractor.isLocalFileURL(URL(string: "file://LOCALHOST/tmp/a.txt")!))
+        XCTAssertFalse(MainWindowDropExtractor.isLocalFileURL(URL(string: "file://otherhost/etc/passwd")!))
+        XCTAssertFalse(MainWindowDropExtractor.isLocalFileURL(URL(string: "file://192.168.1.5/share/a.txt")!))
+        XCTAssertFalse(MainWindowDropExtractor.isLocalFileURL(URL(string: "https://example.com/a.txt")!))
+
+        let remoteProvider = NSItemProvider()
+        remoteProvider.registerItem(
+            forTypeIdentifier: UTType.fileURL.identifier,
+            loadHandler: { completion, _, _ in
+                let data = Data("file://otherhost/etc/passwd".utf8)
+                completion?(data as NSData, nil)
+            }
+        )
+        let exp = expectation(description: "remote file URL rejected")
+        var resultPayload: DroppedPastePayload?
+        let started = MainWindowDropExtractor.startExtraction(
+            from: [remoteProvider],
+            source: "External"
+        ) { payload in
+            Task { @MainActor in
+                resultPayload = payload
+                exp.fulfill()
+            }
+        }
+        XCTAssertTrue(started)
+        wait(for: [exp], timeout: 3.0)
+        XCTAssertEqual(resultPayload?.filePaths, [])
+    }
+
     func testDropExtractorFallsBackToLaterProviderWhenFirstFails() {
         let failingProvider = NSItemProvider()
         failingProvider.registerItem(

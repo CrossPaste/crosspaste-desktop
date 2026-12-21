@@ -138,15 +138,32 @@ fn normalize_url(text: &str) -> Option<String> {
     Some(format!("{}{rest}", scheme.to_ascii_lowercase()))
 }
 
+/// Returns `true` only when a `file://` `NSURL` targets the local host (empty host or
+/// ASCII case-insensitive `localhost`). `NSURL(string: "file://otherhost/etc/passwd")`
+/// still reports `isFileURL() == true` and returns `/etc/passwd` from `.path()`, so remote
+/// authorities must be rejected explicitly.
+fn is_local_file_url_host(url: &NSURL) -> bool {
+    match url.host() {
+        None => true,
+        Some(host) => {
+            let host = host.to_string();
+            host.is_empty() || host.eq_ignore_ascii_case("localhost")
+        }
+    }
+}
+
 /// The local path of a `public.file-url` item, decoded, and its path-based URL, normalized.
 /// Finder writes a file reference URL (`file:///.file/id=...`), which is resolved to the path it
 /// stands for, as AWT's `x-java-url` gives it.
 fn file_path_and_url(data: &[u8]) -> Option<(PathBuf, Option<String>)> {
     let url = NSURL::URLWithString(&NSString::from_str(&String::from_utf8_lossy(data)))?;
-    if !url.isFileURL() {
+    if !url.isFileURL() || !is_local_file_url_host(&url) {
         return None;
     }
     let url = url.filePathURL()?;
+    if !is_local_file_url_host(&url) {
+        return None;
+    }
     let path = PathBuf::from(url.path()?.to_string());
     let normalized = url
         .absoluteString()
@@ -847,5 +864,26 @@ mod tests {
         } else {
             eprintln!("skipping live Finder icon assertion: com.apple.finder is not running");
         }
+    }
+
+    #[test]
+    fn file_path_and_url_rejects_remote_file_url_hosts() {
+        autoreleasepool(|_| {
+            assert_eq!(file_path_and_url(b"file://otherhost/etc/passwd"), None);
+            assert_eq!(file_path_and_url(b"file://192.168.1.5/share/a.txt"), None);
+            assert_eq!(file_path_and_url(b"https://example.com/a.txt"), None);
+
+            let (local_path, _) =
+                file_path_and_url(b"file:///tmp/crosspaste-local-check.txt").expect("local file");
+            assert_eq!(local_path, PathBuf::from("/tmp/crosspaste-local-check.txt"));
+
+            let (localhost_path, _) =
+                file_path_and_url(b"file://LOCALHOST/tmp/crosspaste-local-check.txt")
+                    .expect("localhost file");
+            assert_eq!(
+                localhost_path,
+                PathBuf::from("/tmp/crosspaste-local-check.txt")
+            );
+        });
     }
 }

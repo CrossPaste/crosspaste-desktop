@@ -853,20 +853,32 @@ impl ShellController {
 
         match card.kind {
             PasteKind::Url => {
-                if let Some(url) = card.url_raw.as_deref() {
-                    self.open_external_target(url);
+                let raw = card
+                    .url_raw
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(card.preview.as_str());
+                self.open_external_url(raw);
+            }
+            PasteKind::Image => {
+                if let Some(path) = card
+                    .primary_file_path
+                    .as_deref()
+                    .or(card.thumbnail_path.as_deref())
+                {
+                    self.open_file_or_image_card(path, card.file_count.unwrap_or(1), true);
+                } else {
+                    self.show_toast(
+                        &self.translate("file_not_found"),
+                        None,
+                        NotificationMessageType::Warning,
+                        3_000,
+                    );
                 }
             }
-            PasteKind::File | PasteKind::Image => {
+            PasteKind::File => {
                 if let Some(path) = card.primary_file_path.as_deref() {
-                    // For multi-file / multi-image cards, reveal the first file inside its
-                    // containing directory (Portal `OpenDirectory(file_fd)` / `xdg-open parent`),
-                    // matching macOS Finder / Windows Explorer.
-                    if card.file_count.unwrap_or(0) > 1 {
-                        self.reveal_in_file_manager(path);
-                    } else {
-                        self.open_external_target(path);
-                    }
+                    self.open_file_or_image_card(path, card.file_count.unwrap_or(1), false);
                 } else {
                     self.show_toast(
                         &self.translate("file_not_found"),
@@ -905,21 +917,63 @@ impl ShellController {
         }
     }
 
-    pub(super) fn open_external_target(&self, target: &str) {
-        let target_owned = target.to_owned();
+    pub(super) fn open_external_url(&self, raw_url: &str) {
+        let Ok(normalized) = portal_settings::normalize_external_url(raw_url) else {
+            self.show_toast(
+                &self.translate("failed_to_open_link"),
+                None,
+                NotificationMessageType::Error,
+                4_000,
+            );
+            return;
+        };
+        let events = self.events.clone();
+        let failed_msg = self.translate("failed_to_open_link");
+        std::thread::spawn(move || {
+            if let Err(err) = portal_settings::open_external_url(&normalized) {
+                tracing::warn!(%err, "failed to open external URL");
+                events.post(UiEvent::SimpleError(failed_msg));
+            }
+        });
+    }
+
+    pub(super) fn open_local_path(&self, path: &str) {
+        let path_owned = path.to_owned();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            if let Err(err) = portal_settings::open_external_target(&target_owned) {
+            if let Err(err) = portal_settings::open_local_path(&path_owned) {
                 events.post(UiEvent::SimpleError(format!("Failed to open: {err}")));
             }
         });
     }
 
-    pub(super) fn reveal_in_file_manager(&self, item_path: &str) {
-        let path_owned = item_path.to_owned();
+    /// Probes filesystem metadata off the GTK main thread (avoiding UI stalls on unresponsive
+    /// network/FUSE mounts) using `symlink_metadata` so symlinks are never opened directly by
+    /// their link extension, then either opens regular previewable media or reveals in the file
+    /// manager.
+    fn open_file_or_image_card(&self, path: &str, file_count: u32, is_image_card: bool) {
+        let path_owned = path.to_owned();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            if let Err(err) = portal_settings::reveal_in_file_manager(&path_owned) {
+            let p = std::path::Path::new(&path_owned);
+            let Ok(meta) = std::fs::symlink_metadata(p) else {
+                events.post(UiEvent::FileNotFound);
+                return;
+            };
+            // `symlink_metadata` does not follow symlinks, so `file_type().is_file()` is true
+            // strictly for regular files (false for symlinks, directories, FIFOs, sockets, etc.).
+            let is_regular_file = meta.file_type().is_file();
+            let open_directly = if is_image_card {
+                crate::card_helpers::should_open_image_card_directly(p, file_count, is_regular_file)
+            } else {
+                crate::card_helpers::should_open_file_card_directly(p, file_count, is_regular_file)
+            };
+            let result = if open_directly {
+                portal_settings::open_local_path(&path_owned)
+            } else {
+                portal_settings::reveal_in_file_manager(&path_owned)
+            };
+            if let Err(err) = result {
                 events.post(UiEvent::SimpleError(format!("Failed to open: {err}")));
             }
         });
@@ -1184,7 +1238,7 @@ impl ShellController {
             }),
             on_open_url: Rc::new(move |url| {
                 if let Some(shell) = shell_url.upgrade() {
-                    shell.open_external_target(&url);
+                    shell.open_external_url(&url);
                 }
             }),
             on_closed: Rc::new(move || {

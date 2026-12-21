@@ -107,16 +107,54 @@ pub fn format_file_bytes(bytes: u64) -> String {
     crosspaste_ui_core::format_storage_bytes(bytes.min(i64::MAX as u64) as i64)
 }
 
+/// Image extensions previewable directly by default OS apps, aligned with Windows
+/// `OpenTargetResolver.PreviewableImageExtensions` and macOS `PasteFileKindHelper`.
+const PREVIEWABLE_IMAGE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "tif", "tiff", "heic", "heif", "avif", "svg",
+];
+
 /// Returns `true` for file extensions treated as animated images (GIF / WebP).
 pub fn is_animated_image_path(path: &Path) -> bool {
     path.to_str()
+        .or_else(|| path.file_name().and_then(|n| n.to_str()))
         .is_some_and(crosspaste_ui_core::is_animated_image_path)
 }
 
 /// Returns `true` for video file extensions matching Kotlin `isVideoFile` (excluding `.ts`).
 pub fn is_video_file_path(path: &Path) -> bool {
     path.to_str()
+        .or_else(|| path.file_name().and_then(|n| n.to_str()))
         .is_some_and(crosspaste_ui_core::is_video_file_path)
+}
+
+/// Returns `true` for previewable image extensions (case-insensitive).
+pub fn is_previewable_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            PREVIEWABLE_IMAGE_EXTENSIONS
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
+}
+
+/// Whether clicking Open on an `Image` card should launch the file directly instead of revealing
+/// it in the file manager, matching macOS `PasteFileKindHelper` and Windows `OpenTargetResolver`.
+pub fn should_open_image_card_directly(
+    path: &Path,
+    file_count: u32,
+    is_regular_file: bool,
+) -> bool {
+    is_regular_file && file_count <= 1 && is_previewable_image_path(path)
+}
+
+/// Whether clicking Open on a `File` card should launch the file directly (previewable image or
+/// video only) instead of revealing it in the file manager, preventing arbitrary execution of
+/// scripts/binaries/`.desktop` files.
+pub fn should_open_file_card_directly(path: &Path, file_count: u32, is_regular_file: bool) -> bool {
+    is_regular_file
+        && file_count <= 1
+        && (is_previewable_image_path(path) || is_video_file_path(path))
 }
 
 /// Uppercase display format label for an image path (e.g., `"PNG"`, `"JPEG"`).
@@ -286,5 +324,60 @@ mod tests {
             compute_card_drag_hotspot(Some(5.0), Some(5.0), 258, 258, 219, 219),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn file_and_image_direct_open_only_allows_single_previewable_media() {
+        assert!(should_open_file_card_directly(
+            Path::new("/tmp/photo.PNG"),
+            1,
+            true
+        ));
+        assert!(should_open_file_card_directly(
+            Path::new("/tmp/clip.mp4"),
+            1,
+            true
+        ));
+        assert!(!should_open_file_card_directly(
+            Path::new("/tmp/evil.sh"),
+            1,
+            true
+        ));
+        assert!(!should_open_file_card_directly(
+            Path::new("/tmp/app.desktop"),
+            1,
+            true
+        ));
+        assert!(!should_open_file_card_directly(
+            Path::new("/tmp/index.ts"),
+            1,
+            true
+        ));
+        assert!(!should_open_file_card_directly(
+            Path::new("/tmp/photo.png"),
+            2,
+            true
+        ));
+        assert!(!should_open_file_card_directly(
+            Path::new("/tmp/dir.png"),
+            1,
+            false
+        ));
+
+        assert!(should_open_image_card_directly(
+            Path::new("/tmp/photo.webp"),
+            1,
+            true
+        ));
+        assert!(!should_open_image_card_directly(
+            Path::new("/tmp/run.sh"),
+            1,
+            true
+        ));
+        assert!(!should_open_image_card_directly(
+            Path::new("/tmp/photo.png"),
+            3,
+            true
+        ));
     }
 }

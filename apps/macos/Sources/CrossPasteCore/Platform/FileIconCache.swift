@@ -20,9 +20,14 @@ public enum PasteOpenAction: Equatable, Sendable {
 }
 
 public enum PasteFileKindHelper {
+    /// Allowed external URL schemes matching Windows `OpenTargetResolver` and Linux `portal_settings`.
+    private static let allowedURLSchemes: Set<String> = [
+        "http", "https", "mailto", "ftp",
+    ]
+
     /// Image extensions previewable directly by default OS apps, matching Kotlin `FileUtils.canPreviewImage`.
     private static let previewableImageExtensions: Set<String> = [
-        "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "ico", "svg",
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "ico", "svg", "avif",
     ]
 
     public static func canPreviewImage(path: String) -> Bool {
@@ -35,14 +40,99 @@ public enum PasteFileKindHelper {
         return canPreviewImage(path: path) || VideoThumbnailCache.isVideoFile(path: path)
     }
 
-    /// Normalizes a raw URL string similarly to Kotlin `UrlUtils.normalizeUrl`.
+    /// Returns `true` when `path` exists as a non-regular filesystem entry (symbolic link,
+    /// directory, socket, FIFO, or device) using `lstat` (`attributesOfItem(atPath:)`), which does
+    /// not traverse symbolic links. Returns `false` if the entry does not exist on disk.
+    public static func isNonRegularFile(atPath path: String) -> Bool {
+        guard let fileType = (try? FileManager.default.attributesOfItem(atPath: path))?[.type] as? FileAttributeType else {
+            return false
+        }
+        return fileType != .typeRegular
+    }
+
+    /// Returns `true` when `host` is a syntactically valid bare domain name (e.g. `crosspaste.com`)
+    /// or IPv4 address, rejecting relative paths (`reports`, `.`, `..`, `.hidden`), version-like
+    /// tokens (`v1.0`), and disallowed host characters.
+    private static func isValidBareDomainHost(_ host: String) -> Bool {
+        guard !host.isEmpty,
+              host.count <= 253,
+              !host.contains(":"),
+              !host.contains("@"),
+              !host.contains("\\")
+        else {
+            return false
+        }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2 else { return false }
+
+        if labels.count == 4,
+           labels.allSatisfy({ label in
+               !label.isEmpty
+                   && label.unicodeScalars.allSatisfy({ $0.isASCII && CharacterSet.decimalDigits.contains($0) })
+                   && UInt8(label) != nil
+           })
+        {
+            return true
+        }
+
+        for label in labels {
+            guard !label.isEmpty,
+                  label.count <= 63,
+                  !label.hasPrefix("-"),
+                  !label.hasSuffix("-"),
+                  label.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" })
+            else {
+                return false
+            }
+        }
+
+        guard let tld = labels.last else { return false }
+        return tld.count >= 2 && tld.contains(where: { $0.isLetter })
+    }
+
+    /// Normalizes a raw URL string similarly to Kotlin `UrlUtils.normalizeUrl`, enforcing an
+    /// explicit scheme whitelist (`http`, `https`, `mailto`, `ftp`) so clipboard URL cards can
+    /// never invoke local apps (`file://`), network shares (`smb://`), or script handlers.
+    /// Bare host/path strings are only accepted when the authority segment before the first
+    /// `/`, `?`, or `#` is a valid domain/IPv4 host.
     public static func normalizedURL(from raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if let url = URL(string: trimmed), let scheme = url.scheme, !scheme.isEmpty {
+        guard !trimmed.isEmpty,
+              !trimmed.unicodeScalars.contains(where: {
+                  CharacterSet.controlCharacters.contains($0) || CharacterSet.whitespacesAndNewlines.contains($0)
+              })
+        else {
+            return nil
+        }
+
+        let authorityEnd = trimmed.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? trimmed.endIndex
+        let authoritySegment = String(trimmed[..<authorityEnd])
+
+        if authoritySegment.contains(":") {
+            guard let url = URL(string: trimmed),
+                  let scheme = url.scheme?.lowercased(),
+                  allowedURLSchemes.contains(scheme)
+            else {
+                return nil
+            }
+            if scheme == "mailto" {
+                guard trimmed.count > "mailto:".count else { return nil }
+                return url
+            }
+            guard let host = url.host, !host.isEmpty else {
+                return nil
+            }
             return url
         }
-        return URL(string: "https://\(trimmed)")
+
+        guard isValidBareDomainHost(authoritySegment),
+              let url = URL(string: "https://\(trimmed)"),
+              let host = url.host,
+              !host.isEmpty
+        else {
+            return nil
+        }
+        return url
     }
 
     /// Resolves the 1:1 Kotlin `DesktopUISupport.openPasteData` action for a paste card.
@@ -53,7 +143,8 @@ public enum PasteFileKindHelper {
         isDirectory: (String) -> Bool = { path in
             var isDir: ObjCBool = false
             return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
-        }
+        },
+        isNonRegularFile: (String) -> Bool = { PasteFileKindHelper.isNonRegularFile(atPath: $0) }
     ) -> PasteOpenAction {
         switch card.kind {
         case .text, .html:
@@ -77,7 +168,7 @@ public enum PasteFileKindHelper {
                 return .fileNotFound
             }
             let totalCount = max(candidates.count, Int(card.fileCount ?? 1))
-            if totalCount == 1 {
+            if totalCount == 1 && !isDirectory(first) && !isNonRegularFile(first) && canPreviewImage(path: first) {
                 return .openFileWithDefaultApp(path: first)
             }
             return .revealInFinder(path: first)
@@ -86,7 +177,11 @@ public enum PasteFileKindHelper {
             guard let first = candidates.first, fileExists(first) else {
                 return .fileNotFound
             }
-            if shouldOpenDirectly(path: first, isDirectory: isDirectory(first)) {
+            let totalCount = max(candidates.count, Int(card.fileCount ?? 1))
+            if totalCount == 1
+                && !isNonRegularFile(first)
+                && shouldOpenDirectly(path: first, isDirectory: isDirectory(first))
+            {
                 return .openFileWithDefaultApp(path: first)
             }
             return .revealInFinder(path: first)

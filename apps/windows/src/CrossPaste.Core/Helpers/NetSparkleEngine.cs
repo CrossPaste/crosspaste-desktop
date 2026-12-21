@@ -1247,8 +1247,10 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
                         ? tag
                         : shortVersion);
                 var effectiveTag = string.IsNullOrWhiteSpace(tag) ? version : tag;
-                var releaseUrl = !string.IsNullOrWhiteSpace(latest.ReleaseNotesLink)
-                    ? latest.ReleaseNotesLink
+                var releaseUrl = UpdateCheckStore.TryValidateHttpUrl(
+                    latest.ReleaseNotesLink,
+                    out var validatedReleaseUrl)
+                    ? validatedReleaseUrl
                     : releasesFallbackUrl;
                 var candidate = new SparkleUpdateCandidate(
                     Version: version,

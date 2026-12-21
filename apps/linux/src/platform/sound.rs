@@ -9,7 +9,7 @@
 //!   or `canberra-gtk-play`), degrading silently when running headless or without audio output.
 
 use std::f32::consts::PI;
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -89,15 +89,14 @@ pub fn play_sound_if_enabled(enabled: bool, effect: SoundEffect) {
 
 fn play_sound_blocking(effect: SoundEffect) {
     if let Some(wav_path) = ensure_cached_wav(effect) {
-        for (cmd, args) in [
-            ("pw-play", vec![wav_path.to_string_lossy().into_owned()]),
-            ("paplay", vec![wav_path.to_string_lossy().into_owned()]),
-            (
-                "aplay",
-                vec!["-q".to_owned(), wav_path.to_string_lossy().into_owned()],
-            ),
-        ] {
-            if run_audio_cli(cmd, &args) {
+        let wav_arg = wav_path.as_os_str();
+        let candidates: &[(&str, &[&OsStr])] = &[
+            ("pw-play", &[wav_arg]),
+            ("paplay", &[wav_arg]),
+            ("aplay", &[OsStr::new("-q"), wav_arg]),
+        ];
+        for &(cmd, args) in candidates {
+            if run_audio_cli(cmd, args) {
                 return;
             }
         }
@@ -106,11 +105,11 @@ fn play_sound_blocking(effect: SoundEffect) {
     // Fallback to freedesktop sound theme if no PCM player is available.
     let _ = run_audio_cli(
         "canberra-gtk-play",
-        &["-i".to_owned(), effect.freedesktop_event_id().to_owned()],
+        &[OsStr::new("-i"), OsStr::new(effect.freedesktop_event_id())],
     );
 }
 
-fn run_audio_cli(binary: &str, args: &[String]) -> bool {
+fn run_audio_cli(binary: &str, args: &[&OsStr]) -> bool {
     Command::new(binary)
         .args(args)
         .stdin(Stdio::null())
