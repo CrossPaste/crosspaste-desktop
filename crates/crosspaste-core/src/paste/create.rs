@@ -54,7 +54,6 @@ pub fn url(identifiers: Vec<String>, url: &str, extra_info: Option<ExtraInfo>) -
     let title_size = extra_info
         .as_ref()
         .and_then(|e| e.get(properties::TITLE))
-        .filter(|v| !v.is_null())
         .and_then(primitive_content)
         .map_or(0, |title| title.len() as i64);
     UrlPasteItem {
@@ -104,7 +103,7 @@ pub fn files(
         count: file_info_tree_map.values().map(FileInfoTree::count).sum(),
         hash: codec::hash_strings(&hashes),
         size: file_info_tree_map.values().map(FileInfoTree::size).sum(),
-        base_path,
+        base_path: base_path.filter(|path| !path.trim().is_empty()),
         file_info_tree_map,
         relative_path_list,
         extra_info,

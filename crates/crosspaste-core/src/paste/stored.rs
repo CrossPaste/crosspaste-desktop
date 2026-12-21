@@ -23,7 +23,7 @@ impl PasteItem {
                 obj.insert("count".into(), json!(i.count));
                 obj.insert("hash".into(), json!(i.hash));
                 obj.insert("size".into(), json!(i.size));
-                if let Some(base_path) = &i.base_path {
+                if let Some(base_path) = i.base_path.as_deref().filter(|s| !s.trim().is_empty()) {
                     obj.insert("basePath".into(), json!(base_path));
                 }
                 obj.insert("relativePathList".into(), json!(i.relative_path_list));
@@ -112,7 +112,10 @@ impl PasteItem {
                     count: file_info_tree_map.values().map(FileInfoTree::count).sum(),
                     hash,
                     size,
-                    base_path: obj.get("basePath").and_then(primitive_content),
+                    base_path: obj
+                        .get("basePath")
+                        .and_then(primitive_content)
+                        .filter(|path| !path.trim().is_empty()),
                     file_info_tree_map,
                     relative_path_list,
                     extra_info,
@@ -188,8 +191,8 @@ impl PasteData {
     pub fn from_stored_json(text: &str) -> Option<PasteData> {
         let obj = parse_object(text)?;
         let paste_appear_item = match obj.get("pasteAppearItem") {
+            Some(Value::Null) | None => None,
             Some(v) => Some(PasteItem::from_stored_json(&primitive_content(v)?)?),
-            None => None,
         };
         let paste_type: i64 = content(&obj, "pasteType")?.parse().ok()?;
         Some(PasteData {
@@ -301,5 +304,108 @@ mod tests {
     fn tolerant_collection_is_empty_on_corrupt_json() {
         let collection = PasteCollection::from_stored_json_tolerant("not-json");
         assert!(collection.paste_items.is_empty());
+    }
+
+    #[test]
+    fn stored_file_and_image_items_treat_null_or_blank_base_path_as_managed() {
+        for (paste_type, expected_is_image) in [(3, false), (4, true)] {
+            for base_path_json in [json!(null), json!(""), json!("   ")] {
+                let stored = json!({
+                    "type": paste_type,
+                    "identifiers": "",
+                    "hash": "demo-hash",
+                    "size": 47746,
+                    "count": 1,
+                    "basePath": base_path_json,
+                    "fileInfoTreeMap": {
+                        "sample_photo.png": {"type": "file", "size": 47746, "hash": "demo-hash"}
+                    },
+                    "relativePathList": ["app/2026-12-20/24/sample_photo.png"],
+                    "extraInfo": {}
+                })
+                .to_string();
+
+                let item = PasteItem::from_stored_json(&stored)
+                    .expect("explicit null or blank basePath should decode");
+                match &item {
+                    PasteItem::Images(files) if expected_is_image => {
+                        assert_eq!(files.base_path, None);
+                    }
+                    PasteItem::Files(files) if !expected_is_image => {
+                        assert_eq!(files.base_path, None);
+                    }
+                    other => panic!("unexpected variant: {other:?}"),
+                }
+                assert!(!item.to_stored_json().contains("basePath"));
+            }
+        }
+    }
+
+    #[test]
+    fn stored_paste_data_treats_explicit_null_optional_fields_as_none() {
+        let stored = json!({
+            "appInstanceId": "app-1",
+            "favorite": false,
+            "pasteAppearItem": null,
+            "pasteCollection": "[]",
+            "pasteType": 0,
+            "source": null,
+            "size": 0,
+            "hash": "h",
+        })
+        .to_string();
+
+        let data = PasteData::from_stored_json(&stored)
+            .expect("explicit null pasteAppearItem and source should decode as None");
+        assert_eq!(data.paste_appear_item, None);
+        assert_eq!(data.source, None);
+    }
+
+    #[test]
+    fn extra_info_null_fields_decode_as_none_and_required_null_fields_are_rejected() {
+        let url_stored = json!({
+            "type": 1,
+            "identifiers": "url",
+            "hash": "h",
+            "size": 11,
+            "url": "https://a.b",
+            "extraInfo": {
+                "name": null,
+                "title": null,
+                "marketingPath": null
+            }
+        })
+        .to_string();
+        let item = PasteItem::from_stored_json(&url_stored).expect("url item should decode");
+        assert_eq!(item.user_edit_name(), None);
+        assert_eq!(item.marketing_path(), None);
+        let PasteItem::Url(url_item) = item else {
+            panic!("expected UrlPasteItem");
+        };
+        assert_eq!(url_item.title(), None);
+
+        let null_text = json!({
+            "type": 0,
+            "identifiers": "",
+            "hash": "h",
+            "size": 4,
+            "text": null
+        })
+        .to_string();
+        assert_eq!(PasteItem::from_stored_json(&null_text), None);
+
+        let null_relative_path = json!({
+            "type": 4,
+            "identifiers": "",
+            "hash": "h",
+            "size": 10,
+            "count": 1,
+            "fileInfoTreeMap": {
+                "a.png": {"type": "file", "size": 10, "hash": "h"}
+            },
+            "relativePathList": [null]
+        })
+        .to_string();
+        assert_eq!(PasteItem::from_stored_json(&null_relative_path), None);
     }
 }

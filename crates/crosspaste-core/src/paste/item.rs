@@ -255,15 +255,14 @@ fn background_color(extra_info: Option<&ExtraInfo>) -> i32 {
         .unwrap_or(0)
 }
 
-/// kotlinx `JsonPrimitive.content`: the literal text of a primitive (strings unquoted,
-/// `null` as "null"); `None` for objects and arrays.
+/// Text content of a non-null JSON primitive (matching kotlinx `JsonPrimitive.contentOrNull`):
+/// strings unquoted, numbers and booleans stringified; `None` for `null`, arrays, and objects.
 pub(crate) fn primitive_content(value: &Value) -> Option<String> {
     match value {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
         Value::Bool(b) => Some(b.to_string()),
-        Value::Null => Some("null".to_owned()),
-        Value::Array(_) | Value::Object(_) => None,
+        Value::Null | Value::Array(_) | Value::Object(_) => None,
     }
 }
 
