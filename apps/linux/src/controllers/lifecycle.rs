@@ -30,6 +30,7 @@ pub enum HostLifecycleState {
 pub trait LifecycleHost: Send + Sync + 'static {
     fn sync_status(&self) -> SyncStatus;
     fn app_instance_id(&self) -> String;
+    fn is_running(&self) -> bool;
     fn shutdown(&self);
 }
 
@@ -40,6 +41,10 @@ impl LifecycleHost for AppHost {
 
     fn app_instance_id(&self) -> String {
         AppHost::app_instance_id(self).to_owned()
+    }
+
+    fn is_running(&self) -> bool {
+        AppHost::is_running(self)
     }
 
     fn shutdown(&self) {
@@ -83,6 +88,42 @@ impl<H: LifecycleHost> AppLifecycleController<H> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .host
             .clone()
+    }
+
+    pub fn is_host_running(&self) -> bool {
+        self.active_host().is_some_and(|host| host.is_running())
+    }
+
+    /// Shuts down and discards any existing (including already-stopped) host instance and starts a
+    /// fresh host on a background worker thread, unless the controller has already been permanently
+    /// shut down for application exit. Used to recover cleanly after a failed storage migration
+    /// stopped the previous `AppHost`.
+    pub fn restart_with<F, C>(&self, host_factory: F, on_state: C)
+    where
+        F: FnOnce() -> Result<Arc<H>, UiError> + Send + 'static,
+        C: Fn(HostLifecycleState) + Send + Sync + 'static,
+    {
+        let (old_host, old_thread) = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.did_shutdown || guard.is_starting {
+                return;
+            }
+            (guard.host.take(), guard.start_thread.take())
+        };
+
+        if let Some(host) = old_host {
+            host.shutdown();
+        }
+        if let Some(handle) = old_thread
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+
+        self.start_with(host_factory, on_state);
     }
 
     /// Starts the host on a background thread and reports state transitions via `on_state`.
@@ -205,6 +246,13 @@ impl AppLifecycleController<AppHost> {
     {
         self.start_with(|| AppHost::start().map(Arc::new), on_state);
     }
+
+    pub fn restart<C>(&self, on_state: C)
+    where
+        C: Fn(HostLifecycleState) + Send + Sync + 'static,
+    {
+        self.restart_with(|| AppHost::start().map(Arc::new), on_state);
+    }
 }
 
 impl<H: LifecycleHost> Drop for AppLifecycleController<H> {
@@ -234,6 +282,10 @@ mod tests {
 
         fn app_instance_id(&self) -> String {
             self.instance_id.clone()
+        }
+
+        fn is_running(&self) -> bool {
+            !self.shutdown_called.load(Ordering::SeqCst)
         }
 
         fn shutdown(&self) {
@@ -396,5 +448,67 @@ mod tests {
             matches!(s.last(), Some(HostLifecycleState::Stopped))
         });
         assert_eq!(recorded.last(), Some(&HostLifecycleState::Stopped));
+    }
+
+    #[test]
+    fn restart_replaces_stopped_host_with_fresh_running_instance() {
+        let controller = AppLifecycleController::<FakeHost>::new();
+        let first = Arc::new(FakeHost {
+            sync_status: SyncStatus::Running { port: 23333 },
+            instance_id: "host-1".into(),
+            shutdown_called: AtomicBool::new(false),
+        });
+        let second = Arc::new(FakeHost {
+            sync_status: SyncStatus::Running { port: 23334 },
+            instance_id: "host-2".into(),
+            shutdown_called: AtomicBool::new(false),
+        });
+        let states = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
+
+        let s1 = states.clone();
+        let f1 = first.clone();
+        controller.start_with(
+            move || Ok(f1),
+            move |state| {
+                let mut guard = s1.0.lock().unwrap();
+                guard.push(state);
+                s1.1.notify_all();
+            },
+        );
+        wait_for_states(&states, |s| {
+            matches!(
+                s.last(),
+                Some(HostLifecycleState::Running { app_instance_id, .. }) if app_instance_id == "host-1"
+            )
+        });
+        assert!(controller.is_host_running());
+
+        // Simulate failed storage migration leaving the active host stopped internally.
+        first.shutdown();
+        assert!(!controller.is_host_running());
+
+        let s2 = states.clone();
+        let f2 = second.clone();
+        controller.restart_with(
+            move || Ok(f2),
+            move |state| {
+                let mut guard = s2.0.lock().unwrap();
+                guard.push(state);
+                s2.1.notify_all();
+            },
+        );
+        wait_for_states(&states, |s| {
+            matches!(
+                s.last(),
+                Some(HostLifecycleState::Running { app_instance_id, .. }) if app_instance_id == "host-2"
+            )
+        });
+        assert!(controller.is_host_running());
+        assert_eq!(
+            controller.active_host().unwrap().app_instance_id(),
+            "host-2"
+        );
+        controller.shutdown_synchronously();
+        assert!(second.shutdown_called.load(Ordering::SeqCst));
     }
 }

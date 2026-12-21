@@ -3106,20 +3106,12 @@ public sealed class CoreLogicTests
         Assert.Equal("socks5://[::1]:1080/", UpdateCheckStore.TryBuildManualProxyUri(bracketedIpv6)?.ToString());
 
         var scopedIpv6 = httpProxy with { ProxyHost = "fe80::1%12", ProxyPort = "7890" };
-        Assert.True(ProxySettingsHelper.TryValidateManualProxy("fe80::1%12", "7890", out var scopedHost, out var scopedPort));
-        Assert.Equal("fe80::1%12", scopedHost);
-        Assert.Equal("7890", scopedPort);
-        var scopedUri = UpdateCheckStore.TryBuildManualProxyUri(scopedIpv6);
-        Assert.NotNull(scopedUri);
-        Assert.Equal(7890, scopedUri!.Port);
-        Assert.Equal("fe80::1%12", scopedUri.DnsSafeHost);
+        Assert.False(ProxySettingsHelper.TryValidateManualProxy("fe80::1%12", "7890", out _, out _));
+        Assert.Null(UpdateCheckStore.TryBuildManualProxyUri(scopedIpv6));
 
         var bracketedScopedIpv6 = socksIpv6 with { ProxyHost = "[fe80::1%12]", ProxyPort = "1080" };
-        var bracketedScopedUri = UpdateCheckStore.TryBuildManualProxyUri(bracketedScopedIpv6);
-        Assert.NotNull(bracketedScopedUri);
-        Assert.Equal("socks5", bracketedScopedUri!.Scheme);
-        Assert.Equal(1080, bracketedScopedUri.Port);
-        Assert.Equal("fe80::1%12", bracketedScopedUri.DnsSafeHost);
+        Assert.False(ProxySettingsHelper.TryValidateManualProxy("[fe80::1%12]", "1080", out _, out _));
+        Assert.Null(UpdateCheckStore.TryBuildManualProxyUri(bracketedScopedIpv6));
 
         var dnsProxy = httpProxy with { ProxyHost = "proxy.internal.example" };
         var dnsUri = UpdateCheckStore.TryBuildManualProxyUri(dnsProxy);

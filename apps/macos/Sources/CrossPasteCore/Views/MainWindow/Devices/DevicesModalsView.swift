@@ -488,6 +488,7 @@ struct PairingV3TrustDeviceSheet: View {
                         Text(fingerprint)
                             .font(.system(size: 12, weight: .medium, design: .monospaced))
                             .foregroundStyle(theme.onSurfaceVariant)
+                            .environment(\.layoutDirection, .leftToRight)
                     }
                 }
 
@@ -532,6 +533,8 @@ struct PairingV3TrustDeviceSheet: View {
                             }
                         }
                     }
+                    // Keep 6-digit PIN boxes ordered strictly left-to-right under RTL locales.
+                    .environment(\.layoutDirection, .leftToRight)
                     .opacity(inputLocked ? 0.5 : 1.0)
                     .background(alignment: .topLeading) {
                         TextField("", text: pinBinding)
@@ -618,6 +621,14 @@ struct PairingV3TrustDeviceSheet: View {
                 pinFieldFocused = true
             }
         }
+        .onChange(of: session?.sessionId) {
+            pinInput = ""
+            uiError = nil
+            recovery = .none
+            if !inputLocked && !isTerminal {
+                pinFieldFocused = true
+            }
+        }
         .onChange(of: session?.tokenGeneration) {
             pinInput = ""
             uiError = nil
@@ -701,13 +712,18 @@ struct PairingV3TrustDeviceSheet: View {
         case .restart:
             guard let currentSessionId else { return }
             isLoading = true
+            pinInput = ""
             uiError = nil
             Task {
                 let result = await devicesStore.pairingV3Restart(
                     sessionId: currentSessionId,
                     peerAppInstanceId: device.appInstanceId
                 )
+                pinInput = ""
                 applyResult(result)
+                if !inputLocked && !isTerminal {
+                    pinFieldFocused = true
+                }
             }
         case .none:
             break

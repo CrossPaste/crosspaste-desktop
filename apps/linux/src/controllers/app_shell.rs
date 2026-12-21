@@ -96,12 +96,19 @@ impl AppShellCoordinator {
         self.lifecycle.start(on_state);
     }
 
+    pub fn restart<C>(&self, on_state: C)
+    where
+        C: Fn(HostLifecycleState) + Send + Sync + 'static,
+    {
+        self.lifecycle.restart(on_state);
+    }
+
     pub fn shutdown_synchronously(&self) {
         self.lifecycle.shutdown_synchronously();
     }
 
     pub fn is_host_running(&self) -> bool {
-        self.active_host().is_some()
+        self.lifecycle.is_host_running()
     }
 
     pub fn is_first_launch(&self) -> bool {
@@ -202,17 +209,23 @@ impl AppShellCoordinator {
 
     /// Starts the OS network/sleep-wake monitor forwarding notifications into the active host.
     pub fn start_network_monitor(&self) -> Option<LinuxNetworkWakeMonitor> {
-        let host = self.active_host()?;
-        let host_net = host.clone();
-        let host_wake = host;
+        let _ = self.active_host()?;
+        let lifecycle_net = self.lifecycle.clone();
+        let lifecycle_wake = self.lifecycle.clone();
         Some(LinuxNetworkWakeMonitor::start(
             move || {
-                if let Err(err) = host_net.notify_network_changed() {
+                if let Some(host) = lifecycle_net.active_host()
+                    && host.is_running()
+                    && let Err(err) = host.notify_network_changed()
+                {
                     warn!("notify_network_changed failed: {err}");
                 }
             },
             move || {
-                if let Err(err) = host_wake.notify_system_wake() {
+                if let Some(host) = lifecycle_wake.active_host()
+                    && host.is_running()
+                    && let Err(err) = host.notify_system_wake()
+                {
                     warn!("notify_system_wake failed: {err}");
                 }
             },
@@ -613,16 +626,16 @@ impl AppShellCoordinator {
         self.require_host()?.clear_untagged_pastes()
     }
 
-    pub fn check_storage_migration_path(&self, target_path: String) -> Option<String> {
-        self.active_host()
-            .and_then(|h| h.check_storage_migration_path(target_path).ok())
-            .flatten()
+    pub fn check_storage_migration_path(
+        &self,
+        target_path: String,
+    ) -> Result<Option<String>, UiError> {
+        self.require_host()?
+            .check_storage_migration_path(target_path)
     }
 
-    pub fn validate_large_file_destination(&self, dir: String) -> Option<String> {
-        self.active_host()
-            .and_then(|h| h.validate_large_file_destination(dir).ok())
-            .flatten()
+    pub fn validate_large_file_destination(&self, dir: String) -> Result<Option<String>, UiError> {
+        self.require_host()?.validate_large_file_destination(dir)
     }
 
     pub fn migrate_storage_and_shutdown(&self, target_path: String) -> Result<(), UiError> {

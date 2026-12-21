@@ -390,6 +390,7 @@ impl ShellController {
             card_strip,
             modal_barrier,
             toast_stack,
+            persistent_toast_count: Rc::new(Cell::new(0)),
             detail_dialog: RefCell::new(None),
             bubble_editor: RefCell::new(None),
             capabilities,
@@ -410,6 +411,8 @@ impl ShellController {
             events,
             media_worker,
             media_cache: RefCell::new(MediaCache::default()),
+            large_rtf_in_flight: RefCell::new(HashSet::new()),
+            large_rtf_generation: Cell::new(0),
             render_epoch: Cell::new(1),
             last_render_epoch: Cell::new(0),
             cached_search_geometry: Cell::new(None),
@@ -538,6 +541,7 @@ impl ShellController {
         let shell_upd = Rc::downgrade(self);
         let shell_pause = Rc::downgrade(self);
         let shell_cfg_ws = Rc::downgrade(self);
+        let shell_recover = Rc::downgrade(self);
 
         let callbacks = MainWindowCallbacks {
             on_quit: Rc::new(move || {
@@ -604,6 +608,11 @@ impl ShellController {
                             .map(WaylandGlobalShortcutsListener::configure_shortcuts)
                     })
                     .unwrap_or(false)
+            }),
+            on_recover_after_migration_failure: Rc::new(move |message| {
+                if let Some(shell) = shell_recover.upgrade() {
+                    shell.recover_after_migration_failure(message);
+                }
             }),
         };
 

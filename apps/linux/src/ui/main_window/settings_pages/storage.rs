@@ -176,15 +176,32 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
                 &c.translate("confirm"),
                 &c.translate("cancel"),
                 Box::new(move |target_path| {
-                    let check_err = c2.check_storage_migration_path(target_path.clone());
-                    if let Some(err_key) = check_err {
-                        c2.show_toast(
-                            &c2.translate(&err_key),
-                            None,
-                            NotificationMessageType::Warning,
-                            3_500,
-                        );
-                        return;
+                    match c2.check_storage_migration_path(target_path.clone()) {
+                        Ok(Some(err_key)) => {
+                            c2.show_toast(
+                                &c2.translate_or_raw(&err_key),
+                                None,
+                                NotificationMessageType::Warning,
+                                3_500,
+                            );
+                            return;
+                        }
+                        Err(err) => {
+                            let message = match &err {
+                                crosspaste_ui_core::UiError::InvalidInput(key) => {
+                                    c2.translate_or_raw(key)
+                                }
+                                _ => err.to_string(),
+                            };
+                            c2.show_toast(
+                                &c2.translate("save_failed"),
+                                Some(&message),
+                                NotificationMessageType::Error,
+                                4_500,
+                            );
+                            return;
+                        }
+                        Ok(None) => {}
                     }
                     let c3 = c2.clone();
                     let path_c = target_path.clone();
@@ -280,22 +297,38 @@ pub fn build_storage_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
                 &c.translate("large_file_destination"),
                 &c.translate("confirm"),
                 &c.translate("cancel"),
-                Box::new(move |dir| {
-                    let err = c2.validate_large_file_destination(dir.clone());
-                    if let Some(err_key) = err {
-                        c2.show_toast(
-                            &c2.translate(&err_key),
-                            None,
-                            NotificationMessageType::Warning,
-                            3_500,
-                        );
-                    } else {
-                        c2.update_settings_patch(SettingsPatch {
-                            large_file_destination_path: Some(dir),
-                            ..Default::default()
-                        });
-                    }
-                }),
+                Box::new(
+                    move |dir| match c2.validate_large_file_destination(dir.clone()) {
+                        Ok(Some(err_key)) => {
+                            c2.show_toast(
+                                &c2.translate_or_raw(&err_key),
+                                None,
+                                NotificationMessageType::Warning,
+                                3_500,
+                            );
+                        }
+                        Err(err) => {
+                            let message = match &err {
+                                crosspaste_ui_core::UiError::InvalidInput(key) => {
+                                    c2.translate_or_raw(key)
+                                }
+                                _ => err.to_string(),
+                            };
+                            c2.show_toast(
+                                &c2.translate("save_failed"),
+                                Some(&message),
+                                NotificationMessageType::Error,
+                                4_500,
+                            );
+                        }
+                        Ok(None) => {
+                            c2.update_settings_patch(SettingsPatch {
+                                large_file_destination_path: Some(dir),
+                                ..Default::default()
+                            });
+                        }
+                    },
+                ),
             );
         });
     }

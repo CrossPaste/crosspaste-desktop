@@ -31,7 +31,7 @@ impl CardBodyParts {
 pub(super) fn build_card_body(ctx: &CardRenderContext<'_>, viewport_active: bool) -> CardBodyParts {
     match ctx.card.kind {
         PasteKind::Text | PasteKind::Unknown => CardBodyParts::plain(build_text_body(ctx)),
-        PasteKind::Html | PasteKind::Rtf => CardBodyParts::plain(build_rich_text_body(ctx)),
+        PasteKind::Html | PasteKind::Rtf => build_rich_text_body(ctx),
         PasteKind::Color => CardBodyParts::plain(build_color_body(ctx)),
         PasteKind::Url => build_url_body(ctx, viewport_active),
         PasteKind::Image => build_image_body(ctx, viewport_active),
@@ -132,13 +132,20 @@ type RichTextDocCache = (
     HashMap<RichTextCacheKey, Rc<Option<RichTextDocument>>>,
     VecDeque<RichTextCacheKey>,
 );
+type LargeRtfCacheKey = (i64, i64);
+type LargeRtfDocCache = (
+    HashMap<LargeRtfCacheKey, Option<Rc<RichTextDocument>>>,
+    VecDeque<LargeRtfCacheKey>,
+);
 
 thread_local! {
     static RICH_TEXT_DOC_CACHE: RefCell<RichTextDocCache> =
         RefCell::new((HashMap::new(), VecDeque::new()));
+    static LARGE_RTF_DOC_CACHE: RefCell<LargeRtfDocCache> =
+        RefCell::new((HashMap::new(), VecDeque::new()));
 }
 
-/// Clears the thread-local parsed rich-text document cache when the Search Window hides.
+/// Clears the thread-local parsed rich-text document caches when the Search Window hides.
 pub(crate) fn clear_rich_text_doc_cache() {
     RICH_TEXT_DOC_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
@@ -147,6 +154,75 @@ pub(crate) fn clear_rich_text_doc_cache() {
         cache.1.clear();
         cache.1.shrink_to_fit();
     });
+    LARGE_RTF_DOC_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.0.clear();
+        cache.0.shrink_to_fit();
+        cache.1.clear();
+        cache.1.shrink_to_fit();
+    });
+}
+
+/// Returns `Some(cached)` if an on-demand large (>16 KiB) RTF preview fetch already settled for
+/// `(paste_id, size_bytes)` (`Some(Some(doc))` when parsed, `Some(None)` when unavailable/oversized).
+pub(crate) fn cached_large_rtf_doc(
+    paste_id: i64,
+    size_bytes: i64,
+) -> Option<Option<Rc<RichTextDocument>>> {
+    LARGE_RTF_DOC_CACHE.with(|cell| cell.borrow().0.get(&(paste_id, size_bytes)).cloned())
+}
+
+/// Stores the settled result of an off-thread on-demand large (>16 KiB) RTF preview fetch.
+pub(crate) fn insert_large_rtf_doc(paste_id: i64, size_bytes: i64, doc: Option<RichTextDocument>) {
+    let key = (paste_id, size_bytes);
+    LARGE_RTF_DOC_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if !cache.0.contains_key(&key) {
+            if cache.0.len() >= MAX_RICH_TEXT_DOC_CACHE
+                && let Some(oldest) = cache.1.pop_front()
+            {
+                cache.0.remove(&oldest);
+            }
+            cache.1.push_back(key);
+        }
+        cache.0.insert(key, doc.map(Rc::new));
+    });
+}
+
+/// Truncates and parses a large (>16 KiB, up to 2 MiB) RTF payload into a bounded preview
+/// [`RichTextDocument`] off the GTK main thread (matching macOS & Windows on-demand RTF loading).
+pub(crate) fn parse_large_rtf_preview_off_thread(raw_rtf: &str) -> Option<RichTextDocument> {
+    let snippet = truncate_rtf_for_preview(
+        raw_rtf,
+        MAX_CARD_PREVIEW_PARAGRAPHS,
+        MAX_CARD_RICH_PREVIEW_CHARS,
+        RTF_PREVIEW_MAX_OUTPUT_BYTES as usize,
+    )?;
+    parse_rtf_to_rich_text(&snippet).map(|doc| {
+        truncate_rich_text_for_preview(
+            &doc,
+            MAX_CARD_PREVIEW_PARAGRAPHS,
+            MAX_CARD_RICH_PREVIEW_CHARS,
+        )
+    })
+}
+
+pub(super) fn apply_rich_text_doc_to_label(
+    label: &gtk4::Label,
+    doc: &RichTextDocument,
+    fallback_preview: &str,
+) {
+    let (text, attrs) = rich_text_doc_to_pango(doc);
+    let safe = sanitize_for_gtk_label(&text);
+    if safe.trim().is_empty() {
+        let fallback = sanitize_for_gtk_label(fallback_preview);
+        let bounded = truncate_card_preview_lines(fallback.as_ref(), MAX_CARD_PREVIEW_PARAGRAPHS);
+        label.set_attributes(None);
+        label.set_text(bounded.as_ref());
+    } else {
+        label.set_text(safe.as_ref());
+        label.set_attributes(Some(&attrs));
+    }
 }
 
 fn parse_cached_rich_text(
@@ -196,7 +272,7 @@ fn parse_cached_rich_text(
         entry
     })
 }
-fn build_rich_text_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
+fn build_rich_text_body(ctx: &CardRenderContext<'_>) -> CardBodyParts {
     let theme_bg = ArgbColor::from_u32(ctx.palette.scheme.background);
     let item_bg = match ctx.card.rich_background_argb {
         Some(argb) => {
@@ -252,24 +328,24 @@ fn build_rich_text_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
     label.set_lines(9);
     label.set_ellipsize(pango::EllipsizeMode::End);
 
-    let rich_doc = parse_cached_rich_text(
-        ctx.card.id,
-        ctx.card.rich_preview_html.as_deref(),
-        ctx.card.rich_preview_rtf.as_deref(),
-    );
-
-    if let Some(doc) = rich_doc.as_ref() {
-        let (text, attrs) = rich_text_doc_to_pango(doc);
-        let safe = sanitize_for_gtk_label(&text);
-        if safe.trim().is_empty() {
+    if ctx.card.rich_preview_html.is_some() || ctx.card.rich_preview_rtf.is_some() {
+        let rich_doc = parse_cached_rich_text(
+            ctx.card.id,
+            ctx.card.rich_preview_html.as_deref(),
+            ctx.card.rich_preview_rtf.as_deref(),
+        );
+        if let Some(doc) = rich_doc.as_ref() {
+            apply_rich_text_doc_to_label(&label, doc, &ctx.card.preview);
+        } else {
             let fallback = sanitize_for_gtk_label(&ctx.card.preview);
             let bounded =
                 truncate_card_preview_lines(fallback.as_ref(), MAX_CARD_PREVIEW_PARAGRAPHS);
             label.set_text(bounded.as_ref());
-        } else {
-            label.set_text(safe.as_ref());
-            label.set_attributes(Some(&attrs));
         }
+    } else if ctx.card.kind == PasteKind::Rtf
+        && let Some(Some(doc)) = cached_large_rtf_doc(ctx.card.id, ctx.card.size_bytes)
+    {
+        apply_rich_text_doc_to_label(&label, doc.as_ref(), &ctx.card.preview);
     } else {
         let fallback = sanitize_for_gtk_label(&ctx.card.preview);
         let bounded = truncate_card_preview_lines(fallback.as_ref(), MAX_CARD_PREVIEW_PARAGRAPHS);
@@ -288,7 +364,12 @@ fn build_rich_text_body(ctx: &CardRenderContext<'_>) -> gtk4::Widget {
         .unwrap_or_else(|| ctx.card.preview.chars().count() as u32);
     let count_text = (ctx.callbacks.translate_arg)("character_count", "count", &count.to_string());
     overlay.add_overlay(&build_bottom_gradient(&count_text, item_bg));
-    overlay.upcast()
+    CardBodyParts {
+        widget: overlay.upcast(),
+        media_slot: CardMediaSlot::RichText { label },
+        anim_paintable: None,
+        loading_spinner: None,
+    }
 }
 
 /// Converts a shared [`crosspaste_ui_core::RichTextDocument`] into bounded UTF-8 text +
@@ -611,7 +692,11 @@ pub(super) fn build_image_info_col(
     info_col.set_valign(gtk4::Align::End);
     info_col.set_can_target(false);
 
-    if let Some(folder) = card.external_folder_name.as_deref() {
+    if let Some(folder) = card
+        .external_folder_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         let folder_text = (callbacks.translate_arg)("in_folder", "folder", folder);
         let pill = gtk4::Label::new(Some(&folder_text));
         pill.add_css_class("cp-image-info-pill");
@@ -845,6 +930,7 @@ pub(super) fn build_file_body_parts(
     let in_folder = card
         .external_folder_name
         .as_deref()
+        .filter(|s| !s.trim().is_empty())
         .map(|f| (callbacks.translate_arg)("in_folder", "folder", f));
     let folder_label = (callbacks.translate)("folder");
     let display_info = resolve_file_card_display_info(

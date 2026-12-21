@@ -74,11 +74,23 @@ impl MainWindowController {
         self.shell.resolve_linux_desktop_source(path)
     }
 
-    pub fn check_storage_migration_path(&self, target_path: String) -> Option<String> {
+    pub fn translate_or_raw(&self, key_or_raw: &str) -> String {
+        let translated = self.translate(key_or_raw);
+        if translated == format!("[{key_or_raw}]") {
+            key_or_raw.to_owned()
+        } else {
+            translated
+        }
+    }
+
+    pub fn check_storage_migration_path(
+        &self,
+        target_path: String,
+    ) -> Result<Option<String>, UiError> {
         self.shell.check_storage_migration_path(target_path)
     }
 
-    pub fn validate_large_file_destination(&self, dir: String) -> Option<String> {
+    pub fn validate_large_file_destination(&self, dir: String) -> Result<Option<String>, UiError> {
         self.shell.validate_large_file_destination(dir)
     }
 
@@ -434,9 +446,12 @@ impl MainWindowController {
         let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            events.post(MainEvent::MigrateFinished(
-                shell.migrate_storage_and_shutdown(target_path),
-            ));
+            let result = shell.migrate_storage_and_shutdown(target_path);
+            let host_stopped = result.is_err() && !shell.is_host_running();
+            events.post(MainEvent::MigrateFinished {
+                result,
+                host_stopped,
+            });
         });
     }
 
@@ -618,12 +633,13 @@ impl MainWindowController {
                 ..Default::default()
             };
             match shell.consume_dropped_content(payload) {
-                Ok(_) => events.post(MainEvent::Toast {
+                Ok(Some(_)) => events.post(MainEvent::Toast {
                     title: ok_title,
                     message: None,
                     kind: NotificationMessageType::Success,
                     duration_ms: 2_500,
                 }),
+                Ok(None) => {}
                 Err(err) => events.post(MainEvent::ActionError(err.to_string())),
             }
         });

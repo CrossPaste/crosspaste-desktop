@@ -11,6 +11,30 @@ impl ShellController {
         });
     }
 
+    /// Recovers from a failed storage migration that already stopped the previous `AppHost`:
+    /// tears down stale store subscriptions (keeping the visible Main Window intact), restarts
+    /// `AppHost` (whose `Running` event reattaches all subscriptions), and surfaces the failure as
+    /// a persistent error notification.
+    pub(super) fn recover_after_migration_failure(&self, error_message: String) {
+        self.detach_history();
+        self.store.borrow_mut().detach_sync_progress();
+        self.stores.detach_all();
+        // Keep the existing `network_monitor` running rather than joining its background thread
+        // synchronously on the GTK main thread; its callbacks resolve `active_host()` dynamically
+        // and skip stopped hosts until the restarted host becomes active.
+        let events = self.events.clone();
+        self.shell_coordinator.restart(move |state| {
+            events.post(UiEvent::Lifecycle(state));
+        });
+        self.deliver_live_notification(UiNotification {
+            id: 0,
+            title: self.translate("save_failed"),
+            message: Some(error_message),
+            message_type: NotificationMessageType::Error,
+            duration_ms: None,
+        });
+    }
+
     fn detach_history(&self) {
         self.store.borrow_mut().detach();
     }
@@ -65,11 +89,11 @@ impl ShellController {
             return;
         };
         if self.capabilities.display_server == DisplayServer::Wayland
+            && self.kde_shortcuts.borrow().is_none()
+            && self.wayland_shortcuts.borrow().is_none()
             && let Some(sup) = self.wayland_suppression.clone()
         {
-            if self.capabilities.desktop_environment == DesktopEnvironment::KdePlasma
-                && self.kde_shortcuts.borrow().is_none()
-            {
+            if self.capabilities.desktop_environment == DesktopEnvironment::KdePlasma {
                 let events_for_trigger = self.events.clone();
                 let events_for_conflicts = self.events.clone();
                 let events_for_ready = self.events.clone();
@@ -91,7 +115,7 @@ impl ShellController {
                     },
                 );
                 *self.kde_shortcuts.borrow_mut() = Some(kde);
-            } else if self.wayland_shortcuts.borrow().is_none() {
+            } else {
                 self.start_wayland_portal_shortcuts(shortcuts_snapshot, sup);
             }
         }
@@ -173,6 +197,26 @@ impl ShellController {
                 }
                 UiEvent::PasteFinished(result) => self.handle_paste_result(result),
                 UiEvent::Media(media) => self.handle_media_result(media),
+                UiEvent::LargeRtfPreviewLoaded {
+                    generation,
+                    paste_id,
+                    size_bytes,
+                    doc,
+                } => {
+                    if generation != self.large_rtf_generation.get() {
+                        continue;
+                    }
+                    self.large_rtf_in_flight
+                        .borrow_mut()
+                        .remove(&(paste_id, size_bytes));
+                    insert_large_rtf_doc(paste_id, size_bytes, doc.clone());
+                    if self.window_visible.get()
+                        && let Some(parsed) = doc.as_ref()
+                    {
+                        self.card_strip
+                            .apply_large_rtf_preview(paste_id, size_bytes, parsed);
+                    }
+                }
                 UiEvent::LocalNotification(notif) => self.deliver_live_notification(notif),
                 UiEvent::TagsLoaded(tags) => {
                     let active = self.store.borrow().tag_filter();
@@ -695,15 +739,12 @@ impl ShellController {
         if let Some(effect) = SoundEffect::from_notification(notif.message_type) {
             self.play_sound(effect);
         }
-        let dur = notif
-            .duration_ms
-            .unwrap_or(DEFAULT_NOTIFICATION_DURATION_MS);
-        self.notify_visible_or_desktop(
+        self.notify_visible_or_desktop_with_duration(
             "crosspaste-core-notification",
             &notif.title,
             notif.message.as_deref(),
             notif.message_type,
-            dur,
+            notif.duration_ms,
         );
     }
 
@@ -763,13 +804,19 @@ impl ShellController {
             HostLifecycleState::Failed(message) => {
                 warn!(error = %message, "CrossPaste host failed to start");
                 eprintln!("CrossPaste failed to start: {message}");
-                self.show_toast(
+                self.notify_visible_or_desktop_with_duration(
+                    "crosspaste-startup-failed",
                     &format!("Startup failed: {message}"),
                     None,
                     NotificationMessageType::Error,
-                    5_000,
+                    None,
                 );
-                if !self.window.is_visible() {
+                let main_visible = self
+                    .main_window
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|mw| mw.window.is_visible());
+                if !self.window.is_visible() && !main_visible {
                     self.quit_application();
                 }
             }

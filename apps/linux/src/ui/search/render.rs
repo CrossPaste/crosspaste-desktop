@@ -302,6 +302,33 @@ impl ShellController {
                         });
                     }
                 }
+            } else if item.kind == PasteKind::Rtf
+                && item.rich_preview_rtf.is_none()
+                && cached_large_rtf_doc(item.id, item.size_bytes).is_none()
+                && self.shell_coordinator.is_host_running()
+                && self
+                    .large_rtf_in_flight
+                    .borrow_mut()
+                    .insert((item.id, item.size_bytes))
+            {
+                let coordinator = self.shell_coordinator.clone();
+                let events = self.events.clone();
+                let generation = self.large_rtf_generation.get();
+                let paste_id = item.id;
+                let size_bytes = item.size_bytes;
+                std::thread::spawn(move || {
+                    let doc = coordinator
+                        .get_paste_detail(paste_id)
+                        .ok()
+                        .and_then(|detail| detail.rtf)
+                        .and_then(|raw| parse_large_rtf_preview_off_thread(&raw));
+                    events.post(UiEvent::LargeRtfPreviewLoaded {
+                        generation,
+                        paste_id,
+                        size_bytes,
+                        doc,
+                    });
+                });
             }
         }
         cache.set_active_image_keys(active_image_keys);

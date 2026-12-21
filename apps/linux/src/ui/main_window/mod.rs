@@ -74,6 +74,7 @@ pub struct MainWindowCallbacks {
     pub on_check_for_updates: Rc<dyn Fn()>,
     pub on_set_hotkeys_paused: Rc<dyn Fn(bool)>,
     pub on_configure_wayland_shortcuts: Rc<dyn Fn() -> bool>,
+    pub on_recover_after_migration_failure: Rc<dyn Fn(String)>,
 }
 
 /// Linux local-only clipboard MIME marker matching `crosspaste_platform::pasteboard::markers::LINUX_CROSSPASTE_ORIGIN_MIME`.
@@ -147,7 +148,10 @@ pub enum MainEvent {
         result: Result<PairingV3UiResult, UiError>,
     },
     SourcesLoaded(Vec<String>),
-    MigrateFinished(Result<(), UiError>),
+    MigrateFinished {
+        result: Result<(), UiError>,
+        host_stopped: bool,
+    },
     ShortcutUpdated {
         action: ShortcutAction,
         modal_seq: u64,
@@ -240,6 +244,7 @@ pub struct MainWindowController {
     content_bottom_bar_host: gtk4::Box,
     content_fab_host: gtk4::Box,
     toast_stack: gtk4::Box,
+    persistent_toast_count: Rc<Cell<usize>>,
     drop_overlay: gtk4::Box,
     drop_overlay_label: gtk4::Label,
     devices_modal_host: gtk4::Box,

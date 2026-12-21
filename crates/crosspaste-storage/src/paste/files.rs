@@ -1053,10 +1053,10 @@ pub fn external_folder_name(item: &PasteItem, provider: &UserDataPathProvider) -
     Some(
         base.file_name()
             .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.is_empty())
+            .filter(|name| !name.trim().is_empty())
             .or_else(|| {
                 let fallback = base.to_string_lossy().into_owned();
-                (!fallback.is_empty()).then_some(fallback)
+                (!fallback.trim().is_empty()).then_some(fallback)
             })
             .unwrap_or_else(|| "/".to_owned()),
     )

@@ -125,6 +125,9 @@ public final class DevicesStore: ObservableObject {
     /// Whether the currently attached `host` has active QR token rotation started.
     private var appliedPairingQrActive = false
     private var qrCommandQueueTask: Task<Void, Never>?
+    /// Per-device FIFO mutation queues so rapid toggle/rename actions on the same device
+    /// cannot race out of order on background threads.
+    private var deviceMutationQueueById: [String: Task<Void, Never>] = [:]
 
     public init(initialSnapshot: DevicesSnapshot = DevicesStore.defaultSnapshot()) {
         self.snapshot = initialSnapshot
@@ -199,6 +202,7 @@ public final class DevicesStore: ObservableObject {
         acceptanceWindowQueueTask = nil
         appliedPairingQrActive = false
         qrCommandQueueTask = nil
+        deviceMutationQueueById.removeAll()
         host = nil
         isAttached = false
         hasObservedInitialSnapshot = false
@@ -329,23 +333,39 @@ public final class DevicesStore: ObservableObject {
         }.value
     }
 
+    private func enqueueDeviceMutation(
+        for appInstanceId: String,
+        _ operation: @escaping @Sendable (AppHostProtocol) -> Void
+    ) {
+        guard let activeHost = host else { return }
+        let previous = deviceMutationQueueById[appInstanceId]
+        let nextTask = Task.detached(priority: .userInitiated) {
+            await previous?.value
+            operation(activeHost)
+        }
+        deviceMutationQueueById[appInstanceId] = nextTask
+        Task { @MainActor [weak self] in
+            await nextTask.value
+            if self?.deviceMutationQueueById[appInstanceId] == nextTask {
+                self?.deviceMutationQueueById.removeValue(forKey: appInstanceId)
+            }
+        }
+    }
+
     public func updateNoteName(appInstanceId: String, noteName: String) {
-        guard let host else { return }
-        Task.detached(priority: .userInitiated) {
+        enqueueDeviceMutation(for: appInstanceId) { host in
             try? host.updateDeviceNoteName(appInstanceId: appInstanceId, noteName: noteName)
         }
     }
 
     public func updateAllowSend(appInstanceId: String, allowSend: Bool) {
-        guard let host else { return }
-        Task.detached(priority: .userInitiated) {
+        enqueueDeviceMutation(for: appInstanceId) { host in
             try? host.updateDeviceAllowSend(appInstanceId: appInstanceId, allowSend: allowSend)
         }
     }
 
     public func updateAllowReceive(appInstanceId: String, allowReceive: Bool) {
-        guard let host else { return }
-        Task.detached(priority: .userInitiated) {
+        enqueueDeviceMutation(for: appInstanceId) { host in
             try? host.updateDeviceAllowReceive(appInstanceId: appInstanceId, allowReceive: allowReceive)
         }
     }

@@ -651,12 +651,23 @@ impl HistoryStore {
         self.set_tag_filter(next);
     }
 
-    /// Resets search query text and selection to index 0 when the Search Window opens
-    /// (matching Kotlin `SideSearchInputView` + `SidePasteboardContentView`).
+    /// Resets search query text, kind/tag filters, and selection to index 0 when the Search
+    /// Window opens (matching Kotlin `SideSearchInputView` + `SidePasteboardContentView`, macOS,
+    /// and Windows).
     pub fn reset_for_window_open(&mut self) {
         self.pending_search_text.clear();
+        let mut changed = false;
         if !self.search_text.is_empty() {
             self.search_text.clear();
+            changed = true;
+        }
+        if self.kind_filter.take().is_some() {
+            changed = true;
+        }
+        if self.tag_filter.take().is_some() {
+            changed = true;
+        }
+        if changed {
             self.submit_updated_query();
         }
         self.select_first();
@@ -2369,5 +2380,24 @@ mod tests {
         assert_eq!(store.head_items.capacity(), 0);
         assert_eq!(store.tail.items.capacity(), 0);
         assert!(!store.has_more());
+    }
+
+    #[test]
+    fn reset_for_window_open_clears_search_kind_and_tag_filters() {
+        let host = MockHost::new();
+        let mut store = HistoryStore::new(20);
+        store.attach(&host, || {}).unwrap();
+
+        store.set_search_text("hello".into());
+        store.set_kind_filter(Some(PasteKind::Image));
+        store.set_tag_filter(Some(42));
+        let gen_before = store.generation();
+
+        store.reset_for_window_open();
+
+        assert_eq!(store.search_text(), "");
+        assert_eq!(store.kind_filter(), None);
+        assert_eq!(store.tag_filter(), None);
+        assert!(store.generation() > gen_before);
     }
 }

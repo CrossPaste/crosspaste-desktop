@@ -363,7 +363,11 @@ internal static class PasteDetailDialog
                 break;
 
             default:
-                var rawBodyText = detail.FullText ?? detail.Html ?? detail.Rtf ?? string.Empty;
+                var rawBodyText = !string.IsNullOrEmpty(detail.FullText)
+                    ? detail.FullText
+                    : !string.IsNullOrEmpty(detail.Html)
+                        ? detail.Html
+                        : detail.Rtf ?? string.Empty;
                 var bodyText = DisplayTextBounds.BoundedDetailText(rawBodyText).Text;
                 if (string.IsNullOrEmpty(bodyText))
                 {

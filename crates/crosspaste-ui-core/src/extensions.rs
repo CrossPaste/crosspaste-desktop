@@ -74,10 +74,11 @@ pub struct ValidatedManualProxy {
 }
 
 /// Validates a manual proxy `(host, port)` pair across IPv4, strict DNS hostnames, bare IPv6,
-/// bracketed IPv6, and IPv6 with numeric interface scope IDs (e.g. `fe80::1%12`).
+/// and bracketed IPv6.
 ///
 /// Rejects malformed hosts containing schemes, paths, embedded ports, credentials, whitespace,
-/// query/fragment delimiters, non-numeric scope names, or invalid ports.
+/// query/fragment delimiters, IPv6 `%` zone/scope IDs (rejected by `reqwest::Proxy`, which would
+/// otherwise fall back to a direct connection), or invalid ports.
 pub fn validate_manual_proxy(raw_host: &str, raw_port: &str) -> Option<ValidatedManualProxy> {
     let trimmed_port = raw_port.trim();
     if trimmed_port.is_empty() || !trimmed_port.bytes().all(|b| b.is_ascii_digit()) {
@@ -94,7 +95,7 @@ pub fn validate_manual_proxy(raw_host: &str, raw_port: &str) -> Option<Validated
     }
 
     if candidate.chars().any(|ch| {
-        ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | '\\' | '?' | '#' | '@')
+        ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | '\\' | '?' | '#' | '@' | '%')
     }) {
         return None;
     }
@@ -104,7 +105,7 @@ pub fn validate_manual_proxy(raw_host: &str, raw_port: &str) -> Option<Validated
             return None;
         }
         let inner = &candidate[1..candidate.len() - 1];
-        if !is_valid_ipv6_with_optional_numeric_scope(inner) {
+        if Ipv6Addr::from_str(inner).is_err() {
             return None;
         }
         return Some(ValidatedManualProxy {
@@ -114,7 +115,7 @@ pub fn validate_manual_proxy(raw_host: &str, raw_port: &str) -> Option<Validated
         });
     }
 
-    if is_valid_ipv6_with_optional_numeric_scope(candidate) {
+    if Ipv6Addr::from_str(candidate).is_ok() {
         return Some(ValidatedManualProxy {
             host: candidate.to_owned(),
             port: trimmed_port.to_owned(),
@@ -122,7 +123,7 @@ pub fn validate_manual_proxy(raw_host: &str, raw_port: &str) -> Option<Validated
         });
     }
 
-    if candidate.contains('%') || candidate.contains(':') {
+    if candidate.contains(':') {
         return None;
     }
 
@@ -155,25 +156,6 @@ pub fn build_manual_proxy_url(proxy_type: &str, raw_host: &str, raw_port: &str) 
             "{scheme}://{}:{}/",
             validated.host, validated.port_num
         ))
-    }
-}
-
-fn is_valid_ipv6_with_optional_numeric_scope(value: &str) -> bool {
-    if value.is_empty() {
-        return false;
-    }
-    if let Some((base, scope)) = value.split_once('%') {
-        if base.is_empty()
-            || scope.is_empty()
-            || scope.contains('%')
-            || !scope.bytes().all(|b| b.is_ascii_digit())
-            || scope.parse::<u32>().is_err()
-        {
-            return false;
-        }
-        Ipv6Addr::from_str(base).is_ok()
-    } else {
-        Ipv6Addr::from_str(value).is_ok()
     }
 }
 
@@ -467,12 +449,9 @@ mod tests {
             Some("socks5://[::1]:1080/")
         );
 
-        let scoped = validate_manual_proxy("fe80::1%12", "7890").unwrap();
-        assert_eq!(scoped.host, "fe80::1%12");
-        assert_eq!(
-            build_manual_proxy_url("http", "[fe80::1%12]", "7890").as_deref(),
-            Some("http://[fe80::1%12]:7890/")
-        );
+        assert_eq!(validate_manual_proxy("fe80::1%12", "7890"), None);
+        assert_eq!(validate_manual_proxy("[fe80::1%12]", "7890"), None);
+        assert_eq!(build_manual_proxy_url("http", "[fe80::1%12]", "7890"), None);
 
         assert_eq!(
             build_manual_proxy_url("HTTP", "proxy.internal.example", "7890").as_deref(),

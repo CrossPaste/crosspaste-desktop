@@ -117,6 +117,7 @@ fn dummy_callbacks() -> MainWindowCallbacks {
         on_check_for_updates: Rc::new(|| {}),
         on_set_hotkeys_paused: Rc::new(|_| {}),
         on_configure_wayland_shortcuts: Rc::new(|| false),
+        on_recover_after_migration_failure: Rc::new(|_| {}),
     }
 }
 
