@@ -244,6 +244,7 @@ pub struct MainWindowController {
     content_bottom_bar_host: gtk4::Box,
     content_fab_host: gtk4::Box,
     toast_stack: gtk4::Box,
+    persistent_toast_count: Rc<Cell<usize>>,
     drop_overlay: gtk4::Box,
     drop_overlay_label: gtk4::Label,
     devices_modal_host: gtk4::Box,

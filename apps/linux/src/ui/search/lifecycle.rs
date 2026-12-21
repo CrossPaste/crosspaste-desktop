@@ -505,6 +505,8 @@ impl ShellController {
         self.card_strip.clear_cards();
         self.store.borrow_mut().detach_and_clear();
         self.media_cache.borrow_mut().clear_transient();
+        self.large_rtf_generation
+            .set(self.large_rtf_generation.get().wrapping_add(1));
         self.large_rtf_in_flight.borrow_mut().clear();
         clear_rich_text_doc_cache();
         self.shell_coordinator.reclaim_idle_memory();

@@ -209,17 +209,23 @@ impl AppShellCoordinator {
 
     /// Starts the OS network/sleep-wake monitor forwarding notifications into the active host.
     pub fn start_network_monitor(&self) -> Option<LinuxNetworkWakeMonitor> {
-        let host = self.active_host()?;
-        let host_net = host.clone();
-        let host_wake = host;
+        let _ = self.active_host()?;
+        let lifecycle_net = self.lifecycle.clone();
+        let lifecycle_wake = self.lifecycle.clone();
         Some(LinuxNetworkWakeMonitor::start(
             move || {
-                if let Err(err) = host_net.notify_network_changed() {
+                if let Some(host) = lifecycle_net.active_host()
+                    && host.is_running()
+                    && let Err(err) = host.notify_network_changed()
+                {
                     warn!("notify_network_changed failed: {err}");
                 }
             },
             move || {
-                if let Err(err) = host_wake.notify_system_wake() {
+                if let Some(host) = lifecycle_wake.active_host()
+                    && host.is_running()
+                    && let Err(err) = host.notify_system_wake()
+                {
                     warn!("notify_system_wake failed: {err}");
                 }
             },

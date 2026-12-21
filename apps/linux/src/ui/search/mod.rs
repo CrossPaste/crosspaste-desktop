@@ -221,6 +221,7 @@ enum UiEvent {
     PasteFinished(PasteDispatchResult),
     Media(MediaResult),
     LargeRtfPreviewLoaded {
+        generation: u64,
         paste_id: i64,
         size_bytes: i64,
         doc: Option<RichTextDocument>,
@@ -549,6 +550,7 @@ struct ShellController {
     card_strip: Rc<HorizontalCardStrip>,
     modal_barrier: gtk4::Box,
     toast_stack: gtk4::Box,
+    persistent_toast_count: Rc<Cell<usize>>,
     detail_dialog: RefCell<Option<(u64, gtk4::Window)>>,
     bubble_editor: RefCell<Option<Rc<BubbleEditorWindow>>>,
     capabilities: SessionCapabilities,
@@ -570,6 +572,7 @@ struct ShellController {
     media_worker: MediaWorker,
     media_cache: RefCell<MediaCache>,
     large_rtf_in_flight: RefCell<HashSet<(i64, i64)>>,
+    large_rtf_generation: Cell<u64>,
     render_epoch: Cell<u64>,
     last_render_epoch: Cell<u64>,
     cached_search_geometry: Cell<Option<(WindowBounds, Option<i32>, i32)>>,

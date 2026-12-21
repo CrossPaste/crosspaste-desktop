@@ -19,6 +19,9 @@ impl ShellController {
         self.detach_history();
         self.store.borrow_mut().detach_sync_progress();
         self.stores.detach_all();
+        // Drop the old network/wake monitor so the restarted host starts a clean monitor bound to
+        // the new lifecycle (callbacks also resolve `active_host()` dynamically).
+        self.network_monitor.borrow_mut().take();
         let events = self.events.clone();
         self.shell_coordinator.restart(move |state| {
             events.post(UiEvent::Lifecycle(state));
@@ -86,11 +89,11 @@ impl ShellController {
             return;
         };
         if self.capabilities.display_server == DisplayServer::Wayland
+            && self.kde_shortcuts.borrow().is_none()
+            && self.wayland_shortcuts.borrow().is_none()
             && let Some(sup) = self.wayland_suppression.clone()
         {
-            if self.capabilities.desktop_environment == DesktopEnvironment::KdePlasma
-                && self.kde_shortcuts.borrow().is_none()
-            {
+            if self.capabilities.desktop_environment == DesktopEnvironment::KdePlasma {
                 let events_for_trigger = self.events.clone();
                 let events_for_conflicts = self.events.clone();
                 let events_for_ready = self.events.clone();
@@ -112,7 +115,7 @@ impl ShellController {
                     },
                 );
                 *self.kde_shortcuts.borrow_mut() = Some(kde);
-            } else if self.wayland_shortcuts.borrow().is_none() {
+            } else {
                 self.start_wayland_portal_shortcuts(shortcuts_snapshot, sup);
             }
         }
@@ -195,10 +198,14 @@ impl ShellController {
                 UiEvent::PasteFinished(result) => self.handle_paste_result(result),
                 UiEvent::Media(media) => self.handle_media_result(media),
                 UiEvent::LargeRtfPreviewLoaded {
+                    generation,
                     paste_id,
                     size_bytes,
                     doc,
                 } => {
+                    if generation != self.large_rtf_generation.get() {
+                        continue;
+                    }
                     self.large_rtf_in_flight
                         .borrow_mut()
                         .remove(&(paste_id, size_bytes));

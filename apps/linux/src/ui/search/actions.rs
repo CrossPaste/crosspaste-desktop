@@ -1333,17 +1333,33 @@ impl ShellController {
         let stack_weak = self.toast_stack.downgrade();
         let toast_weak = toast.downgrade();
         if let Some(ms) = duration_ms {
+            toast.set_can_target(false);
             glib::timeout_add_local_once(Duration::from_millis(ms.max(800)), move || {
                 if let (Some(stack), Some(node)) = (stack_weak.upgrade(), toast_weak.upgrade()) {
                     stack.remove(&node);
                 }
             });
         } else {
-            // Persistent notification (`duration_ms == None`): stay visible until clicked.
+            // Persistent notification (`duration_ms == None`): enable pointer targeting on the
+            // toast overlay while at least one persistent toast is visible so clicks dismiss it.
+            toast.set_can_target(true);
+            self.toast_stack.set_can_target(true);
+            self.persistent_toast_count
+                .set(self.persistent_toast_count.get().saturating_add(1));
+            let persistent_count = self.persistent_toast_count.clone();
+            let dismissed = Cell::new(false);
             let click = gtk4::GestureClick::new();
             click.connect_released(move |_, _, _, _| {
+                if dismissed.replace(true) {
+                    return;
+                }
                 if let (Some(stack), Some(node)) = (stack_weak.upgrade(), toast_weak.upgrade()) {
                     stack.remove(&node);
+                    let remaining = persistent_count.get().saturating_sub(1);
+                    persistent_count.set(remaining);
+                    if remaining == 0 {
+                        stack.set_can_target(false);
+                    }
                 }
             });
             toast.add_controller(click);

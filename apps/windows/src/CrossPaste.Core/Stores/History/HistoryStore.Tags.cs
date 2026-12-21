@@ -218,31 +218,57 @@ public sealed partial class HistoryStore
         }
     }
 
-    public async Task<IReadOnlySet<long>> LoadPasteTagsAsync(long pasteId)
+    private RefCountedGate AcquirePasteTagGate(long pasteId)
     {
-        var host = _host;
-        if (host is null)
-        {
-            return new HashSet<long>();
-        }
-
-        var epoch = _subscriptionEpoch;
-        long version;
         lock (_pasteTagGatesLock)
         {
-            version = _pasteTagVersions.GetValueOrDefault(pasteId);
+            if (!_pasteTagToggleGates.TryGetValue(pasteId, out var entry))
+            {
+                entry = new RefCountedGate();
+                _pasteTagToggleGates[pasteId] = entry;
+            }
+            entry.RefCount++;
+            return entry;
         }
+    }
 
+    private void ReleasePasteTagGate(long pasteId, RefCountedGate entry)
+    {
+        entry.Semaphore.Release();
+        var shouldDispose = false;
+        lock (_pasteTagGatesLock)
+        {
+            entry.RefCount--;
+            if (entry.RefCount == 0
+                && _pasteTagToggleGates.TryGetValue(pasteId, out var current)
+                && ReferenceEquals(current, entry))
+            {
+                _pasteTagToggleGates.Remove(pasteId);
+                shouldDispose = true;
+            }
+        }
+        if (shouldDispose)
+        {
+            entry.Semaphore.Dispose();
+        }
+    }
+
+    public async Task<IReadOnlySet<long>> LoadPasteTagsAsync(long pasteId)
+    {
+        var entry = AcquirePasteTagGate(pasteId);
+        await entry.Semaphore.WaitAsync();
         try
         {
+            var host = _host;
+            if (host is null)
+            {
+                return new HashSet<long>();
+            }
+
+            var epoch = _subscriptionEpoch;
             var tagIds = await Task.Run(() => host.GetPasteTags(pasteId));
             var set = new HashSet<long>(tagIds);
-            long currentVersion;
-            lock (_pasteTagGatesLock)
-            {
-                currentVersion = _pasteTagVersions.GetValueOrDefault(pasteId);
-            }
-            if (epoch != _subscriptionEpoch || currentVersion != version)
+            if (epoch != _subscriptionEpoch)
             {
                 return _pasteTagsByPasteId.TryGetValue(pasteId, out var current)
                     ? current
@@ -257,21 +283,15 @@ public sealed partial class HistoryStore
                 ? existing
                 : new HashSet<long>();
         }
+        finally
+        {
+            ReleasePasteTagGate(pasteId, entry);
+        }
     }
 
     public async Task<IReadOnlySet<long>?> TogglePasteTagAsync(long pasteId, long tagId)
     {
-        RefCountedGate entry;
-        lock (_pasteTagGatesLock)
-        {
-            if (!_pasteTagToggleGates.TryGetValue(pasteId, out entry!))
-            {
-                entry = new RefCountedGate();
-                _pasteTagToggleGates[pasteId] = entry;
-            }
-            entry.RefCount++;
-        }
-
+        var entry = AcquirePasteTagGate(pasteId);
         await entry.Semaphore.WaitAsync();
         try
         {
@@ -282,10 +302,6 @@ public sealed partial class HistoryStore
             }
 
             var epoch = _subscriptionEpoch;
-            lock (_pasteTagGatesLock)
-            {
-                _pasteTagVersions[pasteId] = _pasteTagVersions.GetValueOrDefault(pasteId) + 1;
-            }
             var updated = await Task.Run(() => host.TogglePasteTag(pasteId, tagId));
             if (epoch != _subscriptionEpoch)
             {
@@ -304,23 +320,7 @@ public sealed partial class HistoryStore
         }
         finally
         {
-            entry.Semaphore.Release();
-            var shouldDispose = false;
-            lock (_pasteTagGatesLock)
-            {
-                entry.RefCount--;
-                if (entry.RefCount == 0
-                    && _pasteTagToggleGates.TryGetValue(pasteId, out var current)
-                    && ReferenceEquals(current, entry))
-                {
-                    _pasteTagToggleGates.Remove(pasteId);
-                    shouldDispose = true;
-                }
-            }
-            if (shouldDispose)
-            {
-                entry.Semaphore.Dispose();
-            }
+            ReleasePasteTagGate(pasteId, entry);
         }
     }
 }

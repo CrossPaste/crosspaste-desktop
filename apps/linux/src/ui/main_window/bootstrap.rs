@@ -223,6 +223,7 @@ impl MainWindowController {
             content_bottom_bar_host,
             content_fab_host,
             toast_stack,
+            persistent_toast_count: Rc::new(Cell::new(0)),
             drop_overlay,
             drop_overlay_label,
             devices_modal_host,

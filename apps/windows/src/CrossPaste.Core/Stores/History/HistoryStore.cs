@@ -59,7 +59,6 @@ public sealed partial class HistoryStore : IDisposable
     private Dictionary<long, string> _relativeTimeLabels = new();
     private long _relativeTimesSeq;
     private Dictionary<long, HashSet<long>> _pasteTagsByPasteId = new();
-    private readonly Dictionary<long, long> _pasteTagVersions = new();
     private readonly object _pasteTagGatesLock = new();
     private readonly Dictionary<long, RefCountedGate> _pasteTagToggleGates = new();
 
@@ -424,10 +423,6 @@ public sealed partial class HistoryStore : IDisposable
         _items = new List<PasteCardViewModel>();
         _relativeTimeLabels = new Dictionary<long, string>();
         _pasteTagsByPasteId = new Dictionary<long, HashSet<long>>();
-        lock (_pasteTagGatesLock)
-        {
-            _pasteTagVersions.Clear();
-        }
         _selectedPasteIds = new List<long>();
         _primaryScrollTargetPasteId = null;
         _nextCursor = null;
@@ -439,10 +434,6 @@ public sealed partial class HistoryStore : IDisposable
     {
         _subscriptionEpoch++;
         _relativeTimesSeq++;
-        lock (_pasteTagGatesLock)
-        {
-            _pasteTagVersions.Clear();
-        }
         CancelLoadMoreCts();
         CancelTailRefreshCts();
         _tailRefreshRetryContext = null;
