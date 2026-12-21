@@ -291,17 +291,17 @@ public sealed partial class HistoryStore
 
     public async Task<IReadOnlySet<long>?> TogglePasteTagAsync(long pasteId, long tagId)
     {
+        var host = _host;
+        if (host is null)
+        {
+            return null;
+        }
+
+        var epoch = _subscriptionEpoch;
         var entry = AcquirePasteTagGate(pasteId);
         await entry.Semaphore.WaitAsync();
         try
         {
-            var host = _host;
-            if (host is null)
-            {
-                return null;
-            }
-
-            var epoch = _subscriptionEpoch;
             var updated = await Task.Run(() => host.TogglePasteTag(pasteId, tagId));
             if (epoch != _subscriptionEpoch)
             {
@@ -314,8 +314,11 @@ public sealed partial class HistoryStore
         }
         catch (CrossPasteException error)
         {
-            _lastError = FfiErrorFormatter.Describe(error);
-            NotifyChanged();
+            if (epoch == _subscriptionEpoch)
+            {
+                _lastError = FfiErrorFormatter.Describe(error);
+                NotifyChanged();
+            }
             return null;
         }
         finally

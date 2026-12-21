@@ -19,9 +19,9 @@ impl ShellController {
         self.detach_history();
         self.store.borrow_mut().detach_sync_progress();
         self.stores.detach_all();
-        // Drop the old network/wake monitor so the restarted host starts a clean monitor bound to
-        // the new lifecycle (callbacks also resolve `active_host()` dynamically).
-        self.network_monitor.borrow_mut().take();
+        // Keep the existing `network_monitor` running rather than joining its background thread
+        // synchronously on the GTK main thread; its callbacks resolve `active_host()` dynamically
+        // and skip stopped hosts until the restarted host becomes active.
         let events = self.events.clone();
         self.shell_coordinator.restart(move |state| {
             events.post(UiEvent::Lifecycle(state));
