@@ -1183,6 +1183,13 @@ async fn run_kde_shortcuts_loop<F, C, R, K>(
     );
 
     loop {
+        let stop_notified = stop_notify.notified();
+        tokio::pin!(stop_notified);
+        stop_notified.as_mut().enable();
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+
         let next_layout_msg = async {
             match layout_stream.as_mut() {
                 Some(ls) => ls.next().await,
@@ -1191,7 +1198,7 @@ async fn run_kde_shortcuts_loop<F, C, R, K>(
         };
 
         tokio::select! {
-            _ = stop_notify.notified() => {
+            _ = &mut stop_notified => {
                 break;
             }
             _ = sync_notify.notified() => {

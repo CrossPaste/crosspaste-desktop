@@ -128,9 +128,21 @@ impl SyncDeviceManager {
         }
 
         self.ws_sessions.close_peer(peer);
-        self.secure_store.delete_crypt_public_key(peer)?;
-        self.sync_runtime_info_dao.delete_sync_runtime_info(peer)?;
-        self.paste_dao.delete_remote_paste_cursors(peer)
+        let peer_owned = peer.clone();
+        let secure_store = self.secure_store.clone();
+        let sync_runtime_info_dao = self.sync_runtime_info_dao.clone();
+        let paste_dao = self.paste_dao.clone();
+        tokio::task::spawn_blocking(move || {
+            secure_store.delete_crypt_public_key(&peer_owned)?;
+            sync_runtime_info_dao.delete_sync_runtime_info(&peer_owned)?;
+            paste_dao.delete_remote_paste_cursors(&peer_owned)
+        })
+        .await
+        .map_err(|e| {
+            crosspaste_storage::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                format!("remove_device storage worker failed: {e}"),
+            )))
+        })?
     }
 }
 

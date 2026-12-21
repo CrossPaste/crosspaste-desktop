@@ -76,6 +76,7 @@ pub struct AppHost {
     legacy_network_interface_task: Mutex<Option<tokio::task::AbortHandle>>,
     idle_reclaim_clock_origin: Instant,
     last_idle_memory_reclaim_ms: AtomicI64,
+    host_cancel_tx: tokio::sync::watch::Sender<bool>,
     service_host: RwLock<Option<ServiceHost>>,
 }
 
@@ -296,6 +297,7 @@ impl AppHost {
             legacy_network_interface_task: Mutex::new(legacy_network_interface_task),
             idle_reclaim_clock_origin: Instant::now(),
             last_idle_memory_reclaim_ms: AtomicI64::new(-IDLE_MEMORY_RECLAIM_COOLDOWN_MS),
+            host_cancel_tx: tokio::sync::watch::channel(false).0,
             service_host: RwLock::new(Some(service_host)),
         })
     }
@@ -341,6 +343,7 @@ impl AppHost {
     }
 
     fn stop_presentation_services(&self) {
+        let _ = self.host_cancel_tx.send_replace(true);
         if let Some(handle) = self
             .legacy_network_interface_task
             .lock()
@@ -365,6 +368,10 @@ impl AppHost {
         {
             handle.abort();
         }
+        self.settings.shutdown();
+        self.shortcuts.shutdown();
+        self.notifications.shutdown();
+        self.notification_center.shutdown();
         if let Some(plugins) = self
             .plugins
             .lock()
@@ -381,10 +388,14 @@ impl AppHost {
         {
             devices.stop();
         }
-        self.network_interfaces
+        if let Some(network_interfaces) = self
+            .network_interfaces
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+            .take()
+        {
+            network_interfaces.shutdown();
+        }
         if let Some(network_profile) = self
             .network_profile
             .lock()
@@ -485,9 +496,14 @@ impl AppHost {
         }))
     }
 
-    /// Cancels all remaining history subscriptions, stops application services, closes SQLite,
-    /// and releases `app.lock`. Safe to call more than once.
+    /// Cancels all remaining presentation subscriptions, waits for any in-flight storage or MCP
+    /// lifecycle operations, stops application services, closes SQLite, and releases `app.lock`.
+    /// Safe to call more than once.
     pub fn shutdown(&self) {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.stop_presentation_services();
         if let Some(mut host) = self
             .service_host

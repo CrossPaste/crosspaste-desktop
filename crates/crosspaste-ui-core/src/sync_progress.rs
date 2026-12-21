@@ -17,6 +17,8 @@ use crosspaste_app::sync::progress::{PasteSyncProgressEntry, PasteSyncProgressMa
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
+use crate::subscription::{dispatch_listener_blocking, wait_cancelled};
+
 /// Minimum interval between steady mid-transfer progress ticks (~30 fps).
 const PROGRESS_COALESCE_INTERVAL: Duration = Duration::from_millis(33);
 
@@ -147,22 +149,33 @@ impl SyncProgressService {
             let mut revision = 1u64;
             let mut last_delivered = initial.clone();
             let mut last_emit = tokio::time::Instant::now();
-            listener.on_snapshot(SyncProgressSnapshot {
-                revision,
-                items: initial,
-            });
+            if !dispatch_listener_blocking(
+                &listener,
+                &cancelled_for_task,
+                &mut cancel_rx,
+                &mut host_cancel_rx,
+                move |l| {
+                    l.on_snapshot(SyncProgressSnapshot {
+                        revision,
+                        items: initial,
+                    });
+                },
+            )
+            .await
+            {
+                return;
+            }
 
             let mut flush_deadline: Option<tokio::time::Instant> = None;
             loop {
                 tokio::select! {
                     biased;
-                    _ = cancel_rx.changed() => {
+                    _ = wait_cancelled(&mut cancel_rx) => {
                         break;
                     }
-                    _ = host_cancel_rx.changed() => {
-                        if *host_cancel_rx.borrow() {
-                            break;
-                        }
+                    _ = wait_cancelled(&mut host_cancel_rx) => {
+                        cancelled_for_task.store(true, Ordering::SeqCst);
+                        break;
                     }
                     changed = change_rx.changed() => {
                         if changed.is_err()
@@ -182,10 +195,22 @@ impl SyncProgressService {
                             revision = revision.wrapping_add(1);
                             last_delivered = next.clone();
                             last_emit = now;
-                            listener.on_snapshot(SyncProgressSnapshot {
-                                revision,
-                                items: next,
-                            });
+                            if !dispatch_listener_blocking(
+                                &listener,
+                                &cancelled_for_task,
+                                &mut cancel_rx,
+                                &mut host_cancel_rx,
+                                move |l| {
+                                    l.on_snapshot(SyncProgressSnapshot {
+                                        revision,
+                                        items: next,
+                                    });
+                                },
+                            )
+                            .await
+                            {
+                                break;
+                            }
                         } else if flush_deadline.is_none() {
                             flush_deadline = Some(last_emit + throttle);
                         }
@@ -206,10 +231,22 @@ impl SyncProgressService {
                             revision = revision.wrapping_add(1);
                             last_delivered = next.clone();
                             last_emit = tokio::time::Instant::now();
-                            listener.on_snapshot(SyncProgressSnapshot {
-                                revision,
-                                items: next,
-                            });
+                            if !dispatch_listener_blocking(
+                                &listener,
+                                &cancelled_for_task,
+                                &mut cancel_rx,
+                                &mut host_cancel_rx,
+                                move |l| {
+                                    l.on_snapshot(SyncProgressSnapshot {
+                                        revision,
+                                        items: next,
+                                    });
+                                },
+                            )
+                            .await
+                            {
+                                break;
+                            }
                         }
                     }
                 }

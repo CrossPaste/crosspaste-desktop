@@ -13,6 +13,8 @@ use crosspaste_app::net::network_interface::{NetworkInterfaceInfo, NetworkInterf
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
+use crate::subscription::{dispatch_listener_blocking, wait_cancelled};
+
 /// Matches Kotlin `DesktopNetworkInterfaceService.NETWORK_CHANGE_DEBOUNCE`.
 const NETWORK_CHANGE_DEBOUNCE: Duration = Duration::from_millis(500);
 
@@ -72,17 +74,25 @@ impl Drop for NetworkInterfacesSubscriptionHandle {
 /// Presentation-layer facade over [`NetworkInterfaceService`].
 pub struct NetworkInterfacesService {
     interfaces: Arc<NetworkInterfaceService>,
+    host_cancel_tx: watch::Sender<bool>,
     runtime: Handle,
     debounce: Duration,
 }
 
 impl NetworkInterfacesService {
     pub fn new(interfaces: Arc<NetworkInterfaceService>, runtime: Handle) -> Self {
+        let (host_cancel_tx, _) = watch::channel(false);
         Self {
             interfaces,
+            host_cancel_tx,
             runtime,
             debounce: NETWORK_CHANGE_DEBOUNCE,
         }
+    }
+
+    /// Cancels all active subscriptions spawned by this service (called from `AppHost::shutdown`).
+    pub fn shutdown(&self) {
+        let _ = self.host_cancel_tx.send_replace(true);
     }
 
     #[cfg(test)]
@@ -108,7 +118,14 @@ impl NetworkInterfacesService {
         let interfaces = self.interfaces.clone();
         let debounce = self.debounce;
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut host_cancel_rx = self.host_cancel_tx.subscribe();
+        let cancelled = Arc::new(AtomicBool::new(*host_cancel_rx.borrow()));
+        if cancelled.load(Ordering::SeqCst) {
+            return NetworkInterfacesSubscriptionHandle {
+                cancelled,
+                cancel_tx: None,
+            };
+        }
         let cancelled_for_task = cancelled.clone();
 
         self.runtime.spawn(async move {
@@ -117,22 +134,53 @@ impl NetworkInterfacesService {
             let mut change_rx = interfaces.subscribe_network_changes();
             change_rx.borrow_and_update();
 
-            if cancelled_for_task.load(Ordering::SeqCst) {
+            if cancelled_for_task.load(Ordering::SeqCst) || *host_cancel_rx.borrow() {
                 return;
             }
 
-            let initial = read_view_models(&interfaces);
+            let interfaces_for_init = interfaces.clone();
+            let initial = tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut cancel_rx) => return,
+                _ = wait_cancelled(&mut host_cancel_rx) => {
+                    cancelled_for_task.store(true, Ordering::SeqCst);
+                    return;
+                }
+                res = tokio::task::spawn_blocking(move || read_view_models(&interfaces_for_init)) => {
+                    match res {
+                        Ok(vms) => vms,
+                        Err(_) => return,
+                    }
+                }
+            };
             let mut revision = 1u64;
             let mut last_delivered = initial.clone();
-            listener.on_snapshot(NetworkInterfacesSnapshot {
-                revision,
-                interfaces: initial,
-            });
+            if !dispatch_listener_blocking(
+                &listener,
+                &cancelled_for_task,
+                &mut cancel_rx,
+                &mut host_cancel_rx,
+                move |l| {
+                    l.on_snapshot(NetworkInterfacesSnapshot {
+                        revision,
+                        interfaces: initial,
+                    });
+                },
+            )
+            .await
+            {
+                return;
+            }
 
             let mut debounce_deadline: Option<tokio::time::Instant> = None;
             loop {
                 tokio::select! {
-                    _ = cancel_rx.changed() => {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => {
+                        break;
+                    }
+                    _ = wait_cancelled(&mut host_cancel_rx) => {
+                        cancelled_for_task.store(true, Ordering::SeqCst);
                         break;
                     }
                     changed = change_rx.changed() => {
@@ -150,17 +198,43 @@ impl NetworkInterfacesService {
                         }
                     } => {
                         debounce_deadline = None;
-                        if cancelled_for_task.load(Ordering::SeqCst) {
+                        if cancelled_for_task.load(Ordering::SeqCst) || *host_cancel_rx.borrow() {
                             break;
                         }
-                        let next = read_view_models(&interfaces);
+                        let interfaces_for_poll = interfaces.clone();
+                        let next = tokio::select! {
+                            biased;
+                            _ = wait_cancelled(&mut cancel_rx) => break,
+                            _ = wait_cancelled(&mut host_cancel_rx) => {
+                                cancelled_for_task.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            res = tokio::task::spawn_blocking(move || read_view_models(&interfaces_for_poll)) => {
+                                match res {
+                                    Ok(vms) => vms,
+                                    Err(_) => break,
+                                }
+                            }
+                        };
                         if next != last_delivered {
                             revision = revision.wrapping_add(1);
                             last_delivered = next.clone();
-                            listener.on_snapshot(NetworkInterfacesSnapshot {
-                                revision,
-                                interfaces: next,
-                            });
+                            if !dispatch_listener_blocking(
+                                &listener,
+                                &cancelled_for_task,
+                                &mut cancel_rx,
+                                &mut host_cancel_rx,
+                                move |l| {
+                                    l.on_snapshot(NetworkInterfacesSnapshot {
+                                        revision,
+                                        interfaces: next,
+                                    });
+                                },
+                            )
+                            .await
+                            {
+                                break;
+                            }
                         }
                     }
                 }

@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use crosspaste_app::config::{ConfigManager, ConfigValue};
@@ -54,6 +54,7 @@ use crate::network_profile::NetworkProfileService;
 use crate::notifications::{
     DEFAULT_NOTIFICATION_DURATION_MS, NotificationMessageType, NotificationService,
 };
+use crate::subscription::{dispatch_listener_blocking, wait_cancelled};
 
 /// Minimum visible execution time for a manual per-device refresh
 /// (matches Kotlin `DeviceActionButton.kt` `ensureMinExecutionTimeForCallback(2000L)`).
@@ -373,12 +374,16 @@ pub trait DevicesListener: Send + Sync + 'static {
 /// Active devices subscription. Dropping or calling [`Self::cancel`] stops delivery.
 pub struct DevicesSubscriptionHandle {
     cancelled: Arc<AtomicBool>,
+    cancel_tx: Option<watch::Sender<bool>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl DevicesSubscriptionHandle {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(tx) = &self.cancel_tx {
+            let _ = tx.send_replace(true);
+        }
         if let Some(task) = self
             .task
             .lock()
@@ -828,6 +833,8 @@ pub struct DevicesService {
     runtime: Handle,
     revision: AtomicU64,
     snapshot_tx: watch::Sender<DevicesSnapshot>,
+    host_cancel_tx: watch::Sender<bool>,
+    lifecycle_gate: RwLock<bool>,
     sticky_groups: Mutex<StickyDeviceGroups>,
     blacklist_lock: Mutex<()>,
     watcher_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -875,6 +882,7 @@ impl DevicesService {
             qr_code_expires_at: initial_qr.expires_at,
         };
         let (snapshot_tx, _) = watch::channel(initial_snapshot);
+        let (host_cancel_tx, _) = watch::channel(false);
         let service = Arc::new(Self {
             app_info,
             app_version,
@@ -893,6 +901,8 @@ impl DevicesService {
             runtime,
             revision: AtomicU64::new(0),
             snapshot_tx,
+            host_cancel_tx,
+            lifecycle_gate: RwLock::new(true),
             sticky_groups: Mutex::new(StickyDeviceGroups::default()),
             blacklist_lock: Mutex::new(()),
             watcher_task: Mutex::new(None),
@@ -1001,6 +1011,13 @@ impl DevicesService {
     }
 
     pub fn stop(&self) {
+        // Signal cancellation first so any in-flight `block_on` call holding `lifecycle_gate.read()`
+        // exits promptly instead of stalling shutdown, and all active subscribers terminate.
+        let _ = self.host_cancel_tx.send_replace(true);
+        *self
+            .lifecycle_gate
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
         self.qr_token_service.stop();
         if let Some(task) = self
             .watcher_task
@@ -1128,28 +1145,73 @@ impl DevicesService {
     pub fn subscribe(&self, listener: Arc<dyn DevicesListener>) -> DevicesSubscriptionHandle {
         let mut rx = self.snapshot_tx.subscribe();
         let initial = rx.borrow_and_update().clone();
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let mut host_cancel_rx = self.host_cancel_tx.subscribe();
+        let cancelled = Arc::new(AtomicBool::new(*host_cancel_rx.borrow()));
+        if cancelled.load(Ordering::SeqCst) {
+            return DevicesSubscriptionHandle {
+                cancelled,
+                cancel_tx: None,
+                task: Mutex::new(None),
+            };
+        }
         let cancelled_clone = cancelled.clone();
         let task = self.runtime.spawn(async move {
-            if !cancelled_clone.load(Ordering::SeqCst) {
-                listener.on_devices_changed(initial);
+            if !dispatch_listener_blocking(
+                &listener,
+                &cancelled_clone,
+                &mut cancel_rx,
+                &mut host_cancel_rx,
+                move |l| l.on_devices_changed(initial),
+            )
+            .await
+            {
+                return;
             }
-            while rx.changed().await.is_ok() {
-                if cancelled_clone.load(Ordering::SeqCst) {
+            loop {
+                let snapshot = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => break,
+                    _ = wait_cancelled(&mut host_cancel_rx) => {
+                        cancelled_clone.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    changed = rx.changed() => {
+                        if changed.is_err() || cancelled_clone.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        rx.borrow_and_update().clone()
+                    }
+                };
+                if !dispatch_listener_blocking(
+                    &listener,
+                    &cancelled_clone,
+                    &mut cancel_rx,
+                    &mut host_cancel_rx,
+                    move |l| l.on_devices_changed(snapshot),
+                )
+                .await
+                {
                     break;
                 }
-                let snapshot = rx.borrow_and_update().clone();
-                listener.on_devices_changed(snapshot);
             }
         });
         DevicesSubscriptionHandle {
             cancelled,
+            cancel_tx: Some(cancel_tx),
             task: Mutex::new(Some(task)),
         }
     }
 
     /// Triggers an asynchronous refresh of all paired devices (called when opening the Devices page).
     pub fn refresh_all_devices(&self) {
+        let active = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*active {
+            return;
+        }
         let sync_manager = self.sync_manager.clone();
         self.runtime.spawn(async move {
             sync_manager.refresh(&[]).await;
@@ -1160,17 +1222,31 @@ impl DevicesService {
     /// `DeviceActionButton.kt`, and emitting an error notification if the refresh fails
     /// or the peer remains unreachable.
     pub fn refresh_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        let active = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*active {
+            return Err(UiError::HostStopped);
+        }
         let sync_manager = self.sync_manager.clone();
         let id = app_instance_id.to_owned();
+        let mut host_cancel_rx = self.host_cancel_tx.subscribe();
         let ok = self.runtime.block_on(async move {
-            let start = tokio::time::Instant::now();
-            let resolved = sync_manager.refresh_one(&id).await;
-            let elapsed = start.elapsed();
-            if let Some(remaining) = MIN_MANUAL_REFRESH_DURATION.checked_sub(elapsed) {
-                tokio::time::sleep(remaining).await;
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut host_cancel_rx) => Err(UiError::HostStopped),
+                resolved = async {
+                    let start = tokio::time::Instant::now();
+                    let resolved = sync_manager.refresh_one(&id).await;
+                    let elapsed = start.elapsed();
+                    if let Some(remaining) = MIN_MANUAL_REFRESH_DURATION.checked_sub(elapsed) {
+                        tokio::time::sleep(remaining).await;
+                    }
+                    resolved
+                } => Ok(resolved),
             }
-            resolved
-        });
+        })?;
         if !ok {
             let title = self
                 .localization
@@ -1190,6 +1266,13 @@ impl DevicesService {
 
     /// Triggers a manual mDNS re-browse without clearing already-discovered devices.
     pub fn refresh_nearby_devices(&self) {
+        let active = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*active {
+            return;
+        }
         if let Some(discovery) = &self.discovery {
             discovery.refresh_all();
         }
@@ -1198,6 +1281,13 @@ impl DevicesService {
     /// Pairs a discovered nearby device by inserting/replacing its unpaired `SyncInfo`
     /// without overwriting an already-paired device's endpoint.
     pub fn pair_nearby_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        let active = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*active {
+            return Err(UiError::HostStopped);
+        }
         if is_same_app_instance_id(&self.app_info.app_instance_id, app_instance_id) {
             return Err(UiError::InvalidInput("cannot pair with this device".into()));
         }
@@ -1216,9 +1306,14 @@ impl DevicesService {
         if is_self_sync_info(&self.app_info.app_instance_id, &local_device_id, sync_info) {
             return Err(UiError::InvalidInput("cannot pair with this device".into()));
         }
-        let outcome = self
-            .runtime
-            .block_on(self.sync_manager.upsert_unpaired_sync_info(sync_info));
+        let mut host_cancel_rx = self.host_cancel_tx.subscribe();
+        let outcome = self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut host_cancel_rx) => Err(UiError::HostStopped),
+                outcome = self.sync_manager.upsert_unpaired_sync_info(sync_info) => Ok(outcome),
+            }
+        })?;
         if matches!(
             outcome,
             UpsertUnpairedOutcome::Inserted | UpsertUnpairedOutcome::UpdatedUnverified
@@ -1253,6 +1348,13 @@ impl DevicesService {
     /// Blocks a discovered nearby device by adding it to `config.blacklist` and emitting
     /// the localized info toast (matching Kotlin `NearbyDeviceActions.blockNearbyDevice`).
     pub fn block_nearby_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        let active = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*active {
+            return Err(UiError::HostStopped);
+        }
         if is_same_app_instance_id(&self.app_info.app_instance_id, app_instance_id) {
             return Err(UiError::InvalidInput("cannot block this device".into()));
         }
@@ -1299,6 +1401,13 @@ impl DevicesService {
     /// Removes a previously blocked device from `config.blacklist` (matching Kotlin
     /// `GeneralNearbyDeviceManager.unblockDevice`).
     pub fn unblock_device(&self, app_instance_id: &str) -> Result<bool, UiError> {
+        let active = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*active {
+            return Err(UiError::HostStopped);
+        }
         self.mutate_blacklist(|list| {
             let original_len = list.len();
             list.retain(|item| item.app_info.app_instance_id != app_instance_id);
@@ -1320,6 +1429,13 @@ impl DevicesService {
     ///   (e.g. Kotlin `2.3.2.2845`) that only match literal IP `Host` headers, and prepends the
     ///   dialed hostname ahead of advertised IPs once discoverability is confirmed.
     pub fn add_device_manually(&self, host: &str, port: u16) -> Result<AddDeviceOutcome, UiError> {
+        let active = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*active {
+            return Err(UiError::HostStopped);
+        }
         let trimmed_host = host.trim();
         if !app_is_valid_host(trimmed_host) || port == 0 {
             return Err(UiError::InvalidInput(
@@ -1331,17 +1447,24 @@ impl DevicesService {
         let api = self.sync_client_api.clone();
         let local_app_id = self.app_info.app_instance_id.clone();
         let local_device_id = self.sync_manager.local_device_id();
-        let fetched = self.runtime.block_on(fetch_manual_add_sync_info(
-            &dialed_host,
-            port,
-            &local_app_id,
-            &local_device_id,
-            move |target| {
-                let api = api.clone();
-                async move { api.sync_info_with_remote_addr(&target).await.ok() }
-            },
-            |name| async move { resolve_hostname_to_ipv4s(&name).await },
-        ));
+        let mut host_cancel_rx = self.host_cancel_tx.subscribe();
+        let fetched = self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut host_cancel_rx) => Err(UiError::HostStopped),
+                fetched = fetch_manual_add_sync_info(
+                    &dialed_host,
+                    port,
+                    &local_app_id,
+                    &local_device_id,
+                    move |target| {
+                        let api = api.clone();
+                        async move { api.sync_info_with_remote_addr(&target).await.ok() }
+                    },
+                    |name| async move { resolve_hostname_to_ipv4s(&name).await },
+                ) => Ok(fetched),
+            }
+        })?;
 
         match fetched {
             Some(sync_info)
@@ -1364,10 +1487,16 @@ impl DevicesService {
             Some(sync_info) if !sync_info.endpoint_info.host_info_list.is_empty() => {
                 let effective_sync_info = prepare_manual_add_sync_info(sync_info, &dialed_host);
                 let peer_id = effective_sync_info.app_info.app_instance_id.clone();
-                let outcome = self.runtime.block_on(
-                    self.sync_manager
-                        .upsert_unpaired_sync_info(&effective_sync_info),
-                );
+                let mut host_cancel_rx = self.host_cancel_tx.subscribe();
+                let outcome = self.runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = wait_cancelled(&mut host_cancel_rx) => Err(UiError::HostStopped),
+                        outcome = self
+                            .sync_manager
+                            .upsert_unpaired_sync_info(&effective_sync_info) => Ok(outcome),
+                    }
+                })?;
                 match outcome {
                     UpsertUnpairedOutcome::Inserted | UpsertUnpairedOutcome::UpdatedUnverified => {
                         self.sync_manager.to_verify(&peer_id);
@@ -1464,117 +1593,177 @@ impl DevicesService {
     }
 
     pub fn pairing_v3_start(&self, peer_app_instance_id: &str) -> PairingV3UiResult {
-        let peer_id = peer_app_instance_id.to_owned();
-        self.runtime.block_on(async move {
-            let Some((display_name, target)) = self.resolve_pairing_target(&peer_id).await else {
-                return PairingV3UiResult::Error {
-                    reason: PairingV3UiError::NetworkFailure,
-                    recovery: PairingV3Recovery::RetryStart,
-                };
+        let active = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*active {
+            return PairingV3UiResult::Error {
+                reason: PairingV3UiError::Cancelled,
+                recovery: PairingV3Recovery::None,
             };
+        }
+        let peer_id = peer_app_instance_id.to_owned();
+        let mut host_cancel_rx = self.host_cancel_tx.subscribe();
+        self.runtime.block_on(async move {
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut host_cancel_rx) => PairingV3UiResult::Error {
+                    reason: PairingV3UiError::Cancelled,
+                    recovery: PairingV3Recovery::None,
+                },
+                res = async {
+                    let Some((display_name, target)) = self.resolve_pairing_target(&peer_id).await else {
+                        return PairingV3UiResult::Error {
+                            reason: PairingV3UiError::NetworkFailure,
+                            recovery: PairingV3Recovery::RetryStart,
+                        };
+                    };
 
-            if let Err(err) = self.sync_client_api.show_pairing_code(&target).await {
-                let not_accepting = [
-                    StandardErrorCode::REMOTE_SHOW_PAIRING_CODE_DISABLED.code(),
-                    StandardErrorCode::REMOTE_SHOW_PAIRING_CODE_LOCKED.code(),
-                ];
-                let reason = if err
-                    .error_code()
-                    .is_some_and(|code| not_accepting.contains(&code))
-                {
-                    PairingV3UiError::NotAccepting
-                } else {
-                    PairingV3UiError::NetworkFailure
-                };
-                return PairingV3UiResult::Error {
-                    reason,
-                    recovery: PairingV3Recovery::RetryStart,
-                };
+                    if let Err(err) = self.sync_client_api.show_pairing_code(&target).await {
+                        let not_accepting = [
+                            StandardErrorCode::REMOTE_SHOW_PAIRING_CODE_DISABLED.code(),
+                            StandardErrorCode::REMOTE_SHOW_PAIRING_CODE_LOCKED.code(),
+                        ];
+                        let reason = if err
+                            .error_code()
+                            .is_some_and(|code| not_accepting.contains(&code))
+                        {
+                            PairingV3UiError::NotAccepting
+                        } else {
+                            PairingV3UiError::NetworkFailure
+                        };
+                        return PairingV3UiResult::Error {
+                            reason,
+                            recovery: PairingV3Recovery::RetryStart,
+                        };
+                    }
+
+                    let res = self
+                        .pairing_service
+                        .start_pairing(&peer_id, &display_name, &target)
+                        .await;
+                    map_start_result(res)
+                } => res,
             }
-
-            let res = self
-                .pairing_service
-                .start_pairing(&peer_id, &display_name, &target)
-                .await;
-            map_start_result(res)
         })
     }
 
     pub fn pairing_v3_submit_pin(&self, session_id: &str, pin: &str) -> PairingV3UiResult {
+        let active = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*active {
+            return PairingV3UiResult::Error {
+                reason: PairingV3UiError::Cancelled,
+                recovery: PairingV3Recovery::None,
+            };
+        }
         let session_id = session_id.to_owned();
         let pin = pin.to_owned();
+        let mut host_cancel_rx = self.host_cancel_tx.subscribe();
         self.runtime.block_on(async move {
-            let Some(session) = self.pairing_service.session_store().get(&session_id) else {
-                return PairingV3UiResult::Error {
-                    reason: PairingV3UiError::Failed,
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut host_cancel_rx) => PairingV3UiResult::Error {
+                    reason: PairingV3UiError::Cancelled,
                     recovery: PairingV3Recovery::None,
-                };
-            };
-            let Some((_, target)) = self
-                .resolve_pairing_target(&session.peer_app_instance_id)
-                .await
-            else {
-                return PairingV3UiResult::Error {
-                    reason: PairingV3UiError::NetworkFailure,
-                    recovery: PairingV3Recovery::RefreshOffer,
-                };
-            };
-            let res = self
-                .pairing_service
-                .submit_pin(&session_id, &pin, &target)
-                .await;
-            let mapped = map_pin_result(res);
-            if matches!(mapped, PairingV3UiResult::Paired) {
-                let peer_id = session.peer_app_instance_id.clone();
-                self.sync_manager.ignore_verify(&peer_id);
-                let sync_manager = self.sync_manager.clone();
-                tokio::spawn(async move {
-                    sync_manager.refresh(&[peer_id]).await;
-                });
+                },
+                res = async {
+                    let Some(session) = self.pairing_service.session_store().get(&session_id) else {
+                        return PairingV3UiResult::Error {
+                            reason: PairingV3UiError::Failed,
+                            recovery: PairingV3Recovery::None,
+                        };
+                    };
+                    let Some((_, target)) = self
+                        .resolve_pairing_target(&session.peer_app_instance_id)
+                        .await
+                    else {
+                        return PairingV3UiResult::Error {
+                            reason: PairingV3UiError::NetworkFailure,
+                            recovery: PairingV3Recovery::RefreshOffer,
+                        };
+                    };
+                    let res = self
+                        .pairing_service
+                        .submit_pin(&session_id, &pin, &target)
+                        .await;
+                    let mapped = map_pin_result(res);
+                    if matches!(mapped, PairingV3UiResult::Paired) {
+                        let peer_id = session.peer_app_instance_id.clone();
+                        self.sync_manager.ignore_verify(&peer_id);
+                        let sync_manager = self.sync_manager.clone();
+                        tokio::spawn(async move {
+                            sync_manager.refresh(&[peer_id]).await;
+                        });
+                    }
+                    mapped
+                } => res,
             }
-            mapped
         })
     }
 
     pub fn pairing_v3_recover(&self, session_id: &str) -> PairingV3UiResult {
+        let active = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*active {
+            return PairingV3UiResult::Error {
+                reason: PairingV3UiError::Cancelled,
+                recovery: PairingV3Recovery::None,
+            };
+        }
         let session_id = session_id.to_owned();
+        let mut host_cancel_rx = self.host_cancel_tx.subscribe();
         self.runtime.block_on(async move {
-            let Some(session) = self.pairing_service.session_store().get(&session_id) else {
-                return PairingV3UiResult::Error {
-                    reason: PairingV3UiError::Failed,
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut host_cancel_rx) => PairingV3UiResult::Error {
+                    reason: PairingV3UiError::Cancelled,
                     recovery: PairingV3Recovery::None,
-                };
-            };
-            let Some((_, target)) = self
-                .resolve_pairing_target(&session.peer_app_instance_id)
-                .await
-            else {
-                return PairingV3UiResult::Error {
-                    reason: PairingV3UiError::NetworkFailure,
-                    recovery: PairingV3Recovery::RefreshOffer,
-                };
-            };
-            if session.state == AppPairingSessionState::Committing {
-                let res = self
-                    .pairing_service
-                    .retry_commit(&session_id, &target)
-                    .await;
-                let mapped = map_pin_result(res);
-                if matches!(mapped, PairingV3UiResult::Paired) {
-                    let peer_id = session.peer_app_instance_id.clone();
-                    self.sync_manager.ignore_verify(&peer_id);
-                    let sync_manager = self.sync_manager.clone();
-                    tokio::spawn(async move {
-                        sync_manager.refresh(&[peer_id]).await;
-                    });
-                }
-                mapped
-            } else {
-                let res = self
-                    .pairing_service
-                    .refresh_offer(&session_id, &target)
-                    .await;
-                map_refresh_result(&session_id, res)
+                },
+                res = async {
+                    let Some(session) = self.pairing_service.session_store().get(&session_id) else {
+                        return PairingV3UiResult::Error {
+                            reason: PairingV3UiError::Failed,
+                            recovery: PairingV3Recovery::None,
+                        };
+                    };
+                    let Some((_, target)) = self
+                        .resolve_pairing_target(&session.peer_app_instance_id)
+                        .await
+                    else {
+                        return PairingV3UiResult::Error {
+                            reason: PairingV3UiError::NetworkFailure,
+                            recovery: PairingV3Recovery::RefreshOffer,
+                        };
+                    };
+                    if session.state == AppPairingSessionState::Committing {
+                        let res = self
+                            .pairing_service
+                            .retry_commit(&session_id, &target)
+                            .await;
+                        let mapped = map_pin_result(res);
+                        if matches!(mapped, PairingV3UiResult::Paired) {
+                            let peer_id = session.peer_app_instance_id.clone();
+                            self.sync_manager.ignore_verify(&peer_id);
+                            let sync_manager = self.sync_manager.clone();
+                            tokio::spawn(async move {
+                                sync_manager.refresh(&[peer_id]).await;
+                            });
+                        }
+                        mapped
+                    } else {
+                        let res = self
+                            .pairing_service
+                            .refresh_offer(&session_id, &target)
+                            .await;
+                        map_refresh_result(&session_id, res)
+                    }
+                } => res,
             }
         })
     }
@@ -1589,25 +1778,52 @@ impl DevicesService {
     }
 
     pub fn pairing_v3_cancel(&self, session_id: &str) -> bool {
+        let active = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*active {
+            return false;
+        }
         let session_id = session_id.to_owned();
+        let mut host_cancel_rx = self.host_cancel_tx.subscribe();
         self.runtime.block_on(async move {
-            let target = match self.pairing_service.session_store().get(&session_id) {
-                Some(session) => self
-                    .resolve_pairing_target(&session.peer_app_instance_id)
-                    .await
-                    .map(|(_, target)| target),
-                None => None,
-            };
-            self.pairing_service
-                .cancel_session(&session_id, target.as_ref())
-                .await
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut host_cancel_rx) => false,
+                cancelled = async {
+                    let target = match self.pairing_service.session_store().get(&session_id) {
+                        Some(session) => self
+                            .resolve_pairing_target(&session.peer_app_instance_id)
+                            .await
+                            .map(|(_, target)| target),
+                        None => None,
+                    };
+                    self.pairing_service
+                        .cancel_session(&session_id, target.as_ref())
+                        .await
+                } => cancelled,
+            }
         })
     }
 
     pub fn pairing_v3_reject(&self, session_id: &str) -> bool {
+        let active = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*active {
+            return false;
+        }
         let session_id = session_id.to_owned();
-        self.runtime
-            .block_on(async move { self.pairing_service.reject_session(&session_id).await })
+        let mut host_cancel_rx = self.host_cancel_tx.subscribe();
+        self.runtime.block_on(async move {
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut host_cancel_rx) => false,
+                rejected = self.pairing_service.reject_session(&session_id) => rejected,
+            }
+        })
     }
 
     pub fn pairing_v3_dismiss(&self, session_id: &str) -> bool {

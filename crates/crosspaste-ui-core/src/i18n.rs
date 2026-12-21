@@ -17,6 +17,7 @@ use unic_langid::LanguageIdentifier;
 
 use crate::error::UiError;
 use crate::relative_time::{RelativeTime, RelativeTimeUnit, compute_relative_time_bucket};
+use crate::subscription::{dispatch_listener_blocking, wait_cancelled};
 
 /// UI text and layout direction for a locale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -663,33 +664,42 @@ impl LocalizationService {
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
 
         let task = self.runtime.spawn(async move {
-            if !task_cancelled.load(Ordering::SeqCst) && !*host_cancel_rx.borrow() {
-                listener.on_locale_changed(initial);
+            if !dispatch_listener_blocking(
+                &listener,
+                &task_cancelled,
+                &mut cancel_rx,
+                &mut host_cancel_rx,
+                move |l| l.on_locale_changed(initial),
+            )
+            .await
+            {
+                return;
             }
             loop {
-                tokio::select! {
+                let snapshot = tokio::select! {
                     biased;
-                    changed = cancel_rx.changed() => {
-                        if changed.is_err() || *cancel_rx.borrow() {
-                            break;
-                        }
-                    }
-                    changed = host_cancel_rx.changed() => {
-                        if changed.is_err() || *host_cancel_rx.borrow() {
-                            task_cancelled.store(true, Ordering::SeqCst);
-                            break;
-                        }
+                    _ = wait_cancelled(&mut cancel_rx) => break,
+                    _ = wait_cancelled(&mut host_cancel_rx) => {
+                        task_cancelled.store(true, Ordering::SeqCst);
+                        break;
                     }
                     changed = rx.changed() => {
-                        if changed.is_err() {
+                        if changed.is_err() || task_cancelled.load(Ordering::SeqCst) {
                             break;
                         }
-                        if task_cancelled.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        let snapshot = rx.borrow_and_update().clone();
-                        listener.on_locale_changed(snapshot);
+                        rx.borrow_and_update().clone()
                     }
+                };
+                if !dispatch_listener_blocking(
+                    &listener,
+                    &task_cancelled,
+                    &mut cancel_rx,
+                    &mut host_cancel_rx,
+                    move |l| l.on_locale_changed(snapshot),
+                )
+                .await
+                {
+                    break;
                 }
             }
         });

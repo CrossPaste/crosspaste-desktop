@@ -2,6 +2,7 @@
 //! Protocol v4 per-peer TLS SPKI pins / anti-downgrade ratchet state, by `appInstanceId`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::types::Type;
 use rusqlite::{OptionalExtension, Result, Row, params};
@@ -26,18 +27,31 @@ pub struct PeerTransportSecurity {
 
 pub struct SqlSecureDao {
     database: Arc<Database>,
+    /// Monotonic counter incremented under the SQLite connection lock whenever `CryptPublicKey`
+    /// membership mutates, so `SecureStore` caches sharing the same DAO never serve stale data.
+    crypt_key_generation: AtomicU64,
 }
 
 impl SqlSecureDao {
     pub fn new(database: Arc<Database>) -> Self {
-        Self { database }
+        Self {
+            database,
+            crypt_key_generation: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns the current `CryptPublicKey` mutation generation.
+    pub fn crypt_key_generation(&self) -> u64 {
+        self.crypt_key_generation.load(Ordering::Acquire)
     }
 
     pub fn save_crypt_public_key(&self, app_instance_id: &str, serialized: &[u8]) -> Result<()> {
-        self.database.connection().execute(
+        let conn = self.database.connection();
+        conn.execute(
             "INSERT OR REPLACE INTO CryptPublicKey(appInstanceId, serialized)\nVALUES (?, ?)",
             params![app_instance_id, serialized],
         )?;
+        self.crypt_key_generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -80,6 +94,7 @@ impl SqlSecureDao {
             parse_peer_transport_security,
         )?;
         tx.commit()?;
+        self.crypt_key_generation.fetch_add(1, Ordering::AcqRel);
         Ok(saved)
     }
 
@@ -89,6 +104,18 @@ impl SqlSecureDao {
             [app_instance_id],
             |row| row.get(0),
         )
+    }
+
+    /// Lists all `appInstanceId`s currently present in `CryptPublicKey` together with the matching
+    /// mutation generation captured under the SQLite connection lock.
+    pub fn list_crypt_public_key_ids_with_generation(&self) -> Result<(Vec<String>, u64)> {
+        let conn = self.database.connection();
+        let mut stmt = conn.prepare("SELECT appInstanceId FROM CryptPublicKey")?;
+        let ids = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<String>>>()?;
+        let generation = self.crypt_key_generation.load(Ordering::Acquire);
+        Ok((ids, generation))
     }
 
     /// Removes the peer's crypt public key together with any pinned TLS certificate and
@@ -104,7 +131,9 @@ impl SqlSecureDao {
             "DELETE FROM PeerTransportSecurity WHERE appInstanceId = ?",
             [app_instance_id],
         )?;
-        tx.commit()
+        tx.commit()?;
+        self.crypt_key_generation.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 
     pub fn serialized_public_key(&self, app_instance_id: &str) -> Result<Option<Vec<u8>>> {

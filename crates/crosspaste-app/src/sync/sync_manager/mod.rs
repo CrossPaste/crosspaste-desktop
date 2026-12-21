@@ -62,7 +62,7 @@ pub struct SyncManager {
     /// automatic write started in that window (an inbound heartbeat's `SyncInfo`) would
     /// otherwise land after the delete and bring the device back. Writes hold this lock, so
     /// checking the marker and writing are atomic with respect to marking.
-    removing_devices: Mutex<HashSet<String>>,
+    removing_devices: Arc<Mutex<HashSet<String>>>,
     /// The event loop and the device-list watcher. This lock also serializes `start` and `stop`.
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -85,7 +85,7 @@ impl SyncManager {
             discovery_sender,
             discovery_receiver: Mutex::new(Some(discovery_receiver)),
             started: AtomicBool::new(false),
-            removing_devices: Mutex::default(),
+            removing_devices: Arc::new(Mutex::default()),
             tasks: Mutex::default(),
         }
     }

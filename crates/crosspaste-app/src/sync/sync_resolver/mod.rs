@@ -45,6 +45,15 @@ use self::websocket::{PendingWsFallbackMap, cancel_all_ws_fallbacks_in, cancel_w
 
 type Result<T> = std::result::Result<T, crosspaste_storage::Error>;
 
+pub(super) fn blocking_join_error(
+    context: &str,
+    err: tokio::task::JoinError,
+) -> crosspaste_storage::Error {
+    crosspaste_storage::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(format!(
+        "{context}: {err}"
+    ))))
+}
+
 pub struct SyncResolver {
     network_interface_service: Arc<NetworkInterfaceService>,
     secure_store: Arc<SecureStore>,
@@ -301,9 +310,11 @@ impl SyncResolver {
 
     async fn process_event(&self, event: &SyncEvent) -> Result<()> {
         // Re-read: the event was queued, and the device may have changed (or gone) since.
-        let Some(info) = self
-            .sync_runtime_info_dao
-            .get_sync_runtime_info(event.app_instance_id())?
+        let dao = self.sync_runtime_info_dao.clone();
+        let peer_id = event.app_instance_id().to_owned();
+        let Some(info) = tokio::task::spawn_blocking(move || dao.get_sync_runtime_info(&peer_id))
+            .await
+            .map_err(|e| blocking_join_error("sync runtime info lookup failed", e))??
         else {
             return Ok(());
         };
@@ -387,7 +398,11 @@ impl SyncResolver {
                                 .record(info.app_instance_id.clone(), exited_id);
                         }
                         self.forget_advertised(&info.app_instance_id);
-                        self.sync_device_manager.mark_exit(&info)?;
+                        let mgr = self.sync_device_manager.clone();
+                        let info_for_exit = info.clone();
+                        tokio::task::spawn_blocking(move || mgr.mark_exit(&info_for_exit))
+                            .await
+                            .map_err(|e| blocking_join_error("mark_exit worker failed", e))??;
                     }
                 }
             }
@@ -403,6 +418,7 @@ impl SyncResolver {
     }
 
     /// Kotlin `updateConnectState(state)`: the state at the snapshot's own address.
+    #[cfg(test)]
     fn update_connect_state(&self, info: &SyncRuntimeInfo, state: i32) -> Result<i32> {
         self.write_connect_state(
             info,
@@ -412,17 +428,53 @@ impl SyncResolver {
         )
     }
 
-    /// Kotlin `updateConnectState(state, hostAddress, networkPrefixLength)`.
-    fn update_connect_state_at(
+    /// Async counterpart to `update_connect_state` running the SQLite write on Tokio's blocking pool.
+    async fn update_connect_state_async(&self, info: &SyncRuntimeInfo, state: i32) -> Result<i32> {
+        self.write_connect_state_async(
+            info,
+            state,
+            info.connect_host_address.clone(),
+            info.connect_network_prefix_length,
+        )
+        .await
+    }
+
+    /// Async counterpart to `update_connect_state_at` running the SQLite write on Tokio's blocking pool.
+    async fn update_connect_state_at_async(
         &self,
         info: &SyncRuntimeInfo,
         state: i32,
         host: &str,
         prefix: Option<i16>,
     ) -> Result<i32> {
-        self.write_connect_state(info, state, Some(host.to_owned()), prefix)
+        self.write_connect_state_async(info, state, Some(host.to_owned()), prefix)
+            .await
     }
 
+    async fn write_connect_state_async(
+        &self,
+        info: &SyncRuntimeInfo,
+        state: i32,
+        host: Option<String>,
+        prefix: Option<i16>,
+    ) -> Result<i32> {
+        if state != sync_state::CONNECTED {
+            self.cancel_ws_fallback(&info.app_instance_id);
+        }
+        let dao = self.sync_runtime_info_dao.clone();
+        let updated = SyncRuntimeInfo {
+            connect_host_address: host,
+            connect_network_prefix_length: prefix,
+            connect_state: state,
+            ..info.clone()
+        };
+        tokio::task::spawn_blocking(move || dao.update_connect_info(&updated))
+            .await
+            .map_err(|e| blocking_join_error("update_connect_info worker failed", e))??;
+        Ok(state)
+    }
+
+    #[cfg(test)]
     fn write_connect_state(
         &self,
         info: &SyncRuntimeInfo,

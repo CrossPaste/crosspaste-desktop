@@ -710,8 +710,15 @@ async fn run_global_shortcuts_loop<F, S>(
     );
 
     loop {
+        let stop_notified = stop_notify.notified();
+        tokio::pin!(stop_notified);
+        stop_notified.as_mut().enable();
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+
         tokio::select! {
-            _ = stop_notify.notified() => {
+            _ = &mut stop_notified => {
                 break;
             }
             _ = configure_notify.notified() => {

@@ -2449,3 +2449,108 @@ fn shutdown_releases_presentation_services_and_database_while_host_is_held() {
     );
     drop(host);
 }
+
+#[test]
+fn shutdown_cancels_presentation_subscriptions_and_stops_callbacks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingSettingsListener(Arc<AtomicUsize>);
+    impl SettingsListener for CountingSettingsListener {
+        fn on_snapshot(&self, _snapshot: SettingsSnapshot) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct CountingShortcutsListener(Arc<AtomicUsize>);
+    impl ShortcutsListener for CountingShortcutsListener {
+        fn on_snapshot(&self, _snapshot: ShortcutsSnapshot) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct CountingDevicesListener(Arc<AtomicUsize>);
+    impl DevicesListener for CountingDevicesListener {
+        fn on_devices_changed(&self, _snapshot: DevicesSnapshot) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct CountingNetworkInterfacesListener(Arc<AtomicUsize>);
+    impl NetworkInterfacesListener for CountingNetworkInterfacesListener {
+        fn on_snapshot(&self, _snapshot: NetworkInterfacesSnapshot) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = start_test_host(dir.path(), 0);
+    let settings_hits = Arc::new(AtomicUsize::new(0));
+    let shortcuts_hits = Arc::new(AtomicUsize::new(0));
+    let devices_hits = Arc::new(AtomicUsize::new(0));
+    let net_ifaces_hits = Arc::new(AtomicUsize::new(0));
+
+    let settings_listener: Arc<dyn SettingsListener> =
+        Arc::new(CountingSettingsListener(settings_hits.clone()));
+    let shortcuts_listener: Arc<dyn ShortcutsListener> =
+        Arc::new(CountingShortcutsListener(shortcuts_hits.clone()));
+    let devices_listener: Arc<dyn DevicesListener> =
+        Arc::new(CountingDevicesListener(devices_hits.clone()));
+    let net_ifaces_listener: Arc<dyn NetworkInterfacesListener> =
+        Arc::new(CountingNetworkInterfacesListener(net_ifaces_hits.clone()));
+    let settings_weak = Arc::downgrade(&settings_listener);
+    let shortcuts_weak = Arc::downgrade(&shortcuts_listener);
+    let devices_weak = Arc::downgrade(&devices_listener);
+    let net_ifaces_weak = Arc::downgrade(&net_ifaces_listener);
+
+    let _sub_settings = host.subscribe_settings(settings_listener);
+    let _sub_shortcuts = host.subscribe_shortcuts(shortcuts_listener);
+    let _sub_devices = host.subscribe_devices(devices_listener).unwrap();
+    let _sub_net_ifaces = host
+        .subscribe_network_interfaces(net_ifaces_listener)
+        .unwrap();
+
+    // Wait briefly so initial snapshots are delivered while host is live.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (settings_hits.load(Ordering::SeqCst) == 0
+        || shortcuts_hits.load(Ordering::SeqCst) == 0
+        || devices_hits.load(Ordering::SeqCst) == 0
+        || net_ifaces_hits.load(Ordering::SeqCst) == 0)
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(settings_hits.load(Ordering::SeqCst) >= 1);
+    assert!(shortcuts_hits.load(Ordering::SeqCst) >= 1);
+    assert!(devices_hits.load(Ordering::SeqCst) >= 1);
+    assert!(net_ifaces_hits.load(Ordering::SeqCst) >= 1);
+
+    // Shutdown must cancel all subscription tasks and release listener Arcs even while
+    // subscription handles remain alive in the caller.
+    host.shutdown();
+
+    let drop_deadline = Instant::now() + Duration::from_secs(3);
+    while (settings_weak.upgrade().is_some()
+        || shortcuts_weak.upgrade().is_some()
+        || devices_weak.upgrade().is_some()
+        || net_ifaces_weak.upgrade().is_some())
+        && Instant::now() < drop_deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        settings_weak.upgrade().is_none(),
+        "SettingsService subscription task must exit and release listener on host shutdown"
+    );
+    assert!(
+        shortcuts_weak.upgrade().is_none(),
+        "ShortcutsService subscription task must exit and release listener on host shutdown"
+    );
+    assert!(
+        devices_weak.upgrade().is_none(),
+        "DevicesService subscription task must exit and release listener on host shutdown"
+    );
+    assert!(
+        net_ifaces_weak.upgrade().is_none(),
+        "NetworkInterfacesService subscription task must exit and release listener on host shutdown"
+    );
+}

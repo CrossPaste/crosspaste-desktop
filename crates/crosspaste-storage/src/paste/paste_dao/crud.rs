@@ -1,7 +1,7 @@
 //! Core paste CRUD, state-filtered lookups, optimistic CAS content/metadata updates,
 //! and local same-hash deduplication / release transitions.
 
-use crosspaste_core::paste::{PasteCollection, PasteData, PasteItem, paste_state};
+use crosspaste_core::paste::{PasteCollection, PasteData, PasteItem, PasteType, paste_state};
 use crosspaste_core::time::now_epoch_millis;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Result, params, params_from_iter};
@@ -236,26 +236,57 @@ WHERE id = :id AND
     /// Relocates coordinate-derived auxiliary directories (OpenGraph previews and external-receive
     /// ownership records, never managed files/images) so lookups and subsequent deletion stay
     /// aligned with the updated `createTime`.
+    ///
+    /// Queries only scalar metadata under the SQLite connection lock (fetching `pasteAppearItem`
+    /// only for URL or remote FILE/IMAGE rows, never `pasteCollection`) and decodes JSON after
+    /// releasing the DB lock so large local file-tree pastes incur zero JSON decode overhead.
     pub fn update_create_time(&self, id: i64) -> Result<()> {
         let new_create_time = now_epoch_millis();
-        let previous = {
+        let meta = {
             let conn = self.database.connection();
-            let previous = conn
+            let row: Option<(String, i64, i32, bool, Option<String>)> = conn
                 .query_row(
-                    "SELECT * FROM PasteDataEntity WHERE id = ?",
-                    params![id],
-                    paste_data_from_row,
+                    "SELECT appInstanceId, createTime, pasteType, remote,
+                        CASE
+                            WHEN pasteType = ?1 OR (remote != 0 AND pasteType IN (?2, ?3))
+                            THEN pasteAppearItem
+                            ELSE NULL
+                        END
+                     FROM PasteDataEntity WHERE id = ?4",
+                    params![
+                        PasteType::URL.code,
+                        PasteType::FILE.code,
+                        PasteType::IMAGE.code,
+                        id
+                    ],
+                    |row| {
+                        let remote_int: i64 = row.get(3)?;
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            remote_int != 0,
+                            row.get(4)?,
+                        ))
+                    },
                 )
                 .optional()?;
             let changed = conn.execute(
                 "UPDATE PasteDataEntity\nSET createTime = ?\nWHERE id = ?",
                 params![new_create_time, id],
             )?;
-            if changed > 0 { previous } else { None }
+            if changed > 0 { row } else { None }
         };
-        if let Some(old_paste) = previous {
+        if let Some((app_instance_id, old_create_time, _paste_type, remote, Some(appear_json))) =
+            meta
+            && let Some(appear_item) = PasteItem::from_stored_json(&appear_json)
+        {
             crate::paste::files::relocate_paste_auxiliary_dirs(
-                &old_paste,
+                id,
+                &app_instance_id,
+                old_create_time,
+                remote,
+                &appear_item,
                 new_create_time,
                 &self.user_data_path_provider,
             );

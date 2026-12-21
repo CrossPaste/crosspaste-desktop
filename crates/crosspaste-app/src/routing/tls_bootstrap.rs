@@ -343,13 +343,22 @@ async fn confirm(
         return untrusted("Invalid TLS bootstrap confirmation MAC");
     }
 
-    if let Err(e) =
-        state
-            .secure_store
-            .save_peer_tls_pin(&caller, &observed_spki, MAX_TRANSPORT_VERSION)
-    {
-        tracing::warn!(peer = %caller, "Failed to persist peer TLS pin during bootstrap: {e}");
-        return untrusted("Failed to persist TLS pin");
+    let secure_store = state.secure_store.clone();
+    let peer_id = caller.clone();
+    let pin_result = tokio::task::spawn_blocking(move || {
+        secure_store.save_peer_tls_pin(&peer_id, &observed_spki, MAX_TRANSPORT_VERSION)
+    })
+    .await;
+    match pin_result {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(peer = %caller, "Failed to persist peer TLS pin during bootstrap: {e}");
+            return untrusted("Failed to persist TLS pin");
+        }
+        Err(e) => {
+            tracing::warn!(peer = %caller, "TLS pin persistence worker failed during bootstrap: {e}");
+            return untrusted("Failed to persist TLS pin");
+        }
     }
 
     // Drop any pre-existing plaintext WebSocket for this peer now that the server-side ratchet

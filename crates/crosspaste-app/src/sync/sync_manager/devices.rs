@@ -28,51 +28,68 @@ impl SyncManager {
             );
             return UpsertUnpairedOutcome::Skipped;
         }
-        let app_instance_id = &sync_info.app_info.app_instance_id;
+        let app_instance_id = sync_info.app_info.app_instance_id.clone();
         // Serialize with in-flight resolver passes for this peer so a stale probe finishing
         // against the old port cannot overwrite the newly committed endpoint.
-        let _peer_guard = self.sync_resolver.lock_device(app_instance_id).await;
-        let outcome = {
-            let removing = lock(&self.removing_devices);
-            if removing.contains(app_instance_id) {
-                tracing::info!("Drop SyncInfo upsert for {app_instance_id}: removal in progress");
+        let _peer_guard = self.sync_resolver.lock_device(&app_instance_id).await;
+        let removing_devices = self.removing_devices.clone();
+        let sync_resolver = self.sync_resolver.clone();
+        let dao = self.sync_runtime_info_dao.clone();
+        let sync_info_owned = sync_info.clone();
+        let peer_id_for_blocking = app_instance_id.clone();
+        let outcome = match tokio::task::spawn_blocking(move || {
+            let removing = lock(&removing_devices);
+            if removing.contains(&peer_id_for_blocking) {
+                tracing::info!(
+                    "Drop SyncInfo upsert for {peer_id_for_blocking}: removal in progress"
+                );
                 return UpsertUnpairedOutcome::Skipped;
             }
-            let is_paired = match self.sync_resolver.is_paired(app_instance_id) {
+            let is_paired = match sync_resolver.is_paired(&peer_id_for_blocking) {
                 Ok(paired) => paired,
                 Err(e) => {
-                    tracing::error!("failed to check pairing key for {app_instance_id}: {e}");
+                    tracing::error!(
+                        "failed to check pairing key for {peer_id_for_blocking}: {e}"
+                    );
                     return UpsertUnpairedOutcome::Skipped;
                 }
             };
             if is_paired {
                 tracing::info!(
-                    "Skip unauthenticated SyncInfo overwrite for paired device {app_instance_id}"
+                    "Skip unauthenticated SyncInfo overwrite for paired device {peer_id_for_blocking}"
                 );
                 return UpsertUnpairedOutcome::AlreadyPaired;
             }
-            match self
-                .sync_runtime_info_dao
-                .replace_unpaired_sync_info(sync_info)
-            {
+            match dao.replace_unpaired_sync_info(&sync_info_owned) {
                 Ok(true) => UpsertUnpairedOutcome::UpdatedUnverified,
                 Ok(false) => UpsertUnpairedOutcome::Inserted,
                 Err(e) => {
                     tracing::error!(
-                        "failed to upsert unpaired sync info of {app_instance_id}: {e}"
+                        "failed to upsert unpaired sync info of {peer_id_for_blocking}: {e}"
                     );
                     UpsertUnpairedOutcome::Skipped
                 }
+            }
+        })
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                tracing::error!(
+                    "unpaired SyncInfo upsert worker failed for {app_instance_id}: {err}"
+                );
+                UpsertUnpairedOutcome::Skipped
             }
         };
         drop(_peer_guard);
 
         if outcome == UpsertUnpairedOutcome::UpdatedUnverified
-            && let Some(handler) = self.get_sync_handler(app_instance_id)
+            && let Some(handler) = self.get_sync_handler(&app_instance_id)
         {
-            if let Ok(Some(fresh)) = self
-                .sync_runtime_info_dao
-                .get_sync_runtime_info(app_instance_id)
+            let dao = self.sync_runtime_info_dao.clone();
+            let peer_id = app_instance_id.clone();
+            if let Ok(Ok(Some(fresh))) =
+                tokio::task::spawn_blocking(move || dao.get_sync_runtime_info(&peer_id)).await
             {
                 handler.update_sync_runtime_info(fresh);
             }
@@ -190,6 +207,77 @@ impl SyncManager {
             && let Some(handler) = self.get_sync_handler(app_instance_id)
             && handler.current_sync_runtime_info().connect_state
                 == crosspaste_storage::sync::sync_state::DISCONNECTED
+        {
+            handler.fast_reconnect();
+        }
+    }
+
+    /// Async counterpart to [`Self::trust_sync_info`] that runs the guarded SQLite upsert on
+    /// Tokio's blocking pool so axum request workers never block on the SQLite mutex or
+    /// `removing_devices` lock.
+    pub async fn trust_sync_info_async(
+        &self,
+        sync_info: &SyncInfo,
+        host: Option<&str>,
+        observed_remote_address: Option<&str>,
+    ) {
+        let app_instance_id = &sync_info.app_info.app_instance_id;
+        let existing_handler = self.get_sync_handler(app_instance_id);
+        let existing_runtime = existing_handler
+            .as_ref()
+            .map(|handler| handler.current_sync_runtime_info());
+        let Some(plan) = plan_trust_sync_info(
+            self.local_app_instance_id(),
+            &self.local_device_id(),
+            sync_info,
+            host,
+            observed_remote_address,
+            existing_runtime.as_ref(),
+        ) else {
+            tracing::warn!(
+                peer = %sync_info.app_info.app_instance_id,
+                device_id = %sync_info.endpoint_info.device_id,
+                "Refusing to trust self SyncInfo"
+            );
+            return;
+        };
+
+        let effective_sync_info = plan.effective_sync_info.into_owned();
+        let connect_info = plan.connect_info;
+        let peer_id = effective_sync_info.app_info.app_instance_id.clone();
+        let removing_devices = self.removing_devices.clone();
+        let dao = self.sync_runtime_info_dao.clone();
+        let peer_id_for_blocking = peer_id.clone();
+        let write_outcome = tokio::task::spawn_blocking(move || {
+            let removing = lock(&removing_devices);
+            if removing.contains(&peer_id_for_blocking) {
+                tracing::info!(
+                    "Drop SyncInfo write for {peer_id_for_blocking}: removal in progress"
+                );
+                return None;
+            }
+            match dao.insert_or_update_sync_info(&effective_sync_info, connect_info.as_ref()) {
+                Ok(()) => Some(true),
+                Err(e) => {
+                    tracing::error!("failed to save the sync info of {peer_id_for_blocking}: {e}");
+                    Some(false)
+                }
+            }
+        })
+        .await;
+        let written = match write_outcome {
+            Ok(Some(written)) => written,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::error!("trust SyncInfo worker failed for {peer_id}: {err}");
+                false
+            }
+        };
+        let newly_noted_v4 = plan.v4_capable && self.sync_resolver.note_peer_v4_capable(&peer_id);
+        if written
+            && let Some(handler) = existing_handler
+            && (plan.should_fast_reconnect
+                || (newly_noted_v4 && self.sync_resolver.needs_v4_bootstrap(&peer_id)))
         {
             handler.fast_reconnect();
         }

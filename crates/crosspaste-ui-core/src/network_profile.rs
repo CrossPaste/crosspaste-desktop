@@ -17,6 +17,7 @@ use crate::i18n::LocalizationService;
 use crate::notifications::{
     DEFAULT_NOTIFICATION_DURATION_MS, NotificationMessageType, NotificationService,
 };
+use crate::subscription::{dispatch_listener_blocking, wait_cancelled};
 
 /// Matches Kotlin `DesktopNetworkProfileService.STARTUP_DELAY`.
 const STARTUP_DELAY: Duration = Duration::from_secs(3);
@@ -292,26 +293,58 @@ impl NetworkProfileService {
     ) -> NetworkProfileSubscriptionHandle {
         let mut rx = self.snapshot_tx.subscribe();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut host_cancel_rx = self.shutdown_tx.subscribe();
+        let cancelled = Arc::new(AtomicBool::new(*host_cancel_rx.borrow()));
+        if cancelled.load(Ordering::SeqCst) {
+            return NetworkProfileSubscriptionHandle {
+                cancelled,
+                cancel_tx: None,
+            };
+        }
         let cancelled_for_task = cancelled.clone();
 
         self.runtime.spawn(async move {
-            if cancelled_for_task.load(Ordering::SeqCst) {
+            if cancelled_for_task.load(Ordering::SeqCst) || *host_cancel_rx.borrow() {
                 return;
             }
             let initial = rx.borrow_and_update().clone();
-            listener.on_snapshot(initial);
+            if !dispatch_listener_blocking(
+                &listener,
+                &cancelled_for_task,
+                &mut cancel_rx,
+                &mut host_cancel_rx,
+                move |l| l.on_snapshot(initial),
+            )
+            .await
+            {
+                return;
+            }
 
             loop {
-                tokio::select! {
-                    _ = cancel_rx.changed() => break,
+                let next = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => break,
+                    _ = wait_cancelled(&mut host_cancel_rx) => {
+                        cancelled_for_task.store(true, Ordering::SeqCst);
+                        break;
+                    }
                     changed = rx.changed() => {
                         if changed.is_err() || cancelled_for_task.load(Ordering::SeqCst) {
                             break;
                         }
-                        let next = rx.borrow_and_update().clone();
-                        listener.on_snapshot(next);
+                        rx.borrow_and_update().clone()
                     }
+                };
+                if !dispatch_listener_blocking(
+                    &listener,
+                    &cancelled_for_task,
+                    &mut cancel_rx,
+                    &mut host_cancel_rx,
+                    move |l| l.on_snapshot(next),
+                )
+                .await
+                {
+                    break;
                 }
             }
         });
@@ -358,17 +391,30 @@ impl NetworkProfileService {
         });
     }
 
-    /// Runs a detection pass asynchronously (off the Tokio executor via `spawn_blocking`).
+    /// Runs a detection pass asynchronously (off the Tokio executor via `spawn_blocking`),
+    /// including any `appConfig.json` dismissal-fingerprint reset so disk I/O never runs on a Tokio
+    /// worker thread or under `self.state`.
     pub async fn refresh_async(&self) {
         if !self.is_windows {
             self.set_not_applicable();
             return;
         }
         let detect = Arc::clone(&self.detect);
-        match self.runtime.spawn_blocking(move || detect()).await {
-            Ok(Ok(diagnosis)) => {
+        let config_manager = Arc::clone(&self.config_manager);
+        match self
+            .runtime
+            .spawn_blocking(move || {
+                detect().map(|diagnosis| {
+                    let (stored, effective_stored) =
+                        reconcile_dismissed_fingerprint(&config_manager, diagnosis);
+                    (diagnosis, stored, effective_stored)
+                })
+            })
+            .await
+        {
+            Ok(Ok((diagnosis, stored, effective_stored))) => {
                 tracing::info!(?diagnosis, "Network diagnosis");
-                self.publish_detected(diagnosis);
+                self.apply_detected_state(diagnosis, &stored, &effective_stored);
             }
             Ok(Err(err)) => {
                 tracing::warn!(error = %err, "Failed to run Windows network diagnosis");
@@ -423,38 +469,49 @@ impl NetworkProfileService {
     /// Hides the warning dialog and persists the current blocking diagnosis fingerprint so the
     /// same blocking state stays quiet across polls and restarts.
     pub fn dismiss_warning(&self) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let was_visible = guard.is_warning_dialog_visible;
-        guard.is_warning_dialog_visible = false;
+        let fingerprint_to_persist = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let was_visible = guard.is_warning_dialog_visible;
+            guard.is_warning_dialog_visible = false;
+            if was_visible {
+                self.commit_snapshot(&mut guard);
+            }
+            let current = guard.diagnosis;
+            if current.is_likely_blocking() {
+                Some(current.fingerprint())
+            } else {
+                None
+            }
+        };
 
-        let current = guard.diagnosis;
-        let mut changed = was_visible;
-        if current.is_likely_blocking() {
-            let fingerprint = current.fingerprint();
-            match self
-                .config_manager
-                .update_fields(&[(DISMISSED_FINGERPRINT_KEY, ConfigValue::String(fingerprint))])
-            {
-                Ok(_) => {
-                    if !guard.is_warning_dismissed {
-                        guard.is_warning_dismissed = true;
-                        changed = true;
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "Failed to persist dismissed network warning fingerprint"
-                    );
+        let Some(fingerprint) = fingerprint_to_persist else {
+            return;
+        };
+
+        // Persist outside `self.state` so file I/O never stalls readers or poll state updates.
+        match self.config_manager.update_fields(&[(
+            DISMISSED_FINGERPRINT_KEY,
+            ConfigValue::String(fingerprint.clone()),
+        )]) {
+            Ok(_) => {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.diagnosis.fingerprint() == fingerprint && !guard.is_warning_dismissed {
+                    guard.is_warning_dismissed = true;
+                    self.commit_snapshot(&mut guard);
                 }
             }
-        }
-
-        if changed {
-            self.commit_snapshot(&mut guard);
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to persist dismissed network warning fingerprint"
+                );
+            }
         }
     }
 
@@ -534,37 +591,27 @@ impl NetworkProfileService {
     /// - Only a conclusive detection may invalidate `networkBlockingDismissedFingerprint`.
     /// - The dialog is auto-surfaced synchronously here when a new blocking state differs from
     ///   the stored dismissal fingerprint.
+    #[cfg(test)]
     fn publish_detected(&self, diagnosis: NetworkDiagnosis) {
+        let (stored, effective_stored) =
+            reconcile_dismissed_fingerprint(&self.config_manager, diagnosis);
+        self.apply_detected_state(diagnosis, &stored, &effective_stored);
+    }
+
+    /// Commits a detection result into in-memory state (never performing config disk I/O under
+    /// `self.state`).
+    fn apply_detected_state(
+        &self,
+        diagnosis: NetworkDiagnosis,
+        stored: &str,
+        effective_stored: &str,
+    ) {
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let fingerprint = diagnosis.fingerprint();
-        let stored = self
-            .config_manager
-            .current()
-            .network_blocking_dismissed_fingerprint;
-
-        let effective_stored =
-            if diagnosis.is_conclusive() && !stored.is_empty() && stored != fingerprint {
-                match self.config_manager.update_fields(&[(
-                    DISMISSED_FINGERPRINT_KEY,
-                    ConfigValue::String(String::new()),
-                )]) {
-                    Ok(_) => String::new(),
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "Failed to clear dismissed network warning fingerprint"
-                        );
-                        stored.clone()
-                    }
-                }
-            } else {
-                stored.clone()
-            };
-
         let previous = guard.diagnosis;
         let previous_visible = guard.is_warning_dialog_visible;
         let previous_dismissed = guard.is_warning_dismissed;
@@ -605,6 +652,37 @@ impl Drop for NetworkProfileService {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Reads and, when a conclusive new diagnosis supersedes a previous dismissed blocking state,
+/// clears `networkBlockingDismissedFingerprint` outside `NetworkProfileService::state`.
+fn reconcile_dismissed_fingerprint(
+    config_manager: &ConfigManager,
+    diagnosis: NetworkDiagnosis,
+) -> (String, String) {
+    let fingerprint = diagnosis.fingerprint();
+    let stored = config_manager
+        .current()
+        .network_blocking_dismissed_fingerprint;
+    let effective_stored =
+        if diagnosis.is_conclusive() && !stored.is_empty() && stored != fingerprint {
+            match config_manager.update_fields(&[(
+                DISMISSED_FINGERPRINT_KEY,
+                ConfigValue::String(String::new()),
+            )]) {
+                Ok(_) => String::new(),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to clear dismissed network warning fingerprint"
+                    );
+                    stored.clone()
+                }
+            }
+        } else {
+            stored.clone()
+        };
+    (stored, effective_stored)
 }
 
 async fn run_attention_poller(

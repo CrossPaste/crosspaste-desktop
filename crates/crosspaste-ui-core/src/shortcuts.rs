@@ -9,6 +9,7 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 
 use crate::error::UiError;
+use crate::subscription::{dispatch_listener_blocking, wait_cancelled};
 
 /// Global shortcut action matching Kotlin `DesktopShortcutKeys`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -188,12 +189,23 @@ pub fn default_shortcuts_snapshot() -> ShortcutsSnapshot {
 /// Presentation-layer facade over [`ShortcutKeysManager`].
 pub struct ShortcutsService {
     manager: Arc<ShortcutKeysManager>,
+    host_cancel_tx: watch::Sender<bool>,
     runtime: Handle,
 }
 
 impl ShortcutsService {
     pub fn new(manager: Arc<ShortcutKeysManager>, runtime: Handle) -> Self {
-        Self { manager, runtime }
+        let (host_cancel_tx, _) = watch::channel(false);
+        Self {
+            manager,
+            host_cancel_tx,
+            runtime,
+        }
+    }
+
+    /// Cancels all active subscriptions spawned by this service (called from `AppHost::shutdown`).
+    pub fn shutdown(&self) {
+        let _ = self.host_cancel_tx.send_replace(true);
     }
 
     pub fn key_catalog(&self) -> Vec<ShortcutKeyViewModel> {
@@ -236,25 +248,54 @@ impl ShortcutsService {
         let (initial_rev, initial_state) = rx.borrow_and_update().clone();
         let initial = snapshot_from_state(&initial_state, initial_rev);
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut host_cancel_rx = self.host_cancel_tx.subscribe();
+        let cancelled = Arc::new(AtomicBool::new(*host_cancel_rx.borrow()));
+        if cancelled.load(Ordering::SeqCst) {
+            return ShortcutsSubscriptionHandle {
+                cancelled,
+                cancel_tx: None,
+            };
+        }
         let cancelled_for_task = cancelled.clone();
 
         self.runtime.spawn(async move {
-            if !cancelled_for_task.load(Ordering::SeqCst) {
-                listener.on_snapshot(initial);
+            if !dispatch_listener_blocking(
+                &listener,
+                &cancelled_for_task,
+                &mut cancel_rx,
+                &mut host_cancel_rx,
+                move |l| l.on_snapshot(initial),
+            )
+            .await
+            {
+                return;
             }
             loop {
-                tokio::select! {
+                let next_snap = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => break,
+                    _ = wait_cancelled(&mut host_cancel_rx) => {
+                        cancelled_for_task.store(true, Ordering::SeqCst);
+                        break;
+                    }
                     changed = rx.changed() => {
                         if changed.is_err() || cancelled_for_task.load(Ordering::SeqCst) {
                             break;
                         }
                         let (rev, state) = rx.borrow_and_update().clone();
-                        listener.on_snapshot(snapshot_from_state(&state, rev));
+                        snapshot_from_state(&state, rev)
                     }
-                    _ = cancel_rx.changed() => {
-                        break;
-                    }
+                };
+                if !dispatch_listener_blocking(
+                    &listener,
+                    &cancelled_for_task,
+                    &mut cancel_rx,
+                    &mut host_cancel_rx,
+                    move |l| l.on_snapshot(next_snap),
+                )
+                .await
+                {
+                    break;
                 }
             }
         });
