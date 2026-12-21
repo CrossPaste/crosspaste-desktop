@@ -27,7 +27,7 @@ use crosspaste_core::rtf;
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_platform::image::ImageWriter;
 use crosspaste_platform::pasteboard::{PasteboardContents, Representation};
-use crosspaste_storage::paste::files::{get_file_paths, resolve_non_conflict_component};
+use crosspaste_storage::paste::files::{get_file_paths, resolve_non_conflict_component_with};
 use crosspaste_storage::path::{AppFileType, UserDataPathProvider, create_paste_relative_path};
 
 use crate::paste::image_handler::DesktopImageHandler;
@@ -570,10 +570,17 @@ impl PasteTypePlugin for DesktopFilesTypePlugin {
                 relative_path_list.push(origin_file_name.clone());
                 file_info_trees.insert(origin_file_name, get_file_info_tree(path)?);
             } else {
-                let file_name = resolve_non_conflict_component(
-                    &normalize(&origin_file_name),
+                let normalized = normalize(&origin_file_name);
+                let paste_dir = provider.resolve(AppFileType::File).join(
+                    std::path::Path::new(&create_paste_relative_path(&coordinate, "_"))
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new("")),
+                );
+                let file_name = resolve_non_conflict_component_with(
+                    &normalized,
                     &mut used_names,
                     case_insensitive,
+                    |candidate| std::fs::symlink_metadata(paste_dir.join(candidate)).is_err(),
                 );
                 let relative_path = create_paste_relative_path(&coordinate, &file_name);
                 let file_path = create_paste_path(provider, &relative_path, AppFileType::File)?;

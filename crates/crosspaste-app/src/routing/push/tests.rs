@@ -1267,13 +1267,18 @@ async fn push_sanitizes_cross_os_names_and_case_collisions_preserving_sender_chu
     // Inside `dir:1`, sender UTF-16 order puts `a:z.txt` (':' = 58) BEFORE `a_a.txt` ('_' = 95).
     // After local sanitization (`a:z.txt` -> `a_z.txt`), alphabetical order flips (`a_a.txt` <
     // `a_z.txt`), so the receiver MUST allocate slices in sender order to avoid swapping bytes.
-    // On case-insensitive OSes (macOS/Windows), `README.md` + `readme.md` also deduplicates.
+    // On case-insensitive / normalization-insensitive OSes (macOS/Windows), `README.md` +
+    // `readme.md` and NFC + NFD `café.txt` also deduplicate without failing or overwriting.
+    let nfc = "caf\u{00e9}.txt";
+    let nfd = "cafe\u{0301}.txt";
     let mut children = indexmap::IndexMap::new();
     children.insert("a:z.txt".into(), file(5));
     children.insert("a_a.txt".into(), file(6));
     children.insert("README.md".into(), file(5));
     children.insert("readme.md".into(), file(5));
-    let total_size = 5 + 6 + 5 + 5;
+    children.insert(nfc.into(), file(3));
+    children.insert(nfd.into(), file(3));
+    let total_size = 5 + 6 + 5 + 5 + 3 + 3;
     let dir_tree = FileInfoTree::Dir {
         tree: children,
         size: total_size,
@@ -1283,8 +1288,9 @@ async fn push_sanitizes_cross_os_names_and_case_collisions_preserving_sender_chu
     let session: PushPrepareResponse = f.decode(f.prepare(&incoming).await).await;
     assert_eq!(session.chunk_count, 1);
 
-    // Sender UTF-16 order: "README.md" (82) < "a:z.txt" (97, 58) < "a_a.txt" (97, 95) < "readme.md" (114)
-    let payload = b"UPPERFIRSTSECONDlower";
+    // Sender UTF-16 order:
+    // "README.md" < "a:z.txt" < "a_a.txt" < "cafe\u{0301}.txt" (e=0x65) < "caf\u{00e9}.txt" (é=0xE9) < "readme.md"
+    let payload = b"UPPERFIRSTSECONDNFDNFClower";
     assert_eq!(payload.len(), total_size as usize);
     assert_eq!(
         f.chunk(&session, 0, payload.to_vec()).await.status(),
@@ -1314,7 +1320,7 @@ async fn push_sanitizes_cross_os_names_and_case_collisions_preserving_sender_chu
     };
     assert_eq!(fs::read(dir_path.join(lower_name)).unwrap(), b"lower");
 
-    // Stored SQLite metadata must match the sanitized filenames on disk.
+    // Stored SQLite metadata must match the sanitized/deduplicated filenames on disk.
     let Some(PasteItem::Files(stored_files)) = stored.paste_appear_item else {
         panic!("expected Files item");
     };
@@ -1325,4 +1331,13 @@ async fn push_sanitizes_cross_os_names_and_case_collisions_preserving_sender_chu
     assert!(tree.contains_key("a_a.txt"));
     assert!(tree.contains_key("README.md"));
     assert!(tree.contains_key(lower_name));
+    assert_eq!(tree.len(), 6);
+    let cafe_names: Vec<&String> = tree.keys().filter(|name| name.starts_with("caf")).collect();
+    assert_eq!(cafe_names.len(), 2);
+    let mut cafe_bodies: Vec<Vec<u8>> = cafe_names
+        .iter()
+        .map(|name| fs::read(dir_path.join(name)).unwrap())
+        .collect();
+    cafe_bodies.sort();
+    assert_eq!(cafe_bodies, vec![b"NFC".to_vec(), b"NFD".to_vec()]);
 }

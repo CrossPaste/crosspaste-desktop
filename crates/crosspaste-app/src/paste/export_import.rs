@@ -18,7 +18,8 @@ use crosspaste_core::paste::{FileInfoTree, PasteData, PasteItem, paste_state, re
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::paste::files::{
-    get_file_paths, resolve_non_conflict_component, sanitize_local_component, validate_import_paths,
+    get_file_paths, is_valid_transfer_component, resolve_non_conflict_component,
+    resolve_non_conflict_component_with, sanitize_local_component, validate_import_paths,
 };
 use crosspaste_storage::path::{
     AppFileType, UserDataPathProvider, create_paste_relative_path, is_inside,
@@ -235,6 +236,11 @@ where
 /// Streams one paste's files and appends its Base64 JSON line to `paste.data`.
 /// Returns `Ok(1)` if exported, `Ok(0)` if skipped (oversized/missing/duplicate names), or `Err`
 /// if writing to the ZIP stream fails.
+///
+/// Any file or nested directory component that is not a valid transfer component (for example,
+/// Unix filenames containing literal `\` or ASCII control characters) is sanitized and
+/// deduplicated in the exported ZIP entries and exported `PasteData` copy so the resulting `.data`
+/// archive always re-imports cleanly across platforms without modifying the local database row.
 fn export_single_paste<W: Write + io::Seek>(
     zip: &mut ZipWriter<W>,
     provider: &UserDataPathProvider,
@@ -243,7 +249,8 @@ fn export_single_paste<W: Write + io::Seek>(
     paste_data: &PasteData,
     paste_data_sink: &mut impl Write,
 ) -> io::Result<u64> {
-    let mut file_paths = Vec::new();
+    let mut item_paths: Vec<Vec<PathBuf>> = Vec::new();
+    let mut seen_names = HashSet::new();
     for item in paste_data.appear_items() {
         let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
             continue;
@@ -253,47 +260,194 @@ fn export_single_paste<W: Write + io::Seek>(
         {
             return Ok(0);
         }
-        file_paths.extend(get_file_paths(item, provider));
-    }
-
-    if file_paths.iter().any(|path| !path.exists()) {
-        warn!(id = paste_data.id, "Export skips paste with missing files");
-        return Ok(0);
-    }
-
-    let mut seen_names = HashSet::with_capacity(file_paths.len());
-    for path in &file_paths {
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            warn!(
-                id = paste_data.id,
-                "Export skips paste with non-UTF-8 file name"
-            );
-            return Ok(0);
-        };
-        if !seen_names.insert(name.to_owned()) {
-            warn!(
-                id = paste_data.id,
-                "Export skips paste with duplicate file names"
-            );
+        let paths = get_file_paths(item, provider);
+        if paths.len() != files.relative_path_list.len() || paths.iter().any(|path| !path.exists())
+        {
+            warn!(id = paste_data.id, "Export skips paste with missing files");
             return Ok(0);
         }
+        for path in &paths {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                warn!(
+                    id = paste_data.id,
+                    "Export skips paste with non-UTF-8 file name"
+                );
+                return Ok(0);
+            };
+            if !seen_names.insert(name.to_owned()) {
+                warn!(
+                    id = paste_data.id,
+                    "Export skips paste with duplicate file names"
+                );
+                return Ok(0);
+            }
+        }
+        item_paths.push(paths);
     }
 
-    let stored_json = paste_data.to_stored_json();
-    let encoded = STANDARD.encode(stored_json.as_bytes());
+    if item_paths.is_empty() {
+        let stored_json = paste_data.to_stored_json();
+        let encoded = STANDARD.encode(stored_json.as_bytes());
+        paste_data_sink.write_all(encoded.as_bytes())?;
+        paste_data_sink.write_all(b"\n")?;
+        return Ok(1);
+    }
 
-    for file_path in &file_paths {
-        let name = file_path
+    // Reserve already-valid top-level names first so sanitizing an unsafe sibling (e.g.
+    // `client\invoice.pdf` -> `client_invoice.pdf`) never renames an untouched valid file.
+    let mut top_taken: HashSet<String> = seen_names
+        .iter()
+        .filter(|name| is_valid_transfer_component(name))
+        .cloned()
+        .collect();
+    let mut top_export_names: HashMap<String, String> = HashMap::with_capacity(seen_names.len());
+    let mut segment_map: HashMap<(Vec<String>, String), String> = HashMap::new();
+    let mut dir_taken: HashMap<Vec<String>, HashSet<String>> = HashMap::new();
+
+    for path in item_paths.iter().flatten() {
+        let orig_name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        let entry_prefix = format!("{}/{index}/{name}", paste_data.app_instance_id);
-        add_path_to_zip(zip, &entry_prefix, file_path)?;
+        let export_name = if is_valid_transfer_component(orig_name) {
+            orig_name.to_owned()
+        } else {
+            let sanitized = sanitize_local_component(orig_name);
+            let resolved = resolve_non_conflict_component(&sanitized, &mut top_taken, false);
+            segment_map.insert((Vec::new(), orig_name.to_owned()), resolved.clone());
+            resolved
+        };
+        top_export_names.insert(orig_name.to_owned(), export_name);
+    }
+    dir_taken.insert(Vec::new(), top_taken);
+
+    for file_path in item_paths.iter().flatten() {
+        let orig_top = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let export_top = &top_export_names[orig_top];
+        let entry_prefix = format!("{}/{index}/{export_top}", paste_data.app_instance_id);
+        add_path_to_zip_mapped(
+            zip,
+            &entry_prefix,
+            file_path,
+            &[orig_top.to_owned()],
+            &mut segment_map,
+            &mut dir_taken,
+        )?;
     }
 
+    let stored_json = if segment_map.is_empty() && !has_invalid_export_tree_component(paste_data) {
+        paste_data.to_stored_json()
+    } else {
+        let mut exported_paste = paste_data.clone();
+        let mut paths_iter = item_paths.iter();
+        for item in exported_paste
+            .paste_appear_item
+            .iter_mut()
+            .chain(&mut exported_paste.paste_collection.paste_items)
+        {
+            let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
+                continue;
+            };
+            let Some(paths) = paths_iter.next() else {
+                break;
+            };
+            let is_reference = files.base_path.is_some();
+            for (relative_path, disk_path) in files.relative_path_list.iter_mut().zip(paths) {
+                let orig_top = disk_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                let export_top = &top_export_names[orig_top];
+                if export_top != orig_top {
+                    *relative_path = if is_reference {
+                        export_top.clone()
+                    } else {
+                        match relative_path.rfind(['/', '\\']) {
+                            Some(sep) => format!("{}/{export_top}", &relative_path[..sep]),
+                            None => export_top.clone(),
+                        }
+                    };
+                }
+            }
+            let old_trees = std::mem::take(&mut files.file_info_tree_map);
+            files.file_info_tree_map =
+                rewrite_export_tree_map(old_trees, &[], &segment_map, &mut dir_taken);
+        }
+        exported_paste.to_stored_json()
+    };
+
+    let encoded = STANDARD.encode(stored_json.as_bytes());
     paste_data_sink.write_all(encoded.as_bytes())?;
     paste_data_sink.write_all(b"\n")?;
     Ok(1)
+}
+
+fn has_invalid_export_tree_component(paste_data: &PasteData) -> bool {
+    for item in paste_data.appear_items() {
+        let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
+            continue;
+        };
+        let mut stack: Vec<&FileInfoTree> = Vec::new();
+        for (name, tree) in &files.file_info_tree_map {
+            if !is_valid_transfer_component(name) {
+                return true;
+            }
+            stack.push(tree);
+        }
+        while let Some(tree) = stack.pop() {
+            if let FileInfoTree::Dir { tree: children, .. } = tree {
+                for (name, child) in children {
+                    if !is_valid_transfer_component(name) {
+                        return true;
+                    }
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    false
+}
+
+fn rewrite_export_tree_map(
+    entries: IndexMap<String, FileInfoTree>,
+    parent_orig: &[String],
+    segment_map: &HashMap<(Vec<String>, String), String>,
+    dir_taken: &mut HashMap<Vec<String>, HashSet<String>>,
+) -> IndexMap<String, FileInfoTree> {
+    let mut rewritten = IndexMap::with_capacity(entries.len());
+    for (orig_name, tree) in entries {
+        let export_name =
+            if let Some(mapped) = segment_map.get(&(parent_orig.to_vec(), orig_name.clone())) {
+                mapped.clone()
+            } else if is_valid_transfer_component(&orig_name) {
+                orig_name.clone()
+            } else {
+                let sanitized = sanitize_local_component(&orig_name);
+                let taken = dir_taken.entry(parent_orig.to_vec()).or_default();
+                resolve_non_conflict_component(&sanitized, taken, false)
+            };
+        let updated_tree = match tree {
+            FileInfoTree::File { size, hash } => FileInfoTree::File { size, hash },
+            FileInfoTree::Dir {
+                tree: children,
+                size,
+                hash,
+            } => {
+                let mut child_parent = parent_orig.to_vec();
+                child_parent.push(orig_name);
+                FileInfoTree::Dir {
+                    tree: rewrite_export_tree_map(children, &child_parent, segment_map, dir_taken),
+                    size,
+                    hash,
+                }
+            }
+        };
+        rewritten.insert(export_name, updated_tree);
+    }
+    rewritten
 }
 
 /// Files at or above this uncompressed size (4 GiB minus a 16 MiB deflate-expansion margin) use
@@ -306,50 +460,82 @@ fn add_path_to_zip<W: Write + io::Seek>(
     entry_name: &str,
     path: &Path,
 ) -> io::Result<()> {
+    let mut segment_map = HashMap::new();
+    let mut dir_taken = HashMap::new();
+    add_path_to_zip_mapped(zip, entry_name, path, &[], &mut segment_map, &mut dir_taken)
+}
+
+fn add_path_to_zip_mapped<W: Write + io::Seek>(
+    zip: &mut ZipWriter<W>,
+    entry_name: &str,
+    path: &Path,
+    orig_parent: &[String],
+    segment_map: &mut HashMap<(Vec<String>, String), String>,
+    dir_taken: &mut HashMap<Vec<String>, HashSet<String>>,
+) -> io::Result<()> {
     if fs::symlink_metadata(path)?.is_dir() {
-        add_dir_entries_to_zip(zip, entry_name, path, path)
+        add_dir_entries_to_zip_mapped(zip, entry_name, path, orig_parent, segment_map, dir_taken)
     } else {
         add_file_to_zip(zip, entry_name, path)
     }
 }
 
-fn add_dir_entries_to_zip<W: Write + io::Seek>(
+fn add_dir_entries_to_zip_mapped<W: Write + io::Seek>(
     zip: &mut ZipWriter<W>,
     entry_prefix: &str,
-    root: &Path,
     current: &Path,
+    orig_parent: &[String],
+    segment_map: &mut HashMap<(Vec<String>, String), String>,
+    dir_taken: &mut HashMap<Vec<String>, HashSet<String>>,
 ) -> io::Result<()> {
-    let dir_entry = if current == root {
-        format!("{}/", entry_prefix.trim_end_matches('/'))
-    } else {
-        let rel = current
-            .strip_prefix(root)
-            .map_err(io::Error::other)?
-            .to_string_lossy()
-            .replace('\\', "/");
-        format!("{}/{}/", entry_prefix.trim_end_matches('/'), rel)
-    };
+    let trimmed_prefix = entry_prefix.trim_end_matches('/');
+    let dir_entry = format!("{trimmed_prefix}/");
     zip.add_directory(
         dir_entry,
         SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
     )
     .map_err(io::Error::other)?;
 
+    let mut children: Vec<(PathBuf, String)> = Vec::new();
     for entry in fs::read_dir(current)? {
         let entry = entry?;
-        let child = entry.path();
-        if fs::symlink_metadata(&child)?.is_dir() {
-            add_dir_entries_to_zip(zip, entry_prefix, root, &child)?;
+        let orig_name = entry.file_name().to_string_lossy().into_owned();
+        children.push((entry.path(), orig_name));
+    }
+    children.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let mut child_taken: HashSet<String> = children
+        .iter()
+        .filter(|(_, name)| is_valid_transfer_component(name))
+        .map(|(_, name)| name.clone())
+        .collect();
+
+    for (child_path, orig_name) in children {
+        let export_name = if is_valid_transfer_component(&orig_name) {
+            orig_name.clone()
         } else {
-            let rel = child
-                .strip_prefix(root)
-                .map_err(io::Error::other)?
-                .to_string_lossy()
-                .replace('\\', "/");
-            let full_entry = format!("{entry_prefix}/{rel}");
-            add_file_to_zip(zip, &full_entry, &child)?;
+            let sanitized = sanitize_local_component(&orig_name);
+            let resolved = resolve_non_conflict_component(&sanitized, &mut child_taken, false);
+            segment_map.insert((orig_parent.to_vec(), orig_name.clone()), resolved.clone());
+            resolved
+        };
+        let full_entry = format!("{trimmed_prefix}/{export_name}");
+        if fs::symlink_metadata(&child_path)?.is_dir() {
+            let mut next_parent = orig_parent.to_vec();
+            next_parent.push(orig_name);
+            add_dir_entries_to_zip_mapped(
+                zip,
+                &full_entry,
+                &child_path,
+                &next_parent,
+                segment_map,
+                dir_taken,
+            )?;
+        } else {
+            add_file_to_zip(zip, &full_entry, &child_path)?;
         }
     }
+    dir_taken.insert(orig_parent.to_vec(), child_taken);
     Ok(())
 }
 
@@ -462,7 +648,9 @@ where
     };
 
     let paste_data_file = temp_base.join("paste.data");
-    if let Err(err) = extract_zip_entry_to_file(&mut archive, paste_data_idx, &paste_data_file) {
+    if let Err(err) =
+        extract_zip_entry_to_file(&mut archive, paste_data_idx, &paste_data_file, false)
+    {
         error!(path = %archive_path.display(), %err, "Failed to extract paste.data");
         return PasteImportOutcome::Failed {
             message: err.to_string(),
@@ -581,6 +769,10 @@ fn import_single_paste<R: io::Read + io::Seek>(
         let coordinate = paste_data.paste_coordinate();
         let paste_entries = resources.get(&(paste_data.app_instance_id.clone(), index));
         let case_insensitive = cfg!(any(windows, target_os = "macos"));
+        // Share deduplication across all file/image items of this paste keyed by actual target
+        // directory, so multiple items landing in the same `<root>/<appInstanceId>/<date>/<id>`
+        // never silently overwrite each other.
+        let mut dir_taken: HashMap<PathBuf, HashSet<String>> = HashMap::new();
 
         for item in paste_data
             .paste_appear_item
@@ -603,7 +795,6 @@ fn import_single_paste<R: io::Read + io::Seek>(
                     .ok_or_else(|| "invalid paste coordinate directory".to_owned())?,
             );
 
-            let mut dir_taken: HashMap<Vec<String>, HashSet<String>> = HashMap::new();
             let mut segment_map: HashMap<(Vec<String>, String), String> = HashMap::new();
             files.base_path = None;
 
@@ -633,6 +824,7 @@ fn import_single_paste<R: io::Read + io::Seek>(
 
                 for entry in matching {
                     let mapped_segments = map_import_segments(
+                        &paste_dir,
                         &entry.rel_segments,
                         &mut dir_taken,
                         &mut segment_map,
@@ -650,7 +842,7 @@ fn import_single_paste<R: io::Read + io::Seek>(
                     if entry.is_dir {
                         fs::create_dir_all(&target_path).map_err(|e| e.to_string())?;
                     } else {
-                        extract_zip_entry_to_file(archive, entry.zip_index, &target_path)
+                        extract_zip_entry_to_file(archive, entry.zip_index, &target_path, true)
                             .map_err(|e| e.to_string())?;
                     }
                 }
@@ -699,24 +891,35 @@ fn import_single_paste<R: io::Read + io::Seek>(
 }
 
 fn map_import_segments(
+    paste_dir: &Path,
     orig_segments: &[String],
-    dir_taken: &mut HashMap<Vec<String>, HashSet<String>>,
+    dir_taken: &mut HashMap<PathBuf, HashSet<String>>,
     segment_map: &mut HashMap<(Vec<String>, String), String>,
     case_insensitive: bool,
 ) -> Vec<String> {
     let mut mapped = Vec::with_capacity(orig_segments.len());
     let mut orig_parent = Vec::new();
+    let mut current_dir = paste_dir.to_path_buf();
     for seg in orig_segments {
         let key = (orig_parent.clone(), seg.clone());
         let local_seg = if let Some(existing) = segment_map.get(&key) {
             existing.clone()
         } else {
             let sanitized = sanitize_local_component(seg);
-            let taken = dir_taken.entry(orig_parent.clone()).or_default();
-            let resolved = resolve_non_conflict_component(&sanitized, taken, case_insensitive);
+            let taken = dir_taken.entry(current_dir.clone()).or_default();
+            // Probe the real target directory as well as `taken` so OS-level equivalences
+            // (such as NFC vs NFD Unicode filenames on macOS APFS/HFS+) are deduplicated rather
+            // than silently colliding on disk.
+            let resolved = resolve_non_conflict_component_with(
+                &sanitized,
+                taken,
+                case_insensitive,
+                |candidate| fs::symlink_metadata(current_dir.join(candidate)).is_err(),
+            );
             segment_map.insert(key, resolved.clone());
             resolved
         };
+        current_dir.push(&local_seg);
         mapped.push(local_seg);
         orig_parent.push(seg.clone());
     }
@@ -842,12 +1045,21 @@ fn extract_zip_entry_to_file<R: io::Read + io::Seek>(
     archive: &mut ZipArchive<R>,
     zip_index: usize,
     out_path: &Path,
+    create_new: bool,
 ) -> io::Result<()> {
     let mut entry = archive.by_index(zip_index).map_err(io::Error::other)?;
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut out_file = BufWriter::new(File::create(out_path)?);
+    let file = if create_new {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(out_path)?
+    } else {
+        File::create(out_path)?
+    };
+    let mut out_file = BufWriter::new(file);
     io::copy(&mut entry, &mut out_file)?;
     out_file.flush()?;
     Ok(())
@@ -1504,5 +1716,270 @@ mod tests {
                 "{evil_entry:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn import_deduplicates_shared_dir_items_and_unicode_equivalent_names() {
+        let dst = Fixture::new();
+        let appear_files = PasteItem::Files(create::files(
+            Vec::new(),
+            None,
+            vec!["linux-peer/2026-12-21/1/a:b.txt".into()],
+            IndexMap::from([(
+                "a:b.txt".into(),
+                FileInfoTree::File {
+                    size: 10,
+                    hash: "h-colon".into(),
+                },
+            )]),
+            None,
+        ));
+        let nfc = "caf\u{00e9}.txt";
+        let nfd = "cafe\u{0301}.txt";
+        let unicode_dir = FileInfoTree::Dir {
+            tree: IndexMap::from([
+                (
+                    nfc.into(),
+                    FileInfoTree::File {
+                        size: 8,
+                        hash: "h-nfc".into(),
+                    },
+                ),
+                (
+                    nfd.into(),
+                    FileInfoTree::File {
+                        size: 8,
+                        hash: "h-nfd".into(),
+                    },
+                ),
+            ]),
+            size: 16,
+            hash: "h-dir".into(),
+        };
+        let collection_files = PasteItem::Files(create::files(
+            Vec::new(),
+            None,
+            vec![
+                "linux-peer/2026-12-21/1/a_b.txt".into(),
+                "linux-peer/2026-12-21/1/docs".into(),
+            ],
+            IndexMap::from([
+                (
+                    "a_b.txt".into(),
+                    FileInfoTree::File {
+                        size: 15,
+                        hash: "h-under".into(),
+                    },
+                ),
+                ("docs".into(), unicode_dir),
+            ]),
+            None,
+        ));
+        let paste = PasteData {
+            app_instance_id: "linux-peer".into(),
+            paste_type: PasteType::FILE.code,
+            paste_appear_item: Some(appear_files),
+            paste_collection: PasteCollection {
+                paste_items: vec![collection_files],
+            },
+            size: 41,
+            hash: "h-shared".into(),
+            create_time: 1_700_000_000_000,
+            paste_state: paste_state::LOADED,
+            ..PasteData::default()
+        };
+
+        let archive_path = dst.dir.path().join("shared-and-unicode.data");
+        {
+            let mut zip = ZipWriter::new(File::create(&archive_path).unwrap());
+            let opts = SimpleFileOptions::default();
+            zip.start_file("linux-peer/1/a:b.txt", opts).unwrap();
+            zip.write_all(b"from-colon").unwrap();
+            zip.start_file("linux-peer/1/a_b.txt", opts).unwrap();
+            zip.write_all(b"from-underscore").unwrap();
+            zip.start_file(format!("linux-peer/1/docs/{nfc}"), opts)
+                .unwrap();
+            zip.write_all(b"nfc-body").unwrap();
+            zip.start_file(format!("linux-peer/1/docs/{nfd}"), opts)
+                .unwrap();
+            zip.write_all(b"nfd-body").unwrap();
+            zip.start_file("paste.data", opts).unwrap();
+            writeln!(
+                zip,
+                "{}",
+                STANDARD.encode(paste.to_stored_json().as_bytes())
+            )
+            .unwrap();
+            zip.start_file("1.count", opts).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let outcome = import_pastes(&dst.dao, &archive_path, |_| {});
+        assert_eq!(
+            outcome,
+            PasteImportOutcome::Completed {
+                success_count: 1,
+                total_count: 1,
+            }
+        );
+
+        let rows = dst.dao.get_paste_data_list(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        let restored = &rows[0];
+        let appear_paths =
+            get_file_paths(restored.paste_appear_item.as_ref().unwrap(), &dst.provider);
+        let collection_paths =
+            get_file_paths(&restored.paste_collection.paste_items[0], &dst.provider);
+        assert_eq!(appear_paths.len(), 1);
+        assert_eq!(collection_paths.len(), 2);
+        assert_ne!(appear_paths[0], collection_paths[0]);
+        assert_eq!(fs::read(&appear_paths[0]).unwrap(), b"from-colon");
+        assert_eq!(fs::read(&collection_paths[0]).unwrap(), b"from-underscore");
+
+        let PasteItem::Files(col_files) = &restored.paste_collection.paste_items[0] else {
+            panic!("expected collection Files item");
+        };
+        let Some(FileInfoTree::Dir { tree: doc_tree, .. }) =
+            col_files.file_info_tree_map.get("docs")
+        else {
+            panic!("expected docs tree");
+        };
+        assert_eq!(doc_tree.len(), 2);
+        let mut bodies: Vec<Vec<u8>> = doc_tree
+            .keys()
+            .map(|name| fs::read(collection_paths[1].join(name)).unwrap())
+            .collect();
+        bodies.sort();
+        assert_eq!(bodies, vec![b"nfc-body".to_vec(), b"nfd-body".to_vec()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_and_import_round_trip_unix_backslash_reference_files() {
+        let src = Fixture::new();
+        let ref_dir = src.dir.path().join("unix_refs");
+        let bs_dir = ref_dir.join(r"dir\1");
+        fs::create_dir_all(&bs_dir).unwrap();
+        fs::write(ref_dir.join(r"client\invoice.pdf"), b"bs-file").unwrap();
+        fs::write(ref_dir.join("client_invoice.pdf"), b"valid-file").unwrap();
+        fs::write(bs_dir.join(r"sub\note.txt"), b"bs-child").unwrap();
+        fs::write(bs_dir.join("sub_note.txt"), b"valid-child").unwrap();
+
+        let dir_tree = FileInfoTree::Dir {
+            tree: IndexMap::from([
+                (
+                    r"sub\note.txt".into(),
+                    FileInfoTree::File {
+                        size: 8,
+                        hash: "h-bs-child".into(),
+                    },
+                ),
+                (
+                    "sub_note.txt".into(),
+                    FileInfoTree::File {
+                        size: 11,
+                        hash: "h-valid-child".into(),
+                    },
+                ),
+            ]),
+            size: 19,
+            hash: "h-dir".into(),
+        };
+        let files_item = create::files(
+            Vec::new(),
+            Some(ref_dir.to_string_lossy().into_owned()),
+            vec![
+                r"client\invoice.pdf".into(),
+                "client_invoice.pdf".into(),
+                r"dir\1".into(),
+            ],
+            IndexMap::from([
+                (
+                    r"client\invoice.pdf".into(),
+                    FileInfoTree::File {
+                        size: 7,
+                        hash: "h-bs".into(),
+                    },
+                ),
+                (
+                    "client_invoice.pdf".into(),
+                    FileInfoTree::File {
+                        size: 10,
+                        hash: "h-valid".into(),
+                    },
+                ),
+                (r"dir\1".into(), dir_tree),
+            ]),
+            None,
+        );
+        let paste = PasteData {
+            app_instance_id: "unix-app".into(),
+            paste_type: PasteType::FILE.code,
+            size: files_item.size,
+            hash: files_item.hash.clone(),
+            paste_appear_item: Some(PasteItem::Files(files_item)),
+            paste_state: paste_state::LOADED,
+            create_time: 1_700_000_002_000,
+            ..PasteData::default()
+        };
+        src.dao
+            .create_paste_data(&paste, Some(paste_state::LOADED))
+            .unwrap();
+
+        let export_dir = src.dir.path().join("exports");
+        fs::create_dir_all(&export_dir).unwrap();
+        let PasteExportOutcome::Success {
+            file_name,
+            exported_count,
+        } = export_pastes(
+            &src.dao,
+            &PasteExportRequest {
+                types: all_types(),
+                only_tagged: false,
+                max_file_size_bytes: None,
+                export_dir: export_dir.clone(),
+            },
+            |_| {},
+        )
+        else {
+            panic!("expected successful export");
+        };
+        assert_eq!(exported_count, 1);
+
+        let dst = Fixture::new();
+        let import_outcome = import_pastes(&dst.dao, &export_dir.join(file_name), |_| {});
+        assert_eq!(
+            import_outcome,
+            PasteImportOutcome::Completed {
+                success_count: 1,
+                total_count: 1,
+            }
+        );
+
+        let rows = dst.dao.get_paste_data_list(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        let restored_item = rows[0].paste_appear_item.as_ref().unwrap();
+        let paths = get_file_paths(restored_item, &dst.provider);
+        assert_eq!(paths.len(), 3);
+        // The untouched valid sibling kept its exact name; the backslash sibling was deduplicated.
+        assert_eq!(
+            paths[0].file_name().and_then(|s| s.to_str()),
+            Some("client_invoice(1).pdf")
+        );
+        assert_eq!(fs::read(&paths[0]).unwrap(), b"bs-file");
+        assert_eq!(
+            paths[1].file_name().and_then(|s| s.to_str()),
+            Some("client_invoice.pdf")
+        );
+        assert_eq!(fs::read(&paths[1]).unwrap(), b"valid-file");
+        assert_eq!(paths[2].file_name().and_then(|s| s.to_str()), Some("dir_1"));
+        assert_eq!(
+            fs::read(paths[2].join("sub_note.txt")).unwrap(),
+            b"valid-child"
+        );
+        assert_eq!(
+            fs::read(paths[2].join("sub_note(1).txt")).unwrap(),
+            b"bs-child"
+        );
     }
 }

@@ -14,7 +14,7 @@ use crosspaste_core::paste::{FileInfoTree, PasteData, PasteItem};
 use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::paste::files::{
     ExternalReceiveKind, file_base_path, file_receive_directories, get_file_paths,
-    is_valid_transfer_component, resolve_non_conflict_component, safe_storage_component,
+    is_valid_transfer_component, resolve_non_conflict_component_with, safe_storage_component,
     sanitize_local_component,
 };
 use crosspaste_storage::path::UserDataPathProvider;
@@ -294,27 +294,6 @@ impl FilesIndex {
                     .shift_remove(orig_name)
                     .ok_or_else(|| invalid("bound file is missing from the tree"))?;
 
-                // External top-level entries were already sanitized & deduplicated against disk
-                // by `prepare_landing`; managed top-level entries live in a newly created
-                // `<prefix>/<item_index>` directory and are sanitized/deduplicated here.
-                let local_name = if is_external {
-                    if !safe_storage_component(orig_name) {
-                        return Err(invalid("unsafe external file name"));
-                    }
-                    orig_name.to_owned()
-                } else {
-                    let sanitized = sanitize_local_component(orig_name);
-                    let resolved = resolve_non_conflict_component(
-                        &sanitized,
-                        &mut top_taken,
-                        case_insensitive,
-                    );
-                    if resolved != orig_name {
-                        metadata_changed = true;
-                    }
-                    resolved
-                };
-
                 let item_dir = if is_external {
                     base_path.clone()
                 } else {
@@ -329,6 +308,29 @@ impl FilesIndex {
                         fs::create_dir(&dir)?;
                     }
                     dir
+                };
+
+                // External top-level entries were already sanitized & deduplicated against disk
+                // by `prepare_landing`; managed top-level entries live in a newly created
+                // `<prefix>/<item_index>` directory and are sanitized/deduplicated here against
+                // both `top_taken` and disk (catching OS equivalences like macOS NFC vs NFD).
+                let local_name = if is_external {
+                    if !safe_storage_component(orig_name) {
+                        return Err(invalid("unsafe external file name"));
+                    }
+                    orig_name.to_owned()
+                } else {
+                    let sanitized = sanitize_local_component(orig_name);
+                    let resolved = resolve_non_conflict_component_with(
+                        &sanitized,
+                        &mut top_taken,
+                        case_insensitive,
+                        |candidate| fs::symlink_metadata(item_dir.join(candidate)).is_err(),
+                    );
+                    if resolved != orig_name {
+                        metadata_changed = true;
+                    }
+                    resolved
                 };
 
                 let (updated_tree, tree_changed) = index.index_receive_tree(
@@ -430,10 +432,11 @@ impl FilesIndex {
                         return Err(invalid("unsafe received directory child name"));
                     }
                     let sanitized = sanitize_local_component(orig_child_name);
-                    let local_child_name = resolve_non_conflict_component(
+                    let local_child_name = resolve_non_conflict_component_with(
                         &sanitized,
                         &mut dir_taken,
                         case_insensitive,
+                        |candidate| fs::symlink_metadata(path.join(candidate)).is_err(),
                     );
                     if local_child_name != *orig_child_name {
                         any_changed = true;
