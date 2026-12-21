@@ -233,6 +233,7 @@ enum UiEvent {
         result: Result<PasteEditOutcome, UiError>,
     },
     SimpleError(String),
+    FileNotFound,
     OpenExternal(String),
     Tray(tray::TrayAction),
     UpdateCheckFinished(Result<Option<UpdateCheckEvaluation>, String>),

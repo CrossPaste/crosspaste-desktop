@@ -267,6 +267,14 @@ impl ShellController {
                 UiEvent::SimpleError(msg) => {
                     self.show_toast(&msg, None, NotificationMessageType::Error, 4_000);
                 }
+                UiEvent::FileNotFound => {
+                    self.show_toast(
+                        &self.translate("file_not_found"),
+                        None,
+                        NotificationMessageType::Warning,
+                        3_000,
+                    );
+                }
                 UiEvent::OpenExternal(target) => {
                     self.open_local_path(&target);
                 }

@@ -158,7 +158,8 @@ final class CardParityAndWebKitRemovalTests: XCTestCase {
             .fileNotFound
         )
 
-        // URL scheme whitelist: allow http/https/mailto/ftp and bare domains; reject file/smb/javascript/local paths.
+        // URL scheme whitelist: allow http/https/mailto/ftp and valid bare domains (including
+        // query params with colons); reject relative paths, file/smb/javascript, and local paths.
         XCTAssertEqual(
             PasteFileKindHelper.normalizedURL(from: "http://example.com/a"),
             URL(string: "http://example.com/a")
@@ -171,12 +172,26 @@ final class CardParityAndWebKitRemovalTests: XCTestCase {
             PasteFileKindHelper.normalizedURL(from: "ftp://files.example.com/pub"),
             URL(string: "ftp://files.example.com/pub")
         )
+        XCTAssertEqual(
+            PasteFileKindHelper.normalizedURL(from: "example.com/docs?next=https://other.example"),
+            URL(string: "https://example.com/docs?next=https://other.example")
+        )
+        XCTAssertEqual(
+            PasteFileKindHelper.normalizedURL(from: "192.168.1.10/status"),
+            URL(string: "https://192.168.1.10/status")
+        )
         for rejected in [
             "file:///Applications/Calculator.app",
             "file:///tmp/evil.sh",
             "smb://host/share",
             "javascript:alert(1)",
             "/usr/bin/sh",
+            "reports/summary.pdf",
+            "../notes.txt",
+            "./notes.txt",
+            ".hidden/file.txt",
+            "foo..bar/baz",
+            "v1.0/notes",
             "https://",
             "mailto:",
             "https://example.com/\nfoo",
@@ -201,6 +216,34 @@ final class CardParityAndWebKitRemovalTests: XCTestCase {
                 isDirectory: { _ in false }
             ),
             .revealInFinder(path: "/tmp/evil.sh")
+        )
+
+        // Symlink disguised with a previewable media extension must reveal in Finder instead of opening target.
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-symlink-open-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let targetTxt = tempDir.appendingPathComponent("notes.txt")
+        let linkPng = tempDir.appendingPathComponent("sample.png")
+        let realPng = tempDir.appendingPathComponent("real.png")
+        try? Data("not a png".utf8).write(to: targetTxt)
+        try? Data("png".utf8).write(to: realPng)
+        try? FileManager.default.createSymbolicLink(at: linkPng, withDestinationURL: targetTxt)
+
+        let regularImageCard = makeCard(id: 15, kind: .file, fileCount: 1, primaryFilePath: realPng.path)
+        XCTAssertEqual(
+            PasteFileKindHelper.resolveOpenAction(for: regularImageCard),
+            .openFileWithDefaultApp(path: realPng.path)
+        )
+        let symlinkFileCard = makeCard(id: 13, kind: .file, fileCount: 1, primaryFilePath: linkPng.path)
+        XCTAssertEqual(
+            PasteFileKindHelper.resolveOpenAction(for: symlinkFileCard),
+            .revealInFinder(path: linkPng.path)
+        )
+        let symlinkImageCard = makeCard(id: 14, kind: .image, thumbnailPath: linkPng.path, fileCount: 1)
+        XCTAssertEqual(
+            PasteFileKindHelper.resolveOpenAction(for: symlinkImageCard),
+            .revealInFinder(path: linkPng.path)
         )
     }
 

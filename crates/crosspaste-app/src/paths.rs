@@ -98,7 +98,12 @@ fn parse_xdg_download_dir(config: &str, home: &Path) -> Option<PathBuf> {
         .strip_prefix("$HOME/")
         .or_else(|| value.strip_prefix("${HOME}/"))
     {
-        return Some(home.join(rel));
+        let rel = rel.trim_start_matches('/');
+        return Some(if rel.is_empty() {
+            home.to_path_buf()
+        } else {
+            home.join(rel)
+        });
     }
     let path = PathBuf::from(value);
     path.is_absolute().then_some(path)
@@ -285,8 +290,24 @@ mod tests {
             Some(home.clone())
         );
         assert_eq!(
-            parse_xdg_download_dir("XDG_DOWNLOAD_DIR=\"/mnt/downloads\"", &home),
-            Some(PathBuf::from("/mnt/downloads"))
+            parse_xdg_download_dir("XDG_DOWNLOAD_DIR=\"$HOME//Downloads\"", &home),
+            Some(home.join("Downloads"))
+        );
+        assert_eq!(
+            parse_xdg_download_dir("XDG_DOWNLOAD_DIR=\"${HOME}//Documents/Incoming\"", &home),
+            Some(home.join("Documents/Incoming"))
+        );
+        assert_eq!(
+            parse_xdg_download_dir("XDG_DOWNLOAD_DIR=\"$HOME//\"", &home),
+            Some(home.clone())
+        );
+        let abs_dir = dir.path().join("downloads");
+        assert_eq!(
+            parse_xdg_download_dir(
+                &format!("XDG_DOWNLOAD_DIR=\"{}\"", abs_dir.display()),
+                &home
+            ),
+            Some(abs_dir)
         );
         assert_eq!(
             parse_xdg_download_dir("XDG_DOWNLOAD_DIR=\"relative/downloads\"", &home),

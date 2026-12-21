@@ -866,26 +866,7 @@ impl ShellController {
                     .as_deref()
                     .or(card.thumbnail_path.as_deref())
                 {
-                    let p = std::path::Path::new(path);
-                    if std::fs::symlink_metadata(p).is_err() {
-                        self.show_toast(
-                            &self.translate("file_not_found"),
-                            None,
-                            NotificationMessageType::Warning,
-                            3_000,
-                        );
-                    } else {
-                        let is_regular_file = std::fs::metadata(p).is_ok_and(|m| m.is_file());
-                        if crate::card_helpers::should_open_image_card_directly(
-                            p,
-                            card.file_count.unwrap_or(1),
-                            is_regular_file,
-                        ) {
-                            self.open_local_path(path);
-                        } else {
-                            self.reveal_in_file_manager(path);
-                        }
-                    }
+                    self.open_file_or_image_card(path, card.file_count.unwrap_or(1), true);
                 } else {
                     self.show_toast(
                         &self.translate("file_not_found"),
@@ -897,26 +878,7 @@ impl ShellController {
             }
             PasteKind::File => {
                 if let Some(path) = card.primary_file_path.as_deref() {
-                    let p = std::path::Path::new(path);
-                    if std::fs::symlink_metadata(p).is_err() {
-                        self.show_toast(
-                            &self.translate("file_not_found"),
-                            None,
-                            NotificationMessageType::Warning,
-                            3_000,
-                        );
-                    } else {
-                        let is_regular_file = std::fs::metadata(p).is_ok_and(|m| m.is_file());
-                        if crate::card_helpers::should_open_file_card_directly(
-                            p,
-                            card.file_count.unwrap_or(1),
-                            is_regular_file,
-                        ) {
-                            self.open_local_path(path);
-                        } else {
-                            self.reveal_in_file_manager(path);
-                        }
-                    }
+                    self.open_file_or_image_card(path, card.file_count.unwrap_or(1), false);
                 } else {
                     self.show_toast(
                         &self.translate("file_not_found"),
@@ -985,11 +947,33 @@ impl ShellController {
         });
     }
 
-    pub(super) fn reveal_in_file_manager(&self, item_path: &str) {
-        let path_owned = item_path.to_owned();
+    /// Probes filesystem metadata off the GTK main thread (avoiding UI stalls on unresponsive
+    /// network/FUSE mounts) using `symlink_metadata` so symlinks are never opened directly by
+    /// their link extension, then either opens regular previewable media or reveals in the file
+    /// manager.
+    fn open_file_or_image_card(&self, path: &str, file_count: u32, is_image_card: bool) {
+        let path_owned = path.to_owned();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            if let Err(err) = portal_settings::reveal_in_file_manager(&path_owned) {
+            let p = std::path::Path::new(&path_owned);
+            let Ok(meta) = std::fs::symlink_metadata(p) else {
+                events.post(UiEvent::FileNotFound);
+                return;
+            };
+            // `symlink_metadata` does not follow symlinks, so `file_type().is_file()` is true
+            // strictly for regular files (false for symlinks, directories, FIFOs, sockets, etc.).
+            let is_regular_file = meta.file_type().is_file();
+            let open_directly = if is_image_card {
+                crate::card_helpers::should_open_image_card_directly(p, file_count, is_regular_file)
+            } else {
+                crate::card_helpers::should_open_file_card_directly(p, file_count, is_regular_file)
+            };
+            let result = if open_directly {
+                portal_settings::open_local_path(&path_owned)
+            } else {
+                portal_settings::reveal_in_file_manager(&path_owned)
+            };
+            if let Err(err) = result {
                 events.post(UiEvent::SimpleError(format!("Failed to open: {err}")));
             }
         });

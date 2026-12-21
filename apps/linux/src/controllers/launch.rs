@@ -69,6 +69,11 @@ pub fn format_trigger_command_for_executable(executable: &str, action: ShortcutA
                         | '#'
                         | '*'
                         | '?'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '!'
                         | '~'
                         | '\n'
                         | '\r'
@@ -376,6 +381,17 @@ mod tests {
                 ShortcutAction::ShowMain
             ),
             "'/opt/a|b<c>d#e*f?g~h/crosspaste-linux' --trigger show_main"
+        );
+        assert_eq!(
+            format_trigger_command_for_executable(
+                "/opt/CrossPaste[3]/crosspaste-linux",
+                ShortcutAction::ShowSearch
+            ),
+            "'/opt/CrossPaste[3]/crosspaste-linux' --trigger show_search"
+        );
+        assert_eq!(
+            format_trigger_command_for_executable("/bin/[s]h", ShortcutAction::ShowSearch),
+            "'/bin/[s]h' --trigger show_search"
         );
     }
 

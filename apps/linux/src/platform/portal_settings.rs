@@ -219,21 +219,60 @@ const fn classify_portal_open_response(response_code: u32) -> PortalOpenOutcome 
     }
 }
 
+/// Returns `true` when `host` is a syntactically valid bare domain name (e.g. `crosspaste.com`,
+/// `sub.example.co.uk`) or IPv4 address, rejecting relative filesystem paths (`reports`, `.`, `..`,
+/// `.hidden`), version-like tokens (`v1.0`), and invalid host characters.
+fn is_valid_bare_domain_host(host: &str) -> bool {
+    if host.is_empty()
+        || host.len() > 253
+        || host.contains(':')
+        || host.contains('@')
+        || host.contains('\\')
+    {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    if labels.len() == 4
+        && labels.iter().all(|l| {
+            !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()) && l.parse::<u8>().is_ok()
+        })
+    {
+        return true;
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.chars().all(|c| c.is_alphanumeric() || c == '-')
+        {
+            return false;
+        }
+    }
+    let tld = labels[labels.len() - 1];
+    tld.chars().count() >= 2 && tld.chars().any(char::is_alphabetic)
+}
+
 /// Validates and normalizes an external URL before opening it via the XDG OpenURI portal or
 /// `xdg-open`, enforcing an explicit scheme whitelist (`http://`, `https://`, `mailto:`, `ftp://`)
 /// matching Windows `OpenTargetResolver` and macOS `PasteFileKindHelper`.
 ///
-/// Bare host/path strings without a scheme (e.g. `"crosspaste.com/docs"`) are normalized to
-/// `https://...`. Any disallowed scheme (`file://`, `smb://`, `javascript:`, etc.), control
-/// character, or local filesystem path is rejected and never routed to local file opening.
+/// Bare host/path strings without a scheme (e.g. `"crosspaste.com/docs"` or
+/// `"example.com/docs?next=https://other.example"`) are normalized to `https://...` only when
+/// the authority before the first `/`, `?`, or `#` is a valid domain/IPv4 host. Relative paths
+/// (`reports/summary.pdf`, `../notes.txt`), disallowed schemes (`file://`, `smb://`, `javascript:`),
+/// control characters, and local filesystem paths are rejected and never routed to local file opening.
 pub fn normalize_external_url(raw_url: &str) -> Result<String, String> {
     let trimmed = raw_url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("Invalid external URL".to_owned());
     }
     let lower = trimmed.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("mailto:") {
-        if rest.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        if rest.is_empty() {
             return Err("Invalid mailto URL".to_owned());
         }
         return Ok(trimmed.to_owned());
@@ -242,21 +281,18 @@ pub fn normalize_external_url(raw_url: &str) -> Result<String, String> {
         if lower.starts_with(prefix) {
             let after_scheme = &trimmed[prefix.len()..];
             let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-            if authority.is_empty() || trimmed.chars().any(char::is_whitespace) {
+            if authority.is_empty() {
                 return Err("Invalid external URL authority".to_owned());
             }
             return Ok(trimmed.to_owned());
         }
     }
-    if !trimmed.contains(':')
-        && !trimmed.starts_with('/')
-        && !trimmed.chars().any(char::is_whitespace)
-        && trimmed.contains('.')
-    {
-        let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("");
-        if !authority.is_empty() {
-            return Ok(format!("https://{trimmed}"));
-        }
+    // Check only the authority segment (before the first '/', '?', or '#') so query parameters
+    // like `?next=https://other.example` are allowed while explicit disallowed schemes and
+    // relative paths (`reports/summary.pdf`, `../notes.txt`) are rejected.
+    let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    if is_valid_bare_domain_host(authority) {
+        return Ok(format!("https://{trimmed}"));
     }
     Err(format!("Disallowed URL scheme: {trimmed}"))
 }
@@ -643,6 +679,14 @@ mod tests {
             normalize_external_url("crosspaste.com/docs").unwrap(),
             "https://crosspaste.com/docs"
         );
+        assert_eq!(
+            normalize_external_url("example.com/docs?next=https://other.example").unwrap(),
+            "https://example.com/docs?next=https://other.example"
+        );
+        assert_eq!(
+            normalize_external_url("192.168.1.10/status").unwrap(),
+            "https://192.168.1.10/status"
+        );
 
         for rejected in [
             "",
@@ -650,6 +694,12 @@ mod tests {
             "file:///usr/bin/sh",
             "file:///etc/passwd",
             "/usr/bin/sh",
+            "reports/summary.pdf",
+            "../notes.txt",
+            "./notes.txt",
+            ".hidden/file.txt",
+            "foo..bar/baz",
+            "v1.0/notes",
             "smb://host/share",
             "javascript:alert(1)",
             "https://",
