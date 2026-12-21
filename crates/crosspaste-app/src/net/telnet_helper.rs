@@ -278,12 +278,27 @@ impl TelnetHelper {
         } else {
             let now = tokio::time::Instant::now();
             let deadline = now + timeout;
+            let resolved = match self
+                .paste_client
+                .resolve_probe_target(host_address, port, timeout)
+                .await
+            {
+                Ok(resolved) => resolved,
+                Err(e) => {
+                    tracing::debug!("telnet {host_address} resolve fail: {e:?}");
+                    return None;
+                }
+            };
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
             let https_url = host_and_port.https_url("sync/telnet");
             let http_url = host_and_port.url("sync/telnet");
             if self.is_cached_plaintext(&host_and_port, now) {
                 match self
                     .paste_client
-                    .get_with_headers(None, headers.clone(), &http_url, timeout)
+                    .get_with_headers_resolved(headers.clone(), &http_url, &resolved, remaining)
                     .await
                 {
                     Ok(response) if response.status != StatusCode::UPGRADE_REQUIRED => {
@@ -305,7 +320,9 @@ impl TelnetHelper {
                         }
                         match self
                             .paste_client
-                            .get_unpinned_tls_probe(headers, &https_url, remaining)
+                            .get_unpinned_tls_probe_resolved(
+                                headers, &https_url, &resolved, remaining, remaining,
+                            )
                             .await
                         {
                             Ok(response) => (response, true, false),
@@ -317,9 +334,23 @@ impl TelnetHelper {
                     }
                 }
             } else {
+                let connect_basis = if matches!(
+                    resolved,
+                    crate::net::paste_client::ResolvedProbeTarget::IpLiteral
+                ) {
+                    timeout
+                } else {
+                    remaining
+                };
                 match self
                     .paste_client
-                    .get_unpinned_tls_probe(headers.clone(), &https_url, timeout)
+                    .get_unpinned_tls_probe_resolved(
+                        headers.clone(),
+                        &https_url,
+                        &resolved,
+                        connect_basis,
+                        remaining,
+                    )
                     .await
                 {
                     Ok(response) => (response, true, false),
@@ -334,7 +365,7 @@ impl TelnetHelper {
                         }
                         match self
                             .paste_client
-                            .get_with_headers(None, headers, &http_url, remaining)
+                            .get_with_headers_resolved(headers, &http_url, &resolved, remaining)
                             .await
                         {
                             Ok(response) => (response, false, true),

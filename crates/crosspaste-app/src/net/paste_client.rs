@@ -20,7 +20,9 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,6 +56,16 @@ pub use crate::protocol::{HEADER_APP_INSTANCE_ID, HEADER_SECURE, HEADER_TARGET_A
 
 /// Kotlin `HttpTimeout.requestTimeoutMillis` and the `post`/`get` default.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(3000);
+/// Bounded connect + TLS handshake timeout for fast TLS-First probes (e.g. 500 ms `/sync/telnet`),
+/// leaving the remaining half of the caller's budget for plaintext fallback against legacy v3
+/// plaintext HTTP servers that buffer binary TLS ClientHello bytes instead of returning HTTP 400
+/// (such as HarmonyOS 2.3.0's ArkTS `HttpServer`).
+const FAST_TLS_PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+/// Bounded connect + TLS handshake timeout for standard/slow TLS-First probes (e.g. 2–3 s
+/// `/sync/telnet`, `/sync/syncInfo`, `/sync/showPairingCode`, `/sync/pairing/v3/intent`).
+const STANDARD_TLS_PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+/// Threshold separating fast probes (`FAST_TIMEOUT`) from standard/slow probes.
+const FAST_TLS_PROBE_THRESHOLD: Duration = Duration::from_millis(1000);
 
 /// The peer a sync request is for: Kotlin's `targetAppInstanceId` header, plus `secure: 1`
 /// when encrypted sync is enabled on a plaintext v3 transport.
@@ -89,6 +101,31 @@ pub(crate) enum TlsProbeError {
     Terminal(ClientApiError),
 }
 
+/// Resolved target for an unpinned TLS-First probe, keeping DNS resolution inside the caller's
+/// overall deadline and completely separate from the short TLS handshake connect timeout.
+#[derive(Debug, Clone)]
+pub(crate) enum ResolvedProbeTarget {
+    /// Original host is already an IP literal; no DNS lookup is required.
+    IpLiteral,
+    /// Hostname resolved to concrete socket addresses before starting the TLS handshake timer.
+    Domain {
+        domain: String,
+        addrs: Vec<SocketAddr>,
+    },
+}
+
+type BoxDnsFuture = Pin<Box<dyn Future<Output = std::io::Result<Vec<SocketAddr>>> + Send>>;
+type DnsResolverFn = dyn Fn(String, u16) -> BoxDnsFuture + Send + Sync;
+
+fn default_dns_resolver(host: String, port: u16) -> BoxDnsFuture {
+    Box::pin(async move {
+        let addrs = tokio::net::lookup_host((host.as_str(), port))
+            .await?
+            .collect::<Vec<_>>();
+        Ok(addrs)
+    })
+}
+
 struct PeerTlsPool {
     revision: u64,
     clients: HashMap<(String, SpkiSha256), reqwest::Client>,
@@ -98,7 +135,9 @@ pub struct PasteClient {
     app_instance_id: String,
     secure_store: Arc<SecureStore>,
     plaintext_client: reqwest::Client,
+    unpinned_tls_fast_client: reqwest::Client,
     unpinned_tls_client: reqwest::Client,
+    dns_resolver: Arc<DnsResolverFn>,
     peer_tls_clients: Mutex<PeerTlsPool>,
 }
 
@@ -111,9 +150,18 @@ impl PasteClient {
             .build()
             .expect("plaintext HTTP client always builds");
 
+        let (unpinned_tls_fast_config, _) =
+            build_unpinned_client_config(None).expect("unpinned TLS 1.3 client config builds");
+        let unpinned_tls_fast_client = base_client_builder(true)
+            .connect_timeout(FAST_TLS_PROBE_CONNECT_TIMEOUT)
+            .tls_backend_preconfigured(unpinned_tls_fast_config)
+            .build()
+            .expect("fast unpinned TLS HTTP client always builds");
+
         let (unpinned_tls_config, _) =
             build_unpinned_client_config(None).expect("unpinned TLS 1.3 client config builds");
         let unpinned_tls_client = base_client_builder(true)
+            .connect_timeout(STANDARD_TLS_PROBE_CONNECT_TIMEOUT)
             .tls_backend_preconfigured(unpinned_tls_config)
             .build()
             .expect("unpinned TLS HTTP client always builds");
@@ -123,11 +171,111 @@ impl PasteClient {
             app_instance_id,
             secure_store,
             plaintext_client,
+            unpinned_tls_fast_client,
             unpinned_tls_client,
+            dns_resolver: Arc::new(default_dns_resolver),
             peer_tls_clients: Mutex::new(PeerTlsPool {
                 revision,
                 clients: HashMap::new(),
             }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_dns_resolver<F, Fut>(mut self, resolver: F) -> Self
+    where
+        F: Fn(String, u16) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = std::io::Result<Vec<SocketAddr>>> + Send + 'static,
+    {
+        self.dns_resolver = Arc::new(move |host, port| Box::pin(resolver(host, port)));
+        self
+    }
+
+    /// Resolves `host:port` under the caller's overall `timeout` budget before any short-timeout
+    /// unpinned TLS-First probe starts. IP literals bypass DNS completely.
+    pub(crate) async fn resolve_probe_target(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> ClientApiResult<ResolvedProbeTarget> {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if bare.parse::<IpAddr>().is_ok() {
+            return Ok(ResolvedProbeTarget::IpLiteral);
+        }
+        let domain = bare.to_owned();
+        let resolved = tokio::time::timeout(timeout, (self.dns_resolver)(domain.clone(), port))
+            .await
+            .map_err(|_| ClientApiError::RequestTimeout)?
+            .map_err(|e| {
+                tracing::debug!("DNS lookup failed for {domain}:{port}: {e}");
+                ClientApiError::UnknownError
+            })?;
+        if resolved.is_empty() {
+            tracing::debug!("DNS lookup returned no addresses for {domain}:{port}");
+            return Err(ClientApiError::UnknownError);
+        }
+        Ok(ResolvedProbeTarget::Domain {
+            domain,
+            addrs: resolved,
+        })
+    }
+
+    fn plaintext_client_for_probe(
+        &self,
+        resolved: &ResolvedProbeTarget,
+    ) -> ClientApiResult<Cow<'_, reqwest::Client>> {
+        match resolved {
+            ResolvedProbeTarget::IpLiteral => Ok(Cow::Borrowed(&self.plaintext_client)),
+            ResolvedProbeTarget::Domain { domain, addrs } => base_client_builder(false)
+                .tls_certs_only([])
+                .resolve_to_addrs(domain, addrs)
+                .build()
+                .map(Cow::Owned)
+                .map_err(|e| {
+                    tracing::error!("Failed to build resolved plaintext HTTP client: {e}");
+                    ClientApiError::UnknownError
+                }),
+        }
+    }
+
+    fn unpinned_tls_client_for_probe(
+        &self,
+        resolved: &ResolvedProbeTarget,
+        connect_timeout_basis: Duration,
+        request_timeout: Duration,
+    ) -> Result<Cow<'_, reqwest::Client>, TlsProbeError> {
+        let basis_connect = tls_probe_connect_timeout(connect_timeout_basis);
+        let connect_budget = if request_timeout > basis_connect {
+            basis_connect
+        } else {
+            tls_probe_connect_timeout(request_timeout)
+        };
+        match resolved {
+            ResolvedProbeTarget::IpLiteral if connect_budget == FAST_TLS_PROBE_CONNECT_TIMEOUT => {
+                Ok(Cow::Borrowed(&self.unpinned_tls_fast_client))
+            }
+            ResolvedProbeTarget::IpLiteral
+                if connect_budget == STANDARD_TLS_PROBE_CONNECT_TIMEOUT =>
+            {
+                Ok(Cow::Borrowed(&self.unpinned_tls_client))
+            }
+            _ => {
+                let (tls_config, _) = build_unpinned_client_config(None).map_err(|e| {
+                    tracing::error!("Failed to build unpinned TLS client config: {e}");
+                    TlsProbeError::Terminal(ClientApiError::UnknownError)
+                })?;
+                let mut builder = base_client_builder(true)
+                    .connect_timeout(connect_budget)
+                    .tls_backend_preconfigured(tls_config);
+                if let ResolvedProbeTarget::Domain { domain, addrs } = resolved {
+                    builder = builder.resolve_to_addrs(domain, addrs);
+                }
+                builder.build().map(Cow::Owned).map_err(|e| {
+                    tracing::error!("Failed to build resolved unpinned TLS HTTP client: {e}");
+                    TlsProbeError::Terminal(ClientApiError::UnknownError)
+                })
+            }
         }
     }
 
@@ -385,6 +533,26 @@ impl PasteClient {
         .await
     }
 
+    /// Plaintext JSON POST reusing an already-resolved probe target (avoids repeating slow DNS on
+    /// TLS-First fallback).
+    pub(crate) async fn post_json_resolved<T: Serialize + ?Sized>(
+        &self,
+        message: &T,
+        url: &str,
+        resolved: &ResolvedProbeTarget,
+        timeout: Duration,
+        headers: HeaderMap,
+    ) -> ClientApiResult<PasteResponse> {
+        let json = serde_json::to_vec(message).map_err(|e| {
+            tracing::error!("request body does not serialize: {e}");
+            ClientApiError::UnknownError
+        })?;
+        let client = self.plaintext_client_for_probe(resolved)?;
+        let request = client.post(url).headers(headers).timeout(timeout);
+        self.send(request, Some((json, "application/json")), None, false, None)
+            .await
+    }
+
     pub async fn get(
         &self,
         target: Option<Target<'_>>,
@@ -424,20 +592,41 @@ impl PasteClient {
             .await
     }
 
-    /// Sends an unpinned TLS GET request and classifies whether a failure is eligible for a
-    /// legacy v3 plaintext fallback.
-    pub(crate) async fn get_unpinned_tls_probe(
+    /// Plaintext GET reusing an already-resolved probe target (avoids repeating slow DNS on
+    /// TLS-First fallback).
+    pub(crate) async fn get_with_headers_resolved(
         &self,
         headers: HeaderMap,
         url: &str,
+        resolved: &ResolvedProbeTarget,
         timeout: Duration,
+    ) -> ClientApiResult<PasteResponse> {
+        let client = self.plaintext_client_for_probe(resolved)?;
+        let request = client.get(url).headers(headers).timeout(timeout);
+        self.send(request, None, None, false, None).await
+    }
+
+    /// Sends an unpinned TLS GET request against an already-resolved target and classifies whether
+    /// a failure is eligible for a legacy v3 plaintext fallback.
+    ///
+    /// `connect_timeout_basis` selects the connect-timeout tier (and matching prebuilt TLS client
+    /// pool for IP literals) before microsecond deadline deductions on an initial IP probe, while
+    /// `request_timeout` always caps total request duration.
+    pub(crate) async fn get_unpinned_tls_probe_resolved(
+        &self,
+        headers: HeaderMap,
+        url: &str,
+        resolved: &ResolvedProbeTarget,
+        connect_timeout_basis: Duration,
+        request_timeout: Duration,
     ) -> Result<PasteResponse, TlsProbeError> {
-        let request = self
-            .unpinned_tls_client
+        let client =
+            self.unpinned_tls_client_for_probe(resolved, connect_timeout_basis, request_timeout)?;
+        let request = client
             .get(url)
             .headers(headers)
             .header(HEADER_APP_INSTANCE_ID, &self.app_instance_id)
-            .timeout(timeout);
+            .timeout(request_timeout);
         let response = request.send().await.map_err(|error| {
             let eligible = is_tls_fallback_eligible(&error);
             let classified = classify(error);
@@ -539,14 +728,15 @@ impl PasteClient {
         ))
     }
 
-    /// Sends a one-shot unpinned mTLS JSON POST (presenting this device's client certificate),
-    /// returning the response and observed server SPKI SHA-256, or classifying whether a failure
-    /// is eligible for a legacy v3 plaintext fallback.
-    pub(crate) async fn post_recording_mtls<T: Serialize + ?Sized>(
+    /// Sends a one-shot unpinned mTLS JSON POST (presenting this device's client certificate)
+    /// against an already-resolved target, returning the response and observed server SPKI SHA-256,
+    /// or classifying whether a failure is eligible for a legacy v3 plaintext fallback.
+    pub(crate) async fn post_recording_mtls_resolved<T: Serialize + ?Sized>(
         &self,
         message: &T,
         headers: HeaderMap,
         url: &str,
+        resolved: &ResolvedProbeTarget,
         timeout: Duration,
     ) -> Result<(PasteResponse, SpkiSha256), TlsProbeError> {
         let json = serde_json::to_vec(message).map_err(|e| {
@@ -558,13 +748,16 @@ impl PasteClient {
                 tracing::error!("Failed to build recording mTLS client config: {e}");
                 TlsProbeError::Terminal(ClientApiError::UnknownError)
             })?;
-        let client = base_client_builder(true)
-            .tls_backend_preconfigured(tls_config)
-            .build()
-            .map_err(|e| {
-                tracing::error!("Failed to build recording mTLS HTTP client: {e}");
-                TlsProbeError::Terminal(ClientApiError::UnknownError)
-            })?;
+        let mut builder = base_client_builder(true)
+            .connect_timeout(tls_probe_connect_timeout(timeout))
+            .tls_backend_preconfigured(tls_config);
+        if let ResolvedProbeTarget::Domain { domain, addrs } = resolved {
+            builder = builder.resolve_to_addrs(domain, addrs);
+        }
+        let client = builder.build().map_err(|e| {
+            tracing::error!("Failed to build recording mTLS HTTP client: {e}");
+            TlsProbeError::Terminal(ClientApiError::UnknownError)
+        })?;
         let request = client
             .post(ensure_https_url(url).as_ref())
             .headers(headers)
@@ -573,7 +766,7 @@ impl PasteClient {
             .body(json)
             .timeout(timeout);
         let response = request.send().await.map_err(|error| {
-            let eligible = is_tls_fallback_eligible(&error);
+            let eligible = recorder.observed_spki().is_none() && is_tls_fallback_eligible(&error);
             let classified = classify(error);
             if eligible {
                 TlsProbeError::FallbackEligible(classified)
@@ -661,6 +854,8 @@ impl PasteClient {
 
     /// Performs a TLS-First GET on a public dual-stack route (`https://` first, falling back to
     /// `http://` only on a TLS handshake/protocol failure within the remaining timeout budget).
+    /// Hostname DNS resolution runs under the overall `timeout` before the short TLS connect
+    /// timer starts so slow DNS never triggers premature plaintext fallback.
     /// Returns `(response, used_tls)`.
     pub(crate) async fn get_tls_first(
         &self,
@@ -670,9 +865,27 @@ impl PasteClient {
         timeout: Duration,
     ) -> ClientApiResult<(PasteResponse, bool)> {
         let deadline = tokio::time::Instant::now() + timeout;
+        let resolved = self
+            .resolve_probe_target(&to.host, to.port, timeout)
+            .await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ClientApiError::RequestTimeout);
+        }
         let https_url = to.https_url(path);
+        let connect_basis = if matches!(resolved, ResolvedProbeTarget::IpLiteral) {
+            timeout
+        } else {
+            remaining
+        };
         match self
-            .get_unpinned_tls_probe(headers.clone(), &https_url, timeout)
+            .get_unpinned_tls_probe_resolved(
+                headers.clone(),
+                &https_url,
+                &resolved,
+                connect_basis,
+                remaining,
+            )
             .await
         {
             Ok(response) => Ok((response, true)),
@@ -683,7 +896,7 @@ impl PasteClient {
                 }
                 let http_url = to.url(path);
                 let response = self
-                    .get_with_headers(None, headers, &http_url, remaining)
+                    .get_with_headers_resolved(headers, &http_url, &resolved, remaining)
                     .await?;
                 Ok((response, false))
             }
@@ -824,12 +1037,23 @@ fn ensure_https_parsed_url(mut url: reqwest::Url) -> ClientApiResult<reqwest::Ur
     Ok(url)
 }
 
+fn tls_probe_connect_timeout(timeout: Duration) -> Duration {
+    let cap = if timeout <= FAST_TLS_PROBE_THRESHOLD {
+        FAST_TLS_PROBE_CONNECT_TIMEOUT
+    } else {
+        STANDARD_TLS_PROBE_CONNECT_TIMEOUT
+    };
+    (timeout / 2).min(cap).max(Duration::from_millis(1))
+}
+
 /// Returns `true` only when a TLS request failed during the connection/TLS handshake phase on a
-/// reachable host (e.g. dialing a legacy v3 plaintext HTTP server), excluding post-handshake
-/// request/response errors (`!error.is_connect()`), timeouts, builder errors, TCP-level
-/// refusal/unreachable errors, and DNS lookup failures.
+/// potentially reachable host (e.g. dialing a legacy v3 plaintext HTTP server that either rejects
+/// binary TLS ClientHello bytes immediately or buffers them silently waiting for `\r\n\r\n` until
+/// the bounded TLS connect timeout expires), excluding post-handshake request/response errors and
+/// timeouts (`!error.is_connect()`), builder errors, TCP-level refusal/unreachable errors, and DNS
+/// lookup failures.
 fn is_tls_fallback_eligible(error: &reqwest::Error) -> bool {
-    if !error.is_connect() || error.is_timeout() || error.is_builder() {
+    if !error.is_connect() || error.is_builder() {
         return false;
     }
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
@@ -842,7 +1066,6 @@ fn is_tls_fallback_eligible(error: &reqwest::Error) -> bool {
                     | ErrorKind::AddrNotAvailable
                     | ErrorKind::NetworkUnreachable
                     | ErrorKind::HostUnreachable
-                    | ErrorKind::TimedOut
             ) {
                 return false;
             }
