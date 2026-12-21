@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crosspaste_core::file_utils::copy_path;
 use crosspaste_storage::DB_NAME;
 use crosspaste_storage::paste::rewrite_managed_base_paths;
-use crosspaste_storage::path::{AppFileType, UserDataPathProvider};
+use crosspaste_storage::path::{AppFileType, UserDataPathProvider, normalize_dir_for_comparison};
 use tracing::{error, info, warn};
 
 use crate::config::{AppConfig, ConfigManager, ConfigValue};
@@ -85,8 +85,8 @@ pub fn check_migration_path(
         return Some("not_a_directory");
     }
 
-    let migration_norm = normalize_dir_string(migration_path);
-    let current_norm = normalize_dir_string(current_storage_path);
+    let migration_norm = normalize_dir_for_comparison(migration_path);
+    let current_norm = normalize_dir_for_comparison(current_storage_path);
 
     // Match Kotlin's order:
     // 1. currentStoragePath inside migrationPath (or same dir) -> cant_select_child_directory
@@ -231,40 +231,10 @@ fn has_write_permission(dir: &Path) -> bool {
     tempfile::tempfile_in(dir).is_ok()
 }
 
-/// Whether `child` sits at or below `parent` (resolving symlinks and comparing case-insensitively,
-/// matching Kotlin `LargeFileDestination.isInside`).
+/// Whether `child` sits at or below `parent` (resolving symlinks and comparing with OS case
+/// semantics via [`crosspaste_storage::path::is_inside`]).
 pub fn is_inside(child: &Path, parent: &Path) -> bool {
-    let canonical_child = normalize_dir_string(child);
-    let canonical_parent = normalize_dir_string(parent);
-    canonical_child.starts_with(&canonical_parent)
-}
-
-fn normalize_dir_string(path: &Path) -> String {
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let raw = canonical.to_string_lossy();
-    let stripped = strip_windows_verbatim_prefix(&raw);
-    let mut s = if cfg!(windows) {
-        stripped.replace('/', "\\").to_lowercase()
-    } else {
-        stripped.to_lowercase()
-    };
-    if !s.ends_with(std::path::MAIN_SEPARATOR) {
-        s.push(std::path::MAIN_SEPARATOR);
-    }
-    s
-}
-
-fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
-    if !cfg!(windows) {
-        return std::borrow::Cow::Borrowed(path);
-    }
-    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
-        return std::borrow::Cow::Owned(format!(r"\\{unc}"));
-    }
-    if let Some(rest) = path.strip_prefix(r"\\?\") {
-        return std::borrow::Cow::Borrowed(rest);
-    }
-    std::borrow::Cow::Borrowed(path)
+    crosspaste_storage::path::is_inside(child, parent)
 }
 
 #[cfg(test)]

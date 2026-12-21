@@ -718,7 +718,9 @@ async fn icon_upload_rejects_wrong_peer_paths_keys_and_sizes_without_writing() {
 #[tokio::test]
 async fn file_push_follows_kotlin_chunk_order_and_retries_missing_or_failed_chunks() {
     let external = tempfile::tempdir().unwrap();
-    let base = external.path().canonicalize().unwrap();
+    let base = crosspaste_storage::path::normalize_windows_verbatim_path(
+        &external.path().canonicalize().unwrap(),
+    );
     let config = AppConfig {
         max_backup_file_size: 1,
         large_file_destination_path: base.to_str().unwrap().into(),
@@ -917,7 +919,9 @@ BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END;",
 async fn external_push_rejects_replacement_before_write_or_finalization() {
     for replace_after_write in [false, true] {
         let external = tempfile::tempdir().unwrap();
-        let base = external.path().canonicalize().unwrap();
+        let base = crosspaste_storage::path::normalize_windows_verbatim_path(
+            &external.path().canonicalize().unwrap(),
+        );
         let config = AppConfig {
             max_backup_file_size: 0,
             large_file_destination_path: base.to_str().unwrap().into(),
@@ -996,7 +1000,9 @@ async fn external_push_rejects_replacement_before_write_or_finalization() {
 #[tokio::test]
 async fn push_falls_back_to_downloads_only_above_the_backup_limit() {
     let external = tempfile::tempdir().unwrap();
-    let base = external.path().canonicalize().unwrap();
+    let base = crosspaste_storage::path::normalize_windows_verbatim_path(
+        &external.path().canonicalize().unwrap(),
+    );
     let unavailable = base.join("unmounted");
     let downloads = base.join("Downloads");
     let config = AppConfig {
@@ -1058,7 +1064,9 @@ async fn push_falls_back_to_downloads_only_above_the_backup_limit() {
 #[tokio::test]
 async fn secure_image_push_survives_a_permission_change_and_confirms_after_restart() {
     let external = tempfile::tempdir().unwrap();
-    let base = external.path().canonicalize().unwrap();
+    let base = crosspaste_storage::path::normalize_windows_verbatim_path(
+        &external.path().canonicalize().unwrap(),
+    );
     let config = AppConfig {
         large_file_destination_path: base.to_str().unwrap().into(),
         ..AppConfig::default()
@@ -1251,4 +1259,70 @@ async fn invalid_paths_do_not_allocate_and_interrupted_pushes_leave_receipts_ret
     );
     assert!(restarted.prepare(paste).is_ok());
     restarted.stop();
+}
+
+#[tokio::test]
+async fn push_sanitizes_cross_os_names_and_case_collisions_preserving_sender_chunk_order() {
+    let f = Fixture::new(false).await;
+    // Inside `dir:1`, sender UTF-16 order puts `a:z.txt` (':' = 58) BEFORE `a_a.txt` ('_' = 95).
+    // After local sanitization (`a:z.txt` -> `a_z.txt`), alphabetical order flips (`a_a.txt` <
+    // `a_z.txt`), so the receiver MUST allocate slices in sender order to avoid swapping bytes.
+    // On case-insensitive OSes (macOS/Windows), `README.md` + `readme.md` also deduplicates.
+    let mut children = indexmap::IndexMap::new();
+    children.insert("a:z.txt".into(), file(5));
+    children.insert("a_a.txt".into(), file(6));
+    children.insert("README.md".into(), file(5));
+    children.insert("readme.md".into(), file(5));
+    let total_size = 5 + 6 + 5 + 5;
+    let dir_tree = FileInfoTree::Dir {
+        tree: children,
+        size: total_size,
+        hash: "dir-hash".into(),
+    };
+    let incoming = paste(30, false, [("dir:1", dir_tree)]);
+    let session: PushPrepareResponse = f.decode(f.prepare(&incoming).await).await;
+    assert_eq!(session.chunk_count, 1);
+
+    // Sender UTF-16 order: "README.md" (82) < "a:z.txt" (97, 58) < "a_a.txt" (97, 95) < "readme.md" (114)
+    let payload = b"UPPERFIRSTSECONDlower";
+    assert_eq!(payload.len(), total_size as usize);
+    assert_eq!(
+        f.chunk(&session, 0, payload.to_vec()).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        f.complete(session.paste_id, &session.session_token, f.phone.id())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let stored = f
+        .dao
+        .get_loaded_paste_data(session.paste_id)
+        .unwrap()
+        .expect("sanitized paste should commit");
+    let [dir_path]: [std::path::PathBuf; 1] = f.file_paths(session.paste_id).try_into().unwrap();
+    assert_eq!(dir_path.file_name().and_then(|s| s.to_str()), Some("dir_1"));
+    assert_eq!(fs::read(dir_path.join("a_z.txt")).unwrap(), b"FIRST");
+    assert_eq!(fs::read(dir_path.join("a_a.txt")).unwrap(), b"SECOND");
+    assert_eq!(fs::read(dir_path.join("README.md")).unwrap(), b"UPPER");
+    let lower_name = if cfg!(any(windows, target_os = "macos")) {
+        "readme(1).md"
+    } else {
+        "readme.md"
+    };
+    assert_eq!(fs::read(dir_path.join(lower_name)).unwrap(), b"lower");
+
+    // Stored SQLite metadata must match the sanitized filenames on disk.
+    let Some(PasteItem::Files(stored_files)) = stored.paste_appear_item else {
+        panic!("expected Files item");
+    };
+    let Some(FileInfoTree::Dir { tree, .. }) = stored_files.file_info_tree_map.get("dir_1") else {
+        panic!("expected dir_1 in stored file_info_tree_map");
+    };
+    assert!(tree.contains_key("a_z.txt"));
+    assert!(tree.contains_key("a_a.txt"));
+    assert!(tree.contains_key("README.md"));
+    assert!(tree.contains_key(lower_name));
 }

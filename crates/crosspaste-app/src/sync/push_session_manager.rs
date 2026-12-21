@@ -668,7 +668,9 @@ BEGIN SELECT RAISE(ABORT, 'injected push cleanup failure'); END;",
         let desktop = Device::new("desktop");
         desktop.know_as("phone", 1, Vec::new(), sync_state::DISCONNECTED, None);
         let storage = tempfile::tempdir().unwrap();
-        let base = storage.path().canonicalize().unwrap();
+        let base = crosspaste_storage::path::normalize_windows_verbatim_path(
+            &storage.path().canonicalize().unwrap(),
+        );
         let external = base.join("external");
         fs::create_dir(&external).unwrap();
         let paths = Arc::new(UserDataPathProvider::new(base.join("managed")));
@@ -740,7 +742,9 @@ BEGIN SELECT RAISE(ABORT, 'injected push cleanup failure'); END;",
             let desktop = Device::new("desktop");
             let phone = Device::new("phone");
             let storage = tempfile::tempdir().unwrap();
-            let base = storage.path().canonicalize().unwrap();
+            let base = crosspaste_storage::path::normalize_windows_verbatim_path(
+                &storage.path().canonicalize().unwrap(),
+            );
             let external = base.join("configured");
             let downloads = base.join("Downloads");
             let detached = base.join("detached");

@@ -833,7 +833,9 @@ async fn history_downloads_real_file_and_image_chunks_over_plain_and_secure_http
         let remote = paste_dao_at(&phone, phone.database.clone(), source_root.path());
         let local = paste_dao_at(&desktop, desktop.database.clone(), target_root.path());
         let destination = tempfile::tempdir().unwrap();
-        let output = destination.path().canonicalize().unwrap();
+        let output = crosspaste_storage::path::normalize_windows_verbatim_path(
+            &destination.path().canonicalize().unwrap(),
+        );
         let first: Vec<_> = (0..CHUNK_SIZE - 2).map(|i| (i % 251) as u8).collect();
         let tail: Vec<_> = (0..39).map(|i| 255 - i).collect();
         let mut files = source_paste(
@@ -1018,7 +1020,9 @@ async fn external_pull_rejects_nested_replacement_before_write_or_finalization()
         let phone = Device::new("phone");
         desktop.know_as(phone.id(), 1, Vec::new(), sync_state::DISCONNECTED, None);
         let temp = tempfile::tempdir().unwrap();
-        let base = temp.path().canonicalize().unwrap();
+        let base = crosspaste_storage::path::normalize_windows_verbatim_path(
+            &temp.path().canonicalize().unwrap(),
+        );
         let external = base.join("external");
         fs::create_dir(&external).unwrap();
         let dao = paste_dao_at(&desktop, desktop.database.clone(), &base.join("managed"));
@@ -1270,7 +1274,9 @@ async fn check_interrupted_file_pull_recovery(destination_disappears: bool) {
     let dir = tempfile::tempdir().unwrap();
     let database_path = dir.path().join("pull.db");
     let external = tempfile::tempdir().unwrap();
-    let base = external.path().canonicalize().unwrap();
+    let base = crosspaste_storage::path::normalize_windows_verbatim_path(
+        &external.path().canonicalize().unwrap(),
+    );
     let configured = base.join("configured");
     let downloads = base.join("Downloads");
     let detached = base.join("detached");

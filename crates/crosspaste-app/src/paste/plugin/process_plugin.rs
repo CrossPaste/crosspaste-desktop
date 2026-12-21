@@ -444,9 +444,11 @@ impl PasteProcessPlugin for FilesToImagesPlugin {
                 let PasteItem::Files(files) = &item else {
                     return item;
                 };
-                let all_images = get_file_paths(&item, &self.user_data_path_provider)
-                    .iter()
-                    .all(|path| can_preview_image(&extension(path)));
+                let file_paths = get_file_paths(&item, &self.user_data_path_provider);
+                let all_images = !file_paths.is_empty()
+                    && file_paths
+                        .iter()
+                        .all(|path| can_preview_image(&extension(path)));
                 if !all_images {
                     return item;
                 }

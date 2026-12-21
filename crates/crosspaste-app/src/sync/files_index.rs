@@ -14,9 +14,11 @@ use crosspaste_core::paste::{FileInfoTree, PasteData, PasteItem};
 use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::paste::files::{
     ExternalReceiveKind, file_base_path, file_receive_directories, get_file_paths,
-    safe_storage_component,
+    is_valid_transfer_component, resolve_non_conflict_component, safe_storage_component,
+    sanitize_local_component,
 };
 use crosspaste_storage::path::UserDataPathProvider;
+use indexmap::IndexMap;
 
 use crate::sync::file_receive_destination::{
     ExternalLanding, FileReceiveDestination, ensure_directory, file_identity, path_identity,
@@ -97,7 +99,10 @@ pub fn validate_file_transfer_metadata(paste: &PasteData) -> io::Result<u64> {
 impl Metadata {
     fn visit(&mut self, name: &str, tree: &FileInfoTree, depth: usize) -> io::Result<()> {
         self.nodes += 1;
-        if !safe_storage_component(name) || depth > MAX_TREE_DEPTH || self.nodes > MAX_TREE_NODES {
+        if !is_valid_transfer_component(name)
+            || depth > MAX_TREE_DEPTH
+            || self.nodes > MAX_TREE_NODES
+        {
             return Err(invalid("unsafe path or file tree exceeds its limits"));
         }
         let size = u64::try_from(tree.size()).map_err(|_| invalid("negative file tree size"))?;
@@ -136,33 +141,55 @@ impl FilesIndex {
     ) -> io::Result<Self> {
         let paths = dao.user_data_path_provider();
         match destination.prepare_landing(paste, dao, kind, created_directories)? {
-            Some(landing) => Self::prepare_external(paste, paths, landing),
-            None => Self::prepare(paste, paths, created_directories),
+            Some(landing) => Self::prepare_external(paste, dao, paths, landing),
+            None => Self::prepare(paste, dao, paths, created_directories),
         }
     }
 
     /// Build in the sender's order: appear item, then collection, each item's top-level
     /// path list, then each directory's children in Kotlin string order.
-    pub fn prepare(
-        paste: &PasteData,
+    fn prepare(
+        paste: &mut PasteData,
+        dao: &SqlPasteDao,
         paths: &UserDataPathProvider,
         created_directories: &mut Vec<PathBuf>,
     ) -> io::Result<Self> {
         for directory in file_receive_directories(paste, paths) {
             ensure_directory(directory, created_directories)?;
         }
-        Self::build(paste, paths, CHUNK_SIZE, true, None)
+        let (index, metadata_changed) = Self::build_receive(paste, paths, CHUNK_SIZE, None)?;
+        if metadata_changed
+            && !dao
+                .update_loading_file_path(paste)
+                .map_err(io::Error::other)?
+        {
+            return Err(io::Error::other(
+                "File receive no longer owns its loading row",
+            ));
+        }
+        Ok(index)
     }
 
     /// Allocate a receive bound to an external destination and sync its ownership record
     /// before returning an index that can write chunks.
-    pub(super) fn prepare_external(
-        paste: &PasteData,
+    fn prepare_external(
+        paste: &mut PasteData,
+        dao: &SqlPasteDao,
         paths: &UserDataPathProvider,
         mut landing: ExternalLanding,
     ) -> io::Result<Self> {
-        let mut index = Self::build(paste, paths, CHUNK_SIZE, true, Some(&mut landing))?;
+        let (mut index, metadata_changed) =
+            Self::build_receive(paste, paths, CHUNK_SIZE, Some(&mut landing))?;
         landing.sync_record()?;
+        if metadata_changed
+            && !dao
+                .update_loading_file_path(paste)
+                .map_err(io::Error::other)?
+        {
+            return Err(io::Error::other(
+                "File receive no longer owns its loading row",
+            ));
+        }
         index.external = Some((landing.base, landing.entries));
         Ok(index)
     }
@@ -180,119 +207,263 @@ impl FilesIndex {
                 "source requires an invalid number or size of chunks",
             ));
         }
-        Self::build(paste, paths, chunk_size, false, None)
+        Self::build_send(paste, paths, chunk_size)
     }
 
-    fn build(
+    fn build_send(
         paste: &PasteData,
         paths: &UserDataPathProvider,
         chunk_size: usize,
-        receive: bool,
-        mut landing: Option<&mut ExternalLanding>,
     ) -> io::Result<Self> {
         let mut index = Self::default();
         for item in paste.appear_items() {
             let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
                 continue;
             };
-            let root = if receive {
-                None
-            } else {
-                if files
-                    .relative_path_list
-                    .iter()
-                    .any(|path| !path.split(['/', '\\']).all(safe_storage_component))
-                {
-                    return Err(invalid("unsafe relative source path"));
-                }
-                let root = file_base_path(item, paths).expect("a file item has a base path");
-                if files.base_path.is_none() && !fs::symlink_metadata(&root)?.is_dir() {
-                    return Err(invalid("managed source root is not a directory"));
-                }
-                Some(Arc::<Path>::from(root.canonicalize()?))
-            };
-            let bound = get_file_paths(item, paths);
-            // An external landing puts entries directly in the existing destination.
-            if receive
-                && landing.is_none()
-                && let Some(parent) = bound.first().and_then(|path| path.parent())
+            if files
+                .relative_path_list
+                .iter()
+                .any(|path| !path.split(['/', '\\']).all(is_valid_transfer_component))
             {
-                fs::create_dir(parent)?;
+                return Err(invalid("unsafe relative source path"));
+            }
+            let root = file_base_path(item, paths).expect("a file item has a base path");
+            if files.base_path.is_none() && !fs::symlink_metadata(&root)?.is_dir() {
+                return Err(invalid("managed source root is not a directory"));
+            }
+            let canonical_root = Arc::<Path>::from(root.canonicalize()?);
+            let bound = get_file_paths(item, paths);
+            if bound.len() != files.relative_path_list.len() {
+                return Err(invalid("unsafe relative source path"));
             }
             for path in bound {
                 let name = path
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or_default();
+                if !is_valid_transfer_component(name) {
+                    return Err(invalid("unsafe relative source path"));
+                }
                 let tree = files
                     .file_info_tree_map
                     .get(name)
                     .ok_or_else(|| invalid("bound file is missing from the tree"))?;
-                index.index_tree(
-                    path,
-                    tree,
-                    chunk_size,
-                    root.as_ref(),
-                    landing.as_deref_mut(),
-                )?;
+                index.index_send_tree(path, tree, chunk_size, &canonical_root)?;
             }
         }
         Ok(index)
     }
 
-    fn index_tree(
+    fn build_receive(
+        paste: &mut PasteData,
+        paths: &UserDataPathProvider,
+        chunk_size: usize,
+        mut landing: Option<&mut ExternalLanding>,
+    ) -> io::Result<(Self, bool)> {
+        let mut index = Self::default();
+        let mut metadata_changed = false;
+        let case_insensitive = cfg!(any(windows, target_os = "macos"));
+        let mut created_item_dirs = HashSet::new();
+
+        for item in paste
+            .paste_appear_item
+            .iter_mut()
+            .chain(&mut paste.paste_collection.paste_items)
+        {
+            if !matches!(item, PasteItem::Files(_) | PasteItem::Images(_)) {
+                continue;
+            }
+            let base_path = file_base_path(item, paths).expect("a file item has a base path");
+            let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
+                unreachable!()
+            };
+            let is_external = landing.is_some();
+            let mut top_taken = HashSet::new();
+            let mut old_trees = std::mem::take(&mut files.file_info_tree_map);
+            let mut new_trees = IndexMap::with_capacity(old_trees.len());
+
+            for relative_path in &mut files.relative_path_list {
+                let (prefix, orig_name) = match relative_path.rfind(['/', '\\']) {
+                    Some(sep) => (&relative_path[..sep], &relative_path[sep + 1..]),
+                    None => ("", relative_path.as_str()),
+                };
+                if !is_valid_transfer_component(orig_name) {
+                    return Err(invalid("unsafe received file name"));
+                }
+                let orig_tree = old_trees
+                    .shift_remove(orig_name)
+                    .ok_or_else(|| invalid("bound file is missing from the tree"))?;
+
+                // External top-level entries were already sanitized & deduplicated against disk
+                // by `prepare_landing`; managed top-level entries live in a newly created
+                // `<prefix>/<item_index>` directory and are sanitized/deduplicated here.
+                let local_name = if is_external {
+                    if !safe_storage_component(orig_name) {
+                        return Err(invalid("unsafe external file name"));
+                    }
+                    orig_name.to_owned()
+                } else {
+                    let sanitized = sanitize_local_component(orig_name);
+                    let resolved = resolve_non_conflict_component(
+                        &sanitized,
+                        &mut top_taken,
+                        case_insensitive,
+                    );
+                    if resolved != orig_name {
+                        metadata_changed = true;
+                    }
+                    resolved
+                };
+
+                let item_dir = if is_external {
+                    base_path.clone()
+                } else {
+                    let mut dir = base_path.clone();
+                    for seg in prefix.split(['/', '\\']).filter(|s| !s.is_empty()) {
+                        if !safe_storage_component(seg) {
+                            return Err(invalid("unsafe managed receive directory"));
+                        }
+                        dir.push(seg);
+                    }
+                    if created_item_dirs.insert(dir.clone()) {
+                        fs::create_dir(&dir)?;
+                    }
+                    dir
+                };
+
+                let (updated_tree, tree_changed) = index.index_receive_tree(
+                    item_dir.join(&local_name),
+                    &orig_tree,
+                    chunk_size,
+                    landing.as_deref_mut(),
+                    case_insensitive,
+                )?;
+                if tree_changed {
+                    metadata_changed = true;
+                }
+                if !is_external && local_name != orig_name {
+                    *relative_path = if prefix.is_empty() {
+                        local_name.clone()
+                    } else {
+                        format!("{prefix}/{local_name}")
+                    };
+                }
+                new_trees.insert(local_name, updated_tree);
+            }
+            files.file_info_tree_map = new_trees;
+        }
+        Ok((index, metadata_changed))
+    }
+
+    fn index_send_tree(
         &mut self,
         path: PathBuf,
         tree: &FileInfoTree,
         chunk_size: usize,
-        source_root: Option<&Arc<Path>>,
-        mut landing: Option<&mut ExternalLanding>,
+        source_root: &Arc<Path>,
     ) -> io::Result<()> {
-        let path = if let Some(root) = source_root {
-            source_path(&path, root)?
-        } else {
-            path
-        };
+        let path = source_path(&path, source_root)?;
         match tree {
             FileInfoTree::File { size, .. } => {
                 let size = *size as u64;
-                if source_root.is_some() {
-                    check_source_file(&path, size)?;
-                    self.add_file(path, size, chunk_size, source_root, None);
-                } else {
-                    let file = OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&path)?;
-                    let identity = Arc::<str>::from(file_identity(&file)?);
-                    if let Some(landing) = landing {
-                        landing.record(&path, &identity)?;
-                    }
-                    file.set_len(size)?;
-                    self.add_file(path, size, chunk_size, None, Some(identity));
-                }
+                check_source_file(&path, size)?;
+                self.add_file(path, size, chunk_size, Some(source_root), None);
             }
             FileInfoTree::Dir { .. } => {
-                if source_root.is_none() {
-                    fs::create_dir(&path)?;
-                    if let Some(landing) = landing.as_deref_mut() {
-                        landing.record(&path, &path_identity(&path)?)?;
-                    }
-                } else if !path.is_dir() {
+                if !path.is_dir() {
                     return Err(invalid("source directory is missing"));
                 }
                 for (name, child) in tree.sorted_children() {
-                    self.index_tree(
-                        path.join(name),
-                        child,
-                        chunk_size,
-                        source_root,
-                        landing.as_deref_mut(),
-                    )?;
+                    if !is_valid_transfer_component(name) {
+                        return Err(invalid("unsafe relative source path"));
+                    }
+                    self.index_send_tree(path.join(name), child, chunk_size, source_root)?;
                 }
             }
         }
         Ok(())
+    }
+
+    fn index_receive_tree(
+        &mut self,
+        path: PathBuf,
+        tree: &FileInfoTree,
+        chunk_size: usize,
+        mut landing: Option<&mut ExternalLanding>,
+        case_insensitive: bool,
+    ) -> io::Result<(FileInfoTree, bool)> {
+        match tree {
+            FileInfoTree::File { size, hash } => {
+                let file_size =
+                    u64::try_from(*size).map_err(|_| invalid("negative file tree size"))?;
+                let file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)?;
+                let identity = Arc::<str>::from(file_identity(&file)?);
+                if let Some(landing) = landing {
+                    landing.record(&path, &identity)?;
+                }
+                file.set_len(file_size)?;
+                self.add_file(path, file_size, chunk_size, None, Some(identity));
+                Ok((
+                    FileInfoTree::File {
+                        size: *size,
+                        hash: hash.clone(),
+                    },
+                    false,
+                ))
+            }
+            FileInfoTree::Dir { size, hash, .. } => {
+                fs::create_dir(&path)?;
+                if let Some(landing) = landing.as_deref_mut() {
+                    landing.record(&path, &path_identity(&path)?)?;
+                }
+                let mut dir_taken = HashSet::new();
+                let mut new_children = IndexMap::new();
+                let mut any_changed = false;
+                // Always walk `tree.sorted_children()` in the sender's original UTF-16 order so
+                // chunk byte offsets stay 1:1 aligned even when local filenames are sanitized or
+                // deduplicated.
+                for (orig_child_name, child) in tree.sorted_children() {
+                    if !is_valid_transfer_component(orig_child_name) {
+                        return Err(invalid("unsafe received directory child name"));
+                    }
+                    let sanitized = sanitize_local_component(orig_child_name);
+                    let local_child_name = resolve_non_conflict_component(
+                        &sanitized,
+                        &mut dir_taken,
+                        case_insensitive,
+                    );
+                    if local_child_name != *orig_child_name {
+                        any_changed = true;
+                    }
+                    let (updated_child, child_changed) = self.index_receive_tree(
+                        path.join(&local_child_name),
+                        child,
+                        chunk_size,
+                        landing.as_deref_mut(),
+                        case_insensitive,
+                    )?;
+                    if child_changed {
+                        any_changed = true;
+                    }
+                    new_children.insert(local_child_name, updated_child);
+                }
+                if any_changed {
+                    Ok((
+                        FileInfoTree::Dir {
+                            tree: new_children,
+                            size: *size,
+                            hash: hash.clone(),
+                        },
+                        true,
+                    ))
+                } else {
+                    Ok((tree.clone(), false))
+                }
+            }
+        }
     }
 
     fn add_file(

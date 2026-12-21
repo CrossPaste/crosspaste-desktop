@@ -6,20 +6,24 @@
 //! - `paste.data` — one Base64-encoded `PasteData::to_stored_json()` JSON line per exported item
 //! - `<exportedCount>.count` — empty count marker file
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use crosspaste_core::file_utils::copy_path;
 use crosspaste_core::paste::search_content::create_search_content;
-use crosspaste_core::paste::{PasteData, PasteItem, paste_state, reader};
+use crosspaste_core::paste::{FileInfoTree, PasteData, PasteItem, paste_state, reader};
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_storage::paste::SqlPasteDao;
-use crosspaste_storage::paste::files::{bind_import_paths, get_file_paths, validate_import_paths};
-use crosspaste_storage::path::{AppFileType, UserDataPathProvider};
+use crosspaste_storage::paste::files::{
+    get_file_paths, resolve_non_conflict_component, sanitize_local_component, validate_import_paths,
+};
+use crosspaste_storage::path::{
+    AppFileType, UserDataPathProvider, create_paste_relative_path, is_inside,
+};
+use indexmap::IndexMap;
 use tracing::{error, warn};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -393,6 +397,18 @@ where
     outcome
 }
 
+struct IndexedZipEntry {
+    zip_index: usize,
+    is_dir: bool,
+    rel_segments: Vec<String>,
+}
+
+struct ArchiveIndex {
+    paste_data_entry: Option<usize>,
+    import_count: u64,
+    resources: HashMap<(String, u64), Vec<IndexedZipEntry>>,
+}
+
 fn run_import<F>(
     paste_dao: &SqlPasteDao,
     provider: &UserDataPathProvider,
@@ -410,28 +426,46 @@ where
         };
     }
 
-    if let Err(err) = unzip_archive(archive_path, temp_base) {
-        error!(path = %archive_path.display(), %err, "Failed to decompress import archive");
-        return PasteImportOutcome::Failed {
-            message: err.to_string(),
-        };
-    }
+    let archive_file = match File::open(archive_path) {
+        Ok(file) => file,
+        Err(err) => {
+            error!(path = %archive_path.display(), %err, "Failed to open import archive");
+            return PasteImportOutcome::Failed {
+                message: err.to_string(),
+            };
+        }
+    };
+    let mut archive = match ZipArchive::new(BufReader::new(archive_file)) {
+        Ok(archive) => archive,
+        Err(err) => {
+            error!(path = %archive_path.display(), %err, "Failed to read import archive");
+            return PasteImportOutcome::Failed {
+                message: err.to_string(),
+            };
+        }
+    };
 
-    let import_count = fs::read_dir(temp_base)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .find_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            name.strip_suffix(".count")?.parse::<u64>().ok()
-        })
-        .unwrap_or(0);
+    let archive_index = match index_archive(&mut archive) {
+        Ok(index) => index,
+        Err(err) => {
+            error!(path = %archive_path.display(), %err, "Failed to index import archive");
+            return PasteImportOutcome::Failed {
+                message: err.to_string(),
+            };
+        }
+    };
 
-    let paste_data_file = temp_base.join("paste.data");
-    if !paste_data_file.exists() {
+    let Some(paste_data_idx) = archive_index.paste_data_entry else {
         return PasteImportOutcome::Failed {
             message: "Failed to find paste.data file".into(),
+        };
+    };
+
+    let paste_data_file = temp_base.join("paste.data");
+    if let Err(err) = extract_zip_entry_to_file(&mut archive, paste_data_idx, &paste_data_file) {
+        error!(path = %archive_path.display(), %err, "Failed to extract paste.data");
+        return PasteImportOutcome::Failed {
+            message: err.to_string(),
         };
     }
 
@@ -464,7 +498,14 @@ where
         total_count += 1;
         match decode_paste_line(&line) {
             Ok(paste_data) => {
-                if import_single_paste(paste_dao, provider, temp_base, total_count, paste_data) {
+                if import_single_paste(
+                    &mut archive,
+                    &archive_index.resources,
+                    paste_dao,
+                    provider,
+                    total_count,
+                    paste_data,
+                ) {
                     success_count += 1;
                 }
             }
@@ -472,8 +513,8 @@ where
                 error!(index = total_count, %err, "Error parsing paste data during import");
             }
         }
-        let progress = if import_count > 0 {
-            (total_count as f32 / import_count as f32).clamp(0.0, 1.0)
+        let progress = if archive_index.import_count > 0 {
+            (total_count as f32 / archive_index.import_count as f32).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -495,10 +536,11 @@ fn decode_paste_line(line: &str) -> Result<PasteData, String> {
     PasteData::from_stored_json(&json).ok_or_else(|| "invalid PasteData JSON".to_owned())
 }
 
-fn import_single_paste(
+fn import_single_paste<R: io::Read + io::Seek>(
+    archive: &mut ZipArchive<R>,
+    resources: &HashMap<(String, u64), Vec<IndexedZipEntry>>,
     paste_dao: &SqlPasteDao,
     provider: &UserDataPathProvider,
-    temp_base: &Path,
     index: u64,
     mut paste_data: PasteData,
 ) -> bool {
@@ -536,7 +578,95 @@ fn import_single_paste(
 
     let result: Result<(), String> = (|| {
         paste_data.id = id;
-        bind_import_paths(&mut paste_data);
+        let coordinate = paste_data.paste_coordinate();
+        let paste_entries = resources.get(&(paste_data.app_instance_id.clone(), index));
+        let case_insensitive = cfg!(any(windows, target_os = "macos"));
+
+        for item in paste_data
+            .paste_appear_item
+            .iter_mut()
+            .chain(&mut paste_data.paste_collection.paste_items)
+        {
+            let app_file_type = match item {
+                PasteItem::Images(_) => AppFileType::Image,
+                PasteItem::Files(_) => AppFileType::File,
+                _ => continue,
+            };
+            let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
+                unreachable!()
+            };
+            let managed_root = provider.resolve(app_file_type);
+            let paste_dir_rel = create_paste_relative_path(&coordinate, "_");
+            let paste_dir = managed_root.join(
+                Path::new(&paste_dir_rel)
+                    .parent()
+                    .ok_or_else(|| "invalid paste coordinate directory".to_owned())?,
+            );
+
+            let mut dir_taken: HashMap<Vec<String>, HashSet<String>> = HashMap::new();
+            let mut segment_map: HashMap<(Vec<String>, String), String> = HashMap::new();
+            files.base_path = None;
+
+            for relative_path in &mut files.relative_path_list {
+                let orig_top = relative_path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                let mut matching: Vec<&IndexedZipEntry> = paste_entries
+                    .into_iter()
+                    .flatten()
+                    .filter(|entry| entry.rel_segments.first() == Some(&orig_top))
+                    .collect();
+                if matching.is_empty() {
+                    return Err(format!(
+                        "missing import resource: {}/{index}/{orig_top}",
+                        paste_data.app_instance_id
+                    ));
+                }
+                matching.sort_by(|a, b| {
+                    a.rel_segments
+                        .len()
+                        .cmp(&b.rel_segments.len())
+                        .then_with(|| a.rel_segments.cmp(&b.rel_segments))
+                });
+
+                for entry in matching {
+                    let mapped_segments = map_import_segments(
+                        &entry.rel_segments,
+                        &mut dir_taken,
+                        &mut segment_map,
+                        case_insensitive,
+                    );
+                    let target_path = mapped_segments
+                        .iter()
+                        .fold(paste_dir.clone(), |path, seg| path.join(seg));
+                    if !is_inside(&target_path, &managed_root) {
+                        return Err(format!(
+                            "import target escapes managed root: {}",
+                            target_path.display()
+                        ));
+                    }
+                    if entry.is_dir {
+                        fs::create_dir_all(&target_path).map_err(|e| e.to_string())?;
+                    } else {
+                        extract_zip_entry_to_file(archive, entry.zip_index, &target_path)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+
+                let local_top = segment_map
+                    .get(&(Vec::new(), orig_top.clone()))
+                    .cloned()
+                    .unwrap_or(orig_top);
+                *relative_path =
+                    create_paste_relative_path(&coordinate, &local_top).replace('\\', "/");
+            }
+
+            let old_trees = std::mem::take(&mut files.file_info_tree_map);
+            files.file_info_tree_map = rewrite_imported_tree_map(old_trees, &[], &segment_map);
+        }
+
         let item_search = paste_data
             .paste_appear_item
             .as_ref()
@@ -552,32 +682,6 @@ fn import_single_paste(
                 .map_err(|e| e.to_string())?;
         }
 
-        let source_dir = temp_base
-            .join(&paste_data.app_instance_id)
-            .join(index.to_string());
-
-        for item in paste_data.appear_items() {
-            if !matches!(item, PasteItem::Files(_) | PasteItem::Images(_)) {
-                continue;
-            }
-            for target_path in get_file_paths(item, provider) {
-                let Some(file_name) = target_path.file_name() else {
-                    return Err("target path has no file name".into());
-                };
-                let import_file_path = source_dir.join(file_name);
-                if !import_file_path.exists() {
-                    return Err(format!(
-                        "missing import resource: {}",
-                        import_file_path.display()
-                    ));
-                }
-                if let Some(parent) = target_path.parent() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                move_path(&import_file_path, &target_path).map_err(|e| e.to_string())?;
-            }
-        }
-
         paste_dao
             .update_paste_state(id, paste_state::LOADED)
             .map_err(|e| e.to_string())?;
@@ -586,7 +690,7 @@ fn import_single_paste(
 
     if let Err(err) = result {
         error!(index, id, %err, "Error importing paste data; reclaiming row");
-        // Queue a delete task so any files moved so far are reclaimed cleanly.
+        // Queue a delete task so any files extracted so far are reclaimed cleanly.
         let _ = paste_dao.mark_delete_paste_data(id);
         false
     } else {
@@ -594,64 +698,158 @@ fn import_single_paste(
     }
 }
 
-fn move_path(src: &Path, dst: &Path) -> io::Result<()> {
-    if !src.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("missing import resource: {}", src.display()),
-        ));
+fn map_import_segments(
+    orig_segments: &[String],
+    dir_taken: &mut HashMap<Vec<String>, HashSet<String>>,
+    segment_map: &mut HashMap<(Vec<String>, String), String>,
+    case_insensitive: bool,
+) -> Vec<String> {
+    let mut mapped = Vec::with_capacity(orig_segments.len());
+    let mut orig_parent = Vec::new();
+    for seg in orig_segments {
+        let key = (orig_parent.clone(), seg.clone());
+        let local_seg = if let Some(existing) = segment_map.get(&key) {
+            existing.clone()
+        } else {
+            let sanitized = sanitize_local_component(seg);
+            let taken = dir_taken.entry(orig_parent.clone()).or_default();
+            let resolved = resolve_non_conflict_component(&sanitized, taken, case_insensitive);
+            segment_map.insert(key, resolved.clone());
+            resolved
+        };
+        mapped.push(local_seg);
+        orig_parent.push(seg.clone());
     }
-    match fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            copy_path(src, dst)?;
-            if fs::symlink_metadata(src)?.is_dir() {
-                fs::remove_dir_all(src)?;
-            } else {
-                fs::remove_file(src)?;
-            }
-            Ok(())
-        }
-    }
+    mapped
 }
 
-fn unzip_archive(archive_path: &Path, target_dir: &Path) -> io::Result<()> {
-    let file = File::open(archive_path)?;
-    let mut archive = ZipArchive::new(BufReader::new(file)).map_err(io::Error::other)?;
-    let canonical_target = fs::canonicalize(target_dir)?;
+fn rewrite_imported_tree_map(
+    entries: IndexMap<String, FileInfoTree>,
+    parent_orig: &[String],
+    segment_map: &HashMap<(Vec<String>, String), String>,
+) -> IndexMap<String, FileInfoTree> {
+    let mut rewritten = IndexMap::with_capacity(entries.len());
+    for (orig_name, tree) in entries {
+        let local_name = segment_map
+            .get(&(parent_orig.to_vec(), orig_name.clone()))
+            .cloned()
+            .unwrap_or_else(|| orig_name.clone());
+        let updated_tree = match tree {
+            FileInfoTree::File { size, hash } => FileInfoTree::File { size, hash },
+            FileInfoTree::Dir {
+                tree: children,
+                size,
+                hash,
+            } => {
+                let mut child_parent = parent_orig.to_vec();
+                child_parent.push(orig_name);
+                FileInfoTree::Dir {
+                    tree: rewrite_imported_tree_map(children, &child_parent, segment_map),
+                    size,
+                    hash,
+                }
+            }
+        };
+        rewritten.insert(local_name, updated_tree);
+    }
+    rewritten
+}
+
+/// Parses a ZIP entry name into structurally safe path segments without rejecting POSIX-legal
+/// filename characters (such as `:` or `?`) that `zip::ZipFile::enclosed_name` rejects on Windows.
+/// Always rejects Zip-Slip traversal (`..`, `.`), absolute paths, root Windows drive prefixes,
+/// empty segments, and NUL/control characters.
+fn parse_zip_entry_segments(raw_name: &str) -> Option<Vec<String>> {
+    if raw_name.is_empty()
+        || raw_name.starts_with(['/', '\\'])
+        || raw_name.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let trimmed = raw_name.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let segments: Vec<String> = trimmed.split(['/', '\\']).map(str::to_owned).collect();
+    if segments
+        .iter()
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    // Reject Windows drive prefixes at archive root (e.g. `C:\evil.txt`).
+    let first_bytes = segments[0].as_bytes();
+    if first_bytes.len() >= 2 && first_bytes[0].is_ascii_alphabetic() && first_bytes[1] == b':' {
+        return None;
+    }
+    Some(segments)
+}
+
+fn index_archive<R: io::Read + io::Seek>(archive: &mut ZipArchive<R>) -> io::Result<ArchiveIndex> {
+    let mut paste_data_entry = None;
+    let mut import_count = 0u64;
+    let mut resources: HashMap<(String, u64), Vec<IndexedZipEntry>> = HashMap::new();
 
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(io::Error::other)?;
-        let Some(rel_path) = entry.enclosed_name() else {
-            let entry_name = entry
-                .name()
-                .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()));
+        let entry = archive.by_index_raw(i).map_err(io::Error::other)?;
+        let raw_name = entry.name().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Zip entry has invalid UTF-8 name: {}",
+                    String::from_utf8_lossy(entry.name_raw())
+                ),
+            )
+        })?;
+        let Some(segments) = parse_zip_entry_segments(&raw_name) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Zip entry outside target dir: {entry_name}"),
+                format!("Zip entry outside target dir: {raw_name}"),
             ));
         };
-        let out_path = canonical_target.join(rel_path);
-        if !out_path.starts_with(&canonical_target) {
-            let entry_name = entry
-                .name()
-                .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()));
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Zip entry outside target dir: {entry_name}"),
-            ));
+        let is_dir = entry.is_dir() || raw_name.ends_with(['/', '\\']);
+        if segments.len() == 1 && !is_dir {
+            if segments[0] == "paste.data" {
+                paste_data_entry = Some(i);
+            } else if let Some(count) = segments[0]
+                .strip_suffix(".count")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                import_count = count;
+            }
+        } else if segments.len() >= 3
+            && let Ok(record_index) = segments[1].parse::<u64>()
+        {
+            resources
+                .entry((segments[0].clone(), record_index))
+                .or_default()
+                .push(IndexedZipEntry {
+                    zip_index: i,
+                    is_dir,
+                    rel_segments: segments[2..].to_vec(),
+                });
         }
-        if entry.is_dir() {
-            fs::create_dir_all(&out_path)?;
-            continue;
-        }
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut out_file = BufWriter::new(File::create(&out_path)?);
-        io::copy(&mut entry, &mut out_file)?;
-        out_file.flush()?;
     }
+
+    Ok(ArchiveIndex {
+        paste_data_entry,
+        import_count,
+        resources,
+    })
+}
+
+fn extract_zip_entry_to_file<R: io::Read + io::Seek>(
+    archive: &mut ZipArchive<R>,
+    zip_index: usize,
+    out_path: &Path,
+) -> io::Result<()> {
+    let mut entry = archive.by_index(zip_index).map_err(io::Error::other)?;
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut out_file = BufWriter::new(File::create(out_path)?);
+    io::copy(&mut entry, &mut out_file)?;
+    out_file.flush()?;
     Ok(())
 }
 
@@ -1173,5 +1371,138 @@ mod tests {
             archive.by_name("big.bin").unwrap().size(),
             4 * 1024 * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn import_sanitizes_cross_os_filenames_and_rejects_zip_slip() {
+        let dst = Fixture::new();
+
+        // Build an archive containing a paste with colon-containing top-level & nested names
+        // (valid on macOS/Linux, invalid on Windows/Finder) plus a second normal text paste.
+        let colon_dir_tree = FileInfoTree::Dir {
+            tree: IndexMap::from([(
+                "sub:dir".into(),
+                FileInfoTree::Dir {
+                    tree: IndexMap::from([(
+                        "note:1.txt".into(),
+                        FileInfoTree::File {
+                            size: 4,
+                            hash: "h-note".into(),
+                        },
+                    )]),
+                    size: 4,
+                    hash: "h-sub".into(),
+                },
+            )]),
+            size: 4,
+            hash: "h-dir".into(),
+        };
+        let file_paste = PasteData {
+            app_instance_id: "mac-peer".into(),
+            paste_type: PasteType::FILE.code,
+            paste_appear_item: Some(PasteItem::Files(create::files(
+                Vec::new(),
+                None,
+                vec![
+                    "mac-peer/2026-12-21/1/Meeting: 2026.txt".into(),
+                    "mac-peer/2026-12-21/1/Folder:A".into(),
+                ],
+                IndexMap::from([
+                    (
+                        "Meeting: 2026.txt".into(),
+                        FileInfoTree::File {
+                            size: 7,
+                            hash: "h-meet".into(),
+                        },
+                    ),
+                    ("Folder:A".into(), colon_dir_tree),
+                ]),
+                None,
+            ))),
+            size: 11,
+            hash: "h-paste".into(),
+            create_time: 1_700_000_000_000,
+            paste_state: paste_state::LOADED,
+            ..PasteData::default()
+        };
+        let text_item = create::text(Vec::new(), "still imported".into(), None);
+        let text_paste = PasteData {
+            app_instance_id: "mac-peer".into(),
+            paste_type: PasteType::TEXT.code,
+            paste_appear_item: Some(PasteItem::Text(text_item.clone())),
+            size: text_item.size,
+            hash: text_item.hash,
+            create_time: 1_700_000_001_000,
+            paste_state: paste_state::LOADED,
+            ..PasteData::default()
+        };
+
+        let archive_path = dst.dir.path().join("cross-os.data");
+        {
+            let mut zip = ZipWriter::new(File::create(&archive_path).unwrap());
+            let opts = SimpleFileOptions::default();
+            zip.start_file("mac-peer/1/Meeting: 2026.txt", opts)
+                .unwrap();
+            zip.write_all(b"meeting").unwrap();
+            zip.start_file("mac-peer/1/Folder:A/sub:dir/note:1.txt", opts)
+                .unwrap();
+            zip.write_all(b"body").unwrap();
+            zip.start_file("paste.data", opts).unwrap();
+            writeln!(
+                zip,
+                "{}",
+                STANDARD.encode(file_paste.to_stored_json().as_bytes())
+            )
+            .unwrap();
+            writeln!(
+                zip,
+                "{}",
+                STANDARD.encode(text_paste.to_stored_json().as_bytes())
+            )
+            .unwrap();
+            zip.start_file("2.count", opts).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let outcome = import_pastes(&dst.dao, &archive_path, |_| {});
+        assert_eq!(
+            outcome,
+            PasteImportOutcome::Completed {
+                success_count: 2,
+                total_count: 2,
+            }
+        );
+
+        let imported = dst.dao.get_paste_data_list(10).unwrap();
+        let imported_file_paste = imported
+            .iter()
+            .find(|p| p.paste_type == PasteType::FILE.code)
+            .expect("file paste imported");
+        let paths = get_file_paths(
+            imported_file_paste.paste_appear_item.as_ref().unwrap(),
+            &dst.provider,
+        );
+        assert_eq!(paths.len(), 2);
+        assert_eq!(
+            paths[0].file_name().and_then(|s| s.to_str()),
+            Some("Meeting_ 2026.txt")
+        );
+        assert_eq!(fs::read(&paths[0]).unwrap(), b"meeting");
+        assert_eq!(
+            paths[1].file_name().and_then(|s| s.to_str()),
+            Some("Folder_A")
+        );
+        assert_eq!(
+            fs::read(paths[1].join("sub_dir").join("note_1.txt")).unwrap(),
+            b"body"
+        );
+
+        // Zip-Slip and drive-prefix entries must fail archive indexing upfront.
+        for evil_entry in ["../escape.txt", "/etc/passwd", r"C:\evil.txt"] {
+            assert!(
+                parse_zip_entry_segments(evil_entry).is_none(),
+                "{evil_entry:?} must be rejected"
+            );
+        }
     }
 }
