@@ -139,6 +139,12 @@ impl SyncResolver {
         self.ws_connector.sessions()
     }
 
+    /// Blocking-pool gate shared with `SyncDeviceManager::remove_device` to serialize peer DB
+    /// writes against deletion without blocking Tokio async workers on SQLite I/O.
+    pub fn peer_write_gate(&self) -> Arc<Mutex<()>> {
+        self.sync_device_manager.peer_write_gate()
+    }
+
     pub fn local_app_instance_id(&self) -> &str {
         self.sync_info_factory.app_instance_id()
     }

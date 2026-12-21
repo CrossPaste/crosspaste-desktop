@@ -41,19 +41,23 @@ impl SyncManager {
         // against the old port cannot overwrite the newly committed endpoint.
         let _peer_guard = self.sync_resolver.lock_device(&app_instance_id).await;
         let removing_devices = self.removing_devices.clone();
+        let peer_write_gate = self.sync_resolver.peer_write_gate();
         let sync_resolver = self.sync_resolver.clone();
         let dao = self.sync_runtime_info_dao.clone();
         let sync_info_owned = sync_info.clone();
         let peer_id_for_blocking = app_instance_id.clone();
         let outcome = match tokio::task::spawn_blocking(move || {
-            let removing = lock(&removing_devices);
-            if removing.in_flight.contains(&peer_id_for_blocking)
-                || removing.generation(&peer_id_for_blocking) != observed_removal_gen
+            let _write_gate = lock(&peer_write_gate);
             {
-                tracing::info!(
-                    "Drop SyncInfo upsert for {peer_id_for_blocking}: removal in progress or superseded"
-                );
-                return UpsertUnpairedOutcome::Skipped;
+                let removing = lock(&removing_devices);
+                if removing.in_flight.contains(&peer_id_for_blocking)
+                    || removing.generation(&peer_id_for_blocking) != observed_removal_gen
+                {
+                    tracing::info!(
+                        "Drop SyncInfo upsert for {peer_id_for_blocking}: removal in progress or superseded"
+                    );
+                    return UpsertUnpairedOutcome::Skipped;
+                }
             }
             let is_paired = match sync_resolver.is_paired(&peer_id_for_blocking) {
                 Ok(paired) => paired,
@@ -195,9 +199,13 @@ impl SyncManager {
             return;
         }
         let app_instance_id = &sync_info.app_info.app_instance_id;
+        let peer_write_gate = self.sync_resolver.peer_write_gate();
         let written = {
-            let removing = lock(&self.removing_devices);
-            if removing.in_flight.contains(app_instance_id) {
+            let _write_gate = lock(&peer_write_gate);
+            let is_removing = lock(&self.removing_devices)
+                .in_flight
+                .contains(app_instance_id);
+            if is_removing {
                 tracing::info!("Drop SyncInfo write for {app_instance_id}: removal in progress");
                 false
             } else {
@@ -264,11 +272,13 @@ impl SyncManager {
             removing.generation(&peer_id)
         };
         let removing_devices = self.removing_devices.clone();
+        let peer_write_gate = self.sync_resolver.peer_write_gate();
         let sync_resolver = self.sync_resolver.clone();
         let dao = self.sync_runtime_info_dao.clone();
         let peer_id_for_blocking = peer_id.clone();
         let write_outcome = tokio::task::spawn_blocking(move || {
             persist_trusted_sync_info_guarded(
+                &peer_write_gate,
                 &removing_devices,
                 &sync_resolver,
                 &dao,
@@ -332,9 +342,13 @@ impl SyncManager {
         };
 
         let app_instance_id = &plan.effective_sync_info.app_info.app_instance_id;
+        let peer_write_gate = self.sync_resolver.peer_write_gate();
         let written = {
-            let removing = lock(&self.removing_devices);
-            if removing.in_flight.contains(app_instance_id) {
+            let _write_gate = lock(&peer_write_gate);
+            if lock(&self.removing_devices)
+                .in_flight
+                .contains(app_instance_id)
+            {
                 tracing::info!("Drop SyncInfo write for {app_instance_id}: removal in progress");
                 return;
             }
@@ -369,7 +383,13 @@ impl SyncManager {
 /// 2. No removal started after the caller captured `observed_removal_gen`, and
 /// 3. The peer's pairing key is still present in `SecureStore` (prevents a delayed pre-removal
 ///    heartbeat from recreating a deleted device row after removal clears `in_flight`).
+///
+/// Serializes against `SyncDeviceManager::remove_device` via `peer_write_gate` while holding
+/// `removing_devices` only for an in-memory nanosecond check so Tokio async workers calling
+/// `trust_sync_info_async` / `upsert_unpaired_sync_info` never stall behind SQLite I/O.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn persist_trusted_sync_info_guarded(
+    peer_write_gate: &std::sync::Mutex<()>,
     removing_devices: &std::sync::Mutex<super::RemovalState>,
     sync_resolver: &crate::sync::sync_resolver::SyncResolver,
     dao: &crosspaste_storage::sync::SqlSyncRuntimeInfoDao,
@@ -378,11 +398,15 @@ pub(super) fn persist_trusted_sync_info_guarded(
     effective_sync_info: &SyncInfo,
     connect_info: Option<&crosspaste_storage::sync::ConnectInfo>,
 ) -> Option<bool> {
-    let removing = lock(removing_devices);
-    if removing.in_flight.contains(peer_id) || removing.generation(peer_id) != observed_removal_gen
+    let _write_gate = lock(peer_write_gate);
     {
-        tracing::info!("Drop SyncInfo write for {peer_id}: removal in progress or superseded");
-        return None;
+        let removing = lock(removing_devices);
+        if removing.in_flight.contains(peer_id)
+            || removing.generation(peer_id) != observed_removal_gen
+        {
+            tracing::info!("Drop SyncInfo write for {peer_id}: removal in progress or superseded");
+            return None;
+        }
     }
     match sync_resolver.is_paired(peer_id) {
         Ok(true) => {}
