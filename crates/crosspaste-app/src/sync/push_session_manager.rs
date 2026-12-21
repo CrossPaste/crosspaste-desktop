@@ -685,10 +685,47 @@ BEGIN SELECT RAISE(ABORT, 'injected push cleanup failure'); END;",
             desktop.secure_store.secure_key_pair().clone(),
             &external_config(&external),
         );
-        // Metadata accepts this component, but the filesystem cannot preallocate it.
-        let oversized_name = remote_file(11, &"x".repeat(300));
+        // Metadata accepts valid <=255-byte nested components, but the combined path (>5000 bytes)
+        // exceeds OS path limits (PATH_MAX / MAX_PATH), failing mid-preallocation so rollback must
+        // clean up any partially created external directories, slots, and receipts.
+        let segment = "d".repeat(200);
+        let mut tree = FileInfoTree::File {
+            size: 2,
+            hash: "deep-leaf".into(),
+        };
+        for depth in (0..25).rev() {
+            let child_name = if depth == 24 {
+                "leaf.bin".to_owned()
+            } else {
+                segment.clone()
+            };
+            let mut children = indexmap::IndexMap::new();
+            children.insert(child_name, tree);
+            tree = FileInfoTree::Dir {
+                tree: children,
+                size: 2,
+                hash: format!("dir-{depth}"),
+            };
+        }
+        let deep_files = create::files(
+            Vec::new(),
+            None,
+            vec![segment.clone()],
+            [(segment, tree)].into_iter().collect(),
+            None,
+        );
+        let oversized_path = PasteData {
+            id: 11,
+            app_instance_id: "phone".into(),
+            remote: true,
+            paste_type: PasteType::FILE.code,
+            hash: deep_files.hash.clone(),
+            size: deep_files.size,
+            paste_appear_item: Some(PasteItem::Files(deep_files)),
+            ..PasteData::default()
+        };
         assert!(matches!(
-            sessions.prepare(oversized_name),
+            sessions.prepare(oversized_path),
             Err(Code::PUSH_SESSION_REJECTED)
         ));
         assert!(fs::read_dir(&external).unwrap().next().is_none());

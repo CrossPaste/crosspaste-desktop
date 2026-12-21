@@ -691,6 +691,18 @@ public static unsafe partial class RichTextRtfCodec
             lastActionWasPar = false;
         }
 
+        bool TryAppendChar(char ch)
+        {
+            // Never exceed charLimit or emit a high surrogate without room for its low surrogate.
+            var needed = char.IsHighSurrogate(ch) ? 2 : 1;
+            if (decodedCharCount > charLimit - needed)
+            {
+                return false;
+            }
+            AppendChar(ch);
+            return true;
+        }
+
         void EmitParagraphBreak()
         {
             FlushHexBytes();
@@ -726,6 +738,7 @@ public static unsafe partial class RichTextRtfCodec
                 groupDepth++;
                 enteredRootGroup = true;
                 groupJustOpened = true;
+                skipFallbackCount = 0;
                 i++;
                 continue;
             }
@@ -1029,7 +1042,10 @@ public static unsafe partial class RichTextRtfCodec
                     {
                         FlushHexBytes();
                         var unit = unchecked((char)(short)param);
-                        AppendChar(unit);
+                        if (!TryAppendChar(unit))
+                        {
+                            break;
+                        }
                         skipFallbackCount = state.UcSkipCount;
                         continue;
                     }
@@ -1165,9 +1181,9 @@ public static unsafe partial class RichTextRtfCodec
             {
                 skipFallbackCount--;
             }
-            else
+            else if (!TryAppendChar(ch))
             {
-                AppendChar(ch);
+                break;
             }
             i++;
         }

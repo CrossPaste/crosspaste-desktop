@@ -8,9 +8,9 @@ use crosspaste_ui_core::SmartImageContentScale;
 pub use crosspaste_ui_core::{
     CARD_DRAG_PREVIEW_OPACITY, CARD_DRAG_PREVIEW_SCALE, TAG_DRAG_LIFT_SCALE,
     TAG_DRAG_LONG_PRESS_TIMEOUT_MS, TagDragReorderState, TagDragSlot, TitleEditDecision,
-    compose_file_subtitle, decide_title_edit, format_count_badge, merge_rich_text_styles,
-    parse_rtf_to_rich_text, resolve_file_card_display_info, rich_text_from_styled_segments,
-    url_char_budget,
+    compose_file_subtitle, decide_title_edit, format_count_badge,
+    format_url_middle_ellipsis_for_width, merge_rich_text_styles, parse_rtf_to_rich_text,
+    resolve_file_card_display_info, rich_text_from_styled_segments,
 };
 
 /// How an image should be scaled and aligned inside a card content box.
@@ -102,12 +102,6 @@ impl SmartImageDisplayStrategy {
     }
 }
 
-/// Truncates a URL with an ellipsis at `ellipsis_position` (default `0.6`, matching
-/// `UrlBottomSolid.kt`) when its character length exceeds `max_chars`.
-pub fn middle_ellipsis_url(url: &str, max_chars: usize, ellipsis_position: f32) -> String {
-    crosspaste_ui_core::middle_ellipsis_url(url, max_chars, f64::from(ellipsis_position))
-}
-
 /// Formats byte counts in human-readable units matching Kotlin `FileUtils.formatBytes`.
 pub fn format_file_bytes(bytes: u64) -> String {
     crosspaste_ui_core::format_storage_bytes(bytes.min(i64::MAX as u64) as i64)
@@ -184,11 +178,13 @@ mod tests {
     }
 
     #[test]
-    fn middle_ellipsis_places_ellipsis_at_60_percent() {
+    fn width_aware_url_middle_ellipsis_strips_scheme_and_preserves_ends() {
         let url = "https://github.com/CrossPaste/crosspaste-native-desktop/pull/138/files";
-        let truncated = middle_ellipsis_url(url, 30, 0.6);
-        assert_eq!(truncated.chars().count(), 30);
-        assert_eq!(truncated, "https://github.co…ll/138/files");
+        let truncated = format_url_middle_ellipsis_for_width(url, 260, 1, 0.6);
+        assert!(!truncated.starts_with("https://"));
+        assert!(truncated.starts_with("github.com/"));
+        assert!(truncated.contains('…'));
+        assert!(truncated.ends_with("/files"));
     }
 
     #[test]

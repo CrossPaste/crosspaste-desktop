@@ -121,11 +121,12 @@ pub fn normalize_routable_ipv4(address: Option<&str>) -> Option<String> {
         .unwrap_or(trimmed)
         .strip_suffix(']')
         .unwrap_or_else(|| trimmed.strip_prefix('[').unwrap_or(trimmed));
-    let candidate = if unbracketed.len() >= 7 && unbracketed[..7].eq_ignore_ascii_case("::ffff:") {
-        &unbracketed[7..]
-    } else {
-        unbracketed
-    };
+    let candidate =
+        if unbracketed.len() >= 7 && unbracketed.as_bytes()[..7].eq_ignore_ascii_case(b"::ffff:") {
+            &unbracketed[7..]
+        } else {
+            unbracketed
+        };
     let ipv4 = parse_lenient_ipv4(candidate)?;
     if ipv4.is_unspecified() || ipv4.is_loopback() {
         return None;
@@ -304,6 +305,8 @@ mod tests {
         assert_eq!(normalize_routable_ipv4(Some("0.0.0.0")), None);
         assert_eq!(normalize_routable_ipv4(Some("fe80::1")), None);
         assert_eq!(normalize_routable_ipv4(Some("not-an-ip")), None);
+        assert_eq!(normalize_routable_ipv4(Some("中文主机")), None);
+        assert_eq!(normalize_routable_ipv4(Some("abcde🚀")), None);
         assert_eq!(normalize_routable_ipv4(None), None);
     }
 

@@ -330,8 +330,18 @@ pub fn safe_storage_component(value: &str) -> bool {
     is_safe_storage_component_for_os(value, cfg!(windows))
 }
 
+fn within_os_component_limit(value: &str, is_windows: bool) -> bool {
+    if is_windows {
+        value.encode_utf16().count() <= 255
+    } else {
+        value.len() <= 255
+    }
+}
+
 fn is_safe_storage_component_for_os(value: &str, is_windows: bool) -> bool {
-    let safe = is_valid_transfer_component(value) && !value.contains(':');
+    let safe = is_valid_transfer_component(value)
+        && within_os_component_limit(value, is_windows)
+        && !value.contains(':');
     if !safe {
         return false;
     }
@@ -372,6 +382,9 @@ fn sanitize_component_for_os(value: &str, is_windows: bool) -> String {
         return value.to_owned();
     }
     let mut candidate = normalize_file_name(value);
+    if !within_os_component_limit(&candidate, is_windows) {
+        candidate = truncate_component_utf8_bytes(&candidate, 255);
+    }
     if !is_safe_storage_component_for_os(&candidate, is_windows) {
         // Handle Windows-only reserved device names outside `FileNameNormalizer`'s 22-entry list
         // (such as `CONIN$`, `CONOUT$`, `COM¹..³`, `LPT¹..³`) by appending `_` to the stem.
@@ -379,15 +392,45 @@ fn sanitize_component_for_os(value: &str, is_windows: bool) -> String {
             Some(dot) => candidate.split_at(dot),
             None => (candidate.as_str(), ""),
         };
-        let suffix = format!("_{rest}");
-        let max_stem = 255usize.saturating_sub(suffix.len());
-        let trimmed = truncate_utf8_bytes(stem, max_stem);
-        candidate = format!("{trimmed}{suffix}");
+        candidate = format!("{stem}_{rest}");
+        if !within_os_component_limit(&candidate, is_windows) {
+            candidate = truncate_component_utf8_bytes(&candidate, 255);
+        }
     }
     if is_safe_storage_component_for_os(&candidate, is_windows) {
         candidate
     } else {
         "file".to_owned()
+    }
+}
+
+fn truncate_component_utf8_bytes(name: &str, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
+        return name.to_owned();
+    }
+    if let Some(dot) = name.rfind('.')
+        && dot > 0
+    {
+        let (stem, ext) = name.split_at(dot);
+        if ext.len() < max_bytes && ext.len() <= 64 {
+            let max_stem = max_bytes - ext.len();
+            let trimmed_stem = truncate_utf8_bytes(stem, max_stem).trim_end_matches([' ', '.']);
+            let effective_stem = if trimmed_stem.is_empty() {
+                "file"
+            } else {
+                trimmed_stem
+            };
+            let candidate = format!("{effective_stem}{ext}");
+            if candidate.len() <= max_bytes {
+                return candidate;
+            }
+        }
+    }
+    let truncated = truncate_utf8_bytes(name, max_bytes).trim_end_matches([' ', '.']);
+    if truncated.is_empty() {
+        "file".to_owned()
+    } else {
+        truncated.to_owned()
     }
 }
 
@@ -1601,5 +1644,40 @@ mod tests {
                 "expected {bad:?} -> {sanitized:?} to be Windows-safe"
             );
         }
+
+        // Over-255-UTF-8-byte names (e.g. non-BMP emoji runs that FileNameNormalizer counts as
+        // 2 bytes per surrogate half) must be truncated cleanly on UTF-8 char boundaries on Unix
+        // while preserving valid <=255-UTF-16 names on Windows NTFS and clamping >255-UTF-16 names.
+        let emoji_png = format!("{}.png", "🚀".repeat(70));
+        assert!(emoji_png.len() > 255);
+        let unix_emoji = sanitize_component_for_os(&emoji_png, false);
+        assert!(unix_emoji.len() <= 255);
+        assert!(unix_emoji.ends_with(".png"));
+        assert!(is_safe_storage_component_for_os(&unix_emoji, false));
+        // 70 emoji + ".png" = 144 UTF-16 code units, which is valid on Windows NTFS.
+        assert_eq!(sanitize_component_for_os(&emoji_png, true), emoji_png);
+
+        let oversized_utf16_emoji = format!("{}.png", "🚀".repeat(130));
+        let win_emoji = sanitize_component_for_os(&oversized_utf16_emoji, true);
+        assert!(win_emoji.encode_utf16().count() <= 255);
+        assert!(win_emoji.ends_with(".png"));
+        assert!(is_safe_storage_component_for_os(&win_emoji, true));
+
+        let long_ascii_png = format!("{}.png", "a".repeat(255));
+        for is_windows in [false, true] {
+            let sanitized = sanitize_component_for_os(&long_ascii_png, is_windows);
+            assert_eq!(sanitized.len(), 255);
+            assert!(sanitized.ends_with(".png"));
+            assert!(is_safe_storage_component_for_os(&sanitized, is_windows));
+        }
+
+        // Valid 100-CJK NTFS name (100 UTF-16 code units, 300 UTF-8 bytes) stays intact on Windows
+        // and truncates cleanly to <= 255 UTF-8 bytes on Unix.
+        let cjk_100 = format!("{}.txt", "中".repeat(100));
+        assert_eq!(sanitize_component_for_os(&cjk_100, true), cjk_100);
+        let unix_cjk = sanitize_component_for_os(&cjk_100, false);
+        assert!(unix_cjk.len() <= 255);
+        assert!(unix_cjk.ends_with(".txt"));
+        assert!(is_safe_storage_component_for_os(&unix_cjk, false));
     }
 }

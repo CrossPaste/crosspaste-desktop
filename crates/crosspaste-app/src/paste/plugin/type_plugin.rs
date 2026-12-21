@@ -27,7 +27,9 @@ use crosspaste_core::rtf;
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_platform::image::ImageWriter;
 use crosspaste_platform::pasteboard::{PasteboardContents, Representation};
-use crosspaste_storage::paste::files::{get_file_paths, resolve_non_conflict_component_with};
+use crosspaste_storage::paste::files::{
+    get_file_paths, resolve_non_conflict_component_with, sanitize_local_component,
+};
 use crosspaste_storage::path::{AppFileType, UserDataPathProvider, create_paste_relative_path};
 
 use crate::paste::image_handler::DesktopImageHandler;
@@ -570,7 +572,7 @@ impl PasteTypePlugin for DesktopFilesTypePlugin {
                 relative_path_list.push(origin_file_name.clone());
                 file_info_trees.insert(origin_file_name, get_file_info_tree(path)?);
             } else {
-                let normalized = normalize(&origin_file_name);
+                let normalized = sanitize_local_component(&normalize(&origin_file_name));
                 let paste_dir = provider.resolve(AppFileType::File).join(
                     std::path::Path::new(&create_paste_relative_path(&coordinate, "_"))
                         .parent()
@@ -688,6 +690,7 @@ impl PasteTypePlugin for DesktopImageTypePlugin {
                 "png".to_owned()
             }
         };
+        name = sanitize_local_component(&name);
         let coordinate = coordinate(&self.app_instance_id, context.paste_id);
         let relative_path = create_paste_relative_path(&coordinate, &name);
         let image_path = create_paste_path(
@@ -972,6 +975,55 @@ mod tests {
         );
         assert!(recorder.0.lock().unwrap().is_empty());
         assert!(!storage.join("images").exists());
+
+        // Overlong emoji or extensionless `<img src>` names must be clamped to the local OS
+        // component limit (including the appended `.png`) so writing never fails with ENAMETOOLONG.
+        let emoji_70 = "🚀".repeat(70);
+        let emoji_130 = "🚀".repeat(130);
+        let ascii_255 = "a".repeat(255);
+        for (id, html) in [
+            (
+                10,
+                format!("<img src=\"https://example.com/{emoji_70}.png\">"),
+            ),
+            (
+                11,
+                format!("<img src=\"https://example.com/{emoji_130}.png\">"),
+            ),
+            (12, format!("<img src=\"https://example.com/{ascii_255}\">")),
+        ] {
+            let PasteItem::Images(item) = load_in(
+                &plugin,
+                id,
+                vec![
+                    Representation::Html(html.clone()),
+                    Representation::Image(b"pixels".to_vec()),
+                ],
+                1,
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected image to be stored for {html}")) else {
+                panic!("not images");
+            };
+            let stored_name = item.file_info_tree_map.keys().next().unwrap();
+            assert!(
+                crosspaste_storage::paste::files::safe_storage_component(stored_name),
+                "stored image name {stored_name:?} violated local OS component limits"
+            );
+            #[cfg(not(windows))]
+            assert!(
+                stored_name.len() <= 255,
+                "stored image name length {} exceeded 255 UTF-8 bytes",
+                stored_name.len()
+            );
+            #[cfg(windows)]
+            assert!(
+                stored_name.encode_utf16().count() <= 255,
+                "stored image name length {} exceeded 255 UTF-16 code units",
+                stored_name.encode_utf16().count()
+            );
+            assert!(stored_name.ends_with(".png"));
+        }
 
         // Unsupported extensions (HEIC, SVG) and undecodable bytes leave the placeholder.
         for (id, html, data) in [
