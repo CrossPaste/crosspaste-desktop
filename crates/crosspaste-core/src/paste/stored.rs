@@ -109,7 +109,10 @@ impl PasteItem {
                 let files = FilesPasteItem {
                     identifiers,
                     // Recomputed from the tree; the stored count is not trusted.
-                    count: file_info_tree_map.values().map(FileInfoTree::count).sum(),
+                    count: file_info_tree_map
+                        .values()
+                        .map(FileInfoTree::count)
+                        .fold(0i64, i64::saturating_add),
                     hash,
                     size,
                     base_path: obj
@@ -194,7 +197,7 @@ impl PasteData {
             Some(Value::Null) | None => None,
             Some(v) => Some(PasteItem::from_stored_json(&primitive_content(v)?)?),
         };
-        let paste_type: i64 = content(&obj, "pasteType")?.parse().ok()?;
+        let paste_type: i32 = content(&obj, "pasteType")?.parse().ok()?;
         Some(PasteData {
             app_instance_id: content(&obj, "appInstanceId")?,
             favorite: match content(&obj, "favorite")?.as_str() {
@@ -207,7 +210,7 @@ impl PasteData {
                 &obj,
                 "pasteCollection",
             )?)?,
-            paste_type: paste_type as i32,
+            paste_type,
             source: obj.get("source").and_then(primitive_content),
             size: content(&obj, "size")?.parse().ok()?,
             hash: content(&obj, "hash")?,
