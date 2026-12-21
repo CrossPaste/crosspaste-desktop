@@ -14,9 +14,10 @@ use std::sync::Mutex;
 use crosspaste_core::paste::{PasteData, PasteItem, properties::SYNC_TO_DOWNLOAD};
 use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::paste::files::{
-    ExternalReceiveKind, external_record_directory, safe_storage_component,
+    ExternalReceiveKind, external_record_directory, resolve_non_conflict_component_with,
+    safe_storage_component, sanitize_local_component,
 };
-use crosspaste_storage::path::UserDataPathProvider;
+use crosspaste_storage::path::{UserDataPathProvider, normalize_windows_verbatim_path};
 use serde_json::{Value, json};
 
 use crate::concurrency::lock;
@@ -139,6 +140,7 @@ impl FileReceiveDestination {
         if let Some(configured) = self.live_configured() {
             match configured
                 .canonicalize()
+                .map(|base| normalize_windows_verbatim_path(&base))
                 .and_then(|base| check_destination(&base, paths).map(|()| base))
             {
                 Ok(base) => return Ok(Some(base)),
@@ -172,27 +174,16 @@ impl FileReceiveDestination {
 }
 
 /// Kotlin `FileUtils.resolveNonConflictFileName`: `name(1).ext`, `name(2).ext`, ... where
-/// the extension starts at the last dot that is not the first character. Names already
-/// picked for this paste are taken too, compared without case for case-insensitive volumes.
+/// the extension starts at the last dot that is not the first character. Incoming names are
+/// sanitized for local OS filesystem safety first, and names already picked for this paste are
+/// compared without case for case-insensitive volumes.
 fn available_name(base: &Path, name: &str, taken: &mut HashSet<String>) -> String {
-    let free = |candidate: &str, taken: &HashSet<String>| {
-        !taken.contains(&candidate.to_lowercase())
-            // Only an existing entry is a collision. Any other error, such as a name that
-            // is too long, surfaces when the entry is created.
-            && fs::symlink_metadata(base.join(candidate)).is_err()
-    };
-    let (stem, extension) = match name.rfind('.') {
-        Some(dot) if dot > 0 => name.split_at(dot),
-        _ => (name, ""),
-    };
-    let mut candidate = name.to_owned();
-    let mut counter = 1u64;
-    while !free(&candidate, taken) {
-        candidate = format!("{stem}({counter}){extension}");
-        counter += 1;
-    }
-    taken.insert(candidate.to_lowercase());
-    candidate
+    let sanitized = sanitize_local_component(name);
+    resolve_non_conflict_component_with(&sanitized, taken, true, |candidate| {
+        // Only an existing entry is a collision. Any other error, such as a name that
+        // is too long, surfaces when the entry is created.
+        fs::symlink_metadata(base.join(candidate)).is_err()
+    })
 }
 
 /// The ownership record of one external receive.
@@ -351,7 +342,7 @@ fn owned_entry(path: &Path, expected: &str) -> io::Result<Option<bool>> {
 
 fn downloads_base(downloads: &Path, paths: &UserDataPathProvider) -> io::Result<PathBuf> {
     let missing = match downloads.canonicalize() {
-        Ok(base) => return Ok(base),
+        Ok(base) => return Ok(normalize_windows_verbatim_path(&base)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => error,
         Err(error) => return Err(error),
     };
@@ -377,7 +368,9 @@ fn downloads_base(downloads: &Path, paths: &UserDataPathProvider) -> io::Result<
         let base = parent.join(suffix);
         check_outside_managed(&base, paths)?;
         fs::create_dir_all(&base)?;
-        return base.canonicalize();
+        return base
+            .canonicalize()
+            .map(|canonical| normalize_windows_verbatim_path(&canonical));
     }
     Err(missing)
 }
@@ -537,7 +530,7 @@ mod tests {
     #[test]
     fn missing_or_managed_destination_falls_back_without_recreating_it() {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let base = normalize_windows_verbatim_path(&dir.path().canonicalize().unwrap());
         let managed = base.join("managed");
         let downloads = base.join("Downloads");
         let missing = base.join("unmounted");
@@ -598,7 +591,7 @@ mod tests {
     #[test]
     fn default_destination_creates_missing_downloads() {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let base = normalize_windows_verbatim_path(&dir.path().canonicalize().unwrap());
         let downloads = base.join("home/Downloads");
         let paths = UserDataPathProvider::new(base.join("managed"));
         let destination =
@@ -617,7 +610,7 @@ mod tests {
     #[test]
     fn missing_downloads_under_managed_storage_is_not_created() {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let base = normalize_windows_verbatim_path(&dir.path().canonicalize().unwrap());
         let managed = base.join("managed");
         fs::create_dir(&managed).unwrap();
         let alias = base.join("alias");
@@ -659,6 +652,9 @@ mod tests {
         // Two items of one paste can carry the same name, and volumes can ignore case.
         assert_eq!(name("FRESH.txt"), "FRESH(1).txt");
         assert_eq!(name("fresh.txt"), "fresh(2).txt");
+        // OS-illegal characters (like `:`) are sanitized before resolving collisions.
+        assert_eq!(name("Meeting: 10.mp4"), "Meeting_ 10.mp4");
+        assert_eq!(name("Meeting_ 10.mp4"), "Meeting_ 10(1).mp4");
     }
 
     #[test]

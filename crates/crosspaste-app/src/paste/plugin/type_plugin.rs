@@ -8,6 +8,7 @@
 //! Kotlin capture of the same content. `DesktopColorTypePlugin` reads and writes no
 //! representation on desktop (colors come from text, see `TextToColorPlugin`).
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,7 +27,7 @@ use crosspaste_core::rtf;
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_platform::image::ImageWriter;
 use crosspaste_platform::pasteboard::{PasteboardContents, Representation};
-use crosspaste_storage::paste::files::get_file_paths;
+use crosspaste_storage::paste::files::{get_file_paths, resolve_non_conflict_component_with};
 use crosspaste_storage::path::{AppFileType, UserDataPathProvider, create_paste_relative_path};
 
 use crate::paste::image_handler::DesktopImageHandler;
@@ -555,21 +556,32 @@ impl PasteTypePlugin for DesktopFilesTypePlugin {
         let max_backup_file_size = max_backup_mib.saturating_mul(1024 * 1024);
         let copy_size_exceeding =
             max_backup_file_size < calculate_total_size_with_limit(paths, max_backup_file_size);
-        let copy_from_crosspaste = paths
-            .iter()
-            .any(|path| path.starts_with(provider.storage_root()));
+        let copy_from_crosspaste = paths.iter().any(|path| provider.contains(path));
         let use_ref_copy_files = copy_size_exceeding || copy_from_crosspaste;
 
         let coordinate = coordinate(&self.app_instance_id, context.paste_id);
         let mut file_info_trees = IndexMap::new();
         let mut relative_path_list = Vec::new();
+        let mut used_names = HashSet::new();
+        let case_insensitive = cfg!(any(windows, target_os = "macos"));
         for path in paths {
             let origin_file_name = file_name(path);
             if use_ref_copy_files {
                 relative_path_list.push(origin_file_name.clone());
                 file_info_trees.insert(origin_file_name, get_file_info_tree(path)?);
             } else {
-                let file_name = normalize(&origin_file_name);
+                let normalized = normalize(&origin_file_name);
+                let paste_dir = provider.resolve(AppFileType::File).join(
+                    std::path::Path::new(&create_paste_relative_path(&coordinate, "_"))
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new("")),
+                );
+                let file_name = resolve_non_conflict_component_with(
+                    &normalized,
+                    &mut used_names,
+                    case_insensitive,
+                    |candidate| std::fs::symlink_metadata(paste_dir.join(candidate)).is_err(),
+                );
                 let relative_path = create_paste_relative_path(&coordinate, &file_name);
                 let file_path = create_paste_path(provider, &relative_path, AppFileType::File)?;
                 copy_path(path, &file_path).map_err(|e| {
@@ -1114,5 +1126,70 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_plugin_deduplicates_normalization_collisions_and_detects_symlinked_storage_root() {
+        let (dir, plugin, _, _) = file_and_image_plugins(1);
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let first = source.join("a:b.txt");
+        let second = source.join("a*b.txt");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
+
+        let item = load_in(
+            &plugin,
+            9,
+            vec![Representation::Files(vec![first, second])],
+            0,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            item.is_valid(),
+            "colliding normalized filenames must deduplicate instead of dropping the paste"
+        );
+        let PasteItem::Files(files) = &item else {
+            panic!("expected Files item");
+        };
+        assert_eq!(files.relative_path_list.len(), 2);
+        assert_eq!(files.file_info_tree_map.len(), 2);
+        let paths = get_file_paths(&item, &plugin.user_data_path_provider);
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), b"first");
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), b"second");
+
+        // Copying a file from managed storage reached via a symlink alias must be kept by
+        // reference rather than copied again.
+        let real_storage = dir.path().join("real-storage");
+        let managed_dir = real_storage.join("files/app/2026-12-21/1");
+        std::fs::create_dir_all(&managed_dir).unwrap();
+        let managed_file = managed_dir.join("kept.txt");
+        std::fs::write(&managed_file, b"ok").unwrap();
+        let storage_link = dir.path().join("storage-link");
+        std::os::unix::fs::symlink(&real_storage, &storage_link).unwrap();
+
+        let linked_plugin = DesktopFilesTypePlugin {
+            app_instance_id: "app".into(),
+            max_backup_file_size: 32,
+            config_manager: None,
+            user_data_path_provider: Arc::new(UserDataPathProvider::new(storage_link)),
+        };
+        let PasteItem::Files(referenced) = load_in(
+            &linked_plugin,
+            10,
+            vec![Representation::Files(vec![managed_file])],
+            0,
+        )
+        .unwrap()
+        .unwrap() else {
+            panic!("expected Files item");
+        };
+        assert_eq!(
+            referenced.base_path.as_deref(),
+            Some(managed_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(referenced.relative_path_list, ["kept.txt"]);
     }
 }

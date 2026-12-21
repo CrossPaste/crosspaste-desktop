@@ -8,7 +8,8 @@
 //! only deleting uses it so far (see "Deleting a paste never creates directories" in
 //! `docs/rewrite/divergences/data-and-storage.md`).
 
-use std::path::{Path, PathBuf};
+use std::borrow::Cow;
+use std::path::{Component, Path, PathBuf};
 
 use crosspaste_core::paste::{PasteCoordinate, PasteData, PasteItem};
 use crosspaste_core::time::local_ymd;
@@ -200,17 +201,115 @@ fn is_absolute_stored_path(path: &str) -> bool {
         || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
 }
 
-/// Returns the segments of `relative_path` when it is non-empty, not absolute, and contains no
-/// `.` or `..` traversal components.
+/// Win32 standard `MAX_PATH` directory budget (248 UTF-16 code units, leaving room for a child
+/// 8.3/file name). Paths shorter than this are safe to pass to WinRT and Shell APIs without a
+/// `\\?\` verbatim prefix.
+const WINDOWS_MAX_STANDARD_DIR_UTF16_LEN: usize = 248;
+
+/// Strips the Windows extended-length verbatim prefix (`\\?\` for drive paths and `\\?\UNC\` for
+/// network shares), leaving device namespaces such as `\\?\Volume{...}` untouched.
+pub fn strip_windows_verbatim_str(path: &str) -> Cow<'_, str> {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        return Cow::Owned(format!(r"\\{unc}"));
+    }
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Cow::Borrowed(rest);
+        }
+    }
+    Cow::Borrowed(path)
+}
+
+/// Strips the Windows verbatim prefix from `path` only when the resulting standard Win32 path fits
+/// within [`WINDOWS_MAX_STANDARD_DIR_UTF16_LEN`] UTF-16 code units.
+pub fn strip_windows_verbatim_if_standard_str(path: &str) -> Cow<'_, str> {
+    let stripped = strip_windows_verbatim_str(path);
+    if stripped.as_ref() != path
+        && stripped.encode_utf16().count() < WINDOWS_MAX_STANDARD_DIR_UTF16_LEN
+    {
+        stripped
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
+/// Strips the Windows verbatim prefix from `path` on Windows when it names a standard Win32 drive
+/// or UNC path within `MAX_PATH`, so paths persisted to SQLite and passed to WinRT / Shell APIs
+/// (`StorageFile`, `SHParseDisplayName`, `ShellExecute`) remain usable. On non-Windows platforms
+/// returns `path` unchanged.
+pub fn normalize_windows_verbatim_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        match path.to_str() {
+            Some(raw) => PathBuf::from(strip_windows_verbatim_if_standard_str(raw).into_owned()),
+            None => path.to_path_buf(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// Returns `true` when `path` is a single normal component on the current OS without NUL bytes.
+pub(crate) fn is_normal_single_component(segment: &str) -> bool {
+    if segment.is_empty() || segment == "." || segment == ".." || segment.contains('\0') {
+        return false;
+    }
+    let mut components = Path::new(segment).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+/// Returns the segments of `relative_path` when it is non-empty, not absolute, and contains only
+/// normal components without `.` or `..` traversal.
 pub(crate) fn safe_relative_segments(relative_path: &str) -> Option<Vec<&str>> {
-    if is_absolute_stored_path(relative_path) {
+    if is_absolute_stored_path(relative_path) || relative_path.contains('\0') {
         return None;
     }
     let segments = stored_path_segments(relative_path);
     if segments.is_empty()
         || segments
             .iter()
-            .any(|segment| *segment == ".." || *segment == ".")
+            .any(|segment| !is_normal_single_component(segment))
+    {
+        return None;
+    }
+    Some(segments)
+}
+
+/// Returns the segments of a local-OS reference `relative_path` (paired with an explicit
+/// `basePath`). On Unix, splits only on `/` so POSIX filenames containing literal `\` or `:`
+/// (such as `client\invoice.pdf` or `c:notes.txt`) remain intact; on Windows, splits on `/` and
+/// `\` and rejects drive prefixes. Always rejects absolute paths, `.`, `..`, and NUL bytes.
+pub(crate) fn safe_local_reference_segments(relative_path: &str) -> Option<Vec<&str>> {
+    if relative_path.is_empty() || relative_path.contains('\0') {
+        return None;
+    }
+    #[cfg(windows)]
+    let segments: Vec<&str> = {
+        if is_absolute_stored_path(relative_path) {
+            return None;
+        }
+        stored_path_segments(relative_path)
+    };
+    #[cfg(not(windows))]
+    let segments: Vec<&str> = {
+        if relative_path.starts_with('/') || Path::new(relative_path).is_absolute() {
+            return None;
+        }
+        relative_path
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .collect()
+    };
+    if segments.is_empty()
+        || segments
+            .iter()
+            .any(|segment| !is_normal_single_component(segment))
     {
         return None;
     }
@@ -285,25 +384,26 @@ pub(crate) fn delete_path_under_except(path: &Path, root: &Path, protected_paths
     };
 }
 
-/// Kotlin `isInside`: whether `child` is `parent` or under it, comparing canonical paths (or
-/// the paths themselves when they cannot be canonicalized), case-insensitively.
-pub(crate) fn is_inside(child: &Path, parent: &Path) -> bool {
-    let canonical_child = with_trailing_separator(child).to_lowercase();
-    let canonical_parent = with_trailing_separator(parent).to_lowercase();
+/// Whether `child` is `parent` or under it, resolving existing symlinks (including through
+/// existing ancestors when the leaf does not yet exist) and normalizing `..` lexically.
+/// Compares case-insensitively on Windows and macOS, and case-sensitively on Linux.
+pub fn is_inside(child: &Path, parent: &Path) -> bool {
+    if child.as_os_str().is_empty() || parent.as_os_str().is_empty() {
+        return false;
+    }
+    let canonical_child = normalize_dir_for_comparison(child);
+    let canonical_parent = normalize_dir_for_comparison(parent);
     canonical_child.starts_with(&canonical_parent)
 }
 
-fn with_trailing_separator(path: &Path) -> String {
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+/// Normalizes `path` into a comparable directory prefix string with a trailing OS separator,
+/// resolving existing symlink ancestors, normalizing `..`, stripping Windows `\\?\` prefixes,
+/// and folding case only on case-insensitive desktop OSes (Windows and macOS).
+pub fn normalize_dir_for_comparison(path: &Path) -> String {
+    let canonical = canonicalize_best_effort(path);
     let raw = canonical.to_string_lossy();
-    let stripped: std::borrow::Cow<'_, str> = if cfg!(windows) {
-        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-            std::borrow::Cow::Owned(format!(r"\\{unc}"))
-        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-            std::borrow::Cow::Borrowed(rest)
-        } else {
-            raw
-        }
+    let stripped: Cow<'_, str> = if cfg!(windows) {
+        strip_windows_verbatim_str(&raw)
     } else {
         raw
     };
@@ -312,8 +412,132 @@ fn with_trailing_separator(path: &Path) -> String {
     } else {
         stripped.into_owned()
     };
+    if cfg!(any(windows, target_os = "macos")) {
+        text = text.to_lowercase();
+    }
     if !text.ends_with(std::path::MAIN_SEPARATOR) {
         text.push(std::path::MAIN_SEPARATOR);
     }
     text
+}
+
+/// Canonicalizes `path` if it exists; otherwise walks components left-to-right, canonicalizing as
+/// far as ancestors exist on disk and resolving remaining `.`/`..` components lexically.
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut acc = if matches!(
+        path.components().next(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    ) {
+        PathBuf::new()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        std::fs::canonicalize(&cwd).unwrap_or(cwd)
+    } else {
+        PathBuf::new()
+    };
+    let mut missing_depth = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                acc.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if missing_depth > 0 {
+                    acc.pop();
+                    missing_depth -= 1;
+                } else if !acc.pop() && !acc.has_root() {
+                    acc.push("..");
+                }
+            }
+            Component::Normal(seg) => {
+                acc.push(seg);
+                if missing_depth == 0 {
+                    if let Ok(canon) = std::fs::canonicalize(&acc) {
+                        acc = canon;
+                    } else {
+                        missing_depth = 1;
+                    }
+                } else {
+                    missing_depth += 1;
+                }
+            }
+        }
+    }
+    acc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_verbatim_stripping_handles_drive_unc_volume_and_long_paths() {
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\Users\Alice\Downloads"),
+            r"C:\Users\Alice\Downloads"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\server\share\Downloads"),
+            r"\\server\share\Downloads"
+        );
+        // Volume GUID device paths cannot drop `\\?\`.
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\dir"),
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\dir"
+        );
+        assert_eq!(
+            strip_windows_verbatim_if_standard_str(r"\\?\C:\Users\Alice\Downloads"),
+            r"C:\Users\Alice\Downloads"
+        );
+        // Ultra-long paths remain verbatim so Win32 APIs don't hit MAX_PATH.
+        let long_path = format!(r"\\?\C:\{}", "a".repeat(260));
+        assert_eq!(
+            strip_windows_verbatim_if_standard_str(&long_path),
+            long_path.as_str()
+        );
+    }
+
+    #[test]
+    fn is_inside_resolves_nonexistent_ancestor_symlinks_and_parent_traversal() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+
+        assert!(
+            !is_inside(&root.join("missing/../../outside"), &root),
+            "non-existent traversal climbing out of root must not match"
+        );
+        assert!(is_inside(&root.join("missing/../inside"), &root));
+        assert!(!is_inside(Path::new(""), &root));
+        assert!(!is_inside(&root, Path::new("")));
+        assert!(
+            !is_inside(&root, Path::new("nonexistent-crosspaste-dir/..")),
+            "relative path collapsing to cwd must not match filesystem root"
+        );
+
+        #[cfg(unix)]
+        {
+            let real_dir = base.path().join("real");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            let link_dir = base.path().join("link");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            // Even when `managed` itself has not been created yet, resolving through the
+            // existing symlink ancestor recognizes containment.
+            let uncreated_managed = link_dir.join("managed");
+            let uncreated_child = real_dir.join("managed/Downloads");
+            assert!(is_inside(&uncreated_child, &uncreated_managed));
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let lower = base.path().join("data");
+            let upper = base.path().join("Data");
+            std::fs::create_dir_all(&lower).unwrap();
+            std::fs::create_dir_all(&upper).unwrap();
+            assert!(!is_inside(&upper, &lower));
+        }
+    }
 }

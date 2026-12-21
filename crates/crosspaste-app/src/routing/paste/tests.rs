@@ -120,7 +120,9 @@ async fn live_file_notifications_acknowledge_the_claim_and_retry_without_history
         let remote_root = tempfile::tempdir().unwrap();
         let local_root = tempfile::tempdir().unwrap();
         let destination = tempfile::tempdir().unwrap();
-        let output = destination.path().canonicalize().unwrap();
+        let output = crosspaste_storage::path::normalize_windows_verbatim_path(
+            &destination.path().canonicalize().unwrap(),
+        );
         let remote = Arc::new(SqlPasteDao::new(
             sender.app_info.clone(),
             sender.database.clone(),

@@ -4,14 +4,19 @@
 //! `PasteFiles.getAppFileType`/`resolveBasePath`/`getFilePaths` (`PasteFilesExt.kt`).
 //! Also binds incoming HTTP file transfers to dedicated receive directories.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crosspaste_core::file_name_normalizer::normalize as normalize_file_name;
 use crosspaste_core::paste::{PasteCoordinate, PasteData, PasteItem};
 
+#[cfg(windows)]
+use crate::path::strip_windows_verbatim_str;
 use crate::path::{
     AppFileType, UserDataPathProvider, create_paste_relative_path, delete_file_under,
-    delete_path_under_except, is_inside, owned_managed_relative_segments, safe_relative_segments,
+    delete_path_under_except, is_inside, normalize_windows_verbatim_path,
+    owned_managed_relative_segments, safe_local_reference_segments, safe_relative_segments,
     stored_path_segments,
 };
 
@@ -234,8 +239,11 @@ fn receive_directories(
 }
 
 /// Validates untrusted import archive paths (`UserDataPathProvider.validateImportPaths`):
-/// `app_instance_id`, every file/directory name in `file_info_tree_map`, and every basename
-/// in `relative_path_list` must be safe managed-storage components.
+/// `app_instance_id` must be a strict managed-storage component, and every file/directory name in
+/// `file_info_tree_map` and basename in `relative_path_list` must be a structurally safe transfer
+/// component (no traversal, separators, or control characters). OS-incompatible filename
+/// characters (such as `:` or `?` from macOS/Linux archives imported on Windows) are sanitized
+/// during local extraction rather than aborting the record.
 pub fn validate_import_paths(paste: &PasteData) -> Result<(), String> {
     if !safe_storage_component(&paste.app_instance_id) {
         return Err(format!(
@@ -250,7 +258,7 @@ pub fn validate_import_paths(paste: &PasteData) -> Result<(), String> {
         validate_file_info_tree_map(&files.file_info_tree_map)?;
         for relative_path in &files.relative_path_list {
             let name = relative_path.rsplit(['/', '\\']).next().unwrap_or_default();
-            if !safe_storage_component(name) {
+            if !is_valid_transfer_component(name) {
                 return Err(format!("invalid import file name: {relative_path}"));
             }
         }
@@ -263,7 +271,7 @@ fn validate_file_info_tree_map<'a>(
 ) -> Result<(), String> {
     let mut stack: Vec<&crosspaste_core::paste::FileInfoTree> = Vec::new();
     for (name, tree) in entries {
-        if !safe_storage_component(name) {
+        if !is_valid_transfer_component(name) {
             return Err(format!("invalid file tree component: {name}"));
         }
         stack.push(tree);
@@ -271,7 +279,7 @@ fn validate_file_info_tree_map<'a>(
     while let Some(tree) = stack.pop() {
         if let crosspaste_core::paste::FileInfoTree::Dir { tree: children, .. } = tree {
             for (name, child) in children {
-                if !safe_storage_component(name) {
+                if !is_valid_transfer_component(name) {
                     return Err(format!("invalid file tree component: {name}"));
                 }
                 stack.push(child);
@@ -304,16 +312,30 @@ pub fn bind_import_paths(paste: &mut PasteData) {
     }
 }
 
-/// Kotlin `validateStorageComponent` for names placed under managed storage.
-pub fn safe_storage_component(value: &str) -> bool {
-    let safe = !value.is_empty()
+/// Structural safety check for cross-OS transferred or imported file/directory names:
+/// rejects empty strings, `.`, `..`, path separators (`/` and `\`), and ASCII control characters,
+/// while allowing OS-specific valid filenames (such as `:` or `?` on Unix) so the receiver can
+/// sanitize them locally rather than dropping the entire transfer.
+pub fn is_valid_transfer_component(value: &str) -> bool {
+    !value.is_empty()
         && value != "."
         && value != ".."
         && !value
             .chars()
-            .any(|c| matches!(c, '/' | '\\' | ':') || c.is_ascii_control());
-    #[cfg(windows)]
-    {
+            .any(|c| matches!(c, '/' | '\\') || c.is_ascii_control())
+}
+
+/// Kotlin `validateStorageComponent` for names placed under managed storage on the local OS.
+pub fn safe_storage_component(value: &str) -> bool {
+    is_safe_storage_component_for_os(value, cfg!(windows))
+}
+
+fn is_safe_storage_component_for_os(value: &str, is_windows: bool) -> bool {
+    let safe = is_valid_transfer_component(value) && !value.contains(':');
+    if !safe {
+        return false;
+    }
+    if is_windows {
         let stem = value
             .split('.')
             .next()
@@ -332,12 +354,94 @@ pub fn safe_storage_component(value: &str) -> bool {
                     "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
                 )
             });
-        safe && !reserved
-            && !value.ends_with(['.', ' '])
-            && !value.contains(['<', '>', '"', '|', '?', '*'])
+        !reserved && !value.ends_with(['.', ' ']) && !value.contains(['<', '>', '"', '|', '?', '*'])
+    } else {
+        true
     }
-    #[cfg(not(windows))]
-    safe
+}
+
+/// Sanitizes a transferred/imported component name so it is guaranteed to satisfy
+/// [`safe_storage_component`] on the local OS. Already-safe names (including Unix dotfiles such as
+/// `.bashrc` or `.config`) are returned unchanged.
+pub fn sanitize_local_component(value: &str) -> String {
+    sanitize_component_for_os(value, cfg!(windows))
+}
+
+fn sanitize_component_for_os(value: &str, is_windows: bool) -> String {
+    if is_safe_storage_component_for_os(value, is_windows) {
+        return value.to_owned();
+    }
+    let mut candidate = normalize_file_name(value);
+    if !is_safe_storage_component_for_os(&candidate, is_windows) {
+        // Handle Windows-only reserved device names outside `FileNameNormalizer`'s 22-entry list
+        // (such as `CONIN$`, `CONOUT$`, `COM¹..³`, `LPT¹..³`) by appending `_` to the stem.
+        let (stem, rest) = match candidate.find('.') {
+            Some(dot) => candidate.split_at(dot),
+            None => (candidate.as_str(), ""),
+        };
+        let suffix = format!("_{rest}");
+        let max_stem = 255usize.saturating_sub(suffix.len());
+        let trimmed = truncate_utf8_bytes(stem, max_stem);
+        candidate = format!("{trimmed}{suffix}");
+    }
+    if is_safe_storage_component_for_os(&candidate, is_windows) {
+        candidate
+    } else {
+        "file".to_owned()
+    }
+}
+
+/// Resolves filename collisions within a directory using Kotlin's `name(1).ext`, `name(2).ext`, ...
+/// convention, respecting UTF-8 char boundaries and the 255-byte component length ceiling.
+pub fn resolve_non_conflict_component_with(
+    name: &str,
+    taken: &mut HashSet<String>,
+    case_insensitive: bool,
+    mut is_free_on_disk: impl FnMut(&str) -> bool,
+) -> String {
+    let key = |value: &str| {
+        if case_insensitive {
+            value.to_lowercase()
+        } else {
+            value.to_owned()
+        }
+    };
+    let (stem, extension) = match name.rfind('.') {
+        Some(dot) if dot > 0 => name.split_at(dot),
+        _ => (name, ""),
+    };
+    let mut candidate = name.to_owned();
+    let mut counter = 1u64;
+    while taken.contains(&key(&candidate)) || !is_free_on_disk(&candidate) {
+        let suffix = format!("({counter}){extension}");
+        let max_stem = 255usize.saturating_sub(suffix.len());
+        let truncated_stem = truncate_utf8_bytes(stem, max_stem);
+        candidate = format!("{truncated_stem}{suffix}");
+        counter += 1;
+    }
+    taken.insert(key(&candidate));
+    candidate
+}
+
+/// Convenience wrapper for [`resolve_non_conflict_component_with`] when conflicts only need to be
+/// tracked against siblings allocated in the same freshly-created directory.
+pub fn resolve_non_conflict_component(
+    name: &str,
+    taken: &mut HashSet<String>,
+    case_insensitive: bool,
+) -> String {
+    resolve_non_conflict_component_with(name, taken, case_insensitive, |_| true)
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// Kotlin `PasteData.clear`: deletes every file the paste owns in managed storage. Files under
@@ -570,8 +674,8 @@ fn strip_dir_prefix(path: &Path, dir: &Path) -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        let norm_path = strip_windows_verbatim_path(&path.to_string_lossy()).replace('/', "\\");
-        let norm_dir = strip_windows_verbatim_path(&dir.to_string_lossy()).replace('/', "\\");
+        let norm_path = strip_windows_verbatim_str(&path.to_string_lossy()).replace('/', "\\");
+        let norm_dir = strip_windows_verbatim_str(&dir.to_string_lossy()).replace('/', "\\");
         let trimmed_dir = norm_dir.trim_end_matches('\\');
         if trimmed_dir.is_empty() {
             return None;
@@ -595,17 +699,6 @@ fn strip_dir_prefix(path: &Path, dir: &Path) -> Option<PathBuf> {
         }
     }
     None
-}
-
-#[cfg(windows)]
-fn strip_windows_verbatim_path(path: &str) -> std::borrow::Cow<'_, str> {
-    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
-        std::borrow::Cow::Owned(format!(r"\\{unc}"))
-    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
-        std::borrow::Cow::Borrowed(rest)
-    } else {
-        std::borrow::Cow::Borrowed(path)
-    }
 }
 
 /// Kotlin `UrlPasteItem.clearRenderingFiles`, for a URL `item`: deletes the generated preview image, under its
@@ -749,7 +842,8 @@ pub fn url_rendering_file_path(
 
 /// Kotlin `PasteFiles.externalFolderName`: returns the leaf folder name when a files/images item
 /// references files stored outside CrossPaste's managed storage directory, or `None` for managed
-/// items. Falls back to `"/"` for a filesystem root path.
+/// items. Falls back to the normalized base path string (e.g. `"/"` or `"C:\\"`) for filesystem
+/// root paths.
 pub fn external_folder_name(item: &PasteItem, provider: &UserDataPathProvider) -> Option<String> {
     let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
         return None;
@@ -758,15 +852,18 @@ pub fn external_folder_name(item: &PasteItem, provider: &UserDataPathProvider) -
         .base_path
         .as_deref()
         .filter(|path| !path.trim().is_empty())?;
-    let base = Path::new(base_str);
-    let managed = provider.resolve(app_file_type(item));
-    if base == managed || base.starts_with(&managed) {
+    let base = normalize_windows_verbatim_path(Path::new(base_str));
+    if provider.contains(&base) {
         return None;
     }
     Some(
         base.file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .filter(|name| !name.is_empty())
+            .or_else(|| {
+                let fallback = base.to_string_lossy().into_owned();
+                (!fallback.is_empty()).then_some(fallback)
+            })
             .unwrap_or_else(|| "/".to_owned()),
     )
 }
@@ -781,23 +878,41 @@ fn app_file_type(item: &PasteItem) -> AppFileType {
 
 /// Kotlin `PasteFiles.getFilePaths`: each listed file of a files or images item, under the
 /// item's `basePath` or else its managed-storage root. Other items list none.
+///
+/// Unsafe relative entries (absolute paths, Windows drive prefixes, `.` / `..` traversal, or NUL
+/// bytes) are skipped so read paths can never escape `base_path`. When an explicit `basePath` is
+/// set on Unix, `\` is preserved as a literal filename character rather than treated as a
+/// separator.
 pub fn get_file_paths(item: &PasteItem, provider: &UserDataPathProvider) -> Vec<PathBuf> {
     let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
         return Vec::new();
     };
+    let has_explicit_base = files
+        .base_path
+        .as_deref()
+        .is_some_and(|path| !path.trim().is_empty());
     let base_path = file_base_path(item, provider).expect("a file item has a base path");
     files
         .relative_path_list
         .iter()
-        .map(|relative_path| {
-            stored_path_segments(relative_path)
-                .into_iter()
-                .fold(base_path.clone(), |path, segment| path.join(segment))
+        .filter_map(|relative_path| {
+            let segments = if has_explicit_base {
+                safe_local_reference_segments(relative_path)?
+            } else {
+                safe_relative_segments(relative_path)?
+            };
+            Some(
+                segments
+                    .into_iter()
+                    .fold(base_path.clone(), |path, segment| path.join(segment)),
+            )
         })
         .collect()
 }
 
 /// Kotlin `resolveBasePath`, with the managed directory as the default.
+/// On Windows, normalizes legacy `\\?\` verbatim prefixes on standard drive/UNC paths so returned
+/// paths remain compatible with WinRT and Shell APIs.
 pub fn file_base_path(item: &PasteItem, provider: &UserDataPathProvider) -> Option<PathBuf> {
     let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
         return None;
@@ -807,7 +922,10 @@ pub fn file_base_path(item: &PasteItem, provider: &UserDataPathProvider) -> Opti
             .base_path
             .as_deref()
             .filter(|path| !path.trim().is_empty())
-            .map_or_else(|| provider.resolve(app_file_type(item)), PathBuf::from),
+            .map_or_else(
+                || provider.resolve(app_file_type(item)),
+                |path| normalize_windows_verbatim_path(Path::new(path)),
+            ),
     )
 }
 
@@ -1003,15 +1121,19 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let outside_file = write(outside.path(), "a.txt");
         let absolute = outside_file.to_string_lossy().into_owned();
-        let item = files_item(std::slice::from_ref(&absolute), None);
+        let item = files_item(
+            &[
+                absolute,
+                r"C:\Users\victim\secret.txt".into(),
+                "../../escape.txt".into(),
+            ],
+            None,
+        );
 
-        // Kotlin's okio resolve would return the absolute path itself; Rust re-roots it
-        let rerooted = stored_path_segments(&absolute)
-            .into_iter()
-            .fold(storage.path().join("files"), |path, segment| {
-                path.join(segment)
-            });
-        assert_eq!(get_file_paths(&item, &provider), [rerooted]);
+        assert!(
+            get_file_paths(&item, &provider).is_empty(),
+            "unsafe absolute, drive-prefixed, and traversal paths must be rejected on read"
+        );
 
         clear_paste_item(&item, true, &provider);
 
@@ -1365,6 +1487,118 @@ mod tests {
             assert_eq!(
                 get_file_paths(&item, &provider),
                 vec![provider.resolve(AppFileType::File).join(&rel)]
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_reference_file_paths_preserve_literal_backslashes_and_colons() {
+        let (_storage, provider) = setup();
+        let base = "/tmp/downloads";
+        let item = files_item(
+            &[
+                r"client\invoice.pdf".into(),
+                "c:notes.txt".into(),
+                "../escape.txt".into(),
+                "/etc/passwd".into(),
+            ],
+            Some(base.into()),
+        );
+        assert_eq!(
+            get_file_paths(&item, &provider),
+            vec![
+                PathBuf::from(base).join(r"client\invoice.pdf"),
+                PathBuf::from(base).join("c:notes.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn external_folder_name_recognizes_full_storage_root_and_symlinks() {
+        let base = tempfile::tempdir().unwrap();
+        let real_storage = base.path().join("real-storage");
+        let files_subdir = real_storage.join("files/app/2026-12-21/7");
+        fs::create_dir_all(&files_subdir).unwrap();
+        let provider = UserDataPathProvider::new(real_storage.clone());
+
+        // An Images item referencing a path under `storage_root/files/...` is still managed.
+        let PasteItem::Files(inner) = files_item(
+            &["photo.png".into()],
+            Some(files_subdir.to_string_lossy().into_owned()),
+        ) else {
+            unreachable!()
+        };
+        assert_eq!(
+            external_folder_name(&PasteItem::Images(inner), &provider),
+            None
+        );
+
+        // External folder returns its leaf folder name.
+        let outside = base.path().join("Downloads");
+        fs::create_dir_all(&outside).unwrap();
+        let ext_item = files_item(
+            &["doc.pdf".into()],
+            Some(outside.to_string_lossy().into_owned()),
+        );
+        assert_eq!(
+            external_folder_name(&ext_item, &provider).as_deref(),
+            Some("Downloads")
+        );
+
+        // Filesystem root falls back to the root path string.
+        let root_item = files_item(&["a.txt".into()], Some("/".into()));
+        assert_eq!(
+            external_folder_name(&root_item, &provider).as_deref(),
+            Some("/")
+        );
+
+        #[cfg(unix)]
+        {
+            let link_storage = base.path().join("storage-link");
+            std::os::unix::fs::symlink(&real_storage, &link_storage).unwrap();
+            let linked_provider = UserDataPathProvider::new(link_storage);
+            let item = files_item(
+                &["doc.pdf".into()],
+                Some(files_subdir.to_string_lossy().into_owned()),
+            );
+            assert_eq!(external_folder_name(&item, &linked_provider), None);
+        }
+    }
+
+    #[test]
+    fn sanitize_component_for_os_sanitizes_windows_illegal_and_reserved_names() {
+        // Dotfiles remain untouched on both Unix and Windows.
+        assert_eq!(sanitize_component_for_os(".bashrc", false), ".bashrc");
+        assert_eq!(sanitize_component_for_os(".bashrc", true), ".bashrc");
+
+        // Colon is sanitized on every OS.
+        assert_eq!(
+            sanitize_component_for_os("Meeting: 2026.mp4", false),
+            "Meeting_ 2026.mp4"
+        );
+        assert_eq!(
+            sanitize_component_for_os("Meeting: 2026.mp4", true),
+            "Meeting_ 2026.mp4"
+        );
+
+        // Windows-illegal characters, trailing spaces/dots, and all Windows reserved device names
+        // are sanitized to safe Windows storage components.
+        for bad in [
+            "what?.txt",
+            "a*b<c>d|e\"f.log",
+            "trailing .",
+            "CON.txt",
+            "NUL",
+            "CONIN$.txt",
+            "CONOUT$",
+            "COM¹.log",
+            "LPT².txt",
+        ] {
+            let sanitized = sanitize_component_for_os(bad, true);
+            assert!(
+                is_safe_storage_component_for_os(&sanitized, true),
+                "expected {bad:?} -> {sanitized:?} to be Windows-safe"
             );
         }
     }

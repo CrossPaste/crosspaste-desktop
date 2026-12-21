@@ -333,6 +333,13 @@ AND EXISTS (SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState = 0)",
         update_file_path(&self.database.connection(), paste, true)
     }
 
+    /// Updates a `LOADING` file-receive row's stored items (for example after local sanitization
+    /// or case-collision deduplication of incoming filenames). Returns `false` if the row is no
+    /// longer in `LOADING` state.
+    pub fn update_loading_file_path(&self, paste: &PasteData) -> Result<bool> {
+        update_file_path(&self.database.connection(), paste, true)
+    }
+
     /// Kotlin `PastePullCursorManager.removeDevice`: forget what was pulled from a removed
     /// peer (both cursors and its pending receipts), so pairing again starts afresh. Pastes
     /// already received are kept.
