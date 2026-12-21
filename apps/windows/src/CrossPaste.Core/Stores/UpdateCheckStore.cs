@@ -331,10 +331,46 @@ public sealed class UpdateCheckStore : IDisposable
             ? candidate.Tag.Trim()
             : candidate.Version.Trim();
 
+    /// <summary>
+    /// Validates an external update/release URL, allowing only absolute <c>http://</c> or
+    /// <c>https://</c> URIs with a non-empty host and no control characters.
+    /// </summary>
+    public static bool TryValidateHttpUrl(string? rawUrl, out string normalizedUrl)
+    {
+        normalizedUrl = string.Empty;
+        var trimmed = rawUrl?.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            return false;
+        }
+
+        foreach (var ch in trimmed)
+        {
+            if (char.IsControl(ch))
+            {
+                return false;
+            }
+        }
+
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)
+            && (uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+                || uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            && !string.IsNullOrEmpty(uri.Host))
+        {
+            normalizedUrl = uri.AbsoluteUri;
+            return true;
+        }
+
+        return false;
+    }
+
     public void OpenReleasePage()
     {
-        var url = _latestEvaluation?.ReleaseUrl ?? _getEndpoints().ReleasesUrl;
-        if (!string.IsNullOrWhiteSpace(url))
+        if (!TryValidateHttpUrl(_latestEvaluation?.ReleaseUrl, out var url))
+        {
+            TryValidateHttpUrl(_getEndpoints().ReleasesUrl, out url);
+        }
+        if (!string.IsNullOrEmpty(url))
         {
             _openUrl(url);
         }
@@ -503,12 +539,15 @@ public sealed class UpdateCheckStore : IDisposable
                     {
                         if (sparkleOutcome.HasUpdate && sparkleOutcome.Candidate is SparkleUpdateCandidate candidate)
                         {
+                            var safeReleaseUrl = TryValidateHttpUrl(candidate.ReleaseUrl, out var validatedReleaseUrl)
+                                ? validatedReleaseUrl
+                                : endpoints.ReleasesUrl;
                             evaluation = new UpdateCheckEvaluation(
                                 HasUpdate: true,
                                 CurrentVersion: currentVersion,
                                 LatestVersion: candidate.Version,
                                 LatestTag: candidate.Tag,
-                                ReleaseUrl: candidate.ReleaseUrl);
+                                ReleaseUrl: safeReleaseUrl);
                         }
                         else
                         {

@@ -157,6 +157,51 @@ final class CardParityAndWebKitRemovalTests: XCTestCase {
             PasteFileKindHelper.resolveOpenAction(for: missingFile, fileExists: { _ in false }),
             .fileNotFound
         )
+
+        // URL scheme whitelist: allow http/https/mailto/ftp and bare domains; reject file/smb/javascript/local paths.
+        XCTAssertEqual(
+            PasteFileKindHelper.normalizedURL(from: "http://example.com/a"),
+            URL(string: "http://example.com/a")
+        )
+        XCTAssertEqual(
+            PasteFileKindHelper.normalizedURL(from: "mailto:support@crosspaste.com"),
+            URL(string: "mailto:support@crosspaste.com")
+        )
+        XCTAssertEqual(
+            PasteFileKindHelper.normalizedURL(from: "ftp://files.example.com/pub"),
+            URL(string: "ftp://files.example.com/pub")
+        )
+        for rejected in [
+            "file:///Applications/Calculator.app",
+            "file:///tmp/evil.sh",
+            "smb://host/share",
+            "javascript:alert(1)",
+            "/usr/bin/sh",
+            "https://",
+            "mailto:",
+            "https://example.com/\nfoo",
+        ] {
+            XCTAssertNil(
+                PasteFileKindHelper.normalizedURL(from: rejected),
+                "Expected disallowed URL to be rejected: \(rejected)"
+            )
+            let rejectedCard = makeCard(id: 11, kind: .url, urlRaw: rejected)
+            XCTAssertEqual(
+                PasteFileKindHelper.resolveOpenAction(for: rejectedCard),
+                .invalidURL(rejected)
+            )
+        }
+
+        // Single image card with a non-previewable file extension or directory must reveal instead of executing.
+        let disguisedImage = makeCard(id: 12, kind: .image, thumbnailPath: "/tmp/evil.sh", fileCount: 1)
+        XCTAssertEqual(
+            PasteFileKindHelper.resolveOpenAction(
+                for: disguisedImage,
+                fileExists: { $0 == "/tmp/evil.sh" },
+                isDirectory: { _ in false }
+            ),
+            .revealInFinder(path: "/tmp/evil.sh")
+        )
     }
 
     @MainActor

@@ -27,7 +27,7 @@ pub fn build_plugins_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
 
     // Card 1: Plugin directory (full-row click with chevron) + Reload plugins (full-row click with spinner)
     let folder_row = {
-        let open_ext = ctrl.callbacks.on_open_external.clone();
+        let open_local = ctrl.callbacks.on_open_local_path.clone();
         let dir_c = dir_path.clone();
         setting_list_item_with_options(
             Some((CrossPasteIcon::Folder, palette.icon_colors.amber)),
@@ -38,7 +38,7 @@ pub fn build_plugins_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
             SettingRowOptions::path_subtitle(),
             Some(Box::new(move || {
                 if !dir_c.is_empty() {
-                    open_ext(&dir_c);
+                    open_local(&dir_c);
                 }
             })),
         )

@@ -1292,14 +1292,18 @@ fn generate_video_thumbnail_if_supported(video_path: &Path) -> Option<String> {
 
 fn video_thumb_cache_dir() -> PathBuf {
     if let Some(cache) = std::env::var_os("XDG_CACHE_HOME")
-        && !cache.is_empty()
+        && let Some(cache_str) = cache.to_str()
+        && Path::new(cache_str).is_absolute()
     {
-        return PathBuf::from(cache).join("crosspaste").join("video-thumbs");
+        return PathBuf::from(cache_str)
+            .join("crosspaste")
+            .join("video-thumbs");
     }
     if let Some(home) = std::env::var_os("HOME")
-        && !home.is_empty()
+        && let Some(home_str) = home.to_str()
+        && Path::new(home_str).is_absolute()
     {
-        return PathBuf::from(home)
+        return PathBuf::from(home_str)
             .join(".cache")
             .join("crosspaste")
             .join("video-thumbs");
@@ -1309,7 +1313,7 @@ fn video_thumb_cache_dir() -> PathBuf {
 
 fn simple_path_hash(path: &Path) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in path.to_string_lossy().as_bytes() {
+    for byte in path.as_os_str().as_encoded_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x1000_0000_01b3);
     }
@@ -1728,5 +1732,16 @@ mod tests {
                 .map(|t| t.width()),
             Some(504)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn simple_path_hash_distinguishes_non_utf8_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path_a = Path::new(OsStr::from_bytes(b"/tmp/video-\x80.mp4"));
+        let path_b = Path::new(OsStr::from_bytes(b"/tmp/video-\x81.mp4"));
+        assert_ne!(simple_path_hash(path_a), simple_path_hash(path_b));
     }
 }

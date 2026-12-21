@@ -805,7 +805,7 @@ public enum MainWindowDropExtractor {
                 group.enter()
                 provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
                     defer { group.leave() }
-                    if let fileURL = decodeURL(from: item), fileURL.isFileURL {
+                    if let fileURL = decodeURL(from: item), isLocalFileURL(fileURL) {
                         collector.setFilePath(fileURL.path, index: index)
                     }
                 }
@@ -827,7 +827,11 @@ public enum MainWindowDropExtractor {
                         collector.setFallbackImageBytes(data, index: index)
                     } else if let image = item as? NSImage, let tiff = image.tiffRepresentation {
                         collector.setFallbackImageBytes(tiff, index: index)
-                    } else if let url = item as? URL, let data = try? Data(contentsOf: url), !data.isEmpty {
+                    } else if let url = item as? URL,
+                              isLocalFileURL(url),
+                              let data = try? Data(contentsOf: url),
+                              !data.isEmpty
+                    {
                         collector.setFallbackImageBytes(data, index: index)
                     }
                 }
@@ -882,6 +886,15 @@ public enum MainWindowDropExtractor {
             completion(collector.build(source: source))
         }
         return true
+    }
+
+    /// Returns `true` only for `file://` URLs targeting the local host (empty host or
+    /// case-insensitive `localhost`), rejecting remote-host `file://otherhost/...` URLs whose
+    /// `.path` would otherwise silently resolve as a local filesystem path.
+    public static func isLocalFileURL(_ url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        guard let host = url.host, !host.isEmpty else { return true }
+        return host.caseInsensitiveCompare("localhost") == .orderedSame
     }
 
     private static func decodeURL(from item: NSSecureCoding?) -> URL? {

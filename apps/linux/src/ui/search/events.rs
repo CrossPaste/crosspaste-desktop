@@ -268,7 +268,7 @@ impl ShellController {
                     self.show_toast(&msg, None, NotificationMessageType::Error, 4_000);
                 }
                 UiEvent::OpenExternal(target) => {
-                    self.open_external_target(&target);
+                    self.open_local_path(&target);
                 }
                 UiEvent::Tray(action) => match action {
                     tray::TrayAction::ToggleWindow { activation_token } => {
@@ -302,7 +302,7 @@ impl ShellController {
                     tray::TrayAction::OpenFaq => {
                         let url =
                             CrossPasteWebUrl::faq_url(self.stores.locale.borrow().locale_code());
-                        self.open_external_target(&url);
+                        self.open_external_url(&url);
                     }
                     tray::TrayAction::Quit => {
                         self.quit_application();
@@ -571,7 +571,7 @@ impl ShellController {
                 UiEvent::PluginFinished(result) => match result {
                     Ok(run_res) => {
                         if let Some(url) = run_res.opened_url {
-                            self.open_external_target(&url);
+                            self.open_external_url(&url);
                         }
                     }
                     Err(err) => {

@@ -3,7 +3,7 @@
 //! and Windows `StorageViews.cs`).
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 
 use crosspaste_ui_core::{NotificationMessageType, PasteKind, TextArg};
@@ -363,7 +363,7 @@ fn open_import_file_picker(ctrl: &Rc<MainWindowController>) {
         &ctrl.translate("cancel"),
         Some(("CrossPaste Archive (*.data)", "*.data")),
         Box::new(move |path| {
-            c.select_import_file(PathBuf::from(path));
+            c.select_import_file(path);
         }),
     );
 }

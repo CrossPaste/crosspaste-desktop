@@ -180,10 +180,28 @@ extension SparkleUpdaterBridge: SPUUpdaterDelegate {
         config.feedURLString
     }
 
+    /// Validates an external update/release page URL from Sparkle appcast or metadata feeds,
+    /// allowing only absolute `http://` or `https://` URLs with a non-empty host.
+    public nonisolated static func validatedHttpURLString(from raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let host = url.host,
+              !host.isEmpty
+        else {
+            return nil
+        }
+        return url.absoluteString
+    }
+
     nonisolated public func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
         let displayVersion = item.displayVersionString
         let versionString = item.versionString
-        let infoURL = item.infoURL?.absoluteString ?? item.releaseNotesURL?.absoluteString
+        let validatedURL = Self.validatedHttpURLString(from: item.infoURL?.absoluteString)
+            ?? Self.validatedHttpURLString(from: item.releaseNotesURL?.absoluteString)
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -192,7 +210,7 @@ extension SparkleUpdaterBridge: SPUUpdaterDelegate {
                 currentVersion: self.config.currentVersion,
                 latestVersion: displayVersion.isEmpty ? versionString : displayVersion,
                 latestTag: versionString,
-                releaseUrl: infoURL ?? self.config.releasesPageURL
+                releaseUrl: validatedURL ?? self.config.releasesPageURL
             )
             self.onUpdateAvailabilityChanged?(eval)
         }

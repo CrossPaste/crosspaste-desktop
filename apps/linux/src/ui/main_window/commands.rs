@@ -346,7 +346,7 @@ impl MainWindowController {
         self.spawn_open_share_target_with(
             platform,
             target_url,
-            crate::platform::portal_settings::open_external_target,
+            crate::platform::portal_settings::open_external_url,
         );
     }
 

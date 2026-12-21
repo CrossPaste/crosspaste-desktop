@@ -125,7 +125,7 @@ impl ShellController {
                 Rc::new(move || {
                     if let Some(shell) = w.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
                         let locale = shell.stores.locale.borrow().locale_code().to_owned();
-                        shell.open_external_target(&CrossPasteWebUrl::tutorial_url(&locale));
+                        shell.open_external_url(&CrossPasteWebUrl::tutorial_url(&locale));
                         shell.top_bar.set_tutorial_visible(false);
                         let _ = shell.shell_coordinator.update_settings(SettingsPatch {
                             show_tutorial: Some(false),
@@ -532,6 +532,7 @@ impl ShellController {
         let shell_quit = Rc::downgrade(self);
         let shell_hidden = Rc::downgrade(self);
         let shell_ext = Rc::downgrade(self);
+        let shell_local = Rc::downgrade(self);
         let shell_prev = Rc::downgrade(self);
         let shell_end = Rc::downgrade(self);
         let shell_upd = Rc::downgrade(self);
@@ -559,7 +560,12 @@ impl ShellController {
             }),
             on_open_external: Rc::new(move |target| {
                 if let Some(shell) = shell_ext.upgrade() {
-                    shell.open_external_target(target);
+                    shell.open_external_url(target);
+                }
+            }),
+            on_open_local_path: Rc::new(move |path| {
+                if let Some(shell) = shell_local.upgrade() {
+                    shell.open_local_path(path);
                 }
             }),
             on_preview_search_height: Rc::new(move |height| {

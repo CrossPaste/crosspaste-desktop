@@ -598,10 +598,9 @@ internal sealed class FloatingPastePanelWindow : Window
                     {
                         _rowIconCache.Clear();
                     }
-                    bitmap = new BitmapImage(new Uri(card.SourceIconPath))
-                    {
-                        DecodePixelWidth = 64,
-                    };
+                    bitmap = CardMediaServices.LoadLocalBitmapImage(
+                        card.SourceIconPath,
+                        decodePixelWidth: 64);
                     _rowIconCache[card.SourceIconPath] = bitmap;
                 }
                 var image = new Image

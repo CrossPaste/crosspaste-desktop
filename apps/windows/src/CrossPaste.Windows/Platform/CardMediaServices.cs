@@ -1806,4 +1806,40 @@ internal static class CardMediaServices
             _ = DestroyIcon(shfi.hIcon);
         }
     }
+
+    /// <summary>
+    /// Loads a local image file into a <see cref="BitmapImage"/> via <see cref="FileStream"/> and
+    /// <see cref="BitmapSource.SetSource"/> instead of <c>new BitmapImage(new Uri(path))</c>,
+    /// avoiding WinRT URI failures on extended-length (<c>\\?\</c>) paths or filenames containing
+    /// <c>#</c> or <c>%</c>. Must be called on the UI thread.
+    /// </summary>
+    public static BitmapImage LoadLocalBitmapImage(string path, int? decodePixelWidth = null)
+    {
+        const long maxLocalImageBytes = 16 * 1024 * 1024;
+        using var fileStream = new FileStream(
+            path,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete);
+        if (fileStream.Length <= 0 || fileStream.Length > maxLocalImageBytes)
+        {
+            throw new InvalidDataException($"Local image file size out of bounds: {fileStream.Length}");
+        }
+
+        using var ms = new MemoryStream((int)fileStream.Length);
+        fileStream.CopyTo(ms);
+        ms.Position = 0;
+        using var ras = ms.AsRandomAccessStream();
+
+        var bitmap = new BitmapImage
+        {
+            CreateOptions = BitmapCreateOptions.None,
+        };
+        if (decodePixelWidth is > 0)
+        {
+            bitmap.DecodePixelWidth = decodePixelWidth.Value;
+        }
+        bitmap.SetSource(ras);
+        return bitmap;
+    }
 }

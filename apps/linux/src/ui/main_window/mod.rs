@@ -68,6 +68,7 @@ pub struct MainWindowCallbacks {
     pub on_quit: Rc<dyn Fn()>,
     pub on_hidden: Rc<dyn Fn()>,
     pub on_open_external: Rc<dyn Fn(&str)>,
+    pub on_open_local_path: Rc<dyn Fn(&str)>,
     pub on_preview_search_height: Rc<dyn Fn(u32)>,
     pub on_end_preview_search_height: Rc<dyn Fn()>,
     pub on_check_for_updates: Rc<dyn Fn()>,

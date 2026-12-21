@@ -48,11 +48,32 @@ pub fn format_trigger_command(action: ShortcutAction) -> String {
 }
 
 /// Pure helper formatting `<executable> --trigger <action_key>` with minimal POSIX quoting when
-/// the executable path contains whitespace or shell metacharacters.
+/// the executable path is empty or contains whitespace or shell metacharacters.
 pub fn format_trigger_command_for_executable(executable: &str, action: ShortcutAction) -> String {
-    let needs_quotes = executable
-        .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '`'));
+    let needs_quotes = executable.is_empty()
+        || executable.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\''
+                        | '\\'
+                        | '$'
+                        | '`'
+                        | '('
+                        | ')'
+                        | '&'
+                        | ';'
+                        | '|'
+                        | '<'
+                        | '>'
+                        | '#'
+                        | '*'
+                        | '?'
+                        | '~'
+                        | '\n'
+                        | '\r'
+                )
+        });
     let quoted_exe = if needs_quotes {
         let escaped = executable.replace('\'', "'\\''");
         format!("'{escaped}'")
@@ -341,6 +362,20 @@ mod tests {
                 ShortcutAction::PastePlainText
             ),
             "'/home/user/My Apps/crosspaste-linux' --trigger paste_plain_text"
+        );
+        assert_eq!(
+            format_trigger_command_for_executable(
+                "/opt/app(v3)&beta;1/crosspaste-linux",
+                ShortcutAction::ShowSearch
+            ),
+            "'/opt/app(v3)&beta;1/crosspaste-linux' --trigger show_search"
+        );
+        assert_eq!(
+            format_trigger_command_for_executable(
+                "/opt/a|b<c>d#e*f?g~h/crosspaste-linux",
+                ShortcutAction::ShowMain
+            ),
+            "'/opt/a|b<c>d#e*f?g~h/crosspaste-linux' --trigger show_main"
         );
     }
 

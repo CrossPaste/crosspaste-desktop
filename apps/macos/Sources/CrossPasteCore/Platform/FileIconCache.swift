@@ -20,9 +20,14 @@ public enum PasteOpenAction: Equatable, Sendable {
 }
 
 public enum PasteFileKindHelper {
+    /// Allowed external URL schemes matching Windows `OpenTargetResolver` and Linux `portal_settings`.
+    private static let allowedURLSchemes: Set<String> = [
+        "http", "https", "mailto", "ftp",
+    ]
+
     /// Image extensions previewable directly by default OS apps, matching Kotlin `FileUtils.canPreviewImage`.
     private static let previewableImageExtensions: Set<String> = [
-        "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "ico", "svg",
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "ico", "svg", "avif",
     ]
 
     public static func canPreviewImage(path: String) -> Bool {
@@ -35,14 +40,49 @@ public enum PasteFileKindHelper {
         return canPreviewImage(path: path) || VideoThumbnailCache.isVideoFile(path: path)
     }
 
-    /// Normalizes a raw URL string similarly to Kotlin `UrlUtils.normalizeUrl`.
+    /// Normalizes a raw URL string similarly to Kotlin `UrlUtils.normalizeUrl`, enforcing an
+    /// explicit scheme whitelist (`http`, `https`, `mailto`, `ftp`) so clipboard URL cards can
+    /// never invoke local apps (`file://`), network shares (`smb://`), or script handlers.
     public static func normalizedURL(from raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.isEmpty,
+              !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+        else {
+            return nil
+        }
         if let url = URL(string: trimmed), let scheme = url.scheme, !scheme.isEmpty {
+            let lowerScheme = scheme.lowercased()
+            guard allowedURLSchemes.contains(lowerScheme) else {
+                return nil
+            }
+            if lowerScheme == "mailto" {
+                guard trimmed.count > "mailto:".count,
+                      !trimmed.contains(where: { $0.isWhitespace })
+                else {
+                    return nil
+                }
+                return url
+            }
+            guard let host = url.host, !host.isEmpty else {
+                return nil
+            }
             return url
         }
-        return URL(string: "https://\(trimmed)")
+        // Bare host/path without an explicit scheme (e.g., "crosspaste.com/docs").
+        guard !trimmed.contains(":"),
+              !trimmed.hasPrefix("/"),
+              !trimmed.contains(where: { $0.isWhitespace }),
+              trimmed.contains(".")
+        else {
+            return nil
+        }
+        guard let url = URL(string: "https://\(trimmed)"),
+              let host = url.host,
+              !host.isEmpty
+        else {
+            return nil
+        }
+        return url
     }
 
     /// Resolves the 1:1 Kotlin `DesktopUISupport.openPasteData` action for a paste card.
@@ -77,7 +117,7 @@ public enum PasteFileKindHelper {
                 return .fileNotFound
             }
             let totalCount = max(candidates.count, Int(card.fileCount ?? 1))
-            if totalCount == 1 {
+            if totalCount == 1 && !isDirectory(first) && canPreviewImage(path: first) {
                 return .openFileWithDefaultApp(path: first)
             }
             return .revealInFinder(path: first)
@@ -86,7 +126,8 @@ public enum PasteFileKindHelper {
             guard let first = candidates.first, fileExists(first) else {
                 return .fileNotFound
             }
-            if shouldOpenDirectly(path: first, isDirectory: isDirectory(first)) {
+            let totalCount = max(candidates.count, Int(card.fileCount ?? 1))
+            if totalCount == 1 && shouldOpenDirectly(path: first, isDirectory: isDirectory(first)) {
                 return .openFileWithDefaultApp(path: first)
             }
             return .revealInFinder(path: first)

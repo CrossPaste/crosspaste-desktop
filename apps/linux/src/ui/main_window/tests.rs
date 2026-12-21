@@ -111,6 +111,7 @@ fn dummy_callbacks() -> MainWindowCallbacks {
         on_quit: Rc::new(|| {}),
         on_hidden: Rc::new(|| {}),
         on_open_external: Rc::new(|_| {}),
+        on_open_local_path: Rc::new(|_| {}),
         on_preview_search_height: Rc::new(|_| {}),
         on_end_preview_search_height: Rc::new(|| {}),
         on_check_for_updates: Rc::new(|| {}),

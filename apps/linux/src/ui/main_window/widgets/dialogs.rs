@@ -304,7 +304,7 @@ pub fn open_file_chooser(
     confirm_label: &str,
     cancel_label: &str,
     pattern: Option<(&str, &str)>,
-    on_selected: Box<dyn FnOnce(String)>,
+    on_selected: Box<dyn FnOnce(std::path::PathBuf)>,
 ) {
     open_file_chooser_in_dir(
         parent,
@@ -327,7 +327,7 @@ pub fn open_file_chooser_in_dir(
     cancel_label: &str,
     pattern: Option<(&str, &str)>,
     initial_dir: Option<&std::path::Path>,
-    on_selected: Box<dyn FnOnce(String)>,
+    on_selected: Box<dyn FnOnce(std::path::PathBuf)>,
 ) {
     let chooser = gtk4::FileChooserNative::new(
         Some(title),
@@ -360,7 +360,7 @@ pub fn open_file_chooser_in_dir(
             && let Some(path) = file.path()
             && let Some(cb) = cb_cell.borrow_mut().take()
         {
-            cb(path.to_string_lossy().into_owned());
+            cb(path);
         }
         dlg.destroy();
         keep_alive.borrow_mut().take();
