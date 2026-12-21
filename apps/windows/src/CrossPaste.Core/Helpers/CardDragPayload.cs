@@ -65,7 +65,7 @@ public static class CardDragPayloadBuilder
             case PasteKind.Color:
             {
                 var hex = card.ColorArgb is int argb
-                    ? ColorFormatting.ToHexString(argb)
+                    ? ColorFormatting.ToKotlinRgbaHexString(argb)
                     : card.Preview;
                 return string.IsNullOrEmpty(hex)
                     ? CardDragPayload.Empty

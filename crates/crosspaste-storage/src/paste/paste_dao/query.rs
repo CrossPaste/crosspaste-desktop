@@ -126,37 +126,37 @@ pub struct PasteResourceInfo {
 
 impl PasteResourceInfo {
     fn add_item(&mut self, item: &PasteItem) {
-        let size = item.size();
-        self.paste_count += 1;
-        self.paste_size += size;
+        let size = item.size().max(0);
+        self.paste_count = self.paste_count.saturating_add(1);
+        self.paste_size = self.paste_size.saturating_add(size);
         match item {
             PasteItem::Text(_) => {
-                self.text_count += 1;
-                self.text_size += size;
+                self.text_count = self.text_count.saturating_add(1);
+                self.text_size = self.text_size.saturating_add(size);
             }
             PasteItem::Color(_) => {
-                self.color_count += 1;
-                self.color_size += size;
+                self.color_count = self.color_count.saturating_add(1);
+                self.color_size = self.color_size.saturating_add(size);
             }
             PasteItem::Url(_) => {
-                self.url_count += 1;
-                self.url_size += size;
+                self.url_count = self.url_count.saturating_add(1);
+                self.url_size = self.url_size.saturating_add(size);
             }
             PasteItem::Html(_) => {
-                self.html_count += 1;
-                self.html_size += size;
+                self.html_count = self.html_count.saturating_add(1);
+                self.html_size = self.html_size.saturating_add(size);
             }
             PasteItem::Rtf(_) => {
-                self.rtf_count += 1;
-                self.rtf_size += size;
+                self.rtf_count = self.rtf_count.saturating_add(1);
+                self.rtf_size = self.rtf_size.saturating_add(size);
             }
             PasteItem::Images(_) => {
-                self.image_count += 1;
-                self.image_size += size;
+                self.image_count = self.image_count.saturating_add(1);
+                self.image_size = self.image_size.saturating_add(size);
             }
             PasteItem::Files(_) => {
-                self.file_count += 1;
-                self.file_size += size;
+                self.file_count = self.file_count.saturating_add(1);
+                self.file_size = self.file_size.saturating_add(size);
             }
         }
     }
@@ -462,7 +462,7 @@ ORDER BY createTime ASC, id ASC
 LIMIT :limit"
         );
         let mut statement = conn.prepare(&sql)?;
-        let mut cumulative_size = 0;
+        let mut cumulative_size: i64 = 0;
         let (mut after_time, mut after_id) = (-1_i64, -1_i64);
         loop {
             let batch: Vec<(i64, i64, i64)> = statement
@@ -479,7 +479,7 @@ LIMIT :limit"
                 return Ok(None);
             };
             for (id, create_time, size) in batch {
-                cumulative_size += size;
+                cumulative_size = cumulative_size.saturating_add(size.max(0));
                 if cumulative_size >= target_size {
                     return Ok(Some(PasteCursor::new(create_time, id)));
                 }

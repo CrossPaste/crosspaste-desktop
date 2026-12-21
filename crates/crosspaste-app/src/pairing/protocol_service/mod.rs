@@ -123,6 +123,10 @@ pub struct PairingProtocolV3Service {
     is_pairing_v3_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
     timings: PairingV3Timings,
     now_epoch_millis: Clock,
+    /// Monotonic clock governing PIN rotation waits and local deadline comparisons. Defaults to
+    /// `now_epoch_millis` for deterministic unit tests; production injects
+    /// [`crate::pairing::monotonic_clock`].
+    monotonic_clock: Clock,
     acceptor_runtimes: Mutex<HashMap<String, Arc<AcceptorRuntime>>>,
     initiator_runtimes: Mutex<HashMap<String, Arc<InitiatorRuntime>>>,
     maintenance_task: Mutex<Option<JoinHandle<()>>>,
@@ -143,6 +147,7 @@ impl PairingProtocolV3Service {
         timings: PairingV3Timings,
         now_epoch_millis: Clock,
     ) -> Self {
+        let monotonic_clock = now_epoch_millis.clone();
         Self {
             app_info,
             transport,
@@ -155,10 +160,16 @@ impl PairingProtocolV3Service {
             is_pairing_v3_enabled,
             timings,
             now_epoch_millis,
+            monotonic_clock,
             acceptor_runtimes: Mutex::default(),
             initiator_runtimes: Mutex::default(),
             maintenance_task: Mutex::default(),
         }
+    }
+
+    pub fn with_monotonic_clock(mut self, monotonic_clock: Clock) -> Self {
+        self.monotonic_clock = monotonic_clock;
+        self
     }
 
     pub fn acceptance_window(&self) -> &Arc<PairingAcceptanceWindow> {

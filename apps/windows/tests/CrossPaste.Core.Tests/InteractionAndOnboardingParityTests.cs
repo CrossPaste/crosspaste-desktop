@@ -105,15 +105,15 @@ public sealed class InteractionAndOnboardingParityTests
     [Trait("Category", "FfiSmoke")]
     public void CardDragPayload_ColorCardBuildsHexWithoutDetailFetch()
     {
-        var opaqueColor = MakeCard(2, PasteKind.Color, "#336699") with { ColorArgb = unchecked((int)0xFF336699) };
+        var opaqueColor = MakeCard(2, PasteKind.Color, "#336699FF") with { ColorArgb = unchecked((int)0xFF336699) };
         Assert.False(CardDragPayloadBuilder.RequiresDetailFetch(opaqueColor));
         var opaquePayload = CardDragPayloadBuilder.Build(opaqueColor, detail: null);
         Assert.True(opaquePayload.HasPayload);
-        Assert.Equal("#336699", opaquePayload.Text);
+        Assert.Equal("#336699FF", opaquePayload.Text);
 
-        var translucent = MakeCard(3, PasteKind.Color, "#80336699") with { ColorArgb = unchecked((int)0x80336699) };
+        var translucent = MakeCard(3, PasteKind.Color, "#33669980") with { ColorArgb = unchecked((int)0x80336699) };
         var translucentPayload = CardDragPayloadBuilder.Build(translucent, detail: null);
-        Assert.Equal("#80336699", translucentPayload.Text);
+        Assert.Equal("#33669980", translucentPayload.Text);
     }
 
     [Fact]

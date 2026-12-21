@@ -37,6 +37,7 @@ pub struct WindowView {
 #[derive(Default)]
 struct WindowState {
     open_until: i64,
+    open_until_mono: i64,
     proof_failures: u32,
     in_flight_proofs: u32,
     locked: bool,
@@ -47,6 +48,9 @@ struct WindowState {
 pub struct PairingAcceptanceWindow {
     max_proof_failures: u32,
     now_epoch_millis: Clock,
+    /// Monotonic clock governing [`Self::is_open`]. Defaults to `now_epoch_millis` so unit tests
+    /// using `ManualClock` stay deterministic; production injects [`crate::pairing::monotonic_clock`].
+    monotonic_clock: Clock,
     /// The security source of truth. Kotlin uses a CAS loop on one atomic value; a mutex gives
     /// the same all-or-nothing transitions.
     state: Mutex<WindowState>,
@@ -59,9 +63,11 @@ impl PairingAcceptanceWindow {
             max_proof_failures > 0,
             "max_proof_failures must be positive"
         );
+        let monotonic_clock = now_epoch_millis.clone();
         Self {
             max_proof_failures,
             now_epoch_millis,
+            monotonic_clock,
             state: Mutex::default(),
             view: watch::Sender::new(WindowView::default()),
         }
@@ -71,6 +77,13 @@ impl PairingAcceptanceWindow {
         Self::new(MAX_ACCEPTOR_PROOF_FAILURES, now_epoch_millis)
     }
 
+    /// Uses a separate monotonic clock for authorization checks (`is_open`) while keeping wall
+    /// epoch millis in [`WindowView::open_until`] for UI display.
+    pub fn with_monotonic_clock(mut self, monotonic_clock: Clock) -> Self {
+        self.monotonic_clock = monotonic_clock;
+        self
+    }
+
     pub fn subscribe(&self) -> watch::Receiver<WindowView> {
         self.view.subscribe()
     }
@@ -78,15 +91,18 @@ impl PairingAcceptanceWindow {
     /// Opens or renews the window. `Local` always succeeds and resets the budget and lock;
     /// `Remote` is refused (returns false, no change) while locked and otherwise only renews.
     pub fn open(&self, source: WindowOpenSource, duration_millis: i64) -> bool {
-        let open_until = (self.now_epoch_millis)() + duration_millis;
+        let open_until = (self.now_epoch_millis)().saturating_add(duration_millis);
+        let open_until_mono = (self.monotonic_clock)().saturating_add(duration_millis);
         self.update(|state| match source {
             WindowOpenSource::Remote if state.locked => false,
             WindowOpenSource::Remote => {
                 state.open_until = open_until;
+                state.open_until_mono = open_until_mono;
                 true
             }
             WindowOpenSource::Local => {
                 state.open_until = open_until;
+                state.open_until_mono = open_until_mono;
                 state.proof_failures = 0;
                 state.locked = false;
                 true
@@ -98,21 +114,26 @@ impl PairingAcceptanceWindow {
     /// keep-alive), so keeping the screen open does not refill a guess budget. No-op while
     /// locked.
     pub fn extend(&self, duration_millis: i64) {
-        let open_until = (self.now_epoch_millis)() + duration_millis;
+        let open_until = (self.now_epoch_millis)().saturating_add(duration_millis);
+        let open_until_mono = (self.monotonic_clock)().saturating_add(duration_millis);
         self.update(|state| {
             if !state.locked {
                 state.open_until = open_until;
+                state.open_until_mono = open_until_mono;
             }
         });
     }
 
     pub fn close(&self) {
-        self.update(|state| state.open_until = 0);
+        self.update(|state| {
+            state.open_until = 0;
+            state.open_until_mono = 0;
+        });
     }
 
     pub fn is_open(&self) -> bool {
         let state = self.lock();
-        !state.locked && (self.now_epoch_millis)() < state.open_until
+        !state.locked && (self.monotonic_clock)() < state.open_until_mono
     }
 
     pub fn is_locked(&self) -> bool {
@@ -144,6 +165,7 @@ impl PairingAcceptanceWindow {
             if state.proof_failures >= self.max_proof_failures {
                 state.locked = true;
                 state.open_until = 0;
+                state.open_until_mono = 0;
             }
             !was_locked && state.locked
         })
@@ -374,5 +396,26 @@ mod tests {
             assert!(writer.join().unwrap());
         });
         assert_eq!(view.borrow().open_until, DURATION);
+    }
+
+    #[test]
+    fn monotonic_clock_isolates_is_open_from_wall_clock_jumps() {
+        let wall = ManualClock::default();
+        let mono = ManualClock::default();
+        wall.advance(1_700_000_000_000);
+        mono.advance(1_000);
+        let window =
+            PairingAcceptanceWindow::new(3, wall.clock()).with_monotonic_clock(mono.clock());
+        assert!(window.open(WindowOpenSource::Local, DURATION));
+        assert!(window.is_open());
+
+        // Forward wall-clock jump does not close the window early.
+        wall.advance(DURATION * 10);
+        assert!(window.is_open());
+
+        // Backward wall-clock jump does not extend the window past monotonic expiry.
+        wall.advance(-DURATION * 20);
+        mono.advance(DURATION);
+        assert!(!window.is_open());
     }
 }

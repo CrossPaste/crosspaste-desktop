@@ -133,7 +133,7 @@ pub enum MainEvent {
     },
     DeviceRefreshFinished {
         app_instance_id: String,
-        started_at_ms: i64,
+        started_at: std::time::Instant,
     },
     PairingStartFinished {
         peer_app_instance_id: String,

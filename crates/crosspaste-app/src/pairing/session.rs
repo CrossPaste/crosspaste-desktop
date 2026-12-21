@@ -45,14 +45,18 @@ pub struct PairingSession {
     pub token_generation: i64,
     pub pin: Option<Zeroizing<String>>,
     pub pin_expires_at: i64,
+    pub pin_expires_at_mono: i64,
     pub generation_frozen_until: i64,
+    pub generation_frozen_until_mono: i64,
     pub proof_attempts: u32,
     pub pake_session: Option<Arc<Spake2Session>>,
     pub session_keys: Option<Arc<PairingSessionKeys>>,
     pub transcript_hash: Option<Vec<u8>>,
     pub state: PairingSessionState,
     pub created_at: i64,
+    pub created_at_mono: i64,
     pub expires_at: i64,
+    pub expires_at_mono: i64,
 }
 
 impl PairingSession {
@@ -60,10 +64,11 @@ impl PairingSession {
         !self.state.is_terminal()
     }
 
-    /// Whether the current PIN generation is usable at `now`: within its lifetime, or within the
-    /// grace freeze a PAKE first message obtained before it expired.
-    pub fn is_pin_usable(&self, now_epoch_millis: i64) -> bool {
-        now_epoch_millis < self.pin_expires_at || now_epoch_millis < self.generation_frozen_until
+    /// Whether the current PIN generation is usable at monotonic `now_mono_millis`: within its
+    /// lifetime, or within the grace freeze a PAKE first message obtained before it expired.
+    pub fn is_pin_usable(&self, now_mono_millis: i64) -> bool {
+        now_mono_millis < self.pin_expires_at_mono
+            || now_mono_millis < self.generation_frozen_until_mono
     }
 
     /// Detaches the secret material (PIN, session keys, PAKE session).

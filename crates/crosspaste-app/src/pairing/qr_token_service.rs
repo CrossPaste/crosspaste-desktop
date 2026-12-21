@@ -34,6 +34,7 @@ struct Inner {
     active: bool,
     token: Option<i32>,
     expires_at: i64,
+    expires_at_mono: Option<tokio::time::Instant>,
     generation: u64,
     rotation_task: Option<JoinHandle<()>>,
 }
@@ -98,9 +99,16 @@ impl QrTokenService {
 
     /// True only when an active QR session is open, not expired, and `candidate` equals the
     /// currently displayed 6-digit token (Kotlin `AppTokenService.sameToken`).
+    ///
+    /// Checks expiry against the same monotonic [`tokio::time::Instant`] deadline used by the
+    /// rotation loop so wall-clock jumps cannot prematurely reject a displayed QR code.
     pub fn same_token(&self, candidate: i32) -> bool {
         let inner = lock(&self.inner);
-        inner.active && inner.token == Some(candidate) && (self.clock)() <= inner.expires_at
+        inner.active
+            && inner.token == Some(candidate)
+            && inner
+                .expires_at_mono
+                .is_some_and(|deadline| tokio::time::Instant::now() <= deadline)
     }
 
     /// Starts (or keeps running) QR token generation and 30-second rotation while the Pairing Code
@@ -114,6 +122,7 @@ impl QrTokenService {
             inner.active = true;
             inner.token = None;
             inner.expires_at = 0;
+            inner.expires_at_mono = None;
             inner.generation = inner.generation.wrapping_add(1);
             if let Some(old_task) = inner.rotation_task.take() {
                 old_task.abort();
@@ -158,14 +167,16 @@ impl QrTokenService {
                     }
                 };
 
+                let deadline = tokio::time::Instant::now() + lifetime;
                 let published = {
                     let mut inner = lock(&service.inner);
                     if !inner.active || inner.generation != generation {
                         None
                     } else {
-                        let expires_at = (service.clock)() + service.lifetime_millis;
+                        let expires_at = (service.clock)().saturating_add(service.lifetime_millis);
                         inner.token = Some(token);
                         inner.expires_at = expires_at;
+                        inner.expires_at_mono = Some(deadline);
                         Some(QrTokenState {
                             active: true,
                             payload: Some(payload),
@@ -180,7 +191,7 @@ impl QrTokenService {
                 service.state_tx.send_replace(next_state);
                 drop(service);
 
-                tokio::time::sleep(lifetime).await;
+                tokio::time::sleep_until(deadline).await;
             }
         });
 
@@ -199,6 +210,7 @@ impl QrTokenService {
             inner.active = false;
             inner.token = None;
             inner.expires_at = 0;
+            inner.expires_at_mono = None;
             inner.generation = inner.generation.wrapping_add(1);
             inner.rotation_task.take()
         };
@@ -351,6 +363,67 @@ mod tests {
 
         let (_, second_token) = qr_code::decode(second.payload.as_deref().unwrap()).unwrap();
         assert!(service.same_token(second_token));
+        service.stop();
+    }
+
+    #[tokio::test]
+    async fn wall_clock_forward_jump_does_not_invalidate_active_qr_token() {
+        let wall_clock = crate::pairing::test_clock::ManualClock::default();
+        wall_clock.advance(1_700_000_000_000);
+        let interfaces = Arc::new(NetworkInterfaceService::with_enumerate(
+            DiscoverySelection {
+                enable_discovery: true,
+                use_network_interfaces: String::new(),
+            },
+            Box::new(|| {
+                vec![NetworkInterfaceInfo {
+                    name: "en0".to_owned(),
+                    host_address: "192.168.1.42".to_owned(),
+                    network_prefix_length: 24,
+                    is_likely_virtual: false,
+                    kind: Default::default(),
+                }]
+            }),
+        ));
+        let (_port_tx, port_rx) = watch::channel(54321u16);
+        let endpoint = EndpointInfoFactory::new(
+            port_rx,
+            Platform {
+                name: Platform::MACOS.to_owned(),
+                arch: "aarch64".to_owned(),
+                bit_mode: 64,
+                version: "15.0".to_owned(),
+            },
+        );
+        let sync_info_factory = Arc::new(SyncInfoFactory::new(
+            create_app_info("local-id".to_owned()),
+            endpoint,
+        ));
+        let service = Arc::new(QrTokenService::with_lifetime(
+            interfaces,
+            sync_info_factory,
+            30_000,
+            wall_clock.clock(),
+        ));
+        let mut rx = service.subscribe();
+        service.start(&Handle::current());
+
+        let state = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let current = rx.borrow_and_update().clone();
+                if current.payload.is_some() {
+                    return current;
+                }
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("QR payload emitted");
+        let (_, token) = qr_code::decode(state.payload.as_deref().unwrap()).unwrap();
+
+        // Simulate a 10-hour forward wall-clock jump (NTP / timezone / manual adjustment).
+        wall_clock.advance(10 * 60 * 60 * 1000);
+        assert!(service.same_token(token));
         service.stop();
     }
 }

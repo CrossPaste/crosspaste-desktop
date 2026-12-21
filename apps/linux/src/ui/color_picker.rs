@@ -153,11 +153,7 @@ pub fn open_color_picker_dialog(
         .style_context()
         .add_provider(&preview_css, gtk4::STYLE_PROVIDER_PRIORITY_USER);
 
-    let sync_ui_from_hsv = {
-        let hue = hue.clone();
-        let sat = sat.clone();
-        let val = val.clone();
-        let alpha = alpha.clone();
+    let render_color_preview = {
         let current_color = current_color.clone();
         let hex_valid = hex_valid.clone();
         let suppress_entry = suppress_entry.clone();
@@ -169,9 +165,7 @@ pub fn open_color_picker_dialog(
         let alpha_area = alpha_area.clone();
         let hex_entry = hex_entry.clone();
         let save_btn = save_btn.clone();
-        Rc::new(move |update_entry: bool| {
-            let a_u8 = (alpha.get().clamp(0.0, 1.0) * 255.0).round() as u8;
-            let color = ArgbColor::from_hsv(hue.get(), sat.get(), val.get(), a_u8);
+        Rc::new(move |color: ArgbColor, update_entry: bool| {
             current_color.set(color);
 
             let hex = color.to_rrggbbaa_hex();
@@ -209,7 +203,20 @@ pub fn open_color_picker_dialog(
             alpha_area.queue_draw();
         })
     };
-    sync_ui_from_hsv(false);
+    let sync_ui_from_hsv = {
+        let hue = hue.clone();
+        let sat = sat.clone();
+        let val = val.clone();
+        let alpha = alpha.clone();
+        let render = render_color_preview.clone();
+        Rc::new(move |update_entry: bool| {
+            let a_u8 = (alpha.get().clamp(0.0, 1.0) * 255.0).round() as u8;
+            let color = ArgbColor::from_hsv(hue.get(), sat.get(), val.get(), a_u8);
+            render(color, update_entry);
+        })
+    };
+    // Preserve exact initial RGB channels on open without round-tripping through HSV.
+    render_color_preview(initial_color, false);
 
     // Interactive pointer drag for SV spectrum box.
     attach_2d_drag(&sv_area, {
@@ -236,10 +243,14 @@ pub fn open_color_picker_dialog(
     // Interactive pointer drag for Alpha bar.
     attach_1d_drag(&alpha_area, {
         let alpha = alpha.clone();
-        let sync = sync_ui_from_hsv.clone();
+        let current_color = current_color.clone();
+        let render = render_color_preview.clone();
         move |nx| {
-            alpha.set(nx.clamp(0.0, 1.0));
-            sync(true);
+            let clamped = nx.clamp(0.0, 1.0);
+            alpha.set(clamped);
+            let mut color = current_color.get();
+            color.a = (clamped * 255.0).round() as u8;
+            render(color, true);
         }
     });
 
@@ -253,7 +264,7 @@ pub fn open_color_picker_dialog(
         let hex_valid = hex_valid.clone();
         let suppress_entry = suppress_entry.clone();
         let save_btn = save_btn.clone();
-        let sync = sync_ui_from_hsv.clone();
+        let render = render_color_preview.clone();
         hex_entry.connect_changed(move |entry| {
             if suppress_entry.get() {
                 return;
@@ -268,7 +279,7 @@ pub fn open_color_picker_dialog(
                     sat.set(s);
                     val.set(v);
                     alpha.set(f64::from(parsed.a) / 255.0);
-                    sync(false);
+                    render(parsed, false);
                 }
             } else {
                 hex_valid.set(false);

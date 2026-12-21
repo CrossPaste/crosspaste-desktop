@@ -237,7 +237,7 @@ impl PasteSyncConfig {
             .max()
             .unwrap_or(0);
         // Kotlin stores the threshold in MiB and treats equality as over the limit.
-        max_file_size < self.max_sync_file_size.wrapping_mul(1024 * 1024)
+        max_file_size < self.max_sync_file_size.max(0).saturating_mul(1024 * 1024)
     }
 }
 
@@ -1142,12 +1142,17 @@ mod tests {
             ))),
             ..PasteData::default()
         };
-        let _ = cfg.paste_sync.allows_paste(&file_paste);
+        assert!(cfg.paste_sync.allows_paste(&file_paste));
         let min_sync = PasteSyncConfig {
             max_sync_file_size: i64::MIN,
             ..PasteSyncConfig::default()
         };
-        let _ = min_sync.allows_paste(&file_paste);
+        assert!(!min_sync.allows_paste(&file_paste));
+        let negative_wrap_sync = PasteSyncConfig {
+            max_sync_file_size: -9_000_000_000_000,
+            ..PasteSyncConfig::default()
+        };
+        assert!(!negative_wrap_sync.allows_paste(&file_paste));
 
         // Updating a field preserves unknown legacy keys without clobbering them.
         let store = JsonConfigStore::for_user_dir(dir.path());

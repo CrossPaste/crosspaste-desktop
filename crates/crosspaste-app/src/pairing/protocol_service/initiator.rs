@@ -100,6 +100,7 @@ impl PairingProtocolV3Service {
         );
         let session_id = hex(&offer.session_id);
         let now = (self.now_epoch_millis)();
+        let mono_now = (self.monotonic_clock)();
         let session = PairingSession {
             session_id: session_id.clone(),
             session_id_bytes: offer.session_id.clone(),
@@ -122,14 +123,18 @@ impl PairingProtocolV3Service {
             token_generation: offer.token_generation,
             pin: None,
             pin_expires_at: self.local_pin_expiry(now),
+            pin_expires_at_mono: self.local_pin_expiry(mono_now),
             generation_frozen_until: 0,
+            generation_frozen_until_mono: 0,
             proof_attempts: 0,
             pake_session: None,
             session_keys: None,
             transcript_hash: None,
             state: PinAvailable,
             created_at: now,
-            expires_at: now + self.timings.session_ttl_millis,
+            created_at_mono: mono_now,
+            expires_at: now.saturating_add(self.timings.session_ttl_millis),
+            expires_at_mono: mono_now.saturating_add(self.timings.session_ttl_millis),
         };
         let PairingSessionCreateResult::Created(session) = self.session_store.create(session)
         else {
@@ -500,10 +505,17 @@ impl PairingProtocolV3Service {
             Err(code) => return PairingV3RefreshResult::Refused(code),
         };
         let pin_expires_at = self.local_pin_expiry((self.now_epoch_millis)());
+        let pin_expires_at_mono = self.local_pin_expiry((self.monotonic_clock)());
         let adopted = self
             .session_store
             .transition(session_id, &[PinAvailable, PakeNegotiating], |current| {
-                build_refreshed_initiator_session(current, &offer, offer_hash, pin_expires_at)
+                build_refreshed_initiator_session(
+                    current,
+                    &offer,
+                    offer_hash,
+                    pin_expires_at,
+                    pin_expires_at_mono,
+                )
             })
             .await;
         match adopted {
@@ -547,6 +559,6 @@ impl PairingProtocolV3Service {
     /// feeds the countdown and local hygiene gates, so the initiator projects its own full PIN
     /// lifetime; the acceptor stays the enforcement point for real expiry.
     fn local_pin_expiry(&self, now: i64) -> i64 {
-        now + self.timings.pin_lifetime_millis
+        now.saturating_add(self.timings.pin_lifetime_millis)
     }
 }

@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
 use crosspaste_core::paste::{PasteCoordinate, PasteData, PasteItem};
-use crosspaste_core::time::local_ymd;
+use crosspaste_core::time::{local_ymd, local_ymd_with_neighbors};
 
 /// Kotlin `AppFileType`, the variants with a directory of their own under the storage root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,12 +130,34 @@ impl UserDataPathProvider {
                 paste_dirs.push(dir);
             }
         }
+        // Also check adjacent calendar dates (prev/next via NaiveDate) so OpenGraph /
+        // external-receive artifacts remain reclaimable if the system timezone shifted across
+        // midnight (including 23-hour DST transition days).
+        let mut tz_adjacent_dirs: Vec<PathBuf> = Vec::new();
+        for date in local_ymd_with_neighbors(paste_coordinate.create_time)
+            .into_iter()
+            .skip(1)
+        {
+            if let Some(dir) = Path::new(&paste_relative_path_with_date(
+                &paste_coordinate.app_instance_id,
+                &date,
+                paste_coordinate.id,
+                "_",
+            ))
+            .parent()
+            .map(Path::to_path_buf)
+                && !paste_dirs.contains(&dir)
+                && !tz_adjacent_dirs.contains(&dir)
+            {
+                tz_adjacent_dirs.push(dir);
+            }
+        }
         for app_file_type in PASTE_DIRECTORY_FILE_TYPES {
             let root = self.resolve(app_file_type);
             if !root.exists() {
                 continue;
             }
-            for paste_dir in &paste_dirs {
+            for paste_dir in paste_dirs.iter().chain(tz_adjacent_dirs.iter()) {
                 if paste_dir
                     .iter()
                     .any(|segment| segment == ".." || segment == ".")
@@ -171,19 +193,54 @@ impl UserDataPathProvider {
     }
 }
 
+pub(crate) fn relocate_dir_strictly_under(root: &Path, old_dir: &Path, new_dir: &Path) -> bool {
+    let Ok(old_meta) = std::fs::symlink_metadata(old_dir) else {
+        return false;
+    };
+    if !old_meta.is_dir() || old_meta.file_type().is_symlink() {
+        return false;
+    }
+    if std::fs::symlink_metadata(new_dir).is_ok() {
+        return false;
+    }
+    if !is_inside(old_dir, root)
+        || is_inside(root, old_dir)
+        || !is_inside(new_dir, root)
+        || is_inside(root, new_dir)
+    {
+        return false;
+    }
+    let Some(new_parent) = new_dir.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(new_parent).is_err() {
+        return false;
+    }
+    std::fs::rename(old_dir, new_dir).is_ok()
+}
+
+pub(crate) fn paste_relative_path_with_date(
+    app_instance_id: &str,
+    date: &str,
+    id: i64,
+    file_name: &str,
+) -> String {
+    [app_instance_id, date, &id.to_string(), file_name]
+        .iter()
+        .collect::<PathBuf>()
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Kotlin `FileUtils.createPasteRelativePath`: `<appInstanceId>/<yyyy-MM-dd>/<id>/<fileName>`,
 /// with the date of the paste's creation in the system time zone.
 pub fn create_paste_relative_path(coordinate: &PasteCoordinate, file_name: &str) -> String {
-    [
-        coordinate.app_instance_id.as_str(),
+    paste_relative_path_with_date(
+        &coordinate.app_instance_id,
         &local_ymd(coordinate.create_time),
-        &coordinate.id.to_string(),
+        coordinate.id,
         file_name,
-    ]
-    .iter()
-    .collect::<PathBuf>()
-    .to_string_lossy()
-    .into_owned()
+    )
 }
 
 /// A stored relative path as okio reads it: `/` and `\` both separate segments on every

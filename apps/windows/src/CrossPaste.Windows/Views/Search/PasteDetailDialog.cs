@@ -236,7 +236,7 @@ internal static class PasteDetailDialog
                         palette.Scheme.SurfaceContainerHigh);
                     var hexText = new TextBlock
                     {
-                        Text = ColorFormatting.ToHexString(argb),
+                        Text = ColorFormatting.ToKotlinRgbaHexString(argb),
                         FontFamily = new FontFamily("Consolas"),
                         FontSize = 24,
                         FontWeight = FontWeights.SemiBold,

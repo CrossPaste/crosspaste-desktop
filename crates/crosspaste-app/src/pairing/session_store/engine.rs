@@ -186,21 +186,22 @@ pub(super) fn evaluate_begin_proof(
     }
     let updated = PairingSession {
         state: PakeNegotiating,
-        generation_frozen_until: current.pin_expires_at + grace_millis,
+        generation_frozen_until: current.pin_expires_at.saturating_add(grace_millis),
+        generation_frozen_until_mono: current.pin_expires_at_mono.saturating_add(grace_millis),
         ..current
     };
     PairingBeginProofResult::Proceed(updated)
 }
 
 /// Pure gate for `complete_proof`: verifies state, generation, and frozen deadline at
-/// `now_epoch_millis`, attaching verified transcript evidence and moving to `PeerConfirmed`.
+/// `now_mono_millis`, attaching verified transcript evidence and moving to `PeerConfirmed`.
 pub(super) fn evaluate_complete_proof(
     current: PairingSession,
     generation: i64,
     transcript_hash: Vec<u8>,
     session_keys: PairingSessionKeys,
     peer_pake_share: Vec<u8>,
-    now_epoch_millis: i64,
+    now_mono_millis: i64,
 ) -> PairingCompleteProofResult {
     if current.state != PakeNegotiating {
         return PairingCompleteProofResult::InvalidState(current.state);
@@ -208,7 +209,7 @@ pub(super) fn evaluate_complete_proof(
     if current.token_generation != generation {
         return PairingCompleteProofResult::WrongGeneration;
     }
-    if now_epoch_millis >= current.generation_frozen_until {
+    if now_mono_millis >= current.generation_frozen_until_mono {
         return PairingCompleteProofResult::DeadlineExceeded;
     }
     let updated = PairingSession {
@@ -222,16 +223,19 @@ pub(super) fn evaluate_complete_proof(
 }
 
 /// Produces the post-failure `PinAvailable` session with attempt counted, current generation
-/// immediately invalidated at `now_epoch_millis`, and secrets/shares dropped.
+/// immediately invalidated at `(now_wall_millis, now_mono_millis)`, and secrets/shares dropped.
 pub(super) fn apply_proof_failure(
     current: &PairingSession,
-    now_epoch_millis: i64,
+    now_wall_millis: i64,
+    now_mono_millis: i64,
 ) -> PairingSession {
     PairingSession {
         state: PinAvailable,
         proof_attempts: current.proof_attempts + 1,
-        pin_expires_at: now_epoch_millis,
+        pin_expires_at: now_wall_millis,
+        pin_expires_at_mono: now_mono_millis,
         generation_frozen_until: 0,
+        generation_frozen_until_mono: 0,
         local_pake_share: None,
         peer_pake_share: None,
         offer_hash: None,
@@ -246,12 +250,12 @@ pub(super) fn evaluate_rotate_generation(
     current: PairingSession,
     expected_generation: i64,
     generation: NewGeneration,
-    now_epoch_millis: i64,
+    now_mono_millis: i64,
 ) -> PairingRotateResult {
     if current.state != PinAvailable && current.state != PakeNegotiating {
         return PairingRotateResult::InvalidState(current.state);
     }
-    if now_epoch_millis < current.generation_frozen_until {
+    if now_mono_millis < current.generation_frozen_until_mono {
         return PairingRotateResult::Frozen;
     }
     if current.token_generation != expected_generation {
@@ -262,7 +266,9 @@ pub(super) fn evaluate_rotate_generation(
         token_generation: current.token_generation + 1,
         pin: Some(generation.pin),
         pin_expires_at: generation.pin_expires_at,
+        pin_expires_at_mono: generation.pin_expires_at_mono,
         generation_frozen_until: 0,
+        generation_frozen_until_mono: 0,
         proof_attempts: 0,
         pake_session: Some(generation.pake_session),
         session_keys: None,
@@ -275,18 +281,18 @@ pub(super) fn evaluate_rotate_generation(
     PairingRotateResult::Rotated(updated)
 }
 
-/// Returns whether a session should be kept during terminal pruning at `now_epoch_millis`.
+/// Returns whether a session should be kept during terminal pruning at `now_mono_millis`.
 pub(super) fn should_retain_on_prune(
     session: &PairingSession,
-    now_epoch_millis: i64,
+    now_mono_millis: i64,
     retention_millis: i64,
 ) -> bool {
-    session.is_active() || now_epoch_millis - session.created_at < retention_millis
+    session.is_active() || now_mono_millis - session.created_at_mono < retention_millis
 }
 
-/// Returns whether an active session has reached or passed its session TTL deadline.
-pub(super) fn is_due_for_expiry(session: &PairingSession, now_epoch_millis: i64) -> bool {
-    session.is_active() && now_epoch_millis >= session.expires_at
+/// Returns whether an active session has reached or passed its monotonic session TTL deadline.
+pub(super) fn is_due_for_expiry(session: &PairingSession, now_mono_millis: i64) -> bool {
+    session.is_active() && now_mono_millis >= session.expires_at_mono
 }
 
 /// Extracts the consumed-intent tombstone key when an acceptor session enters a terminal state.
@@ -383,14 +389,18 @@ mod tests {
             token_generation: 1,
             pin: Some(Zeroizing::new("123456".into())),
             pin_expires_at: now + 30_000,
+            pin_expires_at_mono: now + 30_000,
             generation_frozen_until: 0,
+            generation_frozen_until_mono: 0,
             proof_attempts: 0,
             pake_session: Some(pake_session()),
             session_keys: None,
             transcript_hash: None,
             state: PinAvailable,
             created_at: now,
+            created_at_mono: now,
             expires_at: now + 600_000,
+            expires_at_mono: now + 600_000,
         }
     }
 
@@ -534,6 +544,7 @@ mod tests {
         let next_gen = || NewGeneration {
             pin: Zeroizing::new("654321".into()),
             pin_expires_at: now + 90_000,
+            pin_expires_at_mono: now + 90_000,
             pake_session: pake_session(),
             local_pake_share: vec![9; 8],
             offer_hash: vec![8; 32],
@@ -603,7 +614,7 @@ mod tests {
         assert!(cancelled.pake_session.is_none());
 
         // Proof failure immediately expires PIN and clears secrets.
-        let failed = apply_proof_failure(&negotiating, now + 12_000);
+        let failed = apply_proof_failure(&negotiating, now + 12_000, now + 12_000);
         assert_eq!(failed.state, PinAvailable);
         assert_eq!(failed.proof_attempts, 1);
         assert_eq!(failed.pin_expires_at, now + 12_000);

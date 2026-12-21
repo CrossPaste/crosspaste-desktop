@@ -93,8 +93,11 @@ pub fn truncate_to_cell_width(text: &str, max_cells: usize) -> String {
 }
 
 pub fn format_relative_time(epoch_millis: i64) -> String {
-    let now = now_epoch_millis();
-    let diff = now.saturating_sub(epoch_millis);
+    format_relative_time_at(epoch_millis, now_epoch_millis())
+}
+
+fn format_relative_time_at(epoch_millis: i64, now_millis: i64) -> String {
+    let diff = now_millis.saturating_sub(epoch_millis).max(0);
     let seconds = diff / 1000;
     let minutes = seconds / 60;
     let hours = minutes / 60;
@@ -536,5 +539,12 @@ mod tests {
         assert_eq!(normalize_edited_content("hello", "hello\n"), "hello");
         assert_eq!(normalize_edited_content("hello", "hello\r\n"), "hello");
         assert_eq!(normalize_edited_content("hello\n", "hello\n"), "hello\n");
+    }
+
+    #[test]
+    fn format_relative_time_clamps_future_timestamps() {
+        assert_eq!(format_relative_time_at(20_000, 10_000), "0s ago");
+        assert_eq!(format_relative_time_at(i64::MAX, 10_000), "0s ago");
+        assert_eq!(format_relative_time_at(5_000, 10_000), "5s ago");
     }
 }

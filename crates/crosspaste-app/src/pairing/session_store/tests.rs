@@ -68,14 +68,18 @@ impl Fixture {
             token_generation: 1,
             pin: Some(Zeroizing::new("123456".into())),
             pin_expires_at: self.now() + 30_000,
+            pin_expires_at_mono: self.now() + 30_000,
             generation_frozen_until: 0,
+            generation_frozen_until_mono: 0,
             proof_attempts: 0,
             pake_session: Some(pake_session()),
             session_keys: None,
             transcript_hash: None,
             state: PinAvailable,
             created_at: self.now(),
+            created_at_mono: self.now(),
             expires_at: self.now() + 600_000,
+            expires_at_mono: self.now() + 600_000,
         }
     }
 
@@ -135,6 +139,7 @@ impl Fixture {
         NewGeneration {
             pin: Zeroizing::new(pin.into()),
             pin_expires_at: self.now() + 30_000,
+            pin_expires_at_mono: self.now() + 30_000,
             pake_session: pake_session(),
             local_pake_share: vec![6; 8],
             offer_hash: vec![7; 32],
@@ -739,10 +744,12 @@ async fn expire_due_sessions() {
     let f = Fixture::new();
     f.created(PairingSession {
         expires_at: f.now() + 1_000,
+        expires_at_mono: f.now() + 1_000,
         ..f.session("soon")
     });
     f.created(PairingSession {
         expires_at: f.now() + 100_000,
+        expires_at_mono: f.now() + 100_000,
         ..f.session("later")
     });
     f.clock.advance(5_000);
@@ -788,10 +795,46 @@ fn pin_usability_window_and_grace_freeze() {
     assert!(!base.is_pin_usable(base.pin_expires_at));
     let frozen = PairingSession {
         generation_frozen_until: base.pin_expires_at + 15_000,
+        generation_frozen_until_mono: base.pin_expires_at_mono + 15_000,
         ..base.clone()
     };
     assert!(frozen.is_pin_usable(base.pin_expires_at + 1_000));
     assert!(!frozen.is_pin_usable(base.pin_expires_at + 15_000));
+}
+
+#[tokio::test]
+async fn monotonic_clock_isolates_session_deadlines_from_wall_clock_rollback() {
+    let wall = ManualClock::default();
+    let mono = ManualClock::default();
+    wall.advance(1_700_000_000_000);
+    mono.advance(10_000);
+    let store = PairingSessionStore::with_defaults(wall.clock()).with_monotonic_clock(mono.clock());
+    let f = Fixture::new();
+    let mut session = f.session("mono-s1");
+    session.created_at = wall.clock()();
+    session.created_at_mono = mono.clock()();
+    session.pin_expires_at = wall.clock()() + 30_000;
+    session.pin_expires_at_mono = mono.clock()() + 30_000;
+    session.expires_at = wall.clock()() + 600_000;
+    session.expires_at_mono = mono.clock()() + 600_000;
+    assert!(matches!(
+        store.create(session),
+        PairingSessionCreateResult::Created(_)
+    ));
+
+    // Roll wall clock backward by 1 hour: PIN expiry and session expiry still follow monotonic time.
+    wall.advance(-3_600_000);
+    mono.advance(30_000);
+    assert!(matches!(
+        store.begin_proof("mono-s1", 1, 15_000).await,
+        PairingBeginProofResult::PinExpired
+    ));
+
+    // Advance monotonic clock past session TTL while wall clock stays 1 hour behind.
+    mono.advance(570_000);
+    let expired = store.expire_due_sessions().await;
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].session_id, "mono-s1");
 }
 
 // consumed-intent replay protection

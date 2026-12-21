@@ -217,9 +217,9 @@ pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
         _ => (c, 0.0, x),
     };
     [
-        ((r + m) * 255.0).clamp(0.0, 255.0) as u8,
-        ((g + m) * 255.0).clamp(0.0, 255.0) as u8,
-        ((b + m) * 255.0).clamp(0.0, 255.0) as u8,
+        ((r + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b + m) * 255.0).round().clamp(0.0, 255.0) as u8,
     ]
 }
 
@@ -1271,11 +1271,16 @@ mod tests {
 
     #[test]
     fn hsv_round_trips_and_composite_over_and_oklab_lerp_work() {
-        let [h, s, v] = rgb_to_hsv(0x35, 0x88, 0xFC);
-        let [r, g, b] = hsv_to_rgb(h, s, v);
-        assert!((i32::from(r) - 0x35).abs() <= 1);
-        assert!((i32::from(g) - 0x88).abs() <= 1);
-        assert!((i32::from(b) - 0xFC).abs() <= 1);
+        for expected in [
+            [0x35u8, 0x88, 0xFC],
+            [0x3B, 0x82, 0xF6],
+            [0x1A, 0x2B, 0x3C],
+            [0x12, 0x34, 0x56],
+            [0xFF, 0x3B, 0x30],
+        ] {
+            let [h, s, v] = rgb_to_hsv(expected[0], expected[1], expected[2]);
+            assert_eq!(hsv_to_rgb(h, s, v), expected);
+        }
 
         let over_white = composite_over(0x8000_0000, WHITE_ARGB);
         assert_eq!((over_white >> 24) & 0xFF, 0xFF);
