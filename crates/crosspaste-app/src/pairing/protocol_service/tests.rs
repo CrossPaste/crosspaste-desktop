@@ -726,3 +726,81 @@ async fn refresh_after_the_acceptor_dropped_the_session_fails_it_locally() {
         PairingV3RefreshResult::Refused(PairingSessionNotFound)
     );
 }
+
+#[tokio::test]
+async fn wall_clock_rollback_does_not_stall_acceptor_pin_rotation() {
+    use crate::pairing::acceptance_window::WindowOpenSource;
+    use crate::pairing::monotonic_clock;
+    use crate::pairing::test_clock::ManualClock;
+    use crosspaste_core::app_info::AppInfo;
+    use crosspaste_storage::Database;
+    use crosspaste_storage::secure::SqlSecureDao;
+
+    let wall = ManualClock::default();
+    wall.advance(1_700_000_000_000);
+    let mono = monotonic_clock();
+
+    let secure_io = Arc::new(SqlSecureDao::new(Arc::new(
+        Database::open_in_memory().unwrap(),
+    )));
+    let key_pair = Arc::new(SecureKeyPair::generate());
+    let window = Arc::new(
+        PairingAcceptanceWindow::with_defaults(wall.clock()).with_monotonic_clock(mono.clone()),
+    );
+    window.open(WindowOpenSource::Local, 60_000);
+    let service = Arc::new(
+        PairingProtocolV3Service::new(
+            AppInfo {
+                app_instance_id: ACCEPTOR_ID.into(),
+                app_version: "1.0.0".into(),
+                app_revision: "Unknown".into(),
+                user_name: "Acceptor".into(),
+                pairing_version: Some(3),
+                max_transport_version: None,
+                tls_cert_spki_sha256: None,
+            },
+            Arc::new(PeerTransport::default()),
+            Arc::new(Spake2PakeProvider::new()),
+            Arc::new(PairingReceiptCache::with_defaults(mono.clone())),
+            Arc::new(PairingRateLimiter::with_defaults(mono.clone())),
+            Arc::new(SecureStore::new(key_pair, secure_io)),
+            Arc::new(
+                PairingSessionStore::with_defaults(wall.clock()).with_monotonic_clock(mono.clone()),
+            ),
+            window,
+            Arc::new(|| true),
+            PairingV3Timings {
+                pin_lifetime_millis: 80,
+                generation_grace_millis: 40,
+                session_ttl_millis: 60_000,
+            },
+            wall.clock(),
+        )
+        .with_monotonic_clock(mono),
+    );
+
+    let (mut engine, _) = initiator();
+    let intent = engine.create_intent(ACCEPTOR_ID, "Phone").unwrap();
+    let offer = service
+        .handle_intent(&intent, INITIATOR_ID, Some("10.0.0.2"))
+        .await
+        .unwrap();
+    let session_id = hex(&offer.session_id);
+
+    // Roll the wall clock backward by 1 hour immediately after intent acceptance.
+    wall.advance(-3_600_000);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let session = service.session_store().get(&session_id).unwrap();
+        if session.token_generation >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "PIN rotation stalled after wall-clock rollback: gen={}",
+            session.token_generation
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

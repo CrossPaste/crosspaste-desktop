@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::{Local, TimeZone};
+use chrono::{Local, NaiveDate, TimeZone};
 
 pub fn now_epoch_millis() -> i64 {
     SystemTime::now()
@@ -25,6 +25,28 @@ pub fn local_ymd(epoch_millis: i64) -> String {
         )
 }
 
+/// Returns the local calendar date (`yyyy-MM-dd`) for `epoch_millis` followed by its immediate
+/// preceding and succeeding calendar days (computed via [`NaiveDate::pred_opt`] / `succ_opt`, so
+/// 23-hour spring-forward DST days are never skipped).
+pub fn local_ymd_with_neighbors(epoch_millis: i64) -> Vec<String> {
+    match Local.timestamp_millis_opt(epoch_millis).earliest() {
+        Some(time) => ymd_with_neighbors_for_date(time.date_naive()),
+        None => vec![FALLBACK_YMD.to_owned()],
+    }
+}
+
+fn ymd_with_neighbors_for_date(date: NaiveDate) -> Vec<String> {
+    let mut dates = Vec::with_capacity(3);
+    dates.push(date.format("%Y-%m-%d").to_string());
+    if let Some(prev) = date.pred_opt() {
+        dates.push(prev.format("%Y-%m-%d").to_string());
+    }
+    if let Some(next) = date.succ_opt() {
+        dates.push(next.format("%Y-%m-%d").to_string());
+    }
+    dates
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -39,5 +61,21 @@ mod tests {
         );
         assert_eq!(local_ymd(i64::MIN), FALLBACK_YMD);
         assert_eq!(local_ymd(i64::MAX), FALLBACK_YMD);
+        assert_eq!(local_ymd_with_neighbors(i64::MIN), vec![FALLBACK_YMD]);
+        assert_eq!(local_ymd_with_neighbors(i64::MAX), vec![FALLBACK_YMD]);
+    }
+
+    #[test]
+    fn calendar_date_neighbors_do_not_skip_dst_days() {
+        // 2025-03-10 follows the 23-hour US spring-forward day (2025-03-09). Calendar arithmetic
+        // must always include 2025-03-09 instead of subtracting a fixed 86_400_000 ms.
+        let dst_after = NaiveDate::from_ymd_opt(2025, 3, 10).unwrap();
+        assert_eq!(
+            ymd_with_neighbors_for_date(dst_after),
+            vec!["2025-03-10", "2025-03-09", "2025-03-11"]
+        );
+        let neighbors = local_ymd_with_neighbors(1_709_294_400_000);
+        assert_eq!(neighbors.len(), 3);
+        assert_eq!(neighbors[0], local_ymd(1_709_294_400_000));
     }
 }

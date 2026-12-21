@@ -41,6 +41,7 @@ pub(super) struct GenerationMaterial {
     pub(super) offer: PairingOfferV3,
     pub(super) offer_hash: Vec<u8>,
     pub(super) pin_expires_at: i64,
+    pub(super) pin_expires_at_mono: i64,
 }
 
 impl GenerationMaterial {
@@ -49,6 +50,7 @@ impl GenerationMaterial {
             NewGeneration {
                 pin: self.pin,
                 pin_expires_at: self.pin_expires_at,
+                pin_expires_at_mono: self.pin_expires_at_mono,
                 pake_session: self.pake_session,
                 local_pake_share: self.local_pake_share,
                 offer_hash: self.offer_hash,
@@ -102,7 +104,10 @@ impl PairingProtocolV3Service {
             .pake_provider
             .create_session(PakeRole::Acceptor, &pin, &context)?;
         let local_pake_share = pake_session.local_share().to_vec();
-        let pin_expires_at = (self.now_epoch_millis)() + self.timings.pin_lifetime_millis;
+        let pin_expires_at =
+            (self.now_epoch_millis)().saturating_add(self.timings.pin_lifetime_millis);
+        let pin_expires_at_mono =
+            (self.monotonic_clock)().saturating_add(self.timings.pin_lifetime_millis);
         let mut offer = PairingOfferV3 {
             protocol_version: PROTOCOL_VERSION,
             selected_ciphersuite: self.pake_provider.ciphersuite().to_owned(),
@@ -131,6 +136,7 @@ impl PairingProtocolV3Service {
             offer_hash: offer_hash(&offer).to_vec(),
             offer,
             pin_expires_at,
+            pin_expires_at_mono,
         })
     }
 
@@ -156,28 +162,18 @@ impl PairingProtocolV3Service {
     /// One rotation step. `None` ends the loop.
     async fn rotate_once(&self, session_id: &str) -> Option<RotationStep> {
         let session = self.session_store.get(session_id)?;
-        let now = (self.now_epoch_millis)();
+        let now_mono = (self.monotonic_clock)();
         let next_generation = match decide_rotation_step(
             session.state,
             session.token_generation,
-            session.pin_expires_at,
-            session.generation_frozen_until,
-            now,
+            session.pin_expires_at_mono,
+            session.generation_frozen_until_mono,
+            now_mono,
         ) {
             RotationDecision::Stop => return None,
             RotationDecision::WaitMillis(wait_ms) => {
                 let runtime = self.runtime(session_id)?;
-                // Cap any single sleep so a backward wall-clock jump cannot stall PIN rotation
-                // indefinitely; waking early re-evaluates `decide_rotation_step`.
-                let max_wait_ms = self
-                    .timings
-                    .pin_lifetime_millis
-                    .saturating_add(self.timings.generation_grace_millis)
-                    .max(1_000) as u64;
-                return Some(RotationStep::Wait(
-                    Duration::from_millis(wait_ms.min(max_wait_ms)),
-                    runtime,
-                ));
+                return Some(RotationStep::Wait(Duration::from_millis(wait_ms), runtime));
             }
             RotationDecision::Rotate { next_generation } => next_generation,
         };

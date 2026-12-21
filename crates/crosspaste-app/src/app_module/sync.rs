@@ -164,22 +164,28 @@ impl SyncNetworkCore {
         // advertised pairing version.
         let pairing_v3_enabled = PAIRING_VERSION >= PROTOCOL_VERSION;
         let mono_clock = monotonic_clock();
-        let pairing_protocol_v3_service = Arc::new(PairingProtocolV3Service::new(
-            app_info.clone(),
-            pairing_v3_client_api,
-            Arc::new(Spake2PakeProvider::new()),
-            Arc::new(PairingReceiptCache::with_defaults(mono_clock.clone())),
-            Arc::new(PairingRateLimiter::with_defaults(mono_clock.clone())),
-            storage.secure_store.clone(),
-            Arc::new(PairingSessionStore::with_defaults(clock.clone())),
-            Arc::new(
-                PairingAcceptanceWindow::with_defaults(clock.clone())
-                    .with_monotonic_clock(mono_clock),
-            ),
-            Arc::new(move || pairing_v3_enabled),
-            PairingV3Timings::default(),
-            clock.clone(),
-        ));
+        let pairing_protocol_v3_service = Arc::new(
+            PairingProtocolV3Service::new(
+                app_info.clone(),
+                pairing_v3_client_api,
+                Arc::new(Spake2PakeProvider::new()),
+                Arc::new(PairingReceiptCache::with_defaults(mono_clock.clone())),
+                Arc::new(PairingRateLimiter::with_defaults(mono_clock.clone())),
+                storage.secure_store.clone(),
+                Arc::new(
+                    PairingSessionStore::with_defaults(clock.clone())
+                        .with_monotonic_clock(mono_clock.clone()),
+                ),
+                Arc::new(
+                    PairingAcceptanceWindow::with_defaults(clock.clone())
+                        .with_monotonic_clock(mono_clock.clone()),
+                ),
+                Arc::new(move || pairing_v3_enabled),
+                PairingV3Timings::default(),
+                clock.clone(),
+            )
+            .with_monotonic_clock(mono_clock),
+        );
 
         let sync_device_manager = Arc::new(SyncDeviceManager::new(
             storage.paste_dao.clone(),

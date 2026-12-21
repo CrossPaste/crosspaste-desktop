@@ -674,12 +674,15 @@ pub(super) fn build_refreshed_initiator_session(
     offer: &PairingOfferV3,
     offer_hash: Vec<u8>,
     pin_expires_at: i64,
+    pin_expires_at_mono: i64,
 ) -> PairingSession {
     PairingSession {
         state: PinAvailable,
         token_generation: offer.token_generation,
         pin_expires_at,
+        pin_expires_at_mono,
         generation_frozen_until: 0,
+        generation_frozen_until_mono: 0,
         proof_attempts: 0,
         local_pake_share: None,
         peer_pake_share: Some(offer.acceptor_pake_share.clone()),
@@ -752,14 +755,18 @@ mod tests {
             token_generation: 1,
             pin: None,
             pin_expires_at: 30_000,
+            pin_expires_at_mono: 30_000,
             generation_frozen_until: 0,
+            generation_frozen_until_mono: 0,
             proof_attempts: 0,
             pake_session: None,
             session_keys: keys,
             transcript_hash: transcript,
             state,
             created_at: 1_000,
+            created_at_mono: 1_000,
             expires_at: 600_000,
+            expires_at_mono: 600_000,
         }
     }
 

@@ -104,6 +104,7 @@ pub enum PairingRotateResult {
 pub struct NewGeneration {
     pub pin: Zeroizing<String>,
     pub pin_expires_at: i64,
+    pub pin_expires_at_mono: i64,
     pub pake_session: Arc<Spake2Session>,
     pub local_pake_share: Vec<u8>,
     pub offer_hash: Vec<u8>,
@@ -132,6 +133,10 @@ pub struct PairingSessionStore {
     max_intent_tombstones: usize,
     intent_tombstone_ttl_millis: i64,
     now_epoch_millis: Clock,
+    /// Monotonic clock governing PIN expiry, generation freeze, session expiry, terminal pruning,
+    /// and intent tombstone TTLs. Defaults to `now_epoch_millis` for deterministic unit tests;
+    /// production injects [`crate::pairing::monotonic_clock`].
+    monotonic_clock: Clock,
     inner: Mutex<Inner>,
     ui_sessions: watch::Sender<Vec<PairingSessionUiState>>,
 }
@@ -143,11 +148,13 @@ impl PairingSessionStore {
         intent_tombstone_ttl_millis: i64,
         now_epoch_millis: Clock,
     ) -> Self {
+        let monotonic_clock = now_epoch_millis.clone();
         Self {
             max_active_incoming,
             max_intent_tombstones,
             intent_tombstone_ttl_millis,
             now_epoch_millis,
+            monotonic_clock,
             inner: Mutex::default(),
             ui_sessions: watch::Sender::new(Vec::new()),
         }
@@ -160,6 +167,11 @@ impl PairingSessionStore {
             DEFAULT_INTENT_TOMBSTONE_TTL_MILLIS,
             now_epoch_millis,
         )
+    }
+
+    pub fn with_monotonic_clock(mut self, monotonic_clock: Clock) -> Self {
+        self.monotonic_clock = monotonic_clock;
+        self
     }
 
     /// Live sanitized snapshot for UI session cards, ordered by creation time.
@@ -218,7 +230,7 @@ impl PairingSessionStore {
     /// Applies capacity and deduplication policy to incoming (acceptor-role) sessions, by full
     /// fingerprint. Initiator-role sessions skip the peer policies but never an existing id.
     pub fn create(&self, session: PairingSession) -> PairingSessionCreateResult {
-        let now = (self.now_epoch_millis)();
+        let now = (self.monotonic_clock)();
         let mut inner = self.lock();
         let Inner {
             sessions,
@@ -268,7 +280,7 @@ impl PairingSessionStore {
 
     /// Removes terminal sessions created at least `retention_millis` ago.
     pub fn prune_terminal(&self, retention_millis: i64) {
-        let now = (self.now_epoch_millis)();
+        let now = (self.monotonic_clock)();
         let mut inner = self.lock();
         let before = inner.sessions.len();
         inner
@@ -322,7 +334,7 @@ impl PairingSessionStore {
             engine::record_tombstone(
                 &mut inner.consumed_intents,
                 intent_hash_hex,
-                (self.now_epoch_millis)(),
+                (self.monotonic_clock)(),
                 self.max_intent_tombstones,
                 self.intent_tombstone_ttl_millis,
             );
@@ -342,7 +354,7 @@ impl PairingSessionStore {
                 let mut sessions: Vec<&PairingSession> =
                     inner.sessions.values().map(|slot| &slot.session).collect();
                 sessions.sort_by(|a, b| {
-                    (a.created_at, &a.session_id).cmp(&(b.created_at, &b.session_id))
+                    (a.created_at_mono, &a.session_id).cmp(&(b.created_at_mono, &b.session_id))
                 });
                 let ui = sessions
                     .into_iter()
@@ -356,7 +368,9 @@ impl PairingSessionStore {
 }
 
 fn sort_by_creation(sessions: &mut [PairingSession]) {
-    sessions.sort_by(|a, b| (a.created_at, &a.session_id).cmp(&(b.created_at, &b.session_id)));
+    sessions.sort_by(|a, b| {
+        (a.created_at_mono, &a.session_id).cmp(&(b.created_at_mono, &b.session_id))
+    });
 }
 
 fn hex(bytes: &[u8]) -> String {

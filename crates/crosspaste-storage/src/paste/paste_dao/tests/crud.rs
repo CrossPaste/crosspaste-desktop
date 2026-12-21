@@ -127,6 +127,131 @@ fn update_create_time_relocates_open_graph_and_handles_tz_shift_and_size_saturat
         .delete_paste_directories(&shifted_paste);
     assert!(!resolved.exists());
 
+    // Timezone-shifted OpenGraph preview (sitting in previous calendar day) is also relocated on
+    // update_create_time, and clear_rendering_files cleans legacy previews across neighbor dates.
+    let tz_url_a = PasteItem::Url(create::url(Vec::new(), "https://example.com/a", None));
+    let tz_url_b = PasteItem::Url(create::url(Vec::new(), "https://example.com/b", None));
+    let tz_id = f.insert(PasteData {
+        paste_type: PasteType::URL.code,
+        paste_appear_item: Some(tz_url_a.clone()),
+        paste_collection: PasteCollection {
+            paste_items: vec![tz_url_a.clone()],
+        },
+        create_time: old_time,
+        ..text_paste("tz")
+    });
+    let tz_paste = f.dao.get_no_delete_paste_data(tz_id).unwrap().unwrap();
+    let prev_day_coord = crosspaste_core::paste::PasteCoordinate {
+        create_time: old_time - 24 * 60 * 60 * 1000,
+        ..tz_paste.paste_coordinate()
+    };
+    let legacy_og = crate::paste::files::url_legacy_rendering_path(
+        &tz_url_a,
+        &prev_day_coord,
+        f.dao.user_data_path_provider(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(legacy_og.parent().unwrap()).unwrap();
+    std::fs::write(&legacy_og, b"legacy-a").unwrap();
+    // Relocate from neighbor date across >7 days on update_create_time.
+    f.dao.update_create_time(tz_id).unwrap();
+    let tz_updated = f.dao.get_no_delete_paste_data(tz_id).unwrap().unwrap();
+    assert!(!legacy_og.exists());
+    let relocated_legacy = crate::paste::files::url_rendering_file_path(
+        &tz_url_a,
+        &tz_updated.paste_coordinate(),
+        f.dao.user_data_path_provider(),
+    )
+    .expect("neighbor-date OpenGraph preview must relocate on update_create_time");
+    assert_eq!(std::fs::read(&relocated_legacy).unwrap(), b"legacy-a");
+
+    // Put a legacy preview in a neighbor date and verify clear_rendering_files removes it so
+    // editing URL A -> URL B never hits stale URL A's legacy preview.
+    let edited_coord = crosspaste_core::paste::PasteCoordinate {
+        create_time: tz_updated.create_time + 24 * 60 * 60 * 1000,
+        ..tz_updated.paste_coordinate()
+    };
+    crate::paste::files::clear_rendering_files(
+        &tz_url_a,
+        &edited_coord,
+        f.dao.user_data_path_provider(),
+    );
+    assert!(!relocated_legacy.exists());
+    assert_eq!(
+        crate::paste::files::url_rendering_file_path(
+            &tz_url_b,
+            &edited_coord,
+            f.dao.user_data_path_provider(),
+        ),
+        None
+    );
+
+    // Managed remote receives store their actual payload files under `.crosspaste-push`/`.crosspaste-pull`
+    // with `base_path: None`; update_create_time across dates MUST NOT move them.
+    let managed_id = f.insert(PasteData {
+        paste_type: PasteType::FILE.code,
+        remote: true,
+        create_time: old_time,
+        ..text_paste("managed-placeholder")
+    });
+    let managed_coord = crosspaste_core::paste::PasteCoordinate {
+        id: managed_id,
+        app_instance_id: "test-instance".into(),
+        create_time: old_time,
+    };
+    let managed_rel = format!(
+        "{}/0/report.pdf",
+        crate::path::create_paste_relative_path(&managed_coord, ".crosspaste-push")
+            .replace('\\', "/")
+    );
+    let managed_item = PasteItem::Files(create::files(
+        Vec::new(),
+        None,
+        vec![managed_rel.clone()],
+        [(
+            "report.pdf".to_owned(),
+            crosspaste_core::paste::FileInfoTree::File {
+                size: 4,
+                hash: "h".into(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        None,
+    ));
+    f.dao
+        .update_paste_data_to_loaded(
+            managed_id,
+            &managed_item,
+            &PasteCollection {
+                paste_items: vec![managed_item.clone()],
+            },
+            PasteType::FILE.code,
+            "report.pdf",
+            4,
+            "h",
+        )
+        .unwrap();
+    let managed_disk = f
+        .dao
+        .user_data_path_provider()
+        .resolve(crate::path::AppFileType::File)
+        .join(&managed_rel);
+    std::fs::create_dir_all(managed_disk.parent().unwrap()).unwrap();
+    std::fs::write(&managed_disk, b"data").unwrap();
+
+    f.dao.update_create_time(managed_id).unwrap();
+    assert!(
+        managed_disk.is_file(),
+        "managed receive payload must stay at its persisted relative path"
+    );
+    let managed_after = f.dao.get_no_delete_paste_data(managed_id).unwrap().unwrap();
+    let resolved_paths = crate::paste::files::get_file_paths(
+        managed_after.paste_appear_item.as_ref().unwrap(),
+        f.dao.user_data_path_provider(),
+    );
+    assert_eq!(resolved_paths, vec![managed_disk]);
+
     // Extreme sizes saturate cleanly in stats and cumulative cleanup cursor instead of overflowing.
     let mut huge_text = create::text(Vec::new(), "huge".into(), None);
     huge_text.size = i64::MAX;

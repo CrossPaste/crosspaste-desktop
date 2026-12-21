@@ -10,21 +10,21 @@ use std::path::{Path, PathBuf};
 
 use crosspaste_core::file_name_normalizer::normalize as normalize_file_name;
 use crosspaste_core::paste::{PasteCoordinate, PasteData, PasteItem};
+use crosspaste_core::time::{local_ymd, local_ymd_with_neighbors};
 
 #[cfg(windows)]
 use crate::path::strip_windows_verbatim_str;
 use crate::path::{
     AppFileType, UserDataPathProvider, create_paste_relative_path, delete_file_under,
     delete_path_under_except, is_inside, normalize_windows_verbatim_path,
-    owned_managed_relative_segments, safe_local_reference_segments, safe_relative_segments,
-    stored_path_segments,
+    owned_managed_relative_segments, paste_relative_path_with_date, relocate_dir_strictly_under,
+    safe_local_reference_segments, safe_relative_segments, stored_path_segments,
 };
 
 /// Kotlin `UrlPasteItem.OPEN_GRAPH_IMAGE`: the preview image name older versions wrote.
 const OPEN_GRAPH_IMAGE: &str = "openGraphImage.png";
 const PUSH_DIRECTORY: &str = ".crosspaste-push";
 const PULL_DIRECTORY: &str = ".crosspaste-pull";
-const DAY_MILLIS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ExternalReceiveKind {
@@ -157,6 +157,27 @@ pub fn external_record_directory(
     )
 }
 
+fn external_record_directory_for_date(
+    paste: &PasteData,
+    provider: &UserDataPathProvider,
+    kind: ExternalReceiveKind,
+    date: &str,
+) -> Option<PathBuf> {
+    let item = paste
+        .appear_items()
+        .find(|item| matches!(item, PasteItem::Files(_) | PasteItem::Images(_)))?;
+    Some(
+        provider
+            .resolve(app_file_type(item))
+            .join(paste_relative_path_with_date(
+                &paste.app_instance_id,
+                date,
+                paste.id,
+                kind.marker(),
+            )),
+    )
+}
+
 /// Only a receive bound to one absolute destination, with every entry directly inside
 /// it, can have an external record. The record directory must also exist: it is created
 /// before the row names the destination, so a local paste referencing user files never
@@ -170,11 +191,10 @@ fn external_record_directories(
         return Vec::new();
     }
     let mut dirs = Vec::new();
-    for delta in [0, -DAY_MILLIS, DAY_MILLIS] {
-        let mut shifted = paste.clone();
-        shifted.create_time = paste.create_time.saturating_add(delta);
+    for date in local_ymd_with_neighbors(paste.create_time) {
         for kind in kinds {
-            if let Some(directory) = external_record_directory(&shifted, provider, *kind)
+            if let Some(directory) =
+                external_record_directory_for_date(paste, provider, *kind, &date)
                 && fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir())
                 && !dirs.contains(&directory)
             {
@@ -183,6 +203,83 @@ fn external_record_directories(
         }
     }
     dirs
+}
+
+/// Best-effort relocation of coordinate-derived auxiliary directories (OpenGraph preview
+/// directories for URL items, and ownership record directories strictly for external remote
+/// receives) when `update_create_time` moves a paste's timestamp.
+///
+/// Managed files and images (including managed `.crosspaste-push`/`.crosspaste-pull` receives
+/// where `base_path` is `None`) persist their full relative path in SQLite and are NEVER moved.
+pub(crate) fn relocate_paste_auxiliary_dirs(
+    old_paste: &PasteData,
+    new_create_time: i64,
+    provider: &UserDataPathProvider,
+) {
+    if old_paste.id <= 0 || !is_safe_single_path_segment(&old_paste.app_instance_id) {
+        return;
+    }
+    let target_date = local_ymd(new_create_time);
+    let source_dates = local_ymd_with_neighbors(old_paste.create_time);
+    let id_str = old_paste.id.to_string();
+
+    // 1. OpenGraph preview directory for URL pastes: search `[current, prev, next]` calendar dates
+    //    so a prior timezone shift does not leave the preview stranded when re-timestamped later.
+    if old_paste
+        .appear_items()
+        .any(|item| matches!(item, PasteItem::Url(_)) && item.marketing_path().is_none())
+    {
+        let og_root = provider.resolve(AppFileType::OpenGraph);
+        let new_og = og_root
+            .join(&old_paste.app_instance_id)
+            .join(&target_date)
+            .join(&id_str);
+        for src_date in &source_dates {
+            if src_date == &target_date {
+                continue;
+            }
+            let old_og = og_root
+                .join(&old_paste.app_instance_id)
+                .join(src_date)
+                .join(&id_str);
+            if relocate_dir_strictly_under(&og_root, &old_og, &new_og) {
+                break;
+            }
+        }
+    }
+
+    // 2. External-receive ownership marker directories ONLY (never managed receives where
+    //    `external_receive_base` is `None`).
+    if old_paste.remote
+        && external_receive_base(old_paste).is_some()
+        && let Some(item) = old_paste
+            .appear_items()
+            .find(|item| matches!(item, PasteItem::Files(_) | PasteItem::Images(_)))
+    {
+        let root = provider.resolve(app_file_type(item));
+        let new_paste_dir = root
+            .join(&old_paste.app_instance_id)
+            .join(&target_date)
+            .join(&id_str);
+        for kind in [ExternalReceiveKind::Push, ExternalReceiveKind::Pull] {
+            let new_marker = new_paste_dir.join(kind.marker());
+            for src_date in &source_dates {
+                if src_date == &target_date {
+                    continue;
+                }
+                let old_paste_dir = root
+                    .join(&old_paste.app_instance_id)
+                    .join(src_date)
+                    .join(&id_str);
+                let old_marker = old_paste_dir.join(kind.marker());
+                if relocate_dir_strictly_under(&root, &old_marker, &new_marker) {
+                    // Prune old `<id>` dir only if empty.
+                    let _ = fs::remove_dir(&old_paste_dir);
+                    break;
+                }
+            }
+        }
+    }
 }
 
 fn external_receive_base(paste: &PasteData) -> Option<&Path> {
@@ -779,18 +876,15 @@ pub fn clear_rendering_files(
         return;
     }
     let root = provider.resolve(AppFileType::OpenGraph);
-    for path in [
-        generated_rendering_file_path(
-            coordinate,
-            provider,
-            &format!("openGraphImage-{}.png", item.hash()),
-        ),
-        generated_rendering_file_path(coordinate, provider, OPEN_GRAPH_IMAGE),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        delete_file_under(&path, &root);
+    let hashed_name = format!("openGraphImage-{}.png", item.hash());
+    for date in local_ymd_with_neighbors(coordinate.create_time) {
+        for file_name in [hashed_name.as_str(), OPEN_GRAPH_IMAGE] {
+            if let Some(path) =
+                generated_rendering_file_path_for_date(coordinate, &date, provider, file_name)
+            {
+                delete_file_under(&path, &root);
+            }
+        }
     }
 }
 
@@ -834,8 +928,9 @@ fn canonicalize_with_existing_ancestor(path: &Path) -> Option<PathBuf> {
     Some(base)
 }
 
-fn generated_rendering_file_path(
+fn generated_rendering_file_path_for_date(
     coordinate: &PasteCoordinate,
+    date: &str,
     provider: &UserDataPathProvider,
     file_name: &str,
 ) -> Option<PathBuf> {
@@ -845,13 +940,31 @@ fn generated_rendering_file_path(
         return None;
     }
     let root = provider.resolve(AppFileType::OpenGraph);
-    let candidate = root.join(create_paste_relative_path(coordinate, file_name));
+    let candidate = root.join(paste_relative_path_with_date(
+        &coordinate.app_instance_id,
+        date,
+        coordinate.id,
+        file_name,
+    ));
     let normalized_root = canonicalize_with_existing_ancestor(&root)?;
     let normalized_candidate = canonicalize_with_existing_ancestor(&candidate)?;
     if !crate::path::is_inside(&normalized_candidate, &normalized_root) {
         return None;
     }
     Some(candidate)
+}
+
+fn generated_rendering_file_path(
+    coordinate: &PasteCoordinate,
+    provider: &UserDataPathProvider,
+    file_name: &str,
+) -> Option<PathBuf> {
+    generated_rendering_file_path_for_date(
+        coordinate,
+        &local_ymd(coordinate.create_time),
+        provider,
+        file_name,
+    )
 }
 
 /// Content-addressed target path (`opengraph/<app>/<date>/<id>/openGraphImage-<hash>.png`)
@@ -885,48 +998,36 @@ pub fn url_legacy_rendering_path(
     generated_rendering_file_path(coordinate, provider, OPEN_GRAPH_IMAGE)
 }
 
-fn url_rendering_file_path_exact(
-    item: &PasteItem,
-    coordinate: &PasteCoordinate,
-    provider: &UserDataPathProvider,
-) -> Option<PathBuf> {
-    let content_addressed = url_rendering_target_path(item, coordinate, provider)?;
-    if content_addressed.is_file() {
-        return Some(content_addressed);
-    }
-    let legacy = url_legacy_rendering_path(item, coordinate, provider)?;
-    if legacy.is_file() {
-        return Some(legacy);
-    }
-    None
-}
-
 /// Kotlin `UrlPasteItem.getRenderingFilePath`: returns the existing OpenGraph preview image path
 /// (preferring the content-addressed `openGraphImage-<hash>.png` and falling back to legacy
 /// `openGraphImage.png`), or `None` when no preview image has been generated yet.
 ///
-/// Checks the paste's exact local-date directory first, then ±1-day adjacent directories so
-/// OS timezone shifts across midnight do not orphan existing preview images.
+/// Checks the paste's exact local-date directory first, then adjacent calendar dates (prev/next
+/// via `NaiveDate`) so OS timezone shifts across midnight (including DST transitions) do not
+/// orphan existing preview images.
 pub fn url_rendering_file_path(
     item: &PasteItem,
     coordinate: &PasteCoordinate,
     provider: &UserDataPathProvider,
 ) -> Option<PathBuf> {
-    if let Some(found) = url_rendering_file_path_exact(item, coordinate, provider) {
-        return Some(found);
+    if !matches!(item, PasteItem::Url(_)) || item.marketing_path().is_some() {
+        return None;
     }
-    let base_date = crosspaste_core::time::local_ymd(coordinate.create_time);
-    for delta in [-DAY_MILLIS, DAY_MILLIS] {
-        let shifted = PasteCoordinate {
-            id: coordinate.id,
-            app_instance_id: coordinate.app_instance_id.clone(),
-            create_time: coordinate.create_time.saturating_add(delta),
-        };
-        if crosspaste_core::time::local_ymd(shifted.create_time) == base_date {
-            continue;
+    let hash = item.hash();
+    if !is_safe_single_path_segment(hash) {
+        return None;
+    }
+    let hashed_name = format!("openGraphImage-{hash}.png");
+    for date in local_ymd_with_neighbors(coordinate.create_time) {
+        let content_addressed =
+            generated_rendering_file_path_for_date(coordinate, &date, provider, &hashed_name)?;
+        if content_addressed.is_file() {
+            return Some(content_addressed);
         }
-        if let Some(found) = url_rendering_file_path_exact(item, &shifted, provider) {
-            return Some(found);
+        let legacy =
+            generated_rendering_file_path_for_date(coordinate, &date, provider, OPEN_GRAPH_IMAGE)?;
+        if legacy.is_file() {
+            return Some(legacy);
         }
     }
     None

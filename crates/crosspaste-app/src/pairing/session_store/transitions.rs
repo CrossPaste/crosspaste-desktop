@@ -75,7 +75,7 @@ impl PairingSessionStore {
         let Some(current) = self.current(session_id, &gate) else {
             return PairingBeginProofResult::NotFound;
         };
-        let now = (self.now_epoch_millis)();
+        let now = (self.monotonic_clock)();
         match evaluate_begin_proof(current, generation, grace_millis, now) {
             PairingBeginProofResult::Proceed(updated) => {
                 if self.commit(session_id, &gate, updated.clone()) {
@@ -106,7 +106,7 @@ impl PairingSessionStore {
         let Some(current) = self.current(session_id, &gate) else {
             return PairingCompleteProofResult::NotFound;
         };
-        let now = (self.now_epoch_millis)();
+        let now = (self.monotonic_clock)();
         match evaluate_complete_proof(
             current,
             generation,
@@ -179,9 +179,10 @@ impl PairingSessionStore {
     /// A failed proof invalidates the generation at once: the attempt is counted, the PIN and
     /// PAKE state are dropped, and the session waits in `PinAvailable` for rotation.
     pub async fn record_proof_failure(&self, session_id: &str) -> PairingSessionTransitionResult {
-        let now = (self.now_epoch_millis)();
+        let now_wall = (self.now_epoch_millis)();
+        let now_mono = (self.monotonic_clock)();
         self.transition(session_id, &[PakeNegotiating], |current| {
-            apply_proof_failure(current, now)
+            apply_proof_failure(current, now_wall, now_mono)
         })
         .await
     }
@@ -202,7 +203,7 @@ impl PairingSessionStore {
         let Some(current) = self.current(session_id, &gate) else {
             return PairingRotateResult::NotFound;
         };
-        let now = (self.now_epoch_millis)();
+        let now = (self.monotonic_clock)();
         match evaluate_rotate_generation(current, expected_generation, generation, now) {
             PairingRotateResult::Rotated(updated) => {
                 if self.commit(session_id, &gate, updated.clone()) {
@@ -217,7 +218,7 @@ impl PairingSessionStore {
 
     /// Moves every overdue active session to `Expired` and returns them.
     pub async fn expire_due_sessions(&self) -> Vec<PairingSession> {
-        let now = (self.now_epoch_millis)();
+        let now = (self.monotonic_clock)();
         let due: Vec<String> = self
             .lock()
             .sessions

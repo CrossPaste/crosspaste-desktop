@@ -127,6 +127,7 @@ impl PairingProtocolV3Service {
                 )
                 .map_err(|_| PairingInvalidState)?;
             let now = (self.now_epoch_millis)();
+            let mono_now = (self.monotonic_clock)();
             let session = PairingSession {
                 session_id: session_id.clone(),
                 session_id_bytes,
@@ -149,14 +150,18 @@ impl PairingProtocolV3Service {
                 token_generation: 1,
                 pin: Some(material.pin.clone()),
                 pin_expires_at: material.pin_expires_at,
+                pin_expires_at_mono: material.pin_expires_at_mono,
                 generation_frozen_until: 0,
+                generation_frozen_until_mono: 0,
                 proof_attempts: 0,
                 pake_session: Some(material.pake_session.clone()),
                 session_keys: None,
                 transcript_hash: None,
                 state: PinAvailable,
                 created_at: now,
-                expires_at: now + self.timings.session_ttl_millis,
+                created_at_mono: mono_now,
+                expires_at: now.saturating_add(self.timings.session_ttl_millis),
+                expires_at_mono: mono_now.saturating_add(self.timings.session_ttl_millis),
             };
             match self.session_store.create(session) {
                 PairingSessionCreateResult::Created(_) => {

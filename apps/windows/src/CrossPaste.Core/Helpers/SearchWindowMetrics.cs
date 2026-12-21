@@ -325,7 +325,7 @@ public readonly record struct SearchWindowMetrics
     /// invariant decimal separator, 1-decimal truncation, binary B/KB/MB/GB/TB units).
     /// </summary>
     public static string FormatFileSize(long sizeBytes) =>
-        CardDisplayParity.FormatBytes(sizeBytes);
+        ImageCardDisplayHelper.FormatBytes(sizeBytes);
 }
 
 public enum TagChipEdge
