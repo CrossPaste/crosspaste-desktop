@@ -195,6 +195,43 @@ WHERE id = :id AND
         Ok(changed > 0)
     }
 
+    /// Like [`Self::update_paste_appear_item_if_unchanged`], but compares against the exact raw
+    /// `pasteAppearItem` column text captured in [`RawPasteSnapshot`]. Keeps CAS working on rows
+    /// whose stored JSON normalizes upon re-serialization (for example, explicit `null` or blank
+    /// `basePath`, or legacy string-encoded `extraInfo`).
+    pub fn update_paste_appear_item_if_unchanged_raw(
+        &self,
+        snapshot: &RawPasteSnapshot,
+        paste_item: &PasteItem,
+        paste_search_content: &str,
+        added_size: i64,
+    ) -> Result<bool> {
+        let Some(expected_raw_appear) = snapshot.raw_appear_item.as_deref() else {
+            return Ok(false);
+        };
+        let changed = self.database.connection().execute(
+            "UPDATE PasteDataEntity
+SET pasteAppearItem = :pasteAppearItem,
+    pasteSearchContent = :pasteSearchContent,
+    size = size + :addedSize,
+    hash = :hash
+WHERE id = :id AND
+    pasteState = 1 AND
+    hash = :expectedHash AND
+    pasteAppearItem = :expectedPasteAppearItem",
+            rusqlite::named_params! {
+                ":pasteAppearItem": paste_item.to_stored_json(),
+                ":pasteSearchContent": paste_search_content,
+                ":addedSize": added_size,
+                ":hash": paste_item.hash(),
+                ":id": snapshot.paste.id,
+                ":expectedHash": snapshot.paste.hash,
+                ":expectedPasteAppearItem": expected_raw_appear,
+            },
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Kotlin `updateCreateTime`: moves the row to now, so it lists first.
     pub fn update_create_time(&self, id: i64) -> Result<()> {
         self.database.connection().execute(

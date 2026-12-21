@@ -502,6 +502,10 @@ fn import_single_paste(
     index: u64,
     mut paste_data: PasteData,
 ) -> bool {
+    if paste_data.paste_appear_item.is_none() {
+        error!(index, "Rejected imported paste without pasteAppearItem");
+        return false;
+    }
     if let Err(err) = validate_import_paths(&paste_data) {
         error!(index, %err, "Rejected unsafe import record paths");
         return false;
@@ -1092,6 +1096,54 @@ mod tests {
             "empty subdirectory must be restored"
         );
         assert_eq!(fs::read(paths[1].join("note.txt")).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn import_rejects_records_with_null_or_missing_appear_item() {
+        let dst = Fixture::new();
+        let null_appear = serde_json::json!({
+            "appInstanceId": "app-1",
+            "favorite": false,
+            "pasteAppearItem": null,
+            "pasteCollection": "[]",
+            "pasteType": 0,
+            "source": null,
+            "size": 0,
+            "hash": "h-null",
+        })
+        .to_string();
+        let missing_appear = serde_json::json!({
+            "appInstanceId": "app-1",
+            "favorite": false,
+            "pasteCollection": "[]",
+            "pasteType": 0,
+            "size": 0,
+            "hash": "h-missing",
+        })
+        .to_string();
+
+        let archive_path = dst.dir.path().join("null-appear.data");
+        {
+            let mut zip = ZipWriter::new(File::create(&archive_path).unwrap());
+            let opts = SimpleFileOptions::default();
+            zip.start_file("paste.data", opts).unwrap();
+            writeln!(zip, "{}", STANDARD.encode(null_appear.as_bytes())).unwrap();
+            writeln!(zip, "{}", STANDARD.encode(missing_appear.as_bytes())).unwrap();
+            zip.start_file("2.count", opts).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let outcome = import_pastes(&dst.dao, &archive_path, |_| {});
+        assert_eq!(
+            outcome,
+            PasteImportOutcome::Completed {
+                success_count: 0,
+                total_count: 2,
+            }
+        );
+        assert!(dst.dao.get_paste_data_list(10).unwrap().is_empty());
+        assert_eq!(dst.dao.get_active_count().unwrap(), 0);
+        assert!(dst.dao.get_deleted_paste_ids().unwrap().is_empty());
     }
 
     #[test]

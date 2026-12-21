@@ -443,6 +443,66 @@ fn metadata_cas_rejects_a_stale_item_even_when_its_hash_is_unchanged() {
 }
 
 #[test]
+fn raw_appear_item_cas_handles_normalized_null_and_blank_base_path_and_rejects_stale_snapshot() {
+    let f = fixture();
+    for base_path_json in [
+        serde_json::json!(null),
+        serde_json::json!(""),
+        serde_json::json!("   "),
+    ] {
+        let raw_appear = serde_json::json!({
+            "type": 4,
+            "identifiers": "",
+            "hash": "img-hash",
+            "size": 100,
+            "count": 1,
+            "basePath": base_path_json,
+            "fileInfoTreeMap": {
+                "photo.png": {"type": "file", "size": 100, "hash": "img-hash"}
+            },
+            "relativePathList": ["app/2026-12-20/1/photo.png"]
+        })
+        .to_string();
+        f.database
+            .connection()
+            .execute(
+                "INSERT INTO PasteDataEntity (appInstanceId, favorite, pasteAppearItem, pasteCollection, pasteType, source, size, hash, createTime, pasteSearchContent, pasteState, remote)
+                 VALUES ('app', 0, ?1, '[]', 4, NULL, 100, 'img-hash', 1000, 'photo.png', 1, 0)",
+                rusqlite::params![raw_appear],
+            )
+            .unwrap();
+        let id = f.database.connection().last_insert_rowid();
+
+        let snapshot = f.dao.get_no_delete_paste_snapshot(id).unwrap().unwrap();
+        let mut renamed = snapshot.paste.paste_appear_item.clone().unwrap();
+        renamed.set_user_edit_name("Renamed Photo".into());
+        assert!(
+            f.dao
+                .update_paste_appear_item_if_unchanged_raw(&snapshot, &renamed, "Renamed Photo", 0)
+                .unwrap()
+        );
+
+        let updated = f.dao.get_loaded_paste_data(id).unwrap().unwrap();
+        assert_eq!(
+            updated
+                .paste_appear_item
+                .as_ref()
+                .and_then(PasteItem::user_edit_name)
+                .as_deref(),
+            Some("Renamed Photo")
+        );
+
+        let mut second = updated.paste_appear_item.clone().unwrap();
+        second.set_user_edit_name("Stale Rename".into());
+        assert!(
+            !f.dao
+                .update_paste_appear_item_if_unchanged_raw(&snapshot, &second, "Stale Rename", 0)
+                .unwrap()
+        );
+    }
+}
+
+#[test]
 fn content_cas_rejects_a_stale_collection_when_item_and_hash_are_unchanged() {
     let f = fixture();
     let id = f.insert_text("original");
