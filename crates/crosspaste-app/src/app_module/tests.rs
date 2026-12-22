@@ -504,3 +504,47 @@ async fn sends_a_loaded_local_file_only_to_a_connected_peer_with_permission() {
     assert_eq!(received.pull_after_id("sender").unwrap(), Some(id));
     manager.stop();
 }
+
+#[tokio::test]
+async fn tls_init_error_degrades_gracefully_in_gui_and_errors_in_headless() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let make_app = || {
+        let mut app = AppModule::new(Bootstrap {
+            user_dir: data_dir.path().to_path_buf(),
+            data_dir: data_dir.path().to_path_buf(),
+            app_instance_id: "tls-fallback-test".into(),
+            secure_key_pair: SecureKeyPair::generate(),
+            tls_identity: TlsIdentity::generate(),
+            config: AppConfig {
+                port: 0,
+                enable_discovery: false,
+                enable_pasteboard_listening: false,
+                ..AppConfig::default()
+            },
+        })
+        .unwrap();
+        app.sync
+            .set_tls_init_error_for_test("invalid identity cert".into());
+        app
+    };
+
+    let mut gui_app = make_app();
+    let state = gui_app
+        .start_with_mode(super::LaunchMode::Gui)
+        .await
+        .unwrap();
+    assert!(matches!(
+        state,
+        super::SyncStartupState::Unavailable { reason } if reason.contains("invalid identity cert")
+    ));
+    assert!(!gui_app.has_sync_queue());
+    gui_app.shutdown().await;
+
+    let mut headless_app = make_app();
+    let err = headless_app
+        .start_with_mode(super::LaunchMode::Headless)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("invalid identity cert"));
+    headless_app.shutdown().await;
+}

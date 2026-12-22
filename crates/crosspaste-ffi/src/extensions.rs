@@ -98,6 +98,11 @@ pub fn is_supported_import_archive_path(path: String) -> bool {
 }
 
 #[uniffi::export]
+pub fn normalize_external_url(raw_url: String) -> Option<String> {
+    ui::normalize_external_url(&raw_url)
+}
+
+#[uniffi::export]
 pub fn decide_main_window_drop(
     has_non_file_content: bool,
     file_paths: Vec<String>,

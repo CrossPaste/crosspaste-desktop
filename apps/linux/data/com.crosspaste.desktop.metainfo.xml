@@ -2,7 +2,7 @@
 <component type="desktop-application">
   <id>com.crosspaste.desktop</id>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>AGPL-3.0-or-later</project_license>
+  <project_license>AGPL-3.0-only</project_license>
   <name>CrossPaste</name>
   <summary>Universal clipboard history and cross-device sync</summary>
   <description>

@@ -20,24 +20,13 @@ public enum PasteOpenAction: Equatable, Sendable {
 }
 
 public enum PasteFileKindHelper {
-    /// Allowed external URL schemes matching Windows `OpenTargetResolver` and Linux `portal_settings`.
-    private static let allowedURLSchemes: Set<String> = [
-        "http", "https", "mailto", "ftp",
-    ]
-
-    /// Image extensions previewable directly by default OS apps, matching Kotlin `FileUtils.canPreviewImage`.
-    private static let previewableImageExtensions: Set<String> = [
-        "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "ico", "svg", "avif",
-    ]
-
     public static func canPreviewImage(path: String) -> Bool {
-        let ext = (path as NSString).pathExtension.lowercased()
-        return previewableImageExtensions.contains(ext)
+        CrossPasteFFI.isPreviewableImagePath(path: path)
     }
 
     public static func shouldOpenDirectly(path: String, isDirectory: Bool = false) -> Bool {
         guard !isDirectory else { return false }
-        return canPreviewImage(path: path) || VideoThumbnailCache.isVideoFile(path: path)
+        return CrossPasteFFI.isPreviewableMediaPath(path: path)
     }
 
     /// Returns `true` when `path` exists as a non-regular filesystem entry (symbolic link,
@@ -50,92 +39,18 @@ public enum PasteFileKindHelper {
         return fileType != .typeRegular
     }
 
-    /// Returns `true` when `host` is a syntactically valid bare domain name (e.g. `crosspaste.com`)
-    /// or IPv4 address, rejecting relative paths (`reports`, `.`, `..`, `.hidden`), version-like
-    /// tokens (`v1.0`), and disallowed host characters.
-    private static func isValidBareDomainHost(_ host: String) -> Bool {
-        guard !host.isEmpty,
-              host.count <= 253,
-              !host.contains(":"),
-              !host.contains("@"),
-              !host.contains("\\")
-        else {
-            return false
-        }
-        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
-        guard labels.count >= 2 else { return false }
-
-        if labels.count == 4,
-           labels.allSatisfy({ label in
-               !label.isEmpty
-                   && label.unicodeScalars.allSatisfy({ $0.isASCII && CharacterSet.decimalDigits.contains($0) })
-                   && UInt8(label) != nil
-           })
-        {
-            return true
-        }
-
-        for label in labels {
-            guard !label.isEmpty,
-                  label.count <= 63,
-                  !label.hasPrefix("-"),
-                  !label.hasSuffix("-"),
-                  label.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" })
-            else {
-                return false
-            }
-        }
-
-        guard let tld = labels.last else { return false }
-        return tld.count >= 2 && tld.contains(where: { $0.isLetter })
-    }
-
-    /// Normalizes a raw URL string similarly to Kotlin `UrlUtils.normalizeUrl`, enforcing an
-    /// explicit scheme whitelist (`http`, `https`, `mailto`, `ftp`) so clipboard URL cards can
-    /// never invoke local apps (`file://`), network shares (`smb://`), or script handlers.
-    /// Bare host/path strings are only accepted when the authority segment before the first
-    /// `/`, `?`, or `#` is a valid domain/IPv4 host.
+    /// Normalizes a raw URL string similarly to Kotlin `UrlUtils.normalizeUrl`, delegating the
+    /// scheme whitelist (`http`, `https`, `mailto`, `ftp`) and IDNA-aware bare-domain checks to
+    /// `crosspaste-ui-core` via `CrossPasteFFI`.
     public static func normalizedURL(from raw: String) -> URL? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              !trimmed.unicodeScalars.contains(where: {
-                  CharacterSet.controlCharacters.contains($0) || CharacterSet.whitespacesAndNewlines.contains($0)
-              })
-        else {
+        guard let normalized = CrossPasteFFI.normalizeExternalUrl(rawUrl: raw) else {
             return nil
         }
-
-        let authorityEnd = trimmed.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? trimmed.endIndex
-        let authoritySegment = String(trimmed[..<authorityEnd])
-
-        if authoritySegment.contains(":") {
-            guard let url = URL(string: trimmed),
-                  let scheme = url.scheme?.lowercased(),
-                  allowedURLSchemes.contains(scheme)
-            else {
-                return nil
-            }
-            if scheme == "mailto" {
-                guard trimmed.count > "mailto:".count else { return nil }
-                return url
-            }
-            guard let host = url.host, !host.isEmpty else {
-                return nil
-            }
-            return url
-        }
-
-        guard isValidBareDomainHost(authoritySegment),
-              let url = URL(string: "https://\(trimmed)"),
-              let host = url.host,
-              !host.isEmpty
-        else {
-            return nil
-        }
-        return url
+        return URL(string: normalized)
     }
 
-    /// Resolves the 1:1 Kotlin `DesktopUISupport.openPasteData` action for a paste card.
+    /// Resolves the 1:1 Kotlin `DesktopUISupport.openPasteData` action for a paste card via the
+    /// shared `crosspaste-ui-core` policy (`resolve_card_open_decision`).
     public static func resolveOpenAction(
         for card: PasteCardViewModel,
         resolvedFilePaths: [String]? = nil,
@@ -146,47 +61,61 @@ public enum PasteFileKindHelper {
         },
         isNonRegularFile: (String) -> Bool = { PasteFileKindHelper.isNonRegularFile(atPath: $0) }
     ) -> PasteOpenAction {
+        let primaryPath: String?
+        let fileCount: UInt32
+        let localProbe: UiLocalFileProbe
+
         switch card.kind {
-        case .text, .html:
-            return .openBubbleEditor(pasteId: card.id)
-        case .color:
-            return .openColorPicker(
-                pasteId: card.id,
-                initialArgb: card.colorArgb ?? Int32(bitPattern: 0xFF80_8080)
-            )
-        case .url:
-            let raw = card.urlRaw ?? card.preview
-            if let url = normalizedURL(from: raw) {
-                return .openURL(url)
-            }
-            return .invalidURL(raw)
-        case .rtf:
-            return .openRtfTempFile(pasteId: card.id)
         case .image:
             let candidates = (resolvedFilePaths?.isEmpty == false ? resolvedFilePaths! : [card.thumbnailPath ?? card.primaryFilePath].compactMap { $0 })
-            guard let first = candidates.first, fileExists(first) else {
-                return .fileNotFound
-            }
-            let totalCount = max(candidates.count, Int(card.fileCount ?? 1))
-            if totalCount == 1 && !isDirectory(first) && !isNonRegularFile(first) && canPreviewImage(path: first) {
-                return .openFileWithDefaultApp(path: first)
-            }
-            return .revealInFinder(path: first)
+            primaryPath = candidates.first
+            fileCount = UInt32(max(1, max(candidates.count, Int(card.fileCount ?? 1))))
         case .file:
             let candidates = (resolvedFilePaths?.isEmpty == false ? resolvedFilePaths! : [card.primaryFilePath].compactMap { $0 })
-            guard let first = candidates.first, fileExists(first) else {
-                return .fileNotFound
+            primaryPath = candidates.first
+            fileCount = UInt32(max(1, max(candidates.count, Int(card.fileCount ?? 1))))
+        default:
+            primaryPath = card.primaryFilePath
+            fileCount = UInt32(max(1, Int(card.fileCount ?? 1)))
+        }
+
+        if (card.kind == .image || card.kind == .file), let path = primaryPath, fileExists(path) {
+            localProbe = (isDirectory(path) || isNonRegularFile(path)) ? .nonRegularOrDirectory : .regularFile
+        } else {
+            localProbe = .missing
+        }
+
+        switch CrossPasteFFI.resolveCardOpenDecision(
+            pasteId: card.id,
+            kind: card.kind,
+            colorArgb: card.colorArgb,
+            urlRaw: card.urlRaw,
+            urlPreview: card.preview,
+            primaryFilePath: primaryPath,
+            fileCount: fileCount,
+            localProbe: localProbe
+        ) {
+        case let .openBubbleEditor(pasteId):
+            return .openBubbleEditor(pasteId: pasteId)
+        case let .openColorPicker(pasteId, initialArgb):
+            return .openColorPicker(pasteId: pasteId, initialArgb: initialArgb)
+        case let .openRtfExternal(pasteId):
+            return .openRtfTempFile(pasteId: pasteId)
+        case let .openUrl(urlString):
+            if let url = URL(string: urlString) {
+                return .openURL(url)
             }
-            let totalCount = max(candidates.count, Int(card.fileCount ?? 1))
-            if totalCount == 1
-                && !isNonRegularFile(first)
-                && shouldOpenDirectly(path: first, isDirectory: isDirectory(first))
-            {
-                return .openFileWithDefaultApp(path: first)
-            }
-            return .revealInFinder(path: first)
-        case .unknown:
-            return .openDetail(pasteId: card.id)
+            return .invalidURL(card.urlRaw ?? card.preview)
+        case let .invalidUrl(raw):
+            return .invalidURL(raw)
+        case let .openFileDirect(path):
+            return .openFileWithDefaultApp(path: path)
+        case let .revealFile(path):
+            return .revealInFinder(path: path)
+        case .fileNotFound:
+            return .fileNotFound
+        case let .openDetail(pasteId):
+            return .openDetail(pasteId: pasteId)
         }
     }
 }

@@ -45,3 +45,11 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Optimize release binaries across all platforms for size and runtime speed while keeping
+# UniFFI metadata symbols intact during `uniffi-bindgen` extraction (platform packaging
+# scripts strip final executables after linking).
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

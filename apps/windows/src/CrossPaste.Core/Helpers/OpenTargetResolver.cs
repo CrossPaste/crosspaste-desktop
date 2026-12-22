@@ -16,130 +16,111 @@ public enum OpenTargetKind
 public readonly record struct ResolvedOpenTarget(OpenTargetKind Kind, string Target);
 
 /// <summary>
-/// Resolves how the "Open" / "Edit" action behaves across clipboard card types, matching Kotlin
-/// <c>DesktopUISupport.openPasteData</c>:
-/// - URLs only open for <c>http</c> / <c>https</c> / <c>mailto</c> / <c>ftp</c> schemes.
-/// - Color cards open the native color picker editor.
+/// Resolves how the "Open" / "Edit" action behaves across clipboard card types, delegating URL
+/// scheme/bare-domain validation and media/multi-file/non-regular policy decisions to
+/// <c>crosspaste-ui-core</c> via <see cref="CrosspasteFfiMethods"/>:
+/// - URLs only open for <c>http</c> / <c>https</c> / <c>mailto</c> / <c>ftp</c> schemes and
+///   syntactically valid bare domains / IDN hosts (rejecting control characters and relative paths).
+/// - Color cards open the native color picker editor when <c>ColorArgb</c> is present.
 /// - RTF cards export to a managed temporary <c>.rtf</c> file and open in the default external app.
-/// - Single image opens directly; multi-image reveals the primary image in Explorer.
-/// - Previewable image and video files open directly; all other files (including executables and scripts)
-///   and folders are revealed in Explorer instead of executed.
+/// - Single regular raster image opens directly; multi-image, SVG, and reparse points reveal in Explorer.
+/// - Single regular previewable raster image or video file opens directly; multi-file pastes,
+///   reparse points, SVGs, executables/scripts, and folders are revealed in Explorer.
 /// </summary>
 public static class OpenTargetResolver
 {
-    private static readonly HashSet<string> AllowedUrlSchemes = new(StringComparer.OrdinalIgnoreCase)
-    {
-        Uri.UriSchemeHttp,
-        Uri.UriSchemeHttps,
-        Uri.UriSchemeMailto,
-        Uri.UriSchemeFtp,
-    };
-
-    private static readonly HashSet<string> PreviewableImageExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff", ".heic", ".heif", ".avif",
-    };
-
-    public static bool IsPreviewableImageExtension(string path)
-    {
-        var ext = Path.GetExtension(path);
-        return !string.IsNullOrEmpty(ext) && PreviewableImageExtensions.Contains(ext);
-    }
+    public static bool IsPreviewableImageExtension(string path) =>
+        !string.IsNullOrWhiteSpace(path) && CrosspasteFfiMethods.IsPreviewableImagePath(path);
 
     public static bool IsPreviewableMediaExtension(string path) =>
-        IsPreviewableImageExtension(path) || ImageCardDisplayHelper.IsVideoFile(path);
+        !string.IsNullOrWhiteSpace(path) && CrosspasteFfiMethods.IsPreviewableMediaPath(path);
+
+    public static bool IsReparsePoint(string path)
+    {
+        try
+        {
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     public static ResolvedOpenTarget Resolve(
         PasteCardViewModel card,
         Func<string, bool>? fileExists = null,
-        Func<string, bool>? directoryExists = null)
+        Func<string, bool>? directoryExists = null,
+        Func<string, bool>? isReparsePoint = null)
     {
-        if (card.Kind == PasteKind.Color)
+        if (card.Kind == PasteKind.Color && !card.ColorArgb.HasValue)
         {
-            return card.ColorArgb.HasValue
-                ? new ResolvedOpenTarget(OpenTargetKind.OpenColorPicker, ColorFormatting.ToKotlinRgbaHexString(card.ColorArgb.Value))
-                : new ResolvedOpenTarget(OpenTargetKind.None, string.Empty);
-        }
-
-        if (card.Kind == PasteKind.Rtf)
-        {
-            return new ResolvedOpenTarget(OpenTargetKind.OpenRtfExternal, string.Empty);
-        }
-
-        if (card.Kind == PasteKind.Url)
-        {
-            var raw = (card.UrlRaw ?? card.Preview ?? string.Empty).Trim();
-            if (Uri.TryCreate(raw, UriKind.Absolute, out var uri)
-                && AllowedUrlSchemes.Contains(uri.Scheme))
-            {
-                return new ResolvedOpenTarget(OpenTargetKind.OpenUrl, uri.AbsoluteUri);
-            }
             return new ResolvedOpenTarget(OpenTargetKind.None, string.Empty);
         }
 
-        if (card.Kind == PasteKind.Image)
+        string? primaryPath = card.Kind switch
         {
-            var path = (card.PrimaryFilePath ?? card.ThumbnailPath ?? string.Empty).Trim();
-            if (string.IsNullOrEmpty(path))
-            {
-                return new ResolvedOpenTarget(OpenTargetKind.FileNotFound, string.Empty);
-            }
+            PasteKind.Image => card.PrimaryFilePath ?? card.ThumbnailPath,
+            PasteKind.File => card.PrimaryFilePath,
+            _ => card.PrimaryFilePath,
+        };
 
+        var localProbe = UiLocalFileProbe.Missing;
+        if ((card.Kind == PasteKind.Image || card.Kind == PasteKind.File)
+            && !string.IsNullOrWhiteSpace(primaryPath))
+        {
             var checkFile = fileExists ?? File.Exists;
             var checkDir = directoryExists ?? Directory.Exists;
+            var checkReparse = isReparsePoint ?? IsReparsePoint;
 
-            if (checkDir(path))
+            if (checkDir(primaryPath))
             {
-                return new ResolvedOpenTarget(OpenTargetKind.RevealFileInExplorer, path);
+                localProbe = UiLocalFileProbe.NonRegularOrDirectory;
             }
-
-            if (!checkFile(path))
+            else if (!checkFile(primaryPath))
             {
-                return new ResolvedOpenTarget(OpenTargetKind.FileNotFound, path);
+                localProbe = UiLocalFileProbe.Missing;
             }
-
-            if ((card.FileCount ?? 1) > 1)
+            else if (checkReparse(primaryPath))
             {
-                return new ResolvedOpenTarget(OpenTargetKind.RevealFileInExplorer, path);
+                localProbe = UiLocalFileProbe.NonRegularOrDirectory;
             }
-
-            if (IsPreviewableImageExtension(path))
+            else
             {
-                return new ResolvedOpenTarget(OpenTargetKind.OpenFileDirect, path);
+                localProbe = UiLocalFileProbe.RegularFile;
             }
-
-            return new ResolvedOpenTarget(OpenTargetKind.RevealFileInExplorer, path);
         }
 
-        if (card.Kind == PasteKind.File)
+        var fileCount = (uint)Math.Max(1, card.FileCount ?? 1);
+        return CrosspasteFfiMethods.ResolveCardOpenDecision(
+            pasteId: card.Id,
+            kind: card.Kind,
+            colorArgb: card.ColorArgb,
+            urlRaw: card.UrlRaw,
+            urlPreview: card.Preview ?? string.Empty,
+            primaryFilePath: primaryPath,
+            fileCount: fileCount,
+            localProbe: localProbe) switch
         {
-            var path = (card.PrimaryFilePath ?? string.Empty).Trim();
-            if (string.IsNullOrEmpty(path))
-            {
-                return new ResolvedOpenTarget(OpenTargetKind.FileNotFound, string.Empty);
-            }
-
-            var checkFile = fileExists ?? File.Exists;
-            var checkDir = directoryExists ?? Directory.Exists;
-
-            if (checkDir(path))
-            {
-                return new ResolvedOpenTarget(OpenTargetKind.RevealFileInExplorer, path);
-            }
-
-            if (!checkFile(path))
-            {
-                return new ResolvedOpenTarget(OpenTargetKind.FileNotFound, path);
-            }
-
-            if (IsPreviewableMediaExtension(path))
-            {
-                return new ResolvedOpenTarget(OpenTargetKind.OpenFileDirect, path);
-            }
-
-            return new ResolvedOpenTarget(OpenTargetKind.RevealFileInExplorer, path);
-        }
-
-        return new ResolvedOpenTarget(OpenTargetKind.None, string.Empty);
+            UiCardOpenDecision.OpenColorPicker color => new ResolvedOpenTarget(
+                OpenTargetKind.OpenColorPicker,
+                ColorFormatting.ToKotlinRgbaHexString(color.InitialArgb)),
+            UiCardOpenDecision.OpenRtfExternal => new ResolvedOpenTarget(
+                OpenTargetKind.OpenRtfExternal,
+                string.Empty),
+            UiCardOpenDecision.OpenUrl openUrl => new ResolvedOpenTarget(
+                OpenTargetKind.OpenUrl,
+                openUrl.Url),
+            UiCardOpenDecision.OpenFileDirect direct => new ResolvedOpenTarget(
+                OpenTargetKind.OpenFileDirect,
+                direct.Path),
+            UiCardOpenDecision.RevealFile reveal => new ResolvedOpenTarget(
+                OpenTargetKind.RevealFileInExplorer,
+                reveal.Path),
+            UiCardOpenDecision.FileNotFound => new ResolvedOpenTarget(
+                OpenTargetKind.FileNotFound,
+                string.IsNullOrWhiteSpace(primaryPath) ? string.Empty : primaryPath),
+            _ => new ResolvedOpenTarget(OpenTargetKind.None, string.Empty),
+        };
     }
 }

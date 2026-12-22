@@ -180,6 +180,28 @@ final class CardParityAndWebKitRemovalTests: XCTestCase {
             PasteFileKindHelper.normalizedURL(from: "192.168.1.10/status"),
             URL(string: "https://192.168.1.10/status")
         )
+        XCTAssertEqual(
+            PasteFileKindHelper.normalizedURL(from: "café.fr/menu"),
+            URL(string: "https://café.fr/menu")
+        )
+        let svgImage = makeCard(id: 16, kind: .image, thumbnailPath: "/tmp/icon.svg", fileCount: 1)
+        XCTAssertEqual(
+            PasteFileKindHelper.resolveOpenAction(
+                for: svgImage,
+                fileExists: { $0 == "/tmp/icon.svg" },
+                isDirectory: { _ in false }
+            ),
+            .revealInFinder(path: "/tmp/icon.svg")
+        )
+        let svgFile = makeCard(id: 17, kind: .file, fileCount: 1, primaryFilePath: "/tmp/icon.svg")
+        XCTAssertEqual(
+            PasteFileKindHelper.resolveOpenAction(
+                for: svgFile,
+                fileExists: { $0 == "/tmp/icon.svg" },
+                isDirectory: { _ in false }
+            ),
+            .revealInFinder(path: "/tmp/icon.svg")
+        )
         for rejected in [
             "file:///Applications/Calculator.app",
             "file:///tmp/evil.sh",

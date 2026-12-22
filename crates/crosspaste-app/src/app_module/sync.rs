@@ -269,7 +269,8 @@ pub(super) struct SyncSubsystem {
         tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<()>,
     )>,
-    paste_server: PasteServer,
+    paste_server: Option<PasteServer>,
+    tls_init_error: Option<String>,
 }
 
 impl SyncSubsystem {
@@ -399,15 +400,14 @@ impl SyncSubsystem {
             ),
             core.server_port,
         );
-        let paste_server = match paste_server.with_tls(storage.secure_store.clone()) {
-            Ok(server) => server,
-            Err(e) => {
-                tracing::error!("failed to initialize PasteServer TLS config: {e}");
-                panic!(
-                    "failed to initialize PasteServer TLS config from verified local identity: {e}"
-                );
-            }
-        };
+        let (paste_server, tls_init_error) =
+            match paste_server.with_tls(storage.secure_store.clone()) {
+                Ok(server) => (Some(server), None),
+                Err(error) => {
+                    tracing::error!(%error, "Failed to initialize PasteServer TLS config");
+                    (None, Some(error.to_string()))
+                }
+            };
 
         Self {
             pairing_protocol_v3_service: core.pairing_protocol_v3_service,
@@ -433,6 +433,7 @@ impl SyncSubsystem {
             sync_worker: None,
             push_sweep: None,
             paste_server,
+            tls_init_error,
         }
     }
 
@@ -561,6 +562,29 @@ impl SyncSubsystem {
         mode: LaunchMode,
         storage: &StorageContext,
     ) -> io::Result<SyncStartupState> {
+        if self.tls_init_error.is_some() || self.paste_server.is_none() {
+            let detail = self
+                .tls_init_error
+                .as_deref()
+                .unwrap_or("paste server unavailable");
+            let reason = format!("failed to initialize PasteServer TLS config: {detail}");
+            self.ws_inbound_paste_rx.take();
+            self.sync_queue.take();
+            return match mode {
+                LaunchMode::Gui => {
+                    tracing::warn!(
+                        %reason,
+                        "Sync server TLS initialization failed in GUI mode; continuing with local history only"
+                    );
+                    self.paste_sync.disable_auto_sync();
+                    Ok(SyncStartupState::Unavailable { reason })
+                }
+                LaunchMode::Headless => Err(io::Error::other(reason)),
+            };
+        }
+        let Some(paste_server) = self.paste_server.as_ref() else {
+            return Err(io::Error::other("paste server unavailable"));
+        };
         if self.push_sweep.is_none() {
             let push_sessions = self.push_sessions.clone();
             match tokio::task::spawn_blocking(move || push_sessions.recover_interrupted()).await {
@@ -578,7 +602,7 @@ impl SyncSubsystem {
         }
         self.sync_manager.start();
         self.paste_pull_trigger.start();
-        match self.paste_server.start().await {
+        match paste_server.start().await {
             Ok(port) => {
                 // Mirror Kotlin `DesktopPasteServer.start`: when a positive configured port
                 // collides and falls back to a random port, persist the resolved port so future
@@ -657,6 +681,12 @@ impl SyncSubsystem {
         self.qr_token_service.stop();
     }
 
+    #[cfg(test)]
+    pub(super) fn set_tls_init_error_for_test(&mut self, error: String) {
+        self.paste_server = None;
+        self.tls_init_error = Some(error);
+    }
+
     pub(super) async fn notify_exit_and_stop_sessions(&mut self) {
         self.sync_manager.notify_exit().await;
         if let Some(worker) = self.sync_worker.take() {
@@ -671,7 +701,9 @@ impl SyncSubsystem {
         if let Some(discovery) = &mut self.discovery {
             discovery.stop().await;
         }
-        self.paste_server.stop().await;
+        if let Some(paste_server) = &self.paste_server {
+            paste_server.stop().await;
+        }
         if let Some((stop, task)) = self.ws_paste_dispatcher.take() {
             let _ = stop.send(());
             let _ = task.await;
