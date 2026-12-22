@@ -3,6 +3,8 @@
 //! Shared by the `crosspaste-cli` binary crate (`crosspaste`) and native GUI presentation layers
 //! (`crosspaste-ui-core` / `crosspaste-ffi`).
 
+#![forbid(unsafe_code)]
+
 mod app_info_factory;
 pub mod app_lock;
 pub mod app_module;
