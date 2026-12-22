@@ -194,12 +194,66 @@ fn is_head_metadata_element(name_lower: &str) -> bool {
     )
 }
 
+/// HTML5 start tags that break out of foreign content (`<svg>` / `<math>`) back to the HTML
+/// namespace (HTML Living Standard §13.2.6.4.22, treating `<font>` conservatively as a breakout
+/// tag without inspecting attributes).
+fn is_foreign_breakout_element(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "b" | "big"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "center"
+            | "code"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "em"
+            | "embed"
+            | "font"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "hr"
+            | "i"
+            | "img"
+            | "li"
+            | "listing"
+            | "menu"
+            | "meta"
+            | "nobr"
+            | "ol"
+            | "p"
+            | "pre"
+            | "ruby"
+            | "s"
+            | "small"
+            | "span"
+            | "strong"
+            | "sub"
+            | "sup"
+            | "table"
+            | "tt"
+            | "u"
+            | "ul"
+            | "var"
+    )
+}
+
 /// Linear pre-check protecting against quadratic html5ever tree construction on oversized or
 /// deeply nested HTML documents (including `<noscript>` contents that `expand_noscript` re-parses).
 ///
-/// Only HTML void elements skip incrementing nesting depth; trailing `/>` on non-void tags (such
-/// as `<div/>`, `<svg/>`, or `<math/>`) is conservatively counted as open so HTML5 non-void
-/// handling and foreign-content breakout rules can never bypass the depth limit.
+/// Tracks `<svg>` / `<math>` foreign content so self-closing SVG/MathML children (e.g. `<path/>`,
+/// `<title/>`) neither inflate depth nor swallow the rest of the document via raw-text scanning,
+/// while resetting foreign state on HTML5 breakout start tags and never entering foreign state
+/// from a self-closing root `<svg/>` / `<math/>`. Outside foreign content, only HTML void
+/// elements skip incrementing depth so tags like `<div/>` stay conservatively counted.
 fn should_use_linear_fallback(html: &str) -> bool {
     if html.len() > MAX_HTML_PARSE_BYTES {
         return true;
@@ -208,6 +262,7 @@ fn should_use_linear_fallback(html: &str) -> bool {
     let len = bytes.len();
     let mut i = 0;
     let mut depth: usize = 0;
+    let mut foreign_depth: usize = 0;
 
     while i < len {
         if bytes[i] != b'<' {
@@ -226,7 +281,7 @@ fn should_use_linear_fallback(html: &str) -> bool {
                 .unwrap_or(len);
             continue;
         }
-        let (next, name_lower, is_closing, _self_closing) = match scan_tag(bytes, i + 1) {
+        let (next, name_lower, is_closing, self_closing) = match scan_tag(bytes, i + 1) {
             TagScan::NotATag => {
                 i += 1;
                 continue;
@@ -242,7 +297,17 @@ fn should_use_linear_fallback(html: &str) -> bool {
         i = next;
         if is_closing {
             depth = depth.saturating_sub(1);
+            if matches!(name_lower.as_str(), "svg" | "math") {
+                foreign_depth = foreign_depth.saturating_sub(1);
+            }
             continue;
+        }
+        if foreign_depth > 0 {
+            if is_foreign_breakout_element(&name_lower) {
+                foreign_depth = 0;
+            } else if self_closing {
+                continue;
+            }
         }
         if is_raw_text_scan_element(&name_lower) {
             i = find_raw_text_close(bytes, i, &name_lower);
@@ -252,6 +317,9 @@ fn should_use_linear_fallback(html: &str) -> bool {
             continue;
         }
         depth += 1;
+        if !self_closing && matches!(name_lower.as_str(), "svg" | "math") {
+            foreign_depth += 1;
+        }
         if depth > MAX_HTML_NESTING_DEPTH {
             return true;
         }
@@ -763,9 +831,10 @@ mod tests {
 
     #[test]
     fn fallback_handles_self_closing_non_void_tags_prose_lt_head_and_serialized_newlines() {
-        // Non-void `<div/>` inside `<noscript>` stays open in HTML5 parsing (even after `<svg/>`
-        // or `<math/>`), so it must trigger the linear fallback instead of truncating text.
-        for prefix in ["", "<svg/>", "<math/>"] {
+        // Non-void `<div/>` inside `<noscript>` stays open in HTML5 parsing (even after `<svg/>`,
+        // `<math/>`, or `<svg><title/></svg>`), so it must trigger the linear fallback instead of
+        // truncating text.
+        for prefix in ["", "<svg/>", "<math/>", "<svg><title/></svg>"] {
             let noscript_self_closing = format!(
                 "<body><noscript>{prefix}{}Summary</noscript></body>",
                 "<div/>".repeat(514)
@@ -776,6 +845,16 @@ mod tests {
                 "prefix={prefix:?}"
             );
         }
+
+        // Inline SVG with many sibling self-closing `<path/>` children must stay on the normal
+        // DOM path so entities decode and `first_img_src` still finds images.
+        let svg_chart = format!(
+            "<svg>{}</svg><p>Chart &copy; 2026</p><img src=\"picture.png\">",
+            "<path d=\"M0 0L1 1\"/>".repeat(520)
+        );
+        assert!(svg_chart.len() < MAX_HTML_PARSE_BYTES);
+        assert_eq!(get_html_text(&svg_chart).as_deref(), Some("Chart © 2026"));
+        assert_eq!(first_img_src(&svg_chart).as_deref(), Some("picture.png"));
 
         // Serialized body HTML exceeding 512 KiB after inserting line markers must not double
         // newlines during fallback extraction.
