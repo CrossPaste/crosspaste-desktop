@@ -23,6 +23,9 @@ use crate::text::{is_kotlin_whitespace, java_is_letter, kotlin_trim};
 /// The background color of the document as an ARGB integer: the body's, else that of its only
 /// content child or main container, else that of an ancestor of the body.
 pub fn get_background_color(html: &str) -> Option<i32> {
+    if crate::html::should_use_linear_fallback(html) {
+        return None;
+    }
     let opts = ParseOpts {
         tree_builder: TreeBuilderOpts {
             scripting_enabled: true,
@@ -30,10 +33,8 @@ pub fn get_background_color(html: &str) -> Option<i32> {
         },
         ..Default::default()
     };
-    // html5ever's tree construction is quadratic in the nesting depth of block elements (tens
-    // of thousands of nested `<div>` take seconds), where ksoup's is not. Only a pathological
-    // pasteboard reaches that, but any pasted HTML lands here, so the capture bounds the input
-    // and keeps this off the UI thread.
+    // `should_use_linear_fallback` guards html5ever's quadratic tree construction against both
+    // oversized (> 512 KiB) and deeply nested (> 512 open elements) HTML documents.
     let document = driver::parse_document(HtmlTreeSink::new(Html::new_document()), opts).one(html);
     let root = document.root_element();
     // ksoup `body()`: the first `body` or `frameset` child of `html`.
@@ -367,5 +368,59 @@ mod tests {
             ),
             Some(-65536)
         );
+    }
+
+    fn run_on_512k_stack<F, R>(f: F) -> R
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(f)
+            .expect("spawn 512 KiB stack thread")
+            .join()
+            .expect("512 KiB stack thread completed without panic or overflow")
+    }
+
+    #[test]
+    fn guards_deep_and_oversized_html_on_512k_stack_without_false_positive_on_svg() {
+        let within_threshold = format!(
+            "<body style=\"background-color: #112233\">{}ok{}</body>",
+            "<div>".repeat(400),
+            "</div>".repeat(400)
+        );
+        let deep_600 = format!(
+            "<body style=\"background-color: #112233\">{}ok{}</body>",
+            "<div>".repeat(600),
+            "</div>".repeat(600)
+        );
+        let deep_2000 = format!(
+            "<body style=\"background-color: #112233\">{}ok{}</body>",
+            "<div>".repeat(2_000),
+            "</div>".repeat(2_000)
+        );
+        let oversized = format!(
+            "<body style=\"background-color: #112233\">{}</body>",
+            "a".repeat(crate::html::MAX_HTML_PARSE_BYTES + 1)
+        );
+        let inline_svg = format!(
+            "<body style=\"background-color: #1E1E1E\"><svg>{}</svg><p>Chart</p></body>",
+            "<path d=\"M0 0L1 1\"/>".repeat(520)
+        );
+
+        run_on_512k_stack(move || {
+            assert_eq!(
+                get_background_color(&within_threshold),
+                Some(0xFF11_2233_u32 as i32)
+            );
+            assert_eq!(get_background_color(&deep_600), None);
+            assert_eq!(get_background_color(&deep_2000), None);
+            assert_eq!(get_background_color(&oversized), None);
+            assert_eq!(
+                get_background_color(&inline_svg),
+                Some(0xFF1E_1E1E_u32 as i32)
+            );
+        });
     }
 }

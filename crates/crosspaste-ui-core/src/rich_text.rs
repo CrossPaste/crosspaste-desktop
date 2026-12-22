@@ -5,7 +5,11 @@
 //! byte or UTF-16 offset ranges, avoiding UTF-8 / UTF-16 / scalar-index translation mismatches
 //! across Rust, AppKit (`NSRange`), WinUI, and GTK.
 
+use crosspaste_core::html::{
+    MAX_HTML_PARSE_BYTES, extract_plain_text_fallback, should_use_linear_fallback,
+};
 use crosspaste_core::paste::color_parser;
+use ego_tree::iter::Children;
 use html5ever::driver::{self, ParseOpts};
 use html5ever::tendril::TendrilSink;
 use html5ever::tree_builder::TreeBuilderOpts;
@@ -258,7 +262,12 @@ fn is_paragraph_container(tag: &str) -> bool {
 ///   `<del>`, `<font color>`) and inline CSS (`font-weight`, `font-style`, `text-decoration`,
 ///   `color`, `background-color`) onto [`RichTextStyle`].
 /// - Ignores layout-only CSS properties such as `text-indent` safely without failing.
+/// - Oversized or deeply nested inputs skip `html5ever` via [`should_use_linear_fallback`] and
+///   return normalized plain-text paragraphs from [`extract_plain_text_fallback`].
 pub fn parse_html_to_rich_text(html: &str) -> RichTextDocument {
+    if should_use_linear_fallback(html) {
+        return rich_text_from_plain_text_fallback(html);
+    }
     let opts = ParseOpts {
         tree_builder: TreeBuilderOpts {
             // Keep scripting enabled so `<noscript>` is treated consistently as raw omitted data.
@@ -283,6 +292,21 @@ pub fn parse_html_to_rich_text(html: &str) -> RichTextDocument {
     builder.finish()
 }
 
+fn rich_text_from_plain_text_fallback(html: &str) -> RichTextDocument {
+    let text = extract_plain_text_fallback(html);
+    let paragraphs = text
+        .split('\n')
+        .map(|line| {
+            if line.is_empty() {
+                RichTextParagraph::default()
+            } else {
+                RichTextParagraph::new(vec![RichTextRun::plain(line)])
+            }
+        })
+        .collect();
+    RichTextDocument { paragraphs }.normalized()
+}
+
 #[derive(Default)]
 struct DocBuilder {
     paragraphs: Vec<RichTextParagraph>,
@@ -300,80 +324,126 @@ struct DocBuilder {
     current_block_placeholder_br: bool,
 }
 
+struct BlockExitState {
+    is_paragraph_container: bool,
+    has_no_children: bool,
+    para_count_before: usize,
+    had_br_placeholder: bool,
+}
+
+struct WalkFrame<'a> {
+    children: Children<'a, Node>,
+    style: RichTextStyle,
+    preformatted: bool,
+    block_exit: Option<BlockExitState>,
+}
+
 impl DocBuilder {
-    fn walk_children(&mut self, parent: ElementRef<'_>, style: RichTextStyle, preformatted: bool) {
-        for child in parent.children() {
+    /// Iteratively walks the DOM subtree using an explicit heap stack (`O(1)` call stack) so
+    /// deeply nested HTML within [`should_use_linear_fallback`] limits cannot overflow small
+    /// background-thread stacks (such as macOS GCD's 512 KiB worker queues).
+    fn walk_children(
+        &mut self,
+        root: ElementRef<'_>,
+        initial_style: RichTextStyle,
+        initial_pre: bool,
+    ) {
+        let mut stack = vec![WalkFrame {
+            children: root.children(),
+            style: initial_style,
+            preformatted: initial_pre,
+            block_exit: None,
+        }];
+
+        while let Some(frame) = stack.last_mut() {
+            let Some(child) = frame.children.next() else {
+                let finished = stack.pop().expect("frame just peeked");
+                if let Some(exit) = finished.block_exit {
+                    if self.has_inline_content {
+                        self.commit_paragraph();
+                    } else if self.current_block_placeholder_br {
+                        // `<p><br></p>` or `<div><br></div>` — represents exactly one blank paragraph.
+                        self.paragraphs.push(RichTextParagraph::default());
+                        self.current_block_placeholder_br = false;
+                        self.last_was_br = false;
+                    } else if exit.is_paragraph_container
+                        && self.paragraphs.len() == exit.para_count_before
+                        && exit.has_no_children
+                    {
+                        // Explicitly empty `<p></p>` preserves an empty paragraph.
+                        self.paragraphs.push(RichTextParagraph::default());
+                    } else {
+                        self.current_block_placeholder_br = exit.had_br_placeholder;
+                    }
+                    self.pending_space = false;
+                    self.last_was_br = false;
+                }
+                continue;
+            };
+
+            let inherited_style = frame.style;
+            let inherited_pre = frame.preformatted;
             match child.value() {
                 Node::Text(text) => {
-                    self.push_text(text, style, preformatted);
+                    self.push_text(text, inherited_style, inherited_pre);
                 }
                 Node::Element(_) => {
                     let Some(el) = ElementRef::wrap(child) else {
                         continue;
                     };
-                    self.walk_element(el, style, preformatted);
+                    let tag = el.value().name();
+                    if is_omitted_element(tag) {
+                        continue;
+                    }
+                    if tag == "br" {
+                        self.push_br();
+                        continue;
+                    }
+                    if tag == "hr" {
+                        self.flush_open_paragraph();
+                        continue;
+                    }
+
+                    let next_style = style_from_element(&el, inherited_style, true);
+                    let next_pre = element_is_preformatted(&el, inherited_pre);
+
+                    if is_block_element(tag) {
+                        self.flush_open_paragraph();
+                        let para_count_before = self.paragraphs.len();
+                        let had_br_placeholder = self.current_block_placeholder_br;
+                        self.current_block_placeholder_br = false;
+                        let has_no_children = el.children().next().is_none();
+                        stack.push(WalkFrame {
+                            children: el.children(),
+                            style: next_style,
+                            preformatted: next_pre,
+                            block_exit: Some(BlockExitState {
+                                is_paragraph_container: is_paragraph_container(tag),
+                                has_no_children,
+                                para_count_before,
+                                had_br_placeholder,
+                            }),
+                        });
+                    } else {
+                        // Table cells separated by a space when adjacent in the same `<tr>`.
+                        if matches!(tag, "td" | "th")
+                            && self.has_inline_content
+                            && !self.pending_space
+                        {
+                            self.pending_space = true;
+                            self.pending_space_style = inherited_style;
+                        }
+                        stack.push(WalkFrame {
+                            children: el.children(),
+                            style: next_style,
+                            preformatted: next_pre,
+                            block_exit: None,
+                        });
+                    }
                 }
                 _ => {}
             }
         }
-    }
-
-    fn walk_element(&mut self, el: ElementRef<'_>, inherited: RichTextStyle, inherited_pre: bool) {
-        let tag = el.value().name();
-        if is_omitted_element(tag) {
-            return;
-        }
-
-        if tag == "br" {
-            self.push_br();
-            return;
-        }
-
-        if tag == "hr" {
-            self.flush_open_paragraph();
-            return;
-        }
-
-        let next_style = style_from_element(&el, inherited, true);
-        let next_pre = element_is_preformatted(&el, inherited_pre);
-
-        if is_block_element(tag) {
-            self.flush_open_paragraph();
-
-            let para_count_before = self.paragraphs.len();
-            let had_br_placeholder = self.current_block_placeholder_br;
-            self.current_block_placeholder_br = false;
-
-            self.walk_children(el, next_style, next_pre);
-
-            if self.has_inline_content {
-                self.commit_paragraph();
-            } else if self.current_block_placeholder_br {
-                // `<p><br></p>` or `<div><br></div>` — represents exactly one blank paragraph.
-                self.paragraphs.push(RichTextParagraph::default());
-                self.current_block_placeholder_br = false;
-                self.last_was_br = false;
-            } else if is_paragraph_container(tag)
-                && self.paragraphs.len() == para_count_before
-                && el.children().next().is_none()
-            {
-                // Explicitly empty `<p></p>` preserves an empty paragraph.
-                self.paragraphs.push(RichTextParagraph::default());
-            } else {
-                self.current_block_placeholder_br = had_br_placeholder;
-            }
-            self.pending_space = false;
-            self.last_was_br = false;
-            return;
-        }
-
-        // Table cells separated by a space when adjacent in the same `<tr>`.
-        if matches!(tag, "td" | "th") && self.has_inline_content && !self.pending_space {
-            self.pending_space = true;
-            self.pending_space_style = inherited;
-        }
-
-        self.walk_children(el, next_style, next_pre);
     }
 
     fn push_br(&mut self) {
@@ -710,10 +780,7 @@ pub const PREVIEW_MAX_LINES: usize = 20;
 /// Kotlin `HtmlUtils.PREVIEW_CHARS_PER_LINE`: estimated characters per visual line for preview truncation.
 pub const PREVIEW_CHARS_PER_LINE: usize = 80;
 /// Upper byte bound for parsing large clipboard HTML during history snapshot generation.
-pub const MAX_HTML_PREVIEW_PARSE_BYTES: usize = 512 * 1024;
-/// Maximum open-tag nesting depth allowed before skipping `html5ever` preview truncation to avoid
-/// quadratic tree construction on pathological input.
-const MAX_PREVIEW_HTML_NESTING_DEPTH: usize = 256;
+pub const MAX_HTML_PREVIEW_PARSE_BYTES: usize = MAX_HTML_PARSE_BYTES;
 
 /// Truncates a [`RichTextDocument`] to fit within `max_lines` estimated visual lines at
 /// `chars_per_line` characters per line, mirroring Kotlin `HtmlUtils.truncateForPreview`.
@@ -779,83 +846,18 @@ pub fn truncate_rich_text_for_preview(
     .normalized()
 }
 
-/// Linear-time heuristic checking whether `html` appears to nest tags deeper than `max_depth`,
-/// guarding `html5ever` against quadratic tree-builder slowdown on pathological markup.
-fn exceeds_html_nesting_depth(html: &str, max_depth: usize) -> bool {
-    let bytes = html.as_bytes();
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            i += 1;
-            if i >= bytes.len() {
-                break;
-            }
-            match bytes[i] {
-                b'/' => {
-                    depth = depth.saturating_sub(1);
-                }
-                b'!' | b'?' => {}
-                b if b.is_ascii_alphabetic() => {
-                    let name_start = i;
-                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-')
-                    {
-                        i += 1;
-                    }
-                    let tag = &bytes[name_start..i];
-                    let is_void = matches!(
-                        tag.to_ascii_lowercase().as_slice(),
-                        b"area"
-                            | b"base"
-                            | b"br"
-                            | b"col"
-                            | b"embed"
-                            | b"hr"
-                            | b"img"
-                            | b"input"
-                            | b"link"
-                            | b"meta"
-                            | b"param"
-                            | b"source"
-                            | b"track"
-                            | b"wbr"
-                    );
-                    let mut self_closing = false;
-                    while i < bytes.len() && bytes[i] != b'>' {
-                        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
-                            self_closing = true;
-                        }
-                        i += 1;
-                    }
-                    if !is_void && !self_closing {
-                        depth += 1;
-                        if depth > max_depth {
-                            return true;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
 /// Produces a compact HTML preview string bounded to `max_output_bytes` (matching Kotlin
 /// `HtmlUtils.truncateForPreview`), allowing HTML payloads larger than `16 KiB` (such as styled
 /// browser or IDE selections) to keep rich-text card previews instead of degrading to plain text.
+///
+/// Always checks [`should_use_linear_fallback`] before returning short HTML verbatim so small
+/// deeply nested payloads (e.g., 6.7 KiB with 600 nested `<div>`s) never bypass depth protection.
 pub fn truncate_html_for_preview(html: &str, max_output_bytes: usize) -> Option<String> {
-    if html.is_empty() || max_output_bytes == 0 {
+    if html.is_empty() || max_output_bytes == 0 || should_use_linear_fallback(html) {
         return None;
     }
     if html.len() <= max_output_bytes {
         return Some(html.to_owned());
-    }
-    if html.len() > MAX_HTML_PREVIEW_PARSE_BYTES
-        || exceeds_html_nesting_depth(html, MAX_PREVIEW_HTML_NESTING_DEPTH)
-    {
-        return None;
     }
 
     let doc = parse_html_to_rich_text(html);
@@ -1298,17 +1300,192 @@ mod tests {
         assert!(!truncated.contains("Heading 299"));
     }
 
+    fn run_on_512k_stack<F, R>(f: F) -> R
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(f)
+            .expect("spawn 512 KiB stack thread")
+            .join()
+            .expect("512 KiB stack thread completed without panic or overflow")
+    }
+
+    #[test]
+    fn iterative_doc_builder_preserves_empty_blocks_table_cells_pre_and_nested_blocks() {
+        let empty_cases = parse_html_to_rich_text(
+            "<p>A</p><p></p><div></div><p><span></span></p><div><br></div><div><br>B</div><p>C</p><hr><p>D</p>",
+        );
+        assert_eq!(rich_text_to_plain_text(&empty_cases), "A\n\n\n\nB\nC\nD");
+
+        let table = parse_html_to_rich_text(
+            "<table><tr><td>A</td><th>B</th><td>C</td></tr><tr><td>D</td></tr></table>",
+        );
+        assert_eq!(table.paragraphs.len(), 2);
+        assert_eq!(
+            table.paragraphs[0].runs,
+            vec![
+                RichTextRun::plain("A "),
+                RichTextRun::new("B", bold()),
+                RichTextRun::plain(" C"),
+            ]
+        );
+        assert_eq!(table.paragraphs[1].runs, vec![RichTextRun::plain("D")]);
+
+        let pre_override = parse_html_to_rich_text(
+            "<pre>  a<span style=\"white-space: normal;\">  b  </span>  c</pre>",
+        );
+        // Trailing collapsible whitespace from the `white-space: normal` span materializes as one
+        // space before the resumed `<pre>` text (`"  "` preserved after it -> 3 spaces total).
+        assert_eq!(rich_text_to_plain_text(&pre_override), "  a b   c");
+
+        let mixed = parse_html_to_rich_text("<div>before<p>inner</p>after</div>");
+        assert_eq!(rich_text_to_plain_text(&mixed), "before\ninner\nafter");
+    }
+
     #[test]
     fn truncate_html_for_preview_skips_pathologically_deep_nesting() {
-        let mut deep = String::new();
-        for _ in 0..400 {
-            deep.push_str("<div>");
+        let small_deep = format!("{}ok{}", "<div>".repeat(600), "</div>".repeat(600));
+        assert!(small_deep.len() <= 16_384);
+        assert_eq!(truncate_html_for_preview(&small_deep, 16_384), None);
+
+        let large_deep = format!(
+            "{}{}{}",
+            "<div>".repeat(600),
+            "x".repeat(20_000),
+            "</div>".repeat(600)
+        );
+        assert!(large_deep.len() > 16_384);
+        assert_eq!(truncate_html_for_preview(&large_deep, 16_384), None);
+
+        let oversized = format!("<p>{}</p>", "x".repeat(MAX_HTML_PARSE_BYTES + 1));
+        assert_eq!(truncate_html_for_preview(&oversized, 16_384), None);
+    }
+
+    #[test]
+    fn deep_nesting_within_threshold_parses_with_styles_on_512k_stack() {
+        for depth in [400usize, 500usize] {
+            let small = format!(
+                "{}<p><strong style=\"color: #2563EB;\">Nested {depth}</strong></p>{}",
+                "<div>".repeat(depth),
+                "</div>".repeat(depth)
+            );
+            assert!(small.len() <= 16_384);
+            assert!(!should_use_linear_fallback(&small));
+
+            let large = format!(
+                "{}<p><strong style=\"color: #2563EB;\">Nested {depth}</strong> {}</p>{}",
+                "<div>".repeat(depth),
+                "x".repeat(20_000),
+                "</div>".repeat(depth)
+            );
+            assert!(large.len() > 16_384);
+            assert!(!should_use_linear_fallback(&large));
+
+            run_on_512k_stack(move || {
+                let doc = parse_html_to_rich_text(&small);
+                assert_eq!(doc.paragraphs.len(), 1);
+                assert_eq!(
+                    doc.paragraphs[0].runs,
+                    vec![RichTextRun::new(
+                        format!("Nested {depth}"),
+                        RichTextStyle {
+                            bold: true,
+                            foreground_argb: Some(0xFF25_63EB_u32 as i32),
+                            ..Default::default()
+                        },
+                    )]
+                );
+
+                let preview = crate::card_display::parse_html_preview(&small, 12, 600)
+                    .expect("within-threshold deep HTML preview");
+                assert_eq!(preview.paragraphs[0].runs, doc.paragraphs[0].runs);
+
+                assert!(truncate_html_for_preview(&small, 16_384).is_some());
+                let truncated = truncate_html_for_preview(&large, 16_384)
+                    .expect("large within-threshold deep HTML should truncate");
+                assert!(truncated.len() <= 16_384);
+                assert!(truncated.contains(&format!("Nested {depth}")));
+                assert!(truncated.contains("#2563EB"));
+            });
         }
-        deep.push_str(&"x".repeat(20_000));
-        for _ in 0..400 {
-            deep.push_str("</div>");
+    }
+
+    #[test]
+    fn over_threshold_and_oversized_html_fall_back_linearly_on_512k_stack() {
+        let head = r#"<html><head><title>Hidden Head</title><script>var s="</head>";</script></head><body>"#;
+        let body = "<script>secret()</script><style>.x{color:red}</style><p>I <3 Rust</p><p>Path C:\\new &amp; ok</p>";
+        let cases = [
+            format!(
+                "{head}{}{body}{}</body></html>",
+                "<div>".repeat(600),
+                "</div>".repeat(600)
+            ),
+            format!(
+                "{head}{}{body}{}</body></html>",
+                "<div>".repeat(2_000),
+                "</div>".repeat(2_000)
+            ),
+            format!(
+                "{head}<!--{}-->{body}</body></html>",
+                "x".repeat(MAX_HTML_PARSE_BYTES + 1)
+            ),
+        ];
+
+        for html in cases {
+            assert!(should_use_linear_fallback(&html));
+            run_on_512k_stack(move || {
+                let doc = parse_html_to_rich_text(&html);
+                assert_eq!(
+                    doc,
+                    RichTextDocument {
+                        paragraphs: vec![
+                            RichTextParagraph::new(vec![RichTextRun::plain("I <3 Rust")]),
+                            RichTextParagraph::new(vec![RichTextRun::plain(r"Path C:\new & ok")]),
+                        ],
+                    }
+                );
+                let plain = rich_text_to_plain_text(&doc);
+                assert!(!plain.contains("Hidden Head"));
+                assert!(!plain.contains("secret()"));
+                assert!(!plain.contains("color:red"));
+
+                let preview = crate::card_display::parse_html_preview(&html, 12, 600)
+                    .expect("fallback HTML preview");
+                assert_eq!(
+                    rich_text_to_plain_text(&preview),
+                    "I <3 Rust\nPath C:\\new & ok"
+                );
+                assert_eq!(truncate_html_for_preview(&html, 16_384), None);
+            });
         }
-        assert!(deep.len() > 16_384);
-        assert_eq!(truncate_html_for_preview(&deep, 16_384), None);
+    }
+
+    #[test]
+    fn inline_svg_with_many_self_closing_paths_does_not_degrade() {
+        let paths = "<path d=\"M0 0L1 1\"/>".repeat(520);
+        let small = format!("<svg>{paths}</svg><p><b>Chart &copy; 2026</b></p>");
+        let large = format!(
+            "<svg>{paths}</svg><p><b>Chart &copy; 2026</b> {}</p>",
+            "a".repeat(20_000)
+        );
+        assert!(small.len() <= 16_384);
+        assert!(large.len() > 16_384 && large.len() < MAX_HTML_PARSE_BYTES);
+
+        for svg_html in [small, large] {
+            assert!(!should_use_linear_fallback(&svg_html));
+            let doc = parse_html_to_rich_text(&svg_html);
+            assert!(doc.paragraphs[0].runs[0].style.bold);
+            assert_eq!(doc.paragraphs[0].runs[0].text, "Chart © 2026");
+
+            let preview = crate::card_display::parse_html_preview(&svg_html, 12, 600)
+                .expect("inline SVG HTML preview");
+            assert!(preview.paragraphs[0].runs[0].style.bold);
+            assert_eq!(preview.paragraphs[0].runs[0].text, "Chart © 2026");
+
+            assert!(truncate_html_for_preview(&svg_html, 16_384).is_some());
+        }
     }
 }

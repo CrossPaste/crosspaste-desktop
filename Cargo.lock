@@ -986,6 +986,7 @@ dependencies = [
  "crosspaste-crypto",
  "crosspaste-platform",
  "crosspaste-storage",
+ "ego-tree",
  "encoding_rs",
  "fluent-bundle",
  "fluent-syntax",
