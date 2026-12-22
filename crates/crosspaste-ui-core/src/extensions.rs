@@ -266,52 +266,28 @@ pub fn normalize_external_url(raw_url: &str) -> Option<String> {
     if authority_segment.contains(':') {
         let lower = trimmed.to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix("mailto:") {
-            return (!rest.is_empty()).then(|| trimmed.to_owned());
+            return (!rest.is_empty() && crosspaste_core::net::url_validity::is_valid_url(trimmed))
+                .then(|| trimmed.to_owned());
         }
         for prefix in ["http://", "https://", "ftp://"] {
             if lower.starts_with(prefix) {
                 let after_scheme = &trimmed[prefix.len()..];
                 let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-                if !has_valid_url_authority(authority) {
+                if authority.is_empty() || authority.starts_with('@') {
                     return None;
                 }
-                return Some(trimmed.to_owned());
+                return crosspaste_core::net::url_validity::is_valid_url(trimmed)
+                    .then(|| trimmed.to_owned());
             }
         }
         return None;
     }
 
     if is_valid_bare_domain_host(authority_segment) {
-        return Some(format!("https://{trimmed}"));
+        let candidate = format!("https://{trimmed}");
+        return crosspaste_core::net::url_validity::is_valid_url(&candidate).then_some(candidate);
     }
     None
-}
-
-fn has_valid_url_authority(authority: &str) -> bool {
-    if authority.is_empty() {
-        return false;
-    }
-    let host_port = match authority.rsplit_once('@') {
-        Some((userinfo, rest)) if !userinfo.is_empty() && !rest.is_empty() => rest,
-        Some(_) => return false,
-        None => authority,
-    };
-    if let Some(rest) = host_port.strip_prefix('[') {
-        let Some((ipv6, suffix)) = rest.split_once(']') else {
-            return false;
-        };
-        if ipv6.is_empty() {
-            return false;
-        }
-        return suffix.is_empty()
-            || suffix
-                .strip_prefix(':')
-                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
-    }
-    if let Some((host, port)) = host_port.rsplit_once(':') {
-        return !host.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
-    }
-    !host_port.is_empty()
 }
 
 // ---------------------------------------------------------------------------
@@ -776,6 +752,9 @@ mod tests {
             "https://example.com/a\x00b",
             "https://example.com/a b",
             "http://[::1",
+            "https://[abc]/",
+            "https://example.com:65536/",
+            "https://example.com:abc:80/",
         ] {
             assert_eq!(
                 normalize_external_url(rejected),

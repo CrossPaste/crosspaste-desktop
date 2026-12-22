@@ -66,12 +66,26 @@ fn is_raw_text_scan_element(name_lower: &str) -> bool {
     is_raw_text_skip_element(name_lower) || matches!(name_lower, "textarea" | "title")
 }
 
+enum TagScan {
+    /// `<` was not followed by an ASCII-alphabetic tag name; treat `<` as literal text.
+    NotATag,
+    /// A tag name started, but no closing `>` exists before EOF.
+    Unclosed,
+    Complete {
+        next: usize,
+        name_lower: String,
+        is_closing: bool,
+        self_closing: bool,
+    },
+}
+
 /// Scans a `<...>` tag starting right after `<` (at byte index `start`) while honoring quoted
-/// attribute values. Returns `(end_index_exclusive_of_gt, tag_name_lower, is_closing, self_closing)`.
-fn scan_tag(bytes: &[u8], start: usize) -> Option<(usize, String, bool, bool)> {
+/// attribute values. Requires tag names to start with an ASCII letter so prose such as `<3` is
+/// never mistaken for markup.
+fn scan_tag(bytes: &[u8], start: usize) -> TagScan {
     let len = bytes.len();
     if start >= len {
-        return None;
+        return TagScan::NotATag;
     }
     let mut i = start;
     let is_closing = bytes[i] == b'/';
@@ -79,15 +93,17 @@ fn scan_tag(bytes: &[u8], start: usize) -> Option<(usize, String, bool, bool)> {
         i += 1;
     }
     let name_start = i;
+    if i >= len || !bytes[i].is_ascii_alphabetic() {
+        return TagScan::NotATag;
+    }
+    i += 1;
     while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b':') {
         i += 1;
     }
-    if i == name_start {
-        return None;
-    }
-    let name_lower = std::str::from_utf8(&bytes[name_start..i])
-        .ok()?
-        .to_ascii_lowercase();
+    let Ok(name_raw) = std::str::from_utf8(&bytes[name_start..i]) else {
+        return TagScan::NotATag;
+    };
+    let name_lower = name_raw.to_ascii_lowercase();
 
     let mut quote: Option<u8> = None;
     let mut last_non_ws: u8 = 0;
@@ -107,7 +123,12 @@ fn scan_tag(bytes: &[u8], start: usize) -> Option<(usize, String, bool, bool)> {
             }
             b'>' => {
                 let self_closing = !is_closing && last_non_ws == b'/';
-                return Some((i + 1, name_lower, is_closing, self_closing));
+                return TagScan::Complete {
+                    next: i + 1,
+                    name_lower,
+                    is_closing,
+                    self_closing,
+                };
             }
             b if !b.is_ascii_whitespace() => {
                 last_non_ws = b;
@@ -116,7 +137,7 @@ fn scan_tag(bytes: &[u8], start: usize) -> Option<(usize, String, bool, bool)> {
         }
         i += 1;
     }
-    None
+    TagScan::Unclosed
 }
 
 /// Finds the byte index right after the matching `</tag_name>` (case-insensitive) starting from `from`.
@@ -158,6 +179,9 @@ fn find_bytes(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
 
 /// Linear pre-check protecting against quadratic html5ever tree construction on oversized or
 /// deeply nested HTML documents (including `<noscript>` contents that `expand_noscript` re-parses).
+///
+/// Outside foreign content (`<svg>` / `<math>`), trailing `/>` on non-void HTML elements such as
+/// `<div/>` is ignored by the HTML5 parser, so those tags are counted as open elements.
 fn should_use_linear_fallback(html: &str) -> bool {
     if html.len() > MAX_HTML_PARSE_BYTES {
         return true;
@@ -166,6 +190,7 @@ fn should_use_linear_fallback(html: &str) -> bool {
     let len = bytes.len();
     let mut i = 0;
     let mut depth: usize = 0;
+    let mut foreign_depth: usize = 0;
 
     while i < len {
         if bytes[i] != b'<' {
@@ -184,30 +209,95 @@ fn should_use_linear_fallback(html: &str) -> bool {
                 .unwrap_or(len);
             continue;
         }
-        let Some((next, name_lower, is_closing, self_closing)) = scan_tag(bytes, i + 1) else {
-            i += 1;
-            continue;
+        let (next, name_lower, is_closing, self_closing) = match scan_tag(bytes, i + 1) {
+            TagScan::NotATag => {
+                i += 1;
+                continue;
+            }
+            TagScan::Unclosed => break,
+            TagScan::Complete {
+                next,
+                name_lower,
+                is_closing,
+                self_closing,
+            } => (next, name_lower, is_closing, self_closing),
         };
         i = next;
         if is_closing {
             depth = depth.saturating_sub(1);
+            if matches!(name_lower.as_str(), "svg" | "math") {
+                foreign_depth = foreign_depth.saturating_sub(1);
+            }
             continue;
         }
         if is_raw_text_scan_element(&name_lower) {
-            if !self_closing {
+            if !(self_closing && foreign_depth > 0) {
                 i = find_raw_text_close(bytes, i, &name_lower);
             }
             continue;
         }
-        if self_closing || is_void_element(&name_lower) {
+        if is_void_element(&name_lower) || (self_closing && foreign_depth > 0) {
             continue;
         }
         depth += 1;
+        if matches!(name_lower.as_str(), "svg" | "math") {
+            foreign_depth += 1;
+        }
         if depth > MAX_HTML_NESTING_DEPTH {
             return true;
         }
     }
     false
+}
+
+/// Skips an explicit `<head>...</head>` block while honoring comments, raw text elements (such as
+/// `<script>` containing `"</head>"`), and an implicit close if `<body>` or `<frameset>` begins.
+fn skip_head_element(bytes: &[u8], from: usize) -> usize {
+    let len = bytes.len();
+    let mut i = from;
+    while i < len {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            i = find_bytes(bytes, i + 4, b"-->")
+                .map(|end| end + 3)
+                .unwrap_or(len);
+            continue;
+        }
+        if i + 1 < len && (bytes[i + 1] == b'!' || bytes[i + 1] == b'?') {
+            i = find_bytes(bytes, i + 2, b">")
+                .map(|end| end + 1)
+                .unwrap_or(len);
+            continue;
+        }
+        let tag_start = i;
+        let (next, name_lower, is_closing, self_closing) = match scan_tag(bytes, i + 1) {
+            TagScan::NotATag => {
+                i += 1;
+                continue;
+            }
+            TagScan::Unclosed => return len,
+            TagScan::Complete {
+                next,
+                name_lower,
+                is_closing,
+                self_closing,
+            } => (next, name_lower, is_closing, self_closing),
+        };
+        if is_closing && name_lower == "head" {
+            return next;
+        }
+        if !is_closing && matches!(name_lower.as_str(), "body" | "frameset") {
+            return tag_start;
+        }
+        i = next;
+        if !is_closing && is_raw_text_scan_element(&name_lower) && !self_closing {
+            i = find_raw_text_close(bytes, i, &name_lower);
+        }
+    }
+    len
 }
 
 fn decode_basic_entity(entity: &str) -> Option<char> {
@@ -238,9 +328,11 @@ fn append_decoded_text(out: &mut String, segment: &str) {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after_amp = &rest[amp + 1..];
-        if let Some(semi) = after_amp.find(';')
+        let scan_limit = after_amp.len().min(13);
+        if let Some(semi) = after_amp.as_bytes()[..scan_limit]
+            .iter()
+            .position(|&b| b == b';')
             && semi > 0
-            && semi <= 12
             && let Some(ch) = decode_basic_entity(&after_amp[..semi])
         {
             out.push(ch);
@@ -254,7 +346,12 @@ fn append_decoded_text(out: &mut String, segment: &str) {
 }
 
 /// Linear `O(N)` plain-text extraction fallback for oversized or deeply nested HTML.
-fn extract_plain_text_fallback(html: &str) -> String {
+///
+/// - `insert_line_breaks`: `true` for raw HTML, `false` for serialized body HTML that already
+///   went through [`insert_line_markers`] and `\\n` -> `\n` replacement.
+/// - `skip_head`: `true` for full documents so explicit `<head>...</head>` metadata (e.g.
+///   `<title>`) is excluded from extracted body text.
+fn extract_plain_text_fallback(html: &str, insert_line_breaks: bool, skip_head: bool) -> String {
     let bytes = html.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -282,26 +379,41 @@ fn extract_plain_text_fallback(html: &str) -> String {
             text_start = i;
             continue;
         }
-        let Some((next, name_lower, is_closing, self_closing)) = scan_tag(bytes, i + 1) else {
-            i += 1;
-            continue;
+        let (next, name_lower, is_closing, self_closing) = match scan_tag(bytes, i + 1) {
+            TagScan::NotATag => {
+                i += 1;
+                continue;
+            }
+            TagScan::Unclosed => break,
+            TagScan::Complete {
+                next,
+                name_lower,
+                is_closing,
+                self_closing,
+            } => (next, name_lower, is_closing, self_closing),
         };
         append_decoded_text(&mut out, &html[text_start..i]);
         i = next;
         if !is_closing {
-            if is_raw_text_skip_element(&name_lower) {
+            if skip_head && name_lower == "head" && !self_closing {
+                i = skip_head_element(bytes, i);
+            } else if is_raw_text_skip_element(&name_lower) {
                 if !self_closing {
                     i = find_raw_text_close(bytes, i, &name_lower);
                 }
-            } else if matches!(name_lower.as_str(), "br" | "p") {
+            } else if insert_line_breaks && matches!(name_lower.as_str(), "br" | "p") {
                 out.push('\n');
             }
         }
         text_start = i;
     }
     append_decoded_text(&mut out, &html[text_start..]);
-    let normalized = out.replace("\\n", "\n");
-    kotlin_trim(&normalized).to_owned()
+    if insert_line_breaks {
+        let normalized = out.replace("\\n", "\n");
+        kotlin_trim(&normalized).to_owned()
+    } else {
+        kotlin_trim(&out).to_owned()
+    }
 }
 
 /// Kotlin `Ksoup.parse(html).select("img").first()?.attr("src")`: the `src` of the document's
@@ -357,7 +469,7 @@ pub fn is_single_img_in_body(html: &str) -> bool {
 /// this always returns `Some`.
 pub fn get_html_text(html: &str) -> Option<String> {
     if should_use_linear_fallback(html) {
-        return Some(extract_plain_text_fallback(html));
+        return Some(extract_plain_text_fallback(html, true, true));
     }
     let mut document = driver::parse_document(
         HtmlTreeSink::new(Html::new_document()),
@@ -383,7 +495,7 @@ pub fn get_html_text(html: &str) -> Option<String> {
     };
     let body_html = body_el.inner_html().replace("\\n", "\n");
     if should_use_linear_fallback(&body_html) {
-        return Some(extract_plain_text_fallback(&body_html));
+        return Some(extract_plain_text_fallback(&body_html, false, false));
     }
 
     let fragment = parse_body_fragment(&body_html);
@@ -421,7 +533,7 @@ fn expand_noscript(document: &mut Html, body: NodeId) {
             node_mut.detach();
         }
         if should_use_linear_fallback(&raw_html) {
-            let fallback_text = extract_plain_text_fallback(&raw_html);
+            let fallback_text = extract_plain_text_fallback(&raw_html, true, false);
             if !fallback_text.is_empty()
                 && let Some(mut ns_mut) = document.tree.get_mut(noscript)
             {
@@ -625,6 +737,57 @@ mod tests {
         assert!(text.ends_with("one & two\nthree <four> A B\u{00A0}\"ok\""));
         assert_eq!(first_img_src(&html), None);
         assert!(!is_single_img_in_body(&html));
+    }
+
+    #[test]
+    fn fallback_handles_self_closing_non_void_tags_prose_lt_head_and_serialized_newlines() {
+        // Non-void `<div/>` inside `<noscript>` stays open in HTML5 parsing, so it must trigger
+        // the linear fallback instead of truncating text past MAX_COPY_SUBTREE_DEPTH.
+        let noscript_self_closing = format!(
+            "<body><noscript>{}Summary</noscript></body>",
+            "<div/>".repeat(514)
+        );
+        assert_eq!(
+            get_html_text(&noscript_self_closing).as_deref(),
+            Some("Summary")
+        );
+
+        // Serialized body HTML exceeding 512 KiB after inserting line markers must not double
+        // newlines during fallback extraction.
+        let repeated_br = "row<br>".repeat(66_000);
+        assert!(repeated_br.len() < MAX_HTML_PARSE_BYTES);
+        let br_text = get_html_text(&repeated_br).expect("fallback br text");
+        assert_eq!(br_text.matches('\n').count(), 65_999);
+
+        // Literal `<3` in oversized HTML must be preserved as prose instead of parsed as a tag.
+        let comment = format!("<!--{}-->", "x".repeat(MAX_HTML_PARSE_BYTES));
+        let prose_lt = format!("{comment}<p>I <3 Rust</p><p>Next</p>");
+        assert_eq!(get_html_text(&prose_lt).as_deref(), Some("I <3 Rust\nNext"));
+
+        // Explicit `<head>` metadata (e.g. `<title>`) must be excluded on document fallback.
+        let doc_with_head = format!(
+            "<html><head><title>Report</title><script>var s=\"</head>\";</script></head><body>{comment}Summary</body></html>"
+        );
+        assert_eq!(get_html_text(&doc_with_head).as_deref(), Some("Summary"));
+    }
+
+    #[test]
+    fn fallback_stays_linear_on_many_ampersands_and_unclosed_tags() {
+        let amps = format!(
+            "<!--{}-->{}",
+            "x".repeat(MAX_HTML_PARSE_BYTES),
+            "&".repeat(50_000)
+        );
+        let amps_text = get_html_text(&amps).expect("ampersand fallback");
+        assert_eq!(amps_text.len(), 50_000);
+
+        let unclosed = format!(
+            "<!--{}-->hello {}",
+            "x".repeat(MAX_HTML_PARSE_BYTES),
+            "<div ".repeat(5_000)
+        );
+        let unclosed_text = get_html_text(&unclosed).expect("unclosed tag fallback");
+        assert!(unclosed_text.starts_with("hello "));
     }
 }
 
