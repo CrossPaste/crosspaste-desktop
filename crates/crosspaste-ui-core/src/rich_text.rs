@@ -1551,4 +1551,60 @@ mod tests {
             "<p>one</p><p>two</p><p>three</p>"
         );
     }
+
+    #[test]
+    fn rich_text_fallback_keeps_unclosed_colgroup_tables_pre_wrap_and_omits_foreign_object() {
+        let mut table_rows = String::new();
+        for i in 0..27_000 {
+            table_rows.push_str(&format!("<tr><td>{i}</td></tr>"));
+        }
+        let unclosed_colgroup = format!(
+            "<p>Before</p><table><colgroup><col><tbody>{table_rows}</tbody></table><p>After</p>"
+        );
+        assert!(unclosed_colgroup.len() > MAX_HTML_PARSE_BYTES);
+        let table_doc = parse_html_to_rich_text(&unclosed_colgroup);
+        assert_eq!(table_doc.paragraphs.len(), 27_002);
+        assert_eq!(
+            table_doc.paragraphs[0].runs,
+            vec![RichTextRun::plain("Before")]
+        );
+        assert_eq!(
+            table_doc.paragraphs[27_001].runs,
+            vec![RichTextRun::plain("After")]
+        );
+
+        let filler = format!("<p>{}</p>", "x".repeat(MAX_HTML_PARSE_BYTES));
+        let editor_html = format!(
+            "{filler}<p>if ready:</p><p style=\"white-space: pre-wrap;\">    <b>run</b>()</p><p style=\"white-space: pre-wrap;\">\treturn  1</p>"
+        );
+        let reparsed = parse_html_to_rich_text(&editor_html);
+        let reserialized = rich_text_to_html(&reparsed);
+        assert!(reserialized.ends_with(
+            "<p>if ready:</p><p style=\"white-space: pre-wrap;\">    run()</p><p style=\"white-space: pre-wrap;\">\treturn  1</p>"
+        ));
+
+        let style_pad = format!("<style>/*{}*/</style>", "x".repeat(MAX_HTML_PARSE_BYTES));
+        let pre_normal_override = format!(
+            "{style_pad}<pre>  a<span style=\"white-space: normal;\">  b  </span>  c</pre>"
+        );
+        assert_eq!(
+            rich_text_to_plain_text(&parse_html_to_rich_text(&pre_normal_override)),
+            "  a b   c"
+        );
+
+        let implicit_p_close =
+            format!("{style_pad}<p style=\"white-space: pre-wrap;\">    code<p>  normal");
+        assert_eq!(
+            rich_text_to_plain_text(&parse_html_to_rich_text(&implicit_p_close)),
+            "    code\nnormal"
+        );
+
+        let svg_fo = format!(
+            "{style_pad}<svg><foreignObject><p>hidden</p></foreignObject></svg><p>Visible</p>"
+        );
+        assert_eq!(
+            rich_text_to_html(&parse_html_to_rich_text(&svg_fo)),
+            "<p>Visible</p>"
+        );
+    }
 }
