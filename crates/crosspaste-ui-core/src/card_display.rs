@@ -521,6 +521,34 @@ pub const VIDEO_EXTENSIONS: [&str; 19] = [
     "m2ts", "vob", "ogv", "asf", "rm", "rmvb",
 ];
 
+/// Raster image extensions previewable directly by default OS apps across macOS, Windows, and
+/// Linux. Intentionally excludes `.svg` because opening untrusted SVG files can run active content.
+pub const PREVIEWABLE_IMAGE_EXTENSIONS: [&str; 12] = [
+    "png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "tif", "tiff", "heic", "heif", "avif",
+];
+
+/// Filesystem metadata classification reported by the native shell for a card's primary path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalFileProbe {
+    Missing,
+    RegularFile,
+    NonRegularOrDirectory,
+}
+
+/// Shared cross-platform decision for opening a clipboard card from search/context actions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardOpenDecision {
+    OpenBubbleEditor { paste_id: i64 },
+    OpenColorPicker { paste_id: i64, initial_argb: i32 },
+    OpenRtfExternal { paste_id: i64 },
+    OpenUrl { url: String },
+    InvalidUrl { raw: String },
+    OpenFileDirect { path: String },
+    RevealFile { path: String },
+    FileNotFound,
+    OpenDetail { paste_id: i64 },
+}
+
 /// Formats a byte count for paste card metadata matching Kotlin `FileUtils.formatBytes`:
 /// binary 1024-based units (`B`, `KB`, `MB`, `GB`, `TB`), truncated to 1 decimal place without
 /// trailing `.0`, returning `""` for `bytes <= 0`.
@@ -566,6 +594,89 @@ pub fn is_video_file_path(path: &str) -> bool {
     VIDEO_EXTENSIONS
         .iter()
         .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
+/// Returns `true` when `path` has a previewable raster image extension (excluding `.svg`).
+pub fn is_previewable_image_path(path: &str) -> bool {
+    let Some(ext) = extract_path_extension(path) else {
+        return false;
+    };
+    PREVIEWABLE_IMAGE_EXTENSIONS
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
+/// Returns `true` when `path` is previewable directly as a raster image or video.
+pub fn is_previewable_media_path(path: &str) -> bool {
+    is_previewable_image_path(path) || is_video_file_path(path)
+}
+
+/// Whether opening an `Image` card should launch the file directly instead of revealing it.
+pub fn should_open_image_card_directly(path: &str, file_count: u32, is_regular_file: bool) -> bool {
+    is_regular_file && file_count <= 1 && is_previewable_image_path(path)
+}
+
+/// Whether opening a `File` card should launch the file directly instead of revealing it.
+pub fn should_open_file_card_directly(path: &str, file_count: u32, is_regular_file: bool) -> bool {
+    is_regular_file && file_count <= 1 && is_previewable_media_path(path)
+}
+
+/// Resolves the shared card open action for all native desktop shells from card metadata and the
+/// shell's non-symlink filesystem probe (`lstat` / `symlink_metadata` / `FileAttributes.ReparsePoint`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_card_open_decision(
+    paste_id: i64,
+    kind: crate::PasteKind,
+    color_argb: Option<i32>,
+    url_raw: Option<&str>,
+    url_preview: &str,
+    primary_file_path: Option<&str>,
+    file_count: u32,
+    local_probe: LocalFileProbe,
+) -> CardOpenDecision {
+    match kind {
+        crate::PasteKind::Text | crate::PasteKind::Html => {
+            CardOpenDecision::OpenBubbleEditor { paste_id }
+        }
+        crate::PasteKind::Color => CardOpenDecision::OpenColorPicker {
+            paste_id,
+            initial_argb: color_argb.unwrap_or(0xFF80_8080_u32 as i32),
+        },
+        crate::PasteKind::Rtf => CardOpenDecision::OpenRtfExternal { paste_id },
+        crate::PasteKind::Url => {
+            let raw = url_raw.unwrap_or(url_preview);
+            match crate::extensions::normalize_external_url(raw) {
+                Some(url) => CardOpenDecision::OpenUrl { url },
+                None => CardOpenDecision::InvalidUrl {
+                    raw: raw.to_owned(),
+                },
+            }
+        }
+        crate::PasteKind::Image | crate::PasteKind::File => {
+            let Some(path) = primary_file_path.filter(|p| !p.trim().is_empty()) else {
+                return CardOpenDecision::FileNotFound;
+            };
+            if local_probe == LocalFileProbe::Missing {
+                return CardOpenDecision::FileNotFound;
+            }
+            let is_regular = local_probe == LocalFileProbe::RegularFile;
+            let open_direct = if kind == crate::PasteKind::Image {
+                should_open_image_card_directly(path, file_count, is_regular)
+            } else {
+                should_open_file_card_directly(path, file_count, is_regular)
+            };
+            if open_direct {
+                CardOpenDecision::OpenFileDirect {
+                    path: path.to_owned(),
+                }
+            } else {
+                CardOpenDecision::RevealFile {
+                    path: path.to_owned(),
+                }
+            }
+        }
+        crate::PasteKind::Unknown => CardOpenDecision::OpenDetail { paste_id },
+    }
 }
 
 /// Returns `true` when `path` ends with `.svg` (case-insensitive).
@@ -4044,6 +4155,159 @@ mod tests {
             "retained run capacity {} should not exceed preview char budget {}",
             preview.paragraphs[0].runs.capacity(),
             CARD_RICH_TEXT_PREVIEW_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn card_open_decision_aligns_url_media_multi_file_and_non_regular_rules() {
+        assert!(!is_previewable_image_path("/tmp/icon.svg"));
+        assert!(!is_previewable_media_path(r"C:\Sync\icon.SVG"));
+        assert!(is_previewable_image_path("/tmp/photo.HEIC"));
+        assert!(is_previewable_media_path(r"C:\Videos\clip.mp4"));
+        assert!(!is_previewable_media_path("/tmp/index.ts"));
+
+        assert_eq!(
+            resolve_card_open_decision(
+                1,
+                crate::PasteKind::Text,
+                None,
+                None,
+                "",
+                None,
+                1,
+                LocalFileProbe::Missing,
+            ),
+            CardOpenDecision::OpenBubbleEditor { paste_id: 1 }
+        );
+        assert_eq!(
+            resolve_card_open_decision(
+                2,
+                crate::PasteKind::Color,
+                Some(0xFF11_2233_u32 as i32),
+                None,
+                "",
+                None,
+                1,
+                LocalFileProbe::Missing,
+            ),
+            CardOpenDecision::OpenColorPicker {
+                paste_id: 2,
+                initial_argb: 0xFF11_2233_u32 as i32
+            }
+        );
+        assert_eq!(
+            resolve_card_open_decision(
+                3,
+                crate::PasteKind::Rtf,
+                None,
+                None,
+                "",
+                None,
+                1,
+                LocalFileProbe::Missing,
+            ),
+            CardOpenDecision::OpenRtfExternal { paste_id: 3 }
+        );
+        assert_eq!(
+            resolve_card_open_decision(
+                4,
+                crate::PasteKind::Url,
+                None,
+                Some("crosspaste.com/docs"),
+                "",
+                None,
+                1,
+                LocalFileProbe::Missing,
+            ),
+            CardOpenDecision::OpenUrl {
+                url: "https://crosspaste.com/docs".into()
+            }
+        );
+        assert_eq!(
+            resolve_card_open_decision(
+                5,
+                crate::PasteKind::Url,
+                None,
+                Some("https://example.com/\nfoo"),
+                "",
+                None,
+                1,
+                LocalFileProbe::Missing,
+            ),
+            CardOpenDecision::InvalidUrl {
+                raw: "https://example.com/\nfoo".into()
+            }
+        );
+        assert_eq!(
+            resolve_card_open_decision(
+                6,
+                crate::PasteKind::File,
+                None,
+                None,
+                "",
+                Some(r"C:\Pictures\a.png"),
+                2,
+                LocalFileProbe::RegularFile,
+            ),
+            CardOpenDecision::RevealFile {
+                path: r"C:\Pictures\a.png".into()
+            }
+        );
+        assert_eq!(
+            resolve_card_open_decision(
+                7,
+                crate::PasteKind::File,
+                None,
+                None,
+                "",
+                Some("/tmp/link.png"),
+                1,
+                LocalFileProbe::NonRegularOrDirectory,
+            ),
+            CardOpenDecision::RevealFile {
+                path: "/tmp/link.png".into()
+            }
+        );
+        assert_eq!(
+            resolve_card_open_decision(
+                8,
+                crate::PasteKind::Image,
+                None,
+                None,
+                "",
+                Some("/tmp/vector.svg"),
+                1,
+                LocalFileProbe::RegularFile,
+            ),
+            CardOpenDecision::RevealFile {
+                path: "/tmp/vector.svg".into()
+            }
+        );
+        assert_eq!(
+            resolve_card_open_decision(
+                9,
+                crate::PasteKind::Image,
+                None,
+                None,
+                "",
+                Some("/tmp/missing.png"),
+                1,
+                LocalFileProbe::Missing,
+            ),
+            CardOpenDecision::FileNotFound
+        );
+        assert_eq!(
+            resolve_card_open_decision(
+                10,
+                crate::PasteKind::Unknown,
+                None,
+                None,
+                "",
+                None,
+                1,
+                LocalFileProbe::Missing,
+            ),
+            CardOpenDecision::OpenDetail { paste_id: 10 }
         );
     }
 }

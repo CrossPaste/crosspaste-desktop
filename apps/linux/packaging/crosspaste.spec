@@ -8,7 +8,7 @@ Name:           crosspaste
 Version:        %{app_version}
 Release:        %{app_revision}
 Summary:        Universal clipboard history and cross-device sync
-License:        AGPL-3.0-or-later
+License:        AGPL-3.0-only
 URL:            https://crosspaste.com
 Source0:        %{archive_name}
 %if 0%{?with_repo_config}

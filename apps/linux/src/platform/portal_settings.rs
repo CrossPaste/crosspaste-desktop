@@ -221,7 +221,7 @@ const fn classify_portal_open_response(response_code: u32) -> PortalOpenOutcome 
 
 /// Validates and normalizes an external URL before opening it via the XDG OpenURI portal or
 /// `xdg-open`, enforcing an explicit scheme whitelist (`http://`, `https://`, `mailto:`, `ftp://`)
-/// matching Windows `OpenTargetResolver` and macOS `PasteFileKindHelper`.
+/// via the shared `crosspaste_ui_core::normalize_external_url` helper used across all three shells.
 ///
 /// Bare host/path strings without a scheme (e.g. `"crosspaste.com/docs"`,
 /// `"example.com/docs?next=https://other.example"`, or IDN hosts like `"हिन्दी.भारत"`) are
@@ -230,35 +230,8 @@ const fn classify_portal_open_response(response_code: u32) -> PortalOpenOutcome 
 /// (`reports/summary.pdf`, `../notes.txt`), disallowed schemes (`file://`, `smb://`, `javascript:`),
 /// control characters, and local filesystem paths are rejected and never routed to local file opening.
 pub fn normalize_external_url(raw_url: &str) -> Result<String, String> {
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("Invalid external URL".to_owned());
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("mailto:") {
-        if rest.is_empty() {
-            return Err("Invalid mailto URL".to_owned());
-        }
-        return Ok(trimmed.to_owned());
-    }
-    for prefix in ["http://", "https://", "ftp://"] {
-        if lower.starts_with(prefix) {
-            let after_scheme = &trimmed[prefix.len()..];
-            let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-            if authority.is_empty() {
-                return Err("Invalid external URL authority".to_owned());
-            }
-            return Ok(trimmed.to_owned());
-        }
-    }
-    // Check only the authority segment (before the first '/', '?', or '#') so query parameters
-    // like `?next=https://other.example` are allowed while explicit disallowed schemes and
-    // relative paths (`reports/summary.pdf`, `../notes.txt`) are rejected.
-    let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("");
-    if crosspaste_ui_core::is_valid_bare_domain_host(authority) {
-        return Ok(format!("https://{trimmed}"));
-    }
-    Err(format!("Disallowed URL scheme: {trimmed}"))
+    crosspaste_ui_core::normalize_external_url(raw_url)
+        .ok_or_else(|| format!("Invalid or disallowed external URL: {}", raw_url.trim()))
 }
 
 /// Opens an external URL strictly using the whitelisted schemes (`http`, `https`, `mailto`, `ftp`),

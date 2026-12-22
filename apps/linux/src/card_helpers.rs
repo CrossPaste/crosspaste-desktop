@@ -107,54 +107,54 @@ pub fn format_file_bytes(bytes: u64) -> String {
     crosspaste_ui_core::format_storage_bytes(bytes.min(i64::MAX as u64) as i64)
 }
 
-/// Image extensions previewable directly by default OS apps, aligned with Windows
-/// `OpenTargetResolver.PreviewableImageExtensions` and macOS `PasteFileKindHelper`.
-const PREVIEWABLE_IMAGE_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "tif", "tiff", "heic", "heif", "avif", "svg",
-];
+fn path_str_for_extension_check(path: &Path) -> Option<std::borrow::Cow<'_, str>> {
+    if let Some(s) = path.to_str() {
+        return Some(std::borrow::Cow::Borrowed(s));
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        return Some(std::borrow::Cow::Borrowed(name));
+    }
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| std::borrow::Cow::Owned(format!("f.{ext}")))
+}
 
 /// Returns `true` for file extensions treated as animated images (GIF / WebP).
 pub fn is_animated_image_path(path: &Path) -> bool {
-    path.to_str()
-        .or_else(|| path.file_name().and_then(|n| n.to_str()))
-        .is_some_and(crosspaste_ui_core::is_animated_image_path)
+    path_str_for_extension_check(path)
+        .is_some_and(|s| crosspaste_ui_core::is_animated_image_path(&s))
 }
 
 /// Returns `true` for video file extensions matching Kotlin `isVideoFile` (excluding `.ts`).
 pub fn is_video_file_path(path: &Path) -> bool {
-    path.to_str()
-        .or_else(|| path.file_name().and_then(|n| n.to_str()))
-        .is_some_and(crosspaste_ui_core::is_video_file_path)
+    path_str_for_extension_check(path).is_some_and(|s| crosspaste_ui_core::is_video_file_path(&s))
 }
 
-/// Returns `true` for previewable image extensions (case-insensitive).
+/// Returns `true` for previewable raster image extensions (case-insensitive, excluding `.svg`).
 pub fn is_previewable_image_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            PREVIEWABLE_IMAGE_EXTENSIONS
-                .iter()
-                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
-        })
+    path_str_for_extension_check(path)
+        .is_some_and(|s| crosspaste_ui_core::is_previewable_image_path(&s))
 }
 
 /// Whether clicking Open on an `Image` card should launch the file directly instead of revealing
-/// it in the file manager, matching macOS `PasteFileKindHelper` and Windows `OpenTargetResolver`.
+/// it in the file manager, delegating to the shared `crosspaste_ui_core` rule.
 pub fn should_open_image_card_directly(
     path: &Path,
     file_count: u32,
     is_regular_file: bool,
 ) -> bool {
-    is_regular_file && file_count <= 1 && is_previewable_image_path(path)
+    path_str_for_extension_check(path).is_some_and(|s| {
+        crosspaste_ui_core::should_open_image_card_directly(&s, file_count, is_regular_file)
+    })
 }
 
-/// Whether clicking Open on a `File` card should launch the file directly (previewable image or
-/// video only) instead of revealing it in the file manager, preventing arbitrary execution of
-/// scripts/binaries/`.desktop` files.
+/// Whether clicking Open on a `File` card should launch the file directly (previewable raster
+/// image or video only) instead of revealing it in the file manager, preventing arbitrary
+/// execution of scripts/binaries/`.desktop`/`.svg` files.
 pub fn should_open_file_card_directly(path: &Path, file_count: u32, is_regular_file: bool) -> bool {
-    is_regular_file
-        && file_count <= 1
-        && (is_previewable_image_path(path) || is_video_file_path(path))
+    path_str_for_extension_check(path).is_some_and(|s| {
+        crosspaste_ui_core::should_open_file_card_directly(&s, file_count, is_regular_file)
+    })
 }
 
 /// Uppercase display format label for an image path (e.g., `"PNG"`, `"JPEG"`).
@@ -377,6 +377,16 @@ mod tests {
         assert!(!should_open_image_card_directly(
             Path::new("/tmp/photo.png"),
             3,
+            true
+        ));
+        assert!(!should_open_image_card_directly(
+            Path::new("/tmp/icon.svg"),
+            1,
+            true
+        ));
+        assert!(!should_open_file_card_directly(
+            Path::new("/tmp/icon.svg"),
+            1,
             true
         ));
     }

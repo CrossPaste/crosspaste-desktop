@@ -348,6 +348,39 @@ fn card_display_ffi_helpers_match_ui_core() {
     assert_eq!(format_card_bytes(0), "");
     assert!(is_video_file_path("clip.mp4".into()));
     assert!(!is_video_file_path("index.ts".into()));
+    assert!(is_previewable_image_path("photo.PNG".into()));
+    assert!(!is_previewable_image_path("icon.svg".into()));
+    assert!(is_previewable_media_path("clip.mkv".into()));
+    assert!(should_open_image_card_directly(
+        "/tmp/a.png".into(),
+        1,
+        true
+    ));
+    assert!(!should_open_file_card_directly(
+        "/tmp/a.png".into(),
+        2,
+        true
+    ));
+    assert_eq!(
+        normalize_external_url("crosspaste.com/docs".into()),
+        Some("https://crosspaste.com/docs".into())
+    );
+    assert_eq!(normalize_external_url("file:///tmp/a.sh".into()), None);
+    assert_eq!(
+        resolve_card_open_decision(
+            42,
+            PasteKind::File,
+            None,
+            None,
+            String::new(),
+            Some(r"C:\Pictures\a.png".into()),
+            2,
+            UiLocalFileProbe::RegularFile,
+        ),
+        UiCardOpenDecision::RevealFile {
+            path: r"C:\Pictures\a.png".into()
+        }
+    );
     assert_eq!(
         parse_svg_dimensions(r#"<svg viewBox="0 0 640 480"></svg>"#.into()),
         Some(UiSvgDimensions {

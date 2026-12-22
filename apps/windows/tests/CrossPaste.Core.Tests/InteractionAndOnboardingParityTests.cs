@@ -790,6 +790,7 @@ public sealed class InteractionAndOnboardingParityTests
     // =========================================================================
 
     [Theory]
+    [Trait("Category", "FfiSmoke")]
     [InlineData(@"C:\Sync\payload.exe")]
     [InlineData(@"C:\Sync\script.ps1")]
     [InlineData(@"C:\Sync\run.bat")]
@@ -810,6 +811,52 @@ public sealed class InteractionAndOnboardingParityTests
 
         Assert.Equal(OpenTargetKind.RevealFileInExplorer, resolved.Kind);
         Assert.Equal(path, resolved.Target);
+    }
+
+    [Fact]
+    [Trait("Category", "FfiSmoke")]
+    public void OpenTargetResolver_AlignsBareDomainsControlCharsMultiFileAndReparsePoints()
+    {
+        var bareDomain = MakeCard(101, PasteKind.Url, "crosspaste.com/docs") with
+        {
+            UrlRaw = "crosspaste.com/docs",
+        };
+        var resolvedBare = OpenTargetResolver.Resolve(bareDomain);
+        Assert.Equal(OpenTargetKind.OpenUrl, resolvedBare.Kind);
+        Assert.Equal("https://crosspaste.com/docs", resolvedBare.Target);
+
+        var controlCharUrl = MakeCard(102, PasteKind.Url, "https://example.com/\nfoo") with
+        {
+            UrlRaw = "https://example.com/\nfoo",
+        };
+        Assert.Equal(OpenTargetKind.None, OpenTargetResolver.Resolve(controlCharUrl).Kind);
+
+        var multiFileCard = MakeCard(103, PasteKind.File) with
+        {
+            PrimaryFilePath = @"C:\Pictures\a.png",
+            FileCount = 2,
+        };
+        Assert.Equal(
+            OpenTargetKind.RevealFileInExplorer,
+            OpenTargetResolver.Resolve(multiFileCard, fileExists: _ => true, directoryExists: _ => false, isReparsePoint: _ => false).Kind);
+
+        var reparseImage = MakeCard(104, PasteKind.Image) with
+        {
+            PrimaryFilePath = @"C:\Pictures\link.png",
+            FileCount = 1,
+        };
+        Assert.Equal(
+            OpenTargetKind.RevealFileInExplorer,
+            OpenTargetResolver.Resolve(reparseImage, fileExists: _ => true, directoryExists: _ => false, isReparsePoint: _ => true).Kind);
+
+        var reparseFile = MakeCard(105, PasteKind.File) with
+        {
+            PrimaryFilePath = @"C:\Videos\link.mp4",
+            FileCount = 1,
+        };
+        Assert.Equal(
+            OpenTargetKind.RevealFileInExplorer,
+            OpenTargetResolver.Resolve(reparseFile, fileExists: _ => true, directoryExists: _ => false, isReparsePoint: _ => true).Kind);
     }
 
     [Fact]

@@ -247,6 +247,49 @@ pub fn is_valid_bare_domain_host(host: &str) -> bool {
     tld.len() >= 2 && tld.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
+/// Validates and normalizes an external URL before opening it in the system browser/handler,
+/// enforcing an explicit scheme whitelist (`http://`, `https://`, `mailto:`, `ftp://`).
+///
+/// Bare host/path strings without a scheme (e.g. `"crosspaste.com/docs"`,
+/// `"example.com/docs?next=https://other.example"`, or IDN hosts like `"हिन्दी.भारत"`) are
+/// normalized to `https://...` only when the authority before the first `/`, `?`, or `#` passes
+/// IDNA-aware [`is_valid_bare_domain_host`]. Relative paths (`reports/summary.pdf`,
+/// `../notes.txt`), disallowed schemes (`file://`, `smb://`, `javascript:`), control characters,
+/// embedded whitespace, and malformed authorities are rejected (`None`).
+pub fn normalize_external_url(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+
+    let authority_segment = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    if authority_segment.contains(':') {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("mailto:") {
+            return (!rest.is_empty() && crosspaste_core::net::url_validity::is_valid_url(trimmed))
+                .then(|| trimmed.to_owned());
+        }
+        for prefix in ["http://", "https://", "ftp://"] {
+            if lower.starts_with(prefix) {
+                let after_scheme = &trimmed[prefix.len()..];
+                let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+                if authority.is_empty() || authority.starts_with('@') {
+                    return None;
+                }
+                return crosspaste_core::net::url_validity::is_valid_url(trimmed)
+                    .then(|| trimmed.to_owned());
+            }
+        }
+        return None;
+    }
+
+    if is_valid_bare_domain_host(authority_segment) {
+        let candidate = format!("https://{trimmed}");
+        return crosspaste_core::net::url_validity::is_valid_url(&candidate).then_some(candidate);
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // Kotlin-Compatible `system:` Font URI Helpers
 // ---------------------------------------------------------------------------
@@ -634,6 +677,89 @@ mod tests {
             assert!(
                 !is_valid_bare_domain_host(rejected),
                 "expected invalid bare domain to be rejected: {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_external_url_enforces_scheme_whitelist_and_bare_domains() {
+        assert_eq!(
+            normalize_external_url("https://crosspaste.com/docs").as_deref(),
+            Some("https://crosspaste.com/docs")
+        );
+        assert_eq!(
+            normalize_external_url("HTTP://example.com").as_deref(),
+            Some("HTTP://example.com")
+        );
+        assert_eq!(
+            normalize_external_url("mailto:support@crosspaste.com").as_deref(),
+            Some("mailto:support@crosspaste.com")
+        );
+        assert_eq!(
+            normalize_external_url("ftp://files.example.com/pub").as_deref(),
+            Some("ftp://files.example.com/pub")
+        );
+        assert_eq!(
+            normalize_external_url("http://[::1]:8080/health").as_deref(),
+            Some("http://[::1]:8080/health")
+        );
+        assert_eq!(
+            normalize_external_url("crosspaste.com/docs").as_deref(),
+            Some("https://crosspaste.com/docs")
+        );
+        assert_eq!(
+            normalize_external_url("example.com/docs?next=https://other.example").as_deref(),
+            Some("https://example.com/docs?next=https://other.example")
+        );
+        assert_eq!(
+            normalize_external_url("192.168.1.10/status").as_deref(),
+            Some("https://192.168.1.10/status")
+        );
+        assert_eq!(
+            normalize_external_url("हिन्दी.भारत/मार्ग").as_deref(),
+            Some("https://हिन्दी.भारत/मार्ग")
+        );
+        assert_eq!(
+            normalize_external_url("தமிழ்.இந்தியா").as_deref(),
+            Some("https://தமிழ்.இந்தியா")
+        );
+        assert_eq!(
+            normalize_external_url("cafe\u{0301}.fr/menu").as_deref(),
+            Some("https://cafe\u{0301}.fr/menu")
+        );
+
+        for rejected in [
+            "",
+            "   ",
+            "file:///Applications/Calculator.app",
+            "file:///C:/Windows/notepad.exe",
+            "smb://host/share",
+            "javascript:alert(1)",
+            "/usr/bin/sh",
+            "reports/summary.pdf",
+            "../notes.txt",
+            "./notes.txt",
+            ".hidden/file.txt",
+            "foo..bar/baz",
+            "v1.0/notes",
+            "https://",
+            "https:///path",
+            "https://:80/path",
+            "https://@example.com",
+            "http:example.com",
+            "mailto:",
+            "https://example.com/\nfoo",
+            "https://example.com/a\x00b",
+            "https://example.com/a b",
+            "http://[::1",
+            "https://[abc]/",
+            "https://example.com:65536/",
+            "https://example.com:abc:80/",
+        ] {
+            assert_eq!(
+                normalize_external_url(rejected),
+                None,
+                "expected disallowed URL to be rejected: {rejected:?}"
             );
         }
     }

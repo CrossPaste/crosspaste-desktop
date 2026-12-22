@@ -1,6 +1,7 @@
 use crosspaste_ui_core as ui;
 
 use crate::editor::RichTextDocument;
+use crate::history::PasteKind;
 use crate::layout::UiLogicalSize;
 
 // MARK: - Shared Card Display, Media Strategy, Formatting & Preview Helpers
@@ -361,6 +362,115 @@ pub fn format_card_bytes(bytes: i64) -> String {
 #[uniffi::export]
 pub fn is_video_file_path(path: String) -> bool {
     ui::is_video_file_path(&path)
+}
+
+#[uniffi::export]
+pub fn is_previewable_image_path(path: String) -> bool {
+    ui::is_previewable_image_path(&path)
+}
+
+#[uniffi::export]
+pub fn is_previewable_media_path(path: String) -> bool {
+    ui::is_previewable_media_path(&path)
+}
+
+#[uniffi::export]
+pub fn should_open_image_card_directly(
+    path: String,
+    file_count: u32,
+    is_regular_file: bool,
+) -> bool {
+    ui::should_open_image_card_directly(&path, file_count, is_regular_file)
+}
+
+#[uniffi::export]
+pub fn should_open_file_card_directly(
+    path: String,
+    file_count: u32,
+    is_regular_file: bool,
+) -> bool {
+    ui::should_open_file_card_directly(&path, file_count, is_regular_file)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum UiLocalFileProbe {
+    Missing,
+    RegularFile,
+    NonRegularOrDirectory,
+}
+
+impl From<UiLocalFileProbe> for ui::LocalFileProbe {
+    fn from(value: UiLocalFileProbe) -> Self {
+        match value {
+            UiLocalFileProbe::Missing => Self::Missing,
+            UiLocalFileProbe::RegularFile => Self::RegularFile,
+            UiLocalFileProbe::NonRegularOrDirectory => Self::NonRegularOrDirectory,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum UiCardOpenDecision {
+    OpenBubbleEditor { paste_id: i64 },
+    OpenColorPicker { paste_id: i64, initial_argb: i32 },
+    OpenRtfExternal { paste_id: i64 },
+    OpenUrl { url: String },
+    InvalidUrl { raw: String },
+    OpenFileDirect { path: String },
+    RevealFile { path: String },
+    FileNotFound,
+    OpenDetail { paste_id: i64 },
+}
+
+impl From<ui::CardOpenDecision> for UiCardOpenDecision {
+    fn from(value: ui::CardOpenDecision) -> Self {
+        match value {
+            ui::CardOpenDecision::OpenBubbleEditor { paste_id } => {
+                Self::OpenBubbleEditor { paste_id }
+            }
+            ui::CardOpenDecision::OpenColorPicker {
+                paste_id,
+                initial_argb,
+            } => Self::OpenColorPicker {
+                paste_id,
+                initial_argb,
+            },
+            ui::CardOpenDecision::OpenRtfExternal { paste_id } => {
+                Self::OpenRtfExternal { paste_id }
+            }
+            ui::CardOpenDecision::OpenUrl { url } => Self::OpenUrl { url },
+            ui::CardOpenDecision::InvalidUrl { raw } => Self::InvalidUrl { raw },
+            ui::CardOpenDecision::OpenFileDirect { path } => Self::OpenFileDirect { path },
+            ui::CardOpenDecision::RevealFile { path } => Self::RevealFile { path },
+            ui::CardOpenDecision::FileNotFound => Self::FileNotFound,
+            ui::CardOpenDecision::OpenDetail { paste_id } => Self::OpenDetail { paste_id },
+        }
+    }
+}
+
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_card_open_decision(
+    paste_id: i64,
+    kind: PasteKind,
+    color_argb: Option<i32>,
+    url_raw: Option<String>,
+    url_preview: String,
+    primary_file_path: Option<String>,
+    file_count: u32,
+    local_probe: UiLocalFileProbe,
+) -> UiCardOpenDecision {
+    ui::resolve_card_open_decision(
+        paste_id,
+        kind.into(),
+        color_argb,
+        url_raw.as_deref(),
+        &url_preview,
+        primary_file_path.as_deref(),
+        file_count,
+        local_probe.into(),
+    )
+    .into()
 }
 
 #[uniffi::export]

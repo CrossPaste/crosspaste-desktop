@@ -411,6 +411,13 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertIn('"resources.pri"', package_bundle_ps1)
         self.assertIn('RequiredArchitectures = @("x64", "arm64")', package_bundle_ps1)
 
+        sign_ps1 = (SCRIPTS_DIR / "sign-binaries.ps1").read_text(encoding="utf-8")
+        self.assertIn("CROSSPASTE_CERTUM_MAX_ATTEMPTS", sign_ps1)
+        self.assertIn("CROSSPASTE_CERTUM_RETRY_BASE_SEC", sign_ps1)
+        self.assertIn("Get-Random -Minimum 0 -Maximum 8", sign_ps1)
+        self.assertIn("for ($attempt = 1; $attempt -le $maxAttempts; $attempt++)", sign_ps1)
+        self.assertIn("already been used", sign_ps1)
+
     def test_csproj_assembly_name_and_workflows_are_manual_only(self) -> None:
         csproj = (
             WINDOWS_DIR / "src" / "CrossPaste.Windows" / "CrossPaste.Windows.csproj"

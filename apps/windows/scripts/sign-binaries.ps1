@@ -188,16 +188,41 @@ if ($HasCertum) {
     $fileSummary = ($resolvedFiles | ForEach-Object { Split-Path -Leaf $_ }) -join ", "
     Write-Host "==> Signing $($resolvedFiles.Count) file(s) with Certum SimplySign Cloud (jsign): $fileSummary"
 
+    $maxAttempts = 4
+    if (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_CERTUM_MAX_ATTEMPTS)) {
+        $parsedMaxAttempts = 0
+        if ([int]::TryParse($env:CROSSPASTE_CERTUM_MAX_ATTEMPTS.Trim(), [ref]$parsedMaxAttempts) -and $parsedMaxAttempts -ge 1 -and $parsedMaxAttempts -le 10) {
+            $maxAttempts = $parsedMaxAttempts
+        }
+    }
+    $retryBaseSec = 31
+    if (-not [string]::IsNullOrWhiteSpace($env:CROSSPASTE_CERTUM_RETRY_BASE_SEC)) {
+        $parsedRetryBase = 0
+        if ([int]::TryParse($env:CROSSPASTE_CERTUM_RETRY_BASE_SEC.Trim(), [ref]$parsedRetryBase) -and $parsedRetryBase -ge 1 -and $parsedRetryBase -le 120) {
+            $retryBaseSec = $parsedRetryBase
+        }
+    }
+    $retryablePattern = 'already been used|code.*used|invalid.*(otp|totp)|too many requests|\b429\b|temporarily unavailable|connection reset|timed out'
+
     $hadPrevCreds = Test-Path Env:JSIGN_CERTUM_CREDENTIALS
     $prevCreds = if ($hadPrevCreds) { $env:JSIGN_CERTUM_CREDENTIALS } else { $null }
     try {
         $env:JSIGN_CERTUM_CREDENTIALS = "$trimmedEmail|$resolvedSeed"
 
-        $result = Invoke-JsignCommand -JavaExe $JavaExe -Arguments $javaArgs
-        if ($result.ExitCode -ne 0 -and $result.Output -match 'already been used') {
-            Write-Warning "Certum TOTP code was already used in the current 30s window; waiting 31s before retrying once..."
-            Start-Sleep -Seconds 31
+        $result = $null
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
             $result = Invoke-JsignCommand -JavaExe $JavaExe -Arguments $javaArgs
+            if ($result.ExitCode -eq 0) {
+                break
+            }
+            if ($attempt -lt $maxAttempts -and $result.Output -match $retryablePattern) {
+                $jitterSec = Get-Random -Minimum 0 -Maximum 8
+                $waitSec = $retryBaseSec + $jitterSec
+                Write-Warning "Certum Cloud signing failed on attempt $attempt/$maxAttempts with a retryable error; waiting ${waitSec}s (base ${retryBaseSec}s + ${jitterSec}s jitter) before retrying..."
+                Start-Sleep -Seconds $waitSec
+                continue
+            }
+            break
         }
         if ($result.ExitCode -ne 0) {
             throw "jsign Certum Cloud signing failed (exit code $($result.ExitCode))."
