@@ -152,12 +152,15 @@ if (-not $SkipBuild) {
         if ($HostMatchesTarget) {
             Write-Host "==> Running CrossPaste.Core.Tests ($Configuration | $TargetTestArch, including live FFI smoke test)..."
             & dotnet test $TestProj -c $Configuration -a $TargetTestArch
+            if ($LASTEXITCODE -ne 0) {
+                throw "dotnet test failed."
+            }
         } else {
-            Write-Host "==> Cross-building $Platform on $HostArch host; running managed unit tests only (skipping FfiSmoke)..."
-            & dotnet test $TestProj -c $Configuration --filter "Category!=FfiSmoke"
-        }
-        if ($LASTEXITCODE -ne 0) {
-            throw "dotnet test failed."
+            Write-Host "==> Cross-building $Platform on $HostArch host; compiling CrossPaste.Core.Tests without execution (target native crosspaste_ffi.dll cannot run on $HostArch)..."
+            & dotnet build $TestProj -c $Configuration
+            if ($LASTEXITCODE -ne 0) {
+                throw "dotnet build failed for CrossPaste.Core.Tests."
+            }
         }
     }
 

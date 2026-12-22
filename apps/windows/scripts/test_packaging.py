@@ -378,6 +378,8 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertRegex(build_ps1, r'JsignJarPath\s+=\s+""')
         self.assertRegex(build_ps1, r'JsignCacheDir\s+=\s+""')
         self.assertNotIn("& $SignScript -Files @($MsixPath)", build_ps1)
+        self.assertIn("& dotnet build $TestProj -c $Configuration", build_ps1)
+        self.assertNotIn('--filter "Category!=FfiSmoke"', build_ps1)
 
         verify_ps1 = (SCRIPTS_DIR / "verify-package.ps1").read_text(encoding="utf-8")
         self.assertIn("Refusing to run -TestInstallerLifecycle", verify_ps1)
