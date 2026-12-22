@@ -826,6 +826,27 @@ class TestReleaseWorkflowSafetyPolicies(unittest.TestCase):
         self.assertIn('gh api --paginate "repos/${REPO}/releases"', gh_rel_text)
         self.assertNotIn("ossutil stat", gh_rel_text)
 
+        ossutil_action_path = REPO_ROOT / ".github" / "actions" / "setup-ossutil" / "action.yml"
+        self.assertTrue(ossutil_action_path.is_file(), f"Missing action {ossutil_action_path}")
+        ossutil_action_text = ossutil_action_path.read_text(encoding="utf-8")
+        self.assertIn('using: "composite"', ossutil_action_text)
+        self.assertIn(
+            "https://gosspublic.alicdn.com/ossutil/1.7.19/ossutil-v1.7.19-linux-amd64.zip",
+            ossutil_action_text,
+        )
+        self.assertIn(
+            "dcc512e4a893e16bbee63bc769339d8e56b21744fd83c8212a9d8baf28767343",
+            ossutil_action_text,
+        )
+        self.assertIn("sha256sum -c", ossutil_action_text)
+        for wf_name, wf_text in (
+            ("stage-release.yml", stage_text),
+            ("publish-release.yml", publish_text),
+            ("github-release.yml", gh_rel_text),
+        ):
+            self.assertIn("uses: ./.github/actions/setup-ossutil", wf_text, wf_name)
+            self.assertNotIn("manyuanrong/setup-ossutil", wf_text, wf_name)
+
     def test_stage_includes_windows_store_msixbundle_and_checksum(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cp-stage-bundle-") as tmp:
             tmp_dir = Path(tmp)

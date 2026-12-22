@@ -136,7 +136,7 @@ jobs:
           echo "Verified tag '${TAG}' is unused on origin and GitHub Releases."
 
       - name: Setup ossutil
-        uses: manyuanrong/setup-ossutil@v3.0
+        uses: ./.github/actions/setup-ossutil
         with:
           endpoint: "${{ steps.plan.outputs.oss_endpoint }}"
           access-key-id: ${{ secrets.ALIYUN_ACCESSKEY_ID }}

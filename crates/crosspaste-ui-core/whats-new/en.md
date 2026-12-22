@@ -1,13 +1,13 @@
-# [3.0.0] - 2026-12-19
+# [3.0.0] - 2026-12-22
 
 ## ⚡ Native desktop architecture & performance
 Rebuilt CrossPaste Desktop on a shared Rust core with native SwiftUI + AppKit (macOS), WinUI 3 (Windows x64 & ARM64), and GTK4 (Linux Wayland & X11) shells. Virtualized card strips, bounded media caches, and idle memory reclamation bring faster startup, lower memory usage, and crisp native keyboard, IME, and drag-and-drop handling — while staying 100% compatible with existing 2.x history, settings, and paired devices.
 
-## 🔒 Sync Protocol v4 (TLS 1.3 / mTLS) & connectivity
-Added single-port TLS 1.3 mutual authentication with SPKI pinning and seamless automatic migration for existing paired devices, while remaining backward-compatible with v3 peers. Also reuses the initiator WebSocket as a reverse sync channel, supports adding devices by hostname, auto-confirms 6-digit Pairing v3 PINs, and adds a search window animation toggle.
+## 🔒 Sync Protocol v4 (TLS 1.3 / mTLS), connectivity & security
+Added single-port TLS 1.3 mutual authentication with SPKI pinning and seamless automatic migration for existing paired devices, while remaining backward-compatible with v3 peers (including automatic HTTP fallback when a TLS-First handshake stalls and graceful startup degradation if local TLS initialization fails). Also reuses the initiator WebSocket as a reverse sync channel, supports adding devices by hostname, auto-confirms 6-digit Pairing v3 PINs (with unified PIN dialog and Windows digit-input fixes), and hardens HTML/RTF/UTF-8 parsing, URL/path boundaries, legacy 2.x JSON decoding, and concurrency/shutdown lifecycles.
 
-## 🔔 Notification center, storage & extensions
-Includes the persistent Notification Center, live storage statistics, expiration/threshold auto-cleanup, safe storage migration, Kotlin-compatible import/export, manual HTTP/SOCKS proxy settings, native OCR language priority, Streamable HTTP MCP server, and the native `crosspaste` CLI with shell completions.
+## 🔔 Notification center, shell polish & extensions
+Includes redesigned fallback card headers and detail titlebars across all three shells (with bleed-cropped macOS squircle icons), unified external URL and card open/reveal handling, a search window animation toggle, the persistent Notification Center, live storage statistics, expiration/threshold auto-cleanup, safe storage migration, Kotlin-compatible import/export, manual HTTP/SOCKS proxy settings, native OCR language priority, Streamable HTTP MCP server, ThinLTO release builds, and the native `crosspaste` CLI with shell completions.
 
 # [2.3.2] - 2026-12-04
 

@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-# [3.0.0] - 2026-12-19
+# [3.0.0] - 2026-12-22
 # Highlights 🌟
 
 - ⚡ **Native Rust desktop architecture (macOS, Windows & Linux)**
@@ -24,12 +24,17 @@ All notable changes to this project will be documented in this file.
   per-peer anti-downgrade ratchet — while remaining seamlessly backward-compatible
   with Protocol v3 peers during the cross-platform transition.
 
-- 🌐 **Resilient peer connectivity & pairing UX**
+- 🌐 **Resilient peer connectivity, pairing & shell UX**
   Reuses the initiator's WebSocket as a reverse sync channel for peers behind
   asymmetric firewalls/NATs, adds manual device pairing by hostname, fixes paired
   peer reconnection when LAN discovery is disabled, auto-confirms 6-digit
-  Pairing v3 PINs on first completion, and unifies the Pairing v3 PIN dialog
-  across macOS, Windows, and Linux.
+  Pairing v3 PINs on first completion, falls back to plaintext HTTP when a
+  TLS-First handshake stalls against legacy v3 peers, and degrades gracefully on
+  local TLS startup failure so clipboard history stays available. Also unifies
+  the Pairing v3 PIN dialog (fixing Windows digit input), refreshes fallback card
+  headers and detail titlebars across all three shells (with bleed-cropped
+  macOS squircle app icons), and centralizes external URL and card open/reveal
+  decisions in the shared core.
 
 - ⌨️ **Native `crosspaste` CLI, MCP server, OCR & plugins**
   Rebuilt the `crosspaste` CLI and `--headless` sync daemon as native Rust
@@ -39,6 +44,12 @@ All notable changes to this project will be documented in this file.
   safe storage migration, Kotlin-compatible import/export, manual HTTP/SOCKS
   proxy settings, native OCR language priority, Streamable HTTP MCP server,
   process plugins, and a toggleable clipboard search window animation setting.
+
+- 🛡️ **Reliability, parser hardening & release optimization**
+  Hardens deeply nested HTML/RTF/UTF-8 parsing (preventing stack overflow and
+  quadratic slowdowns), URL/file-URI/local path boundaries, legacy 2.x JSON
+  `null` decoding, raw-snapshot CAS and MCP validation, concurrency and shutdown
+  lifecycles, and ThinLTO release builds across all three platforms.
 
 - 📦 **Native distribution & seamless upgrades**
   Ships notarized macOS Universal `.dmg` / Sparkle 2 updates (with seamless

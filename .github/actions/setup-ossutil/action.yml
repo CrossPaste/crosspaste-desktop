@@ -1,0 +1,81 @@
+name: Setup ossutil
+description: Install pinned official Alibaba Cloud ossutil 1.7.19 (SHA-256 verified) and write ~/.ossutilconfig safely.
+
+inputs:
+  endpoint:
+    description: "OSS endpoint hostname (e.g. oss-cn-shenzhen.aliyuncs.com)"
+    required: true
+  access-key-id:
+    description: "Alibaba Cloud AccessKey ID"
+    required: true
+  access-key-secret:
+    description: "Alibaba Cloud AccessKey Secret"
+    required: true
+  sts-token:
+    description: "Optional STS security token"
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Download, verify, and configure ossutil 1.7.19
+      shell: bash
+      env:
+        OSS_ENDPOINT: ${{ inputs.endpoint }}
+        OSS_ACCESS_KEY_ID: ${{ inputs.access-key-id }}
+        OSS_ACCESS_KEY_SECRET: ${{ inputs.access-key-secret }}
+        OSS_STS_TOKEN: ${{ inputs.sts-token }}
+      run: |
+        set -euo pipefail
+
+        if [[ "$(uname -s)" != "Linux" || "$(uname -m)" != "x86_64" ]]; then
+          echo "error: setup-ossutil only supports Linux x86_64 runners (got $(uname -s) $(uname -m))" >&2
+          exit 1
+        fi
+
+        if [[ -z "${OSS_ENDPOINT}" || -z "${OSS_ACCESS_KEY_ID}" || -z "${OSS_ACCESS_KEY_SECRET}" ]]; then
+          echo "error: endpoint, access-key-id, and access-key-secret must be non-empty" >&2
+          exit 1
+        fi
+
+        for var_name in OSS_ENDPOINT OSS_ACCESS_KEY_ID OSS_ACCESS_KEY_SECRET OSS_STS_TOKEN; do
+          val="${!var_name}"
+          if [[ "${val}" == *$'\n'* || "${val}" == *$'\r'* ]]; then
+            echo "error: ${var_name} must not contain newline characters" >&2
+            exit 1
+          fi
+        done
+
+        OSSUTIL_URL="https://gosspublic.alicdn.com/ossutil/1.7.19/ossutil-v1.7.19-linux-amd64.zip"
+        OSSUTIL_SHA256="dcc512e4a893e16bbee63bc769339d8e56b21744fd83c8212a9d8baf28767343"
+
+        TMP_DIR="$(mktemp -d "${RUNNER_TEMP}/ossutil.XXXXXX")"
+        trap 'rm -rf "${TMP_DIR}"' EXIT
+
+        curl -fsSL --retry 3 --retry-delay 2 -o "${TMP_DIR}/ossutil.zip" "${OSSUTIL_URL}"
+        printf '%s  %s\n' "${OSSUTIL_SHA256}" "${TMP_DIR}/ossutil.zip" | sha256sum -c -
+
+        unzip -q "${TMP_DIR}/ossutil.zip" -d "${TMP_DIR}/extract"
+
+        INSTALL_DIR="${RUNNER_TEMP}/ossutil-bin"
+        mkdir -p "${INSTALL_DIR}"
+        install -m 0755 "${TMP_DIR}/extract/ossutil-v1.7.19-linux-amd64/ossutil" "${INSTALL_DIR}/ossutil"
+        echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
+
+        rm -f "${HOME}/.ossutilconfig"
+        (
+          umask 077
+          {
+            echo "[Credentials]"
+            echo "language=EN"
+            echo "endpoint=${OSS_ENDPOINT}"
+            echo "accessKeyID=${OSS_ACCESS_KEY_ID}"
+            echo "accessKeySecret=${OSS_ACCESS_KEY_SECRET}"
+            if [[ -n "${OSS_STS_TOKEN}" ]]; then
+              echo "stsToken=${OSS_STS_TOKEN}"
+            fi
+          } > "${HOME}/.ossutilconfig"
+        )
+
+        "${INSTALL_DIR}/ossutil" --version

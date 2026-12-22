@@ -209,7 +209,7 @@ jobs:
 
       - name: Setup ossutil
         if: inputs.upload_to_oss == true
-        uses: manyuanrong/setup-ossutil@v3.0
+        uses: ./.github/actions/setup-ossutil
         with:
           endpoint: "${{ steps.meta.outputs.oss_endpoint }}"
           access-key-id: ${{ secrets.ALIYUN_ACCESSKEY_ID }}
