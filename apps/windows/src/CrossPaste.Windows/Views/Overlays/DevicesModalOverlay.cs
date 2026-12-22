@@ -134,6 +134,12 @@ internal sealed partial class DevicesModalOverlay : Grid
                 return;
             }
 
+            if (_activePairingController is not null && _activePairingController.CanFocusPinInput)
+            {
+                _activePairingController.FocusPinInput();
+                return;
+            }
+
             if (FocusManager.FindFirstFocusableElement(_cardHost) is Control target && target.IsEnabled)
             {
                 _ = target.Focus(FocusState.Programmatic);
@@ -323,10 +329,14 @@ internal sealed partial class DevicesModalOverlay : Grid
             return;
         }
 
-        if (e.Key == VirtualKey.Escape && _activePairingController is null)
+        if (e.Key == VirtualKey.Escape)
         {
             e.Handled = true;
-            if (!IsNonPairingDialogBusy)
+            if (_activePairingController is not null)
+            {
+                _activePairingController.CancelPairing();
+            }
+            else if (!IsNonPairingDialogBusy)
             {
                 _devicesStore.ActiveDialog = null;
             }
@@ -985,6 +995,7 @@ internal sealed partial class DevicesModalOverlay : Grid
         private readonly Border[] _digitCarets = new Border[DevicesInputValidation.PinLength];
         private readonly DispatcherTimer _caretBlinkTimer;
         private readonly TextBox _hiddenPinInput;
+        private readonly PointerEventHandler _pinPointerReleasedHandler;
         private readonly TextBlock _errorText;
         private readonly TextBlock _terminalStateText;
         private readonly StackPanel _actionsPanel;
@@ -1122,6 +1133,7 @@ internal sealed partial class DevicesModalOverlay : Grid
             var boxesGrid = new Grid
             {
                 FlowDirection = FlowDirection.LeftToRight,
+                IsHitTestVisible = false,
             };
             for (var i = 0; i < DevicesInputValidation.PinLength; i++)
             {
@@ -1181,17 +1193,22 @@ internal sealed partial class DevicesModalOverlay : Grid
                 SyncPinBoxesVisuals();
             };
 
+            var pinInputScope = new InputScope();
+            pinInputScope.Names.Add(new InputScopeName(InputScopeNameValue.Number));
+
             _hiddenPinInput = new TextBox
             {
-                Width = 1,
-                Height = 1,
-                MinWidth = 1,
-                MinHeight = 1,
-                MaxLength = DevicesInputValidation.PinLength,
-                Opacity = 0.001,
-                IsHitTestVisible = false,
-                HorizontalAlignment = HorizontalAlignment.Left,
-                VerticalAlignment = VerticalAlignment.Top,
+                Style = Application.Current.Resources["CrossPasteHiddenPinTextBoxStyle"] as Style,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Stretch,
+                Height = TokenViewMetrics.DigitBoxHeight,
+                MinWidth = 0,
+                MinHeight = TokenViewMetrics.DigitBoxHeight,
+                MaxLength = 0,
+                Opacity = 0.0,
+                InputScope = pinInputScope,
+                SelectionFlyout = null,
+                ContextFlyout = null,
                 BorderThickness = new Thickness(0),
                 Padding = new Thickness(0),
             };
@@ -1200,6 +1217,7 @@ internal sealed partial class DevicesModalOverlay : Grid
                 _pinFocused = true;
                 _needsAutoFocus = false;
                 _caretVisible = true;
+                SnapPinSelectionToEnd();
                 SyncPinBoxesVisuals();
             };
             _hiddenPinInput.LostFocus += (_, _) =>
@@ -1208,6 +1226,14 @@ internal sealed partial class DevicesModalOverlay : Grid
                 _caretVisible = true;
                 SyncPinBoxesVisuals();
             };
+            _pinPointerReleasedHandler = (_, _) =>
+            {
+                if (!_disposed && !InputLocked && !IsTerminal)
+                {
+                    SnapPinSelectionToEnd();
+                }
+            };
+            _hiddenPinInput.AddHandler(UIElement.PointerReleasedEvent, _pinPointerReleasedHandler, handledEventsToo: true);
             _hiddenPinInput.TextChanged += OnHiddenPinTextChanged;
             _hiddenPinInput.KeyDown += OnHiddenPinKeyDown;
 
@@ -1215,8 +1241,8 @@ internal sealed partial class DevicesModalOverlay : Grid
             {
                 Background = new SolidColorBrush(Colors.Transparent),
             };
-            _pinRowHost.Children.Add(_hiddenPinInput);
             _pinRowHost.Children.Add(boxesGrid);
+            _pinRowHost.Children.Add(_hiddenPinInput);
             _pinRowHost.Tapped += (_, e) =>
             {
                 e.Handled = true;
@@ -1298,6 +1324,7 @@ internal sealed partial class DevicesModalOverlay : Grid
         }
 
         public Border Root { get; }
+        public bool CanFocusPinInput => !_disposed && !InputLocked && !IsTerminal;
 
         private PairingSessionViewModel? CurrentSession =>
             _devicesStore.LatestInitiatorSession(_device.AppInstanceId);
@@ -1381,6 +1408,7 @@ internal sealed partial class DevicesModalOverlay : Grid
 
             _disposed = true;
             _caretBlinkTimer.Stop();
+            _hiddenPinInput.RemoveHandler(UIElement.PointerReleasedEvent, _pinPointerReleasedHandler);
             Root.Loaded -= OnLoaded;
             if (cancelActiveSession
                 && _devicesStore.LatestActiveInitiatorSession(_device.AppInstanceId) is { } active)
@@ -1459,7 +1487,7 @@ internal sealed partial class DevicesModalOverlay : Grid
             }
         }
 
-        private void FocusPinInput()
+        public void FocusPinInput()
         {
             if (_disposed || InputLocked || IsTerminal)
             {
@@ -1475,8 +1503,14 @@ internal sealed partial class DevicesModalOverlay : Grid
 
                 _hiddenPinInput.IsEnabled = true;
                 _ = _hiddenPinInput.Focus(FocusState.Programmatic);
-                _hiddenPinInput.SelectionStart = _hiddenPinInput.Text.Length;
+                SnapPinSelectionToEnd();
             });
+        }
+
+        private void SnapPinSelectionToEnd()
+        {
+            _hiddenPinInput.SelectionStart = _hiddenPinInput.Text.Length;
+            _hiddenPinInput.SelectionLength = 0;
         }
 
         private void ClearPinInput()
