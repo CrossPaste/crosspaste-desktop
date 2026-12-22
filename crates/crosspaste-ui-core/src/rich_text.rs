@@ -6,7 +6,7 @@
 //! across Rust, AppKit (`NSRange`), WinUI, and GTK.
 
 use crosspaste_core::html::{
-    MAX_HTML_PARSE_BYTES, extract_plain_text_fallback, should_use_linear_fallback,
+    MAX_HTML_PARSE_BYTES, extract_rich_text_plain_fallback, should_use_linear_fallback,
 };
 use crosspaste_core::paste::color_parser;
 use ego_tree::iter::Children;
@@ -263,7 +263,7 @@ fn is_paragraph_container(tag: &str) -> bool {
 ///   `color`, `background-color`) onto [`RichTextStyle`].
 /// - Ignores layout-only CSS properties such as `text-indent` safely without failing.
 /// - Oversized or deeply nested inputs skip `html5ever` via [`should_use_linear_fallback`] and
-///   return normalized plain-text paragraphs from [`extract_plain_text_fallback`].
+///   return normalized plain-text paragraphs from [`extract_rich_text_plain_fallback`].
 pub fn parse_html_to_rich_text(html: &str) -> RichTextDocument {
     if should_use_linear_fallback(html) {
         return rich_text_from_plain_text_fallback(html);
@@ -293,18 +293,11 @@ pub fn parse_html_to_rich_text(html: &str) -> RichTextDocument {
 }
 
 fn rich_text_from_plain_text_fallback(html: &str) -> RichTextDocument {
-    let text = extract_plain_text_fallback(html);
-    let paragraphs = text
-        .split('\n')
-        .map(|line| {
-            if line.is_empty() {
-                RichTextParagraph::default()
-            } else {
-                RichTextParagraph::new(vec![RichTextRun::plain(line)])
-            }
-        })
-        .collect();
-    RichTextDocument { paragraphs }.normalized()
+    let text = extract_rich_text_plain_fallback(html);
+    RichTextDocument {
+        paragraphs: vec![RichTextParagraph::new(vec![RichTextRun::plain(text)])],
+    }
+    .normalized()
 }
 
 #[derive(Default)]
@@ -1487,5 +1480,75 @@ mod tests {
 
             assert!(truncate_html_for_preview(&svg_html, 16_384).is_some());
         }
+    }
+
+    #[test]
+    fn shallow_unclosed_list_items_and_self_closing_svg_roots_stay_on_dom_path() {
+        let cases = [
+            format!("<ul>{}</ul><p><b>Keep</b></p>", "<li>row".repeat(520)),
+            format!("{}<p><b>Keep</b></p>", "<svg/>".repeat(520)),
+        ];
+        for html in cases {
+            assert!(!should_use_linear_fallback(&html));
+            let doc = parse_html_to_rich_text(&html);
+            let last = doc.paragraphs.last().expect("keep paragraph");
+            assert_eq!(last.runs, vec![RichTextRun::new("Keep", bold())]);
+
+            let preview = crate::card_display::parse_html_preview(&html, 12, 600)
+                .expect("preview should stay available");
+            if html.starts_with("<ul>") {
+                assert_eq!(preview.paragraphs.len(), 12);
+                assert_eq!(preview.paragraphs[0].runs, vec![RichTextRun::plain("row")]);
+            } else {
+                assert!(
+                    preview
+                        .paragraphs
+                        .iter()
+                        .flat_map(|p| &p.runs)
+                        .any(|r| r.text == "Keep" && r.style.bold)
+                );
+            }
+            assert!(truncate_html_for_preview(&html, 16_384).is_some());
+        }
+    }
+
+    #[test]
+    fn rich_text_fallback_preserves_blocks_cells_crlf_and_omits_implicit_head_and_hidden_subtrees()
+    {
+        let style_pad = format!("<style>/*{}*/</style>", "x".repeat(MAX_HTML_PARSE_BYTES));
+
+        let table = format!(
+            "{style_pad}<table><tr><td>12</td><td>34</td></tr><tr><td>56</td><td>78</td></tr></table>"
+        );
+        assert_eq!(
+            rich_text_to_html(&parse_html_to_rich_text(&table)),
+            "<p>12 34</p><p>56 78</p>"
+        );
+
+        let blocks = format!(
+            "{style_pad}<div>First</div><div>Second</div><ul><li>One</li><li>Two</li></ul>"
+        );
+        assert_eq!(
+            rich_text_to_html(&parse_html_to_rich_text(&blocks)),
+            "<p>First</p><p>Second</p><p>One</p><p>Two</p>"
+        );
+
+        let hidden = format!(
+            "<html><title>Report</title>{style_pad}<body>\
+             <template>draft<template>nested</template></template>\
+             <noscript>disabled</noscript>\
+             <svg><text>svg</text></svg>\
+             <p>Body</p></body></html>"
+        );
+        assert_eq!(
+            rich_text_to_html(&parse_html_to_rich_text(&hidden)),
+            "<p>Body</p>"
+        );
+
+        let crlf_pre = format!("{style_pad}<pre>one\r\ntwo\r\nthree</pre>");
+        assert_eq!(
+            rich_text_to_html(&parse_html_to_rich_text(&crlf_pre)),
+            "<p>one</p><p>two</p><p>three</p>"
+        );
     }
 }
