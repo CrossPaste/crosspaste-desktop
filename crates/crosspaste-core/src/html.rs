@@ -177,11 +177,29 @@ fn find_bytes(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
         .map(|offset| from + offset)
 }
 
+fn is_head_metadata_element(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "base"
+            | "basefont"
+            | "bgsound"
+            | "link"
+            | "meta"
+            | "noframes"
+            | "noscript"
+            | "script"
+            | "style"
+            | "template"
+            | "title"
+    )
+}
+
 /// Linear pre-check protecting against quadratic html5ever tree construction on oversized or
 /// deeply nested HTML documents (including `<noscript>` contents that `expand_noscript` re-parses).
 ///
-/// Outside foreign content (`<svg>` / `<math>`), trailing `/>` on non-void HTML elements such as
-/// `<div/>` is ignored by the HTML5 parser, so those tags are counted as open elements.
+/// Only HTML void elements skip incrementing nesting depth; trailing `/>` on non-void tags (such
+/// as `<div/>`, `<svg/>`, or `<math/>`) is conservatively counted as open so HTML5 non-void
+/// handling and foreign-content breakout rules can never bypass the depth limit.
 fn should_use_linear_fallback(html: &str) -> bool {
     if html.len() > MAX_HTML_PARSE_BYTES {
         return true;
@@ -190,7 +208,6 @@ fn should_use_linear_fallback(html: &str) -> bool {
     let len = bytes.len();
     let mut i = 0;
     let mut depth: usize = 0;
-    let mut foreign_depth: usize = 0;
 
     while i < len {
         if bytes[i] != b'<' {
@@ -209,7 +226,7 @@ fn should_use_linear_fallback(html: &str) -> bool {
                 .unwrap_or(len);
             continue;
         }
-        let (next, name_lower, is_closing, self_closing) = match scan_tag(bytes, i + 1) {
+        let (next, name_lower, is_closing, _self_closing) = match scan_tag(bytes, i + 1) {
             TagScan::NotATag => {
                 i += 1;
                 continue;
@@ -225,24 +242,16 @@ fn should_use_linear_fallback(html: &str) -> bool {
         i = next;
         if is_closing {
             depth = depth.saturating_sub(1);
-            if matches!(name_lower.as_str(), "svg" | "math") {
-                foreign_depth = foreign_depth.saturating_sub(1);
-            }
             continue;
         }
         if is_raw_text_scan_element(&name_lower) {
-            if !(self_closing && foreign_depth > 0) {
-                i = find_raw_text_close(bytes, i, &name_lower);
-            }
+            i = find_raw_text_close(bytes, i, &name_lower);
             continue;
         }
-        if is_void_element(&name_lower) || (self_closing && foreign_depth > 0) {
+        if is_void_element(&name_lower) {
             continue;
         }
         depth += 1;
-        if matches!(name_lower.as_str(), "svg" | "math") {
-            foreign_depth += 1;
-        }
         if depth > MAX_HTML_NESTING_DEPTH {
             return true;
         }
@@ -250,15 +259,19 @@ fn should_use_linear_fallback(html: &str) -> bool {
     false
 }
 
-/// Skips an explicit `<head>...</head>` block while honoring comments, raw text elements (such as
-/// `<script>` containing `"</head>"`), and an implicit close if `<body>` or `<frameset>` begins.
+/// Skips an explicit `<head>...</head>` block while honoring comments, metadata elements (such as
+/// `<script>` containing `"</head>"`), and HTML5 implicit `</head>` closure on the first
+/// non-metadata start tag or non-whitespace body text.
 fn skip_head_element(bytes: &[u8], from: usize) -> usize {
     let len = bytes.len();
     let mut i = from;
     while i < len {
         if bytes[i] != b'<' {
-            i += 1;
-            continue;
+            if bytes[i].is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            return i;
         }
         if bytes[i..].starts_with(b"<!--") {
             i = find_bytes(bytes, i + 4, b"-->")
@@ -274,10 +287,7 @@ fn skip_head_element(bytes: &[u8], from: usize) -> usize {
         }
         let tag_start = i;
         let (next, name_lower, is_closing, self_closing) = match scan_tag(bytes, i + 1) {
-            TagScan::NotATag => {
-                i += 1;
-                continue;
-            }
+            TagScan::NotATag => return tag_start,
             TagScan::Unclosed => return len,
             TagScan::Complete {
                 next,
@@ -286,14 +296,26 @@ fn skip_head_element(bytes: &[u8], from: usize) -> usize {
                 self_closing,
             } => (next, name_lower, is_closing, self_closing),
         };
-        if is_closing && name_lower == "head" {
-            return next;
+        if is_closing {
+            if name_lower == "head" {
+                return next;
+            }
+            if matches!(name_lower.as_str(), "body" | "br" | "html") {
+                return tag_start;
+            }
+            i = next;
+            continue;
         }
-        if !is_closing && matches!(name_lower.as_str(), "body" | "frameset") {
+        if !is_head_metadata_element(&name_lower) {
             return tag_start;
         }
         i = next;
-        if !is_closing && is_raw_text_scan_element(&name_lower) && !self_closing {
+        if !self_closing
+            && matches!(
+                name_lower.as_str(),
+                "noframes" | "noscript" | "script" | "style" | "template" | "title"
+            )
+        {
             i = find_raw_text_close(bytes, i, &name_lower);
         }
     }
@@ -741,16 +763,19 @@ mod tests {
 
     #[test]
     fn fallback_handles_self_closing_non_void_tags_prose_lt_head_and_serialized_newlines() {
-        // Non-void `<div/>` inside `<noscript>` stays open in HTML5 parsing, so it must trigger
-        // the linear fallback instead of truncating text past MAX_COPY_SUBTREE_DEPTH.
-        let noscript_self_closing = format!(
-            "<body><noscript>{}Summary</noscript></body>",
-            "<div/>".repeat(514)
-        );
-        assert_eq!(
-            get_html_text(&noscript_self_closing).as_deref(),
-            Some("Summary")
-        );
+        // Non-void `<div/>` inside `<noscript>` stays open in HTML5 parsing (even after `<svg/>`
+        // or `<math/>`), so it must trigger the linear fallback instead of truncating text.
+        for prefix in ["", "<svg/>", "<math/>"] {
+            let noscript_self_closing = format!(
+                "<body><noscript>{prefix}{}Summary</noscript></body>",
+                "<div/>".repeat(514)
+            );
+            assert_eq!(
+                get_html_text(&noscript_self_closing).as_deref(),
+                Some("Summary"),
+                "prefix={prefix:?}"
+            );
+        }
 
         // Serialized body HTML exceeding 512 KiB after inserting line markers must not double
         // newlines during fallback extraction.
@@ -769,6 +794,24 @@ mod tests {
             "<html><head><title>Report</title><script>var s=\"</head>\";</script></head><body>{comment}Summary</body></html>"
         );
         assert_eq!(get_html_text(&doc_with_head).as_deref(), Some("Summary"));
+
+        // Implicit `</head>` closed by the first non-metadata element or body text must preserve
+        // all following content.
+        let implicit_head_paras = format!(
+            "<html><head><title>Report</title>{}</html>",
+            "<p>Summary</p>".repeat(40_000)
+        );
+        assert!(implicit_head_paras.len() > MAX_HTML_PARSE_BYTES);
+        let implicit_text = get_html_text(&implicit_head_paras).expect("implicit head text");
+        assert_eq!(implicit_text.matches("Summary").count(), 40_000);
+        assert!(!implicit_text.contains("Report"));
+
+        let implicit_head_text =
+            format!("<html><head><title>Report</title><meta charset='utf-8'>Leading {comment}Body");
+        assert_eq!(
+            get_html_text(&implicit_head_text).as_deref(),
+            Some("Leading Body")
+        );
     }
 
     #[test]
