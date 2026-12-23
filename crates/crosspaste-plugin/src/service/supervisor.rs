@@ -1130,22 +1130,30 @@ async fn run_single_attempt(
             }
             status = child.wait() => {
                 let code = status.ok().and_then(|s| s.code());
-                drain_stdout_after_exit(
-                    ctx,
-                    fp,
-                    &mut stdout_rx,
-                    &mut stdout_open,
-                    &mut ready_at,
-                    PIPE_DRAIN_TIMEOUT,
-                ).await;
+                // Revoke the session and terminate any remaining helper processes immediately on
+                // exit so nothing outlives the plugin or delays shutdown while draining stdout.
+                token_guard.revoke_now();
                 cleanup_process_group(
                     pid,
                     #[cfg(windows)]
                     job_object.as_ref(),
                 );
+                let drain_timeout = shutdown_timeout.min(PIPE_DRAIN_TIMEOUT);
+                if let Some(reason) = drain_stdout_after_exit(
+                    ctx,
+                    fp,
+                    &mut stdout_rx,
+                    &mut stdout_open,
+                    &mut ready_at,
+                    cmd_rx,
+                    drain_timeout,
+                ).await {
+                    abort_task(stdout_task).await;
+                    abort_task(stderr_task).await;
+                    return AttemptOutcome::Stopped { reason };
+                }
                 abort_task(stdout_task).await;
                 abort_task(stderr_task).await;
-                token_guard.revoke_now();
                 if ready_at.is_some() && code == Some(0) {
                     return AttemptOutcome::Exited {
                         ran_ready_for: ready_at.map(|ts| ts.elapsed()),
@@ -1235,19 +1243,24 @@ async fn run_single_attempt(
             }
             status = child.wait() => {
                 let code = status.ok().and_then(|s| s.code());
-                drain_stdout_after_exit(
-                    ctx,
-                    fp,
-                    &mut stdout_rx,
-                    &mut stdout_open,
-                    &mut ready_at,
-                    PIPE_DRAIN_TIMEOUT,
-                ).await;
+                token_guard.revoke_now();
                 cleanup_process_group(
                     pid,
                     #[cfg(windows)]
                     job_object.as_ref(),
                 );
+                let drain_timeout = shutdown_timeout.min(PIPE_DRAIN_TIMEOUT);
+                if let Some(reason) = drain_stdout_after_exit(
+                    ctx,
+                    fp,
+                    &mut stdout_rx,
+                    &mut stdout_open,
+                    &mut ready_at,
+                    cmd_rx,
+                    drain_timeout,
+                ).await {
+                    break AttemptOutcome::Stopped { reason };
+                }
                 let clean_exit = ready_at.is_some() && code == Some(0);
                 let label = if clean_exit {
                     "exited cleanly"
@@ -1311,26 +1324,36 @@ async fn drain_stdout_after_exit(
     stdout_rx: &mut mpsc::Receiver<StdoutEvent>,
     stdout_open: &mut bool,
     ready_at: &mut Option<Instant>,
+    cmd_rx: &mut mpsc::Receiver<WorkerCommand>,
     timeout: Duration,
-) {
+) -> Option<ShutdownReason> {
     if !*stdout_open {
         while let Ok(evt) = stdout_rx.try_recv() {
             apply_stdout_event(ctx, fp, evt, stdout_open, ready_at);
         }
-        return;
+        return None;
     }
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
     while *stdout_open {
         tokio::select! {
             biased;
+            cmd = cmd_rx.recv() => match cmd {
+                Some(WorkerCommand::Stop(reason)) => return Some(reason),
+                None => return Some(ShutdownReason::AppExit),
+                Some(WorkerCommand::OpenSettings(reply)) => {
+                    let _ = reply.send(Err("service plugin is stopping".to_owned()));
+                }
+                Some(WorkerCommand::LocaleChanged(_)) => {}
+            },
+            _ = &mut deadline => break,
             evt = stdout_rx.recv() => match evt {
                 Some(evt) => apply_stdout_event(ctx, fp, evt, stdout_open, ready_at),
                 None => *stdout_open = false,
             },
-            _ = &mut deadline => break,
         }
     }
+    None
 }
 
 fn parse_plugin_message(plugin_id: &str, bytes: &[u8]) -> Option<PluginToHostMessage> {
@@ -2104,5 +2127,63 @@ done
         assert!(running.has_settings_ui);
         assert_eq!(running.status_message.as_deref(), Some("split-ok"));
         supervisor.stop().await;
+    }
+
+    #[tokio::test]
+    async fn child_exit_with_helper_holding_stdout_revokes_session_and_cleans_helper_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugins_dir = tmp.path().join("plugins");
+        let marker = tmp.path().join("stdout-helper-survived");
+        let script = format!(
+            r#"
+IFS= read -r _
+printf '{{"type":"ready","summary":"up"}}\n'
+(sleep 0.25; : > "{marker}") &
+exit 7
+"#,
+            marker = marker.display()
+        );
+        let dir = write_service_plugin(
+            &plugins_dir,
+            "stdout-helper-exit",
+            "com.example.stdouthelper",
+            "1.0.0",
+            &script,
+            "never",
+            150,
+        );
+        let (repo, registry, supervisor) =
+            make_supervisor(tmp.path().to_path_buf(), ServiceSupervisorTiming::default());
+        supervisor.start("/tmp/test-plugin.sock".to_owned());
+        enable_plugin(&repo, &dir).await;
+
+        let started = Instant::now();
+        let crashed = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_state(&supervisor, &dir, |s| {
+                s.state == ServiceLifecycleState::Crashed
+            }),
+        )
+        .await
+        .expect("supervisor must detect child exit promptly despite helper holding stdout");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            crashed
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("exit 7")),
+            "{crashed:?}"
+        );
+        assert_eq!(registry.active_count(), 0);
+
+        let stop_started = Instant::now();
+        supervisor.stop().await;
+        assert!(stop_started.elapsed() < Duration::from_millis(500));
+
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(
+            !marker.exists(),
+            "helper holding stdout must be terminated immediately on main child exit"
+        );
     }
 }
