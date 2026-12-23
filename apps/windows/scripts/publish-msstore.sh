@@ -570,6 +570,60 @@ verify_store_package "$PACKAGE"
 
 release_notes() {
   local file="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$file" "$BASE_VERSION" "$RELEASE_NOTES_MAX" <<'PY'
+import sys
+
+path, ver, max_units_raw = sys.argv[1:4]
+max_units = int(max_units_raw)
+prefix = f"# [{ver}]"
+
+started = False
+done = False
+out = ""
+buf = ""
+
+
+def utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def flush() -> None:
+    global buf, out, done
+    if not buf or done:
+        buf = ""
+        return
+    candidate = buf if not out else f"{out}\n\n{buf}"
+    if utf16_len(candidate) <= max_units:
+        out = candidate
+    else:
+        done = True
+    buf = ""
+
+
+with open(path, "r", encoding="utf-8") as fh:
+    for raw_line in fh:
+        line = raw_line.rstrip("\r\n")
+        if line.startswith("# ["):
+            if started:
+                break
+            if line.startswith(prefix):
+                started = True
+            continue
+        if not started:
+            continue
+        if line.startswith("## "):
+            flush()
+            buf = "• " + line[3:]
+            continue
+        if line.strip():
+            buf = line if not buf else f"{buf}\n{line}"
+
+flush()
+print(out)
+PY
+    return $?
+  fi
   awk -v max="$RELEASE_NOTES_MAX" -v ver="$BASE_VERSION" '
     function flush() {
       if (buf == "" || done) { buf = ""; return }
