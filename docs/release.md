@@ -4,7 +4,7 @@ This document describes the unified cross-platform release, OSS staging, atomic 
 
 ## Isolation Guarantee (Safe Alongside Legacy Kotlin Production)
 
-While `crosspaste-native-desktop` is developed alongside the active Kotlin `CrossPaste/crosspaste-desktop` production releases, all release workflows are **manual (`workflow_dispatch`-only)** and default to the isolated `native-preview` channel:
+While the native v3 release pipeline runs alongside the active Kotlin 2.x production update site, all release workflows are **manual (`workflow_dispatch`-only)** and default to the isolated `native-preview` channel:
 
 | Channel | Versioned Downloads (`max-age=2592000`) | Staged Site | Live Update Site (`meta/` `max-age=300`) | Affects Kotlin Production? |
 |---|---|---|---|---|
@@ -148,9 +148,9 @@ python3 tools/release/assemble_release.py render-release-notes \
   --manifest /tmp/crosspaste-staged/site-staging/meta/manifest.json
 ```
 
-## Secret & Repository Cutover Checklist for `CrossPaste/crosspaste-desktop`
+## Release Secrets & Production Cutover Checklist
 
-When migrating this repository into `CrossPaste/crosspaste-desktop` to replace the legacy Kotlin build:
+Secrets, repository settings, and downstream updates required for native releases in `CrossPaste/crosspaste-desktop` (replacing the legacy Kotlin 2.x build archived on `archive/kotlin-v2`):
 - **Reused as-is**: `ALIYUN_ACCESSKEY_ID`, `ALIYUN_ACCESSKEY_SECRET`, `DEVELOPER_ID_APPLICATION`, `APPLE_ASP`, `AUTH_KEY`, `KEY_ID`, `ISSUER_ID`, `RPM_SIGNING_KEY`, `WINDOWS_STORE_ID`, `WINDOWS_TENANT_ID`, `WINDOWS_CLIENT_ID`, `WINDOWS_CLIENT_SECRET`, `SPONSORS_TOKEN`.
 - **Microsoft Store secrets** (`.github/workflows/windows-msstore-publish.yml` prefers `MSSTORE_*` names — e.g. scoped to the `msstore-publish` environment — and falls back to legacy `WINDOWS_*` repository secrets):
   - `MSSTORE_TENANT_ID` (falls back to existing `WINDOWS_TENANT_ID`)

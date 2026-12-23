@@ -2,7 +2,7 @@
 
 The management window (`CrossPaste`) opened from the tray menu, the search-window Settings button, or dialogs.
 
-## Kotlin Source Map (`~/crosspaste-desktop`)
+## Kotlin Source Map (`archive/kotlin-v2`)
 
 | Responsibility | Kotlin Source Path |
 |---|---|

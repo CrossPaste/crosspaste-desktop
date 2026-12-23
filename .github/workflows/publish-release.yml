@@ -11,7 +11,7 @@ name: Publish Staged Update Site
 # (pass `allow_legacy_rollback: true` when rolling back to a pre-cutover Kotlin snapshot
 # under `site-staging/<ver>/` that predates `meta/manifest.json`).
 #
-# Safety isolation while crosspaste-native-desktop runs alongside Kotlin crosspaste-desktop:
+# Safety isolation while the native v3 release pipeline runs alongside Kotlin 2.x production:
 #   - Trigger is `workflow_dispatch` ONLY (never auto-flips on tag or GitHub Release).
 #   - Default channel is `native-preview` (`site-staging-native/<ver>` -> `site-native/`),
 #     which never touches Kotlin production `site/`.

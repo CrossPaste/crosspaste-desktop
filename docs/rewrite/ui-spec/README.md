@@ -1,12 +1,12 @@
 # Kotlin Desktop UI 1:1 Parity Specifications
 
-This directory documents the exact window placement, sizing, layout hierarchy, colors, typography, and interaction contracts of the Kotlin Compose Desktop app (`~/crosspaste-desktop`).
+This directory documents the exact window placement, sizing, layout hierarchy, colors, typography, and interaction contracts of the Kotlin Compose Desktop app (`archive/kotlin-v2`).
 
 Use these specifications before implementing or reviewing any UI surface in `apps/macos` (SwiftUI + AppKit), `apps/windows` (WinUI 3), or `apps/linux` (GTK4). Small leaf controls (buttons, text fields, switches, menus, scrollbars, focus rings, backdrop materials) may keep each platform's native style, while **window placement, window size/proportions, and displayed content/structure must match Kotlin 1:1**.
 
 ## Document Index
 
-| Document | UI Surfaces Covered | Primary Kotlin Entry Points (`~/crosspaste-desktop`) |
+| Document | UI Surfaces Covered | Primary Kotlin Entry Points (`archive/kotlin-v2`) |
 |---|---|---|
 | [search-window.md](search-window.md) | Bottom full-width Search Window (`CrossPaste Search`), top bar, type filter popup, tag bar, horizontal card strip, keyboard navigation | `DesktopAppSize.kt`, `SearchWindow.kt`, `SideSearchWindowContent.kt`, `SideSearchInputView.kt`, `SearchTrailingIcon.kt`, `SearchTagsView.kt`, `SidePasteboardContentView.kt`, `SearchWindowKeys.kt` |
 | [paste-cards.md](paste-cards.md) | Square `252×252` paste cards, colored header & icon color extraction, inline title edit, all 7 type previews, Top-9 badge, context menu, drag & drop | `SidePasteItemView.kt`, `SidePasteLayoutView.kt`, `SidePasteTitleView.kt`, `TitleEditCommitter.kt`, `SidePreviewView.kt`, `*SidePreviewView.kt`, `Top9IndexView.kt`, `DesktopPasteMenuService.kt` |

@@ -2,8 +2,7 @@ name: macOS Release Packaging
 
 # Per CLAUDE.md, macOS runners are never triggered automatically on push/pull_request;
 # dispatch this workflow manually when cutting a macOS release or running clean-runner verification.
-# Secret names align directly with CrossPaste/crosspaste-desktop so this workflow drops into
-# that repository without re-creating Apple signing or notarization credentials.
+# Secret names reuse the existing Apple signing and notarization credentials.
 on:
   workflow_dispatch:
     inputs:
