@@ -29,7 +29,7 @@ Interactive LAN pairing supports **pairing protocol v3** only; pairing v2 (SAS) 
 
 Migration keeps the existing identity and trust (`appInstanceId`, `secure.data`), so peers already paired with the Kotlin desktop do not re-pair. An already-trusted extension may keep working through that inherited trust, but it is not a supported or verified first-release client.
 
-Older clients that only implement pairing v1/v2 must update to a v3 build before they can pair with the Rust desktop.
+Older clients that only implement pairing v1/v2 must update to a v3 build before they can complete interactive LAN pairing with the Rust desktop (mobile clients that support the desktop's inbound QR bearer-token flow on `POST /sync/trust` can still pair via QR code).
 
 ## Architecture
 
