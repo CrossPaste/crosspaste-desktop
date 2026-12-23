@@ -30,7 +30,7 @@ impl SqlPasteDao {
             .iter()
             .map(|&t| Value::Integer(i64::from(t)))
             .collect();
-        let conn = self.database.connection();
+        let conn = self.database.read_connection()?;
         conn.query_row(&sql, rusqlite::params_from_iter(params), |row| row.get(0))
     }
 
@@ -60,7 +60,7 @@ impl SqlPasteDao {
         params.push(Value::Integer(after_id));
         params.extend(types.iter().map(|&t| Value::Integer(i64::from(t))));
         params.push(Value::Integer(limit));
-        let conn = self.database.connection();
+        let conn = self.database.read_connection()?;
         let mut statement = conn.prepare(&sql)?;
         statement
             .query_map(rusqlite::params_from_iter(params), paste_data_from_row)?

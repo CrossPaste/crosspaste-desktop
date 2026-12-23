@@ -336,7 +336,7 @@ LIMIT :number"
     /// Like [`Self::search_by_source`], preserving each row's exact stored `pasteAppearItem`
     /// and `pasteCollection` column texts for raw-JSON CAS updates.
     pub fn search_by_source_snapshots(&self, source: &str) -> Result<Vec<RawPasteSnapshot>> {
-        let conn = self.database.connection();
+        let conn = self.database.read_connection()?;
         let mut statement = conn.prepare(
             "SELECT PasteDataEntity.*\nFROM PasteDataEntity\nWHERE\n    pasteState != -1 AND\n    source = :source",
         )?;
@@ -347,7 +347,7 @@ LIMIT :number"
 
     /// The source apps of this device's rows not marked deleted.
     pub fn get_distinct_sources(&self) -> Result<Vec<String>> {
-        let conn = self.database.connection();
+        let conn = self.database.read_connection()?;
         let mut statement = conn.prepare(
             "SELECT DISTINCT source FROM PasteDataEntity WHERE source IS NOT NULL AND pasteState != -1 AND appInstanceId = :appInstanceId",
         )?;
@@ -379,7 +379,7 @@ WHERE pasteState != -1
     }
 
     pub fn get_min_paste_data_create_time(&self) -> Result<Option<i64>> {
-        self.database.connection().query_row(
+        self.database.read_connection()?.query_row(
             "SELECT MIN(createTime) FROM PasteDataEntity\nWHERE pasteState != -1",
             [],
             |row| row.get(0),
@@ -449,7 +449,7 @@ WHERE pasteState != -1
         state_predicate: &str,
     ) -> Result<Option<PasteCursor>> {
         const BATCH_SIZE: i64 = 500;
-        let conn = self.database.connection();
+        let conn = self.database.read_connection()?;
         let sql = format!(
             "SELECT id, createTime, size FROM PasteDataEntity
 WHERE {state_predicate}

@@ -11,5 +11,5 @@ pub mod secure;
 pub mod sync;
 pub mod task;
 
-pub use database::{DB_NAME, Database};
+pub use database::{DB_NAME, Database, ReadConnection, WriteConnection};
 pub use rusqlite::Error;

@@ -27,7 +27,7 @@ impl SqlTaskDao {
         task_type: i32,
         extra_info: &PasteTaskExtraInfo,
     ) -> Result<i64> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         let id = create_task_in(&tx, paste_data_id, task_type, extra_info)?;
         tx.commit()?;
@@ -35,7 +35,7 @@ impl SqlTaskDao {
     }
 
     pub fn executing_task(&self, task_id: i64) -> Result<()> {
-        self.database.connection().execute(
+        self.database.write_connection().execute(
             "UPDATE PasteTaskEntity SET status = ?, modifyTime = ?\nWHERE taskId = ?",
             params![task_status::EXECUTING, now_epoch_millis(), task_id],
         )?;
@@ -64,7 +64,7 @@ impl SqlTaskDao {
     }
 
     fn finish_task(&self, task_id: i64, status: i32, new_extra_info: Option<&str>) -> Result<()> {
-        let conn = self.database.connection();
+        let conn = self.database.write_connection();
         match new_extra_info {
             Some(extra_info) => conn.execute(
                 "UPDATE PasteTaskEntity SET\n  status = ?,\n  modifyTime = ?,\n  extraInfo = ?\nWHERE taskId = ?",
@@ -80,7 +80,7 @@ impl SqlTaskDao {
 
     pub fn get_task(&self, task_id: i64) -> Result<Option<PasteTask>> {
         self.database
-            .connection()
+            .read_connection()?
             .query_row(
                 "SELECT * FROM PasteTaskEntity WHERE taskId = ?",
                 [task_id],
@@ -101,7 +101,7 @@ impl SqlTaskDao {
 
     /// Kotlin `cleanSuccessTask`: deletes the `SUCCESS` tasks last modified at or before `time`.
     pub fn clean_success_task(&self, time: i64) -> Result<()> {
-        self.database.connection().execute(
+        self.database.write_connection().execute(
             "DELETE FROM PasteTaskEntity\nWHERE status = 2 AND\nmodifyTime <= ?",
             [time],
         )?;
@@ -110,7 +110,7 @@ impl SqlTaskDao {
 
     /// Kotlin `cleanFailureTask`: deletes the `FAILURE` tasks last modified at or before `time`.
     pub fn clean_failure_task(&self, time: i64) -> Result<()> {
-        self.database.connection().execute(
+        self.database.write_connection().execute(
             "DELETE FROM PasteTaskEntity\nWHERE status = 3 AND\nmodifyTime <= ?",
             [time],
         )?;
@@ -120,7 +120,7 @@ impl SqlTaskDao {
     /// Returns `PREPARING` or interrupted `EXECUTING` `DELETE_PASTE_TASK` rows in FIFO order so
     /// the background cleanup worker can reclaim deleted paste files and rows.
     pub fn get_pending_delete_paste_tasks(&self, limit: i64) -> Result<Vec<PasteTask>> {
-        let conn = self.database.connection();
+        let conn = self.database.read_connection()?;
         let mut stmt = conn.prepare(
             "SELECT taskId, pasteDataId, taskType, status, createTime, modifyTime, extraInfo
 FROM PasteTaskEntity
@@ -153,7 +153,7 @@ LIMIT ?4",
     /// Returns all `PREPARING` or interrupted `EXECUTING` `DELAYED_DELETE_PASTE_TASK` rows so
     /// pending cuts can be resumed after an app restart.
     pub fn get_preparing_delayed_delete_tasks(&self) -> Result<Vec<PasteTask>> {
-        let conn = self.database.connection();
+        let conn = self.database.read_connection()?;
         let mut stmt = conn.prepare(
             "SELECT taskId, pasteDataId, taskType, status, createTime, modifyTime, extraInfo
 FROM PasteTaskEntity
@@ -186,7 +186,7 @@ ORDER BY taskId ASC",
     /// only if this caller now exclusively owns physical cleanup; returns `false` if `cancel_cut`
     /// already cancelled the task or restored the paste.
     pub fn claim_delayed_delete_task(&self, task_id: i64, paste_id: i64) -> Result<bool> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let paste_is_deleted: bool = tx
             .query_row(
@@ -232,7 +232,7 @@ WHERE taskId = ?3 AND pasteDataId = ?4 AND taskType = ?5 AND status = ?6",
     /// Returns `true` if cancellation won the race (so cleanup will not delete files), or `false`
     /// if cleanup has already claimed `EXECUTING` or completed.
     pub fn cancel_delayed_delete_and_restore_paste(&self, paste_id: i64) -> Result<bool> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let has_executing: bool = tx.query_row(
             "SELECT EXISTS(

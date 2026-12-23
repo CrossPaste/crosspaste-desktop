@@ -258,7 +258,8 @@ impl SqlPasteDao {
         &self,
         paste_ids: &[i64],
     ) -> Result<HashMap<i64, i64>> {
-        pending_delayed_delete_deadlines(&self.database.connection(), paste_ids)
+        let conn = self.database.read_connection()?;
+        pending_delayed_delete_deadlines(&conn, paste_ids)
     }
 
     /// Marks deleted, in batches, every untagged loaded row at or before `boundary` in
@@ -330,7 +331,7 @@ LIMIT ?3",
     ) -> Result<Vec<i64>> {
         let mut task_ids = Vec::new();
         loop {
-            let mut conn = self.database.connection();
+            let mut conn = self.database.write_connection();
             let tx = immediate(&mut conn)?;
             let ids: Vec<i64> = tx
                 .prepare(query)?
@@ -358,7 +359,7 @@ LIMIT ?3",
     }
 
     fn mark_delete(&self, id: i64, settle_receipt: bool) -> Result<Vec<i64>> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         let task_ids = mark_deleted_and_queue_tasks(&tx, &[id], settle_receipt)?;
         tx.commit()?;
@@ -372,7 +373,7 @@ LIMIT ?3",
     /// if a `PREPARING` or `EXECUTING` delayed-delete task already exists for `id`, this is a
     /// no-op and returns an empty list so duplicate cut tasks can never race with `cancel_cut`.
     pub fn cut_paste_data(&self, id: i64, delay_millis: i64) -> Result<Vec<i64>> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         let has_active_cut: bool = tx.query_row(
             "SELECT EXISTS(
@@ -407,7 +408,7 @@ LIMIT ?3",
     /// available for retry, and returns the rows whose receive paths were bound by Rust's file
     /// receivers.
     pub fn discard_interrupted_receives(&self) -> Result<Vec<PasteData>> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         schedule_orphaned_deleted_reclamation(&tx)?;
         let candidates = tx
@@ -513,9 +514,15 @@ LIMIT ?3",
             // Hold the database connection lock strictly for SQL reads and in-memory task
             // filtering with zero filesystem syscalls (`canonicalize` / `symlink_metadata`).
             let (snapshot_revision, raw_protected_rows, orphan_reclaims) = {
-                let conn = self.database.connection();
+                // Capture `snapshot_revision` before opening the read transaction: because
+                // `WriteConnection::drop` advances `paste_changes` only after the WAL commit
+                // frame is visible, the snapshot started below is guaranteed to be at least as
+                // new as `snapshot_revision`.
+                let snapshot_revision = self.database.paste_change_revision();
+                let mut conn = self.database.read_connection()?;
+                let tx = conn.read_transaction()?;
                 if attempt > 0 {
-                    let still_deleted: bool = conn.query_row(
+                    let still_deleted: bool = tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState = ?2)",
                         params![paste_data.id, paste_state::DELETED],
                         |row| row.get(0),
@@ -524,9 +531,8 @@ LIMIT ?3",
                         return Ok(None);
                     }
                 }
-                let snapshot_revision = self.database.paste_change_revision();
                 let raw_protected_rows = collect_protected_reference_rows(
-                    &conn,
+                    &tx,
                     paste_data.id,
                     reclaim_cache.as_deref_mut(),
                 )?;
@@ -539,7 +545,7 @@ LIMIT ?3",
                         if let std::collections::hash_map::Entry::Vacant(entry) =
                             owner_states.entry(owner_id)
                         {
-                            let state: Option<i32> = conn
+                            let state: Option<i32> = tx
                                 .query_row(
                                     "SELECT pasteState FROM PasteDataEntity WHERE id = ?1",
                                     [owner_id],
@@ -556,10 +562,10 @@ LIMIT ?3",
                     let now = now_epoch_millis();
                     let uncached_owner_states = if !deleted_owner_ids.is_empty() {
                         if let Some(cache) = reclaim_cache.as_deref_mut() {
-                            cache.refresh(&conn)?;
+                            cache.refresh(&tx)?;
                             None
                         } else {
-                            Some(pending_delayed_delete_states(&conn, &deleted_owner_ids)?)
+                            Some(pending_delayed_delete_states(&tx, &deleted_owner_ids)?)
                         }
                     } else {
                         None
@@ -638,7 +644,7 @@ LIMIT ?3",
             return Ok(());
         };
         plan.execute(&paste_data, &self.user_data_path_provider);
-        delete_paste_row(&mut self.database.connection(), id)?;
+        delete_paste_row(&mut self.database.write_connection(), id)?;
         if let Some(cache) = reclaim_cache {
             cache.entries.remove(&id);
         }
