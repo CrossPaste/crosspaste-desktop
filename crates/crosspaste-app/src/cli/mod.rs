@@ -6,11 +6,14 @@ pub mod editor;
 pub mod endpoint;
 pub mod image_transcoder;
 pub mod pairing;
+pub mod plugin_api;
+pub mod plugin_routing;
 pub mod routing;
 pub mod server;
 pub mod watch;
 
 pub use endpoint::{CliEndpoint, CliEndpointFile, dev_cli_endpoint_pointer_path};
 pub use pairing::CliPairingService;
+pub use plugin_routing::PluginRouterState;
 pub use routing::CliRouterState;
 pub use server::CliServer;

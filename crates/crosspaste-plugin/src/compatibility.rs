@@ -5,9 +5,11 @@ use std::collections::HashSet;
 
 use crosspaste_core::platform::Platform;
 
-use super::manifest::{PluginManifest, PluginOutput};
-
-pub const RUNTIME_PROCESS: &str = "process";
+use super::manifest::{
+    MAX_SHUTDOWN_TIMEOUT_MS, MAX_STARTUP_TIMEOUT_MS, MIN_SHUTDOWN_TIMEOUT_MS,
+    MIN_STARTUP_TIMEOUT_MS, PluginManifest, PluginOutput, capability,
+};
+pub use super::manifest::{RUNTIME_PROCESS, RUNTIME_SERVICE};
 
 /// What the running app offers to plugins; the same values drive install, listing, and the menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,7 +24,7 @@ impl PluginEnvironment {
         Self {
             platform,
             app_version: app_version.into(),
-            runtimes: HashSet::from([RUNTIME_PROCESS.to_owned()]),
+            runtimes: HashSet::from([RUNTIME_PROCESS.to_owned(), RUNTIME_SERVICE.to_owned()]),
         }
     }
 }
@@ -37,6 +39,7 @@ pub enum PluginProblem {
     AppTooOld(String),
     UnsupportedRuntime(String),
     UnsupportedOutput(String),
+    UnsupportedCapability(String),
 }
 
 /// Manifest key for a [`Platform`]; `None` for platforms that never run plugins.
@@ -76,6 +79,14 @@ pub fn check_plugin_compatibility(
     }
     if !environment.runtimes.contains(&manifest.runtime) {
         return Some(PluginProblem::UnsupportedRuntime(manifest.runtime.clone()));
+    }
+    if manifest.is_service()
+        && let Some(unsupported) = manifest
+            .capabilities
+            .iter()
+            .find(|cap| !capability::ALL.contains(&cap.as_str()))
+    {
+        return Some(PluginProblem::UnsupportedCapability(unsupported.clone()));
     }
     let platform_key = plugin_platform_key(&environment.platform);
     let Some(platform_key) = platform_key else {
@@ -117,7 +128,7 @@ pub fn check_plugin_compatibility(
             return Some(PluginProblem::AppTooOld(min_app_version.clone()));
         }
     }
-    if PluginOutput::from_wire_name(&manifest.output).is_none() {
+    if manifest.is_process() && PluginOutput::from_wire_name(&manifest.output).is_none() {
         return Some(PluginProblem::UnsupportedOutput(manifest.output.clone()));
     }
     None
@@ -143,10 +154,52 @@ fn validate_manifest(manifest: &PluginManifest) -> Option<PluginProblem> {
             "invalid minAppVersion: {min_app_version}"
         )));
     }
-    if manifest.supported_paste_types().is_empty() {
-        return Some(PluginProblem::InvalidManifest(
-            "no supported pasteTypes".to_owned(),
-        ));
+    if manifest.is_process() {
+        if manifest.supported_paste_types().is_empty() {
+            return Some(PluginProblem::InvalidManifest(
+                "no supported pasteTypes".to_owned(),
+            ));
+        }
+        if !manifest.capabilities.is_empty() {
+            return Some(PluginProblem::InvalidManifest(
+                "capabilities are only supported for service plugins".to_owned(),
+            ));
+        }
+        if manifest.service.is_some() {
+            return Some(PluginProblem::InvalidManifest(
+                "service configuration is only supported for service plugins".to_owned(),
+            ));
+        }
+    } else if manifest.is_service() {
+        let mut seen_caps = HashSet::new();
+        for cap in &manifest.capabilities {
+            if cap.trim().is_empty() {
+                return Some(PluginProblem::InvalidManifest(
+                    "blank capability".to_owned(),
+                ));
+            }
+            if !seen_caps.insert(cap.as_str()) {
+                return Some(PluginProblem::InvalidManifest(format!(
+                    "duplicate capability: {cap}"
+                )));
+            }
+        }
+        if let Some(service) = &manifest.service {
+            if !(MIN_STARTUP_TIMEOUT_MS..=MAX_STARTUP_TIMEOUT_MS)
+                .contains(&service.startup_timeout_ms)
+            {
+                return Some(PluginProblem::InvalidManifest(format!(
+                    "service.startupTimeoutMs must be within {MIN_STARTUP_TIMEOUT_MS}..={MAX_STARTUP_TIMEOUT_MS}"
+                )));
+            }
+            if !(MIN_SHUTDOWN_TIMEOUT_MS..=MAX_SHUTDOWN_TIMEOUT_MS)
+                .contains(&service.shutdown_timeout_ms)
+            {
+                return Some(PluginProblem::InvalidManifest(format!(
+                    "service.shutdownTimeoutMs must be within {MIN_SHUTDOWN_TIMEOUT_MS}..={MAX_SHUTDOWN_TIMEOUT_MS}"
+                )));
+            }
+        }
     }
     if manifest.actions.iter().any(|a| a.id.trim().is_empty()) {
         return Some(PluginProblem::InvalidManifest("blank action id".to_owned()));
@@ -184,8 +237,12 @@ fn validate_manifest(manifest: &PluginManifest) -> Option<PluginProblem> {
     None
 }
 
-/// Matches Kotlin `Regex("[A-Za-z0-9][A-Za-z0-9._-]*")`.
+/// Matches Kotlin `Regex("[A-Za-z0-9][A-Za-z0-9._-]*")` and additionally rejects `".."` so
+/// per-plugin directories such as `plugin-data/<id>` can never traverse out of their root.
 fn is_valid_plugin_id(id: &str) -> bool {
+    if id.contains("..") {
+        return false;
+    }
     let mut chars = id.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -604,5 +661,108 @@ mod tests {
         assert_eq!(normalize_plugin_arch("amd64"), "x64");
         assert_eq!(normalize_plugin_arch("X86_64"), "x64");
         assert_eq!(normalize_plugin_arch("riscv64"), "riscv64");
+    }
+
+    fn service_env(name: &str, arch: &str, app_version: &str) -> PluginEnvironment {
+        PluginEnvironment::desktop_default(
+            Platform {
+                name: name.to_owned(),
+                arch: arch.to_owned(),
+                bit_mode: 64,
+                version: "15".to_owned(),
+            },
+            app_version,
+        )
+    }
+
+    #[test]
+    fn service_manifest_allows_omitted_paste_types_and_output_and_validates_capabilities() {
+        let json = r#"{
+          "id": "com.crosspaste.mouse",
+          "version": "1.0.0",
+          "minAppVersion": "3.0.0",
+          "name": { "en": "CrossPaste Mouse" },
+          "runtime": "service",
+          "capabilities": ["devices.read", "peer.psk", "clipboard.sync"],
+          "hosts": ["lan"],
+          "service": {
+            "startupTimeoutMs": 5000,
+            "shutdownTimeoutMs": 3000,
+            "restartPolicy": "onFailure"
+          },
+          "platforms": {
+            "macos": { "arch": ["arm64", "x64"], "command": ["./bin/crosspaste-mouse"] }
+          }
+        }"#;
+        let manifest: PluginManifest = serde_json::from_str(json).unwrap();
+        assert!(manifest.is_service());
+        assert!(manifest.paste_types.is_empty());
+        assert!(manifest.output.is_empty());
+        assert_eq!(
+            check_plugin_compatibility(
+                &manifest,
+                &service_env(Platform::MACOS, "aarch64", "3.0.0")
+            ),
+            None
+        );
+
+        let mut bad_cap = manifest.clone();
+        bad_cap.capabilities = vec!["devices.read".into(), "admin.root".into()];
+        assert_eq!(
+            check_plugin_compatibility(&bad_cap, &service_env(Platform::MACOS, "aarch64", "3.0.0")),
+            Some(PluginProblem::UnsupportedCapability(
+                "admin.root".to_owned()
+            ))
+        );
+
+        let mut dup_cap = manifest.clone();
+        dup_cap.capabilities = vec!["devices.read".into(), "devices.read".into()];
+        assert!(matches!(
+            check_plugin_compatibility(&dup_cap, &service_env(Platform::MACOS, "aarch64", "3.0.0")),
+            Some(PluginProblem::InvalidManifest(_))
+        ));
+
+        let mut bad_timeout = manifest.clone();
+        bad_timeout.service.as_mut().unwrap().startup_timeout_ms = 10;
+        assert!(matches!(
+            check_plugin_compatibility(
+                &bad_timeout,
+                &service_env(Platform::MACOS, "aarch64", "3.0.0")
+            ),
+            Some(PluginProblem::InvalidManifest(_))
+        ));
+
+        let mut traversal = manifest;
+        traversal.id = "com..escape".into();
+        assert!(matches!(
+            check_plugin_compatibility(
+                &traversal,
+                &service_env(Platform::MACOS, "aarch64", "3.0.0")
+            ),
+            Some(PluginProblem::InvalidManifest(_))
+        ));
+    }
+
+    #[test]
+    fn process_manifest_rejects_service_only_fields() {
+        let mut with_caps = sample_manifest();
+        with_caps.capabilities = vec!["devices.read".into()];
+        assert!(matches!(
+            check_plugin_compatibility(
+                &with_caps,
+                &service_env(Platform::MACOS, "aarch64", "2.3.0")
+            ),
+            Some(PluginProblem::InvalidManifest(_))
+        ));
+
+        let mut with_service = sample_manifest();
+        with_service.service = Some(Default::default());
+        assert!(matches!(
+            check_plugin_compatibility(
+                &with_service,
+                &service_env(Platform::MACOS, "aarch64", "2.3.0")
+            ),
+            Some(PluginProblem::InvalidManifest(_))
+        ));
     }
 }

@@ -37,8 +37,8 @@ fn new_database_matches_kotlin_schema() {
     assert_eq!(user_version, schema::VERSION);
     assert_eq!(
         user_version,
-        fixture["userVersion"].as_i64().unwrap() + 1,
-        "schema v9 adds Protocol v4 PeerTransportSecurity on top of Kotlin v8"
+        fixture["userVersion"].as_i64().unwrap() + 2,
+        "schema v9 adds PeerTransportSecurity and v10 adds PluginApprovalEntity on top of Kotlin v8"
     );
 
     let expected = fixture["sqliteMaster"].as_array().unwrap();
@@ -51,17 +51,19 @@ fn new_database_matches_kotlin_schema() {
     for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
         assert_eq!(actual, expected, "sqlite_master row {index}");
     }
-    // Native v9 additions append strictly after the Kotlin v8 prefix.
-    let v9_additions: Vec<(&str, &str)> = actual[expected.len()..]
+    // Native v9+ additions append strictly after the Kotlin v8 prefix.
+    let native_additions: Vec<(&str, &str)> = actual[expected.len()..]
         .iter()
         .map(|row| (row["type"].as_str().unwrap(), row["name"].as_str().unwrap()))
         .collect();
     assert_eq!(
-        v9_additions,
+        native_additions,
         vec![
             ("table", "PeerTransportSecurity"),
             ("index", "sqlite_autoindex_PeerTransportSecurity_1"),
             ("index", "IdxPeerTransportSpki"),
+            ("table", "PluginApprovalEntity"),
+            ("index", "sqlite_autoindex_PluginApprovalEntity_1"),
         ]
     );
 }

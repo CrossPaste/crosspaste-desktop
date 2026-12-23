@@ -219,7 +219,22 @@ impl ServiceHost {
         single: SingleInstanceBootstrap,
         options: ServiceHostOptions,
     ) -> Result<Self, ServiceHostError> {
-        Self::start_with_options_mut(mode, single, options, |_| {})
+        Self::start_with_options_before_start(mode, single, options, |_| {})
+    }
+
+    /// Like [`Self::start_with_options`], running `before_start` on the initialized [`AppModule`]
+    /// before starting services (used by the GUI host to propagate the resolved system locale to
+    /// `ServicePluginSupervisor` before any service plugin spawns).
+    pub fn start_with_options_before_start<F>(
+        mode: LaunchMode,
+        single: SingleInstanceBootstrap,
+        options: ServiceHostOptions,
+        before_start: F,
+    ) -> Result<Self, ServiceHostError>
+    where
+        F: FnOnce(&AppModule),
+    {
+        Self::start_with_options_mut(mode, single, options, |app| before_start(app))
     }
 
     fn start_with_options_mut<F>(

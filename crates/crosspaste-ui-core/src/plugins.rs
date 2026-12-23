@@ -592,6 +592,13 @@ fn format_plugin_status(plugin: &LocalPlugin, localization: &LocalizationService
             "plugin_unsupported_output",
             &[TextArg::new("output", output.clone())],
         ),
+        Some(PluginProblem::UnsupportedCapability(cap)) => localization.translate(
+            "plugin_invalid_manifest",
+            &[TextArg::new(
+                "reason",
+                format!("unsupported capability: {cap}"),
+            )],
+        ),
         None => {
             if !plugin.missing_requirements.is_empty() {
                 localization.translate(
@@ -602,7 +609,11 @@ fn format_plugin_status(plugin: &LocalPlugin, localization: &LocalizationService
                     )],
                 )
             } else if let Some(manifest) = &plugin.manifest {
-                format!("{} · {}", manifest.version, manifest.paste_types.join(", "))
+                if manifest.paste_types.is_empty() {
+                    manifest.version.clone()
+                } else {
+                    format!("{} · {}", manifest.version, manifest.paste_types.join(", "))
+                }
             } else {
                 String::new()
             }
@@ -712,6 +723,8 @@ mod tests {
             runtime: RUNTIME_PROCESS.into(),
             headless: false,
             hosts: vec!["translate.googleapis.com".into()],
+            capabilities: Vec::new(),
+            service: None,
             platforms: HashMap::from([(
                 "macos".into(),
                 PluginPlatform {
@@ -799,7 +812,13 @@ mod tests {
             },
             "3.0.0",
         );
-        assert_eq!(env.runtimes, HashSet::from([RUNTIME_PROCESS.to_owned()]));
+        assert_eq!(
+            env.runtimes,
+            HashSet::from([
+                RUNTIME_PROCESS.to_owned(),
+                crosspaste_app::plugin::RUNTIME_SERVICE.to_owned(),
+            ])
+        );
     }
 
     #[cfg(unix)]
@@ -929,8 +948,10 @@ mod tests {
         let approval = PluginEnableApproval {
             id: "com.example.slow".into(),
             version: "1.0.0".into(),
+            runtime: RUNTIME_PROCESS.to_owned(),
             paste_types: vec!["text".into()],
             hosts: Vec::new(),
+            capabilities: Vec::new(),
         };
         let enabled = service
             .set_enabled(&plugin_path, true, Some(&approval))

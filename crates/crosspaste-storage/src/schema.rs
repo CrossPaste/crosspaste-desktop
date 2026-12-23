@@ -7,7 +7,7 @@
 use rusqlite::{Connection, Result};
 
 /// `Database.Schema.version`: one more than the last migration file.
-pub const VERSION: i64 = 9;
+pub const VERSION: i64 = 10;
 
 /// The statements of `Schema.create`, in the generated order. The FTS table comes last, after
 /// the triggers that write to it: SQLite resolves trigger bodies only when they fire.
@@ -157,6 +157,13 @@ const PEER_TRANSPORT_SECURITY_TABLE: &str = "CREATE TABLE IF NOT EXISTS PeerTran
 
 const PEER_TRANSPORT_SECURITY_SPKI_INDEX: &str = "CREATE UNIQUE INDEX IF NOT EXISTS IdxPeerTransportSpki ON PeerTransportSecurity(pinnedSpkiSha256) WHERE pinnedSpkiSha256 IS NOT NULL";
 
+const PLUGIN_APPROVAL_TABLE: &str = "CREATE TABLE IF NOT EXISTS PluginApprovalEntity (
+    id TEXT PRIMARY KEY NOT NULL,
+    version TEXT NOT NULL,
+    runtime TEXT NOT NULL,
+    capabilities TEXT NOT NULL
+)";
+
 /// Migration `n.sqm` upgrades version `n` to `n + 1`.
 const MIGRATIONS: &[&[&str]] = &[
     // 1.sqm
@@ -206,6 +213,8 @@ WHERE tagId NOT IN (SELECT id FROM TagEntity)
         PEER_TRANSPORT_SECURITY_TABLE,
         PEER_TRANSPORT_SECURITY_SPKI_INDEX,
     ],
+    // 9.sqm: Persist approved runtime and capabilities for enabled plugins across reloads.
+    &[PLUGIN_APPROVAL_TABLE],
 ];
 
 /// `Schema.create`.
@@ -441,6 +450,22 @@ mod tests {
         conn.execute(
             "INSERT INTO PeerTransportSecurity(appInstanceId, pinnedSpkiSha256, minTransportVersion, updatedAt) \
              VALUES ('peer-d', NULL, 3, 103)",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn migration_9_creates_plugin_approval_table() {
+        let db = Database::open_in_memory().unwrap();
+        let conn = db.connection();
+        conn.execute("DROP TABLE PluginApprovalEntity", []).unwrap();
+
+        migrate(&conn, 9, 10).unwrap();
+
+        conn.execute(
+            "INSERT INTO PluginApprovalEntity(id, version, runtime, capabilities) \
+             VALUES ('com.crosspaste.mouse', '1.0.0', 'service', '[\"devices.read\"]')",
             [],
         )
         .unwrap();

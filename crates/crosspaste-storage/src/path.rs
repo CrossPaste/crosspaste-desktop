@@ -30,6 +30,7 @@ pub enum AppFileType {
     Temp,
     Marketing,
     Plugin,
+    PluginData,
 }
 
 impl AppFileType {
@@ -48,6 +49,7 @@ impl AppFileType {
             AppFileType::Temp => "temp",
             AppFileType::Marketing => "marketing",
             AppFileType::Plugin => "plugins",
+            AppFileType::PluginData => "plugin-data",
         }
     }
 }

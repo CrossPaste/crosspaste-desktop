@@ -17,8 +17,10 @@ impl From<PluginEnableApproval> for ui::PluginEnableApproval {
         Self {
             id: a.id,
             version: a.version,
+            runtime: "process".to_owned(),
             paste_types: a.paste_types,
             hosts: a.hosts,
+            capabilities: Vec::new(),
         }
     }
 }

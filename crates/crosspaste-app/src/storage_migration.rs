@@ -24,7 +24,7 @@ pub const DEBUG_MIGRATION_DISABLED_MESSAGE: &str = "Storage migration is disable
 
 /// Every managed storage subdirectory copied during a storage migration (matching Kotlin
 /// `DesktopMigration.types`).
-const MIGRATION_FILE_TYPES: [AppFileType; 12] = [
+const MIGRATION_FILE_TYPES: [AppFileType; 13] = [
     AppFileType::File,
     AppFileType::Image,
     AppFileType::Html,
@@ -37,6 +37,7 @@ const MIGRATION_FILE_TYPES: [AppFileType; 12] = [
     AppFileType::Temp,
     AppFileType::Marketing,
     AppFileType::Plugin,
+    AppFileType::PluginData,
 ];
 
 /// Kotlin `AppConfig.resolveLargeFileDestination`: returns the configured large-file folder, or

@@ -193,6 +193,9 @@ impl ProcessPluginRunner {
         let Some(manifest) = &plugin.manifest else {
             return PluginExecutionOutcome::Ignored;
         };
+        if !manifest.is_process() {
+            return PluginExecutionOutcome::Ignored;
+        }
         let Some(platform) = plugin.platform(&self.environment) else {
             return PluginExecutionOutcome::Ignored;
         };
@@ -522,6 +525,8 @@ mod tests {
                     runtime: RUNTIME_PROCESS.to_owned(),
                     headless: false,
                     hosts: Vec::new(),
+                    capabilities: Vec::new(),
+                    service: None,
                     platforms: HashMap::from([(
                         "macos".to_owned(),
                         PluginPlatform {
@@ -734,6 +739,28 @@ mod tests {
                     plugin_name: "Upper".to_owned(),
                     url: "https://crosspaste.com".to_owned(),
                 }
+            );
+        }
+
+        #[tokio::test]
+        async fn process_runner_ignores_service_plugins() {
+            let dir = tempfile::tempdir().unwrap();
+            let (runner, _) = setup_runner(dir.path().to_path_buf());
+            let context = PluginRunContext {
+                language: "en".to_owned(),
+                cli_binary_path: None,
+            };
+            let mut plugin = test_plugin(
+                dir.path().to_path_buf(),
+                vec!["/bin/sh".into(), "-c".into(), "echo should-not-run".into()],
+                "",
+            );
+            plugin.manifest.as_mut().unwrap().runtime = crate::manifest::RUNTIME_SERVICE.to_owned();
+            assert_eq!(
+                runner
+                    .run(&plugin, &test_paste_data(), None, &context)
+                    .await,
+                PluginExecutionOutcome::Ignored
             );
         }
     }

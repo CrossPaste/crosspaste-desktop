@@ -252,8 +252,10 @@ pub fn build_enable_plugin_consent_modal(
             .map(|(id, version)| PluginEnableApproval {
                 id,
                 version,
+                runtime: "process".to_owned(),
                 paste_types: plugin.paste_types.clone(),
                 hosts: plugin.hosts.clone(),
+                capabilities: Vec::new(),
             });
         enable_btn.connect_clicked(move |_| {
             c.close_app_modal();

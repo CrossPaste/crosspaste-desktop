@@ -965,6 +965,7 @@ name = "crosspaste-plugin"
 version = "3.0.0"
 dependencies = [
  "crosspaste-core",
+ "crosspaste-crypto",
  "crosspaste-platform",
  "crosspaste-storage",
  "indexmap",
@@ -973,6 +974,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
