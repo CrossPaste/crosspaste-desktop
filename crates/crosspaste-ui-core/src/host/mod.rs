@@ -84,8 +84,9 @@ impl AppHost {
     /// Acquires `app.lock`, bootstraps CrossPaste, opens SQLite, and starts services in
     /// [`LaunchMode::Gui`].
     pub fn start() -> Result<Self, UiError> {
-        let service_host = ServiceHost::start(LaunchMode::Gui)?;
-        Self::from_service_host(service_host)
+        let single = crosspaste_app::bootstrap::bootstrap_single_instance()
+            .map_err(crosspaste_app::ServiceHostError::from)?;
+        Self::start_with_single_instance(single, ServiceHostOptions::for_mode(LaunchMode::Gui))
     }
 
     /// Starts a host from an already-bootstrapped [`SingleInstanceBootstrap`] with explicit
@@ -94,7 +95,19 @@ impl AppHost {
         single: SingleInstanceBootstrap,
         options: ServiceHostOptions,
     ) -> Result<Self, UiError> {
-        let service_host = ServiceHost::start_with_options(LaunchMode::Gui, single, options)?;
+        let service_host = ServiceHost::start_with_options_before_start(
+            LaunchMode::Gui,
+            single,
+            options,
+            |app| {
+                let resolved =
+                    crate::i18n::resolve_initial_locale(app.initial_language().as_deref());
+                if let Some(info) = crate::i18n::I18nCatalog::global().locale_info(resolved) {
+                    app.plugin_supervisor()
+                        .set_initial_language(&info.legacy_code);
+                }
+            },
+        )?;
         Self::from_service_host(service_host)
     }
 

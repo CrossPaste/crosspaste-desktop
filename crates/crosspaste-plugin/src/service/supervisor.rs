@@ -26,8 +26,17 @@ use super::protocol::{
 };
 
 pub const MAX_STDERR_LINES: usize = 50;
+const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const NOTIFICATION_CHANNEL_CAPACITY: usize = 64;
 const WORKER_CHANNEL_CAPACITY: usize = 32;
+const STDOUT_CHANNEL_CAPACITY: usize = 64;
+
+enum StdoutEvent {
+    Line(Vec<u8>),
+    TooLong,
+    Eof,
+    ReadError(String),
+}
 
 /// Current lifecycle state of a managed service plugin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,11 +287,17 @@ impl ServicePluginSupervisor {
     }
 
     pub fn with_language(self, language: impl Into<String>) -> Self {
+        self.set_initial_language(language);
+        self
+    }
+
+    /// Sets the initial locale delivered in `bootstrap` and `CROSSPASTE_LANGUAGE` before the
+    /// supervisor starts any service plugin.
+    pub fn set_initial_language(&self, language: impl Into<String>) {
         *self
             .language
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = language.into();
-        self
     }
 
     pub fn start(&self, api_endpoint: String) {
@@ -1024,7 +1039,35 @@ async fn run_single_attempt(
         };
     }
 
-    let mut stdout_reader = BufReader::new(stdout);
+    let (stdout_tx, mut stdout_rx) = mpsc::channel::<StdoutEvent>(STDOUT_CHANNEL_CAPACITY);
+    let stdout_task = Some(tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            match read_bounded_line(&mut reader, MAX_CONTROL_LINE_BYTES).await {
+                Ok(BoundedLine::Eof) => {
+                    let _ = stdout_tx.send(StdoutEvent::Eof).await;
+                    break;
+                }
+                Ok(BoundedLine::TooLong) => {
+                    if stdout_tx.send(StdoutEvent::TooLong).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(BoundedLine::Line(bytes)) => {
+                    if stdout_tx.send(StdoutEvent::Line(bytes)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = stdout_tx
+                        .send(StdoutEvent::ReadError(err.to_string()))
+                        .await;
+                    break;
+                }
+            }
+        }
+    }));
+
     let startup_timeout = Duration::from_millis(fp.service_config.startup_timeout_ms);
     let shutdown_timeout = Duration::from_millis(fp.service_config.shutdown_timeout_ms);
     let startup_deadline = tokio::time::sleep(startup_timeout);
@@ -1032,8 +1075,10 @@ async fn run_single_attempt(
 
     let mut ready_at: Option<Instant> = None;
     let mut pending_language: Option<String> = None;
+    let mut stdout_open = true;
 
-    // Phase 1: wait for `ready` within `startup_timeout_ms`.
+    // Phase 1: wait for `ready` within `startup_timeout_ms`, watching `child.wait()` directly so
+    // stdout EOF never masks a live hung process and grandchild-held pipes never mask child exit.
     while ready_at.is_none() {
         tokio::select! {
             biased;
@@ -1060,6 +1105,7 @@ async fn run_single_attempt(
                         reason,
                         shutdown_timeout,
                     ).await;
+                    abort_task(stdout_task).await;
                     abort_task(stderr_task).await;
                     token_guard.revoke_now();
                     return AttemptOutcome::Stopped { reason };
@@ -1073,6 +1119,7 @@ async fn run_single_attempt(
                     #[cfg(windows)]
                     job_object.as_ref(),
                 ).await;
+                abort_task(stdout_task).await;
                 abort_task(stderr_task).await;
                 token_guard.revoke_now();
                 return AttemptOutcome::Exited {
@@ -1081,43 +1128,46 @@ async fn run_single_attempt(
                     reason: format!("startup timed out after {} ms", fp.service_config.startup_timeout_ms),
                 };
             }
-            line = read_bounded_line(&mut stdout_reader, MAX_CONTROL_LINE_BYTES) => {
-                match line {
-                    Ok(BoundedLine::Eof) => {
-                        let status = child.wait().await.ok().and_then(|s| s.code());
-                        abort_task(stderr_task).await;
-                        token_guard.revoke_now();
-                        return AttemptOutcome::Exited {
-                            ran_ready_for: None,
-                            clean_exit: false,
-                            reason: format_exit_reason(status, "exited before reporting ready"),
-                        };
-                    }
-                    Ok(BoundedLine::TooLong) => {
-                        tracing::warn!(plugin_id = %fp.plugin_id, "Service plugin stdout line exceeded limit during startup");
-                    }
-                    Ok(BoundedLine::Line(bytes)) => {
-                        if let Some(msg) = parse_plugin_message(&fp.plugin_id, &bytes)
-                            && handle_plugin_message(ctx, fp, msg)
-                        {
-                            ready_at = Some(Instant::now());
-                        }
-                    }
-                    Err(err) => {
-                        force_kill_and_reap(
-                            &mut child,
-                            pid,
-                            #[cfg(windows)]
-                            job_object.as_ref(),
-                        ).await;
-                        abort_task(stderr_task).await;
-                        token_guard.revoke_now();
-                        return AttemptOutcome::Exited {
-                            ran_ready_for: None,
-                            clean_exit: false,
-                            reason: format!("stdout read error during startup: {err}"),
-                        };
-                    }
+            status = child.wait() => {
+                let code = status.ok().and_then(|s| s.code());
+                drain_stdout_after_exit(
+                    ctx,
+                    fp,
+                    &mut stdout_rx,
+                    &mut stdout_open,
+                    &mut ready_at,
+                    PIPE_DRAIN_TIMEOUT,
+                ).await;
+                cleanup_process_group(
+                    pid,
+                    #[cfg(windows)]
+                    job_object.as_ref(),
+                );
+                abort_task(stdout_task).await;
+                abort_task(stderr_task).await;
+                token_guard.revoke_now();
+                if ready_at.is_some() && code == Some(0) {
+                    return AttemptOutcome::Exited {
+                        ran_ready_for: ready_at.map(|ts| ts.elapsed()),
+                        clean_exit: true,
+                        reason: format_exit_reason(code, "exited cleanly"),
+                    };
+                }
+                let label = if ready_at.is_some() {
+                    "exited unexpectedly"
+                } else {
+                    "exited before reporting ready"
+                };
+                return AttemptOutcome::Exited {
+                    ran_ready_for: ready_at.map(|ts| ts.elapsed()),
+                    clean_exit: false,
+                    reason: format_exit_reason(code, label),
+                };
+            }
+            evt = stdout_rx.recv(), if stdout_open => {
+                match evt {
+                    Some(evt) => apply_stdout_event(ctx, fp, evt, &mut stdout_open, &mut ready_at),
+                    None => stdout_open = false,
                 }
             }
         }
@@ -1183,52 +1233,104 @@ async fn run_single_attempt(
                     }
                 }
             }
-            line = read_bounded_line(&mut stdout_reader, MAX_CONTROL_LINE_BYTES) => {
-                match line {
-                    Ok(BoundedLine::Eof) => {
-                        let status = child.wait().await.ok().and_then(|s| s.code());
-                        let clean_exit = ready_at.is_some() && status == Some(0);
-                        let label = if clean_exit {
-                            "exited cleanly"
-                        } else {
-                            "exited unexpectedly"
-                        };
-                        break AttemptOutcome::Exited {
-                            ran_ready_for: ready_at.map(|ts| ts.elapsed()),
-                            clean_exit,
-                            reason: format_exit_reason(status, label),
-                        };
-                    }
-                    Ok(BoundedLine::TooLong) => {
-                        tracing::warn!(plugin_id = %fp.plugin_id, "Service plugin stdout line exceeded limit");
-                    }
-                    Ok(BoundedLine::Line(bytes)) => {
-                        if let Some(msg) = parse_plugin_message(&fp.plugin_id, &bytes) {
-                            let _ = handle_plugin_message(ctx, fp, msg);
-                        }
-                    }
-                    Err(err) => {
-                        force_kill_and_reap(
-                            &mut child,
-                            pid,
-                            #[cfg(windows)]
-                            job_object.as_ref(),
-                        ).await;
-                        break AttemptOutcome::Exited {
-                            ran_ready_for: ready_at.map(|ts| ts.elapsed()),
-                            clean_exit: false,
-                            reason: format!("stdout read error: {err}"),
-                        };
-                    }
+            status = child.wait() => {
+                let code = status.ok().and_then(|s| s.code());
+                drain_stdout_after_exit(
+                    ctx,
+                    fp,
+                    &mut stdout_rx,
+                    &mut stdout_open,
+                    &mut ready_at,
+                    PIPE_DRAIN_TIMEOUT,
+                ).await;
+                cleanup_process_group(
+                    pid,
+                    #[cfg(windows)]
+                    job_object.as_ref(),
+                );
+                let clean_exit = ready_at.is_some() && code == Some(0);
+                let label = if clean_exit {
+                    "exited cleanly"
+                } else {
+                    "exited unexpectedly"
+                };
+                break AttemptOutcome::Exited {
+                    ran_ready_for: ready_at.map(|ts| ts.elapsed()),
+                    clean_exit,
+                    reason: format_exit_reason(code, label),
+                };
+            }
+            evt = stdout_rx.recv(), if stdout_open => {
+                match evt {
+                    Some(evt) => apply_stdout_event(ctx, fp, evt, &mut stdout_open, &mut ready_at),
+                    None => stdout_open = false,
                 }
             }
         }
     };
 
     drop(stdin_opt);
+    abort_task(stdout_task).await;
     abort_task(stderr_task).await;
     token_guard.revoke_now();
     outcome
+}
+
+fn apply_stdout_event(
+    ctx: &CoordinatorContext,
+    fp: &LaunchFingerprint,
+    evt: StdoutEvent,
+    stdout_open: &mut bool,
+    ready_at: &mut Option<Instant>,
+) {
+    match evt {
+        StdoutEvent::Line(bytes) => {
+            if let Some(msg) = parse_plugin_message(&fp.plugin_id, &bytes)
+                && handle_plugin_message(ctx, fp, msg)
+                && ready_at.is_none()
+            {
+                *ready_at = Some(Instant::now());
+            }
+        }
+        StdoutEvent::TooLong => {
+            tracing::warn!(plugin_id = %fp.plugin_id, "Service plugin stdout line exceeded limit");
+        }
+        StdoutEvent::Eof => {
+            *stdout_open = false;
+        }
+        StdoutEvent::ReadError(err) => {
+            tracing::warn!(plugin_id = %fp.plugin_id, %err, "Service plugin stdout read error");
+            *stdout_open = false;
+        }
+    }
+}
+
+async fn drain_stdout_after_exit(
+    ctx: &CoordinatorContext,
+    fp: &LaunchFingerprint,
+    stdout_rx: &mut mpsc::Receiver<StdoutEvent>,
+    stdout_open: &mut bool,
+    ready_at: &mut Option<Instant>,
+    timeout: Duration,
+) {
+    if !*stdout_open {
+        while let Ok(evt) = stdout_rx.try_recv() {
+            apply_stdout_event(ctx, fp, evt, stdout_open, ready_at);
+        }
+        return;
+    }
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    while *stdout_open {
+        tokio::select! {
+            biased;
+            evt = stdout_rx.recv() => match evt {
+                Some(evt) => apply_stdout_event(ctx, fp, evt, stdout_open, ready_at),
+                None => *stdout_open = false,
+            },
+            _ = &mut deadline => break,
+        }
+    }
 }
 
 fn parse_plugin_message(plugin_id: &str, bytes: &[u8]) -> Option<PluginToHostMessage> {
@@ -1358,6 +1460,11 @@ async fn graceful_shutdown_and_reap(
     drop(stdin);
 
     if tokio::time::timeout(timeout, child.wait()).await.is_ok() {
+        cleanup_process_group(
+            pid,
+            #[cfg(windows)]
+            job_object,
+        );
         return;
     }
 
@@ -1374,8 +1481,7 @@ async fn graceful_shutdown_and_reap(
     .await;
 }
 
-async fn force_kill_and_reap(
-    child: &mut Child,
+fn cleanup_process_group(
     pid: Option<u32>,
     #[cfg(windows)] job_object: Option<&crosspaste_platform::process::ChildJobObject>,
 ) {
@@ -1384,27 +1490,40 @@ async fn force_kill_and_reap(
         crosspaste_platform::process::kill_process_group(pid);
     }
     #[cfg(windows)]
-    {
-        if let Some(job) = job_object {
-            job.terminate();
-        } else if let Some(pid) = pid
-            && pid > 0
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let mut kill_cmd = Command::new("taskkill");
-            kill_cmd
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW);
-            if let Ok(mut killer) = kill_cmd.spawn() {
-                let _ = tokio::time::timeout(Duration::from_secs(2), killer.wait()).await;
-            }
-        }
+    if let Some(job) = job_object {
+        job.terminate();
     }
     #[cfg(not(any(unix, windows)))]
     let _ = pid;
+}
+
+async fn force_kill_and_reap(
+    child: &mut Child,
+    pid: Option<u32>,
+    #[cfg(windows)] job_object: Option<&crosspaste_platform::process::ChildJobObject>,
+) {
+    cleanup_process_group(
+        pid,
+        #[cfg(windows)]
+        job_object,
+    );
+    #[cfg(windows)]
+    if job_object.is_none()
+        && let Some(pid) = pid
+        && pid > 0
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut kill_cmd = Command::new("taskkill");
+        kill_cmd
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        if let Ok(mut killer) = kill_cmd.spawn() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), killer.wait()).await;
+        }
+    }
 
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
@@ -1810,6 +1929,180 @@ exit 0
             .lines()
             .count();
         assert_eq!(starts, 1, "clean exit 0 after ready must not restart");
+        supervisor.stop().await;
+    }
+
+    #[tokio::test]
+    async fn stdout_eof_does_not_block_shutdown_and_helper_pipe_does_not_mask_exit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugins_dir = tmp.path().join("plugins");
+
+        // Case A: child closes stdout immediately while still alive waiting on stdin.
+        let eof_script = r#"
+IFS= read -r _
+exec 1>&-
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"shutdown"'*) exit 0 ;;
+  esac
+done
+"#;
+        let eof_dir = write_service_plugin(
+            &plugins_dir,
+            "eof-alive",
+            "com.example.eof",
+            "1.0.0",
+            eof_script,
+            "never",
+            1000,
+        );
+        let (repo, registry, supervisor) =
+            make_supervisor(tmp.path().to_path_buf(), ServiceSupervisorTiming::default());
+        supervisor.start("/tmp/test-plugin.sock".to_owned());
+        enable_plugin(&repo, &eof_dir).await;
+        wait_for_state(&supervisor, &eof_dir, |s| {
+            s.state == ServiceLifecycleState::Starting
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let stop_started = Instant::now();
+        supervisor.stop().await;
+        assert!(stop_started.elapsed() < Duration::from_secs(2));
+        assert_eq!(registry.active_count(), 0);
+
+        // Case B: main child exits non-zero while helper keeps stdout open.
+        let helper_script = r#"
+IFS= read -r _
+printf '{"type":"ready","summary":"up"}\n'
+sleep 30 &
+exit 7
+"#;
+        let helper_dir = write_service_plugin(
+            &plugins_dir,
+            "helper-pipe",
+            "com.example.helperpipe",
+            "1.0.0",
+            helper_script,
+            "never",
+            500,
+        );
+        let (repo2, registry2, supervisor2) =
+            make_supervisor(tmp.path().to_path_buf(), ServiceSupervisorTiming::default());
+        supervisor2.start("/tmp/test-plugin.sock".to_owned());
+        enable_plugin(&repo2, &helper_dir).await;
+        let crashed = wait_for_state(&supervisor2, &helper_dir, |s| {
+            s.state == ServiceLifecycleState::Crashed
+        })
+        .await;
+        assert!(
+            crashed
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("exit 7")),
+            "{crashed:?}"
+        );
+        assert_eq!(registry2.active_count(), 0);
+        supervisor2.stop().await;
+    }
+
+    #[tokio::test]
+    async fn normal_exit_cleans_up_unix_process_group_helpers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugins_dir = tmp.path().join("plugins");
+        let marker = tmp.path().join("helper-survived");
+        let script = format!(
+            r#"
+IFS= read -r _
+(sleep 0.4; : > "{marker}") </dev/null >/dev/null 2>&1 &
+printf '{{"type":"ready","summary":"up"}}\n'
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"shutdown"'*) exit 0 ;;
+  esac
+done
+"#,
+            marker = marker.display()
+        );
+        let dir = write_service_plugin(
+            &plugins_dir,
+            "normal-helper",
+            "com.example.normalhelper",
+            "1.0.0",
+            &script,
+            "onFailure",
+            1500,
+        );
+        let (repo, _registry, supervisor) =
+            make_supervisor(tmp.path().to_path_buf(), ServiceSupervisorTiming::default());
+        supervisor.start("/tmp/test-plugin.sock".to_owned());
+        enable_plugin(&repo, &dir).await;
+        wait_for_state(&supervisor, &dir, |s| {
+            s.state == ServiceLifecycleState::Running
+        })
+        .await;
+
+        supervisor.stop().await;
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        assert!(
+            !marker.exists(),
+            "grandchild helper in plugin process group must be killed on normal shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn split_ready_frame_survives_interleaved_locale_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugins_dir = tmp.path().join("plugins");
+        let started_marker = tmp.path().join("partial-sent");
+        let release_marker = tmp.path().join("release-rest");
+        let script = format!(
+            r#"
+IFS= read -r _
+printf '{{"type":"ready","hasSettings'
+: > "{started}"
+while [ ! -f "{release}" ]; do sleep 0.01; done
+printf 'Ui":true,"summary":"split-ok"}}\n'
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"shutdown"'*) exit 0 ;;
+  esac
+done
+"#,
+            started = started_marker.display(),
+            release = release_marker.display()
+        );
+        let dir = write_service_plugin(
+            &plugins_dir,
+            "split-ready",
+            "com.example.splitready",
+            "1.0.0",
+            &script,
+            "onFailure",
+            1500,
+        );
+        let (repo, _registry, supervisor) =
+            make_supervisor(tmp.path().to_path_buf(), ServiceSupervisorTiming::default());
+        supervisor.start("/tmp/test-plugin.sock".to_owned());
+        enable_plugin(&repo, &dir).await;
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !started_marker.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        supervisor.notify_locale_changed("ja");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::write(&release_marker, b"go").unwrap();
+
+        let running = wait_for_state(&supervisor, &dir, |s| {
+            s.state == ServiceLifecycleState::Running
+        })
+        .await;
+        assert!(running.has_settings_ui);
+        assert_eq!(running.status_message.as_deref(), Some("split-ok"));
         supervisor.stop().await;
     }
 }

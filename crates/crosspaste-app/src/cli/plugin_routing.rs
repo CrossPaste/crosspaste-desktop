@@ -476,6 +476,7 @@ async fn handle_clipboard_sync_hint(
     }
 
     let peer_id = request.peer_app_instance_id;
+    let peer_id_for_reconnect = peer_id.clone();
     let dao = state.sync_runtime_info_dao.clone();
     let secure_store = state.secure_store.clone();
     let peer_lookup = tokio::task::spawn_blocking(move || {
@@ -498,8 +499,11 @@ async fn handle_clipboard_sync_hint(
         Err(err) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
 
-    if !peer_online {
-        state.sync_manager.fast_reconnect_disconnected();
+    if !peer_online
+        && let Some(handler) = state.sync_manager.get_sync_handler(&peer_id_for_reconnect)
+        && handler.current_sync_runtime_info().connect_state == sync_state::DISCONNECTED
+    {
+        handler.fast_reconnect();
     }
 
     Json(PluginClipboardSyncHintResponse {

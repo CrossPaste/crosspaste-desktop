@@ -219,6 +219,21 @@ impl ServiceHost {
         single: SingleInstanceBootstrap,
         options: ServiceHostOptions,
     ) -> Result<Self, ServiceHostError> {
+        Self::start_with_options_before_start(mode, single, options, |_| {})
+    }
+
+    /// Like [`Self::start_with_options`], running `before_start` on the initialized [`AppModule`]
+    /// before starting services (used by the GUI host to propagate the resolved system locale to
+    /// `ServicePluginSupervisor` before any service plugin spawns).
+    pub fn start_with_options_before_start<F>(
+        mode: LaunchMode,
+        single: SingleInstanceBootstrap,
+        options: ServiceHostOptions,
+        before_start: F,
+    ) -> Result<Self, ServiceHostError>
+    where
+        F: FnOnce(&AppModule),
+    {
         let first_launch = single.first_launch();
         let (bootstrap, mut app_lock) = single.into_parts();
         let user_dir = bootstrap.user_dir.clone();
@@ -254,6 +269,8 @@ impl ServiceHost {
                 return Err(ServiceHostError::Database { data_dir, source });
             }
         };
+
+        before_start(&app);
 
         // Sync launch-at-login before starting services and publishing `cli-endpoint.json`,
         // reading the latest committed config under the shared launch-at-login sync lock.
