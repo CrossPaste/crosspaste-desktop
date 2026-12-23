@@ -31,7 +31,7 @@ impl SqlPasteDao {
         paste_data: &PasteData,
         paste_state: Option<i32>,
     ) -> Result<i64> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         let id = insert_paste_data(
             &tx,
@@ -45,7 +45,7 @@ impl SqlPasteDao {
     /// Kotlin `updateFilePath`: rewrites the items (and so the search text) of a row whose
     /// files moved, by id.
     pub fn update_file_path(&self, paste_data: &PasteData) -> Result<()> {
-        update_file_path(&self.database.connection(), paste_data, false).map(|_| ())
+        update_file_path(&self.database.write_connection(), paste_data, false).map(|_| ())
     }
 
     /// Replaces the appear item and the collection of a loaded row in one guarded statement.
@@ -65,7 +65,7 @@ impl SqlPasteDao {
         let Some(expected_item) = &expected_paste_data.paste_appear_item else {
             return Ok(false);
         };
-        let changed = self.database.connection().execute(
+        let changed = self.database.write_connection().execute(
             "UPDATE PasteDataEntity
 SET pasteAppearItem = :pasteAppearItem,
     pasteCollection = :pasteCollection,
@@ -129,7 +129,7 @@ WHERE id = :id AND
         let Some(expected_raw_appear) = snapshot.raw_appear_item.as_deref() else {
             return Ok(false);
         };
-        let changed = self.database.connection().execute(
+        let changed = self.database.write_connection().execute(
             "UPDATE PasteDataEntity
 SET pasteAppearItem = :pasteAppearItem,
     pasteCollection = :pasteCollection,
@@ -172,7 +172,7 @@ WHERE id = :id AND
         let Some(expected_item) = &expected_paste_data.paste_appear_item else {
             return Ok(false);
         };
-        let changed = self.database.connection().execute(
+        let changed = self.database.write_connection().execute(
             "UPDATE PasteDataEntity
 SET pasteAppearItem = :pasteAppearItem,
     pasteSearchContent = :pasteSearchContent,
@@ -209,7 +209,7 @@ WHERE id = :id AND
         let Some(expected_raw_appear) = snapshot.raw_appear_item.as_deref() else {
             return Ok(false);
         };
-        let changed = self.database.connection().execute(
+        let changed = self.database.write_connection().execute(
             "UPDATE PasteDataEntity
 SET pasteAppearItem = :pasteAppearItem,
     pasteSearchContent = :pasteSearchContent,
@@ -243,7 +243,7 @@ WHERE id = :id AND
     pub fn update_create_time(&self, id: i64) -> Result<()> {
         let new_create_time = now_epoch_millis();
         let meta = {
-            let conn = self.database.connection();
+            let conn = self.database.write_connection();
             let row: Option<(String, i64, i32, bool, Option<String>)> = conn
                 .query_row(
                     "SELECT appInstanceId, createTime, pasteType, remote,
@@ -295,7 +295,7 @@ WHERE id = :id AND
     }
 
     pub fn update_paste_state(&self, id: i64, paste_state: i32) -> Result<()> {
-        self.database.connection().execute(
+        self.database.write_connection().execute(
             "UPDATE PasteDataEntity\nSET pasteState = ?\nWHERE id = ?",
             params![paste_state, id],
         )?;
@@ -315,7 +315,7 @@ WHERE id = :id AND
         size: i64,
         hash: &str,
     ) -> Result<bool> {
-        let changed = self.database.connection().execute(
+        let changed = self.database.write_connection().execute(
             "UPDATE PasteDataEntity
 SET pasteAppearItem = :pasteAppearItem,
     pasteCollection = :pasteCollection,
@@ -347,7 +347,7 @@ WHERE id = :id",
     /// `pasteCollection` column texts for raw-JSON CAS updates.
     pub fn get_no_delete_paste_snapshot(&self, id: i64) -> Result<Option<RawPasteSnapshot>> {
         self.database
-            .connection()
+            .read_connection()?
             .query_row(
                 "SELECT * FROM PasteDataEntity WHERE id = ?1 AND pasteState IN (?2, ?3)",
                 rusqlite::params![id, paste_state::LOADING, paste_state::LOADED],
@@ -379,7 +379,7 @@ WHERE id = :id",
             .chain(states.iter().map(|s| Value::Integer(i64::from(*s))))
             .collect();
         self.database
-            .connection()
+            .read_connection()?
             .query_row(&sql, params_from_iter(params), paste_data_from_row)
             .optional()
     }
@@ -410,7 +410,7 @@ WHERE id = :id",
 
     pub fn get_latest_loaded_paste_data(&self) -> Result<Option<PasteData>> {
         self.database
-            .connection()
+            .read_connection()?
             .query_row(
                 "SELECT * FROM PasteDataEntity WHERE pasteState = 1 ORDER BY createTime DESC, id DESC LIMIT 1",
                 [],
@@ -428,7 +428,8 @@ WHERE id = :id",
         paste_type: i32,
         exclude_id: i64,
     ) -> Result<Vec<i64>> {
-        same_hash_paste_data_ids(&self.database.connection(), hash, paste_type, exclude_id)
+        let conn = self.database.read_connection()?;
+        same_hash_paste_data_ids(&conn, hash, paste_type, exclude_id)
     }
 
     /// A loaded, locally collected row with the same content created inside
@@ -442,7 +443,7 @@ WHERE id = :id",
         exclude_id: i64,
     ) -> Result<Option<i64>> {
         self.database
-            .connection()
+            .read_connection()?
             .query_row(
                 "SELECT id FROM PasteDataEntity
 WHERE hash = ? AND
@@ -485,7 +486,7 @@ LIMIT 1",
         if hash.is_empty() {
             return Ok(Vec::new());
         }
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         let mut ids = Vec::new();
         for same in same_hash_paste_data_ids(&tx, hash, paste_type, id)? {
@@ -522,7 +523,7 @@ LIMIT 1",
         size: i64,
         hash: &str,
     ) -> Result<Vec<i64>> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         tx.execute(
             "UPDATE PasteDataEntity

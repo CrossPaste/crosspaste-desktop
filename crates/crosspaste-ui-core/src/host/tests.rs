@@ -1602,9 +1602,11 @@ fn concurrent_storage_statistics_and_migration_preserves_uncheckpointed_wal_reco
         "committed record should live in uncheckpointed WAL file"
     );
 
-    // Hold the SQLite connection mutex so `get_storage_statistics` stays in flight while holding
-    // `storage_lifecycle_lock.read()`.
-    let db_lock = db.connection();
+    // Saturate the SQLite read-only pool so `get_storage_statistics` stays in flight while
+    // holding `storage_lifecycle_lock.read()`.
+    let read_locks: Vec<_> = (0..db.read_pool_capacity())
+        .map(|_| db.read_connection().unwrap())
+        .collect();
 
     let stats_host = host.clone();
     let stats_thread = std::thread::spawn(move || stats_host.get_storage_statistics(false));
@@ -1631,9 +1633,9 @@ fn concurrent_storage_statistics_and_migration_preserves_uncheckpointed_wal_reco
         "migration must not shut down SQLite while get_storage_statistics is in flight"
     );
 
-    // Release both the mutex guard and the test's Arc<Database> before joining so only the
+    // Release the read-pool guards and the test's Arc<Database> before joining so only the
     // in-flight statistics query and AppHost own handles.
-    drop(db_lock);
+    drop(read_locks);
     drop(db);
 
     let stats = stats_thread

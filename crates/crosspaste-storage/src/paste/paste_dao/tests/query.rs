@@ -582,3 +582,69 @@ fn cursor_list_query_uses_active_create_time_index() {
         "cursor list query should not require a temp B-tree sort: {plan}"
     );
 }
+
+#[test]
+fn cumulative_size_scan_uses_consistent_snapshot_across_batches() {
+    use std::sync::Arc;
+
+    use crate::Database;
+    use crate::paste::paste_dao::test_support::unused_storage;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join(crate::DB_NAME);
+    let database = Arc::new(Database::open(&db_path).unwrap());
+    let app_info = crosspaste_core::app_info::AppInfo {
+        app_instance_id: "local".into(),
+        app_version: "1.0.0".into(),
+        app_revision: "abc".into(),
+        user_name: "testUser".into(),
+        pairing_version: None,
+        max_transport_version: None,
+        tls_cert_spki_sha256: None,
+    };
+    let dao = SqlPasteDao::new(app_info, database.clone(), unused_storage());
+
+    // Seed 501 LOADED untagged rows (size 1 each, total 501) so the scan spans two 500-row
+    // batches; `target_size = 502` must never be reached.
+    let first_id = {
+        let mut conn = database.write_connection();
+        let tx = crate::database::immediate(&mut conn).unwrap();
+        let mut first = 0_i64;
+        for i in 1..=501_i64 {
+            tx.execute(
+                "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteAppearItem, pasteCollection, pasteType, source, size, hash, createTime, pasteSearchContent, pasteState, remote)
+                 VALUES ('local', 0, NULL, '[]', 0, NULL, 1, ?1, ?2, '', 1, 0)",
+                params![format!("h-{i}"), i],
+            )
+            .unwrap();
+            if i == 1 {
+                first = tx.last_insert_rowid();
+            }
+        }
+        tx.commit().unwrap();
+        first
+    };
+
+    let mut batches = 0usize;
+    let boundary = dao
+        .find_clean_cursor_by_cumulative_size_with_hook(502, "pasteState = 1", |batch_index| {
+            batches += 1;
+            if batch_index == 0 {
+                // Move the already-scanned oldest row past the batch cursor before batch 1 runs.
+                database
+                    .write_connection()
+                    .execute(
+                        "UPDATE PasteDataEntity SET createTime = 1000 WHERE id = ?1",
+                        [first_id],
+                    )
+                    .unwrap();
+            }
+        })
+        .unwrap();
+
+    assert_eq!(batches, 2);
+    assert_eq!(
+        boundary, None,
+        "moving an already-counted row past the cursor between batches must not double-count it"
+    );
+}

@@ -65,7 +65,7 @@ ORDER BY id DESC LIMIT ?3",
     /// remote ID baseline. An unfinished receipt without an active landing can
     /// still be retried from just before its ID without pulling from zero.
     pub fn pull_after_id(&self, peer: &str) -> Result<Option<i64>> {
-        let conn = self.database.connection();
+        let conn = self.database.read_connection()?;
         conn.query_row(
             "SELECT CASE
     WHEN cursor.remotePasteId IS NOT NULL THEN MIN(cursor.remotePasteId, COALESCE(pending.afterId, cursor.remotePasteId))
@@ -93,7 +93,7 @@ WHERE device.appInstanceId = ?1 AND device.allowReceive = 1",
     /// Reserves the selected batch before any individual record can advance the cursor.
     /// Returns the IDs still needing work, including unfinished receipts below the cursor.
     pub fn reserve_pull_receipts(&self, peer: &str, ids: &[i64]) -> Result<Vec<i64>> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         if !may_receive_from(&tx, peer)? {
             return Ok(Vec::new());
@@ -127,7 +127,7 @@ VALUES (?, ?)",
     /// row. Otherwise the row insert, the retirement of older same-hash rows, and the
     /// receipt settlement commit together.
     pub fn complete_pull_receipt(&self, paste: &PasteData, keep: bool) -> Result<Option<i64>> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         let peer = &paste.app_instance_id;
         let id = paste.id;
@@ -154,7 +154,7 @@ VALUES (?, ?)",
     /// As in Kotlin, a live delivery is not deduplicated by its remote ID: a peer can reuse
     /// an ID for new content, and a repeated copy retires the older same-hash row.
     pub fn receive_live_paste(&self, paste: &PasteData, keep: bool) -> Result<LivePasteReceipt> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         let peer = &paste.app_instance_id;
         match receive_permission(&tx, peer)? {
@@ -207,7 +207,7 @@ VALUES (?, ?)",
         paste: &mut PasteData,
         mode: FileReceiveMode,
     ) -> Result<FileReceivePrepare> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         let peer = paste.app_instance_id.clone();
         let remote_id = paste.id;
@@ -274,7 +274,7 @@ ON CONFLICT(appInstanceId, remotePasteId) DO UPDATE SET localPasteId = excluded.
         receipt: Option<i64>,
         mode: FileReceiveMode,
     ) -> Result<bool> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         let peer = &paste.app_instance_id;
         if mode == FileReceiveMode::Pull && !may_receive_from(&tx, peer)? {
@@ -307,7 +307,7 @@ WHERE appInstanceId = ? AND remotePasteId = ? AND localPasteId = ?)",
 
     /// Release a failed landing row and leave any numbered receipt available for retry.
     pub fn discard_file_receive(&self, id: i64) -> Result<()> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         tx.execute(
             "UPDATE PastePendingReceiveEntity SET localPasteId = NULL WHERE localPasteId = ?1
@@ -330,21 +330,21 @@ AND EXISTS (SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState = 0)",
         resolve: &mut dyn FnMut(&str) -> String,
     ) -> Result<bool> {
         bind_external_receive_paths(paste, directory, resolve);
-        update_file_path(&self.database.connection(), paste, true)
+        update_file_path(&self.database.write_connection(), paste, true)
     }
 
     /// Updates a `LOADING` file-receive row's stored items (for example after local sanitization
     /// or case-collision deduplication of incoming filenames). Returns `false` if the row is no
     /// longer in `LOADING` state.
     pub fn update_loading_file_path(&self, paste: &PasteData) -> Result<bool> {
-        update_file_path(&self.database.connection(), paste, true)
+        update_file_path(&self.database.write_connection(), paste, true)
     }
 
     /// Kotlin `PastePullCursorManager.removeDevice`: forget what was pulled from a removed
     /// peer (both cursors and its pending receipts), so pairing again starts afresh. Pastes
     /// already received are kept.
     pub fn delete_remote_paste_cursors(&self, app_instance_id: &str) -> Result<()> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         for table in [
             "PasteRemoteCursorEntity",
