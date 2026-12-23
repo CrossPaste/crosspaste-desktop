@@ -616,7 +616,14 @@ LIMIT ?3",
                 protected_paths.extend(paths.iter().cloned());
             }
 
-            if self.database.paste_change_revision() == snapshot_revision {
+            // Briefly acquire the write lock only to wait for any in-flight write transaction
+            // (which publishes `paste_changes` in `WriteConnection::drop`). Release it before
+            // retrying or performing filesystem I/O.
+            let revision_unchanged = {
+                let _write_guard = self.database.write_connection();
+                self.database.paste_change_revision() == snapshot_revision
+            };
+            if revision_unchanged {
                 return Ok(Some(ManagedFileReclaimPlan {
                     protected_paths,
                     orphan_reclaims,

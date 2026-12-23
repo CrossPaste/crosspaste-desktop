@@ -448,8 +448,32 @@ WHERE pasteState != -1
         target_size: i64,
         state_predicate: &str,
     ) -> Result<Option<PasteCursor>> {
+        self.find_clean_cursor_by_cumulative_size_inner(target_size, state_predicate, |_| {})
+    }
+
+    #[cfg(test)]
+    pub(super) fn find_clean_cursor_by_cumulative_size_with_hook(
+        &self,
+        target_size: i64,
+        state_predicate: &str,
+        on_after_batch: impl FnMut(usize),
+    ) -> Result<Option<PasteCursor>> {
+        self.find_clean_cursor_by_cumulative_size_inner(
+            target_size,
+            state_predicate,
+            on_after_batch,
+        )
+    }
+
+    fn find_clean_cursor_by_cumulative_size_inner(
+        &self,
+        target_size: i64,
+        state_predicate: &str,
+        mut on_after_batch: impl FnMut(usize),
+    ) -> Result<Option<PasteCursor>> {
         const BATCH_SIZE: i64 = 500;
-        let conn = self.database.read_connection()?;
+        let mut conn = self.database.read_connection()?;
+        let tx = conn.read_transaction()?;
         let sql = format!(
             "SELECT id, createTime, size FROM PasteDataEntity
 WHERE {state_predicate}
@@ -461,9 +485,10 @@ WHERE {state_predicate}
 ORDER BY createTime ASC, id ASC
 LIMIT :limit"
         );
-        let mut statement = conn.prepare(&sql)?;
+        let mut statement = tx.prepare(&sql)?;
         let mut cumulative_size: i64 = 0;
         let (mut after_time, mut after_id) = (-1_i64, -1_i64);
+        let mut batch_index = 0usize;
         loop {
             let batch: Vec<(i64, i64, i64)> = statement
                 .query_map(
@@ -484,6 +509,8 @@ LIMIT :limit"
                     return Ok(Some(PasteCursor::new(create_time, id)));
                 }
             }
+            on_after_batch(batch_index);
+            batch_index += 1;
             (after_time, after_id) = (last_time, last_id);
         }
     }
