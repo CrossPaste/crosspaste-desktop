@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
 import shutil
 import subprocess
 import sys
@@ -596,6 +597,32 @@ class WindowsPackagingConfigTests(unittest.TestCase):
                         proc.stdout,
                         f"Section '{heading}' from whats-new/{lang}.md was truncated from Store release notes",
                     )
+
+            # Non-UTF-8 Python stdout encoding (e.g. Windows CP1252/GBK pipes) must not crash
+            # release-notes emission on emoji or bullet characters.
+            cp1252_proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--package",
+                    str(good_bundle),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                env={**os.environ, "PYTHONIOENCODING": "cp1252"},
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(
+                cp1252_proc.returncode,
+                0,
+                f"stderr={cp1252_proc.stderr}\nstdout={cp1252_proc.stdout}",
+            )
+            self.assertIn("• ⚡", cp1252_proc.stdout)
 
             # --msix remains a backwards-compatible alias for --package.
             alias_proc = subprocess.run(

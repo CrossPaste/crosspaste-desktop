@@ -620,7 +620,7 @@ with open(path, "r", encoding="utf-8") as fh:
             buf = line if not buf else f"{buf}\n{line}"
 
 flush()
-print(out)
+sys.stdout.buffer.write(out.encode("utf-8"))
 PY
     return $?
   fi
