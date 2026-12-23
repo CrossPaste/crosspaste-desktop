@@ -86,27 +86,27 @@ impl SqlPasteDao {
         sql: &str,
         params: impl rusqlite::Params,
     ) -> Result<Vec<PasteData>> {
-        let conn = self.database.connection();
+        let conn = self.database.read_connection()?;
         let mut statement = conn.prepare(sql)?;
         statement.query_map(params, paste_data_from_row)?.collect()
     }
 
     pub(super) fn query_ids(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<i64>> {
-        let conn = self.database.connection();
+        let conn = self.database.read_connection()?;
         let mut statement = conn.prepare(sql)?;
         statement.query_map(params, |row| row.get(0))?.collect()
     }
 
     pub(super) fn query_i64(&self, sql: &str, params: impl rusqlite::Params) -> Result<i64> {
         self.database
-            .connection()
+            .read_connection()?
             .query_row(sql, params, |row| row.get(0))
     }
 
     /// `SUM` is NULL over no rows; Kotlin reads that as 0.
     pub(super) fn query_sum(&self, sql: &str, params: impl rusqlite::Params) -> Result<i64> {
         self.database
-            .connection()
+            .read_connection()?
             .query_row(sql, params, |row| row.get::<_, Option<i64>>(0))
             .map(Option::unwrap_or_default)
     }

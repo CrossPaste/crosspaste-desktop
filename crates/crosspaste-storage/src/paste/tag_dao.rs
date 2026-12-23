@@ -34,7 +34,7 @@ impl SqlPasteTagDao {
 
     /// Ordered by `sortOrder`.
     pub fn get_all_tags(&self) -> Result<Vec<PasteTag>> {
-        let conn = self.database.connection();
+        let conn = self.database.read_connection()?;
         let mut statement = conn.prepare("SELECT * FROM TagEntity ORDER BY sortOrder ASC")?;
         statement
             .query_map([], |row| {
@@ -49,12 +49,13 @@ impl SqlPasteTagDao {
     }
 
     pub fn get_max_sort_order(&self) -> Result<i64> {
-        max_sort_order(&self.database.connection())
+        let conn = self.database.read_connection()?;
+        max_sort_order(&conn)
     }
 
     /// Places the new tag after every existing one.
     pub fn create_paste_tag(&self, name: &str, color: i64) -> Result<i64> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         let sort_order = max_sort_order(&tx)? + 1;
         tx.execute(
@@ -67,7 +68,7 @@ impl SqlPasteTagDao {
     }
 
     pub fn update_paste_tag_name(&self, id: i64, name: &str) -> Result<()> {
-        self.database.connection().execute(
+        self.database.write_connection().execute(
             "UPDATE TagEntity SET name = ? WHERE id = ?",
             params![name, id],
         )?;
@@ -75,7 +76,7 @@ impl SqlPasteTagDao {
     }
 
     pub fn update_paste_tag_color(&self, id: i64, color: i64) -> Result<()> {
-        self.database.connection().execute(
+        self.database.write_connection().execute(
             "UPDATE TagEntity SET color = ? WHERE id = ?",
             params![color, id],
         )?;
@@ -87,7 +88,7 @@ impl SqlPasteTagDao {
         if ordered_ids.is_empty() {
             return Ok(());
         }
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         for (index, id) in ordered_ids.iter().enumerate() {
             tx.execute(
@@ -100,7 +101,7 @@ impl SqlPasteTagDao {
 
     /// Kotlin `switchPinPasteTagBlock`: links the paste to the tag, or unlinks it if linked.
     pub fn switch_pin_paste_tag(&self, paste_data_id: i64, paste_tag_id: i64) -> Result<()> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         let pinned: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM PasteTagEntity WHERE pasteId = ? AND tagId = ?)",
@@ -124,7 +125,7 @@ impl SqlPasteTagDao {
         paste_data_id: i64,
         paste_tag_id: i64,
     ) -> Result<SwitchPinOutcome> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         let paste_exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM PasteDataEntity WHERE id = ? AND pasteState != ?)",
@@ -164,7 +165,7 @@ impl SqlPasteTagDao {
 
     /// Kotlin `getPasteTagsBlock`: the ids of the tags linked to the paste.
     pub fn get_paste_tags(&self, paste_data_id: i64) -> Result<Vec<i64>> {
-        let conn = self.database.connection();
+        let conn = self.database.read_connection()?;
         let mut statement = conn.prepare("SELECT tagId FROM PasteTagEntity WHERE pasteId = ?")?;
         statement
             .query_map([paste_data_id], |row| row.get(0))?
@@ -176,7 +177,7 @@ impl SqlPasteTagDao {
         if paste_data_ids.is_empty() || paste_tag_ids.is_empty() {
             return Ok(());
         }
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         for paste_id in paste_data_ids {
             for tag_id in paste_tag_ids {
@@ -194,7 +195,7 @@ impl SqlPasteTagDao {
         if paste_data_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let conn = self.database.connection();
+        let conn = self.database.read_connection()?;
         let mut statement = conn.prepare(&format!(
             "SELECT tagId, COUNT(*) AS pasteCount\nFROM PasteTagEntity\nWHERE pasteId IN {}\nGROUP BY tagId",
             in_list(1, paste_data_ids.len())
@@ -208,7 +209,7 @@ impl SqlPasteTagDao {
 
     /// Kotlin `deletePasteTagBlock`: unlinks the tag's pastes, then deletes it.
     pub fn delete_paste_tag(&self, id: i64) -> Result<()> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         tx.execute("DELETE FROM PasteTagEntity WHERE tagId = ?", [id])?;
         tx.execute("DELETE FROM TagEntity WHERE id = ?", [id])?;

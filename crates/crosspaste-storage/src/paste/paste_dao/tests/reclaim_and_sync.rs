@@ -1705,3 +1705,117 @@ fn reclaim_plan_retries_and_protects_reference_created_during_off_lock_resolutio
         );
     }
 }
+
+#[test]
+fn delete_paste_data_waits_for_in_flight_reference_write_before_reclaiming() {
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    use crate::Database;
+    use crate::paste::SqlPasteDao;
+    use crate::path::UserDataPathProvider;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join(crate::DB_NAME);
+    let database = Arc::new(Database::open(&db_path).unwrap());
+    let storage = Arc::new(UserDataPathProvider::new(temp.path().join("storage")));
+    let app_info = crosspaste_core::app_info::AppInfo {
+        app_instance_id: "local".into(),
+        app_version: "1.0.0".into(),
+        app_revision: "abc".into(),
+        user_name: "testUser".into(),
+        pairing_version: None,
+        max_transport_version: None,
+        tls_cert_spki_sha256: None,
+    };
+    let dao = Arc::new(SqlPasteDao::new(
+        app_info,
+        database.clone(),
+        storage.clone(),
+    ));
+    let day = 1_700_000_000_000_i64;
+
+    let mut owner = PasteData {
+        app_instance_id: "local".into(),
+        paste_type: PasteType::FILE.code,
+        size: 6,
+        hash: "h-inflight-owner".into(),
+        create_time: day,
+        ..PasteData::default()
+    };
+    let owner_id = dao
+        .create_paste_data(&owner, Some(paste_state::DELETED))
+        .unwrap();
+    owner.id = owner_id;
+    let owner_rel =
+        crate::path::create_paste_relative_path(&owner.paste_coordinate(), "report.pdf");
+    let owner_file = storage.resolve(AppFileType::File).join(&owner_rel);
+    let owner_dir = owner_file.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&owner_dir).unwrap();
+    std::fs::write(&owner_file, b"report").unwrap();
+    owner.paste_appear_item = Some(PasteItem::Files(create::files(
+        Vec::new(),
+        None,
+        vec![owner_rel],
+        Default::default(),
+        None,
+    )));
+    dao.update_file_path(&owner).unwrap();
+
+    // Start a write transaction inserting a new LOADED reference to `owner_file` and pause it
+    // right before COMMIT so the read pool still sees the pre-commit snapshot.
+    let ref_paste = PasteData {
+        app_instance_id: "local".into(),
+        paste_type: PasteType::FILE.code,
+        size: 6,
+        hash: "h-inflight-ref".into(),
+        create_time: day + 1_000,
+        paste_appear_item: Some(PasteItem::Files(create::files(
+            Vec::new(),
+            Some(owner_dir.to_string_lossy().into_owned()),
+            vec!["report.pdf".into()],
+            Default::default(),
+            None,
+        ))),
+        ..PasteData::default()
+    };
+    let mut writer = database.write_connection();
+    let tx = immediate(&mut writer).unwrap();
+    let ref_id =
+        crate::paste::paste_dao::insert_paste_data(&tx, &ref_paste, paste_state::LOADED).unwrap();
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let dao_bg = dao.clone();
+    let reclaim_thread = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        let result = dao_bg.delete_paste_data(owner_id);
+        done_tx.send(result).unwrap();
+    });
+
+    started_rx.recv().unwrap();
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+        "reclamation must wait for the in-flight reference write before finalizing its plan"
+    );
+    assert!(
+        owner_file.exists(),
+        "managed file must not be deleted while an in-flight reference write is uncommitted"
+    );
+
+    tx.commit().unwrap();
+    drop(writer);
+
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reclamation should finish after the in-flight write commits")
+        .unwrap();
+    reclaim_thread.join().unwrap();
+
+    assert!(
+        owner_file.exists(),
+        "managed file referenced by the newly committed row must be preserved"
+    );
+    assert!(dao.get_loaded_paste_data(ref_id).unwrap().is_some());
+    assert!(dao.get_delete_paste_data(owner_id).unwrap().is_none());
+}

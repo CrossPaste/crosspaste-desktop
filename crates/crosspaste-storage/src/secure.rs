@@ -46,7 +46,7 @@ impl SqlSecureDao {
     }
 
     pub fn save_crypt_public_key(&self, app_instance_id: &str, serialized: &[u8]) -> Result<()> {
-        let conn = self.database.connection();
+        let conn = self.database.write_connection();
         conn.execute(
             "INSERT OR REPLACE INTO CryptPublicKey(appInstanceId, serialized)\nVALUES (?, ?)",
             params![app_instance_id, serialized],
@@ -66,7 +66,7 @@ impl SqlSecureDao {
         updated_at: i64,
     ) -> Result<PeerTransportSecurity> {
         let clamped_version = min_transport_version.max(DEFAULT_MIN_TRANSPORT_VERSION);
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         tx.execute(
             "INSERT OR REPLACE INTO CryptPublicKey(appInstanceId, serialized)\nVALUES (?, ?)",
@@ -99,7 +99,7 @@ impl SqlSecureDao {
     }
 
     pub fn exist_crypt_public_key(&self, app_instance_id: &str) -> Result<bool> {
-        self.database.connection().query_row(
+        self.database.read_connection()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM CryptPublicKey WHERE appInstanceId = ?) AS isExist",
             [app_instance_id],
             |row| row.get(0),
@@ -107,9 +107,12 @@ impl SqlSecureDao {
     }
 
     /// Lists all `appInstanceId`s currently present in `CryptPublicKey` together with the matching
-    /// mutation generation captured under the SQLite connection lock.
+    /// mutation generation captured under the SQLite write connection lock.
+    ///
+    /// Intentionally uses `write_connection()` so the row snapshot and `crypt_key_generation`
+    /// cannot diverge under concurrent `CryptPublicKey` writes.
     pub fn list_crypt_public_key_ids_with_generation(&self) -> Result<(Vec<String>, u64)> {
-        let conn = self.database.connection();
+        let conn = self.database.write_connection();
         let mut stmt = conn.prepare("SELECT appInstanceId FROM CryptPublicKey")?;
         let ids = stmt
             .query_map([], |row| row.get(0))?
@@ -121,7 +124,7 @@ impl SqlSecureDao {
     /// Removes the peer's crypt public key together with any pinned TLS certificate and
     /// anti-downgrade ratchet record in one atomic transaction.
     pub fn delete_crypt_public_key(&self, app_instance_id: &str) -> Result<()> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         tx.execute(
             "DELETE FROM CryptPublicKey WHERE appInstanceId = ?",
@@ -138,7 +141,7 @@ impl SqlSecureDao {
 
     pub fn serialized_public_key(&self, app_instance_id: &str) -> Result<Option<Vec<u8>>> {
         self.database
-            .connection()
+            .read_connection()?
             .query_row(
                 "SELECT serialized FROM CryptPublicKey WHERE appInstanceId = ?",
                 [app_instance_id],
@@ -158,7 +161,7 @@ impl SqlSecureDao {
         updated_at: i64,
     ) -> Result<PeerTransportSecurity> {
         let clamped_version = min_transport_version.max(DEFAULT_MIN_TRANSPORT_VERSION);
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         tx.execute(
             "INSERT INTO PeerTransportSecurity(appInstanceId, pinnedSpkiSha256, minTransportVersion, updatedAt)
@@ -190,7 +193,7 @@ impl SqlSecureDao {
         app_instance_id: &str,
     ) -> Result<Option<PeerTransportSecurity>> {
         self.database
-            .connection()
+            .read_connection()?
             .query_row(
                 "SELECT appInstanceId, pinnedSpkiSha256, minTransportVersion, updatedAt
                  FROM PeerTransportSecurity
@@ -202,7 +205,7 @@ impl SqlSecureDao {
     }
 
     pub fn list_peer_transport_securities(&self) -> Result<Vec<PeerTransportSecurity>> {
-        let conn = self.database.connection();
+        let conn = self.database.read_connection()?;
         let mut stmt = conn.prepare(
             "SELECT appInstanceId, pinnedSpkiSha256, minTransportVersion, updatedAt
              FROM PeerTransportSecurity",
@@ -216,7 +219,7 @@ impl SqlSecureDao {
         spki_sha256: &[u8; SPKI_SHA256_LEN],
     ) -> Result<Option<String>> {
         self.database
-            .connection()
+            .read_connection()?
             .query_row(
                 "SELECT appInstanceId FROM PeerTransportSecurity WHERE pinnedSpkiSha256 = ?",
                 [&spki_sha256[..]],
@@ -226,7 +229,7 @@ impl SqlSecureDao {
     }
 
     pub fn delete_peer_transport_security(&self, app_instance_id: &str) -> Result<()> {
-        self.database.connection().execute(
+        self.database.write_connection().execute(
             "DELETE FROM PeerTransportSecurity WHERE appInstanceId = ?",
             [app_instance_id],
         )?;

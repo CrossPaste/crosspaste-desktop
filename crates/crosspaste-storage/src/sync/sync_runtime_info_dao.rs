@@ -1,5 +1,6 @@
 //! Port of Kotlin `SqlSyncRuntimeInfoDao` (`SyncRuntimeInfoDatabase.sq`). Kotlin serializes
-//! writes with a `Mutex` around each transaction; here the one connection's lock does that.
+//! writes with a `Mutex` around each transaction; here the write connection's lock does that
+//! while reads run concurrently on the bounded read-only pool.
 //! `getAllSyncRuntimeInfosFlow` is [`SqlSyncRuntimeInfoDao::subscribe`] (which says when the
 //! table changed, as SQLDelight's query flow re-runs on a change) plus a re-read with
 //! `get_all_sync_runtime_infos`.
@@ -53,16 +54,15 @@ impl SqlSyncRuntimeInfoDao {
 
     /// Every known device, newest first.
     pub fn get_all_sync_runtime_infos(&self) -> Result<Vec<SyncRuntimeInfo>> {
-        let conn = self.database.connection();
+        let conn = self.database.read_connection()?;
         let mut statement =
             conn.prepare("SELECT * FROM SyncRuntimeInfoEntity ORDER BY createTime DESC")?;
         statement.query_map([], |row| self.mapper(row))?.collect()
     }
 
     pub fn get_sync_runtime_info(&self, app_instance_id: &str) -> Result<Option<SyncRuntimeInfo>> {
-        get_in(&self.database.connection(), app_instance_id, |row| {
-            self.mapper(row)
-        })
+        let conn = self.database.read_connection()?;
+        get_in(&conn, app_instance_id, |row| self.mapper(row))
     }
 
     /// Saves the connect address and state (and the port). Returns whether a row changed
@@ -95,7 +95,7 @@ WHERE appInstanceId = ?",
         host: &HostInfo,
         port: u16,
     ) -> Result<bool> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         let Some(current) = get_in(&tx, &previous.app_instance_id, |row| self.mapper(row))? else {
             return Ok(false);
@@ -159,7 +159,7 @@ WHERE appInstanceId = ?",
 
     /// Kotlin `updateTemplate`.
     fn update(&self, sql: &str, params: impl rusqlite::Params) -> Result<bool> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         let changed = tx.execute(sql, params)? > 0;
         tx.commit()?;
@@ -171,7 +171,7 @@ WHERE appInstanceId = ?",
 
     pub fn delete_sync_runtime_info(&self, app_instance_id: &str) -> Result<()> {
         // One statement: no transaction needed (Kotlin wraps it in one)
-        let deleted = self.database.connection().execute(
+        let deleted = self.database.write_connection().execute(
             "DELETE FROM SyncRuntimeInfoEntity WHERE appInstanceId = ?",
             [app_instance_id],
         )?;
@@ -194,7 +194,7 @@ WHERE appInstanceId = ?",
         sync_info: &SyncInfo,
         connect_info: Option<&ConnectInfo>,
     ) -> Result<()> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         let now = now_epoch_millis();
         let app_info = &sync_info.app_info;
@@ -338,7 +338,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     /// Returns `Ok(true)` if an existing row was updated in place, `Ok(false)` if a new row
     /// was inserted.
     pub fn replace_unpaired_sync_info(&self, sync_info: &SyncInfo) -> Result<bool> {
-        let mut conn = self.database.connection();
+        let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         let now = now_epoch_millis();
         let app_info = &sync_info.app_info;

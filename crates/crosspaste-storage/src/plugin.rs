@@ -31,7 +31,7 @@ impl PluginStateDao {
     }
 
     pub fn get_all(&self) -> Result<Vec<PluginState>> {
-        let conn = self.database.connection();
+        let conn = self.database.read_connection()?;
         let mut statement = conn.prepare("SELECT * FROM PluginStateEntity")?;
         statement
             .query_map([], |row| {
@@ -49,7 +49,7 @@ impl PluginStateDao {
     /// Inserts the state, or updates version and enabled while keeping the original source and
     /// install time.
     pub fn upsert(&self, state: &PluginState) -> Result<()> {
-        self.database.connection().execute(
+        self.database.write_connection().execute(
             "INSERT INTO PluginStateEntity(id, version, enabled, source, installedAt)
 VALUES (?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET version = excluded.version, enabled = excluded.enabled",
