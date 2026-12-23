@@ -622,7 +622,7 @@ class WindowsPackagingConfigTests(unittest.TestCase):
                 0,
                 f"stderr={cp1252_proc.stderr}\nstdout={cp1252_proc.stdout}",
             )
-            self.assertIn("• ⚡", cp1252_proc.stdout)
+            self.assertEqual(cp1252_proc.stdout, proc.stdout)
 
             # --msix remains a backwards-compatible alias for --package.
             alias_proc = subprocess.run(
