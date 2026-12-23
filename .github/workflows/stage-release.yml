@@ -4,8 +4,8 @@ name: Stage Unified Release to OSS
 # into a single release archive set (`release/`) and two-pass OSS staging tree
 # (`site-staging/{packages,meta,staging-complete}`), without ever flipping the live site.
 #
-# Channel isolation guarantees that testing in crosspaste-native-desktop never affects
-# the live Kotlin CrossPaste/crosspaste-desktop production update site:
+# Channel isolation guarantees that native preview testing never affects
+# the live Kotlin 2.x production update site:
 #   - `native-preview` (default): native-releases/<ver>/, site-staging-native/<ver>/, site-native/
 #   - `production` (explicit cutover + typed confirmation + all 3 platforms required):
 #     <ver>/, site-staging/<ver>/, site/

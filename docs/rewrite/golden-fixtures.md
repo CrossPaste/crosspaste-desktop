@@ -41,8 +41,8 @@ The paste and tag queries are also compared on real data, outside CI: the `check
 
 To regenerate (after the Kotlin side changes, or to add cases):
 
-1. Copy `tools/fixture-gen/ScratchRustFixtureGenTest.kt` into crosspaste-desktop at `app/src/desktopTest/kotlin/com/crosspaste/rustfixture/` (do not commit it there).
-2. In crosspaste-desktop, run:
+1. Copy `tools/fixture-gen/ScratchRustFixtureGenTest.kt` into a checkout of `archive/kotlin-v2` at `app/src/desktopTest/kotlin/com/crosspaste/rustfixture/` (do not commit it there).
+2. In that `archive/kotlin-v2` checkout, run:
    ```
    CROSSPASTE_FIXTURE_OUT=<this repo>/crates/crosspaste-core/tests/fixtures/kotlin_golden.json \
      ./gradlew app:desktopTest --tests "com.crosspaste.rustfixture.*" --rerun

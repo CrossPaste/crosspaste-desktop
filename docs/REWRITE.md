@@ -1,6 +1,6 @@
 # Native Architecture & Kotlin Compatibility
 
-This repository rewrites [crosspaste-desktop](https://github.com/CrossPaste/crosspaste-desktop) (Kotlin / Compose Desktop on the JVM) as a native Rust application, targeting native-level install size and memory on macOS, Windows, and Linux.
+CrossPaste Desktop v3 rewrites the legacy Kotlin / Compose Desktop JVM application (archived on the `archive/kotlin-v2` branch) as a native Rust core with native platform shells, targeting native-level install size and memory on macOS, Windows, and Linux.
 
 ## Ground rules
 
@@ -12,14 +12,14 @@ This repository rewrites [crosspaste-desktop](https://github.com/CrossPaste/cros
 6. **Mirror the Kotlin structure, not its DI framework.** Porting should be a line-by-line translation, so:
    - Each Kotlin class maps to one Rust struct with the same or an obviously matching name. A Kotlin `object`, companion object, or set of top-level functions maps to a Rust module with free functions (as `codec`, `secure_data`).
    - A struct's `new(...)` takes the same dependencies as the Kotlin constructor, injected by the caller. Services do not look up their own dependencies.
-   - There is no DI container. One composition module in `crosspaste-app`, grouped like the Kotlin Koin modules (`DesktopModule.kt`: app, SQL, network, security, …), wires every long-lived service. Kotlin's `single { X(get(), get()) }` becomes `let x = Arc::new(X::new(a.clone(), b.clone()));`. The module is added with the first long-lived services (phase 3); until then, `bootstrap` plays the role of Kotlin's pre-Koin startup.
+   - There is no DI container. One composition module in `crosspaste-app`, grouped like the Kotlin Koin modules (`DesktopModule.kt`: app, SQL, network, security, …), wires every long-lived service. Kotlin's `single { X(get(), get()) }` becomes `let x = Arc::new(X::new(a.clone(), b.clone()));`. This composition root lives in `crates/crosspaste-app/src/app_module/` (`AppModule`, organized into `StorageContext`, `PasteSubsystem`, `SyncSubsystem`, and `ControlSubsystem`), while `bootstrap` plays the role of Kotlin's pre-Koin startup before `AppModule` is constructed.
    - Three orders are written out and commented, never left implicit: **construction** (what Koin's lazy creation gives, such as the single-instance lock before the `SecureStore`), **start** (Kotlin `startApplication()`: pasteboard service, sync manager, paste server, …), and **shutdown** (Kotlin `shutdownAllServices`: its own explicit order, not simply the reverse of start, and only for services this run actually created, which is what the `ManagedService` registry tracks).
    - Sharing is `Arc`; mutation is not. Kotlin state that changes after construction (`var` properties set later, `@Volatile`, `AtomicReference`, `MutableStateFlow`) lives inside the owning service behind a `Mutex`/`RwLock`, an atomic, or a `tokio::sync::watch`/actor, never as a bare `Arc<T>` that callers expect to mutate.
    - A trait is defined only where there is more than one implementation (per-platform code, a test fake). A Kotlin interface with a single implementation becomes a concrete type.
 
 ## First release scope
 
-The first release supports **pairing protocol v3 only**. A peer that advertises `pairingVersion < 3` cannot pair with the Rust desktop; without trust it cannot sync. Pairing v1 (QR token) and v2 (SAS) are deferred (see [Design decisions](#design-decisions)). Once paired, every client uses the unchanged `SyncApi.VERSION = 3` HTTP/WebSocket protocol; there is no separate v1/v2 sync implementation.
+Interactive LAN pairing supports **pairing protocol v3** only; pairing v2 (SAS) fallback and outbound cached-QR-token fallback are deferred (see [Design decisions](#design-decisions)). A peer that advertises `pairingVersion < 3` cannot pair over LAN v3 with the Rust desktop; without trust it cannot sync. Inbound QR bearer-token pairing (`QrTokenService` + `POST /sync/trust`) is supported for CrossPaste mobile apps scanning the desktop's QR code. Once paired, every client interoperates over `SyncApi.VERSION = 3` HTTP/WebSocket and upgrades/ratchets to Protocol v4 mTLS when both sides advertise `MAX_TRANSPORT_VERSION = 4` (`X-CrossPaste-Max-Transport-Version: 4`).
 
 | Client | First release |
 |---|---|
@@ -29,7 +29,7 @@ The first release supports **pairing protocol v3 only**. A peer that advertises 
 
 Migration keeps the existing identity and trust (`appInstanceId`, `secure.data`), so peers already paired with the Kotlin desktop do not re-pair. An already-trusted extension may keep working through that inherited trust, but it is not a supported or verified first-release client.
 
-Older clients that only implement pairing v1/v2 must update to a v3 build before they can pair with the Rust desktop.
+Older clients that only implement pairing v1/v2 must update to a v3 build before they can complete interactive LAN pairing with the Rust desktop (mobile clients that support the desktop's inbound QR bearer-token flow on `POST /sync/trust` can still pair via QR code).
 
 ## Architecture
 
@@ -43,22 +43,22 @@ Older clients that only implement pairing v1/v2 must update to a v3 build before
 | Crypto primitives, pairing v3 | RustCrypto (P-256, SPAKE2, HKDF, AES-256-CBC with PKCS#7 padding), matching the Kotlin key schedule |
 | Storage: the legacy schema, migrations, DAOs | `crosspaste-storage` (rusqlite, bundled SQLite with FTS5) |
 | Networking | tokio, axum (server), reqwest (client), tokio-tungstenite (WebSocket), mdns-sd |
-| UI | **SwiftUI + AppKit** (macOS), **C# + WinUI 3** (Windows, NativeAOT), **GTK4 (`gtk4-rs`)** (Linux, direct Rust API). Rich-text HTML editing uses native text controls (`NSTextView` / `RichEditBox` / `GtkTextView`) backed by a shared Rust `RichTextDocument` converter (no WebView dependency). |
+| UI | **SwiftUI + AppKit** (macOS), **C# + WinUI 3** (Windows, `SelfContained` default with optional `NativeAOT`), **GTK4 (`gtk4-rs`)** (Linux, direct Rust API). Rich-text HTML editing uses native text controls (`NSTextView` / `RichEditBox` / `GtkTextView`) backed by a shared Rust `RichTextDocument` converter (no WebView dependency). |
 | OS service adapters (keychain, DPAPI, clipboard) | `crosspaste-platform` |
 | Platform | security-framework (Keychain), objc2 (other macOS APIs), windows-rs (Windows), x11rb + Wayland (Linux) |
 
 ## Design decisions
 
 - **Reuse the existing identity.** The Rust app reads the Kotlin `appInstanceId`, `secure.data`, and the platform key store. No new identity, no forced re-pair.
-- **Pairing v3 only for the first release.** v2 (SAS) fallback for older mobile apps and the browser extension is deferred; those clients pair with the Rust desktop once they ship v3. The browser extension is therefore not a first-release client: its production build advertises pairing v2, so a new extension pairing is refused (see [First release scope](#first-release-scope)).
+- **Pairing v3 (plus inbound mobile QR trust) for the first release.** Interactive LAN pairing uses v3 and inbound `/sync/trust` supports mobile QR scanning, while pairing v2 (SAS) and outbound cached-QR-token fallback remain deferred. The browser extension is therefore not a first-release client: its production build advertises pairing v2, so a new extension pairing is refused (see [First release scope](#first-release-scope)).
 - **Develop against a copy of the legacy database, never the live one.** Reads and writes go to the gitignored copy; breaking it is fine, re-copy it.
-- **The schema stays identical to Kotlin's until migration is complete.** Same tables, columns, indexes, FTS setup, and `user_version`. Schema changes are allowed only after the Rust app has fully replaced the Kotlin desktop for existing users.
+- **The Kotlin v8 schema prefix stays identical; native v9 appends only Protocol v4 transport security.** `crates/crosspaste-storage/src/schema.rs` is at `VERSION = 9`: the Kotlin v8 prefix of `sqlite_master` stays identical byte-for-byte so existing 2.x databases migrate cleanly, while native schema v9 appends only `PeerTransportSecurity` and `IdxPeerTransportSpki` (for Protocol v4 mTLS SPKI pinning) strictly after the v8 prefix.
 - **Extend golden fixtures to crypto.** The Kotlin generator also emits `secure.data` samples, key DER (to settle PKCS#8/SPKI vs SEC1 by bytes, not by guessing), CBC vectors, HMAC vectors, and SPAKE2 intermediates (scalar `w` reduction, M/N point encoding).
 - **Use native shells for desktop integration.** SwiftUI + AppKit, WinUI 3, and GTK4 give each shell direct control over focus, input methods, drag and drop, and accessibility. Rust shares the behavior and data those shells display. The lifecycle and presentation API are in [Native UI architecture](rewrite/ui-architecture.md).
 
 ## Development database
 
-Debug builds always use `.dev-data/` (gitignored) at the repository root as both the user directory and the storage root: a custom `storagePath` in the snapshot's `appConfig.json` is ignored with a warning, because it would point at the installed app's live data. Release builds use the platform directory and honor `storagePath`. It holds a snapshot of real Kotlin data, laid out like the Kotlin user directory. The installed Kotlin app is at schema `user_version` 8. To (re)create the snapshot on macOS (`.backup` is safe while CrossPaste is running):
+Debug builds always use `.dev-data/` (gitignored) at the repository root as both the user directory and the storage root: a custom `storagePath` in the snapshot's `appConfig.json` is ignored with a warning, because it would point at the installed app's live data. Release builds use the platform directory and honor `storagePath`. It holds a snapshot of real Kotlin data, laid out like the Kotlin user directory. The installed Kotlin app is at schema `user_version` 8 (migrated in-place to v9 on first open by the native app). To (re)create the snapshot on macOS (`.backup` is safe while CrossPaste is running):
 
 ```
 src="$HOME/Library/Application Support/CrossPaste"
