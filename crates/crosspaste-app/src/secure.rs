@@ -12,10 +12,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
+use zeroize::Zeroizing;
 
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_crypto::key_pair::decode_public_key;
-use crosspaste_crypto::{SecureKeyPair, SecureMessageProcessor, SpkiSha256, TlsIdentity};
+use crosspaste_crypto::{
+    PLUGIN_PSK_LEN, SecureKeyPair, SecureMessageProcessor, SpkiSha256, TlsIdentity,
+    derive_plugin_peer_psk,
+};
 use crosspaste_storage::secure::{
     DEFAULT_MIN_TRANSPORT_VERSION, PeerTransportSecurity, SqlSecureDao,
 };
@@ -40,6 +44,23 @@ impl fmt::Display for MessageProcessorError {
             Self::Storage(e) => write!(f, "crypt public key unreadable: {e}"),
             Self::InvalidKey(e) => write!(f, "crypt public key invalid: {e}"),
         }
+    }
+}
+
+/// Domain-separated PSK material derived for one paired peer and service plugin.
+pub struct PluginPeerPsk {
+    pub psk: Zeroizing<[u8; PLUGIN_PSK_LEN]>,
+    pub key_id: String,
+    pub tls_pinned: bool,
+}
+
+impl fmt::Debug for PluginPeerPsk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PluginPeerPsk")
+            .field("psk", &"[REDACTED]")
+            .field("key_id", &self.key_id)
+            .field("tls_pinned", &self.tls_pinned)
+            .finish()
     }
 }
 
@@ -385,6 +406,43 @@ impl SecureStore {
             .insert(app_instance_id.to_owned(), processor.clone());
         Ok(processor)
     }
+
+    /// Derives a domain-separated 32-byte PSK for `(plugin_id, context)` with a paired peer.
+    ///
+    /// Derived PSKs are intentionally never cached so unpairing immediately revokes future
+    /// derivations.
+    pub fn derive_plugin_peer_psk(
+        &self,
+        plugin_id: &str,
+        local_app_instance_id: &str,
+        peer_app_instance_id: &str,
+        context: &str,
+    ) -> Result<PluginPeerPsk, MessageProcessorError> {
+        let serialized = self
+            .secure_io
+            .serialized_public_key(peer_app_instance_id)
+            .map_err(MessageProcessorError::Storage)?
+            .ok_or(MessageProcessorError::NotFound)?;
+        let peer_public_key =
+            decode_public_key(&serialized).map_err(MessageProcessorError::InvalidKey)?;
+        let tls_pinned = self
+            .get_peer_transport_security(peer_app_instance_id)
+            .map_err(MessageProcessorError::Storage)?
+            .is_some_and(|entry| entry.pinned_spki_sha256.is_some());
+        let material = derive_plugin_peer_psk(
+            &self.secure_key_pair.crypt.secret,
+            &peer_public_key,
+            plugin_id,
+            local_app_instance_id,
+            peer_app_instance_id,
+            context,
+        );
+        Ok(PluginPeerPsk {
+            psk: material.psk,
+            key_id: material.key_id,
+            tls_pinned,
+        })
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -653,5 +711,46 @@ mod tests {
         store.delete_crypt_public_key("peer-a").unwrap();
         assert!(!store.exist_crypt_public_key("peer-a").unwrap());
         assert!(store.exist_crypt_public_key("peer-b").unwrap());
+    }
+
+    #[test]
+    fn derive_plugin_peer_psk_is_symmetric_tracks_tls_pin_and_revokes_on_unpair() {
+        let store_a = store();
+        let store_b = store();
+
+        let id_a = "device-a";
+        let id_b = "device-b";
+
+        store_a
+            .save_crypt_public_key_with_tls_pin(
+                id_b,
+                &store_b.secure_key_pair().crypt_public_key_bytes(),
+                &[0xAA; 32],
+                4,
+            )
+            .unwrap();
+        store_b
+            .save_crypt_public_key(id_a, &store_a.secure_key_pair().crypt_public_key_bytes())
+            .unwrap();
+
+        let from_a = store_a
+            .derive_plugin_peer_psk("com.crosspaste.mouse", id_a, id_b, "default")
+            .unwrap();
+        let from_b = store_b
+            .derive_plugin_peer_psk("com.crosspaste.mouse", id_b, id_a, "default")
+            .unwrap();
+
+        assert_eq!(*from_a.psk, *from_b.psk);
+        assert_eq!(from_a.key_id, from_b.key_id);
+        assert!(from_a.tls_pinned);
+        assert!(!from_b.tls_pinned);
+        assert!(format!("{from_a:?}").contains("[REDACTED]"));
+
+        // Unpairing immediately revokes future derivations.
+        store_a.delete_crypt_public_key(id_b).unwrap();
+        assert!(matches!(
+            store_a.derive_plugin_peer_psk("com.crosspaste.mouse", id_a, id_b, "default"),
+            Err(MessageProcessorError::NotFound)
+        ));
     }
 }

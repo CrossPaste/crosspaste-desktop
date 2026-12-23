@@ -19,7 +19,9 @@ use std::sync::Arc;
 
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_mcp::DesktopMcpServer;
-use crosspaste_plugin::{PluginRepository, ProcessPluginRunner};
+use crosspaste_plugin::{
+    PluginRepository, PluginSessionRegistry, ProcessPluginRunner, ServicePluginSupervisor,
+};
 use crosspaste_storage::Database;
 use crosspaste_storage::paste::{SourceIcon, SqlPasteDao, SqlPasteTagDao};
 use crosspaste_storage::path::UserDataPathProvider;
@@ -217,6 +219,14 @@ impl AppModule {
         &self.control.plugin_runner
     }
 
+    pub fn plugin_session_registry(&self) -> &Arc<PluginSessionRegistry> {
+        &self.control.plugin_session_registry
+    }
+
+    pub fn plugin_supervisor(&self) -> &Arc<ServicePluginSupervisor> {
+        &self.control.plugin_supervisor
+    }
+
     pub fn config_manager(&self) -> &Arc<ConfigManager> {
         &self.storage.config_manager
     }
@@ -241,7 +251,11 @@ impl AppModule {
         self.storage
             .config_manager
             .update_fields(&[("language", ConfigValue::String(legacy_code.to_owned()))])
-            .map(|_| ())
+            .map(|_| ())?;
+        self.control
+            .plugin_supervisor
+            .notify_locale_changed(legacy_code);
+        Ok(())
     }
 
     pub fn app_info(&self) -> &AppInfo {
@@ -420,11 +434,15 @@ impl AppModule {
         // change count without capturing or writing remote pastes.
         self.paste.start_pasteboard();
         let sync_state = self.sync.start_with_mode(mode, &self.storage).await?;
-        self.control
+        let cli_endpoint = self
+            .control
             .start_cli_server(mode, self.paste.pasteboard_service.is_some())
             .await?;
         self.paste.start_background_tasks();
         self.control.spawn_plugin_init();
+        if let Some(endpoint) = cli_endpoint {
+            self.control.start_service_plugins(endpoint.socket_path);
+        }
         self.control.start_mcp_if_enabled(&self.storage).await;
         self.control.start_pid_file()?;
         Ok(sync_state)
@@ -437,6 +455,7 @@ impl AppModule {
     /// anything else, while the sessions and the server are still up.
     pub async fn shutdown(&mut self) {
         self.control.abort_plugin_init().await;
+        self.control.stop_service_plugins().await;
         self.paste.stop_background_tasks().await;
         self.sync.stop_qr_tokens();
         self.control.stop_pid_file();

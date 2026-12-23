@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_storage::path::{AppFileType, UserDataPathProvider};
-use crosspaste_storage::plugin::{PluginState, PluginStateDao};
+use crosspaste_storage::plugin::{PluginApprovalRecord, PluginState, PluginStateDao};
 use tokio::sync::{Mutex, watch};
 
 use super::compatibility::{PluginEnvironment, PluginProblem, check_plugin_compatibility};
@@ -24,8 +24,10 @@ pub const MANIFEST_FILE_NAME: &str = "manifest.json";
 pub struct PluginEnableApproval {
     pub id: String,
     pub version: String,
+    pub runtime: String,
     pub paste_types: Vec<String>,
     pub hosts: Vec<String>,
+    pub capabilities: Vec<String>,
 }
 
 impl PluginEnableApproval {
@@ -33,16 +35,20 @@ impl PluginEnableApproval {
         Self {
             id: manifest.id.clone(),
             version: manifest.version.clone(),
+            runtime: manifest.runtime.clone(),
             paste_types: manifest.paste_types.clone(),
             hosts: manifest.hosts.clone(),
+            capabilities: manifest.capabilities.clone(),
         }
     }
 
     pub fn matches(&self, manifest: &PluginManifest) -> bool {
         self.id == manifest.id
             && self.version == manifest.version
+            && self.runtime == manifest.runtime
             && self.paste_types == manifest.paste_types
             && self.hosts == manifest.hosts
+            && self.capabilities == manifest.capabilities
     }
 }
 
@@ -60,6 +66,18 @@ pub struct LocalPlugin {
 impl LocalPlugin {
     pub fn is_runnable(&self) -> bool {
         self.enabled && self.problem.is_none() && self.missing_requirements.is_empty()
+    }
+
+    pub fn is_process(&self) -> bool {
+        self.manifest
+            .as_ref()
+            .is_some_and(PluginManifest::is_process)
+    }
+
+    pub fn is_service(&self) -> bool {
+        self.manifest
+            .as_ref()
+            .is_some_and(PluginManifest::is_service)
     }
 
     pub fn platform<'a>(&'a self, environment: &PluginEnvironment) -> Option<&'a PluginPlatform> {
@@ -158,7 +176,22 @@ impl PluginRepository {
                 .into_iter()
                 .map(|state| (state.id.clone(), state))
                 .collect();
-            scan_plugins(&plugins_dir, &environment, &states, checker.as_ref())
+            let approvals: HashMap<String, PluginApprovalRecord> = dao
+                .get_all_approvals()
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "Failed to read plugin approvals from database");
+                    Vec::new()
+                })
+                .into_iter()
+                .map(|record| (record.id.clone(), record))
+                .collect();
+            scan_plugins(
+                &plugins_dir,
+                &environment,
+                &states,
+                &approvals,
+                checker.as_ref(),
+            )
         })
         .await
         .unwrap_or_else(|error| {
@@ -228,8 +261,22 @@ impl PluginRepository {
             source: PluginState::SOURCE_LOCAL.to_owned(),
             installed_at: now_epoch_millis(),
         };
+        let approval_record = if enabled {
+            let approval = approval.expect("checked above");
+            Some(PluginApprovalRecord {
+                id: approval.id.clone(),
+                version: approval.version.clone(),
+                runtime: approval.runtime.clone(),
+                capabilities: approval.capabilities.clone(),
+            })
+        } else {
+            None
+        };
         let dao = self.plugin_state_dao.clone();
-        let upsert_result = tokio::task::spawn_blocking(move || dao.upsert(&state)).await;
+        let upsert_result = tokio::task::spawn_blocking(move || {
+            dao.upsert_with_approval(&state, approval_record.as_ref())
+        })
+        .await;
         match upsert_result {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
@@ -260,6 +307,7 @@ fn scan_plugins(
     plugins_dir: &Path,
     environment: &PluginEnvironment,
     states: &HashMap<String, PluginState>,
+    approvals: &HashMap<String, PluginApprovalRecord>,
     find_missing_requirements: &(dyn Fn(&[String]) -> Vec<String> + Send + Sync),
 ) -> Vec<LocalPlugin> {
     let mut directories: Vec<PathBuf> = match std::fs::read_dir(plugins_dir) {
@@ -298,9 +346,21 @@ fn scan_plugins(
             } else {
                 check_plugin_compatibility(&manifest, environment)
             };
-            let enabled = states
-                .get(&manifest.id)
-                .is_some_and(|state| state.enabled && state.version == manifest.version);
+            let enabled = states.get(&manifest.id).is_some_and(|state| {
+                if !state.enabled || state.version != manifest.version {
+                    return false;
+                }
+                match approvals.get(&manifest.id) {
+                    Some(record) => {
+                        record.version == manifest.version
+                            && record.runtime == manifest.runtime
+                            && record.capabilities == manifest.capabilities
+                    }
+                    // Legacy rows written before v10 have no PluginApprovalEntity row: treat
+                    // them as approved solely for `runtime: "process"` with no capabilities.
+                    None => manifest.is_process() && manifest.capabilities.is_empty(),
+                }
+            });
             let mut plugin = LocalPlugin {
                 directory,
                 manifest: Some(manifest),
@@ -657,5 +717,160 @@ mod tests {
         );
         repo.reload().await;
         assert_eq!(repo.current_plugins()[0].missing_requirements, vec!["jq"]);
+    }
+
+    #[tokio::test]
+    async fn approval_rejects_runtime_or_capability_escalation() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_dir = dir.path().join("plugins");
+        let plugin_dir = plugins_dir.join("mouse");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let manifest_v1 = r#"{
+          "id": "com.crosspaste.mouse", "version": "1.0.0", "name": { "en": "Mouse" },
+          "runtime": "service", "capabilities": ["devices.read"],
+          "platforms": { "macos": { "command": ["/bin/sh", "run.sh"] } }
+        }"#;
+        std::fs::write(plugin_dir.join(MANIFEST_FILE_NAME), manifest_v1).unwrap();
+
+        let dao = Arc::new(PluginStateDao::new(Arc::new(
+            Database::open_in_memory().unwrap(),
+        )));
+        let provider = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let env = PluginEnvironment::desktop_default(
+            Platform {
+                name: Platform::MACOS.to_owned(),
+                arch: "aarch64".to_owned(),
+                bit_mode: 64,
+                version: "15".to_owned(),
+            },
+            "3.0.0",
+        );
+        let repo = PluginRepository::with_requirement_checker(
+            env,
+            dao.clone(),
+            provider,
+            Arc::new(|_| Vec::new()),
+        );
+        repo.reload().await;
+        let initial = repo.current_plugins()[0].clone();
+        let approved = PluginEnableApproval::from_manifest(initial.manifest.as_ref().unwrap());
+
+        let mut wrong_runtime = approved.clone();
+        wrong_runtime.runtime = crate::manifest::RUNTIME_PROCESS.to_owned();
+        repo.set_enabled(&plugin_dir, true, Some(&wrong_runtime))
+            .await;
+        assert!(!repo.current_plugins()[0].enabled);
+
+        // Silently add `peer.psk` while keeping the same version on disk.
+        let manifest_escalated = r#"{
+          "id": "com.crosspaste.mouse", "version": "1.0.0", "name": { "en": "Mouse" },
+          "runtime": "service", "capabilities": ["devices.read", "peer.psk"],
+          "platforms": { "macos": { "command": ["/bin/sh", "run.sh"] } }
+        }"#;
+        std::fs::write(plugin_dir.join(MANIFEST_FILE_NAME), manifest_escalated).unwrap();
+        repo.reload().await;
+        repo.set_enabled(&plugin_dir, true, Some(&approved)).await;
+        assert!(!repo.current_plugins()[0].enabled);
+        assert!(dao.get_all().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reload_disables_enabled_plugin_when_same_version_changes_runtime_or_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_dir = dir.path().join("plugins");
+        let plugin_dir = plugins_dir.join("mouse");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let manifest_v1 = r#"{
+          "id": "com.crosspaste.mouse", "version": "1.0.0", "name": { "en": "Mouse" },
+          "runtime": "service", "capabilities": ["devices.read"],
+          "platforms": { "macos": { "command": ["/bin/sh", "run.sh"] } }
+        }"#;
+        std::fs::write(plugin_dir.join(MANIFEST_FILE_NAME), manifest_v1).unwrap();
+
+        let dao = Arc::new(PluginStateDao::new(Arc::new(
+            Database::open_in_memory().unwrap(),
+        )));
+        let provider = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let env = PluginEnvironment::desktop_default(
+            Platform {
+                name: Platform::MACOS.to_owned(),
+                arch: "aarch64".to_owned(),
+                bit_mode: 64,
+                version: "15".to_owned(),
+            },
+            "3.0.0",
+        );
+        let repo = PluginRepository::with_requirement_checker(
+            env.clone(),
+            dao.clone(),
+            provider.clone(),
+            Arc::new(|_| Vec::new()),
+        );
+        repo.reload().await;
+        let approval = PluginEnableApproval::from_manifest(
+            repo.current_plugins()[0].manifest.as_ref().unwrap(),
+        );
+        repo.set_enabled(&plugin_dir, true, Some(&approval)).await;
+        assert!(repo.current_plugins()[0].is_runnable());
+
+        // Same version on disk silently escalates capabilities -> reload & restart must disable it.
+        let manifest_escalated = r#"{
+          "id": "com.crosspaste.mouse", "version": "1.0.0", "name": { "en": "Mouse" },
+          "runtime": "service", "capabilities": ["devices.read", "peer.psk"],
+          "platforms": { "macos": { "command": ["/bin/sh", "run.sh"] } }
+        }"#;
+        std::fs::write(plugin_dir.join(MANIFEST_FILE_NAME), manifest_escalated).unwrap();
+        let reloaded = repo.reload().await;
+        assert!(!reloaded[0].enabled);
+        assert!(!reloaded[0].is_runnable());
+
+        let reopened = PluginRepository::with_requirement_checker(
+            env.clone(),
+            dao.clone(),
+            provider.clone(),
+            Arc::new(|_| Vec::new()),
+        );
+        assert!(!reopened.reload().await[0].enabled);
+
+        // Legacy v9 row without PluginApprovalEntity stays enabled only for process + empty caps.
+        let legacy_dir = plugins_dir.join("legacy");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_process = r#"{
+          "id": "com.example.legacy", "version": "1.0.0", "name": { "en": "Legacy" },
+          "pasteTypes": ["text"], "runtime": "process", "output": "notification",
+          "platforms": { "macos": { "command": ["/bin/sh", "run.sh"] } }
+        }"#;
+        std::fs::write(legacy_dir.join(MANIFEST_FILE_NAME), legacy_process).unwrap();
+        dao.upsert(&PluginState {
+            id: "com.example.legacy".into(),
+            version: "1.0.0".into(),
+            enabled: true,
+            source: PluginState::SOURCE_LOCAL.into(),
+            installed_at: 1,
+        })
+        .unwrap();
+        let loaded_legacy = reopened.reload().await;
+        let leg = loaded_legacy
+            .iter()
+            .find(|p| p.directory == legacy_dir)
+            .unwrap();
+        assert!(leg.enabled);
+
+        let legacy_swapped_to_service = r#"{
+          "id": "com.example.legacy", "version": "1.0.0", "name": { "en": "Legacy" },
+          "runtime": "service", "capabilities": ["devices.read"],
+          "platforms": { "macos": { "command": ["/bin/sh", "run.sh"] } }
+        }"#;
+        std::fs::write(
+            legacy_dir.join(MANIFEST_FILE_NAME),
+            legacy_swapped_to_service,
+        )
+        .unwrap();
+        let reloaded_legacy = reopened.reload().await;
+        let leg_after = reloaded_legacy
+            .iter()
+            .find(|p| p.directory == legacy_dir)
+            .unwrap();
+        assert!(!leg_after.enabled);
     }
 }

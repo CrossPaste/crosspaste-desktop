@@ -8,13 +8,14 @@ use crosspaste_core::app_info::AppInfo;
 use crosspaste_mcp::DesktopMcpServer;
 use crosspaste_platform::image::ImageWriter;
 use crosspaste_plugin::{
-    BundledPluginInstaller, PluginEnvironment, PluginRepository, ProcessPluginExecutor,
-    ProcessPluginRunner, plugin_extra_path_dirs,
+    BundledPluginInstaller, PluginEnvironment, PluginRepository, PluginSessionRegistry,
+    ProcessPluginExecutor, ProcessPluginRunner, ServicePluginSupervisor, plugin_extra_path_dirs,
 };
 
 use crate::bootstrap::Bootstrap;
 use crate::cli::{
-    CliEndpointFile, CliPairingService, CliRouterState, CliServer, dev_cli_endpoint_pointer_path,
+    CliEndpoint, CliEndpointFile, CliPairingService, CliRouterState, CliServer, PluginRouterState,
+    dev_cli_endpoint_pointer_path,
 };
 use crate::paste::AppPluginPasteSink;
 use crate::pid_file::DesktopPidFileService;
@@ -31,6 +32,8 @@ pub(super) struct ControlSubsystem {
     pub(super) mcp_server: Arc<DesktopMcpServer>,
     pub(super) plugin_repository: Arc<PluginRepository>,
     pub(super) plugin_runner: Arc<ProcessPluginRunner>,
+    pub(super) plugin_session_registry: Arc<PluginSessionRegistry>,
+    pub(super) plugin_supervisor: Arc<ServicePluginSupervisor>,
     bundled_plugin_installer: Arc<BundledPluginInstaller>,
     plugin_init_task: Option<tokio::task::JoinHandle<()>>,
     pid_file: DesktopPidFileService,
@@ -66,6 +69,16 @@ impl ControlSubsystem {
             storage.paste_tag_dao.clone(),
             storage.user_data_path_provider.clone(),
         ));
+        let plugin_session_registry = Arc::new(PluginSessionRegistry::new());
+        let initial_language = bootstrap.config.language.as_deref().unwrap_or("en");
+        let plugin_supervisor = Arc::new(
+            ServicePluginSupervisor::new(
+                plugin_repository.clone(),
+                plugin_session_registry.clone(),
+                storage.user_data_path_provider.clone(),
+            )
+            .with_language(initial_language),
+        );
         let bundled_plugin_installer = Arc::new(BundledPluginInstaller::new(
             plugin_repository.plugins_directory(),
         ));
@@ -104,6 +117,16 @@ impl ControlSubsystem {
             image_writer,
             image_transcode_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
+        let plugin_router_state = PluginRouterState {
+            app_info: app_info.clone(),
+            config_manager: storage.config_manager.clone(),
+            server_port_receiver: sync.server_port_receiver.clone(),
+            network_interface_service: sync.network_interface_service.clone(),
+            secure_store: storage.secure_store.clone(),
+            sync_manager: sync.sync_manager.clone(),
+            sync_runtime_info_dao: storage.sync_runtime_info_dao.clone(),
+            session_registry: plugin_session_registry.clone(),
+        };
         // Always publish `cli-endpoint.json` inside `bootstrap.user_dir` (alongside `app.lock` and
         // `appConfig.json`), decoupling endpoint discovery from custom/migrated `storagePath` and
         // avoiding any debug/release mismatch or exposure on shared/non-NTFS storage volumes.
@@ -111,13 +134,18 @@ impl ControlSubsystem {
             &bootstrap.user_dir,
             dev_cli_endpoint_pointer_path(&bootstrap.user_dir),
         );
-        let cli_server = Arc::new(CliServer::new(cli_router_state, cli_endpoint_file, None));
+        let cli_server = Arc::new(
+            CliServer::new(cli_router_state, cli_endpoint_file, None)
+                .with_plugin_state(plugin_router_state),
+        );
 
         Self {
             cli_server,
             mcp_server,
             plugin_repository,
             plugin_runner,
+            plugin_session_registry,
+            plugin_supervisor,
             bundled_plugin_installer,
             plugin_init_task: None,
             pid_file: DesktopPidFileService::new(&bootstrap.user_dir),
@@ -128,19 +156,30 @@ impl ControlSubsystem {
         &self,
         mode: LaunchMode,
         has_pasteboard: bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<CliEndpoint>> {
         self.cli_server
             .set_supports_paste_copy(mode == LaunchMode::Gui && has_pasteboard);
-        if let Err(error) = self.cli_server.start().await {
-            if mode == LaunchMode::Headless {
-                return Err(error);
+        match self.cli_server.start().await {
+            Ok(endpoint) => Ok(Some(endpoint)),
+            Err(error) => {
+                if mode == LaunchMode::Headless {
+                    return Err(error);
+                }
+                tracing::warn!(
+                    %error,
+                    "CLI server failed to start in GUI mode; continuing without local CLI socket"
+                );
+                Ok(None)
             }
-            tracing::warn!(
-                %error,
-                "CLI server failed to start in GUI mode; continuing without local CLI socket"
-            );
         }
-        Ok(())
+    }
+
+    pub(super) fn start_service_plugins(&self, api_endpoint: String) {
+        self.plugin_supervisor.start(api_endpoint);
+    }
+
+    pub(super) async fn stop_service_plugins(&self) {
+        self.plugin_supervisor.stop().await;
     }
 
     pub(super) fn spawn_plugin_init(&mut self) {
