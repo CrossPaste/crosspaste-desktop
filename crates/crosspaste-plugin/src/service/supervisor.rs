@@ -1516,7 +1516,7 @@ fn cleanup_process_group(
     if let Some(job) = job_object {
         job.terminate();
     }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     let _ = pid;
 }
 
