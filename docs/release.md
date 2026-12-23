@@ -163,7 +163,7 @@ When migrating this repository into `CrossPaste/crosspaste-desktop` to replace t
   - `APT_SIGNING_KEY` (GPG signing key for Debian/Ubuntu APT repository) and `LEGACY_CONVEYOR_APT_SIGNING_KEY` (exported Conveyor `gpg.key` for the flat APT upgrade bridge from Kotlin 2.x)
 - **Repository variables & GitHub settings to configure**:
   - Repository Variables: `LEGACY_CONVEYOR_SPARKLE_PUBLIC_ED_KEY` and `LEGACY_CONVEYOR_APT_KEY_FINGERPRINT` (fail-fast guards pinning legacy upgrade keys)
-  - GitHub Environment: create `msstore-publish` (restrict deployment branches to `main`) for `.github/workflows/windows-msstore-publish.yml`
+  - GitHub Environment: create `msstore-publish` (restrict deployment branches to `main` and `release/*`) for `.github/workflows/windows-msstore-publish.yml`
   - Branch protection: update required status checks to match `.github/workflows/ci.yml` (`check`)
 - **Coordinated website update (`CrossPaste/crosspaste-web`)**:
   - Sync `public/api/desktop.json` and download URL mappings on production cutover (native macOS ships `CrossPaste-<ver>-macos-universal.dmg` / `.zip` instead of legacy per-arch `crosspaste-<ver>-<rev>-mac-{aarch64,amd64}.zip`, and Windows adds Inno Setup `x64`/`arm64` installers + `arm64` Portable ZIP).
