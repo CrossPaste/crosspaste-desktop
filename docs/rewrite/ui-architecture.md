@@ -4,16 +4,16 @@ CrossPaste uses SwiftUI and AppKit on macOS, C# and WinUI 3 on Windows, and GTK4
 
 ## UI Parity with Kotlin Desktop
 
-Every native shell (`apps/macos`, `apps/windows`, `apps/linux`) must follow a strict **1:1 parity rule** against the Kotlin desktop app (`~/crosspaste-desktop`):
+Every native shell (`apps/macos`, `apps/windows`, `apps/linux`) must follow a strict **1:1 parity rule** against the Kotlin desktop app (`archive/kotlin-v2`):
 
-- **Strictly 1:1 with Kotlin (`~/crosspaste-desktop`)**:
+- **Strictly 1:1 with Kotlin (`archive/kotlin-v2`)**:
   - **Window placement and positioning** (screen edge/docking, active-screen calculation, margins/insets, multi-window geometry, and show/hide behavior).
   - **Window sizing and layout proportions** (default/min/max dimensions, horizontal vs. vertical orientation, card sizes, split/drawer/modal layout, and section hierarchy).
   - **Displayed content and interaction structure** (every visible region, header/toolbar/filter bar, card metadata, preview/detail content, context actions, keyboard navigation model, and empty/error states).
 - **Platform-native allowed at the leaf-widget level**:
   - Small native controls (buttons, text fields, checkboxes/switches, dropdowns/menus, scrollbars, popovers, focus rings, and system backdrop materials) may retain each operating system's native style (SwiftUI/AppKit, WinUI 3, GTK4).
 - **Mandatory workflow before building any UI**:
-  - Always inspect the corresponding Compose Desktop source in `~/crosspaste-desktop` (`app/src/desktopMain/...` and `shared-ui/src/commonMain/...`) to extract exact window placement, dimensions, layout structure, and content before writing native UI code. Do not invent substitute layouts (such as replacing Kotlin's layout with a generic vertical list).
+  - Always inspect the corresponding Compose Desktop source on `archive/kotlin-v2` (`app/src/desktopMain/...` and `shared-ui/src/commonMain/...`) to extract exact window placement, dimensions, layout structure, and content before writing native UI code. Do not invent substitute layouts (such as replacing Kotlin's layout with a generic vertical list).
   - All three native shells (`apps/macos`, `apps/windows`, and `apps/linux`) must maintain 1:1 parity with Kotlin's window placement, size, and content as features evolve.
 
 ## Layers

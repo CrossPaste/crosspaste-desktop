@@ -2,7 +2,7 @@
 
 The primary clipboard history overlay invoked by global shortcut or tray click.
 
-## Kotlin Source Map (`~/crosspaste-desktop`)
+## Kotlin Source Map (`archive/kotlin-v2`)
 
 | Responsibility | Kotlin Source Path |
 |---|---|

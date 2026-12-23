@@ -2,7 +2,7 @@
 
 Every item in the bottom horizontal search strip renders as a square card (`cardSize × cardSize`, default `252 × 252`).
 
-## Kotlin Source Map (`~/crosspaste-desktop`)
+## Kotlin Source Map (`archive/kotlin-v2`)
 
 | Responsibility | Kotlin Source Path |
 |---|---|

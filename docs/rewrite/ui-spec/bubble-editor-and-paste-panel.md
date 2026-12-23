@@ -2,7 +2,7 @@
 
 Secondary floating windows and system tray integration in Kotlin Desktop.
 
-## Kotlin Source Map (`~/crosspaste-desktop`)
+## Kotlin Source Map (`archive/kotlin-v2`)
 
 | Responsibility | Kotlin Source Path |
 |---|---|
