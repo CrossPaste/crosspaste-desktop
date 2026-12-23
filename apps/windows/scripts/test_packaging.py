@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
 import shutil
 import subprocess
 import sys
@@ -571,6 +572,57 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
             self.assertIn(f"Bundle manifest verified: Version={base_ver}.0, Architectures=x64,arm64", proc.stdout)
+
+            # Every section heading in the latest version of en.md and zh.md must survive the
+            # Store 1490 UTF-16 code-unit limit (no silent section truncation).
+            for lang in ("en", "zh"):
+                lang_md = (
+                    REPO_ROOT / "crates" / "crosspaste-ui-core" / "whats-new" / f"{lang}.md"
+                ).read_text(encoding="utf-8")
+                in_section = False
+                headings: list[str] = []
+                for line in lang_md.splitlines():
+                    if line.startswith("# ["):
+                        if in_section:
+                            break
+                        if line.startswith(f"# [{base_ver}]"):
+                            in_section = True
+                        continue
+                    if in_section and line.startswith("## "):
+                        headings.append(line[3:])
+                self.assertGreater(len(headings), 0, f"Expected headings for {base_ver} in {lang}.md")
+                for heading in headings:
+                    self.assertIn(
+                        f"• {heading}",
+                        proc.stdout,
+                        f"Section '{heading}' from whats-new/{lang}.md was truncated from Store release notes",
+                    )
+
+            # Non-UTF-8 Python stdout encoding (e.g. Windows CP1252/GBK pipes) must not crash
+            # release-notes emission on emoji or bullet characters.
+            cp1252_proc = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    f"{base_ver}.1",
+                    "--package",
+                    str(good_bundle),
+                    "--product-id",
+                    "TEST_PRODUCT_ID",
+                    "--dry-run",
+                ],
+                env={**os.environ, "PYTHONIOENCODING": "cp1252"},
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(
+                cp1252_proc.returncode,
+                0,
+                f"stderr={cp1252_proc.stderr}\nstdout={cp1252_proc.stdout}",
+            )
+            self.assertEqual(cp1252_proc.stdout, proc.stdout)
 
             # --msix remains a backwards-compatible alias for --package.
             alias_proc = subprocess.run(

@@ -1,13 +1,13 @@
 # [3.0.0] - 2026-12-22
 
 ## ⚡ Native desktop architecture & performance
-Rebuilt CrossPaste Desktop on a shared Rust core with native SwiftUI + AppKit (macOS), WinUI 3 (Windows x64 & ARM64), and GTK4 (Linux Wayland & X11) shells. Virtualized card strips, bounded media caches, and idle memory reclamation bring faster startup, lower memory usage, and crisp native keyboard, IME, and drag-and-drop handling — while staying 100% compatible with existing 2.x history, settings, and paired devices.
+Rebuilt CrossPaste Desktop on a shared Rust core with native SwiftUI + AppKit (macOS), WinUI 3 (Windows x64 & ARM64), and GTK4 (Linux Wayland & X11) shells. Virtualized card lists, bounded media caches, and idle memory reclamation bring faster startup, lower memory usage, and native keyboard, IME, and drag-and-drop handling — with 100% compatibility for 2.x history, settings, and paired devices.
 
-## 🔒 Sync Protocol v4 (TLS 1.3 / mTLS), connectivity & security
-Added single-port TLS 1.3 mutual authentication with SPKI pinning and seamless automatic migration for existing paired devices, while remaining backward-compatible with v3 peers (including automatic HTTP fallback when a TLS-First handshake stalls and graceful startup degradation if local TLS initialization fails). Also reuses the initiator WebSocket as a reverse sync channel, supports adding devices by hostname, auto-confirms 6-digit Pairing v3 PINs (with unified PIN dialog and Windows digit-input fixes), and hardens HTML/RTF/UTF-8 parsing, URL/path boundaries, legacy 2.x JSON decoding, and concurrency/shutdown lifecycles.
+## 🔒 Sync Protocol v4 (TLS 1.3 / mTLS) & security
+Added single-port TLS 1.3 mutual authentication with SPKI pinning and automatic migration for paired devices, while staying compatible with v3 peers (including HTTP fallback if TLS-First stalls and graceful degradation on TLS init failure). Reuses initiator WebSockets for reverse sync, adds hostname pairing, fixes Windows 6-digit PIN input, and hardens HTML/RTF/UTF-8 parsing, URL/path checks, and shutdown.
 
-## 🔔 Notification center, shell polish & extensions
-Includes redesigned fallback card headers and detail titlebars across all three shells (with bleed-cropped macOS squircle icons), unified external URL and card open/reveal handling, a search window animation toggle, the persistent Notification Center, live storage statistics, expiration/threshold auto-cleanup, safe storage migration, Kotlin-compatible import/export, manual HTTP/SOCKS proxy settings, native OCR language priority, Streamable HTTP MCP server, ThinLTO release builds, and the native `crosspaste` CLI with shell completions.
+## 🔔 Notification center, UI polish & extensions
+Refreshed card headers and detail titlebars across all three shells (with bleed-cropped macOS squircle icons), unified URL/file open rules, and added a search animation toggle plus the persistent Notification Center. Includes live storage stats, auto-cleanup, safe storage migration, 2.x import/export, HTTP/SOCKS proxy, OCR language priority, Streamable HTTP MCP, ThinLTO builds, and the native `crosspaste` CLI.
 
 # [2.3.2] - 2026-12-04
 
