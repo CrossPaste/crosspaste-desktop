@@ -12,6 +12,7 @@ pub mod key_pair;
 mod mac;
 pub mod message;
 pub mod pairing;
+pub mod plugin_psk;
 pub mod secure_data;
 pub mod signature;
 pub mod tls_bootstrap;
@@ -19,6 +20,7 @@ pub mod tls_identity;
 
 pub use key_pair::{EcKeyPair, SecureKeyPair};
 pub use message::SecureMessageProcessor;
+pub use plugin_psk::{PLUGIN_PSK_LEN, PluginPeerPskMaterial, derive_plugin_peer_psk};
 pub use tls_identity::{SpkiSha256, TlsIdentity};
 
 use std::fmt;

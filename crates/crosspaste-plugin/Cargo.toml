@@ -9,6 +9,7 @@ description = "CrossPaste Native Desktop local process-plugin runtime"
 
 [dependencies]
 crosspaste-core = { path = "../crosspaste-core" }
+crosspaste-crypto = { path = "../crosspaste-crypto" }
 crosspaste-platform = { path = "../crosspaste-platform" }
 crosspaste-storage = { path = "../crosspaste-storage" }
 indexmap = { workspace = true }
@@ -16,6 +17,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "process", "sync", "time"] }
 tracing = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

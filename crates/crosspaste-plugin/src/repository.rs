@@ -24,8 +24,10 @@ pub const MANIFEST_FILE_NAME: &str = "manifest.json";
 pub struct PluginEnableApproval {
     pub id: String,
     pub version: String,
+    pub runtime: String,
     pub paste_types: Vec<String>,
     pub hosts: Vec<String>,
+    pub capabilities: Vec<String>,
 }
 
 impl PluginEnableApproval {
@@ -33,16 +35,20 @@ impl PluginEnableApproval {
         Self {
             id: manifest.id.clone(),
             version: manifest.version.clone(),
+            runtime: manifest.runtime.clone(),
             paste_types: manifest.paste_types.clone(),
             hosts: manifest.hosts.clone(),
+            capabilities: manifest.capabilities.clone(),
         }
     }
 
     pub fn matches(&self, manifest: &PluginManifest) -> bool {
         self.id == manifest.id
             && self.version == manifest.version
+            && self.runtime == manifest.runtime
             && self.paste_types == manifest.paste_types
             && self.hosts == manifest.hosts
+            && self.capabilities == manifest.capabilities
     }
 }
 
@@ -60,6 +66,18 @@ pub struct LocalPlugin {
 impl LocalPlugin {
     pub fn is_runnable(&self) -> bool {
         self.enabled && self.problem.is_none() && self.missing_requirements.is_empty()
+    }
+
+    pub fn is_process(&self) -> bool {
+        self.manifest
+            .as_ref()
+            .is_some_and(PluginManifest::is_process)
+    }
+
+    pub fn is_service(&self) -> bool {
+        self.manifest
+            .as_ref()
+            .is_some_and(PluginManifest::is_service)
     }
 
     pub fn platform<'a>(&'a self, environment: &PluginEnvironment) -> Option<&'a PluginPlatform> {
@@ -657,5 +675,60 @@ mod tests {
         );
         repo.reload().await;
         assert_eq!(repo.current_plugins()[0].missing_requirements, vec!["jq"]);
+    }
+
+    #[tokio::test]
+    async fn approval_rejects_runtime_or_capability_escalation() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_dir = dir.path().join("plugins");
+        let plugin_dir = plugins_dir.join("mouse");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let manifest_v1 = r#"{
+          "id": "com.crosspaste.mouse", "version": "1.0.0", "name": { "en": "Mouse" },
+          "runtime": "service", "capabilities": ["devices.read"],
+          "platforms": { "macos": { "command": ["/bin/sh", "run.sh"] } }
+        }"#;
+        std::fs::write(plugin_dir.join(MANIFEST_FILE_NAME), manifest_v1).unwrap();
+
+        let dao = Arc::new(PluginStateDao::new(Arc::new(
+            Database::open_in_memory().unwrap(),
+        )));
+        let provider = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let env = PluginEnvironment::desktop_default(
+            Platform {
+                name: Platform::MACOS.to_owned(),
+                arch: "aarch64".to_owned(),
+                bit_mode: 64,
+                version: "15".to_owned(),
+            },
+            "3.0.0",
+        );
+        let repo = PluginRepository::with_requirement_checker(
+            env,
+            dao.clone(),
+            provider,
+            Arc::new(|_| Vec::new()),
+        );
+        repo.reload().await;
+        let initial = repo.current_plugins()[0].clone();
+        let approved = PluginEnableApproval::from_manifest(initial.manifest.as_ref().unwrap());
+
+        let mut wrong_runtime = approved.clone();
+        wrong_runtime.runtime = crate::manifest::RUNTIME_PROCESS.to_owned();
+        repo.set_enabled(&plugin_dir, true, Some(&wrong_runtime))
+            .await;
+        assert!(!repo.current_plugins()[0].enabled);
+
+        // Silently add `peer.psk` while keeping the same version on disk.
+        let manifest_escalated = r#"{
+          "id": "com.crosspaste.mouse", "version": "1.0.0", "name": { "en": "Mouse" },
+          "runtime": "service", "capabilities": ["devices.read", "peer.psk"],
+          "platforms": { "macos": { "command": ["/bin/sh", "run.sh"] } }
+        }"#;
+        std::fs::write(plugin_dir.join(MANIFEST_FILE_NAME), manifest_escalated).unwrap();
+        repo.reload().await;
+        repo.set_enabled(&plugin_dir, true, Some(&approved)).await;
+        assert!(!repo.current_plugins()[0].enabled);
+        assert!(dao.get_all().unwrap().is_empty());
     }
 }

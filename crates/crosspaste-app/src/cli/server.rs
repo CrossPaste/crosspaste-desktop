@@ -23,6 +23,7 @@ use tracing::{info, warn};
 
 use super::api::CLI_API_VERSION;
 use super::endpoint::{CliEndpoint, CliEndpointFile};
+use super::plugin_routing::{PluginRouterState, plugin_router};
 use super::routing::{CliRouterState, cli_router_with_auth};
 
 /// macOS limits `sun_path` to 104 bytes; keep headroom (matches Kotlin `MAX_SOCKET_PATH_BYTES`).
@@ -44,6 +45,7 @@ struct LifecycleState {
 
 pub struct CliServer {
     state: CliRouterState,
+    plugin_state: Option<PluginRouterState>,
     endpoint_file: CliEndpointFile,
     #[cfg(unix)]
     socket_base_dir: PathBuf,
@@ -60,6 +62,7 @@ impl CliServer {
         let _ = socket_base_dir;
         Self {
             state,
+            plugin_state: None,
             endpoint_file,
             #[cfg(unix)]
             socket_base_dir: socket_base_dir.unwrap_or_else(std::env::temp_dir),
@@ -68,6 +71,13 @@ impl CliServer {
                 running: None,
             }),
         }
+    }
+
+    /// Mounts `/plugin/v1/*` as a sibling router with independent ephemeral plugin-token auth
+    /// so CLI tokens and plugin tokens remain strictly isolated privilege domains.
+    pub fn with_plugin_state(mut self, plugin_state: PluginRouterState) -> Self {
+        self.plugin_state = Some(plugin_state);
+        self
     }
 
     pub fn endpoint_file(&self) -> &CliEndpointFile {
@@ -142,7 +152,11 @@ impl CliServer {
         };
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let router = cli_router_with_auth(self.state.clone(), None);
+        let cli_router = cli_router_with_auth(self.state.clone(), None);
+        let router = match &self.plugin_state {
+            Some(plugin_state) => cli_router.merge(plugin_router(plugin_state.clone())),
+            None => cli_router,
+        };
         let task = tokio::spawn(async move {
             let server = axum::serve(listener, router).with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
@@ -177,7 +191,11 @@ impl CliServer {
         };
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let router = cli_router_with_auth(self.state.clone(), Some(auth_token));
+        let cli_router = cli_router_with_auth(self.state.clone(), Some(auth_token));
+        let router = match &self.plugin_state {
+            Some(plugin_state) => cli_router.merge(plugin_router(plugin_state.clone())),
+            None => cli_router,
+        };
         let task = tokio::spawn(async move {
             let server = axum::serve(listener, router).with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;

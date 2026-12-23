@@ -6,10 +6,68 @@ use crosspaste_core::paste::PasteType;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+pub const RUNTIME_PROCESS: &str = "process";
+pub const RUNTIME_SERVICE: &str = "service";
+
+pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 10_000;
+pub const MIN_STARTUP_TIMEOUT_MS: u64 = 100;
+pub const MAX_STARTUP_TIMEOUT_MS: u64 = 60_000;
+
+pub const DEFAULT_SHUTDOWN_TIMEOUT_MS: u64 = 5_000;
+pub const MIN_SHUTDOWN_TIMEOUT_MS: u64 = 100;
+pub const MAX_SHUTDOWN_TIMEOUT_MS: u64 = 30_000;
+
+/// Supported capability identifiers for `runtime: "service"` plugins.
+pub mod capability {
+    pub const DEVICES_READ: &str = "devices.read";
+    pub const PEER_PSK: &str = "peer.psk";
+    pub const CLIPBOARD_SYNC: &str = "clipboard.sync";
+    pub const ALL: &[&str] = &[DEVICES_READ, PEER_PSK, CLIPBOARD_SYNC];
+}
+
+/// Restart behavior when a running service plugin exits unexpectedly.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ServiceRestartPolicy {
+    #[default]
+    OnFailure,
+    Never,
+}
+
+fn default_startup_timeout_ms() -> u64 {
+    DEFAULT_STARTUP_TIMEOUT_MS
+}
+
+fn default_shutdown_timeout_ms() -> u64 {
+    DEFAULT_SHUTDOWN_TIMEOUT_MS
+}
+
+/// Optional lifecycle tuning declared under `"service"` in `manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginServiceConfig {
+    #[serde(default = "default_startup_timeout_ms")]
+    pub startup_timeout_ms: u64,
+    #[serde(default = "default_shutdown_timeout_ms")]
+    pub shutdown_timeout_ms: u64,
+    #[serde(default)]
+    pub restart_policy: ServiceRestartPolicy,
+}
+
+impl Default for PluginServiceConfig {
+    fn default() -> Self {
+        Self {
+            startup_timeout_ms: DEFAULT_STARTUP_TIMEOUT_MS,
+            shutdown_timeout_ms: DEFAULT_SHUTDOWN_TIMEOUT_MS,
+            restart_policy: ServiceRestartPolicy::default(),
+        }
+    }
+}
+
 /// The `manifest.json` at the root of a plugin directory.
 ///
-/// `runtime`, `output`, and `paste_types` stay plain strings so a manifest written for a newer
-/// app still parses and can be reported as incompatible instead of unreadable.
+/// `runtime`, `output`, `capabilities`, and `paste_types` stay plain strings so a manifest written
+/// for a newer app still parses and can be reported as incompatible instead of unreadable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginManifest {
@@ -27,7 +85,12 @@ pub struct PluginManifest {
     #[serde(default)]
     pub hosts: Vec<String>,
     #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub service: Option<PluginServiceConfig>,
+    #[serde(default)]
     pub platforms: HashMap<String, PluginPlatform>,
+    #[serde(default)]
     pub output: String,
     /// When present, the menu entry becomes a submenu with one item per action.
     #[serde(default)]
@@ -38,6 +101,18 @@ impl PluginManifest {
     /// Localized plugin title with Kotlin's exact fallback chain, falling back to [`Self::id`].
     pub fn display_name<'a>(&'a self, language: &str) -> &'a str {
         localized_name(&self.name, language).unwrap_or(&self.id)
+    }
+
+    pub fn is_process(&self) -> bool {
+        self.runtime == RUNTIME_PROCESS
+    }
+
+    pub fn is_service(&self) -> bool {
+        self.runtime == RUNTIME_SERVICE
+    }
+
+    pub fn effective_service_config(&self) -> PluginServiceConfig {
+        self.service.clone().unwrap_or_default()
     }
 
     /// Resolves public manifest paste type names onto internal [`PasteType`] values, ignoring
