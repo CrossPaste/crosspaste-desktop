@@ -19,7 +19,17 @@
     <Logo>Assets\Msix\StoreLogo.png</Logo>
   </Properties>
   <Resources>
-    <Resource Language="en-us" />
+    <Resource Language="en" />
+    <Resource Language="zh-Hans" />
+    <Resource Language="zh-Hant" />
+    <Resource Language="de" />
+    <Resource Language="es" />
+    <Resource Language="fa" />
+    <Resource Language="fr" />
+    <Resource Language="ja" />
+    <Resource Language="ko" />
+    <Resource Language="pt-BR" />
+    <Resource Language="pt" />
   </Resources>
   <Applications>
     <Application

@@ -216,6 +216,11 @@ try {
         if ($identityNode.Attributes["ProcessorArchitecture"].Value -ne $MsixArch) {
             throw "MSIX verification failed: ProcessorArchitecture mismatch."
         }
+        $resourceLangs = @($doc.SelectNodes("/m:Package/m:Resources/m:Resource", $ns) | ForEach-Object { $_.Attributes["Language"].Value })
+        $expectedLangs = @("en", "zh-Hans", "zh-Hant", "de", "es", "fa", "fr", "ja", "ko", "pt-BR", "pt")
+        if (($resourceLangs -join ",") -ne ($expectedLangs -join ",")) {
+            throw "MSIX verification failed: <Resources> languages '$($resourceLangs -join ', ')' do not match expected '$($expectedLangs -join ', ')'."
+        }
         $apps = $doc.SelectNodes("/m:Package/m:Applications/m:Application", $ns)
         if ($apps.Count -ne 1) {
             throw "MSIX verification failed: expected exactly 1 <Application>, got $($apps.Count)."
