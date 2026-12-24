@@ -37,6 +37,10 @@ MAX_RELEASE_NOTES_UTF16 = 1490
 MAX_IMAGES = 10
 MAX_CAPTION_LEN = 200
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
+POLLING_COMMIT_STATUSES = frozenset({"commitstarted"})
+CONFIRMED_COMMIT_STATUSES = frozenset(
+    {"preprocessing", "certification", "release", "publishing", "published"}
+)
 
 
 @dataclass(frozen=True)
@@ -331,6 +335,79 @@ def assert_no_pending_package_uploads(submission: dict[str, Any]) -> None:
             )
 
 
+def _check_pending_images(images: Any, label: str, uploaded_zip_names: set[str], missing: list[str]) -> None:
+    if not isinstance(images, list):
+        return
+    for img_obj in images:
+        if not isinstance(img_obj, dict):
+            continue
+        img_status = str(get_field(img_obj, "fileStatus", "") or "")
+        if img_status.lower() != "pendingupload":
+            continue
+        file_name = str(get_field(img_obj, "fileName", "") or "")
+        if not file_name or file_name not in uploaded_zip_names:
+            missing.append(f"{label}:{file_name or '<unnamed>'}")
+
+
+def assert_all_pending_upload_assets_covered(
+    submission: dict[str, Any],
+    uploaded_zip_names: set[str],
+) -> None:
+    """Fail closed if any retained PendingUpload asset reference would be omitted from the upload ZIP."""
+    missing: list[str] = []
+    listings = get_field(submission, "listings")
+    if isinstance(listings, dict):
+        for locale_key, entry in listings.items():
+            if not isinstance(entry, dict):
+                continue
+            base = get_field(entry, "baseListing")
+            if isinstance(base, dict):
+                _check_pending_images(
+                    get_field(base, "images"),
+                    f"listings.{locale_key}.baseListing",
+                    uploaded_zip_names,
+                    missing,
+                )
+            overrides = get_field(entry, "platformOverrides")
+            if isinstance(overrides, dict):
+                for platform_name, override in overrides.items():
+                    if isinstance(override, dict):
+                        _check_pending_images(
+                            get_field(override, "images"),
+                            f"listings.{locale_key}.platformOverrides.{platform_name}",
+                            uploaded_zip_names,
+                            missing,
+                        )
+
+    trailers = get_field(submission, "trailers")
+    if isinstance(trailers, list):
+        for idx, trailer in enumerate(trailers):
+            if not isinstance(trailer, dict):
+                continue
+            video_file = get_field(trailer, "videoFileName")
+            trailer_status = str(get_field(trailer, "fileStatus", "") or "")
+            if trailer_status.lower() == "pendingupload" and (
+                not isinstance(video_file, str) or video_file not in uploaded_zip_names
+            ):
+                missing.append(f"trailers[{idx}]:{video_file or '<unnamed>'}")
+            trailer_assets = get_field(trailer, "trailerAssets")
+            if isinstance(trailer_assets, dict):
+                for lang_key, asset_obj in trailer_assets.items():
+                    if isinstance(asset_obj, dict):
+                        _check_pending_images(
+                            get_field(asset_obj, "imageList"),
+                            f"trailers[{idx}].trailerAssets.{lang_key}",
+                            uploaded_zip_names,
+                            missing,
+                        )
+
+    if missing:
+        raise RuntimeError(
+            "Refusing to overwrite submission fileUploadUrl because retained PendingUpload asset(s) "
+            f"are not present in the new upload ZIP: {', '.join(missing)}"
+        )
+
+
 def patch_submission_listings(
     submission: dict[str, Any],
     listings: list[ValidatedListing],
@@ -447,6 +524,8 @@ def patch_submission_listings(
             uploaded_images.append(new_img)
 
         base[images_k] = next_images
+
+    assert_all_pending_upload_assets_covered(patched, {img.zip_name for img in uploaded_images})
 
     return patched, PatchSummary(
         updated_locales=updated_locales,
@@ -631,13 +710,19 @@ def run_live_update(
             details = get_field(st_obj, "statusDetails") or {}
             errors = get_field(details, "errors") if isinstance(details, dict) else []
             print(f"Submission {submission_id} status: {final_status}")
-            if final_status.lower() == "commitfailed" or errors:
+            status_lower = final_status.lower()
+            if errors:
                 raise RuntimeError(
                     f"Submission {submission_id} commit failed with status='{final_status}', "
                     f"errors={json.dumps(errors, ensure_ascii=False)}"
                 )
-            if final_status.lower() != "commitstarted":
+            if status_lower in CONFIRMED_COMMIT_STATUSES:
                 break
+            if status_lower not in POLLING_COMMIT_STATUSES:
+                raise RuntimeError(
+                    f"Submission {submission_id} did not reach a confirmed committed state: "
+                    f"status='{final_status}', statusDetails={json.dumps(details, ensure_ascii=False)}"
+                )
             if time.monotonic() >= deadline:
                 raise RuntimeError(
                     f"Timed out waiting for submission {submission_id} commit to finish "

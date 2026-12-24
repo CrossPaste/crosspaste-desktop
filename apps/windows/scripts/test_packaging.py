@@ -1603,6 +1603,29 @@ class MsStoreListingsUpdateTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 mod.patch_submission_listings(pkg_pending, pack)
 
+            # Fail closed when re-updating with fewer locales leaves omitted PendingUpload screenshots.
+            en_only = [item for item in pack if item.locale_key == "en"]
+            with self.assertRaisesRegex(RuntimeError, "msstore-v3-zh-01.png"):
+                mod.patch_submission_listings(patched, en_only)
+
+            # Fail closed when a non-Screenshot asset (e.g. StoreLogoSquare) stays PendingUpload.
+            logo_pending = json.loads(json.dumps(baseline))
+            logo_pending["Listings"]["en"]["BaseListing"]["Images"][0]["FileStatus"] = "PendingUpload"
+            with self.assertRaisesRegex(RuntimeError, "logo.png"):
+                mod.patch_submission_listings(logo_pending, pack)
+
+            # Fail closed when a PlatformOverrides image stays PendingUpload.
+            override_pending = json.loads(json.dumps(baseline))
+            override_pending["Listings"]["en"]["PlatformOverrides"] = {
+                "Windows10": {
+                    "Images": [
+                        {"FileName": "win10-shot.png", "FileStatus": "PendingUpload", "ImageType": "Screenshot"}
+                    ]
+                }
+            }
+            with self.assertRaisesRegex(RuntimeError, "win10-shot.png"):
+                mod.patch_submission_listings(override_pending, pack)
+
     def test_mocked_http_draft_commit_sas_encoding_and_redaction(self) -> None:
         import contextlib
         import io
@@ -1615,7 +1638,13 @@ class MsStoreListingsUpdateTests(unittest.TestCase):
             token = "super-secret-token"
             raw_sas = "https://blob.example.test/container/blob?sv=2024&sig=abc+def%2Bghi&sp=rwl"
 
-            def run_flow(commit: bool, pending_status: str | None = None):
+            def run_flow(
+                commit: bool,
+                pending_status: str | None = None,
+                final_poll_status: str = "PreProcessing",
+                pending_listings: dict[str, object] | None = None,
+                listings_override=None,
+            ):
                 calls: list[tuple[str, str, dict[str, str]]] = []
                 status_checks = 0
 
@@ -1642,7 +1671,7 @@ class MsStoreListingsUpdateTests(unittest.TestCase):
                                 "status": pending_status,
                                 "statusDetails": {"errors": []},
                                 "applicationPackages": [],
-                                "listings": {},
+                                "listings": pending_listings or {},
                             }
                         )
                     elif method == "POST" and url.endswith("/submissions"):
@@ -1667,7 +1696,7 @@ class MsStoreListingsUpdateTests(unittest.TestCase):
                         status_checks += 1
                         body = json.dumps(
                             {
-                                "status": "CommitStarted" if status_checks == 1 else "PreProcessing",
+                                "status": "CommitStarted" if status_checks == 1 else final_poll_status,
                                 "statusDetails": {"errors": []},
                             }
                         )
@@ -1694,16 +1723,20 @@ class MsStoreListingsUpdateTests(unittest.TestCase):
                     mock.patch.object(mod.time, "sleep", return_value=None),
                     contextlib.redirect_stdout(buf),
                 ):
-                    result = mod.run_live_update(
-                        product_id="PROD123",
-                        listings=pack,
-                        commit=commit,
-                        poll_interval_seconds=0,
-                        poll_timeout_seconds=10,
-                        tenant_id="tenant-1",
-                        client_id="client-1",
-                        client_secret=secret,
-                    )
+                    try:
+                        result = mod.run_live_update(
+                            product_id="PROD123",
+                            listings=pack if listings_override is None else listings_override,
+                            commit=commit,
+                            poll_interval_seconds=0,
+                            poll_timeout_seconds=10,
+                            tenant_id="tenant-1",
+                            client_id="client-1",
+                            client_secret=secret,
+                        )
+                    except Exception:
+                        setattr(self, "_last_calls", calls)
+                        raise
                 out = buf.getvalue()
                 self.assertNotIn(secret, out)
                 self.assertNotIn(token, out)
@@ -1718,6 +1751,34 @@ class MsStoreListingsUpdateTests(unittest.TestCase):
             self.assertTrue(commit_res["committed"])
             self.assertEqual(commit_res["status"], "PreProcessing")
             self.assertTrue(any(url.endswith("/commit") for _, url, _ in commit_calls))
+
+            # Canceled, failed, uncommitted, or unknown statuses with empty errors must fail closed.
+            for bad_status in ("Canceled", "PreProcessingFailed", "PendingCommit", "UnknownFutureState"):
+                with self.assertRaisesRegex(RuntimeError, bad_status):
+                    run_flow(commit=True, final_poll_status=bad_status)
+
+            # Reused PendingCommit draft with uncovered PendingUpload image must abort before any PUT.
+            with self.assertRaisesRegex(RuntimeError, "msstore-v3-zh-01.png"):
+                run_flow(
+                    commit=False,
+                    pending_status="PendingCommit",
+                    pending_listings={
+                        "zh": {
+                            "baseListing": {
+                                "images": [
+                                    {
+                                        "fileName": "msstore-v3-zh-01.png",
+                                        "fileStatus": "PendingUpload",
+                                        "imageType": "Screenshot",
+                                    }
+                                ]
+                            },
+                            "platformOverrides": {},
+                        }
+                    },
+                    listings_override=[item for item in pack if item.locale_key == "en"],
+                )
+            self.assertFalse(any(method == "PUT" for method, _, _ in self._last_calls))
 
             # Active non-PendingCommit submission must fail closed.
             for active_status in ("Certification", "PreProcessing", "Release"):
