@@ -273,6 +273,15 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertEqual(identity.attrib["Version"], "3.0.0.0")
         self.assertEqual(identity.attrib["ProcessorArchitecture"], "x64")
 
+        resource_langs = [
+            node.attrib["Language"]
+            for node in root.findall("m:Resources/m:Resource", ns)
+        ]
+        self.assertEqual(
+            resource_langs,
+            ["en", "zh-Hans", "zh-Hant", "de", "es", "fa", "fr", "ja", "ko", "pt-BR", "pt"],
+        )
+
         apps = root.findall("m:Applications/m:Application", ns)
         self.assertEqual(len(apps), 1)
         self.assertEqual(apps[0].attrib["Executable"], "CrossPaste.exe")
@@ -399,12 +408,14 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertIn("Assert-MsixArchive", verify_ps1)
         self.assertIn('"appxmetadata/appxbundlemanifest.xml"', verify_ps1)
         self.assertIn('"resources.pri"', verify_ps1)
+        self.assertIn('$expectedLangs = @("en", "zh-Hans", "zh-Hant", "de", "es", "fa", "fr", "ja", "ko", "pt-BR", "pt")', verify_ps1)
 
         package_msix_ps1 = (SCRIPTS_DIR / "package-msix.ps1").read_text(encoding="utf-8")
         self.assertIn("GetUnresolvedProviderPathFromPSPath($OutputPath)", package_msix_ps1)
         self.assertIn('Join-Path $StageDir "resources.pri"', package_msix_ps1)
         self.assertIn('Copy-Item -LiteralPath $AppPri -Destination $ResourcesPri -Force', package_msix_ps1)
         self.assertIn('"resources.pri"', package_msix_ps1)
+        self.assertIn('$expectedLangs = @("en", "zh-Hans", "zh-Hant", "de", "es", "fa", "fr", "ja", "ko", "pt-BR", "pt")', package_msix_ps1)
 
         package_bundle_ps1 = (SCRIPTS_DIR / "package-msix-bundle.ps1").read_text(encoding="utf-8")
         self.assertIn("GetUnresolvedProviderPathFromPSPath($OutputPath)", package_bundle_ps1)
@@ -413,6 +424,7 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertIn('"NetSparkle_Ed25519.pub"', package_bundle_ps1)
         self.assertIn('"resources.pri"', package_bundle_ps1)
         self.assertIn('RequiredArchitectures = @("x64", "arm64")', package_bundle_ps1)
+        self.assertIn('$expectedLangs = @("en", "zh-Hans", "zh-Hant", "de", "es", "fa", "fr", "ja", "ko", "pt-BR", "pt")', package_bundle_ps1)
 
         sign_ps1 = (SCRIPTS_DIR / "sign-binaries.ps1").read_text(encoding="utf-8")
         self.assertIn("CROSSPASTE_CERTUM_MAX_ATTEMPTS", sign_ps1)
@@ -453,6 +465,7 @@ class WindowsPackagingConfigTests(unittest.TestCase):
 
         publish_sh = (SCRIPTS_DIR / "publish-msstore.sh").read_text(encoding="utf-8")
         self.assertIn('msstore publish "$PACKAGE" --appId "$PRODUCT_ID" --noCommit', publish_sh)
+        self.assertIn('msstore submission updateMetadata "$PRODUCT_ID" - < "$PATCHED_FILE"', publish_sh)
         self.assertNotIn("--inputFile", publish_sh)
 
     def test_publish_msstore_dry_run_validates_manifest_and_whats_new(self) -> None:
@@ -573,14 +586,24 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
             self.assertIn(f"Bundle manifest verified: Version={base_ver}.0, Architectures=x64,arm64", proc.stdout)
 
-            # Every section heading in the latest version of en.md and zh.md must survive the
-            # Store 1490 UTF-16 code-unit limit (no silent section truncation).
-            for lang in ("en", "zh"):
+            # Every section heading in the latest version across all 10 whats-new locales must
+            # survive the Store 1490 UTF-16 code-unit limit (no silent section truncation).
+            expected_locales = ("de", "en", "es", "fa", "fr", "ja", "ko", "pt", "zh", "zh-Hant")
+            for lang in expected_locales:
                 lang_md = (
                     REPO_ROOT / "crates" / "crosspaste-ui-core" / "whats-new" / f"{lang}.md"
                 ).read_text(encoding="utf-8")
                 in_section = False
                 headings: list[str] = []
+                out = ""
+                buf = ""
+
+                def flush_buf() -> None:
+                    nonlocal out, buf
+                    if buf:
+                        out = buf if not out else f"{out}\n\n{buf}"
+                        buf = ""
+
                 for line in lang_md.splitlines():
                     if line.startswith("# ["):
                         if in_section:
@@ -588,15 +611,30 @@ class WindowsPackagingConfigTests(unittest.TestCase):
                         if line.startswith(f"# [{base_ver}]"):
                             in_section = True
                         continue
-                    if in_section and line.startswith("## "):
+                    if not in_section:
+                        continue
+                    if line.startswith("## "):
+                        flush_buf()
                         headings.append(line[3:])
-                self.assertGreater(len(headings), 0, f"Expected headings for {base_ver} in {lang}.md")
-                for heading in headings:
-                    self.assertIn(
-                        f"• {heading}",
-                        proc.stdout,
-                        f"Section '{heading}' from whats-new/{lang}.md was truncated from Store release notes",
-                    )
+                        buf = f"• {line[3:]}"
+                    elif line.strip():
+                        buf = line if not buf else f"{buf}\n{line}"
+                flush_buf()
+                self.assertEqual(len(headings), 3, f"Expected 3 headings for {base_ver} in {lang}.md")
+                u16_len = len(out.encode("utf-16-le")) // 2
+                self.assertLessEqual(
+                    u16_len,
+                    1490,
+                    f"whats-new/{lang}.md exceeds Store 1490 UTF-16 limit ({u16_len})",
+                )
+                self.assertIn(f"  {lang:<8} chars=", proc.stdout)
+                if lang in ("en", "zh"):
+                    for heading in headings:
+                        self.assertIn(
+                            f"• {heading}",
+                            proc.stdout,
+                            f"Section '{heading}' from whats-new/{lang}.md was truncated from Store release notes",
+                        )
 
             # Non-UTF-8 Python stdout encoding (e.g. Windows CP1252/GBK pipes) must not crash
             # release-notes emission on emoji or bullet characters.
@@ -1170,8 +1208,10 @@ class WindowsPackagingConfigTests(unittest.TestCase):
                 "    print(os.environ['FAKE_SUBMISSION_JSON'])\n"
                 "    sys.exit(0)\n"
                 "if args[:2] == ['submission', 'updateMetadata']:\n"
+                "    assert len(args) == 4 and args[3] == '-', f'expected stdin marker \"-\", got: {args}'\n"
+                "    payload = sys.stdin.buffer.read().decode('utf-8')\n"
                 "    with open(os.environ['FAKE_PATCHED_OUT'], 'w', encoding='utf-8') as fh:\n"
-                "        fh.write(args[3])\n"
+                "        fh.write(payload)\n"
                 "    sys.exit(0)\n"
                 "if args[:2] in (['submission', 'publish'], ['submission', 'poll']):\n"
                 "    sys.exit(0)\n"
@@ -1209,57 +1249,115 @@ class WindowsPackagingConfigTests(unittest.TestCase):
                 )
                 return proc, patched_out, calls_log
 
-            # Case 1: non-"en-us" and mixed-case keys ("en", "zh-CN", "zh-TW")
+            # Case 1: bare "en" + bare "zh" (exact repro of run 51540522349)
             proc1, patched1, log1 = run_case(
-                "mixed",
+                "bare-en-zh",
                 {
                     "Status": "PendingCommit",
                     "Listings": {
                         "en": {"BaseListing": {"ReleaseNotes": "old-en"}},
-                        "zh-CN": {"BaseListing": {"ReleaseNotes": "old-zh"}},
-                        "zh-TW": {"BaseListing": {"ReleaseNotes": "keep-tw"}},
+                        "zh": {"BaseListing": {"ReleaseNotes": "old-zh"}},
                     },
                 },
             )
             self.assertEqual(proc1.returncode, 0, f"stderr={proc1.stderr}\nstdout={proc1.stdout}")
             data1 = json.loads(patched1.read_text(encoding="utf-8"))
-            self.assertNotEqual(data1["Listings"]["en"]["BaseListing"]["ReleaseNotes"], "old-en")
             self.assertIn("Native desktop architecture", data1["Listings"]["en"]["BaseListing"]["ReleaseNotes"])
-            self.assertIn("原生桌面架构", data1["Listings"]["zh-CN"]["BaseListing"]["ReleaseNotes"])
-            self.assertEqual(data1["Listings"]["zh-TW"]["BaseListing"]["ReleaseNotes"], "keep-tw")
+            self.assertIn("原生桌面架构", data1["Listings"]["zh"]["BaseListing"]["ReleaseNotes"])
             calls1 = log1.read_text(encoding="utf-8")
             self.assertIn("submission updateMetadata", calls1)
             self.assertIn("submission publish", calls1)
             self.assertIn("submission poll", calls1)
 
-            # Case 2: Simplified-Chinese-only listing ("zh-cn") succeeds with English warning
+            # Case 2: full 12-key multi-language submission (>35 KB JSON passed over stdin)
+            padding = "x" * 2600
+            multi_listings = {
+                key: {"BaseListing": {"ReleaseNotes": f"old-{key}", "Description": f"desc-{key}-{padding}"}}
+                for key in (
+                    "en-US",
+                    "zh-CN",
+                    "zh-TW",
+                    "zh-Hant",
+                    "de-DE",
+                    "es-MX",
+                    "fa",
+                    "fr-FR",
+                    "ja",
+                    "ko-KR",
+                    "pt-BR",
+                    "pt-PT",
+                )
+            }
             proc2, patched2, _ = run_case(
-                "zh-only",
+                "multi-12",
                 {
                     "Status": "PendingCommit",
-                    "Listings": {
-                        "zh-cn": {"BaseListing": {"ReleaseNotes": "old-zh"}},
-                    },
+                    "Listings": multi_listings,
                 },
             )
             self.assertEqual(proc2.returncode, 0, f"stderr={proc2.stderr}\nstdout={proc2.stdout}")
-            self.assertIn("WARNING: no English listing", proc2.stderr)
-            data2 = json.loads(patched2.read_text(encoding="utf-8"))
-            self.assertIn("原生桌面架构", data2["Listings"]["zh-cn"]["BaseListing"]["ReleaseNotes"])
+            raw_patched2 = patched2.read_text(encoding="utf-8")
+            self.assertGreater(len(raw_patched2), 35_000, "expected >35 KB submission payload over stdin")
+            data2 = json.loads(raw_patched2)
+            expected_markers = {
+                "en-US": "Native desktop architecture",
+                "zh-CN": "原生桌面架构",
+                "zh-TW": "原生桌面架構",
+                "zh-Hant": "原生桌面架構",
+                "de-DE": "Native Desktop-Architektur",
+                "es-MX": "Arquitectura nativa",
+                "fa": "معماری بومی دسکتاپ",
+                "fr-FR": "Architecture native",
+                "ja": "ネイティブデスクトップ構成",
+                "ko-KR": "네이티브 데스크톱 아키텍처",
+                "pt-BR": "Arquitetura nativa",
+                "pt-PT": "Arquitetura nativa",
+            }
+            for key, marker in expected_markers.items():
+                notes = data2["Listings"][key]["BaseListing"]["ReleaseNotes"]
+                self.assertIn(marker, notes, f"wrong release notes patched for {key}")
+                self.assertLessEqual(len(notes.encode("utf-16-le")) // 2, 1490)
+            # Traditional Chinese must never receive Simplified Chinese copy.
+            self.assertNotIn("原生桌面架构", data2["Listings"]["zh-TW"]["BaseListing"]["ReleaseNotes"])
+            self.assertNotIn("原生桌面架构", data2["Listings"]["zh-Hant"]["BaseListing"]["ReleaseNotes"])
 
-            # Case 3: unrecognized listing key ("fr-fr") fails closed and prints actual keys
+            # Case 3: valid locale without dedicated translation ("it-it") falls back to English
             proc3, patched3, _ = run_case(
-                "unknown",
+                "fallback-it",
                 {
                     "Status": "PendingCommit",
                     "Listings": {
-                        "fr-fr": {"BaseListing": {"ReleaseNotes": "old-fr"}},
+                        "it-it": {"BaseListing": {"ReleaseNotes": "old-it"}},
                     },
                 },
             )
-            self.assertNotEqual(proc3.returncode, 0)
-            self.assertIn("fr-fr", proc3.stderr)
-            self.assertFalse(patched3.exists())
+            self.assertEqual(proc3.returncode, 0, f"stderr={proc3.stderr}\nstdout={proc3.stdout}")
+            self.assertIn("falling back to 'en'", proc3.stderr)
+            data3 = json.loads(patched3.read_text(encoding="utf-8"))
+            self.assertIn("Native desktop architecture", data3["Listings"]["it-it"]["BaseListing"]["ReleaseNotes"])
+
+            # Case 4: empty .Listings and null BaseListing fail closed without calling updateMetadata
+            proc4a, patched4a, _ = run_case(
+                "empty-listings",
+                {"Status": "PendingCommit", "Listings": {}},
+            )
+            self.assertNotEqual(proc4a.returncode, 0)
+            self.assertFalse(patched4a.exists())
+
+            proc4b, patched4b, _ = run_case(
+                "null-base-listing",
+                {
+                    "Status": "PendingCommit",
+                    "Listings": {
+                        "en-us": {"BaseListing": None},
+                        "bad key!": {"BaseListing": {"ReleaseNotes": "nope"}},
+                    },
+                },
+            )
+            self.assertNotEqual(proc4b.returncode, 0)
+            self.assertIn("en-us", proc4b.stderr)
+            self.assertIn("bad key!", proc4b.stderr)
+            self.assertFalse(patched4b.exists())
 
 
 if __name__ == "__main__":

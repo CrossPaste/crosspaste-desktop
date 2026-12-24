@@ -216,6 +216,9 @@ function Assert-MsixArchive {
         if (-not [string]::IsNullOrWhiteSpace($ExpectedVersion)) {
             Assert-Condition ($identity.Attributes["Version"].Value -eq $ExpectedVersion) "Store $Label version must be '$ExpectedVersion'"
         }
+        $resourceLangs = @($doc.SelectNodes("/m:Package/m:Resources/m:Resource", $ns) | ForEach-Object { $_.Attributes["Language"].Value })
+        $expectedLangs = @("en", "zh-Hans", "zh-Hant", "de", "es", "fa", "fr", "ja", "ko", "pt-BR", "pt")
+        Assert-Condition (($resourceLangs -join ",") -eq ($expectedLangs -join ",")) "$Label <Resources> languages '$($resourceLangs -join ', ')' do not match expected '$($expectedLangs -join ', ')'"
         $apps = $doc.SelectNodes("/m:Package/m:Applications/m:Application", $ns)
         Assert-Condition ($apps.Count -eq 1) "$Label must declare exactly one <Application>"
         $aliasExt = $doc.SelectSingleNode("//uap3:Extension[@Category='windows.appExecutionAlias']", $ns)
