@@ -751,9 +751,9 @@ if ($TestMsixSideload) {
             Assert-Condition (Test-Path -LiteralPath $fullFile -PathType Leaf) "Sideloaded MSIX missing '$relFile' under '$($pkg.InstallLocation)'"
         }
 
-        $cliVer = & (Join-Path $pkg.InstallLocation "bin\crosspaste-cli.exe") --version
-        Assert-Condition ($LASTEXITCODE -eq 0) "Sideloaded crosspaste-cli.exe --version failed with exit code $LASTEXITCODE"
-        Write-Host "==> MSIX sideload verification PASSED ($($pkg.PackageFullName) | arch=$($pkg.Architecture) | langs=$($installedLangs -join ',') | cli=$cliVer)"
+        $null = & (Join-Path $pkg.InstallLocation "bin\crosspaste-cli.exe") --help
+        Assert-Condition ($LASTEXITCODE -eq 0) "Sideloaded crosspaste-cli.exe --help failed with exit code $LASTEXITCODE"
+        Write-Host "==> MSIX sideload verification PASSED ($($pkg.PackageFullName) | arch=$($pkg.Architecture) | langs=$($installedLangs -join ',') | cli=ok)"
 
         if ($RunSmoke) {
             Invoke-RuntimeSmoke -InstallRoot $pkg.InstallLocation -Label "MsixSideload" -TimeoutSeconds $SmokeTimeoutSeconds
