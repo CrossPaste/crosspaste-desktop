@@ -15,6 +15,27 @@ updates:
       fluent:
         patterns:
           - "fluent-*"
+      # `gtk4` re-exports `gdk4` and shares the `gtk-rs` core stack; `apps/linux`
+      # enables `gdk4` `v4_6` while keeping `gtk4` on `v4_4` for EL9 Pango 1.48.7
+      # compatibility, so these crates must move together to avoid dropping `v4_6`
+      # features from `gtk4::gdk` or pulling in duplicate `glib`/`gtk-rs` graphs.
+      gtk4:
+        patterns:
+          - "gtk4*"
+          - "gdk4*"
+          - "gsk4*"
+          - "glib"
+          - "glib-*"
+          - "gio"
+          - "gio-*"
+          - "gobject-sys"
+          - "pango"
+          - "pango-*"
+          - "gdk-pixbuf*"
+          - "cairo-rs"
+          - "cairo-sys-rs"
+          - "graphene-rs"
+          - "graphene-sys"
     ignore:
       # `uniffi` minor bumps change FFI metadata/module conventions and must move
       # in lockstep with `NordSecurity/uniffi-bindgen-cs` (pinned to 0.32.x in
