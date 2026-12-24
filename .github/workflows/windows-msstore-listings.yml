@@ -1,0 +1,131 @@
+name: Update Windows Microsoft Store Listings
+
+# Manual-only workflow (adheres to CLAUDE.md).
+# Updates localized Partner Center Store listings and screenshots via Dev Center Ingestion API v1.0
+# without uploading a new app package. Defaults to draft-only (commit: false).
+on:
+  workflow_dispatch:
+    inputs:
+      pack_release_tag:
+        description: "Tag of a Draft or published GitHub release in this repo containing the listings pack ZIP"
+        required: false
+        type: string
+        default: ""
+      pack_asset_name:
+        description: "Asset filename inside pack_release_tag"
+        required: false
+        type: string
+        default: "msstore-listings-pack.zip"
+      pack_url:
+        description: "Direct HTTPS URL to the listings pack ZIP (mutually exclusive with pack_release_tag)"
+        required: false
+        type: string
+        default: ""
+      commit:
+        description: "Commit the Partner Center submission after uploading (false leaves a PendingCommit draft)"
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "Validate pack and build upload ZIP without calling Partner Center"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: windows-msstore-publish
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  listings:
+    name: Update Microsoft Store Listings
+    environment: msstore-publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download listings pack
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACK_RELEASE_TAG: ${{ inputs.pack_release_tag }}
+          PACK_ASSET_NAME: ${{ inputs.pack_asset_name }}
+          PACK_URL: ${{ inputs.pack_url }}
+        run: |
+          set -euo pipefail
+          PACK_DIR="$RUNNER_TEMP/msstore-pack"
+          rm -rf "$PACK_DIR"
+          mkdir -p "$PACK_DIR"
+
+          if [[ -n "$PACK_RELEASE_TAG" && -n "$PACK_URL" ]]; then
+            echo "ERROR: provide either pack_release_tag or pack_url, not both." >&2
+            exit 2
+          fi
+          if [[ -z "$PACK_RELEASE_TAG" && -z "$PACK_URL" ]]; then
+            echo "ERROR: one of pack_release_tag or pack_url is required." >&2
+            exit 2
+          fi
+
+          if [[ -n "$PACK_RELEASE_TAG" ]]; then
+            ASSET_NAME="${PACK_ASSET_NAME:-msstore-listings-pack.zip}"
+            if [[ "$ASSET_NAME" == *"/"* || "$ASSET_NAME" == *"\\"* || "$ASSET_NAME" == *".."* ]]; then
+              echo "ERROR: invalid pack_asset_name: $ASSET_NAME" >&2
+              exit 2
+            fi
+            gh release download "$PACK_RELEASE_TAG" -p "$ASSET_NAME" -D "$PACK_DIR"
+            PACK_ZIP="$PACK_DIR/$ASSET_NAME"
+          else
+            if [[ ! "$PACK_URL" =~ ^https:// ]]; then
+              echo "ERROR: pack_url must use https://" >&2
+              exit 2
+            fi
+            PACK_ZIP="$PACK_DIR/msstore-listings-pack.zip"
+            curl -fsSL -o "$PACK_ZIP" "$PACK_URL"
+          fi
+
+          [[ -f "$PACK_ZIP" ]] || { echo "ERROR: pack file not found after download: $PACK_ZIP" >&2; exit 2; }
+          echo "PACK_ZIP=$PACK_ZIP" >> "$GITHUB_ENV"
+
+      - name: Validate Microsoft Store secrets
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        env:
+          MSSTORE_TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID || secrets.WINDOWS_TENANT_ID }}
+          MSSTORE_CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID || secrets.WINDOWS_CLIENT_ID }}
+          MSSTORE_CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET || secrets.WINDOWS_CLIENT_SECRET }}
+          WINDOWS_STORE_ID: ${{ secrets.WINDOWS_STORE_ID }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [[ -n "$MSSTORE_TENANT_ID" ]] || missing+=("MSSTORE_TENANT_ID (or WINDOWS_TENANT_ID)")
+          [[ -n "$MSSTORE_CLIENT_ID" ]] || missing+=("MSSTORE_CLIENT_ID (or WINDOWS_CLIENT_ID)")
+          [[ -n "$MSSTORE_CLIENT_SECRET" ]] || missing+=("MSSTORE_CLIENT_SECRET (or WINDOWS_CLIENT_SECRET)")
+          [[ -n "$WINDOWS_STORE_ID" ]] || missing+=("WINDOWS_STORE_ID")
+          if (( ${#missing[@]} > 0 )); then
+            echo "ERROR: missing required Microsoft Store secret(s): ${missing[*]}" >&2
+            exit 2
+          fi
+
+      - name: Update Store listings
+        shell: bash
+        env:
+          MSSTORE_TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID || secrets.WINDOWS_TENANT_ID }}
+          MSSTORE_CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID || secrets.WINDOWS_CLIENT_ID }}
+          MSSTORE_CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET || secrets.WINDOWS_CLIENT_SECRET }}
+          WINDOWS_STORE_ID: ${{ secrets.WINDOWS_STORE_ID }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          DO_COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          ARGS=(--pack "$PACK_ZIP")
+          if [[ "$DRY_RUN" == "true" ]]; then
+            ARGS+=(--dry-run)
+          elif [[ "$DO_COMMIT" == "true" ]]; then
+            ARGS+=(--commit)
+          fi
+          python3 apps/windows/scripts/update-msstore-listings.py "${ARGS[@]}"
