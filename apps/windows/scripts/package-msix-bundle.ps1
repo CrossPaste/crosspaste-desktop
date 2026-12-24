@@ -155,6 +155,11 @@ foreach ($rawPath in $MsixPaths) {
         }
         $SeenArchs[$pkgArch] = $leafName
 
+        $resourceLangs = @($doc.SelectNodes("/m:Package/m:Resources/m:Resource", $ns) | ForEach-Object { $_.Attributes["Language"].Value })
+        $expectedLangs = @("en", "zh-Hans", "zh-Hant", "de", "es", "fa", "fr", "ja", "ko", "pt-BR", "pt")
+        if (($resourceLangs -join ",") -ne ($expectedLangs -join ",")) {
+            throw "Input MSIX '$leafName' <Resources> languages '$($resourceLangs -join ', ')' do not match expected '$($expectedLangs -join ', ')'."
+        }
         $apps = $doc.SelectNodes("/m:Package/m:Applications/m:Application", $ns)
         if ($apps.Count -ne 1) {
             throw "Input MSIX '$leafName' expected exactly 1 <Application>, got $($apps.Count)."

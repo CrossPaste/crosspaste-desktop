@@ -1,12 +1,21 @@
 //! Product-facing changelog loader and version badge evaluation.
 //!
 //! Mirrors Kotlin `com.crosspaste.app.ChangelogService` and `MainMenuView.kt` badge logic:
-//! - Bundles `whats-new/en.md` and `whats-new/zh.md`.
+//! - Bundles localized `whats-new/<locale>.md` files for all 10 desktop locales, falling back
+//!   per-version to English (`whats-new/en.md`) when a locale omits historical entries.
 //! - Parses `# [version] - date` sections and trims leading/trailing blank body lines.
 //! - Compares semver strings for the sidebar unread changelog dot.
 
+const WHATS_NEW_DE: &str = include_str!("../whats-new/de.md");
 const WHATS_NEW_EN: &str = include_str!("../whats-new/en.md");
+const WHATS_NEW_ES: &str = include_str!("../whats-new/es.md");
+const WHATS_NEW_FA: &str = include_str!("../whats-new/fa.md");
+const WHATS_NEW_FR: &str = include_str!("../whats-new/fr.md");
+const WHATS_NEW_JA: &str = include_str!("../whats-new/ja.md");
+const WHATS_NEW_KO: &str = include_str!("../whats-new/ko.md");
+const WHATS_NEW_PT: &str = include_str!("../whats-new/pt.md");
 const WHATS_NEW_ZH: &str = include_str!("../whats-new/zh.md");
+const WHATS_NEW_ZH_HANT: &str = include_str!("../whats-new/zh-Hant.md");
 
 /// A single product-facing release note section parsed from `whats-new/{language}.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,14 +25,64 @@ pub struct ChangelogEntry {
     pub body: Vec<String>,
 }
 
-/// Loads bundled product changelog entries for `locale` (`zh*` -> Chinese, else English).
+/// Loads bundled product changelog entries for `locale`, resolving canonical/legacy/regional
+/// tags via `crate::i18n::resolve_supported_locale` and falling back per-version to `en.md`.
 pub fn load_changelog_entries(locale: &str) -> Vec<ChangelogEntry> {
-    let text = if locale.trim().to_ascii_lowercase().starts_with("zh") {
-        WHATS_NEW_ZH
-    } else {
-        WHATS_NEW_EN
+    let canonical =
+        crate::i18n::resolve_supported_locale(locale).unwrap_or(crate::i18n::DEFAULT_LOCALE);
+    let fallback = parse_changelog(WHATS_NEW_EN);
+    let localized_raw = match canonical {
+        "de" => WHATS_NEW_DE,
+        "en" => return fallback,
+        "es" => WHATS_NEW_ES,
+        "fa" => WHATS_NEW_FA,
+        "fr" => WHATS_NEW_FR,
+        "ja" => WHATS_NEW_JA,
+        "ko" => WHATS_NEW_KO,
+        "pt" => WHATS_NEW_PT,
+        "zh" => WHATS_NEW_ZH,
+        "zh-Hant" => WHATS_NEW_ZH_HANT,
+        _ => return fallback,
     };
-    parse_changelog(text)
+    merge_changelog_entries(parse_changelog(localized_raw), fallback)
+}
+
+/// Merges localized changelog entries with the English fallback while preserving `fallback`
+/// version ordering. Versions present in `localized` replace their fallback counterpart; any
+/// localized-only versions are prepended in their original order.
+fn merge_changelog_entries(
+    localized: Vec<ChangelogEntry>,
+    fallback: Vec<ChangelogEntry>,
+) -> Vec<ChangelogEntry> {
+    let mut localized_by_version: std::collections::HashMap<String, ChangelogEntry> =
+        std::collections::HashMap::with_capacity(localized.len());
+    let mut localized_order: Vec<String> = Vec::with_capacity(localized.len());
+    for entry in localized {
+        if !localized_by_version.contains_key(&entry.version) {
+            localized_order.push(entry.version.clone());
+        }
+        localized_by_version.insert(entry.version.clone(), entry);
+    }
+
+    let fallback_versions: std::collections::HashSet<String> =
+        fallback.iter().map(|e| e.version.clone()).collect();
+
+    let mut merged = Vec::with_capacity(fallback.len() + localized_order.len());
+    for version in localized_order {
+        if !fallback_versions.contains(&version)
+            && let Some(entry) = localized_by_version.remove(&version)
+        {
+            merged.push(entry);
+        }
+    }
+    for entry in fallback {
+        if let Some(loc_entry) = localized_by_version.remove(&entry.version) {
+            merged.push(loc_entry);
+        } else {
+            merged.push(entry);
+        }
+    }
+    merged
 }
 
 /// Parses `# [version] - date` markdown sections matching Kotlin `ChangelogService.parse`.
@@ -385,12 +444,84 @@ mod tests {
         let zh_hant = load_changelog_entries("zh-Hant");
         assert!(!en.is_empty());
         assert!(!zh.is_empty());
-        assert_eq!(zh, zh_hant);
         assert_eq!(en[0].version, "3.0.0");
         assert_eq!(zh[0].version, "3.0.0");
+        assert_eq!(zh_hant[0].version, "3.0.0");
         assert_eq!(en[1].version, "2.3.2");
         assert_eq!(zh[1].version, "2.3.2");
+        assert_eq!(zh_hant.len(), en.len());
+        assert_ne!(zh_hant[0].body, zh[0].body);
+        assert_ne!(zh_hant[0].body, en[0].body);
+        assert_eq!(&zh_hant[1..], &en[1..]);
         assert!(!en[0].body.is_empty());
+
+        for locale in ["de", "es", "fa", "fr", "ja", "ko", "pt", "zh-Hant"] {
+            let entries = load_changelog_entries(locale);
+            assert_eq!(entries.len(), en.len(), "entry count mismatch for {locale}");
+            assert_eq!(
+                entries[0].version, "3.0.0",
+                "top version mismatch for {locale}"
+            );
+            assert_ne!(
+                entries[0].body, en[0].body,
+                "expected localized 3.0.0 for {locale}"
+            );
+            assert_eq!(
+                &entries[1..],
+                &en[1..],
+                "expected English fallback for 2.x in {locale}"
+            );
+        }
+
+        // Verify legacy, regional, and unknown aliases.
+        assert_eq!(load_changelog_entries("zh_hant"), zh_hant);
+        assert_eq!(load_changelog_entries("zh-TW"), zh_hant);
+        assert_eq!(load_changelog_entries("zh-HK"), zh_hant);
+        assert_eq!(load_changelog_entries("zh-CN"), zh);
+        assert_eq!(load_changelog_entries("zh-Hans"), zh);
+        assert_eq!(
+            load_changelog_entries("pt-BR"),
+            load_changelog_entries("pt")
+        );
+        assert_eq!(load_changelog_entries("en-US"), en);
+        assert_eq!(
+            load_changelog_entries("fa-IR"),
+            load_changelog_entries("fa")
+        );
+        assert_eq!(load_changelog_entries("xx"), en);
+    }
+
+    #[test]
+    fn merge_changelog_entries_preserves_fallback_order_and_prepends_localized_only() {
+        let fallback = vec![
+            ChangelogEntry {
+                version: "3.0.0".into(),
+                date: "2026-12-22".into(),
+                body: vec!["en-3.0.0".into()],
+            },
+            ChangelogEntry {
+                version: "2.3.2".into(),
+                date: "2026-12-04".into(),
+                body: vec!["en-2.3.2".into()],
+            },
+        ];
+        let localized = vec![
+            ChangelogEntry {
+                version: "3.1.0".into(),
+                date: "2027-01-10".into(),
+                body: vec!["loc-3.1.0".into()],
+            },
+            ChangelogEntry {
+                version: "3.0.0".into(),
+                date: "2026-12-22".into(),
+                body: vec!["loc-3.0.0".into()],
+            },
+        ];
+        let merged = merge_changelog_entries(localized, fallback);
+        let versions: Vec<&str> = merged.iter().map(|e| e.version.as_str()).collect();
+        assert_eq!(versions, vec!["3.1.0", "3.0.0", "2.3.2"]);
+        assert_eq!(merged[1].body, vec!["loc-3.0.0"]);
+        assert_eq!(merged[2].body, vec!["en-2.3.2"]);
     }
 
     #[test]

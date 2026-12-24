@@ -624,30 +624,88 @@ sys.stdout.buffer.write(out.encode("utf-8"))
 PY
     return $?
   fi
-  awk -v max="$RELEASE_NOTES_MAX" -v ver="$BASE_VERSION" '
-    function flush() {
-      if (buf == "" || done) { buf = ""; return }
-      candidate = out (out == "" ? "" : "\n\n") buf
-      if (length(candidate) <= max) out = candidate; else done = 1
-      buf = ""
-    }
-    /^# \[/ { if (started) exit; if (index($0, "# [" ver "]") == 1) started = 1; next }
-    !started { next }
-    /^## /  { flush(); sub(/^## /, ""); buf = "• " $0; next }
-    NF      { buf = buf (buf == "" ? "" : "\n") $0 }
-    END     { flush(); print out }
+  jq -jRs --arg ver "$BASE_VERSION" --argjson max "$RELEASE_NOTES_MAX" '
+    def utf16_len: explode | map(if . > 65535 then 2 else 1 end) | add // 0;
+    def flush($st):
+      if ($st.buf == "") or $st.done then
+        $st | .buf = ""
+      else
+        (if $st.out == "" then $st.buf else ($st.out + "\n\n" + $st.buf) end) as $cand
+        | if ($cand | utf16_len) <= $max then
+            $st | .out = $cand | .buf = ""
+          else
+            $st | .done = true | .buf = ""
+          end
+      end;
+    ("# [" + $ver + "]") as $prefix
+    | (
+        reduce (split("\n")[] | sub("\r$"; "")) as $line (
+          {started: false, ended: false, done: false, out: "", buf: ""};
+          if .ended then
+            .
+          elif ($line | startswith("# [")) then
+            if .started then
+              flush(.) | .ended = true
+            elif ($line | startswith($prefix)) then
+              .started = true
+            else
+              .
+            end
+          elif (.started | not) then
+            .
+          elif ($line | startswith("## ")) then
+            flush(.) | .buf = ("• " + ($line[3:]))
+          elif (($line | gsub("^[[:space:]]+|[[:space:]]+$"; "")) != "") then
+            .buf = (if .buf == "" then $line else (.buf + "\n" + $line) end)
+          else
+            .
+          end
+        )
+        | if .ended then . else flush(.) end
+        | .out
+      )
   ' "$file"
 }
 
 NOTES_EN="$(release_notes "$WHATS_NEW_DIR/en.md")"
-NOTES_ZH="$(release_notes "$WHATS_NEW_DIR/zh.md")"
 [[ -n "$NOTES_EN" ]] || { echo "No '# [$BASE_VERSION]' section found in $WHATS_NEW_DIR/en.md." >&2; exit 1; }
-[[ -n "$NOTES_ZH" ]] || echo "WARNING: no '# [$BASE_VERSION]' section in $WHATS_NEW_DIR/zh.md — zh-cn release notes will not be updated." >&2
+
+NOTES_MAP_JSON='{}'
+NOTES_SUMMARY=""
+for md_file in "$WHATS_NEW_DIR"/*.md; do
+  [[ -f "$md_file" ]] || continue
+  stem="${md_file##*/}"
+  stem="${stem%.md}"
+  notes_text="$(release_notes "$md_file")"
+  if [[ -z "$notes_text" ]]; then
+    echo "WARNING: no '# [$BASE_VERSION]' section in $md_file — skipping dedicated '$stem' notes." >&2
+    continue
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    read -r char_len u16_len < <(printf '%s' "$notes_text" | python3 -c 'import sys; s = sys.stdin.buffer.read().decode("utf-8"); print(len(s), len(s.encode("utf-16-le")) // 2)')
+  else
+    char_len="$(printf '%s' "$notes_text" | jq -jRs 'length')"
+    u16_len="$(printf '%s' "$notes_text" | jq -jRs 'explode | map(if . > 65535 then 2 else 1 end) | add // 0')"
+  fi
+  if [[ "$u16_len" -gt "$RELEASE_NOTES_MAX" ]]; then
+    echo "Release notes for '$stem' exceed $RELEASE_NOTES_MAX UTF-16 code units ($u16_len)." >&2
+    exit 1
+  fi
+  NOTES_MAP_JSON="$(jq -c --arg k "$stem" --arg v "$notes_text" '. + {($k): $v}' <<<"$NOTES_MAP_JSON")"
+  NOTES_SUMMARY+="$(printf '  %-8s chars=%d utf16=%d\n' "$stem" "$char_len" "$u16_len")"$'\n'
+done
+
+NOTES_ZH="$(jq -r '.zh // ""' <<<"$NOTES_MAP_JSON")"
 echo "--- en-us release notes (${#NOTES_EN} chars) ---"
 echo "$NOTES_EN"
 echo "--- zh-cn release notes ---"
 echo "$NOTES_ZH"
+echo "--- loaded whats-new locales ---"
+printf '%s' "$NOTES_SUMMARY"
 echo "-----------------------------------------------"
+
+NOTES_MAP_FILE="$WORK_DIR/notes-map.json"
+printf '%s\n' "$NOTES_MAP_JSON" > "$NOTES_MAP_FILE"
 
 if [[ "$DRY_RUN" == 1 ]]; then
   echo "Dry run: would upload $PACKAGE to product $PRODUCT_ID via 'msstore publish \"$PACKAGE\" --appId \"$PRODUCT_ID\" --noCommit', then patch release notes, publish, poll."
@@ -658,87 +716,141 @@ echo "Uploading package into a fresh pending submission ..."
 msstore publish "$PACKAGE" --appId "$PRODUCT_ID" --noCommit
 
 echo "Fetching the pending submission ..."
-SUBMISSION_JSON="$(msstore submission get "$PRODUCT_ID" | tr -d '\r' | sed -e $'s/\x1b\\[[0-9;]*m//g' | awk '/^\{/{found=1} found')"
-jq -e . >/dev/null <<<"$SUBMISSION_JSON" || { echo "Could not parse submission JSON from 'msstore submission get'." >&2; exit 1; }
+SUBMISSION_FILE="$WORK_DIR/submission.json"
+msstore submission get "$PRODUCT_ID" | tr -d '\r' | sed -e $'s/\x1b\\[[0-9;]*m//g' | awk '/^\{/{found=1} found' > "$SUBMISSION_FILE"
+jq -e . "$SUBMISSION_FILE" >/dev/null || { echo "Could not parse submission JSON from 'msstore submission get'." >&2; exit 1; }
 
-jq -e '.Status and .Status != "Published"' >/dev/null <<<"$SUBMISSION_JSON" || {
-  echo "Fetched submission is not a pending draft (Status=$(jq -r .Status <<<"$SUBMISSION_JSON")); aborting before touching metadata." >&2
+jq -e '.Status and .Status != "Published"' "$SUBMISSION_FILE" >/dev/null || {
+  echo "Fetched submission is not a pending draft (Status=$(jq -r .Status "$SUBMISSION_FILE")); aborting before touching metadata." >&2
   exit 1
 }
 
-jq -e '.Listings | type == "object"' >/dev/null <<<"$SUBMISSION_JSON" || {
-  echo "Submission JSON missing object 'Listings' (top-level keys: $(jq -r 'keys | join(", ")' <<<"$SUBMISSION_JSON")); refusing to guess." >&2
+jq -e '.Listings | type == "object"' "$SUBMISSION_FILE" >/dev/null || {
+  echo "Submission JSON missing object 'Listings' (top-level keys: $(jq -r 'keys | join(", ")' "$SUBMISSION_FILE")); refusing to guess." >&2
   exit 1
 }
 
-LISTING_KEYS="$(jq -r '.Listings | keys | join(", ")' <<<"$SUBMISSION_JSON")"
+LISTING_KEYS="$(jq -r '.Listings | keys | join(", ")' "$SUBMISSION_FILE")"
 echo "Found submission listing locales: ${LISTING_KEYS:-<none>}"
 
-EN_KEY="$(jq -r '
-  [ .Listings | to_entries[] | select(.value.BaseListing | type == "object") | .key ] as $keys
-  | (
-      ($keys | map(select(ascii_downcase == "en-us")) | first)
-      // ($keys | map(select(ascii_downcase == "en")) | first)
-      // ($keys | map(select(ascii_downcase | startswith("en-"))) | sort | first)
-      // ""
+PLAN_FILE="$WORK_DIR/plan.json"
+jq -c --slurpfile notes "$NOTES_MAP_FILE" '
+  ($notes[0]) as $notesMap
+  | ($notesMap | with_entries(.key |= ascii_downcase)) as $lowerNotes
+  | ($notesMap | keys | map({key: ascii_downcase, value: .}) | from_entries) as $canonicalKeys
+  | .Listings
+  | to_entries
+  | map(
+      .key as $rawKey
+      | ($rawKey | ascii_downcase | gsub("_"; "-")) as $norm
+      | if (.value.BaseListing | type != "object") then
+          {listingKey: $rawKey, action: "skip", reason: "missing BaseListing"}
+        elif ($norm | test("^[a-z]{2,3}(-[a-z0-9]{2,8})*$") | not) then
+          {listingKey: $rawKey, action: "skip", reason: "malformed BCP-47 key"}
+        else
+          ($norm | split("-")) as $parts
+          | $parts[0] as $primary
+          | if $primary == "zh" then
+              if ($parts[1:] | any(. == "hant" or . == "tw" or . == "hk" or . == "mo")) then
+                if (($lowerNotes["zh-hant"] // "") != "") then
+                  {listingKey: $rawKey, action: "patch", sourceLocale: $canonicalKeys["zh-hant"], fallback: false}
+                else
+                  {listingKey: $rawKey, action: "patch", sourceLocale: $canonicalKeys["en"], fallback: true}
+                end
+              else
+                if (($lowerNotes["zh"] // "") != "") then
+                  {listingKey: $rawKey, action: "patch", sourceLocale: $canonicalKeys["zh"], fallback: false}
+                else
+                  {listingKey: $rawKey, action: "patch", sourceLocale: $canonicalKeys["en"], fallback: true}
+                end
+              end
+            elif (($lowerNotes[$norm] // "") != "") then
+              {listingKey: $rawKey, action: "patch", sourceLocale: $canonicalKeys[$norm], fallback: false}
+            elif (($lowerNotes[$primary] // "") != "") then
+              {listingKey: $rawKey, action: "patch", sourceLocale: $canonicalKeys[$primary], fallback: false}
+            else
+              {listingKey: $rawKey, action: "patch", sourceLocale: $canonicalKeys["en"], fallback: true}
+            end
+        end
     )
-' <<<"$SUBMISSION_JSON")"
+' "$SUBMISSION_FILE" > "$PLAN_FILE"
 
-ZH_KEY="$(jq -r '
-  [ .Listings | to_entries[] | select(.value.BaseListing | type == "object") | .key ] as $keys
-  | (
-      ($keys | map(select(ascii_downcase == "zh-cn")) | first)
-      // ($keys | map(select(ascii_downcase == "zh-hans")) | first)
-      // ($keys | map(select(ascii_downcase == "zh-sg")) | first)
-      // ($keys
-          | map(select(
-              (ascii_downcase | startswith("zh-"))
-              and ((ascii_downcase) as $lc
-                | ($lc != "zh-tw" and $lc != "zh-hk" and $lc != "zh-mo"
-                   and $lc != "zh-hant" and ($lc | startswith("zh-hant-") | not)))
-            ))
-          | sort | first)
-      // ""
-    )
-' <<<"$SUBMISSION_JSON")"
+while IFS= read -r row; do
+  [[ -n "$row" ]] || continue
+  lkey="$(jq -r '.listingKey' <<<"$row")"
+  reason="$(jq -r '.reason' <<<"$row")"
+  echo "WARNING: skipping listing '$lkey' ($reason)." >&2
+done < <(jq -c '.[] | select(.action == "skip")' "$PLAN_FILE")
 
-if [[ -z "$EN_KEY" && ( -z "$ZH_KEY" || -z "$NOTES_ZH" ) ]]; then
-  echo "No matching English or Simplified Chinese listing with BaseListing found in submission (found keys: ${LISTING_KEYS:-<none>}); refusing to guess." >&2
+PATCH_COUNT="$(jq '[.[] | select(.action == "patch")] | length' "$PLAN_FILE")"
+if [[ "$PATCH_COUNT" -eq 0 ]]; then
+  echo "No valid BCP-47 listing with BaseListing found in submission (found keys: ${LISTING_KEYS:-<none>}); refusing to guess." >&2
   exit 1
 fi
 
-if [[ -z "$EN_KEY" ]]; then
-  echo "WARNING: no English listing in the submission (found keys: ${LISTING_KEYS:-<none>}) — English release notes will NOT be published." >&2
-fi
-if [[ -n "$NOTES_ZH" && -z "$ZH_KEY" ]]; then
-  echo "WARNING: no Simplified Chinese listing in the submission (found keys: ${LISTING_KEYS:-<none>}) — Chinese release notes will NOT be published." >&2
-fi
+while IFS= read -r row; do
+  [[ -n "$row" ]] || continue
+  lkey="$(jq -r '.listingKey' <<<"$row")"
+  src="$(jq -r '.sourceLocale' <<<"$row")"
+  fb="$(jq -r '.fallback' <<<"$row")"
+  if [[ "$fb" == "true" ]]; then
+    echo "WARNING: no dedicated whats-new translation for listing '$lkey' — falling back to '$src'." >&2
+  fi
+  echo "Patching release notes: $lkey <- $src"
+done < <(jq -c '.[] | select(.action == "patch")' "$PLAN_FILE")
 
-echo "Patching release notes for listing(s): en=${EN_KEY:-<none>}, zh=${ZH_KEY:-<none>}"
-PATCHED_JSON="$(jq -c \
-  --arg enKey "$EN_KEY" \
-  --arg en "$NOTES_EN" \
-  --arg zhKey "$ZH_KEY" \
-  --arg zh "$NOTES_ZH" '
-  (if $enKey != "" then .Listings[$enKey].BaseListing.ReleaseNotes = $en else . end)
-  | (if $zhKey != "" and $zh != "" then .Listings[$zhKey].BaseListing.ReleaseNotes = $zh else . end)
-' <<<"$SUBMISSION_JSON")"
+PATCHED_FILE="$WORK_DIR/patched-submission.json"
+jq -c --slurpfile notes "$NOTES_MAP_FILE" --slurpfile plan "$PLAN_FILE" '
+  ($notes[0]) as $notesMap
+  | reduce ($plan[0][] | select(.action == "patch")) as $item (
+      .;
+      .Listings[$item.listingKey].BaseListing.ReleaseNotes = $notesMap[$item.sourceLocale]
+    )
+' "$SUBMISSION_FILE" > "$PATCHED_FILE"
 
-if [[ -n "$EN_KEY" ]]; then
-  jq -e --arg k "$EN_KEY" --arg v "$NOTES_EN" '.Listings[$k].BaseListing.ReleaseNotes == $v' >/dev/null <<<"$PATCHED_JSON" || {
-    echo "Release-notes patch did not take effect for listing '$EN_KEY'; aborting." >&2
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "$PATCHED_FILE" "$NOTES_MAP_FILE" "$PLAN_FILE" "$RELEASE_NOTES_MAX" <<'PY'
+import json
+import sys
+
+patched_path, notes_path, plan_path, max_units_raw = sys.argv[1:5]
+max_units = int(max_units_raw)
+with open(notes_path, "r", encoding="utf-8") as fh:
+    notes = json.load(fh)
+with open(plan_path, "r", encoding="utf-8") as fh:
+    plan = json.load(fh)
+with open(patched_path, "r", encoding="utf-8") as fh:
+    patched = json.load(fh)
+
+for entry in plan:
+    if entry["action"] != "patch":
+        continue
+    lkey = entry["listingKey"]
+    expected = notes[entry["sourceLocale"]]
+    actual = patched["Listings"][lkey]["BaseListing"]["ReleaseNotes"]
+    if actual != expected:
+        raise SystemExit(f"Release-notes patch did not take effect for listing '{lkey}'; aborting.")
+    u16_len = len(actual.encode("utf-16-le")) // 2
+    if u16_len > max_units:
+        raise SystemExit(
+            f"Release notes for listing '{lkey}' exceed {max_units} UTF-16 code units ({u16_len}); aborting."
+        )
+PY
+else
+  jq -e --slurpfile notes "$NOTES_MAP_FILE" --slurpfile plan "$PLAN_FILE" '
+    . as $root
+    | ($notes[0]) as $notesMap
+    | all($plan[0][] | select(.action == "patch");
+        . as $item | $root.Listings[$item.listingKey].BaseListing.ReleaseNotes == $notesMap[$item.sourceLocale]
+      )
+  ' "$PATCHED_FILE" >/dev/null || {
+    echo "Release-notes patch verification failed; aborting." >&2
     exit 1
   }
 fi
-if [[ -n "$ZH_KEY" && -n "$NOTES_ZH" ]]; then
-  jq -e --arg k "$ZH_KEY" --arg v "$NOTES_ZH" '.Listings[$k].BaseListing.ReleaseNotes == $v' >/dev/null <<<"$PATCHED_JSON" || {
-    echo "Release-notes patch did not take effect for listing '$ZH_KEY'; aborting." >&2
-    exit 1
-  }
-fi
 
-echo "Updating submission metadata (release notes) ..."
-msstore submission updateMetadata "$PRODUCT_ID" "$PATCHED_JSON"
+echo "Updating submission metadata (release notes) via stdin ..."
+msstore submission updateMetadata "$PRODUCT_ID" - < "$PATCHED_FILE"
 
 echo "Committing the submission ..."
 msstore submission publish "$PRODUCT_ID"
