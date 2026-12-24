@@ -55,7 +55,7 @@
 </div>
 
 > [!IMPORTANT]
-> **CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) est disponible !** Réécrit de zéro avec un noyau **Rust** partagé et de vraies interfaces natives — **SwiftUI + AppKit** (macOS), **WinUI 3** (Windows x64 & ARM64) et **GTK4** (Linux Wayland & X11) — offrant jusqu'à **95% de mémoire en moins**, un **démarrage inférieur à la seconde**, des paquets jusqu'à **84% plus légers** et une **mise à niveau sur place 100% fluide** depuis Kotlin 2.x.
+> **CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) est disponible !** Réécrit de zéro avec un noyau **Rust** partagé et de vraies interfaces natives — **SwiftUI + AppKit** (macOS), **WinUI 3** (Windows x64 & ARM64) et **GTK4** (Linux Wayland & X11) — offrant jusqu'à **95% de mémoire en moins**, un **démarrage inférieur à la seconde**, des paquets jusqu'à **84% plus légers** et des **mises à niveau sur place fluides** sur les canaux Kotlin 2.x pris en charge (les anciennes installations Windows `.appinstaller` auto-signées se migrent manuellement en conservant toutes vos données).
 >
 > L'ancienne base de code Kotlin Compose Desktop (**v2.x**, dernière version `2.3.2`) est archivée sur la branche [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2).
 
@@ -74,8 +74,8 @@
 
 - **⚡ Expérience native économe en mémoire** : Listes horizontales virtualisées, caches médias LRU limités en octets, plafond de décodage à 2048 px avec recadrage supérieur des captures longues et libération automatique de la mémoire au masquage des fenêtres — avec IME, navigation clavier, glisser-déposer et Wayland/HiDPI natifs.
 - **🔒 Protocol v4 (TLS 1.3 / mTLS) & connectivité renforcée** : TLS 1.3 mutuel sur port unique (`https://` / `wss://`) avec certificats P-256 par appareil, pinning SPKI SHA-256, migration automatique et verrou anti-rétrogradation (compatible v3), plus réutilisation inversée du canal WebSocket derrière NAT/pare-feu asymétriques et appairage manuel par IP ou nom d'hôte.
-- **📦 Distribution native & multi-architectures** : `.dmg` universel macOS notarié (Sparkle 2), installeur Windows Inno Setup signé Certum (`x64` & `ARM64`), `.msixbundle` Microsoft Store multi-arch (10 langues), paquets Linux APT / DNF / `.AppImage` / `.tar.gz` signés, et CLI `crosspaste` + démon `--headless` natifs en Rust avec complétions shell.
-- **🔄 Mise à niveau 100% fluide depuis la v2.x** : Mise à niveau directe sur macOS (Conveyor → Sparkle 2), Windows Portable ZIP, Microsoft Store et Linux APT/DNF — l'historique SQLite, `appConfig.json` et les appareils appairés sont conservés sans ré-appairage.
+- **📦 Distribution native & multi-architectures** : `.dmg` universel macOS notarié (Sparkle 2), installeur Windows Inno Setup signé Certum (`x64` & `ARM64`), `.msixbundle` Microsoft Store multi-arch (10 langues), dépôts Linux APT / DNF signés ainsi que des téléchargements autonomes `.AppImage` / `.tar.gz`, et CLI `crosspaste` + démon `--headless` natifs en Rust avec complétions shell.
+- **🔄 Mise à niveau fluide depuis la v2.x (canaux pris en charge)** : Mise à niveau directe sur macOS (Conveyor → Sparkle 2), Windows Portable ZIP, Microsoft Store et Linux APT/DNF — l'historique SQLite, `appConfig.json` et les appareils appairés sont conservés sans ré-appairage. Les anciennes installations Windows Conveyor `.appinstaller` auto-signées ne sont pas prises en charge en mise à niveau automatique ; migrez vers Microsoft Store, Inno Setup ou Windows Portable ZIP (vos données et appareils appairés sont conservés automatiquement).
 
 ## ✨ Fonctionnalités
 

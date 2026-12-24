@@ -55,7 +55,7 @@
 </div>
 
 > [!IMPORTANT]
-> **CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) yayınlandı!** Ortak **Rust** çekirdeği ve gerçek yerel arayüz kabuklarıyla — **SwiftUI + AppKit** (macOS), **WinUI 3** (Windows x64 & ARM64) ve **GTK4** (Linux Wayland & X11) — sıfırdan yeniden inşa edildi; **%95'e kadar daha düşük bellek kullanımı**, **saniye altı başlangıç**, **%84'e kadar daha küçük paketler** ve Kotlin 2.x'ten **%100 sorunsuz yerinde yükseltme** sunar.
+> **CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) yayınlandı!** Ortak **Rust** çekirdeği ve gerçek yerel arayüz kabuklarıyla — **SwiftUI + AppKit** (macOS), **WinUI 3** (Windows x64 & ARM64) ve **GTK4** (Linux Wayland & X11) — sıfırdan yeniden inşa edildi; **%95'e kadar daha düşük bellek kullanımı**, **saniye altı başlangıç**, **%84'e kadar daha küçük paketler** ve desteklenen Kotlin 2.x kanallarında **sorunsuz yerinde yükseltme** sunar (eski kendinden imzalı Windows `.appinstaller` kurulumları tüm veriler korunarak manuel olarak taşınır).
 >
 > Önceki Kotlin Compose Desktop kod tabanı (**v2.x**, son sürüm `2.3.2`) [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) dalında arşivlenmiştir.
 
@@ -74,8 +74,8 @@
 
 - **⚡ Bellek Odaklı Yerel Deneyim**: Sanallaştırılmış yatay kart şeritleri, bayt bütçeli LRU medya önbellekleri, 2048 px çözme sınırı ile uzun ekran görüntüsü üst dilimleme ve pencere gizlendiğinde otomatik boşta bellek geri kazanımı — yerel IME, klavye gezintisi, sürükle-bırak ve Wayland/HiDPI desteğiyle birlikte.
 - **🔒 Protocol v4 (TLS 1.3 / mTLS) ve Daha Güçlü Bağlantı**: Cihaz başına P-256 sertifikalı tek portlu karşılıklı TLS 1.3 (`https://` / `wss://`), SPKI SHA-256 sabitleme, otomatik sertifika geçişi ve sürüm düşürme karşıtı kilit (v3 ile geriye dönük uyumlu); ayrıca asimetrik NAT/güvenlik duvarları için ters WebSocket kanalı yeniden kullanımı ve IP veya ana bilgisayar adıyla manuel eşleştirme.
-- **📦 Yerel Dağıtım ve Çoklu Mimari**: Noter onaylı macOS Universal `.dmg` (Sparkle 2), Certum imzalı Windows Inno Setup (`x64` ve `ARM64`), 10 dilli Microsoft Store `.msixbundle`, imzalı Linux APT / DNF / `.AppImage` / `.tar.gz`, ayrıca kabuk tamamlamalı yerel Rust `crosspaste` CLI ve `--headless` arka plan servisi.
-- **🔄 v2.x'ten %100 Sorunsuz Yükseltme**: macOS (Conveyor → Sparkle 2), Windows Portable ZIP, Microsoft Store ve Linux APT/DNF üzerinden doğrudan yerinde yükseltme — mevcut SQLite geçmişi, `appConfig.json` ve eşleştirilmiş cihazlar yeniden eşleştirme olmadan korunur.
+- **📦 Yerel Dağıtım ve Çoklu Mimari**: Noter onaylı macOS Universal `.dmg` (Sparkle 2), Certum imzalı Windows Inno Setup (`x64` ve `ARM64`), 10 dilli Microsoft Store `.msixbundle`, imzalı Linux APT / DNF depoları ile bağımsız `.AppImage` / `.tar.gz` indirmeleri, ayrıca kabuk tamamlamalı yerel Rust `crosspaste` CLI ve `--headless` arka plan servisi.
+- **🔄 v2.x'ten Sorunsuz Yükseltme (Desteklenen Kanallar)**: macOS (Conveyor → Sparkle 2), Windows Portable ZIP, Microsoft Store ve Linux APT/DNF üzerinden doğrudan yerinde yükseltme — mevcut SQLite geçmişi, `appConfig.json` ve eşleştirilmiş cihazlar yeniden eşleştirme olmadan korunur. Eski kendinden imzalı Windows Conveyor `.appinstaller` kurulumları otomatik olarak geçiş yapmaz; lütfen Microsoft Store, Inno Setup veya Windows Portable ZIP'e geçin (verileriniz ve eşleştirilmiş cihazlarınız otomatik olarak korunur).
 
 ## ✨ Özellikler
 

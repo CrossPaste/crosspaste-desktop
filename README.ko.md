@@ -55,7 +55,7 @@
 </div>
 
 > [!IMPORTANT]
-> **CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) 정식 출시!** 공유 **Rust** 코어와 네이티브 UI 셸(**SwiftUI + AppKit** macOS, **WinUI 3** Windows x64/ARM64, **GTK4** Linux Wayland/X11)로 처음부터 다시 설계하여 **메모리 사용량 최대 95% 절감**, **1초 미만 콜드 스타트**, **패키지 크기 최대 84% 축소**, 그리고 Kotlin 2.x에서의 **100% 원활한 인플레이스 업그레이드**를 제공합니다.
+> **CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) 정식 출시!** 공유 **Rust** 코어와 네이티브 UI 셸(**SwiftUI + AppKit** macOS, **WinUI 3** Windows x64/ARM64, **GTK4** Linux Wayland/X11)로 처음부터 다시 설계하여 **메모리 사용량 최대 95% 절감**, **1초 미만 콜드 스타트**, **패키지 크기 최대 84% 축소**, 그리고 지원되는 Kotlin 2.x 채널에서의 **원활한 인플레이스 업그레이드**를 제공합니다(레거시 Windows 자체 서명 `.appinstaller` 설치본은 데이터를 유지한 채 수동 전환이 필요합니다).
 >
 > 기존 Kotlin Compose Desktop 코드베이스(**v2.x**, 최종 릴리스 `2.3.2`)는 [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) 브랜치에 아카이브되어 있습니다.
 
@@ -74,8 +74,8 @@
 
 - **⚡ 메모리 최우선 네이티브 경험**: 가상화 가로 카드 스트립, 바이트 예산 기반 LRU 미디어 캐시, 2048 px 디코딩 상한 및 긴 스크린샷 상단 슬라이싱, 창 숨김 시 유휴 메모리 자동 회수 기능을 탑재했으며, 매끄러운 네이티브 IME·키보드 내비게이션·드래그 앤 드롭·Wayland/HiDPI를 지원합니다.
 - **🔒 Protocol v4 (TLS 1.3 / mTLS) 및 강화된 연결성**: 단일 포트 상호 TLS 1.3(`https://` / `wss://`), 기기별 P-256 인증서, SPKI SHA-256 피닝, 인증서 자동 마이그레이션, 다운그레이드 방지 래칫(v3 피어와 하위 호환)을 추가했으며, 비대칭 NAT/방화벽 환경의 역방향 WebSocket 채널 재사용 및 IP/호스트명 수동 페어링을 지원합니다.
-- **📦 네이티브 배포 및 멀티 아키텍처**: 공증된 macOS Universal `.dmg`(Sparkle 2), Certum 서명 Windows Inno Setup(`x64` & `ARM64`), 10개 언어 Microsoft Store `.msixbundle`, 서명된 Linux APT / DNF / `.AppImage` / `.tar.gz`, 셸 자동 완성을 포함한 네이티브 Rust `crosspaste` CLI 및 `--headless` 데몬을 제공합니다.
-- **🔄 v2.x에서 100% 원활한 업그레이드**: macOS(Conveyor → Sparkle 2), Windows 포터블 ZIP, Microsoft Store, Linux APT/DNF에서 바로 인플레이스 업그레이드되며, 기존 SQLite 기록·`appConfig.json`·페어링 기기가 재페어링 없이 유지됩니다.
+- **📦 네이티브 배포 및 멀티 아키텍처**: 공증된 macOS Universal `.dmg`(Sparkle 2), Certum 서명 Windows Inno Setup(`x64` & `ARM64`), 10개 언어 Microsoft Store `.msixbundle`, 서명된 Linux APT / DNF 저장소 및 독립형 `.AppImage` / `.tar.gz` 다운로드, 셸 자동 완성을 포함한 네이티브 Rust `crosspaste` CLI 및 `--headless` 데몬을 제공합니다.
+- **🔄 v2.x에서 원활한 업그레이드 (지원 채널)**: macOS(Conveyor → Sparkle 2), Windows 포터블 ZIP, Microsoft Store, Linux APT/DNF에서 바로 인플레이스 업그레이드되며, 기존 SQLite 기록·`appConfig.json`·페어링 기기가 재페어링 없이 유지됩니다. 레거시 Windows Conveyor 자체 서명 `.appinstaller` 설치본은 자동 업그레이드 브리지가 지원되지 않으므로 Microsoft Store, Inno Setup 또는 Windows 포터블 ZIP으로 이전해 주세요(기존 데이터와 페어링 기기는 자동으로 보존됩니다).
 
 ## ✨ 주요 기능
 

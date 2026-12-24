@@ -55,7 +55,7 @@
 </div>
 
 > [!IMPORTANT]
-> **CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) 现已正式发布！** 基于共享 **Rust** 核心与三端真原生 UI（macOS **SwiftUI + AppKit**、Windows **WinUI 3** x64/ARM64、Linux **GTK4** Wayland/X11）彻底重构——**后台内存最高降低 95%**、**亚秒级冷启动**、**安装包最高瘦身 84%**，并支持从 Kotlin 2.x **100% 无损就地升级**。
+> **CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) 现已正式发布！** 基于共享 **Rust** 核心与三端真原生 UI（macOS **SwiftUI + AppKit**、Windows **WinUI 3** x64/ARM64、Linux **GTK4** Wayland/X11）彻底重构——**后台内存最高降低 95%**、**亚秒级冷启动**、**安装包最高瘦身 84%**，并支持受支持的 Kotlin 2.x 渠道**无损就地升级**（旧版 Windows 自签名 `.appinstaller` 需手动迁移并保留全部数据）。
 >
 > 原有 Kotlin Compose Desktop 代码库（**v2.x**，终版 `2.3.2`）已归档保留在 [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) 分支。
 
@@ -74,8 +74,8 @@
 
 - **⚡ 极致内存与真原生体验**：全平台落地卡片列表虚拟化、有界字节预算 LRU 媒体缓存、2048 px 解码上限与长截图顶部切片，以及隐藏窗口自动销毁视图树与空闲内存回收；键盘导航、中文/CJK 输入法（IME）、拖拽与高分屏/Wayland 体验全面原生化。
 - **🔒 同步协议 v4（TLS 1.3 / mTLS）与更稳连接**：新增单端口 TLS 1.3 双向证书认证（`https://` / `wss://`）、每设备独立 P-256 证书、SPKI SHA-256 指纹固定、已配对设备无感自动升级及防降级棘轮（无缝兼容 v3 设备）；同时支持复用发起端 WebSocket 反向通道穿越非对称防火墙/NAT，以及按 IP 或主机名手动配对。
-- **📦 全平台原生分发与多架构覆盖**：提供公证版 macOS Universal `.dmg`（Sparkle 2）、Certum 签名 Windows Inno Setup 安装包（`x64` 与 `ARM64`）、支持 10 国语言的 Microsoft Store 多架构 `.msixbundle`、签名 Linux APT / DNF / `.AppImage` / `.tar.gz`，以及原生 Rust `crosspaste` CLI 与 `--headless` 守护进程（自带 Shell 自动补全）。
-- **🔄 从 2.x 100% 无损就地升级**：macOS（Conveyor → Sparkle 2）、Windows 便携版 ZIP、Microsoft Store 与 Linux APT/DNF 均支持直接就地升级，完整保留 SQLite 历史记录、`appConfig.json` 与已配对设备，无需重新配对。
+- **📦 全平台原生分发与多架构覆盖**：提供公证版 macOS Universal `.dmg`（Sparkle 2）、Certum 签名 Windows Inno Setup 安装包（`x64` 与 `ARM64`）、支持 10 国语言的 Microsoft Store 多架构 `.msixbundle`、已签名的 Linux APT / DNF 仓库以及独立的 `.AppImage` / `.tar.gz` 下载包，并内置原生 Rust `crosspaste` CLI 与 `--headless` 守护进程（自带 Shell 自动补全）。
+- **🔄 从 2.x 无损就地升级（受支持渠道）**：macOS（Conveyor → Sparkle 2）、Windows 便携版 ZIP、Microsoft Store 与 Linux APT/DNF 均支持直接就地升级，完整保留 SQLite 历史记录、`appConfig.json` 与已配对设备，无需重新配对。旧版 Windows Conveyor 自签名 `.appinstaller` 不支持自动桥接升级，请手动迁移至 Microsoft Store、Inno Setup 或 Windows 便携版 ZIP（原有数据与已配对设备会自动保留）。
 
 ## ✨ 特性
 

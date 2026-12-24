@@ -55,7 +55,7 @@
 </div>
 
 > [!IMPORTANT]
-> **CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) 現已正式發布！** 基於共享 **Rust** 核心與三端真原生 UI（macOS **SwiftUI + AppKit**、Windows **WinUI 3** x64/ARM64、Linux **GTK4** Wayland/X11）徹底重構——**背景記憶體最高降低 95%**、**亞秒級冷啟動**、**安裝包最高瘦身 84%**，並支援從 Kotlin 2.x **100% 無損就地升級**。
+> **CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) 現已正式發布！** 基於共享 **Rust** 核心與三端真原生 UI（macOS **SwiftUI + AppKit**、Windows **WinUI 3** x64/ARM64、Linux **GTK4** Wayland/X11）徹底重構——**背景記憶體最高降低 95%**、**亞秒級冷啟動**、**安裝包最高瘦身 84%**，並支援受支援的 Kotlin 2.x 管道**無損就地升級**（舊版 Windows 自簽署 `.appinstaller` 需手動遷移並保留全部資料）。
 >
 > 原有 Kotlin Compose Desktop 程式碼庫（**v2.x**，終版 `2.3.2`）已歸檔保留於 [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) 分支。
 
@@ -74,8 +74,8 @@
 
 - **⚡ 極致記憶體與真原生體驗**：全平台實作卡片列表虛擬化、有界位元組預算 LRU 媒體快取、2048 px 解碼上限與長截圖頂部切片，以及隱藏視窗自動銷毀檢視樹與閒置記憶體回收；鍵盤導覽、中文/CJK 輸入法（IME）、拖曳與高解析度螢幕／Wayland 體驗全面原生化。
 - **🔒 同步協定 v4（TLS 1.3 / mTLS）與更穩連線**：新增單一連接埠 TLS 1.3 雙向憑證認證（`https://` / `wss://`）、每裝置獨立 P-256 憑證、SPKI SHA-256 指紋固定、已配對裝置無感自動升級及防降級棘輪（無縫相容 v3 裝置）；同時支援複用發起端 WebSocket 反向通道穿越非對稱防火牆/NAT，以及依 IP 或主機名稱手動配對。
-- **📦 全平台原生分發與多架構涵蓋**：提供公證版 macOS Universal `.dmg`（Sparkle 2）、Certum 簽署 Windows Inno Setup 安裝程式（`x64` 與 `ARM64`）、支援 10 國語言的 Microsoft Store 多架構 `.msixbundle`、簽署 Linux APT / DNF / `.AppImage` / `.tar.gz`，以及原生 Rust `crosspaste` CLI 與 `--headless` 守護程式（內建 Shell 自動補完）。
-- **🔄 從 2.x 100% 無損就地升級**：macOS（Conveyor → Sparkle 2）、Windows 可攜版 ZIP、Microsoft Store 與 Linux APT/DNF 皆支援直接就地升級，完整保留 SQLite 歷史紀錄、`appConfig.json` 與已配對裝置，無須重新配對。
+- **📦 全平台原生分發與多架構涵蓋**：提供公證版 macOS Universal `.dmg`（Sparkle 2）、Certum 簽署 Windows Inno Setup 安裝程式（`x64` 與 `ARM64`）、支援 10 國語言的 Microsoft Store 多架構 `.msixbundle`、已簽署的 Linux APT / DNF 套件庫以及獨立的 `.AppImage` / `.tar.gz` 下載包，並內建原生 Rust `crosspaste` CLI 與 `--headless` 守護程式（內建 Shell 自動補完）。
+- **🔄 從 2.x 無損就地升級（受支援管道）**：macOS（Conveyor → Sparkle 2）、Windows 可攜版 ZIP、Microsoft Store 與 Linux APT/DNF 皆支援直接就地升級，完整保留 SQLite 歷史紀錄、`appConfig.json` 與已配對裝置，無須重新配對。舊版 Windows Conveyor 自簽署 `.appinstaller` 不支援自動橋接升級，請手動遷移至 Microsoft Store、Inno Setup 或 Windows 可攜版 ZIP（既有資料與已配對裝置會自動保留）。
 
 ## ✨ 特色
 

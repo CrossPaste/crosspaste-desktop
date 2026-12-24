@@ -55,7 +55,7 @@
 </div>
 
 > [!IMPORTANT]
-> **CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) ist jetzt verfügbar!** Von Grund auf mit einem gemeinsamen **Rust**-Kern und echten nativen UI-Shells neu entwickelt — **SwiftUI + AppKit** (macOS), **WinUI 3** (Windows x64 & ARM64) und **GTK4** (Linux Wayland & X11) — für bis zu **95% weniger Speicherverbrauch**, **Start unter einer Sekunde**, bis zu **84% kleinere Pakete** und ein **100% nahtloses In-Place-Upgrade** von Kotlin 2.x.
+> **CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) ist jetzt verfügbar!** Von Grund auf mit einem gemeinsamen **Rust**-Kern und echten nativen UI-Shells neu entwickelt — **SwiftUI + AppKit** (macOS), **WinUI 3** (Windows x64 & ARM64) und **GTK4** (Linux Wayland & X11) — für bis zu **95% weniger Speicherverbrauch**, **Start unter einer Sekunde**, bis zu **84% kleinere Pakete** und **nahtlose In-Place-Upgrades** auf unterstützten Kotlin-2.x-Kanälen (ältere selbstsignierte Windows-`.appinstaller`-Installationen werden manuell unter Beibehaltung aller Daten migriert).
 >
 > Die bisherige Kotlin-Compose-Desktop-Codebasis (**v2.x**, letztes Release `2.3.2`) ist im Branch [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) archiviert.
 
@@ -74,8 +74,8 @@
 
 - **⚡ Speichereffiziente native Oberfläche**: Virtualisierte horizontale Kartenleisten, byte-begrenzte LRU-Mediencaches, 2048 px Decodierungslimit samt Top-Slicing langer Screenshots und automatische Speicherfreigabe beim Ausblenden von Fenstern — kombiniert mit nativem IME, Tastaturnavigation, Drag-and-Drop sowie Wayland/HiDPI.
 - **🔒 Protocol v4 (TLS 1.3 / mTLS) & stabilere Verbindungen**: Mutual TLS 1.3 über einen einzigen Port (`https://` / `wss://`) mit gerätespezifischen P-256-Zertifikaten, SPKI-SHA-256-Pinning, automatischer Zertifikatsmigration und Anti-Downgrade-Ratchet (abwärtskompatibel zu v3), plus umgekehrte WebSocket-Kanalwiederverwendung bei asymmetrischen NATs/Firewalls und manuelle Kopplung per IP oder Hostname.
-- **📦 Native Verteilung & Multi-Architektur**: Beglaubigtes macOS Universal-`.dmg` (Sparkle 2), Certum-signiertes Windows Inno Setup (`x64` & `ARM64`), Multi-Arch Microsoft Store `.msixbundle` (10 Sprachen), signierte Linux-Pakete für APT / DNF / `.AppImage` / `.tar.gz` sowie native Rust-CLI `crosspaste` und `--headless`-Daemon mit Shell-Vervollständigungen.
-- **🔄 100% nahtloses Upgrade von v2.x**: Direktes In-Place-Upgrade unter macOS (Conveyor → Sparkle 2), Windows Portable ZIP, Microsoft Store und Linux APT/DNF — SQLite-Verlauf, `appConfig.json` und gekoppelte Geräte bleiben ohne erneutes Koppeln erhalten.
+- **📦 Native Verteilung & Multi-Architektur**: Beglaubigtes macOS Universal-`.dmg` (Sparkle 2), Certum-signiertes Windows Inno Setup (`x64` & `ARM64`), Multi-Arch Microsoft Store `.msixbundle` (10 Sprachen), signierte Linux-Repositorys für APT / DNF sowie eigenständige `.AppImage`- / `.tar.gz`-Downloads und native Rust-CLI `crosspaste` samt `--headless`-Daemon mit Shell-Vervollständigungen.
+- **🔄 Nahtloses Upgrade von v2.x (unterstützte Kanäle)**: Direktes In-Place-Upgrade unter macOS (Conveyor → Sparkle 2), Windows Portable ZIP, Microsoft Store und Linux APT/DNF — SQLite-Verlauf, `appConfig.json` und gekoppelte Geräte bleiben ohne erneutes Koppeln erhalten. Ältere selbstsignierte Windows-Conveyor-`.appinstaller`-Installationen werden nicht automatisch überbrückt; bitte wechsle zum Microsoft Store, Inno Setup oder Windows Portable ZIP (alle Daten und gekoppelten Geräte bleiben automatisch erhalten).
 
 ## ✨ Funktionen
 

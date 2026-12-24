@@ -55,7 +55,7 @@
 </div>
 
 > [!IMPORTANT]
-> **CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) 正式リリース！** 共通の **Rust** コアと真のネイティブ UI（macOS **SwiftUI + AppKit**、Windows **WinUI 3** x64/ARM64、Linux **GTK4** Wayland/X11）で一から再構築。**メモリ使用量を最大 95% 削減**、**1 秒未満の高速起動**、**パッケージサイズ最大 84% 削減**を実現し、Kotlin 2.x から **100% シームレスなインプレースアップグレード**に対応しています。
+> **CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) 正式リリース！** 共通の **Rust** コアと真のネイティブ UI（macOS **SwiftUI + AppKit**、Windows **WinUI 3** x64/ARM64、Linux **GTK4** Wayland/X11）で一から再構築。**メモリ使用量を最大 95% 削減**、**1 秒未満の高速起動**、**パッケージサイズ最大 84% 削減**を実現し、対応する Kotlin 2.x チャネルからの**シームレスなインプレースアップグレード**に対応しています（旧 Windows 自己署名 `.appinstaller` 版はデータを保持したまま手動移行が必要です）。
 >
 > 従来の Kotlin Compose Desktop コードベース（**v2.x**、最終リリース `2.3.2`）は [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) ブランチにアーカイブされています。
 
@@ -74,8 +74,8 @@
 
 - **⚡ メモリ重視のネイティブ体験**：仮想化カードストリップ、バイト予算付き LRU メディアキャッシュ、2048 px デコード上限と縦長スクショ上部スライス、ウィンドウ非表示時のアイドルメモリ自動回収を搭載。ネイティブ IME・キーボード操作・ドラッグ＆ドロップ・Wayland / HiDPI にも対応します。
 - **🔒 Protocol v4 (TLS 1.3 / mTLS) と接続性強化**：単一ポートの相互 TLS 1.3（`https://` / `wss://`）、デバイスごとの P-256 証明書、SPKI SHA-256 ピニング、証明書の自動移行、ダウングレード防止ラチェット（v3 ピアとも後方互換）を導入。さらに非対称 NAT / ファイアウォール越しの逆方向 WebSocket チャネル再利用や IP・ホスト名での手動ペアリングに対応しました。
-- **📦 ネイティブ配布とマルチアーキテクチャ**：公証済み macOS Universal `.dmg`（Sparkle 2）、Certum 署名済み Windows Inno Setup（`x64` / `ARM64`）、10 言語対応 Microsoft Store `.msixbundle`、署名済み Linux APT / DNF / `.AppImage` / `.tar.gz`、およびシェル補完付きネイティブ Rust `crosspaste` CLI・`--headless` デーモンを提供します。
-- **🔄 v2.x からの 100% シームレスな移行**：macOS（Conveyor → Sparkle 2）、Windows ポータブル ZIP、Microsoft Store、Linux APT / DNF でそのままインプレース更新可能。既存の SQLite 履歴、`appConfig.json`、ペアリング済みデバイスが再ペアリングなしで保持されます。
+- **📦 ネイティブ配布とマルチアーキテクチャ**：公証済み macOS Universal `.dmg`（Sparkle 2）、Certum 署名済み Windows Inno Setup（`x64` / `ARM64`）、10 言語対応 Microsoft Store `.msixbundle`、署名済み Linux APT / DNF リポジトリおよび単体配布の `.AppImage` / `.tar.gz`、さらにシェル補完付きネイティブ Rust `crosspaste` CLI・`--headless` デーモンを提供します。
+- **🔄 v2.x からのシームレスな移行（対応チャネル）**：macOS（Conveyor → Sparkle 2）、Windows ポータブル ZIP、Microsoft Store、Linux APT / DNF でそのままインプレース更新可能。既存の SQLite 履歴、`appConfig.json`、ペアリング済みデバイスが再ペアリングなしで保持されます。旧 Windows Conveyor 自己署名 `.appinstaller` 版は自動ブリッジ非対応のため、Microsoft Store・Inno Setup・Windows ポータブル ZIP へ手動移行してください（データとペアリング済みデバイスは自動で保持されます）。
 
 ## ✨ 主な機能
 
