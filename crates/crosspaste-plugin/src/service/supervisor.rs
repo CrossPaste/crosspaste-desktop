@@ -501,44 +501,20 @@ async fn run_coordinator(
                             let _ = reply.send(Err("service plugin supervisor is not running".to_owned()));
                             continue;
                         };
-                        let plugins = ctx.repository.current_plugins();
-                        let env = ctx.repository.environment();
-                        let Some(spec) = plugins.iter().find_map(|plugin| {
-                            if plugin.directory != directory {
-                                return None;
-                            }
-                            let manifest = plugin.manifest.as_ref()?;
-                            if !manifest.is_service() || !plugin.is_runnable() {
-                                return None;
-                            }
-                            let platform = plugin.platform(env)?;
-                            if platform.command.is_empty() {
-                                return None;
-                            }
-                            let language = ctx
-                                .language
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .clone();
-                            Some(DesiredServiceSpec {
-                                fingerprint: LaunchFingerprint {
-                                    directory: plugin.directory.clone(),
-                                    plugin_id: manifest.id.clone(),
-                                    plugin_version: manifest.version.clone(),
-                                    command: platform.command.clone(),
-                                    capabilities: manifest.capabilities.clone(),
-                                    service_config: manifest.effective_service_config(),
-                                },
-                                display_name: manifest.display_name(&language).to_owned(),
-                            })
-                        }) else {
+                        if resolve_desired_service_spec(&ctx, &directory).is_none() {
                             let _ = reply.send(Err("service plugin is not enabled and runnable".to_owned()));
                             continue;
-                        };
+                        }
                         if let Some(worker) = workers.remove(&directory) {
                             let _ = worker.cmd_tx.send(WorkerCommand::Stop(ShutdownReason::Reload)).await;
                             let _ = worker.handle.await;
                         }
+                        // Re-check repository state after waiting for the old worker to stop so a
+                        // concurrent disable/reload/uninstall during shutdown cannot respawn it.
+                        let Some(spec) = resolve_desired_service_spec(&ctx, &directory) else {
+                            let _ = reply.send(Err("service plugin is no longer enabled and runnable".to_owned()));
+                            continue;
+                        };
                         let (cmd_tx, cmd_rx) = mpsc::channel(WORKER_CHANNEL_CAPACITY);
                         let worker_ctx = ctx.clone();
                         let endpoint = endpoint.to_owned();
@@ -575,6 +551,43 @@ async fn run_coordinator(
             }
         }
     }
+}
+
+fn resolve_desired_service_spec(
+    ctx: &CoordinatorContext,
+    directory: &Path,
+) -> Option<DesiredServiceSpec> {
+    let plugins = ctx.repository.current_plugins();
+    let env = ctx.repository.environment();
+    plugins.iter().find_map(|plugin| {
+        if plugin.directory != directory {
+            return None;
+        }
+        let manifest = plugin.manifest.as_ref()?;
+        if !manifest.is_service() || !plugin.is_runnable() {
+            return None;
+        }
+        let platform = plugin.platform(env)?;
+        if platform.command.is_empty() {
+            return None;
+        }
+        let language = ctx
+            .language
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        Some(DesiredServiceSpec {
+            fingerprint: LaunchFingerprint {
+                directory: plugin.directory.clone(),
+                plugin_id: manifest.id.clone(),
+                plugin_version: manifest.version.clone(),
+                command: platform.command.clone(),
+                capabilities: manifest.capabilities.clone(),
+                service_config: manifest.effective_service_config(),
+            },
+            display_name: manifest.display_name(&language).to_owned(),
+        })
+    })
 }
 
 async fn stop_all_workers(workers: &mut HashMap<PathBuf, ManagedWorker>, reason: ShutdownReason) {
@@ -2327,5 +2340,81 @@ done
 
         supervisor.stop().await;
         assert_eq!(registry.active_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn manual_restart_aborts_if_disabled_during_slow_shutdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugins_dir = tmp.path().join("plugins");
+        let count_file = tmp.path().join("starts.log");
+        let stopping_marker = tmp.path().join("stopping");
+        let script = format!(
+            r#"
+IFS= read -r _
+echo start >> "{count}"
+printf '{{"type":"ready","summary":"up"}}\n'
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"shutdown"'*)
+      : > "{stopping}"
+      sleep 0.25
+      exit 0
+      ;;
+  esac
+done
+"#,
+            count = count_file.display(),
+            stopping = stopping_marker.display()
+        );
+        let dir = write_service_plugin(
+            &plugins_dir,
+            "slow-stop",
+            "com.example.slowstop",
+            "1.0.0",
+            &script,
+            "onFailure",
+            1500,
+        );
+        let (repo, registry, supervisor) =
+            make_supervisor(tmp.path().to_path_buf(), ServiceSupervisorTiming::default());
+        let supervisor = Arc::new(supervisor);
+        supervisor.start("/tmp/test-plugin.sock".to_owned());
+        enable_plugin(&repo, &dir).await;
+        wait_for_state(&supervisor, &dir, |s| {
+            s.state == ServiceLifecycleState::Running
+        })
+        .await;
+
+        let sup_for_restart = supervisor.clone();
+        let dir_for_restart = dir.clone();
+        let restart_task =
+            tokio::spawn(async move { sup_for_restart.restart(&dir_for_restart).await });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !stopping_marker.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("old worker should enter shutdown before disabling");
+
+        repo.set_enabled(&dir, false, None).await;
+        let restart_result = restart_task.await.unwrap();
+        assert!(
+            restart_result.is_err(),
+            "restart must fail instead of respawning a disabled plugin"
+        );
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let starts = std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(starts, 1, "disabled plugin must not be respawned");
+        assert_eq!(registry.active_count(), 0);
+        let final_state = supervisor.current_states()[&dir].clone();
+        assert_eq!(final_state.state, ServiceLifecycleState::Stopped);
+
+        supervisor.stop().await;
     }
 }

@@ -13,9 +13,11 @@ Desktop supports two runtimes:
    directory).
 2. Copy the plugin into its own sub-folder, e.g. `plugins/uppercase/manifest.json`.
 3. Click **Reload plugins**, then turn the plugin on. Plugins start disabled; enabling one asks for confirmation and
-   shows the network hosts (and, for `service` plugins, declared capabilities) it requests. Replacing a plugin with a
-   different `version`, `runtime`, `pasteTypes`, `hosts`, or `capabilities` turns it off again or dismisses an open
-   consent dialog until you re-confirm.
+   shows the network hosts (and, for `service` plugins, declared capabilities) it requests.
+   - **Persisted approval (enabled plugins):** replacing an enabled plugin with a different `version`, `runtime`, or
+     `capabilities` turns it off again on reload until you re-confirm.
+   - **Pending consent dialog:** if `version`, `runtime`, `pasteTypes`, `hosts`, or `capabilities` change while the
+     enable confirmation dialog is open, the dialog is dismissed and the stale approval is rejected.
 
 CrossPaste ships one plugin, **Translate** (a submenu of target languages; the source language is detected), and
 copies it into the plugin folder on first launch (disabled, like any

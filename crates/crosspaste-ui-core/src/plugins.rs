@@ -177,6 +177,7 @@ pub struct PluginsService {
 }
 
 impl PluginsService {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         repository: Arc<PluginRepository>,
         runner: Arc<ProcessPluginRunner>,
@@ -185,6 +186,9 @@ impl PluginsService {
         localization: Arc<LocalizationService>,
         notifications: Arc<NotificationService>,
         runtime: Handle,
+        pre_subscribed_notifications: Option<
+            broadcast::Receiver<crosspaste_app::plugin::ServicePluginNotification>,
+        >,
     ) -> Arc<Self> {
         let next_revision = Arc::new(AtomicU64::new(1));
         let initial = build_snapshot(
@@ -215,7 +219,8 @@ impl PluginsService {
         let weak = Arc::downgrade(&service);
         let mut repo_rx = service.repository.subscribe();
         let mut service_states_rx = service.supervisor.subscribe_states();
-        let mut service_notify_rx = service.supervisor.subscribe_notifications();
+        let mut service_notify_rx = pre_subscribed_notifications
+            .unwrap_or_else(|| service.supervisor.subscribe_notifications());
         let mut locale_rx = service.localization.subscribe_watch();
         let mut cancel_rx = service.host_cancel_tx.subscribe();
         let watcher = runtime.spawn(async move {
@@ -646,16 +651,35 @@ impl PluginsService {
         plugins: &[LocalPlugin],
         service_states: &HashMap<std::path::PathBuf, ServicePluginRuntimeState>,
     ) -> PluginListSnapshot {
-        let rev = self.next_revision.fetch_add(1, Ordering::Relaxed);
-        let snapshot = build_snapshot(
-            rev,
-            &self.repository.plugins_directory(),
-            plugins,
-            service_states,
-            &self.localization,
-        );
-        let _ = self.snapshot_tx.send_replace(snapshot.clone());
-        snapshot
+        let plugins_dir = self
+            .repository
+            .plugins_directory()
+            .to_string_lossy()
+            .into_owned();
+        let language = self.localization.current_locale().legacy_code;
+        let items: Vec<PluginItemViewModel> = plugins
+            .iter()
+            .map(|plugin| {
+                map_plugin_view_model(
+                    plugin,
+                    service_states.get(&plugin.directory),
+                    &language,
+                    &self.localization,
+                )
+            })
+            .collect();
+        self.snapshot_tx.send_if_modified(|current| {
+            // Suppress updates that only changed diagnostic-only state such as `recent_stderr`
+            // so native shells do not rebuild their entire Plugins page on every log line.
+            if current.plugins_directory == plugins_dir && current.plugins == items {
+                return false;
+            }
+            current.revision = self.next_revision.fetch_add(1, Ordering::Relaxed);
+            current.plugins_directory = plugins_dir;
+            current.plugins = items;
+            true
+        });
+        self.snapshot_tx.borrow().clone()
     }
 }
 
@@ -1435,6 +1459,7 @@ mod tests {
             localization,
             notifications,
             rt.handle().clone(),
+            None,
         );
 
         let loaded = service.reload().unwrap();
@@ -1608,6 +1633,7 @@ done
             localization,
             notifications,
             rt.handle().clone(),
+            None,
         );
 
         let _enter = rt.enter();
@@ -1673,6 +1699,254 @@ done
             );
             std::thread::sleep(Duration::from_millis(15));
         }
+
+        rt.block_on(supervisor.stop());
+        service.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_service_notification_is_buffered_until_first_ui_subscriber_and_stderr_is_suppressed()
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        use crosspaste_app::paste::paste_release_service::PasteReleaseService;
+        use crosspaste_app::paste::plugin::process_plugin::process_plugins;
+        use crosspaste_app::plugin::{
+            MANIFEST_FILE_NAME, PluginSessionRegistry, ProcessPluginExecutor, RUNTIME_SERVICE,
+            plugin_extra_path_dirs,
+        };
+        use crosspaste_core::app_info::AppInfo;
+        use crosspaste_storage::Database;
+        use crosspaste_storage::paste::{SqlPasteDao, SqlPasteTagDao};
+        use crosspaste_storage::path::UserDataPathProvider;
+        use crosspaste_storage::plugin::PluginStateDao;
+
+        struct ToastCapture(Mutex<Vec<String>>);
+        impl crate::notifications::NotificationListener for ToastCapture {
+            fn on_notification(&self, notification: crate::notifications::UiNotification) {
+                self.0.lock().unwrap().push(notification.title);
+            }
+        }
+
+        struct SnapshotCounter(AtomicU64);
+        impl PluginsListener for SnapshotCounter {
+            fn on_plugins_changed(&self, _snapshot: PluginListSnapshot) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let log_trigger = dir.path().join("emit-stderr");
+        let plugin_dir = dir.path().join("plugins").join("boot-svc");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let script_path = plugin_dir.join("run.sh");
+        let script = format!(
+            r#"#!/bin/sh
+IFS= read -r _
+printf '{{"type":"ready","summary":"online"}}\n'
+printf '{{"type":"notify","level":"warning","title":"Boot Notice","message":"early"}}\n'
+while [ ! -f "{trigger}" ]; do sleep 0.01; done
+printf 'diag-1\n' >&2
+printf 'diag-2\n' >&2
+printf 'diag-3\n' >&2
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"shutdown"'*) exit 0 ;;
+  esac
+done
+"#,
+            trigger = log_trigger.display()
+        );
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manifest_json = serde_json::json!({
+            "id": "com.example.bootsvc",
+            "version": "1.0.0",
+            "name": { "en": "Boot Service" },
+            "runtime": "service",
+            "capabilities": [],
+            "platforms": {
+                "macos": { "command": ["/bin/sh", "run.sh"] },
+                "linux": { "command": ["/bin/sh", "run.sh"] }
+            }
+        });
+        std::fs::write(
+            plugin_dir.join(MANIFEST_FILE_NAME),
+            serde_json::to_string(&manifest_json).unwrap(),
+        )
+        .unwrap();
+
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        let provider = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let app_info = AppInfo {
+            app_instance_id: "app".into(),
+            app_version: "3.0.0".into(),
+            app_revision: "rev".into(),
+            user_name: "user".into(),
+            pairing_version: None,
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
+        };
+        let paste_dao = Arc::new(SqlPasteDao::new(
+            app_info,
+            database.clone(),
+            provider.clone(),
+        ));
+        let tag_dao = Arc::new(SqlPasteTagDao::new(database.clone()));
+        let state_dao = Arc::new(PluginStateDao::new(database.clone()));
+        let release = Arc::new(PasteReleaseService::new(
+            paste_dao.clone(),
+            provider.clone(),
+            process_plugins(1 << 20, provider.clone()),
+        ));
+        let paste_service =
+            crate::build_test_paste_service("app", database, paste_dao, provider.clone());
+        let env = PluginEnvironment::desktop_default(
+            crosspaste_app::platform_utils::platform().clone(),
+            "3.0.0",
+        );
+        let repo = Arc::new(PluginRepository::with_requirement_checker(
+            env,
+            state_dao,
+            provider.clone(),
+            Arc::new(|_| Vec::new()),
+        ));
+        let extra_dirs = plugin_extra_path_dirs(&repo.environment().platform);
+        let executor = ProcessPluginExecutor::new(extra_dirs);
+        let paste_sink = Arc::new(crosspaste_app::paste::AppPluginPasteSink::new(
+            release, None,
+        ));
+        let runner = Arc::new(ProcessPluginRunner::new(
+            "app".into(),
+            repo.environment().clone(),
+            executor,
+            paste_sink,
+            tag_dao,
+            provider.clone(),
+        ));
+        let registry = Arc::new(PluginSessionRegistry::new());
+        let supervisor = Arc::new(ServicePluginSupervisor::new(
+            repo.clone(),
+            registry,
+            provider,
+        ));
+
+        // Simulate AppHost::start_with_single_instance: pre-subscribe before supervisor starts,
+        // and let the service emit its startup notification BEFORE PluginsService or UI listeners exist.
+        let pre_subscribed = supervisor.subscribe_notifications();
+        let _enter = rt.enter();
+        supervisor.start("/tmp/boot-svc.sock".to_owned());
+        drop(_enter);
+        rt.block_on(async {
+            repo.reload().await;
+            let approval = PluginEnableApproval {
+                id: "com.example.bootsvc".into(),
+                version: "1.0.0".into(),
+                runtime: RUNTIME_SERVICE.to_owned(),
+                paste_types: Vec::new(),
+                hosts: Vec::new(),
+                capabilities: Vec::new(),
+            };
+            repo.set_enabled(&plugin_dir, true, Some(&approval)).await;
+            let mut rx = supervisor.subscribe_states();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if rx
+                        .borrow()
+                        .get(&plugin_dir)
+                        .is_some_and(|s| s.state == ServiceLifecycleState::Running)
+                    {
+                        break;
+                    }
+                    rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("service plugin must reach Running");
+        });
+
+        let localization = Arc::new(LocalizationService::new(Some("en"), rt.handle().clone()));
+        let notifications = Arc::new(NotificationService::new(rt.handle().clone()));
+        let service = PluginsService::new(
+            repo,
+            runner,
+            supervisor.clone(),
+            paste_service,
+            localization,
+            notifications.clone(),
+            rt.handle().clone(),
+            Some(pre_subscribed),
+        );
+
+        // Give PluginsService a moment to forward the early notification into NotificationService
+        // before any UI listener is attached.
+        std::thread::sleep(Duration::from_millis(80));
+        let first_listener = Arc::new(ToastCapture(Mutex::new(Vec::new())));
+        let _first_sub = notifications.subscribe(first_listener.clone());
+        let second_listener = Arc::new(ToastCapture(Mutex::new(Vec::new())));
+        let _second_sub = notifications.subscribe(second_listener.clone());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if first_listener
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t == "Boot Notice")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first UI listener must receive buffered startup notification"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(first_listener.0.lock().unwrap().len(), 1);
+        assert!(
+            second_listener.0.lock().unwrap().is_empty(),
+            "second subscriber must not replay already-drained startup buffer"
+        );
+
+        // Verify diagnostic stderr updates do not bump revision or notify UI subscribers.
+        let counter = Arc::new(SnapshotCounter(AtomicU64::new(0)));
+        let _plugins_sub = service.subscribe(counter.clone());
+        let initial_rev = service.current_snapshot().revision;
+        let initial_count = counter.0.load(Ordering::SeqCst);
+        std::fs::write(&log_trigger, b"go").unwrap();
+
+        let stderr_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let lines = supervisor
+                .current_states()
+                .get(&plugin_dir)
+                .map(|s| s.recent_stderr.len())
+                .unwrap_or(0);
+            if lines >= 3 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < stderr_deadline,
+                "timed out waiting for stderr lines (got {lines})"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            service.current_snapshot().revision,
+            initial_rev,
+            "stderr-only updates must not bump plugin snapshot revision"
+        );
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst),
+            initial_count,
+            "stderr-only updates must not trigger plugin snapshot notifications"
+        );
 
         rt.block_on(supervisor.stop());
         service.shutdown();

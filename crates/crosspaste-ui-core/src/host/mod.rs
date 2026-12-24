@@ -95,6 +95,7 @@ impl AppHost {
         single: SingleInstanceBootstrap,
         options: ServiceHostOptions,
     ) -> Result<Self, UiError> {
+        let mut plugin_notify_rx = None;
         let service_host = ServiceHost::start_with_options_before_start(
             LaunchMode::Gui,
             single,
@@ -106,12 +107,20 @@ impl AppHost {
                     app.plugin_supervisor()
                         .set_initial_language(&info.legacy_code);
                 }
+                // Subscribe before `start_service_plugins` runs so immediate startup notices from
+                // enabled service plugins are captured and forwarded to NotificationService.
+                plugin_notify_rx = Some(app.plugin_supervisor().subscribe_notifications());
             },
         )?;
-        Self::from_service_host(service_host)
+        Self::from_service_host(service_host, plugin_notify_rx)
     }
 
-    fn from_service_host(service_host: ServiceHost) -> Result<Self, UiError> {
+    fn from_service_host(
+        service_host: ServiceHost,
+        pre_subscribed_plugin_notifications: Option<
+            tokio::sync::broadcast::Receiver<crosspaste_app::plugin::ServicePluginNotification>,
+        >,
+    ) -> Result<Self, UiError> {
         let sync_status = SyncStatus::from(service_host.sync_state());
         let app_instance_id = service_host.app_instance_id().to_owned();
         let user_dir = service_host.user_dir().to_path_buf();
@@ -192,6 +201,7 @@ impl AppHost {
             localization.clone(),
             notifications.clone(),
             runtime.clone(),
+            pre_subscribed_plugin_notifications,
         );
         let history = Arc::new(HistoryService::new(paste_service, runtime.clone()));
         let storage_transfer = Arc::new(StorageTransferCoordinator::new(
