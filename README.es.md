@@ -55,16 +55,34 @@
 </div>
 
 > [!IMPORTANT]
-> **⚡ Arquitectura nativa (v3.0 — publicada)**: CrossPaste Desktop **v3.0.0** ya está disponible oficialmente con la arquitectura nativa en Rust: un núcleo compartido en Rust con interfaces nativas para macOS (SwiftUI + AppKit), Windows (WinUI 3) y Linux (GTK4 / Wayland y X11) para un arranque rápido, menor uso de memoria y compatibilidad total con datos y dispositivos emparejados de Kotlin 2.x.
+> **¡CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) ya está disponible!** Reconstruido desde cero con un núcleo compartido en **Rust** e interfaces nativas reales — **SwiftUI + AppKit** (macOS), **WinUI 3** (Windows x64 y ARM64) y **GTK4** (Linux Wayland y X11) — logrando hasta un **95% menos de memoria**, **arranque en menos de un segundo**, paquetes hasta un **84% más pequeños** y **actualizaciones directas transparentes** en los canales compatibles de Kotlin 2.x (las instalaciones heredadas `.appinstaller` autofirmadas de Windows requieren migración manual conservando todos los datos).
 >
 > El código anterior de Kotlin Compose Desktop (**v2.x**, última versión `2.3.2`) se encuentra archivado en la rama [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2).
+
+## 🚀 Novedades en v3.0 — Reconstruido nativo desde cero
+
+| | v2.x (Kotlin / JVM) | v3.0 (Rust nativo) | Mejora |
+| --- | --- | --- | --- |
+| **Núcleo e UI** | JVM + Compose Desktop | Núcleo Rust + **SwiftUI / WinUI 3 / GTK4** | IME, foco, HiDPI y Wayland nativos |
+| **Memoria (macOS)** | ~473 MB en reposo / ~973 MB intensa | **~22–26 MB** en reposo / **135 → 88 MB** intensa | **Hasta ~95% menos** (`footprint`) |
+| **Memoria (Windows 11)** | ~500 MB en segundo plano | **~87 MB** en reposo (Private WS; menor al ocultar) | **~83% menos** (Administrador de tareas) |
+| **Memoria (Linux)** | Entorno JVM | **~64 MiB** en reposo (`VmRSS`, GNOME Wayland) | Sin sobrecarga de JVM |
+| **Arranque en frío** | ~2.8 s | **~0.12–0.5 s** (Linux / Windows) | **Arranque en menos de 1 s** |
+| **Paquete macOS** | ~152–154 MiB / arq. | **59.8 MiB** `.dmg` universal | **~61% más pequeño** (ARM64 + Intel) |
+| **Instalador Windows** | 158.6 MiB MSIX autofirmado | **70–74 MiB** `.exe` firmado con Certum | **~54% más pequeño** + **ARM64** nativo |
+| **Paquetes Linux** | 137–159 MiB (`.deb` / `.rpm`) | **22–29 MiB** (`.deb` / `.rpm`) · 52–54 MiB AppImage | **Hasta ~84% más pequeños** |
+
+- **⚡ Experiencia nativa centrada en la memoria**: Tiras horizontales virtualizadas, cachés LRU de medios con límite de bytes, límite de decodificación de 2048 px con recorte superior para capturas largas y liberación automática de memoria al ocultar ventanas — junto con IME, teclado, arrastrar y soltar y Wayland/HiDPI nativos.
+- **🔒 Protocol v4 (TLS 1.3 / mTLS) y conectividad reforzada**: TLS 1.3 mutuo en un solo puerto (`https://` / `wss://`) con certificados P-256 por dispositivo, pinning SPKI SHA-256, migración automática de certificados y trinquete antidegradación (compatible con nodos v3), además de reutilización inversa de WebSocket tras NAT/cortafuegos asimétricos y emparejamiento manual por IP o nombre de host.
+- **📦 Distribución nativa y multiarquitectura**: `.dmg` universal de macOS notarizado (Sparkle 2), Inno Setup de Windows firmado con Certum (`x64` y `ARM64`), `.msixbundle` multiarquitectura en Microsoft Store (10 idiomas), repositorios Linux APT / DNF firmados junto con descargas independientes `.AppImage` / `.tar.gz`, y CLI `crosspaste` + demonio `--headless` nativos en Rust con autocompletado de shell.
+- **🔄 Actualización transparente desde v2.x (canales compatibles)**: Actualización directa en macOS (Conveyor → Sparkle 2), Windows Portable ZIP, Microsoft Store y Linux APT/DNF — conservando el historial SQLite, `appConfig.json` y los dispositivos emparejados sin volver a emparejar. Las instalaciones heredadas `.appinstaller` autofirmadas de Windows Conveyor no se actualizan automáticamente; migra a Microsoft Store, Inno Setup o Windows Portable ZIP (tus datos y dispositivos emparejados se conservan automáticamente).
 
 ## ✨ Características
 
 - **🔄 Compartición en tiempo real**: Comparte el contenido del portapapeles entre dispositivos al instante y sin fricciones.
 - **🖥️ Multiplataforma unificada**: Interfaz coherente en macOS, Windows y Linux. Sin necesidad de cambiar tus hábitos.
 - **📋 Amplia compatibilidad de tipos**: Admite múltiples formatos de portapapeles: texto, color, URL, HTML, RTF, imagen y archivo.
-- **🔒 Cifrado de extremo a extremo**: Utiliza cifrado asimétrico y emparejamiento PAKE (v3) para proteger completamente la seguridad de tus datos.
+- **🔒 Cifrado de extremo a extremo**: Utiliza transporte TLS 1.3 / mTLS (Protocol v4) con pinning SPKI, cifrado asimétrico y emparejamiento PAKE (v3) para proteger completamente la seguridad de tus datos.
 - **🌐 Solo en LAN y sin servidor**: Almacenamiento local y arquitectura sin servidor. Tu privacidad está bajo tu control.
 - **🧹 Gestión inteligente de espacio**: Estadísticas de uso, limpieza automática, migración segura de almacenamiento e importación/exportación.
 - **🔍 OCR integrado**: Extrae texto de imágenes localmente — sin llamadas de red; tus capturas de pantalla nunca salen del dispositivo.

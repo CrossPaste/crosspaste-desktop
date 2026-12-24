@@ -55,16 +55,34 @@
 </div>
 
 > [!IMPORTANT]
-> **⚡ Yerel Mimari (v3.0 — yayınlandı)**: CrossPaste Desktop **v3.0.0**, yerel Rust mimarisiyle resmi olarak yayınlandı; hızlı başlatma, düşük bellek kullanımı ve mevcut Kotlin 2.x verileri ile eşleştirilmiş cihazlarla %100 uyumluluk için ortak Rust çekirdeği ve yerel macOS (SwiftUI + AppKit), Windows (WinUI 3) ve Linux (GTK4 / Wayland ve X11) arayüzleriyle sunulmaktadır.
+> **CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) yayınlandı!** Ortak **Rust** çekirdeği ve gerçek yerel arayüz kabuklarıyla — **SwiftUI + AppKit** (macOS), **WinUI 3** (Windows x64 & ARM64) ve **GTK4** (Linux Wayland & X11) — sıfırdan yeniden inşa edildi; **%95'e kadar daha düşük bellek kullanımı**, **saniye altı başlangıç**, **%84'e kadar daha küçük paketler** ve desteklenen Kotlin 2.x kanallarında **sorunsuz yerinde yükseltme** sunar (eski kendinden imzalı Windows `.appinstaller` kurulumları tüm veriler korunarak manuel olarak taşınır).
 >
 > Önceki Kotlin Compose Desktop kod tabanı (**v2.x**, son sürüm `2.3.2`) [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) dalında arşivlenmiştir.
+
+## 🚀 v3.0 Yenilikleri — Sıfırdan Yerel Olarak Yeniden İnşa Edildi
+
+| | v2.x (Kotlin / JVM) | v3.0 (Yerel Rust) | İyileşme |
+| --- | --- | --- | --- |
+| **Çekirdek ve UI** | JVM + Compose Desktop | Rust çekirdeği + **SwiftUI / WinUI 3 / GTK4** | Yerel IME, odak, HiDPI ve Wayland |
+| **Bellek (macOS)** | ~473 MB boşta / ~973 MB yoğun | **~22–26 MB** boşta / **135 → 88 MB** yoğun | **~%95'e kadar daha düşük** (`footprint`) |
+| **Bellek (Windows 11)** | ~500 MB arka plan | **~87 MB** boşta (Private WS; gizlenince daha düşük) | **~%83 daha düşük** (Görev Yöneticisi) |
+| **Bellek (Linux)** | JVM çalışma zamanı | **~64 MiB** boşta (`VmRSS`, GNOME Wayland) | JVM ek yükü sıfır |
+| **Soğuk Başlangıç** | ~2.8 s | **~0.12–0.5 s** (Linux / Windows) | **1 saniyenin altında açılış** |
+| **macOS Paketi** | Mimari başına ~152–154 MiB | **59.8 MiB** Universal `.dmg` | **~%61 daha küçük** (ARM64 + Intel) |
+| **Windows Yükleyici** | 158.6 MiB kendinden imzalı MSIX | **70–74 MiB** Certum imzalı `.exe` | **~%54 daha küçük** + yerel **ARM64** |
+| **Linux Paketleri** | 137–159 MiB (`.deb` / `.rpm`) | **22–29 MiB** (`.deb` / `.rpm`) · 52–54 MiB AppImage | **~%84'e kadar daha küçük** |
+
+- **⚡ Bellek Odaklı Yerel Deneyim**: Sanallaştırılmış yatay kart şeritleri, bayt bütçeli LRU medya önbellekleri, 2048 px çözme sınırı ile uzun ekran görüntüsü üst dilimleme ve pencere gizlendiğinde otomatik boşta bellek geri kazanımı — yerel IME, klavye gezintisi, sürükle-bırak ve Wayland/HiDPI desteğiyle birlikte.
+- **🔒 Protocol v4 (TLS 1.3 / mTLS) ve Daha Güçlü Bağlantı**: Cihaz başına P-256 sertifikalı tek portlu karşılıklı TLS 1.3 (`https://` / `wss://`), SPKI SHA-256 sabitleme, otomatik sertifika geçişi ve sürüm düşürme karşıtı kilit (v3 ile geriye dönük uyumlu); ayrıca asimetrik NAT/güvenlik duvarları için ters WebSocket kanalı yeniden kullanımı ve IP veya ana bilgisayar adıyla manuel eşleştirme.
+- **📦 Yerel Dağıtım ve Çoklu Mimari**: Noter onaylı macOS Universal `.dmg` (Sparkle 2), Certum imzalı Windows Inno Setup (`x64` ve `ARM64`), 10 dilli Microsoft Store `.msixbundle`, imzalı Linux APT / DNF depoları ile bağımsız `.AppImage` / `.tar.gz` indirmeleri, ayrıca kabuk tamamlamalı yerel Rust `crosspaste` CLI ve `--headless` arka plan servisi.
+- **🔄 v2.x'ten Sorunsuz Yükseltme (Desteklenen Kanallar)**: macOS (Conveyor → Sparkle 2), Windows Portable ZIP, Microsoft Store ve Linux APT/DNF üzerinden doğrudan yerinde yükseltme — mevcut SQLite geçmişi, `appConfig.json` ve eşleştirilmiş cihazlar yeniden eşleştirme olmadan korunur. Eski kendinden imzalı Windows Conveyor `.appinstaller` kurulumları otomatik olarak geçiş yapmaz; lütfen Microsoft Store, Inno Setup veya Windows Portable ZIP'e geçin (verileriniz ve eşleştirilmiş cihazlarınız otomatik olarak korunur).
 
 ## ✨ Özellikler
 
 - **🔄 Gerçek Zamanlı Paylaşım**: Pano içeriğini cihazlar arasında anında ve sorunsuz bir şekilde paylaşın.
 - **🖥️ Birleşik Çapraz Platform**: macOS, Windows ve Linux üzerinde tutarlı arayüz. Alışkanlıklarınızı değiştirmenize gerek yok.
 - **📋 Zengin Tür Desteği**: Çeşitli pano türlerini işleyin: Metin, Renk, URL, HTML, RTF, Görsel, Dosya.
-- **🔒 Uçtan Uca Şifreleme**: Veri güvenliğinizi tam olarak korumak için asimetrik şifreleme ve PAKE eşleştirme (v3) kullanır.
+- **🔒 Uçtan Uca Şifreleme**: Veri güvenliğinizi tam olarak korumak için SPKI sabitlemeli TLS 1.3 / mTLS aktarımı (Protocol v4), asimetrik şifreleme ve PAKE eşleştirme (v3) kullanır.
 - **🌐 Yalnızca LAN Sunucusuz Mimari**: Yerel depolama, sunucusuz mimari. Gizlilik koruması tamamen sizin kontrolünüzde.
 - **🧹 Akıllı Alan Yönetimi**: Kullanım istatistikleri, otomatik temizleme, güvenli depolama taşıma ve içe/dışa aktarma.
 - **🔍 Yerleşik OCR**: Görsellerden yerel olarak metin çıkarın — ağ çağrısı yok, ekran görüntüleriniz cihazdan asla çıkmaz.

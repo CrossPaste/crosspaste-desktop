@@ -55,16 +55,34 @@
 </div>
 
 > [!IMPORTANT]
-> **⚡ 原生桌面架構（v3.0 已正式發布）**：CrossPaste Desktop **v3.0.0** 現已基於原生 Rust 架構正式發布——共享 Rust 核心搭配 macOS SwiftUI + AppKit、Windows WinUI 3、Linux GTK4（Wayland 與 X11）原生介面，啟動更快、記憶體占用更低，並 100% 相容既有 Kotlin 2.x 資料與已配對裝置。
+> **CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) 現已正式發布！** 基於共享 **Rust** 核心與三端真原生 UI（macOS **SwiftUI + AppKit**、Windows **WinUI 3** x64/ARM64、Linux **GTK4** Wayland/X11）徹底重構——**背景記憶體最高降低 95%**、**亞秒級冷啟動**、**安裝包最高瘦身 84%**，並支援受支援的 Kotlin 2.x 管道**無損就地升級**（舊版 Windows 自簽署 `.appinstaller` 需手動遷移並保留全部資料）。
 >
 > 原有 Kotlin Compose Desktop 程式碼庫（**v2.x**，終版 `2.3.2`）已歸檔保留於 [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) 分支。
+
+## 🚀 v3.0 重磅升級：從底層全面原生重構
+
+| 比較項目 | v2.x（Kotlin / JVM） | v3.0（原生 Rust） | 核心提升 |
+| --- | --- | --- | --- |
+| **架構與介面** | JVM + Compose Desktop | Rust 核心 + **SwiftUI / WinUI 3 / GTK4** | 真原生輸入法、焦點、HiDPI 與 Wayland |
+| **記憶體占用（macOS）** | 待機 ~473 MB / 重載 ~973 MB | **待機 ~22–26 MB** / **重載 135 → 88 MB** | **最高降低 ~95%**（`footprint`） |
+| **記憶體占用（Windows 11）** | 背景 ~500 MB | **背景 ~87 MB**（Private WS，隱藏視窗後更低） | **降低 ~83%**（工作管理員） |
+| **記憶體占用（Linux）** | JVM 執行時期 | **背景 ~64 MiB**（`VmRSS`，GNOME Wayland） | 徹底告別 JVM 記憶體開銷 |
+| **冷啟動速度** | ~2.8 s | **~0.12–0.5 s**（Linux / Windows） | **亞秒級啟動** |
+| **macOS 安裝包** | 單架構 ~152–154 MiB | **59.8 MiB** Universal `.dmg` | **體積減少 ~61%**（ARM64 + Intel 二合一） |
+| **Windows 安裝程式** | 158.6 MiB 自簽署 MSIX | **70–74 MiB** Certum 簽署 `.exe` | **體積減少 ~54%**，新增原生 **ARM64** |
+| **Linux 安裝包** | 137–159 MiB（`.deb` / `.rpm`） | **22–29 MiB**（`.deb` / `.rpm`）· 52–54 MiB AppImage | **體積最高減少 ~84%** |
+
+- **⚡ 極致記憶體與真原生體驗**：全平台實作卡片列表虛擬化、有界位元組預算 LRU 媒體快取、2048 px 解碼上限與長截圖頂部切片，以及隱藏視窗自動銷毀檢視樹與閒置記憶體回收；鍵盤導覽、中文/CJK 輸入法（IME）、拖曳與高解析度螢幕／Wayland 體驗全面原生化。
+- **🔒 同步協定 v4（TLS 1.3 / mTLS）與更穩連線**：新增單一連接埠 TLS 1.3 雙向憑證認證（`https://` / `wss://`）、每裝置獨立 P-256 憑證、SPKI SHA-256 指紋固定、已配對裝置無感自動升級及防降級棘輪（無縫相容 v3 裝置）；同時支援複用發起端 WebSocket 反向通道穿越非對稱防火牆/NAT，以及依 IP 或主機名稱手動配對。
+- **📦 全平台原生分發與多架構涵蓋**：提供公證版 macOS Universal `.dmg`（Sparkle 2）、Certum 簽署 Windows Inno Setup 安裝程式（`x64` 與 `ARM64`）、支援 10 國語言的 Microsoft Store 多架構 `.msixbundle`、已簽署的 Linux APT / DNF 套件庫以及獨立的 `.AppImage` / `.tar.gz` 下載包，並內建原生 Rust `crosspaste` CLI 與 `--headless` 守護程式（內建 Shell 自動補完）。
+- **🔄 從 2.x 無損就地升級（受支援管道）**：macOS（Conveyor → Sparkle 2）、Windows 可攜版 ZIP、Microsoft Store 與 Linux APT/DNF 皆支援直接就地升級，完整保留 SQLite 歷史紀錄、`appConfig.json` 與已配對裝置，無須重新配對。舊版 Windows Conveyor 自簽署 `.appinstaller` 不支援自動橋接升級，請手動遷移至 Microsoft Store、Inno Setup 或 Windows 可攜版 ZIP（既有資料與已配對裝置會自動保留）。
 
 ## ✨ 特色
 
 - **🔄 即時共享**：裝置之間即時共享剪貼簿內容，操作自然流暢。
 - **🖥️ 跨平台一致體驗**：macOS、Windows 與 Linux 版本介面一致，無須改變操作習慣。
 - **📋 豐富類型支援**：輕鬆處理多種剪貼簿類型：文字、色彩、URL、HTML、RTF、圖片與檔案。
-- **🔒 端對端加密保護**：採用非對稱加密演算法與 PAKE（v3）配對協定，全方位保障資料安全。
+- **🔒 端對端加密保護**：採用 TLS 1.3 / mTLS 傳輸協定（v4）與 SPKI 指紋固定、非對稱加密及 PAKE（v3）配對協定，全方位保障資料安全。
 - **🌐 僅限區域網路無伺服器架構**：本機儲存、無伺服器架構。隱私保護完全由你掌控。
 - **🧹 智慧空間管理**：即時空間統計、自動清理、安全遷移目錄與匯入／匯出。
 - **🔍 內建 OCR**：本機從圖片擷取文字，全程離線，截圖永遠不會離開你的裝置。

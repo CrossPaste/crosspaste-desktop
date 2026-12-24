@@ -55,16 +55,34 @@
 </div>
 
 > [!IMPORTANT]
-> **⚡ 네이티브 아키텍처 (v3.0 정식 출시)**: CrossPaste Desktop **v3.0.0**이 네이티브 Rust 아키텍처로 정식 출시되었습니다. 공유 Rust 코어와 macOS(SwiftUI + AppKit), Windows(WinUI 3), Linux(GTK4 / Wayland 및 X11) 네이티브 UI로 빠른 시작과 낮은 메모리 사용량을 제공하며, 기존 Kotlin 2.x 데이터 및 페어링된 기기와 100% 호환됩니다.
+> **CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) 정식 출시!** 공유 **Rust** 코어와 네이티브 UI 셸(**SwiftUI + AppKit** macOS, **WinUI 3** Windows x64/ARM64, **GTK4** Linux Wayland/X11)로 처음부터 다시 설계하여 **메모리 사용량 최대 95% 절감**, **1초 미만 콜드 스타트**, **패키지 크기 최대 84% 축소**, 그리고 지원되는 Kotlin 2.x 채널에서의 **원활한 인플레이스 업그레이드**를 제공합니다(레거시 Windows 자체 서명 `.appinstaller` 설치본은 데이터를 유지한 채 수동 전환이 필요합니다).
 >
 > 기존 Kotlin Compose Desktop 코드베이스(**v2.x**, 최종 릴리스 `2.3.2`)는 [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) 브랜치에 아카이브되어 있습니다.
+
+## 🚀 v3.0의 주요 변화 — 처음부터 네이티브로 재설계
+
+| 항목 | v2.x (Kotlin / JVM) | v3.0 (네이티브 Rust) | 개선 효과 |
+| --- | --- | --- | --- |
+| **코어 및 UI** | JVM + Compose Desktop | Rust 코어 + **SwiftUI / WinUI 3 / GTK4** | 네이티브 IME, 포커스, HiDPI 및 Wayland |
+| **메모리 (macOS)** | 유휴 ~473 MB / 고부하 ~973 MB | **유휴 ~22–26 MB** / **고부하 135 → 88 MB** | **최대 ~95% 절감** (`footprint`) |
+| **메모리 (Windows 11)** | 백그라운드 ~500 MB | **유휴 ~87 MB** (Private WS; 창 숨김 후 더 낮음) | **~83% 절감** (작업 관리자) |
+| **메모리 (Linux)** | JVM 런타임 | **유휴 ~64 MiB** (`VmRSS`, GNOME Wayland) | JVM 오버헤드 완전 제거 |
+| **콜드 스타트** | ~2.8 s | **~0.12–0.5 s** (Linux / Windows) | **1초 미만 실행** |
+| **macOS 패키지** | 아키텍처별 ~152–154 MiB | **59.8 MiB** Universal `.dmg` | **~61% 축소** (ARM64 + Intel 통합) |
+| **Windows 설치 파일** | 158.6 MiB 자체 서명 MSIX | **70–74 MiB** Certum 서명 `.exe` | **~54% 축소** + 네이티브 **ARM64** |
+| **Linux 패키지** | 137–159 MiB (`.deb` / `.rpm`) | **22–29 MiB** (`.deb` / `.rpm`) · 52–54 MiB AppImage | **최대 ~84% 축소** |
+
+- **⚡ 메모리 최우선 네이티브 경험**: 가상화 가로 카드 스트립, 바이트 예산 기반 LRU 미디어 캐시, 2048 px 디코딩 상한 및 긴 스크린샷 상단 슬라이싱, 창 숨김 시 유휴 메모리 자동 회수 기능을 탑재했으며, 매끄러운 네이티브 IME·키보드 내비게이션·드래그 앤 드롭·Wayland/HiDPI를 지원합니다.
+- **🔒 Protocol v4 (TLS 1.3 / mTLS) 및 강화된 연결성**: 단일 포트 상호 TLS 1.3(`https://` / `wss://`), 기기별 P-256 인증서, SPKI SHA-256 피닝, 인증서 자동 마이그레이션, 다운그레이드 방지 래칫(v3 피어와 하위 호환)을 추가했으며, 비대칭 NAT/방화벽 환경의 역방향 WebSocket 채널 재사용 및 IP/호스트명 수동 페어링을 지원합니다.
+- **📦 네이티브 배포 및 멀티 아키텍처**: 공증된 macOS Universal `.dmg`(Sparkle 2), Certum 서명 Windows Inno Setup(`x64` & `ARM64`), 10개 언어 Microsoft Store `.msixbundle`, 서명된 Linux APT / DNF 저장소 및 독립형 `.AppImage` / `.tar.gz` 다운로드, 셸 자동 완성을 포함한 네이티브 Rust `crosspaste` CLI 및 `--headless` 데몬을 제공합니다.
+- **🔄 v2.x에서 원활한 업그레이드 (지원 채널)**: macOS(Conveyor → Sparkle 2), Windows 포터블 ZIP, Microsoft Store, Linux APT/DNF에서 바로 인플레이스 업그레이드되며, 기존 SQLite 기록·`appConfig.json`·페어링 기기가 재페어링 없이 유지됩니다. 레거시 Windows Conveyor 자체 서명 `.appinstaller` 설치본은 자동 업그레이드 브리지가 지원되지 않으므로 Microsoft Store, Inno Setup 또는 Windows 포터블 ZIP으로 이전해 주세요(기존 데이터와 페어링 기기는 자동으로 보존됩니다).
 
 ## ✨ 주요 기능
 
 - **🔄 실시간 공유**: 기기 간 클립보드 내용을 즉시 매끄럽게 공유합니다.
 - **🖥️ 통일된 크로스 플랫폼**: macOS, Windows, Linux에서 일관된 인터페이스를 제공합니다. 사용 습관을 바꿀 필요가 없습니다.
 - **📋 다양한 형식 지원**: 텍스트, 색상, URL, HTML, RTF, 이미지, 파일 등 다양한 클립보드 형식을 처리합니다.
-- **🔒 종단 간 암호화**: 비대칭 암호화와 PAKE(v3) 페어링을 사용하여 데이터 보안을 철저히 보호합니다.
+- **🔒 종단 간 암호화**: TLS 1.3 / mTLS 전송(Protocol v4), SPKI 피닝, 비대칭 암호화 및 PAKE(v3) 페어링을 사용하여 데이터 보안을 철저히 보호합니다.
 - **🌐 LAN 전용 서버리스**: 로컬 저장, 서버리스 아키텍처로 개인정보 보호를 직접 통제할 수 있습니다.
 - **🧹 스마트 공간 관리**: 저장 공간 통계, 자동 정리, 안전한 저장소 이전 및 가져오기/내보내기를 지원합니다.
 - **🔍 내장 OCR**: 이미지에서 텍스트를 로컬로 추출 — 네트워크 호출 없이 스크린샷이 기기 밖으로 나가지 않습니다.
