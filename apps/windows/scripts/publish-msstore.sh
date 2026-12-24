@@ -624,18 +624,46 @@ sys.stdout.buffer.write(out.encode("utf-8"))
 PY
     return $?
   fi
-  awk -v max="$RELEASE_NOTES_MAX" -v ver="$BASE_VERSION" '
-    function flush() {
-      if (buf == "" || done) { buf = ""; return }
-      candidate = out (out == "" ? "" : "\n\n") buf
-      if (length(candidate) <= max) out = candidate; else done = 1
-      buf = ""
-    }
-    /^# \[/ { if (started) exit; if (index($0, "# [" ver "]") == 1) started = 1; next }
-    !started { next }
-    /^## /  { flush(); sub(/^## /, ""); buf = "• " $0; next }
-    NF      { buf = buf (buf == "" ? "" : "\n") $0 }
-    END     { flush(); print out }
+  jq -jRs --arg ver "$BASE_VERSION" --argjson max "$RELEASE_NOTES_MAX" '
+    def utf16_len: explode | map(if . > 65535 then 2 else 1 end) | add // 0;
+    def flush($st):
+      if ($st.buf == "") or $st.done then
+        $st | .buf = ""
+      else
+        (if $st.out == "" then $st.buf else ($st.out + "\n\n" + $st.buf) end) as $cand
+        | if ($cand | utf16_len) <= $max then
+            $st | .out = $cand | .buf = ""
+          else
+            $st | .done = true | .buf = ""
+          end
+      end;
+    ("# [" + $ver + "]") as $prefix
+    | (
+        reduce (split("\n")[] | sub("\r$"; "")) as $line (
+          {started: false, ended: false, done: false, out: "", buf: ""};
+          if .ended then
+            .
+          elif ($line | startswith("# [")) then
+            if .started then
+              flush(.) | .ended = true
+            elif ($line | startswith($prefix)) then
+              .started = true
+            else
+              .
+            end
+          elif (.started | not) then
+            .
+          elif ($line | startswith("## ")) then
+            flush(.) | .buf = ("• " + ($line[3:]))
+          elif (($line | gsub("^[[:space:]]+|[[:space:]]+$"; "")) != "") then
+            .buf = (if .buf == "" then $line else (.buf + "\n" + $line) end)
+          else
+            .
+          end
+        )
+        | if .ended then . else flush(.) end
+        | .out
+      )
   ' "$file"
 }
 
@@ -654,16 +682,18 @@ for md_file in "$WHATS_NEW_DIR"/*.md; do
     continue
   fi
   if command -v python3 >/dev/null 2>&1; then
+    char_len="${#notes_text}"
     u16_len="$(printf '%s' "$notes_text" | python3 -c 'import sys; s = sys.stdin.buffer.read().decode("utf-8"); print(len(s.encode("utf-16-le")) // 2)')"
   else
-    u16_len="${#notes_text}"
+    char_len="$(printf '%s' "$notes_text" | jq -jRs 'length')"
+    u16_len="$(printf '%s' "$notes_text" | jq -jRs 'explode | map(if . > 65535 then 2 else 1 end) | add // 0')"
   fi
   if [[ "$u16_len" -gt "$RELEASE_NOTES_MAX" ]]; then
     echo "Release notes for '$stem' exceed $RELEASE_NOTES_MAX UTF-16 code units ($u16_len)." >&2
     exit 1
   fi
   NOTES_MAP_JSON="$(jq -c --arg k "$stem" --arg v "$notes_text" '. + {($k): $v}' <<<"$NOTES_MAP_JSON")"
-  NOTES_SUMMARY+="$(printf '  %-8s chars=%d utf16=%d\n' "$stem" "${#notes_text}" "$u16_len")"$'\n'
+  NOTES_SUMMARY+="$(printf '  %-8s chars=%d utf16=%d\n' "$stem" "$char_len" "$u16_len")"$'\n'
 done
 
 NOTES_ZH="$(jq -r '.zh // ""' <<<"$NOTES_MAP_JSON")"

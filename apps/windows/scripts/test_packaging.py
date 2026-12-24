@@ -1014,7 +1014,8 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             self.assertNotEqual(no_reader_proc.returncode, 0)
             self.assertIn("Cannot verify Store package manifest", no_reader_proc.stderr)
 
-            # unzip-only fallback (no python3, no powershell.exe) must verify valid bundles and reject invalid ones.
+            # unzip-only fallback (no python3, no powershell.exe) must verify valid bundles and reject invalid ones,
+            # AND preserve full UTF-16 release-notes parity across all 10 locales even under LC_ALL=C.
             unzip_only_bin = tmp_dir / "unzip-only-bin"
             unzip_only_bin.mkdir()
             for tool in ("bash", "jq", "awk", "grep", "tr", "cut", "mktemp", "rm", "dirname", "shasum", "sha256sum", "unzip"):
@@ -1032,9 +1033,10 @@ class WindowsPackagingConfigTests(unittest.TestCase):
                     "TEST_PRODUCT_ID",
                     "--dry-run",
                 ],
-                env={"PATH": str(unzip_only_bin)},
+                env={"PATH": str(unzip_only_bin), "LC_ALL": "C"},
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=False,
             )
             self.assertEqual(
@@ -1046,6 +1048,19 @@ class WindowsPackagingConfigTests(unittest.TestCase):
                 f"Bundle manifest verified: Version={base_ver}.0, Architectures=x64,arm64",
                 unzip_good_proc.stdout,
             )
+            # Non-Python jq path under LC_ALL=C must match Python UTF-16 lengths and keep all
+            # 3 sections for every locale (including multi-byte fa, ja, ko, zh, zh-Hant).
+            for lang in expected_locales:
+                py_summary_line = next(
+                    line for line in proc.stdout.splitlines() if line.startswith(f"  {lang:<8} chars=")
+                )
+                self.assertIn(
+                    py_summary_line,
+                    unzip_good_proc.stdout,
+                    f"Non-Python LC_ALL=C summary mismatch for {lang}",
+                )
+            for zh_heading in ("• ⚡ 原生桌面架构与性能升级", "• 🔒 同步协议 v4", "• 🔔 通知中心、界面焕新与扩展集成"):
+                self.assertIn(zh_heading, unzip_good_proc.stdout)
             # Large inner MSIX (>1500 entries so unzip -Z1 output exceeds OS pipe buffer) must not
             # fail with SIGPIPE (141) under pipefail in the unzip-only fallback.
             large_arm64_msix = make_msix(
