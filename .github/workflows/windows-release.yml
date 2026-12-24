@@ -17,10 +17,10 @@ on:
         description: "Deployment mode for WinUI 3 publish"
         required: true
         type: choice
-        default: SelfContained
+        default: NativeAot
         options:
-          - SelfContained
           - NativeAot
+          - SelfContained
       build_arm64:
         description: "Also cross-build Windows ARM64 artifacts (Portable ZIP, Installer, Store MSIX) and pack a multi-arch x64+ARM64 .msixbundle"
         required: false
@@ -177,6 +177,71 @@ jobs:
           java-version: "21"
           distribution: "temurin"
 
+      - name: Ensure MSVC linker toolchain (${{ matrix.platform }})
+        env:
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
+            throw "vswhere.exe not found at '$vswhere'. Visual Studio Build Tools are required for NativeAOT linking."
+          }
+
+          $component = if ($env:MATRIX_PLATFORM -eq "ARM64") {
+            "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
+          } else {
+            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+          }
+          $targetDir = if ($env:MATRIX_PLATFORM -eq "ARM64") { "arm64" } else { "x64" }
+
+          $vsPath = (& $vswhere -latest -prerelease -products * -requires $component -property installationPath | Select-Object -First 1)
+          if ([string]::IsNullOrWhiteSpace($vsPath)) {
+            $baseVsPath = (& $vswhere -latest -prerelease -products * -property installationPath | Select-Object -First 1)
+            if ([string]::IsNullOrWhiteSpace($baseVsPath)) {
+              throw "No Visual Studio installation found via vswhere.exe."
+            }
+            $vsInstaller = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+            if (-not (Test-Path -LiteralPath $vsInstaller -PathType Leaf)) {
+              throw "Visual Studio Installer not found at '$vsInstaller'; cannot install missing component '$component'."
+            }
+            Write-Host "==> Installing missing Visual Studio component '$component' into '$baseVsPath'..."
+            $proc = Start-Process -FilePath $vsInstaller -ArgumentList @(
+              "modify",
+              "--installPath", "`"$baseVsPath`"",
+              "--add", $component,
+              "--quiet",
+              "--norestart",
+              "--nocache"
+            ) -Wait -PassThru
+            if ($proc.ExitCode -notin @(0, 3010)) {
+              throw "vs_installer.exe failed to install '$component' (exit code $($proc.ExitCode))."
+            }
+            $vsPath = (& $vswhere -latest -prerelease -products * -requires $component -property installationPath | Select-Object -First 1)
+          }
+
+          if ([string]::IsNullOrWhiteSpace($vsPath)) {
+            throw "Required MSVC component '$component' is still unavailable after verification."
+          }
+          $vcvarsall = Join-Path $vsPath "VC\Auxiliary\Build\vcvarsall.bat"
+          if (-not (Test-Path -LiteralPath $vcvarsall -PathType Leaf)) {
+            throw "Expected vcvarsall.bat missing at '$vcvarsall'."
+          }
+          $msvcToolsRoot = Join-Path $vsPath "VC\Tools\MSVC"
+          $linkerPath = $null
+          if (Test-Path -LiteralPath $msvcToolsRoot -PathType Container) {
+            $linkerPath = Get-ChildItem -LiteralPath $msvcToolsRoot -Directory |
+              Sort-Object Name -Descending |
+              ForEach-Object { Join-Path $_.FullName "bin\Hostx64\$targetDir\link.exe" } |
+              Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+              Select-Object -First 1
+          }
+          if ([string]::IsNullOrWhiteSpace($linkerPath)) {
+            throw "Expected MSVC linker (bin\Hostx64\$targetDir\link.exe) missing under '$msvcToolsRoot'."
+          }
+          Write-Host "==> Verified MSVC toolchain ($($env:MATRIX_PLATFORM))"
+          Write-Host "    Component:   $component"
+          Write-Host "    VS Path:     $vsPath"
+          Write-Host "    Linker:      $linkerPath"
+
       - name: Build, test, and package Windows artifacts (${{ matrix.platform }})
         env:
           CROSSPASTE_SPARKLE_PUBLIC_ED_KEY: ${{ secrets.WINDOWS_SPARKLE_PUBLIC_ED_KEY }}
@@ -238,7 +303,11 @@ jobs:
             $verifyArgs.ExpectSparklePublicKey = $true
           }
           if ($env:MATRIX_RUN_NATIVE_E2E -eq "true" -and $env:INPUT_RUN_INSTALLER_E2E -eq "true") {
+            $verifyArgs.RunSmoke = $true
             $verifyArgs.TestInstallerLifecycle = $true
+            if ($env:MATRIX_BUILD_MSIX -eq "true") {
+              $verifyArgs.TestMsixSideload = $true
+            }
           }
           .\apps\windows\scripts\verify-package.ps1 @verifyArgs
 
@@ -285,6 +354,7 @@ jobs:
       - name: Bundle x64 and ARM64 Store MSIX into .msixbundle
         env:
           META_VERSION: ${{ needs.prepare.outputs.version }}
+          INPUT_RUN_INSTALLER_E2E: ${{ inputs.run_installer_e2e }}
         run: |
           $ver = $env:META_VERSION
           $x64Msix = "dist-incoming\crosspaste-$ver-store.x64.msix"
@@ -295,9 +365,14 @@ jobs:
             -Version $ver `
             -OutputPath $bundlePath `
             -StoreRevision 0
-          .\apps\windows\scripts\verify-package.ps1 `
-            -Version $ver `
-            -MsixBundlePath $bundlePath
+          $bundleVerifyArgs = @{
+            Version        = $ver
+            MsixBundlePath = $bundlePath
+          }
+          if ($env:INPUT_RUN_INSTALLER_E2E -eq "true") {
+            $bundleVerifyArgs.TestMsixSideload = $true
+          }
+          .\apps\windows\scripts\verify-package.ps1 @bundleVerifyArgs
 
       - name: Upload multi-arch Store MSIX bundle
         uses: actions/upload-artifact@v7
