@@ -55,9 +55,9 @@
 </div>
 
 > [!IMPORTANT]
-> **⚡ Arquitectura nativa (v3.0 — desarrollo activo)**: La rama `main` aloja ahora la reescritura nativa en Rust: un núcleo compartido en Rust con interfaces nativas para macOS (SwiftUI + AppKit), Windows (WinUI 3) y Linux (GTK4 / Wayland y X11) para un arranque rápido, menor uso de memoria y compatibilidad total con datos y dispositivos emparejados de Kotlin 2.x.
+> **⚡ Arquitectura nativa (v3.0 — publicada)**: CrossPaste Desktop **v3.0.0** ya está disponible oficialmente con la arquitectura nativa en Rust: un núcleo compartido en Rust con interfaces nativas para macOS (SwiftUI + AppKit), Windows (WinUI 3) y Linux (GTK4 / Wayland y X11) para un arranque rápido, menor uso de memoria y compatibilidad total con datos y dispositivos emparejados de Kotlin 2.x.
 >
-> El código anterior de Kotlin Compose Desktop (**v2.x**, correspondiente a las versiones `2.3.x` actuales) se encuentra archivado en la rama [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2).
+> El código anterior de Kotlin Compose Desktop (**v2.x**, última versión `2.3.2`) se encuentra archivado en la rama [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2).
 
 ## ✨ Características
 
