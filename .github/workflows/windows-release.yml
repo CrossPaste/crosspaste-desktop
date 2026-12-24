@@ -206,7 +206,7 @@ jobs:
             Write-Host "==> Installing missing Visual Studio component '$component' into '$baseVsPath'..."
             $proc = Start-Process -FilePath $vsInstaller -ArgumentList @(
               "modify",
-              "--installPath", $baseVsPath,
+              "--installPath", "`"$baseVsPath`"",
               "--add", $component,
               "--quiet",
               "--norestart",

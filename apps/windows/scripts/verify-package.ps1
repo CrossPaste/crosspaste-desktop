@@ -68,14 +68,14 @@ function Resolve-WindowsSdkTool {
     $kitsRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
     if (Test-Path -LiteralPath $kitsRoot -PathType Container) {
         $hostArch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64) { "arm64" } else { "x64" }
-        $candidates = Get-ChildItem -LiteralPath $kitsRoot -Directory |
+        $candidates = @(Get-ChildItem -LiteralPath $kitsRoot -Directory |
             Sort-Object Name -Descending |
             ForEach-Object {
                 Join-Path $_.FullName "$hostArch\$ToolName"
                 Join-Path $_.FullName "x64\$ToolName"
                 Join-Path $_.FullName "x86\$ToolName"
             } |
-            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
         if ($candidates) {
             return $candidates[0]
         }
