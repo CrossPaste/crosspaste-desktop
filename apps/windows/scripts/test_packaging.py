@@ -423,6 +423,9 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertIn("makepri.exe", verify_ps1)
         self.assertIn("Signed uninstaller (unins000.exe) Authenticode verification PASSED", verify_ps1)
         self.assertIn("Get-AppxPackageManifest", verify_ps1)
+        self.assertIn("-or $TestMsixSideload", verify_ps1)
+        self.assertIn("Remove-Item -LiteralPath $entry.Path -DeleteKey -Force", verify_ps1)
+        self.assertNotIn("makeappxExe bundle", verify_ps1)
 
         package_msix_ps1 = (SCRIPTS_DIR / "package-msix.ps1").read_text(encoding="utf-8")
         self.assertIn("GetUnresolvedProviderPathFromPSPath($OutputPath)", package_msix_ps1)
@@ -475,6 +478,7 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertIn("TestMsixSideload", win_release_wf)
         self.assertIn("default: NativeAot", win_release_wf)
         self.assertIn("- SelfContained", win_release_wf)
+        self.assertIn("$verifyArgs.RunSmoke = $true", win_release_wf)
 
         msstore_wf = (workflows_dir / "windows-msstore-publish.yml").read_text(encoding="utf-8")
         self.assertIn("version: v0.4.4", msstore_wf)

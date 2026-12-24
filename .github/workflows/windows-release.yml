@@ -303,6 +303,7 @@ jobs:
             $verifyArgs.ExpectSparklePublicKey = $true
           }
           if ($env:MATRIX_RUN_NATIVE_E2E -eq "true" -and $env:INPUT_RUN_INSTALLER_E2E -eq "true") {
+            $verifyArgs.RunSmoke = $true
             $verifyArgs.TestInstallerLifecycle = $true
             if ($env:MATRIX_BUILD_MSIX -eq "true") {
               $verifyArgs.TestMsixSideload = $true

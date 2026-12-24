@@ -544,7 +544,7 @@ if (-not [string]::IsNullOrWhiteSpace($PortableAppcastPath)) {
 }
 
 if ($RunSmoke) {
-    Assert-Condition ($HasPublishDir -or (-not [string]::IsNullOrWhiteSpace($PortableZipPath)) -or $TestInstallerLifecycle) "-RunSmoke requires -PublishDir, -PortableZipPath, or -TestInstallerLifecycle"
+    Assert-Condition ($HasPublishDir -or (-not [string]::IsNullOrWhiteSpace($PortableZipPath)) -or $TestInstallerLifecycle -or $TestMsixSideload) "-RunSmoke requires -PublishDir, -PortableZipPath, -TestInstallerLifecycle, or -TestMsixSideload"
     if ($HasPublishDir) {
         Invoke-RuntimeSmoke -InstallRoot $ResolvedPublishDir -Label "PublishDir" -TimeoutSeconds $SmokeTimeoutSeconds
     }
@@ -663,7 +663,6 @@ if ($TestMsixSideload) {
     }
 
     $signToolExe = Resolve-WindowsSdkTool -ToolName "signtool.exe"
-    $makeAppxExe = if ($sideloadIsBundle) { Resolve-WindowsSdkTool -ToolName "makeappx.exe" } else { $null }
     $sideloadTempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("crosspaste-msix-sideload-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $sideloadTempDir | Out-Null
 
@@ -690,43 +689,13 @@ if ($TestMsixSideload) {
         Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\LocalMachine\TrustedPeople" | Out-Null
         Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\LocalMachine\Root" | Out-Null
 
-        if ($sideloadIsBundle) {
-            $innerDir = Join-Path $sideloadTempDir "inner"
-            New-Item -ItemType Directory -Force -Path $innerDir | Out-Null
-            $bundleZip = [System.IO.Compression.ZipFile]::OpenRead($sideloadSourcePath)
-            try {
-                $bmEntry = $bundleZip.Entries | Where-Object { ($_.FullName -replace '\\', '/').ToLowerInvariant() -eq "appxmetadata/appxbundlemanifest.xml" } | Select-Object -First 1
-                Assert-Condition ($null -ne $bmEntry) "MSIX Bundle missing AppxMetadata/AppxBundleManifest.xml for sideloading"
-                $bmReader = New-Object System.IO.StreamReader($bmEntry.Open(), [System.Text.Encoding]::UTF8)
-                try { [xml]$bmDoc = $bmReader.ReadToEnd() } finally { $bmReader.Dispose() }
-                $bns = New-Object System.Xml.XmlNamespaceManager($bmDoc.NameTable)
-                $bns.AddNamespace("b", $bmDoc.DocumentElement.NamespaceURI)
-                $bundleVersion = $bmDoc.SelectSingleNode("/b:Bundle/b:Identity", $bns).Attributes["Version"].Value
-
-                foreach ($pkgNode in $bmDoc.SelectNodes("/b:Bundle/b:Packages/b:Package[@Type='application']", $bns)) {
-                    $fileAttr = ($pkgNode.Attributes["FileName"].Value -replace '\\', '/')
-                    $entry = $bundleZip.Entries | Where-Object { ($_.FullName -replace '\\', '/').ToLowerInvariant() -eq $fileAttr.ToLowerInvariant() } | Select-Object -First 1
-                    Assert-Condition ($null -ne $entry) "MSIX Bundle missing inner package '$fileAttr' for sideloading"
-                    $innerPath = Join-Path $innerDir (Split-Path -Leaf $fileAttr)
-                    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $innerPath, $true)
-                    & $signToolExe sign /fd SHA256 /s My /sha1 $thumbprint $innerPath | Out-Null
-                    Assert-Condition ($LASTEXITCODE -eq 0) "signtool failed to sign inner MSIX '$fileAttr' for sideloading (exit code $LASTEXITCODE)"
-                }
-            } finally {
-                $bundleZip.Dispose()
-            }
-
-            $tempPkgPath = Join-Path $sideloadTempDir "sideload.msixbundle"
-            & $makeAppxExe bundle /d $innerDir /p $tempPkgPath /bv $bundleVersion /o | Out-Null
-            Assert-Condition ($LASTEXITCODE -eq 0) "makeappx bundle failed during sideload preparation (exit code $LASTEXITCODE)"
-            & $signToolExe sign /fd SHA256 /s My /sha1 $thumbprint $tempPkgPath | Out-Null
-            Assert-Condition ($LASTEXITCODE -eq 0) "signtool failed to sign temporary MSIX bundle for sideloading (exit code $LASTEXITCODE)"
-        } else {
-            $tempPkgPath = Join-Path $sideloadTempDir "sideload.msix"
-            Copy-Item -LiteralPath $sideloadSourcePath -Destination $tempPkgPath -Force
-            & $signToolExe sign /fd SHA256 /s My /sha1 $thumbprint $tempPkgPath | Out-Null
-            Assert-Condition ($LASTEXITCODE -eq 0) "signtool failed to sign temporary MSIX for sideloading (exit code $LASTEXITCODE)"
-        }
+        $tempExt = if ($sideloadIsBundle) { "msixbundle" } else { "msix" }
+        $tempPkgPath = Join-Path $sideloadTempDir "sideload.$tempExt"
+        Copy-Item -LiteralPath $sideloadSourcePath -Destination $tempPkgPath -Force
+        # Signing an .msixbundle with signtool recursively signs its embedded .msix packages,
+        # preserving the original archive structure and outer AppxBlockMap.xml verbatim.
+        & $signToolExe sign /fd SHA256 /s My /sha1 $thumbprint $tempPkgPath | Out-Null
+        Assert-Condition ($LASTEXITCODE -eq 0) "signtool failed to sign temporary $tempExt copy for sideloading (exit code $LASTEXITCODE)"
 
         Add-AppxPackage -Path $tempPkgPath
         $installedByTest = $true
@@ -763,13 +732,21 @@ if ($TestMsixSideload) {
             Get-AppxPackage -Name $sideloadIdentityName -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue
         }
         if (-not [string]::IsNullOrWhiteSpace($thumbprint)) {
-            foreach ($storePath in @(
-                "Cert:\LocalMachine\TrustedPeople\$thumbprint",
-                "Cert:\LocalMachine\Root\$thumbprint",
-                "Cert:\CurrentUser\My\$thumbprint"
+            foreach ($entry in @(
+                @{ Path = "Cert:\LocalMachine\TrustedPeople\$thumbprint"; DeleteKey = $false },
+                @{ Path = "Cert:\LocalMachine\Root\$thumbprint"; DeleteKey = $false },
+                @{ Path = "Cert:\CurrentUser\My\$thumbprint"; DeleteKey = $true }
             )) {
-                if (Test-Path -LiteralPath $storePath) {
-                    Remove-Item -LiteralPath $storePath -Force -ErrorAction SilentlyContinue
+                if (Test-Path -LiteralPath $entry.Path) {
+                    try {
+                        if ($entry.DeleteKey) {
+                            Remove-Item -LiteralPath $entry.Path -DeleteKey -Force -ErrorAction Stop
+                        } else {
+                            Remove-Item -LiteralPath $entry.Path -Force -ErrorAction Stop
+                        }
+                    } catch {
+                        Write-Warning "Failed to remove temporary sideload certificate '$($entry.Path)': $($_.Exception.Message)"
+                    }
                 }
             }
         }
