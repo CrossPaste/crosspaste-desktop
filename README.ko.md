@@ -55,9 +55,9 @@
 </div>
 
 > [!IMPORTANT]
-> **⚡ 네이티브 아키텍처 (v3.0 · 활발히 다듬는 중)**: `main` 브랜치는 이제 네이티브 Rust 재작성 버전을 호스팅합니다. 공유 Rust 코어와 macOS(SwiftUI + AppKit), Windows(WinUI 3), Linux(GTK4 / Wayland 및 X11) 네이티브 UI로 빠른 시작과 낮은 메모리 사용량을 제공하며, 기존 Kotlin 2.x 데이터 및 페어링된 기기와 100% 호환됩니다.
+> **⚡ 네이티브 아키텍처 (v3.0 정식 출시)**: CrossPaste Desktop **v3.0.0**이 네이티브 Rust 아키텍처로 정식 출시되었습니다. 공유 Rust 코어와 macOS(SwiftUI + AppKit), Windows(WinUI 3), Linux(GTK4 / Wayland 및 X11) 네이티브 UI로 빠른 시작과 낮은 메모리 사용량을 제공하며, 기존 Kotlin 2.x 데이터 및 페어링된 기기와 100% 호환됩니다.
 >
-> 기존 Kotlin Compose Desktop 코드베이스(**v2.x**, 현재 `2.3.x` 정식 릴리스에 해당)는 [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) 브랜치에 아카이브되어 있습니다.
+> 기존 Kotlin Compose Desktop 코드베이스(**v2.x**, 최종 릴리스 `2.3.2`)는 [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) 브랜치에 아카이브되어 있습니다.
 
 ## ✨ 주요 기능
 

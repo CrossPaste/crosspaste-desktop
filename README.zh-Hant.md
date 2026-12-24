@@ -55,9 +55,9 @@
 </div>
 
 > [!IMPORTANT]
-> **⚡ 原生桌面架構（v3.0，持續打磨中）**：`main` 分支現已切換為原生 Rust 重寫版本——共享 Rust 核心搭配 macOS SwiftUI + AppKit、Windows WinUI 3、Linux GTK4（Wayland 與 X11）原生介面，啟動更快、記憶體占用更低，並 100% 相容既有 Kotlin 2.x 資料與已配對裝置。
+> **⚡ 原生桌面架構（v3.0 已正式發布）**：CrossPaste Desktop **v3.0.0** 現已基於原生 Rust 架構正式發布——共享 Rust 核心搭配 macOS SwiftUI + AppKit、Windows WinUI 3、Linux GTK4（Wayland 與 X11）原生介面，啟動更快、記憶體占用更低，並 100% 相容既有 Kotlin 2.x 資料與已配對裝置。
 >
-> 原有 Kotlin Compose Desktop 程式碼庫（**v2.x**，對應目前 `2.3.x` 正式發行版）已歸檔保留於 [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) 分支。
+> 原有 Kotlin Compose Desktop 程式碼庫（**v2.x**，終版 `2.3.2`）已歸檔保留於 [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) 分支。
 
 ## ✨ 特色
 

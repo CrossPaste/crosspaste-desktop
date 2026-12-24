@@ -55,9 +55,9 @@
 </div>
 
 > [!IMPORTANT]
-> **⚡ Yerel Mimari (v3.0 — aktif geliştirme)**: `main` dalı artık yerel Rust yeniden yazımını barındırmaktadır; hızlı başlatma, düşük bellek kullanımı ve mevcut Kotlin 2.x verileri ile eşleştirilmiş cihazlarla %100 uyumluluk için ortak Rust çekirdeği ve yerel macOS (SwiftUI + AppKit), Windows (WinUI 3) ve Linux (GTK4 / Wayland ve X11) arayüzleriyle geliştirilmektedir.
+> **⚡ Yerel Mimari (v3.0 — yayınlandı)**: CrossPaste Desktop **v3.0.0**, yerel Rust mimarisiyle resmi olarak yayınlandı; hızlı başlatma, düşük bellek kullanımı ve mevcut Kotlin 2.x verileri ile eşleştirilmiş cihazlarla %100 uyumluluk için ortak Rust çekirdeği ve yerel macOS (SwiftUI + AppKit), Windows (WinUI 3) ve Linux (GTK4 / Wayland ve X11) arayüzleriyle sunulmaktadır.
 >
-> Önceki Kotlin Compose Desktop kod tabanı (**v2.x**, mevcut `2.3.x` sürümlerine karşılık gelir) [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) dalında arşivlenmiştir.
+> Önceki Kotlin Compose Desktop kod tabanı (**v2.x**, son sürüm `2.3.2`) [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) dalında arşivlenmiştir.
 
 ## ✨ Özellikler
 
