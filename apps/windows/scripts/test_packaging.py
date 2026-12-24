@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -1373,6 +1374,355 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             self.assertIn("en-us", proc4b.stderr)
             self.assertIn("bad key!", proc4b.stderr)
             self.assertFalse(patched4b.exists())
+
+
+class MsStoreListingsUpdateTests(unittest.TestCase):
+    @staticmethod
+    def _load_module():
+        import importlib.util
+        import sys
+
+        script = SCRIPTS_DIR / "update-msstore-listings.py"
+        spec = importlib.util.spec_from_file_location("update_msstore_listings", script)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module
+
+    @staticmethod
+    def _tiny_png() -> bytes:
+        return b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+    def _write_pack(self, root: Path, *, locales: dict[str, object] | None = None, as_zip: bool = False) -> Path:
+        import zipfile
+
+        pack_dir = root / "pack"
+        pack_dir.mkdir(parents=True, exist_ok=True)
+        if locales is None:
+            locales = {
+                "en": {
+                    "Title": "CrossPaste",
+                    "Description": "Universal clipboard",
+                    "Features": ["LAN sync"],
+                    "Keywords": ["clipboard"],
+                    "ReleaseNotes": "v3.0.0 notes",
+                    "CopyrightAndTrademarkInfo": "Copyright CrossPaste",
+                    "DevStudio": "CrossPaste",
+                    "Images": [{"file": "screenshots/en/01.png", "caption": "Search strip"}],
+                },
+                "zh": {
+                    "Title": "CrossPaste",
+                    "Description": "跨设备剪贴板",
+                    "Features": ["局域网同步"],
+                    "Keywords": ["剪贴板"],
+                    "ReleaseNotes": "v3.0.0 更新",
+                    "CopyrightAndTrademarkInfo": "Copyright CrossPaste",
+                    "DevStudio": "CrossPaste",
+                    "Images": [{"file": "screenshots/zh/01.png", "caption": "搜索栏"}],
+                },
+                "zh-hant": {
+                    "Title": "CrossPaste",
+                    "Description": "跨裝置剪貼簿",
+                    "Features": ["區網同步"],
+                    "Keywords": ["剪貼簿"],
+                    "ReleaseNotes": "v3.0.0 更新",
+                    "CopyrightAndTrademarkInfo": "Copyright CrossPaste",
+                    "DevStudio": "CrossPaste",
+                    "Images": [{"file": "screenshots/zh-Hant/01.png", "caption": "搜尋列"}],
+                },
+            }
+        (pack_dir / "listings.json").write_text(json.dumps(locales, ensure_ascii=False), encoding="utf-8")
+        for loc_spec in locales.values():
+            if not isinstance(loc_spec, dict):
+                continue
+            for img in loc_spec.get("Images", []):
+                if isinstance(img, dict) and isinstance(img.get("file"), str) and ".." not in img["file"] and not img["file"].startswith("/"):
+                    target = pack_dir / img["file"]
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(self._tiny_png())
+        if not as_zip:
+            return pack_dir
+        zip_path = root / "pack.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            for item in pack_dir.rglob("*"):
+                if item.is_file():
+                    zf.write(item, item.relative_to(pack_dir).as_posix())
+        return zip_path
+
+    def test_workflow_invariants(self) -> None:
+        wf_path = REPO_ROOT / ".github" / "workflows" / "windows-msstore-listings.yml"
+        wf = wf_path.read_text(encoding="utf-8")
+        self.assertIn("workflow_dispatch:", wf)
+        self.assertNotIn("\n  push:", wf)
+        self.assertNotIn("\n  pull_request:", wf)
+        self.assertIn("environment: msstore-publish", wf)
+        self.assertIn("runs-on: ubuntu-latest", wf)
+        self.assertIn("group: windows-msstore-publish", wf)
+        self.assertIn("contents: write", wf)
+        self.assertIn("update-msstore-listings.py", wf)
+        commit_block = wf.split("commit:", 1)[1].split("dry_run:", 1)[0]
+        self.assertIn("default: false", commit_block)
+
+    def test_pack_validation_accepts_zip_and_rejects_bad_inputs(self) -> None:
+        mod = self._load_module()
+        with tempfile.TemporaryDirectory(prefix="cp-listings-pack-") as tmp:
+            root = Path(tmp)
+            zip_path = self._write_pack(root, as_zip=True)
+            validated = mod.load_and_validate_pack(zip_path)
+            self.assertEqual([item.locale_key for item in validated], ["en", "zh", "zh-hant"])
+            self.assertEqual(validated[0].images[0].zip_name, "msstore-v3-en-01.png")
+
+            # Missing PNG
+            bad_missing = root / "bad_missing"
+            self._write_pack(bad_missing)
+            (bad_missing / "pack" / "screenshots" / "en" / "01.png").unlink()
+            with self.assertRaises(ValueError):
+                mod.load_and_validate_pack(bad_missing / "pack")
+
+            # Invalid PNG header
+            bad_png = root / "bad_png"
+            self._write_pack(bad_png)
+            (bad_png / "pack" / "screenshots" / "en" / "01.png").write_bytes(b"not-a-png")
+            with self.assertRaises(ValueError):
+                mod.load_and_validate_pack(bad_png / "pack")
+
+            # Path traversal
+            bad_trav = root / "bad_trav"
+            self._write_pack(
+                bad_trav,
+                locales={
+                    "en": {
+                        "Title": "CrossPaste",
+                        "Description": "desc",
+                        "Features": ["feat"],
+                        "Keywords": [],
+                        "ReleaseNotes": "notes",
+                        "Images": [{"file": "../secret.png", "caption": "bad"}],
+                    }
+                },
+            )
+            with self.assertRaises(ValueError):
+                mod.load_and_validate_pack(bad_trav / "pack")
+
+            # Release notes > 1490 UTF-16 code units (emoji counts as 2 UTF-16 code units)
+            bad_rn = root / "bad_rn"
+            self._write_pack(
+                bad_rn,
+                locales={
+                    "en": {
+                        "Title": "CrossPaste",
+                        "Description": "desc",
+                        "Features": ["feat"],
+                        "Keywords": [],
+                        "ReleaseNotes": "🚀" * 746,  # 1492 UTF-16 units (astral emoji = 2 units each)
+                        "Images": [{"file": "screenshots/en/01.png", "caption": "ok"}],
+                    }
+                },
+            )
+            with self.assertRaises(ValueError):
+                mod.load_and_validate_pack(bad_rn / "pack")
+
+    def test_patch_submission_is_idempotent_and_guards_pending_packages(self) -> None:
+        import zipfile
+
+        mod = self._load_module()
+        with tempfile.TemporaryDirectory(prefix="cp-listings-patch-") as tmp:
+            root = Path(tmp)
+            pack = mod.load_and_validate_pack(self._write_pack(root))
+            baseline = {
+                "Id": "sub-1",
+                "Status": "PendingCommit",
+                "ApplicationPackages": [
+                    {"FileName": "crosspaste-3.0.0.msixbundle", "FileStatus": "Uploaded"},
+                ],
+                "Listings": {
+                    "en": {
+                        "BaseListing": {
+                            "Title": None,
+                            "Images": [
+                                {"FileName": "logo.png", "FileStatus": "Uploaded", "ImageType": "StoreLogoSquare"},
+                                {"FileName": "old.png", "FileStatus": "Uploaded", "ImageType": "Screenshot"},
+                                {"FileName": "stale-draft.png", "FileStatus": "PendingUpload", "ImageType": "Screenshot"},
+                            ],
+                        },
+                        "PlatformOverrides": {},
+                    },
+                    "zh": {
+                        "BaseListing": {
+                            "Title": "CrossPaste",
+                            "Images": [],
+                        },
+                        "PlatformOverrides": {},
+                    },
+                },
+            }
+
+            patched, summary = mod.patch_submission_listings(baseline, pack)
+            self.assertEqual(summary.updated_locales, ["en", "zh"])
+            self.assertEqual(summary.added_locales, ["zh-hant"])
+            self.assertEqual(summary.deleted_screenshots, 1)
+            self.assertEqual(len(summary.uploaded_images), 3)
+
+            # Existing Titles preserved verbatim; new locale gets Title from pack.
+            self.assertIsNone(patched["Listings"]["en"]["BaseListing"]["Title"])
+            self.assertEqual(patched["Listings"]["zh"]["BaseListing"]["Title"], "CrossPaste")
+            self.assertEqual(patched["Listings"]["zh-hant"]["BaseListing"]["Title"], "CrossPaste")
+
+            # Non-Screenshot preserved; Uploaded Screenshot marked PendingDelete; stale PendingUpload dropped.
+            en_images = patched["Listings"]["en"]["BaseListing"]["Images"]
+            self.assertEqual(
+                [(i["FileName"], i["FileStatus"], i["ImageType"]) for i in en_images],
+                [
+                    ("logo.png", "Uploaded", "StoreLogoSquare"),
+                    ("old.png", "PendingDelete", "Screenshot"),
+                    ("msstore-v3-en-01.png", "PendingUpload", "Screenshot"),
+                ],
+            )
+
+            # ZIP entries match PendingUpload names 1:1.
+            zip_out = root / "upload.zip"
+            mod.build_upload_zip(summary.uploaded_images, zip_out)
+            with zipfile.ZipFile(zip_out, "r") as zf:
+                self.assertEqual(
+                    sorted(zf.namelist()),
+                    ["msstore-v3-en-01.png", "msstore-v3-zh-01.png", "msstore-v3-zh-hant-01.png"],
+                )
+
+            # Re-running on the patched draft drops previous PendingUpload entries idempotently.
+            patched2, summary2 = mod.patch_submission_listings(patched, pack)
+            self.assertEqual(summary2.deleted_screenshots, 0)
+            self.assertEqual(
+                len([i for i in patched2["Listings"]["en"]["BaseListing"]["Images"] if i["FileStatus"] == "PendingUpload"]),
+                1,
+            )
+
+            # Fail closed when an application package is PendingUpload.
+            pkg_pending = json.loads(json.dumps(baseline))
+            pkg_pending["ApplicationPackages"][0]["FileStatus"] = "PendingUpload"
+            with self.assertRaises(RuntimeError):
+                mod.patch_submission_listings(pkg_pending, pack)
+
+    def test_mocked_http_draft_commit_sas_encoding_and_redaction(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+
+        mod = self._load_module()
+        with tempfile.TemporaryDirectory(prefix="cp-listings-http-") as tmp:
+            pack = mod.load_and_validate_pack(self._write_pack(Path(tmp)))
+            secret = "super-secret-value"
+            token = "super-secret-token"
+            raw_sas = "https://blob.example.test/container/blob?sv=2024&sig=abc+def%2Bghi&sp=rwl"
+
+            def run_flow(commit: bool, pending_status: str | None = None):
+                calls: list[tuple[str, str, dict[str, str]]] = []
+                status_checks = 0
+
+                def fake_urlopen(req, timeout=120):
+                    nonlocal status_checks
+                    url = req.full_url
+                    method = req.get_method()
+                    headers = {k.lower(): v for k, v in req.header_items()}
+                    calls.append((method, url, headers))
+
+                    if "oauth2/token" in url:
+                        body = json.dumps({"access_token": token})
+                    elif method == "GET" and url.endswith("/applications/PROD123"):
+                        payload = (
+                            {"pendingApplicationSubmission": {"id": "sub-99"}}
+                            if pending_status
+                            else {"pendingApplicationSubmission": None}
+                        )
+                        body = json.dumps(payload)
+                    elif method == "GET" and url.endswith("/submissions/sub-99"):
+                        body = json.dumps(
+                            {
+                                "id": "sub-99",
+                                "status": pending_status,
+                                "statusDetails": {"errors": []},
+                                "applicationPackages": [],
+                                "listings": {},
+                            }
+                        )
+                    elif method == "POST" and url.endswith("/submissions"):
+                        body = json.dumps(
+                            {
+                                "id": "sub-1",
+                                "status": "PendingCommit",
+                                "fileUploadUrl": raw_sas,
+                                "applicationPackages": [],
+                                "listings": {},
+                            }
+                        )
+                    elif method == "PUT" and url.endswith("/submissions/sub-1"):
+                        body = json.dumps({"id": "sub-1", "status": "PendingCommit", "fileUploadUrl": raw_sas})
+                    elif method == "PUT" and url.startswith("https://blob.example.test/"):
+                        self.assertEqual(headers.get("x-ms-blob-type"), "BlockBlob")
+                        self.assertEqual(url, "https://blob.example.test/container/blob?sv=2024&sig=abc%2Bdef%2Bghi&sp=rwl")
+                        body = ""
+                    elif method == "POST" and url.endswith("/commit"):
+                        body = "{}"
+                    elif method == "GET" and url.endswith("/status"):
+                        status_checks += 1
+                        body = json.dumps(
+                            {
+                                "status": "CommitStarted" if status_checks == 1 else "PreProcessing",
+                                "statusDetails": {"errors": []},
+                            }
+                        )
+                    else:
+                        raise AssertionError(f"Unexpected HTTP call: {method} {url}")
+
+                    class Resp:
+                        status = 200
+
+                        def read(self_inner):
+                            return body.encode("utf-8")
+
+                        def __enter__(self_inner):
+                            return self_inner
+
+                        def __exit__(self_inner, *exc):
+                            return False
+
+                    return Resp()
+
+                buf = io.StringIO()
+                with (
+                    mock.patch.object(mod.urllib.request, "urlopen", side_effect=fake_urlopen),
+                    mock.patch.object(mod.time, "sleep", return_value=None),
+                    contextlib.redirect_stdout(buf),
+                ):
+                    result = mod.run_live_update(
+                        product_id="PROD123",
+                        listings=pack,
+                        commit=commit,
+                        poll_interval_seconds=0,
+                        poll_timeout_seconds=10,
+                        tenant_id="tenant-1",
+                        client_id="client-1",
+                        client_secret=secret,
+                    )
+                out = buf.getvalue()
+                self.assertNotIn(secret, out)
+                self.assertNotIn(token, out)
+                self.assertNotIn("sig=", out)
+                return result, calls
+
+            draft_res, draft_calls = run_flow(commit=False)
+            self.assertFalse(draft_res["committed"])
+            self.assertFalse(any(url.endswith("/commit") for _, url, _ in draft_calls))
+
+            commit_res, commit_calls = run_flow(commit=True)
+            self.assertTrue(commit_res["committed"])
+            self.assertEqual(commit_res["status"], "PreProcessing")
+            self.assertTrue(any(url.endswith("/commit") for _, url, _ in commit_calls))
+
+            # Active non-PendingCommit submission must fail closed.
+            for active_status in ("Certification", "PreProcessing", "Release"):
+                with self.assertRaises(RuntimeError):
+                    run_flow(commit=False, pending_status=active_status)
 
 
 if __name__ == "__main__":
