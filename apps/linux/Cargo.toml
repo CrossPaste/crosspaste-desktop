@@ -10,8 +10,8 @@ description = "Native GTK4 desktop shell for CrossPaste on Linux"
 [dependencies]
 crosspaste-ui-core = { path = "../../crates/crosspaste-ui-core" }
 futures-util = "0.3"
-gdk4 = { version = "0.9", features = ["v4_6"] }
-gtk4 = { version = "0.9", features = ["v4_4"] }
+gdk4 = { version = "0.10", features = ["v4_6"] }
+gtk4 = { version = "0.10", features = ["v4_4"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 ksni = { version = "0.3", features = ["blocking"] }
 libc = "0.2"
