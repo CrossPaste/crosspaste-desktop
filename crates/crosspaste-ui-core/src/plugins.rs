@@ -239,7 +239,7 @@ impl PluginsService {
                         let plugins = repo_rx.borrow_and_update().clone();
                         if let Some(svc) = weak.upgrade() {
                             let states = svc.supervisor.current_states();
-                            svc.publish_plugins(&plugins, &states);
+                            svc.publish_plugins(&plugins, &states, false);
                         } else {
                             break;
                         }
@@ -251,7 +251,7 @@ impl PluginsService {
                         let states = service_states_rx.borrow_and_update().clone();
                         if let Some(svc) = weak.upgrade() {
                             let plugins = svc.repository.current_plugins();
-                            svc.publish_plugins(&plugins, &states);
+                            svc.publish_plugins(&plugins, &states, false);
                         } else {
                             break;
                         }
@@ -290,7 +290,7 @@ impl PluginsService {
                         if let Some(svc) = weak.upgrade() {
                             let plugins = svc.repository.current_plugins();
                             let states = svc.supervisor.current_states();
-                            svc.publish_plugins(&plugins, &states);
+                            svc.publish_plugins(&plugins, &states, false);
                         } else {
                             break;
                         }
@@ -346,7 +346,7 @@ impl PluginsService {
         let repo = self.repository.clone();
         let plugins = self.runtime.block_on(repo.reload());
         let states = self.supervisor.current_states();
-        Ok(self.publish_plugins(&plugins, &states))
+        Ok(self.publish_plugins(&plugins, &states, true))
     }
 
     pub fn set_enabled(
@@ -368,7 +368,7 @@ impl PluginsService {
             .runtime
             .block_on(repo.set_enabled(path, enabled, approval));
         let states = self.supervisor.current_states();
-        Ok(self.publish_plugins(&plugins, &states))
+        Ok(self.publish_plugins(&plugins, &states, true))
     }
 
     pub fn open_service_plugin_settings(&self, directory_path: &str) -> Result<(), UiError> {
@@ -429,7 +429,7 @@ impl PluginsService {
         }
         let plugins = self.repository.current_plugins();
         let states = self.supervisor.current_states();
-        Ok(self.publish_plugins(&plugins, &states))
+        Ok(self.publish_plugins(&plugins, &states, true))
     }
 
     pub fn subscribe(&self, listener: Arc<dyn PluginsListener>) -> PluginsSubscriptionHandle {
@@ -650,6 +650,7 @@ impl PluginsService {
         &self,
         plugins: &[LocalPlugin],
         service_states: &HashMap<std::path::PathBuf, ServicePluginRuntimeState>,
+        force: bool,
     ) -> PluginListSnapshot {
         let plugins_dir = self
             .repository
@@ -669,9 +670,10 @@ impl PluginsService {
             })
             .collect();
         self.snapshot_tx.send_if_modified(|current| {
-            // Suppress updates that only changed diagnostic-only state such as `recent_stderr`
-            // so native shells do not rebuild their entire Plugins page on every log line.
-            if current.plugins_directory == plugins_dir && current.plugins == items {
+            // Suppress passive updates that only changed diagnostic-only state such as
+            // `recent_stderr`, while always republishing authoritative snapshots for explicit
+            // user commands so optimistic UI toggles (e.g. GTK Switch) snap back on failure.
+            if !force && current.plugins_directory == plugins_dir && current.plugins == items {
                 return false;
             }
             current.revision = self.next_revision.fetch_add(1, Ordering::Relaxed);
@@ -1947,6 +1949,26 @@ done
             initial_count,
             "stderr-only updates must not trigger plugin snapshot notifications"
         );
+
+        // Verify explicit commands (e.g. rejected/no-op set_enabled) still force-publish an
+        // authoritative snapshot so optimistic UI toggles can revert to the persisted state.
+        let path_str = plugin_dir.to_string_lossy().into_owned();
+        let forced = service.set_enabled(&path_str, true, None).unwrap();
+        assert!(
+            forced.revision > initial_rev,
+            "explicit set_enabled must bump revision even when state is unchanged"
+        );
+        let forced_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if counter.0.load(Ordering::SeqCst) > initial_count {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < forced_deadline,
+                "explicit set_enabled must deliver authoritative snapshot to subscribers"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
 
         rt.block_on(supervisor.stop());
         service.shutdown();
