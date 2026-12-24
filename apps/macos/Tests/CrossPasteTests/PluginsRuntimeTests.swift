@@ -8,29 +8,44 @@ final class PluginsRuntimeTests: XCTestCase {
     private func makePlugin(
         dirName: String,
         displayName: String,
+        runtime: String = "process",
+        isService: Bool = false,
         supportedKinds: [PasteKind],
+        pasteTypes: [String] = ["text"],
+        capabilities: [String] = [],
+        capabilityLabels: [String] = [],
         actions: [PluginActionViewModel] = [],
         enabled: Bool = true,
         toggleable: Bool = true,
         runnable: Bool = true,
         hasErrorStatus: Bool = false,
-        statusText: String = "1.0.0 · text"
+        statusText: String = "1.0.0 · text",
+        serviceStatus: ServicePluginStatus? = nil,
+        hasSettingsUi: Bool = false,
+        canRestart: Bool = false
     ) -> PluginItemViewModel {
         PluginItemViewModel(
             directoryPath: "/tmp/plugins/\(dirName)",
             directoryName: dirName,
             id: "com.example.\(dirName)",
             version: "1.0.0",
+            runtime: runtime,
+            isService: isService,
             displayName: displayName,
             statusText: statusText,
             hasErrorStatus: hasErrorStatus,
-            pasteTypes: ["text"],
+            pasteTypes: pasteTypes,
             supportedKinds: supportedKinds,
             hosts: ["api.example.com"],
+            capabilities: capabilities,
+            capabilityLabels: capabilityLabels,
             actions: actions,
             enabled: enabled,
             toggleable: toggleable,
-            runnable: runnable
+            runnable: runnable,
+            serviceStatus: serviceStatus,
+            hasSettingsUi: hasSettingsUi,
+            canRestart: canRestart
         )
     }
 
@@ -158,8 +173,10 @@ final class PluginsRuntimeTests: XCTestCase {
         let approval = PluginEnableApproval(
             id: "com.example.translate",
             version: "1.0.0",
+            runtime: "process",
             pasteTypes: ["text"],
-            hosts: ["api.example.com"]
+            hosts: ["api.example.com"],
+            capabilities: []
         )
         let toggleExpectation = expectation(description: "setEnabled applies snapshot")
         store.setEnabled(
@@ -186,6 +203,83 @@ final class PluginsRuntimeTests: XCTestCase {
 
         store.detach()
     }
+
+    func testServicePluginsExcludedFromMenusAndSupportSettingsAndRestart() {
+        let host = PluginsProbeHost()
+        let crashedService = makePlugin(
+            dirName: "daemon",
+            displayName: "Daemon",
+            runtime: "service",
+            isService: true,
+            supportedKinds: [.text],
+            pasteTypes: [],
+            capabilities: ["devices.read"],
+            capabilityLabels: ["Read paired devices and online status"],
+            enabled: true,
+            runnable: true,
+            hasErrorStatus: true,
+            statusText: "1.0.0 · Crashed",
+            serviceStatus: .crashed,
+            hasSettingsUi: false,
+            canRestart: true
+        )
+        let runningService = makePlugin(
+            dirName: "daemon",
+            displayName: "Daemon",
+            runtime: "service",
+            isService: true,
+            supportedKinds: [],
+            pasteTypes: [],
+            capabilities: ["devices.read"],
+            capabilityLabels: ["Read paired devices and online status"],
+            enabled: true,
+            runnable: false,
+            hasErrorStatus: false,
+            statusText: "1.0.0 · Running",
+            serviceStatus: .running,
+            hasSettingsUi: true,
+            canRestart: false
+        )
+        host.currentSnapshot = PluginListSnapshot(
+            revision: 1,
+            pluginsDirectory: "/tmp/plugins",
+            plugins: [crashedService]
+        )
+        host.restartedSnapshot = PluginListSnapshot(
+            revision: 2,
+            pluginsDirectory: "/tmp/plugins",
+            plugins: [runningService]
+        )
+
+        let store = PluginsStore()
+        store.attach(host: host)
+
+        XCTAssertTrue(
+            store.contributedMenuItems(for: .text).isEmpty,
+            "service plugins must never appear in context menus"
+        )
+
+        let restartExpectation = expectation(description: "restart applies refreshed snapshot")
+        store.restartServicePlugin(directoryPath: crashedService.directoryPath)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            if store.plugins.first?.serviceStatus == .running {
+                restartExpectation.fulfill()
+            }
+        }
+        wait(for: [restartExpectation], timeout: 2.0)
+        XCTAssertEqual(host.lastRestartedPath, crashedService.directoryPath)
+        XCTAssertEqual(store.plugins.first?.hasSettingsUi, true)
+
+        let settingsExpectation = expectation(description: "openSettings dispatches to host")
+        host.onOpenServicePluginSettings = { path in
+            if path == crashedService.directoryPath {
+                settingsExpectation.fulfill()
+            }
+        }
+        store.openSettings(directoryPath: crashedService.directoryPath)
+        wait(for: [settingsExpectation], timeout: 2.0)
+        store.detach()
+    }
 }
 
 private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
@@ -193,6 +287,7 @@ private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
     var currentSnapshot = PluginListSnapshot(revision: 1, pluginsDirectory: "/tmp/plugins", plugins: [])
     var reloadedSnapshot = PluginListSnapshot(revision: 2, pluginsDirectory: "/tmp/plugins", plugins: [])
     var toggledSnapshot = PluginListSnapshot(revision: 3, pluginsDirectory: "/tmp/plugins", plugins: [])
+    var restartedSnapshot = PluginListSnapshot(revision: 4, pluginsDirectory: "/tmp/plugins", plugins: [])
     var runResult = PluginRunResult(openedUrl: nil)
 
     var lastEnabledPath: String?
@@ -201,6 +296,8 @@ private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
     var lastRunPath: String?
     var lastRunPasteId: Int64?
     var lastRunActionId: String?
+    var lastRestartedPath: String?
+    var onOpenServicePluginSettings: (@Sendable (String) -> Void)?
 
     func pluginsDirectory() throws -> String { "/tmp/plugins" }
     func currentPlugins() throws -> PluginListSnapshot {
@@ -235,6 +332,18 @@ private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
         lastRunPasteId = pasteId
         lastRunActionId = actionId
         return runResult
+    }
+    func openServicePluginSettings(directoryPath: String) throws {
+        lock.lock()
+        let callback = onOpenServicePluginSettings
+        lock.unlock()
+        callback?(directoryPath)
+    }
+    func restartServicePlugin(directoryPath: String) throws -> PluginListSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        lastRestartedPath = directoryPath
+        return restartedSnapshot
     }
 
     // Minimal stubs for unused AppHostProtocol members

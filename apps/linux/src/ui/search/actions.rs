@@ -554,7 +554,7 @@ impl ShellController {
             .map(|snap| {
                 snap.plugins
                     .iter()
-                    .filter(|p| p.runnable && p.supported_kinds.contains(&kind))
+                    .filter(|p| p.runnable && !p.is_service && p.supported_kinds.contains(&kind))
                     .cloned()
                     .collect()
             })

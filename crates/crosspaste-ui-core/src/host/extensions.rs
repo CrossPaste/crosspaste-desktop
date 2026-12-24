@@ -256,4 +256,29 @@ impl AppHost {
             .ok_or(UiError::HostStopped)?;
         plugins.run_on_paste(&directory_path, paste_id, action_id.as_deref())
     }
+
+    /// Asks a running service plugin exposing a settings UI to open its settings window.
+    pub fn open_service_plugin_settings(&self, directory_path: String) -> Result<(), UiError> {
+        let plugins = self
+            .plugins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)?;
+        plugins.open_service_plugin_settings(&directory_path)
+    }
+
+    /// Restarts an enabled service plugin and returns the refreshed plugin list snapshot.
+    pub fn restart_service_plugin(
+        &self,
+        directory_path: String,
+    ) -> Result<PluginListSnapshot, UiError> {
+        let plugins = self
+            .plugins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)?;
+        plugins.restart_service_plugin(&directory_path)
+    }
 }

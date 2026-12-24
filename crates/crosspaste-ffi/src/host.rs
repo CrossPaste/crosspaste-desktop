@@ -717,6 +717,20 @@ impl AppHost {
             .into())
     }
 
+    pub fn open_service_plugin_settings(
+        &self,
+        directory_path: String,
+    ) -> Result<(), CrossPasteError> {
+        Ok(self.inner.open_service_plugin_settings(directory_path)?)
+    }
+
+    pub fn restart_service_plugin(
+        &self,
+        directory_path: String,
+    ) -> Result<PluginListSnapshot, CrossPasteError> {
+        Ok(self.inner.restart_service_plugin(directory_path)?.into())
+    }
+
     pub fn consume_dropped_content(
         &self,
         payload: DroppedPastePayload,

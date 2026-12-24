@@ -1334,23 +1334,60 @@ public struct PluginsExtensionView: View {
         }
 
         HStack(spacing: CrossPasteUISize.medium) {
-            SettingIconBadge(icon: .`extension`, iconColor: theme.iconColors.purple)
+            HStack(spacing: CrossPasteUISize.medium) {
+                SettingIconBadge(icon: .`extension`, iconColor: theme.iconColors.purple)
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(plugin.displayName)
-                    .font(theme.font(size: 14, weight: .regular))
-                    .foregroundStyle(titleColor)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(plugin.displayName)
+                        .font(theme.font(size: 14, weight: .regular))
+                        .foregroundStyle(titleColor)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
 
-                Text(plugin.statusText)
-                    .font(theme.font(size: 12, weight: .regular))
-                    .foregroundStyle(subtitleColor)
-                    .lineLimit(2)
-                    .truncationMode(.tail)
+                    Text(plugin.statusText)
+                        .font(theme.font(size: 12, weight: .regular))
+                        .foregroundStyle(subtitleColor)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                }
+
+                Spacer(minLength: CrossPasteUISize.tiny)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard plugin.toggleable else { return }
+                handleToggle(plugin: plugin, enabled: !plugin.enabled)
             }
 
-            Spacer(minLength: CrossPasteUISize.tiny)
+            if plugin.hasSettingsUi {
+                let settingsLabel = localeStore.t("plugin_open_settings")
+                Button {
+                    pluginsStore.openSettings(directoryPath: plugin.directoryPath)
+                } label: {
+                    CrossPasteIconView(.settings, size: 16)
+                        .foregroundStyle(theme.onSurfaceVariant)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(settingsLabel)
+                .accessibilityLabel(settingsLabel)
+            }
+
+            if plugin.canRestart {
+                let restartLabel = localeStore.t("plugin_restart")
+                Button {
+                    pluginsStore.restartServicePlugin(directoryPath: plugin.directoryPath)
+                } label: {
+                    CrossPasteIconView(.refresh, size: 16)
+                        .foregroundStyle(theme.onSurfaceVariant)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(restartLabel)
+                .accessibilityLabel(restartLabel)
+            }
 
             Toggle(
                 "",
@@ -1369,11 +1406,6 @@ public struct PluginsExtensionView: View {
         .padding(.horizontal, CrossPasteUISize.medium)
         .padding(.vertical, 10)
         .frame(minHeight: 60)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            guard plugin.toggleable else { return }
-            handleToggle(plugin: plugin, enabled: !plugin.enabled)
-        }
     }
 
     private func handleToggle(plugin: PluginItemViewModel, enabled: Bool) {
@@ -1416,15 +1448,42 @@ public struct PluginsExtensionView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: CrossPasteUISize.medium) {
-                        Text(localeStore.t("enable_plugin_warning"))
-                            .font(theme.font(size: 13, weight: .regular))
-                            .foregroundStyle(theme.onSurfaceVariant)
-                            .fixedSize(horizontal: false, vertical: true)
+                        Text(
+                            localeStore.t(
+                                plugin.isService
+                                    ? "enable_service_plugin_warning"
+                                    : "enable_plugin_warning"
+                            )
+                        )
+                        .font(theme.font(size: 13, weight: .regular))
+                        .foregroundStyle(theme.onSurfaceVariant)
+                        .fixedSize(horizontal: false, vertical: true)
 
                         Text(metadataLine)
                             .font(theme.font(size: 12, weight: .regular))
                             .foregroundStyle(theme.onSurface)
                             .fixedSize(horizontal: false, vertical: true)
+
+                        if plugin.isService {
+                            if plugin.capabilityLabels.isEmpty {
+                                Text(localeStore.t("plugin_no_declared_capabilities"))
+                                    .font(theme.font(size: 12, weight: .regular))
+                                    .foregroundStyle(theme.onSurface)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(localeStore.t("plugin_declared_capabilities"))
+                                        .font(theme.font(size: 12, weight: .semibold))
+                                        .foregroundStyle(theme.onSurface)
+                                    ForEach(Array(plugin.capabilityLabels.enumerated()), id: \.offset) { _, label in
+                                        Text("• \(label)")
+                                            .font(theme.font(size: 12, weight: .regular))
+                                            .foregroundStyle(theme.onSurface)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                            }
+                        }
 
                         Text(hostsText)
                             .font(theme.font(size: 12, weight: .regular))
@@ -1455,8 +1514,10 @@ public struct PluginsExtensionView: View {
                             return PluginEnableApproval(
                                 id: id,
                                 version: version,
+                                runtime: plugin.runtime,
                                 pasteTypes: plugin.pasteTypes,
-                                hosts: plugin.hosts
+                                hosts: plugin.hosts,
+                                capabilities: plugin.capabilities
                             )
                         }()
                         pendingEnablePlugin = nil

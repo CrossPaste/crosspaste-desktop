@@ -101,15 +101,32 @@ pub fn build_plugins_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     root.upcast()
 }
 
+fn build_service_action_button(
+    icon: CrossPasteIcon,
+    tooltip: &str,
+    on_click: Box<dyn Fn()>,
+) -> gtk4::Button {
+    let btn = gtk4::Button::new();
+    btn.add_css_class("cp-plugin-action-btn");
+    btn.set_valign(gtk4::Align::Center);
+    btn.set_tooltip_text(Some(tooltip));
+    btn.update_property(&[gtk4::accessible::Property::Label(tooltip)]);
+    let img = icon_image(icon, 16);
+    btn.set_child(Some(&img));
+    btn.connect_clicked(move |_| on_click());
+    btn
+}
+
 fn build_plugin_row(ctrl: &Rc<MainWindowController>, plugin: PluginItemViewModel) -> gtk4::Widget {
     let palette = ctrl.palette.get();
     let toggleable = plugin.toggleable && plugin.id.is_some();
+    let has_service_actions = plugin.has_settings_ui || plugin.can_restart;
 
-    let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
-    inner.set_hexpand(true);
-    inner.set_valign(gtk4::Align::Center);
+    let lead_inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
+    lead_inner.set_hexpand(true);
+    lead_inner.set_valign(gtk4::Align::Center);
 
-    inner.append(&icon_badge(
+    lead_inner.append(&icon_badge(
         CrossPasteIcon::Extension,
         palette.icon_colors.purple,
     ));
@@ -141,7 +158,7 @@ fn build_plugin_row(ctrl: &Rc<MainWindowController>, plugin: PluginItemViewModel
     sub.set_lines(2);
     sub.set_ellipsize(pango::EllipsizeMode::End);
     col.append(&sub);
-    inner.append(&col);
+    lead_inner.append(&col);
 
     let sw = gtk4::Switch::new();
     sw.add_css_class("cp-setting-switch");
@@ -149,31 +166,107 @@ fn build_plugin_row(ctrl: &Rc<MainWindowController>, plugin: PluginItemViewModel
     sw.set_active(plugin.enabled);
     sw.set_sensitive(toggleable);
     sw.set_valign(gtk4::Align::Center);
-    sw.set_can_target(false);
-    sw.set_focusable(false);
-    inner.append(&sw);
 
-    if toggleable {
-        let btn = gtk4::Button::new();
-        btn.add_css_class("cp-setting-row");
-        btn.add_css_class("cp-plugin-row");
-        btn.set_hexpand(true);
-        btn.set_child(Some(&inner));
-        let c = ctrl.clone();
-        let plg = plugin.clone();
-        btn.connect_clicked(move |_| {
-            if plg.enabled {
-                c.spawn_set_plugin_enabled(plg.directory_path.clone(), false, None);
-            } else {
-                // Enabling a plugin requires explicit user consent matching Kotlin `PluginsContentView.kt`.
-                c.open_app_modal(ActiveAppModal::EnablePlugin(plg.clone()));
-            }
-        });
-        btn.upcast()
+    if has_service_actions {
+        // Avoid nesting clickable action buttons inside a parent gtk4::Button while keeping
+        // the leading area clickable via `.cp-plugin-row` for toggling/consent.
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        row.set_hexpand(true);
+        row.add_css_class("cp-plugin-row-shell");
+
+        if toggleable {
+            let lead_btn = gtk4::Button::new();
+            lead_btn.add_css_class("cp-setting-row");
+            lead_btn.add_css_class("cp-plugin-row");
+            lead_btn.set_hexpand(true);
+            lead_btn.set_child(Some(&lead_inner));
+            let c = ctrl.clone();
+            let plg = plugin.clone();
+            lead_btn.connect_clicked(move |_| {
+                if plg.enabled {
+                    c.spawn_set_plugin_enabled(plg.directory_path.clone(), false, None);
+                } else {
+                    c.open_app_modal(ActiveAppModal::EnablePlugin(plg.clone()));
+                }
+            });
+            row.append(&lead_btn);
+        } else {
+            lead_inner.add_css_class("cp-setting-row");
+            lead_inner.add_css_class("cp-plugin-row");
+            row.append(&lead_inner);
+        }
+
+        if plugin.has_settings_ui {
+            let c = ctrl.clone();
+            let dir = plugin.directory_path.clone();
+            row.append(&build_service_action_button(
+                CrossPasteIcon::Settings,
+                &ctrl.translate("plugin_open_settings"),
+                Box::new(move || c.spawn_open_service_plugin_settings(dir.clone())),
+            ));
+        }
+
+        if plugin.can_restart {
+            let c = ctrl.clone();
+            let dir = plugin.directory_path.clone();
+            row.append(&build_service_action_button(
+                CrossPasteIcon::Refresh,
+                &ctrl.translate("plugin_restart"),
+                Box::new(move || c.spawn_restart_service_plugin(dir.clone())),
+            ));
+        }
+
+        sw.set_margin_end(16);
+        if toggleable {
+            let c = ctrl.clone();
+            let plg = plugin.clone();
+            let suppress = Rc::new(std::cell::Cell::new(false));
+            let suppress_c = suppress.clone();
+            sw.connect_state_set(move |switch, active| {
+                if suppress_c.get() {
+                    return glib::Propagation::Proceed;
+                }
+                if active {
+                    suppress_c.set(true);
+                    switch.set_active(false);
+                    suppress_c.set(false);
+                    c.open_app_modal(ActiveAppModal::EnablePlugin(plg.clone()));
+                    glib::Propagation::Stop
+                } else {
+                    c.spawn_set_plugin_enabled(plg.directory_path.clone(), false, None);
+                    glib::Propagation::Proceed
+                }
+            });
+        }
+        row.append(&sw);
+        row.upcast()
     } else {
-        inner.add_css_class("cp-setting-row");
-        inner.add_css_class("cp-plugin-row");
-        inner.upcast()
+        sw.set_can_target(false);
+        sw.set_focusable(false);
+        lead_inner.append(&sw);
+
+        if toggleable {
+            let btn = gtk4::Button::new();
+            btn.add_css_class("cp-setting-row");
+            btn.add_css_class("cp-plugin-row");
+            btn.set_hexpand(true);
+            btn.set_child(Some(&lead_inner));
+            let c = ctrl.clone();
+            let plg = plugin.clone();
+            btn.connect_clicked(move |_| {
+                if plg.enabled {
+                    c.spawn_set_plugin_enabled(plg.directory_path.clone(), false, None);
+                } else {
+                    // Enabling a plugin requires explicit user consent matching Kotlin `PluginsContentView.kt`.
+                    c.open_app_modal(ActiveAppModal::EnablePlugin(plg.clone()));
+                }
+            });
+            btn.upcast()
+        } else {
+            lead_inner.add_css_class("cp-setting-row");
+            lead_inner.add_css_class("cp-plugin-row");
+            lead_inner.upcast()
+        }
     }
 }
 
@@ -196,7 +289,12 @@ pub fn build_enable_plugin_consent_modal(
     stack.append(&title);
 
     let body_box = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
-    let warn_lbl = gtk4::Label::new(Some(&ctrl.translate("enable_plugin_warning")));
+    let warn_key = if plugin.is_service {
+        "enable_service_plugin_warning"
+    } else {
+        "enable_plugin_warning"
+    };
+    let warn_lbl = gtk4::Label::new(Some(&ctrl.translate(warn_key)));
     warn_lbl.add_css_class("cp-dialog-desc");
     warn_lbl.set_xalign(0.0);
     warn_lbl.set_wrap(true);
@@ -209,6 +307,35 @@ pub fn build_enable_plugin_consent_modal(
     meta_lbl.set_xalign(0.0);
     meta_lbl.set_wrap(true);
     body_box.append(&meta_lbl);
+
+    if plugin.is_service {
+        if plugin.capability_labels.is_empty() {
+            let no_caps =
+                gtk4::Label::new(Some(&ctrl.translate("plugin_no_declared_capabilities")));
+            no_caps.add_css_class("cp-plugin-consent-detail");
+            no_caps.set_xalign(0.0);
+            no_caps.set_wrap(true);
+            body_box.append(&no_caps);
+        } else {
+            let caps_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+            let caps_title =
+                gtk4::Label::new(Some(&ctrl.translate("plugin_declared_capabilities")));
+            caps_title.add_css_class("cp-plugin-consent-detail");
+            caps_title.add_css_class("cp-plugin-consent-heading");
+            caps_title.set_xalign(0.0);
+            caps_title.set_wrap(true);
+            caps_box.append(&caps_title);
+            for label in &plugin.capability_labels {
+                let item_lbl =
+                    gtk4::Label::new(Some(&sanitize_for_gtk_label(&format!("• {label}"))));
+                item_lbl.add_css_class("cp-plugin-consent-detail");
+                item_lbl.set_xalign(0.0);
+                item_lbl.set_wrap(true);
+                caps_box.append(&item_lbl);
+            }
+            body_box.append(&caps_box);
+        }
+    }
 
     let hosts_text = if plugin.hosts.is_empty() {
         ctrl.translate("plugin_no_declared_hosts")
@@ -252,10 +379,10 @@ pub fn build_enable_plugin_consent_modal(
             .map(|(id, version)| PluginEnableApproval {
                 id,
                 version,
-                runtime: "process".to_owned(),
+                runtime: plugin.runtime.clone(),
                 paste_types: plugin.paste_types.clone(),
                 hosts: plugin.hosts.clone(),
-                capabilities: Vec::new(),
+                capabilities: plugin.capabilities.clone(),
             });
         enable_btn.connect_clicked(move |_| {
             c.close_app_modal();

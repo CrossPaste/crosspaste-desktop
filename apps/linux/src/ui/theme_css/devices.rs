@@ -958,6 +958,26 @@ button.cp-cli-action-btn:disabled {{
     color: {on_surface};
 }}
 
+.cp-plugin-consent-heading {{
+    font-weight: 600;
+}}
+
+button.cp-plugin-action-btn {{
+    min-width: 28px;
+    min-height: 28px;
+    padding: 4px;
+    border: none;
+    border-radius: 6px;
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    color: {on_surface_variant};
+}}
+
+button.cp-plugin-action-btn:hover {{
+    background-color: alpha({on_surface_variant}, 0.08);
+}}
+
 button.cp-notif-header-btn {{
     min-height: 28px;
     padding: 4px 8px;
