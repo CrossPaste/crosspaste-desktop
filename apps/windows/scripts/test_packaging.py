@@ -1626,6 +1626,43 @@ class MsStoreListingsUpdateTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "win10-shot.png"):
                 mod.patch_submission_listings(override_pending, pack)
 
+            # Uploaded trailer with videoFileId and imageList[].id (no fileStatus) is allowed.
+            uploaded_trailer = json.loads(json.dumps(baseline))
+            uploaded_trailer["Trailers"] = [
+                {
+                    "Id": "1158943556954955699",
+                    "VideoFileName": "Trailers\\uploaded.mp4",
+                    "VideoFileId": "1159761554639123258",
+                    "TrailerAssets": {
+                        "en-us": {
+                            "Title": "Demo",
+                            "ImageList": [
+                                {
+                                    "FileName": "Images\\uploaded-thumb.png",
+                                    "Id": "1155546904097346923",
+                                }
+                            ],
+                        }
+                    },
+                }
+            ]
+            mod.patch_submission_listings(uploaded_trailer, pack)
+
+            # Un-uploaded trailer video (missing videoFileId, no fileStatus) must fail closed.
+            pending_trailer_video = json.loads(json.dumps(uploaded_trailer))
+            pending_trailer_video["Trailers"][0]["VideoFileName"] = "Trailers\\demo.mp4"
+            pending_trailer_video["Trailers"][0].pop("VideoFileId")
+            with self.assertRaisesRegex(RuntimeError, r"demo\.mp4"):
+                mod.patch_submission_listings(pending_trailer_video, pack)
+
+            # Uploaded trailer video with un-uploaded thumbnail (missing id, no fileStatus) must fail closed.
+            pending_trailer_thumb = json.loads(json.dumps(uploaded_trailer))
+            pending_trailer_thumb["Trailers"][0]["TrailerAssets"]["en-us"]["ImageList"][0] = {
+                "FileName": "Images\\thumb.png",
+            }
+            with self.assertRaisesRegex(RuntimeError, r"thumb\.png"):
+                mod.patch_submission_listings(pending_trailer_thumb, pack)
+
     def test_mocked_http_draft_commit_sas_encoding_and_redaction(self) -> None:
         import contextlib
         import io

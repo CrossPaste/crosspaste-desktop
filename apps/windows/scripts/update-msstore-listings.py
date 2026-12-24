@@ -384,22 +384,43 @@ def assert_all_pending_upload_assets_covered(
         for idx, trailer in enumerate(trailers):
             if not isinstance(trailer, dict):
                 continue
-            video_file = get_field(trailer, "videoFileName")
-            trailer_status = str(get_field(trailer, "fileStatus", "") or "")
-            if trailer_status.lower() == "pendingupload" and (
-                not isinstance(video_file, str) or video_file not in uploaded_zip_names
+            video_file_id = get_field(trailer, "videoFileId")
+            video_file_name = get_field(trailer, "videoFileName")
+            trailer_status = str(get_field(trailer, "fileStatus", "") or "").lower()
+            has_video_id = isinstance(video_file_id, str) and bool(video_file_id.strip())
+            has_video_name = isinstance(video_file_name, str) and bool(video_file_name.strip())
+            video_is_pending = trailer_status != "pendingdelete" and (
+                trailer_status == "pendingupload" or (has_video_name and not has_video_id)
+            )
+            if video_is_pending and (
+                not has_video_name or video_file_name not in uploaded_zip_names
             ):
-                missing.append(f"trailers[{idx}]:{video_file or '<unnamed>'}")
+                missing.append(f"trailers[{idx}]:{video_file_name or '<unnamed>'}")
             trailer_assets = get_field(trailer, "trailerAssets")
             if isinstance(trailer_assets, dict):
                 for lang_key, asset_obj in trailer_assets.items():
-                    if isinstance(asset_obj, dict):
-                        _check_pending_images(
-                            get_field(asset_obj, "imageList"),
-                            f"trailers[{idx}].trailerAssets.{lang_key}",
-                            uploaded_zip_names,
-                            missing,
+                    if not isinstance(asset_obj, dict):
+                        continue
+                    image_list = get_field(asset_obj, "imageList")
+                    if not isinstance(image_list, list):
+                        continue
+                    for img_obj in image_list:
+                        if not isinstance(img_obj, dict):
+                            continue
+                        img_id = get_field(img_obj, "id")
+                        img_file = get_field(img_obj, "fileName")
+                        img_status = str(get_field(img_obj, "fileStatus", "") or "").lower()
+                        has_img_id = isinstance(img_id, str) and bool(img_id.strip())
+                        has_img_file = isinstance(img_file, str) and bool(img_file.strip())
+                        img_is_pending = img_status != "pendingdelete" and (
+                            img_status == "pendingupload" or (has_img_file and not has_img_id)
                         )
+                        if img_is_pending and (
+                            not has_img_file or img_file not in uploaded_zip_names
+                        ):
+                            missing.append(
+                                f"trailers[{idx}].trailerAssets.{lang_key}:{img_file or '<unnamed>'}"
+                            )
 
     if missing:
         raise RuntimeError(
