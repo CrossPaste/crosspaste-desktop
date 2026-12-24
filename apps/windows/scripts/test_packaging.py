@@ -1111,5 +1111,156 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             )
 
 
+    def test_publish_msstore_patches_dynamic_listing_locales(self) -> None:
+        import json
+
+        script = SCRIPTS_DIR / "publish-msstore.sh"
+        template = (
+            WINDOWS_DIR / "packaging" / "msix" / "AppxManifest.xml.template"
+        ).read_text(encoding="utf-8")
+        base_ver = "3.0.0"
+
+        def make_msix(path: Path, *, arch: str) -> Path:
+            manifest = (
+                template.replace("__VERSION__", f"{base_ver}.0")
+                .replace("__IDENTITY_NAME__", "ShenzhenCompileFutureTech.CrossPaste")
+                .replace("__PUBLISHER__", "CN=85A51CE1-8911-4CD3-94A0-F98F4E742FED")
+                .replace("__PUBLISHER_DISPLAY_NAME__", "Shenzhen Compile Future Technology Co., Ltd")
+                .replace("__ARCH__", arch)
+            )
+            with zipfile.ZipFile(path, "w") as zf:
+                zf.writestr("AppxManifest.xml", manifest)
+                zf.writestr("resources.pri", b"PRI-DATA")
+            return path
+
+        with tempfile.TemporaryDirectory(prefix="cp-msstore-locales-") as tmp:
+            tmp_dir = Path(tmp)
+            x64_msix = make_msix(tmp_dir / f"crosspaste-{base_ver}-store.x64.msix", arch="x64")
+            arm64_msix = make_msix(tmp_dir / f"crosspaste-{base_ver}-store.arm64.msix", arch="arm64")
+            bundle_path = tmp_dir / f"crosspaste-{base_ver}-store.msixbundle"
+            bundle_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n'
+                '<Bundle SchemaVersion="4.0" xmlns="http://schemas.microsoft.com/appx/2013/bundle">\n'
+                f'  <Identity Name="ShenzhenCompileFutureTech.CrossPaste" Publisher="CN=85A51CE1-8911-4CD3-94A0-F98F4E742FED" Version="{base_ver}.0" />\n'
+                "  <Packages>\n"
+                f'    <Package Type="application" Version="{base_ver}.0" Architecture="x64" FileName="{x64_msix.name}" Offset="0" Size="{x64_msix.stat().st_size}" />\n'
+                f'    <Package Type="application" Version="{base_ver}.0" Architecture="arm64" FileName="{arm64_msix.name}" Offset="0" Size="{arm64_msix.stat().st_size}" />\n'
+                "  </Packages>\n"
+                "</Bundle>\n"
+            )
+            with zipfile.ZipFile(bundle_path, "w") as zf:
+                zf.writestr("AppxMetadata/AppxBundleManifest.xml", bundle_xml)
+                zf.write(x64_msix, arcname=x64_msix.name)
+                zf.write(arm64_msix, arcname=arm64_msix.name)
+
+            fake_bin = tmp_dir / "fake-bin"
+            fake_bin.mkdir()
+            fake_msstore = fake_bin / "msstore"
+            fake_msstore.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "args = sys.argv[1:]\n"
+                "log_path = os.environ['FAKE_CALLS_LOG']\n"
+                "with open(log_path, 'a', encoding='utf-8') as fh:\n"
+                "    fh.write(' '.join(args[:2]) + '\\n')\n"
+                "if args[:1] == ['publish']:\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['submission', 'get']:\n"
+                "    print('\\x1b[32mFound Pending Submission\\x1b[0m')\n"
+                "    print(os.environ['FAKE_SUBMISSION_JSON'])\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['submission', 'updateMetadata']:\n"
+                "    with open(os.environ['FAKE_PATCHED_OUT'], 'w', encoding='utf-8') as fh:\n"
+                "        fh.write(args[3])\n"
+                "    sys.exit(0)\n"
+                "if args[:2] in (['submission', 'publish'], ['submission', 'poll']):\n"
+                "    sys.exit(0)\n"
+                "sys.stderr.write(f'unexpected msstore args: {args}\\n')\n"
+                "sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            fake_msstore.chmod(0o755)
+
+            def run_case(name: str, payload: dict[str, object]) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+                patched_out = tmp_dir / f"{name}-patched.json"
+                calls_log = tmp_dir / f"{name}-calls.log"
+                env = {
+                    **os.environ,
+                    "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                    "FAKE_SUBMISSION_JSON": json.dumps(payload),
+                    "FAKE_PATCHED_OUT": str(patched_out),
+                    "FAKE_CALLS_LOG": str(calls_log),
+                }
+                proc = subprocess.run(
+                    [
+                        "bash",
+                        str(script),
+                        f"{base_ver}.3190",
+                        "--package",
+                        str(bundle_path),
+                        "--product-id",
+                        "TEST_PRODUCT_ID",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+                return proc, patched_out, calls_log
+
+            # Case 1: non-"en-us" and mixed-case keys ("en", "zh-CN", "zh-TW")
+            proc1, patched1, log1 = run_case(
+                "mixed",
+                {
+                    "Status": "PendingCommit",
+                    "Listings": {
+                        "en": {"BaseListing": {"ReleaseNotes": "old-en"}},
+                        "zh-CN": {"BaseListing": {"ReleaseNotes": "old-zh"}},
+                        "zh-TW": {"BaseListing": {"ReleaseNotes": "keep-tw"}},
+                    },
+                },
+            )
+            self.assertEqual(proc1.returncode, 0, f"stderr={proc1.stderr}\nstdout={proc1.stdout}")
+            data1 = json.loads(patched1.read_text(encoding="utf-8"))
+            self.assertNotEqual(data1["Listings"]["en"]["BaseListing"]["ReleaseNotes"], "old-en")
+            self.assertIn("Native desktop architecture", data1["Listings"]["en"]["BaseListing"]["ReleaseNotes"])
+            self.assertIn("原生桌面架构", data1["Listings"]["zh-CN"]["BaseListing"]["ReleaseNotes"])
+            self.assertEqual(data1["Listings"]["zh-TW"]["BaseListing"]["ReleaseNotes"], "keep-tw")
+            calls1 = log1.read_text(encoding="utf-8")
+            self.assertIn("submission updateMetadata", calls1)
+            self.assertIn("submission publish", calls1)
+            self.assertIn("submission poll", calls1)
+
+            # Case 2: Simplified-Chinese-only listing ("zh-cn") succeeds with English warning
+            proc2, patched2, _ = run_case(
+                "zh-only",
+                {
+                    "Status": "PendingCommit",
+                    "Listings": {
+                        "zh-cn": {"BaseListing": {"ReleaseNotes": "old-zh"}},
+                    },
+                },
+            )
+            self.assertEqual(proc2.returncode, 0, f"stderr={proc2.stderr}\nstdout={proc2.stdout}")
+            self.assertIn("WARNING: no English listing", proc2.stderr)
+            data2 = json.loads(patched2.read_text(encoding="utf-8"))
+            self.assertIn("原生桌面架构", data2["Listings"]["zh-cn"]["BaseListing"]["ReleaseNotes"])
+
+            # Case 3: unrecognized listing key ("fr-fr") fails closed and prints actual keys
+            proc3, patched3, _ = run_case(
+                "unknown",
+                {
+                    "Status": "PendingCommit",
+                    "Listings": {
+                        "fr-fr": {"BaseListing": {"ReleaseNotes": "old-fr"}},
+                    },
+                },
+            )
+            self.assertNotEqual(proc3.returncode, 0)
+            self.assertIn("fr-fr", proc3.stderr)
+            self.assertFalse(patched3.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
