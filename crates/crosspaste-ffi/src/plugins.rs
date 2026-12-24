@@ -4,12 +4,53 @@ use crosspaste_ui_core as ui;
 
 use crate::history::PasteKind;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ServicePluginStatus {
+    Stopped,
+    Starting,
+    Running,
+    Degraded,
+    PermissionRequired,
+    Restarting,
+    Crashed,
+}
+
+impl From<ui::ServicePluginStatus> for ServicePluginStatus {
+    fn from(status: ui::ServicePluginStatus) -> Self {
+        match status {
+            ui::ServicePluginStatus::Stopped => Self::Stopped,
+            ui::ServicePluginStatus::Starting => Self::Starting,
+            ui::ServicePluginStatus::Running => Self::Running,
+            ui::ServicePluginStatus::Degraded => Self::Degraded,
+            ui::ServicePluginStatus::PermissionRequired => Self::PermissionRequired,
+            ui::ServicePluginStatus::Restarting => Self::Restarting,
+            ui::ServicePluginStatus::Crashed => Self::Crashed,
+        }
+    }
+}
+
+impl From<ServicePluginStatus> for ui::ServicePluginStatus {
+    fn from(status: ServicePluginStatus) -> Self {
+        match status {
+            ServicePluginStatus::Stopped => Self::Stopped,
+            ServicePluginStatus::Starting => Self::Starting,
+            ServicePluginStatus::Running => Self::Running,
+            ServicePluginStatus::Degraded => Self::Degraded,
+            ServicePluginStatus::PermissionRequired => Self::PermissionRequired,
+            ServicePluginStatus::Restarting => Self::Restarting,
+            ServicePluginStatus::Crashed => Self::Crashed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PluginEnableApproval {
     pub id: String,
     pub version: String,
+    pub runtime: String,
     pub paste_types: Vec<String>,
     pub hosts: Vec<String>,
+    pub capabilities: Vec<String>,
 }
 
 impl From<PluginEnableApproval> for ui::PluginEnableApproval {
@@ -17,10 +58,10 @@ impl From<PluginEnableApproval> for ui::PluginEnableApproval {
         Self {
             id: a.id,
             version: a.version,
-            runtime: "process".to_owned(),
+            runtime: a.runtime,
             paste_types: a.paste_types,
             hosts: a.hosts,
-            capabilities: Vec::new(),
+            capabilities: a.capabilities,
         }
     }
 }
@@ -55,16 +96,23 @@ pub struct PluginItemViewModel {
     pub directory_name: String,
     pub id: Option<String>,
     pub version: Option<String>,
+    pub runtime: String,
+    pub is_service: bool,
     pub display_name: String,
     pub status_text: String,
     pub has_error_status: bool,
     pub paste_types: Vec<String>,
     pub supported_kinds: Vec<PasteKind>,
     pub hosts: Vec<String>,
+    pub capabilities: Vec<String>,
+    pub capability_labels: Vec<String>,
     pub actions: Vec<PluginActionViewModel>,
     pub enabled: bool,
     pub toggleable: bool,
     pub runnable: bool,
+    pub service_status: Option<ServicePluginStatus>,
+    pub has_settings_ui: bool,
+    pub can_restart: bool,
 }
 
 impl From<ui::PluginItemViewModel> for PluginItemViewModel {
@@ -74,16 +122,23 @@ impl From<ui::PluginItemViewModel> for PluginItemViewModel {
             directory_name: p.directory_name,
             id: p.id,
             version: p.version,
+            runtime: p.runtime,
+            is_service: p.is_service,
             display_name: p.display_name,
             status_text: p.status_text,
             has_error_status: p.has_error_status,
             paste_types: p.paste_types,
             supported_kinds: p.supported_kinds.into_iter().map(Into::into).collect(),
             hosts: p.hosts,
+            capabilities: p.capabilities,
+            capability_labels: p.capability_labels,
             actions: p.actions.into_iter().map(Into::into).collect(),
             enabled: p.enabled,
             toggleable: p.toggleable,
             runnable: p.runnable,
+            service_status: p.service_status.map(Into::into),
+            has_settings_ui: p.has_settings_ui,
+            can_restart: p.can_restart,
         }
     }
 }
@@ -95,16 +150,23 @@ impl From<PluginItemViewModel> for ui::PluginItemViewModel {
             directory_name: p.directory_name,
             id: p.id,
             version: p.version,
+            runtime: p.runtime,
+            is_service: p.is_service,
             display_name: p.display_name,
             status_text: p.status_text,
             has_error_status: p.has_error_status,
             paste_types: p.paste_types,
             supported_kinds: p.supported_kinds.into_iter().map(Into::into).collect(),
             hosts: p.hosts,
+            capabilities: p.capabilities,
+            capability_labels: p.capability_labels,
             actions: p.actions.into_iter().map(Into::into).collect(),
             enabled: p.enabled,
             toggleable: p.toggleable,
             runnable: p.runnable,
+            service_status: p.service_status.map(Into::into),
+            has_settings_ui: p.has_settings_ui,
+            can_restart: p.can_restart,
         }
     }
 }

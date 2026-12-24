@@ -198,7 +198,7 @@ internal sealed partial class PluginsModalOverlay : Grid
         };
         bodyStack.Children.Add(new TextBlock
         {
-            Text = _localeStore.T("enable_plugin_warning"),
+            Text = _localeStore.T(plugin.IsService ? "enable_service_plugin_warning" : "enable_plugin_warning"),
             FontFamily = fontFamily,
             FontSize = 13,
             Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
@@ -212,6 +212,49 @@ internal sealed partial class PluginsModalOverlay : Grid
             Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface),
             TextWrapping = TextWrapping.Wrap,
         });
+        if (plugin.IsService)
+        {
+            if (plugin.CapabilityLabels.Length == 0)
+            {
+                bodyStack.Children.Add(new TextBlock
+                {
+                    Text = _localeStore.T("plugin_no_declared_capabilities"),
+                    FontFamily = fontFamily,
+                    FontSize = 12,
+                    Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface),
+                    TextWrapping = TextWrapping.Wrap,
+                });
+            }
+            else
+            {
+                var capsStack = new StackPanel
+                {
+                    Orientation = Orientation.Vertical,
+                    Spacing = 4,
+                };
+                capsStack.Children.Add(new TextBlock
+                {
+                    Text = _localeStore.T("plugin_declared_capabilities"),
+                    FontFamily = fontFamily,
+                    FontSize = 12,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface),
+                    TextWrapping = TextWrapping.Wrap,
+                });
+                foreach (var label in plugin.CapabilityLabels)
+                {
+                    capsStack.Children.Add(new TextBlock
+                    {
+                        Text = $"• {label}",
+                        FontFamily = fontFamily,
+                        FontSize = 12,
+                        Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface),
+                        TextWrapping = TextWrapping.Wrap,
+                    });
+                }
+                bodyStack.Children.Add(capsStack);
+            }
+        }
         bodyStack.Children.Add(new TextBlock
         {
             Text = hostsText,

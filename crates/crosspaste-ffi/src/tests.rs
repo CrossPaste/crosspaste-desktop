@@ -836,20 +836,76 @@ fn glyph_scrollbar_edit_history_extensions_share_and_plugin_ffi_helpers_match_ui
         directory_name: "a".into(),
         id: Some("com.example.a".into()),
         version: Some("1.2.0".into()),
+        runtime: "process".into(),
+        is_service: false,
         display_name: "A".into(),
         status_text: String::new(),
         has_error_status: false,
         paste_types: vec!["TEXT".into()],
         supported_kinds: vec![PasteKind::Text],
         hosts: vec![],
+        capabilities: vec![],
+        capability_labels: vec![],
         actions: vec![],
         enabled: false,
         toggleable: true,
         runnable: false,
+        service_status: None,
+        has_settings_ui: false,
+        can_restart: false,
     };
     assert_eq!(
         format_plugin_metadata_line(plugin.clone()),
         "com.example.a 1.2.0 · TEXT"
     );
-    assert!(plugin_consent_still_valid(plugin.clone(), vec![plugin]));
+    assert!(plugin_consent_still_valid(
+        plugin.clone(),
+        vec![plugin.clone()]
+    ));
+
+    let service_plugin = PluginItemViewModel {
+        directory_path: "/plugins/svc".into(),
+        directory_name: "svc".into(),
+        id: Some("com.example.svc".into()),
+        version: Some("2.0.0".into()),
+        runtime: "service".into(),
+        is_service: true,
+        display_name: "Svc".into(),
+        status_text: "2.0.0 · Running".into(),
+        has_error_status: false,
+        paste_types: vec![],
+        supported_kinds: vec![],
+        hosts: vec![],
+        capabilities: vec!["devices.read".into()],
+        capability_labels: vec!["Read paired devices and online status".into()],
+        actions: vec![],
+        enabled: true,
+        toggleable: true,
+        runnable: false,
+        service_status: Some(ServicePluginStatus::Running),
+        has_settings_ui: true,
+        can_restart: false,
+    };
+    assert_eq!(
+        format_plugin_metadata_line(service_plugin.clone()),
+        "com.example.svc 2.0.0"
+    );
+    let mut cap_drift = service_plugin.clone();
+    cap_drift.capabilities.push("peer.psk".into());
+    assert!(!plugin_matches_approval(service_plugin.clone(), cap_drift));
+    let approval_ui: crosspaste_ui_core::PluginEnableApproval = PluginEnableApproval {
+        id: "com.example.svc".into(),
+        version: "2.0.0".into(),
+        runtime: "service".into(),
+        paste_types: vec![],
+        hosts: vec![],
+        capabilities: vec!["devices.read".into()],
+    }
+    .into();
+    assert_eq!(approval_ui.runtime, "service");
+    assert_eq!(approval_ui.capabilities, vec!["devices.read"]);
+    let svc_roundtrip: PluginItemViewModel =
+        crosspaste_ui_core::PluginItemViewModel::from(service_plugin.clone()).into();
+    assert_eq!(svc_roundtrip, service_plugin);
+    let _ = plugin;
 }

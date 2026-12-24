@@ -727,6 +727,30 @@ impl MainWindowController {
         });
     }
 
+    pub fn spawn_open_service_plugin_settings(&self, directory_path: String) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            if let Err(err) = shell.open_service_plugin_settings(directory_path) {
+                tracing::warn!(%err, "Failed to open service plugin settings");
+            }
+        });
+    }
+
+    pub fn spawn_restart_service_plugin(&self, directory_path: String) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            if let Err(err) = shell.restart_service_plugin(directory_path) {
+                tracing::warn!(%err, "Failed to restart service plugin");
+            }
+        });
+    }
+
     pub fn spawn_refresh_all_devices(&self) {
         if !self.shell.is_host_running() {
             return;

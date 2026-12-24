@@ -483,6 +483,10 @@ private final class CardParityProbeHost: AppHostProtocol, @unchecked Sendable {
     func runPluginOnPaste(directoryPath: String, pasteId: Int64, actionId: String?) throws -> PluginRunResult {
         PluginRunResult(openedUrl: nil)
     }
+    func openServicePluginSettings(directoryPath: String) throws {}
+    func restartServicePlugin(directoryPath: String) throws -> PluginListSnapshot {
+        PluginListSnapshot(revision: 1, pluginsDirectory: "", plugins: [])
+    }
     func addDeviceManually(ip: String, port: UInt16) throws -> AddDeviceOutcome {
         throw NSError(domain: "CardParityProbeHost", code: 0)
     }

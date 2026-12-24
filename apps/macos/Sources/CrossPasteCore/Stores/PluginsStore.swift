@@ -121,11 +121,31 @@ public final class PluginsStore: ObservableObject {
         }
     }
 
+    /// Opens a running service plugin's own settings UI off the main thread.
+    public func openSettings(directoryPath: String) {
+        guard let host else { return }
+        managementQueue.async {
+            try? host.openServicePluginSettings(directoryPath: directoryPath)
+        }
+    }
+
+    /// Restarts an enabled service plugin off the main thread and applies the refreshed snapshot.
+    public func restartServicePlugin(directoryPath: String) {
+        guard let host else { return }
+        managementQueue.async { [weak self] in
+            let snapshot = try? host.restartServicePlugin(directoryPath: directoryPath)
+            Task { @MainActor [weak self] in
+                guard let self, let snapshot else { return }
+                self.apply(snapshot: snapshot)
+            }
+        }
+    }
+
     /// Returns contributed context-menu entries for `kind`, reading only the cached plugin list
     /// (matching Kotlin `PluginMenuContributor.contribute`).
     public func contributedMenuItems(for kind: PasteKind) -> [PluginContributedMenuItem] {
         plugins.compactMap { plugin in
-            guard plugin.runnable, plugin.supportedKinds.contains(kind) else {
+            guard plugin.runnable, !plugin.isService, plugin.supportedKinds.contains(kind) else {
                 return nil
             }
             return PluginContributedMenuItem(

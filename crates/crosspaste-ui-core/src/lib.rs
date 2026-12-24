@@ -261,8 +261,9 @@ pub use notifications::{
 };
 pub use plugins::{
     PluginActionViewModel, PluginItemViewModel, PluginListSnapshot, PluginRunResult,
-    PluginsListener, PluginsService, PluginsSubscriptionHandle, format_plugin_metadata_line,
-    normalize_open_url, plugin_consent_still_valid, plugin_matches_approval,
+    PluginsListener, PluginsService, PluginsSubscriptionHandle, ServicePluginStatus,
+    format_plugin_metadata_line, normalize_open_url, plugin_consent_still_valid,
+    plugin_matches_approval,
 };
 pub use relative_time::{
     RelativeTime, RelativeTimeUnit, format_relative_time, format_relative_times_now,

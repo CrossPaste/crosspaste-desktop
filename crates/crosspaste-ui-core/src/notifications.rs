@@ -6,6 +6,7 @@
 //! - Designed so future Notification Center history and OS-native notifications can
 //!   plug into the same stream without changing call sites.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -83,15 +84,20 @@ impl Drop for NotificationSubscriptionHandle {
     }
 }
 
-struct DedupState {
+/// Maximum number of notifications retained before the first subscriber attaches during startup.
+const STARTUP_BUFFER_CAPACITY: usize = 16;
+
+struct NotificationState {
     last_sent: Option<(UiNotification, Instant)>,
+    has_subscribed: bool,
+    pending_before_first_subscribe: VecDeque<UiNotification>,
 }
 
 /// In-process notification hub owned by [`crate::AppHost`].
 pub struct NotificationService {
     next_id: AtomicU64,
     sender: broadcast::Sender<UiNotification>,
-    dedup: Mutex<DedupState>,
+    state: Mutex<NotificationState>,
     host_cancel_tx: watch::Sender<bool>,
     runtime: Handle,
 }
@@ -103,7 +109,11 @@ impl NotificationService {
         Self {
             next_id: AtomicU64::new(1),
             sender,
-            dedup: Mutex::new(DedupState { last_sent: None }),
+            state: Mutex::new(NotificationState {
+                last_sent: None,
+                has_subscribed: false,
+                pending_before_first_subscribe: VecDeque::new(),
+            }),
             host_cancel_tx,
             runtime,
         }
@@ -112,10 +122,16 @@ impl NotificationService {
     /// Cancels all active subscriptions spawned by this service (called from `AppHost::shutdown`).
     pub fn shutdown(&self) {
         let _ = self.host_cancel_tx.send_replace(true);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.pending_before_first_subscribe.clear();
     }
 
     /// Emits a notification to all active subscribers, dropping duplicate content sent
-    /// within [`EQUAL_DEBOUNCE_WINDOW`].
+    /// within [`EQUAL_DEBOUNCE_WINDOW`]. Notifications sent before the first subscriber attaches
+    /// are retained in a bounded FIFO buffer so cold-start notices are not dropped.
     pub fn send(
         &self,
         title: impl Into<String>,
@@ -131,29 +147,35 @@ impl NotificationService {
             duration_ms,
         };
         let now = Instant::now();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((ref prev, prev_at)) = state.last_sent
+            && prev.equal_content(&notification)
+            && now.duration_since(prev_at) < EQUAL_DEBOUNCE_WINDOW
         {
-            let mut state = self
-                .dedup
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((ref prev, prev_at)) = state.last_sent
-                && prev.equal_content(&notification)
-                && now.duration_since(prev_at) < EQUAL_DEBOUNCE_WINDOW
-            {
-                return None;
+            return None;
+        }
+        state.last_sent = Some((notification.clone(), now));
+        if !state.has_subscribed {
+            if state.pending_before_first_subscribe.len() >= STARTUP_BUFFER_CAPACITY {
+                state.pending_before_first_subscribe.pop_front();
             }
-            state.last_sent = Some((notification.clone(), now));
+            state
+                .pending_before_first_subscribe
+                .push_back(notification.clone());
         }
         let _ = self.sender.send(notification.clone());
         Some(notification)
     }
 
-    /// Subscribes `listener` to subsequent notifications.
+    /// Subscribes `listener` to subsequent notifications. The first subscriber also receives any
+    /// bounded startup notifications emitted before it attached, in order.
     pub fn subscribe(
         &self,
         listener: Arc<dyn NotificationListener>,
     ) -> NotificationSubscriptionHandle {
-        let mut rx = self.sender.subscribe();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let mut host_cancel_rx = self.host_cancel_tx.subscribe();
         let cancelled = Arc::new(AtomicBool::new(*host_cancel_rx.borrow()));
@@ -164,8 +186,32 @@ impl NotificationService {
                 task: Mutex::new(None),
             };
         }
+        let (mut rx, initial_pending) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.has_subscribed = true;
+            let rx = self.sender.subscribe();
+            let pending: Vec<UiNotification> =
+                state.pending_before_first_subscribe.drain(..).collect();
+            (rx, pending)
+        };
         let cancelled_clone = cancelled.clone();
         let task = self.runtime.spawn(async move {
+            for notification in initial_pending {
+                if !dispatch_listener_blocking(
+                    &listener,
+                    &cancelled_clone,
+                    &mut cancel_rx,
+                    &mut host_cancel_rx,
+                    move |l| l.on_notification(notification),
+                )
+                .await
+                {
+                    return;
+                }
+            }
             loop {
                 let notification = tokio::select! {
                     biased;
