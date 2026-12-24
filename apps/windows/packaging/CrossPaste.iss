@@ -27,7 +27,7 @@
   #define MyArch "x64"
 #endif
 #ifndef MySourceDir
-  #define MySourceDir "..\dist\selfcontained-win-x64"
+  #define MySourceDir "..\dist\nativeaot-win-x64"
 #endif
 #ifndef MyOutputDir
   #define MyOutputDir "..\dist"
@@ -84,6 +84,11 @@ CloseApplications=force
 CloseApplicationsFilter=*.exe,*.dll
 RestartApplications=no
 ChangesEnvironment=yes
+#ifdef MySignTool
+SignTool=crosspaste
+SignedUninstaller=yes
+SignToolRetryCount=0
+#endif
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
