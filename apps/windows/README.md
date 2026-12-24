@@ -19,7 +19,7 @@ Native C# + WinUI 3 shell for CrossPaste Desktop on Windows, wired to `crosspast
 - **Minimum runtime OS**: Windows 10 version 1809 (`10.0.17763.0`) or Windows 11 (`TargetPlatformMinVersion`)
 - Rust toolchain (`cargo`, MSVC target `x86_64-pc-windows-msvc` and/or `aarch64-pc-windows-msvc`)
 - .NET 8 SDK (`dotnet`)
-- Visual Studio 2022/2026 Build Tools with **Desktop development with C++** (required for Rust MSVC linking and `.NET NativeAOT` builds)
+- Visual Studio 2022/2026 Build Tools with **Desktop development with C++** (required for Rust MSVC linking and `.NET NativeAOT` builds; for ARM64 cross-builds also install **C++ ARM64 build tools**, component `Microsoft.VisualStudio.Component.VC.Tools.ARM64`)
 - **Windows 11 SDK (`10.0.26100.0`)** installed locally (required by `Microsoft.Windows.CsWinRT` 2.2.0 to read `Platforms\UAP\10.0.26100.0\Platform.xml` during WinUI 3 `build`/`publish`, and also provides `makeappx.exe` and `signtool.exe` for MSIX packaging and Authenticode signing)
 - Pinned `uniffi-bindgen-cs`:
 
@@ -40,18 +40,18 @@ cargo install uniffi-bindgen-cs --git https://github.com/NordSecurity/uniffi-bin
 # 2. Run unit tests + live crosspaste_ffi.dll FFI smoke test
 dotnet test .\apps\windows\tests\CrossPaste.Core.Tests\CrossPaste.Core.Tests.csproj -c Release
 
-# 3. Publish self-contained Release WinUI 3 directory (default)
-.\apps\windows\scripts\build.ps1 -Configuration Release -Platform x64 -PublishMode SelfContained
-
-# 4. Publish NativeAOT Release WinUI 3 directory for AOT compatibility and footprint comparison
+# 3. Publish NativeAOT Release WinUI 3 directory (default)
 .\apps\windows\scripts\build.ps1 -Configuration Release -Platform x64 -PublishMode NativeAot
+
+# 4. Publish self-contained Release WinUI 3 directory (fallback option)
+.\apps\windows\scripts\build.ps1 -Configuration Release -Platform x64 -PublishMode SelfContained
 
 # 5. Build all distributable formats (Portable ZIP + Inno Setup Installer + Store MSIX)
 #    with embedded NetSparkle Ed25519 public key and version metadata:
 .\apps\windows\scripts\build.ps1 `
   -Configuration Release `
   -Platform x64 `
-  -PublishMode SelfContained `
+  -PublishMode NativeAot `
   -Formats All `
   -AppVersion 3.0.0 `
   -Revision 1 `
@@ -118,7 +118,7 @@ python3 apps/windows/scripts/generate_appcast.py verify \
 
 ## Authenticode Signing & Verification
 
-Set either Certum SimplySign Cloud credentials (`CROSSPASTE_CERTUM_EMAIL`, `CROSSPASTE_CERTUM_TOTP_SECRET` — Base32 seed or `otpauth://` URI — and `CROSSPASTE_JSIGN_JAR_PATH`, plus optional `CROSSPASTE_CERTUM_CARD` / `CROSSPASTE_CERTUM_ALIAS`) or traditional `signtool` credentials (`CROSSPASTE_SIGN_CERT_PATH` + `CROSSPASTE_SIGN_CERT_PASSWORD`, or `CROSSPASTE_SIGN_CERT_SHA1`), with optional `CROSSPASTE_TIMESTAMP_URL` (defaults to `http://time.certum.pl` for Certum Cloud and `http://timestamp.digicert.com` for `signtool`), and pass `-Sign` to `build.ps1` (or invoke `apps/windows/scripts/sign-binaries.ps1` directly). Store MSIX packages are intentionally left unsigned so Microsoft Store signs them on submission; for local sideloading, pass a dedicated MSIX certificate matching the manifest `Publisher` via `-MsixSignCertPath` / `CROSSPASTE_MSIX_SIGN_CERT_PATH`.
+Set either Certum SimplySign Cloud credentials (`CROSSPASTE_CERTUM_EMAIL`, `CROSSPASTE_CERTUM_TOTP_SECRET` — Base32 seed or `otpauth://` URI — and `CROSSPASTE_JSIGN_JAR_PATH`, plus optional `CROSSPASTE_CERTUM_CARD` / `CROSSPASTE_CERTUM_ALIAS`) or traditional `signtool` credentials (`CROSSPASTE_SIGN_CERT_PATH` + `CROSSPASTE_SIGN_CERT_PASSWORD`, or `CROSSPASTE_SIGN_CERT_SHA1`), with optional `CROSSPASTE_TIMESTAMP_URL` (defaults to `http://time.certum.pl` for Certum Cloud and `http://timestamp.digicert.com` for `signtool`), and pass `-Sign` to `build.ps1` (or invoke `apps/windows/scripts/sign-binaries.ps1` directly). When signing is enabled, Inno Setup compiles with `SignedUninstaller=yes` and invokes `sign-binaries.ps1` for both the uninstaller (`unins000.exe`) and the setup executable. Store MSIX packages are intentionally left unsigned so Microsoft Store signs them on submission; for local sideloading, pass a dedicated MSIX certificate matching the manifest `Publisher` via `-MsixSignCertPath` / `CROSSPASTE_MSIX_SIGN_CERT_PATH` (or use `verify-package.ps1 -TestMsixSideload` with an ephemeral certificate on an isolated test machine).
 
 Run automated static + runtime smoke + silent installer lifecycle verification on a **clean/isolated Windows test environment** (note: `-TestInstallerLifecycle` refuses to run if an existing per-user CrossPaste installation or `crosspaste://` / `Run` registration is present, so it never clobbers a developer's installed copy):
 
@@ -134,7 +134,7 @@ Run automated static + runtime smoke + silent installer lifecycle verification o
   -StoreRevision 0
 
 .\apps\windows\scripts\verify-package.ps1 `
-  -PublishDir .\apps\windows\dist\selfcontained-win-x64 `
+  -PublishDir .\apps\windows\dist\nativeaot-win-x64 `
   -Platform x64 `
   -Version 3.0.0 `
   -Revision 1 `
@@ -145,7 +145,8 @@ Run automated static + runtime smoke + silent installer lifecycle verification o
   -AppcastPath .\apps\windows\dist\appcast-windows.xml `
   -ExpectSparklePublicKey `
   -RunSmoke `
-  -TestInstallerLifecycle
+  -TestInstallerLifecycle `
+  -TestMsixSideload
 ```
 
 ## GitHub Actions Workflows (Manual Dispatch Only)

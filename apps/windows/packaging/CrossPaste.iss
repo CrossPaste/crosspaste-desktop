@@ -27,7 +27,7 @@
   #define MyArch "x64"
 #endif
 #ifndef MySourceDir
-  #define MySourceDir "..\dist\selfcontained-win-x64"
+  #define MySourceDir "..\dist\nativeaot-win-x64"
 #endif
 #ifndef MyOutputDir
   #define MyOutputDir "..\dist"

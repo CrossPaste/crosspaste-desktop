@@ -43,7 +43,7 @@ Older clients that only implement pairing v1/v2 must update to a v3 build before
 | Crypto primitives, pairing v3 | RustCrypto (P-256, SPAKE2, HKDF, AES-256-CBC with PKCS#7 padding), matching the Kotlin key schedule |
 | Storage: the legacy schema, migrations, DAOs | `crosspaste-storage` (rusqlite, bundled SQLite with FTS5) |
 | Networking | tokio, axum (server), reqwest (client), tokio-tungstenite (WebSocket), mdns-sd |
-| UI | **SwiftUI + AppKit** (macOS), **C# + WinUI 3** (Windows, `SelfContained` default with optional `NativeAOT`), **GTK4 (`gtk4-rs`)** (Linux, direct Rust API). Rich-text HTML editing uses native text controls (`NSTextView` / `RichEditBox` / `GtkTextView`) backed by a shared Rust `RichTextDocument` converter (no WebView dependency). |
+| UI | **SwiftUI + AppKit** (macOS), **C# + WinUI 3** (Windows, `NativeAOT` default with `SelfContained` fallback), **GTK4 (`gtk4-rs`)** (Linux, direct Rust API). Rich-text HTML editing uses native text controls (`NSTextView` / `RichEditBox` / `GtkTextView`) backed by a shared Rust `RichTextDocument` converter (no WebView dependency). |
 | OS service adapters (keychain, DPAPI, clipboard) | `crosspaste-platform` |
 | Platform | security-framework (Keychain), objc2 (other macOS APIs), windows-rs (Windows), x11rb + Wayland (Linux) |
 

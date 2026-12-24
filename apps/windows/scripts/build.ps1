@@ -7,7 +7,7 @@ param(
     [string]$Platform = "x64",
 
     [ValidateSet("None", "SelfContained", "NativeAot")]
-    [string]$PublishMode = "SelfContained",
+    [string]$PublishMode = "NativeAot",
 
     [ValidateSet("PublishOnly", "PortableZip", "Installer", "Msix", "All")]
     [string[]]$Formats = @("PublishOnly"),

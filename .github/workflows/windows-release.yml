@@ -17,10 +17,10 @@ on:
         description: "Deployment mode for WinUI 3 publish"
         required: true
         type: choice
-        default: SelfContained
+        default: NativeAot
         options:
-          - SelfContained
           - NativeAot
+          - SelfContained
       build_arm64:
         description: "Also cross-build Windows ARM64 artifacts (Portable ZIP, Installer, Store MSIX) and pack a multi-arch x64+ARM64 .msixbundle"
         required: false

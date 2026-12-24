@@ -341,6 +341,7 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertIn("SignTool=crosspaste", iss_text)
         self.assertIn("SignedUninstaller=yes", iss_text)
         self.assertIn("SignToolRetryCount=0", iss_text)
+        self.assertIn('#define MySourceDir "..\\dist\\nativeaot-win-x64"', iss_text)
 
         lang_dir = WINDOWS_DIR / "packaging" / "Languages"
         self.assertTrue((lang_dir / "LICENSE.txt").is_file())
@@ -398,6 +399,7 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertIn('"/DMySignTool=1"', build_ps1)
         self.assertIn('"/Scrosspaste=$SignToolCmd"', build_ps1)
         self.assertIn("Get-AuthenticodeSignature -LiteralPath $InstallerPath", build_ps1)
+        self.assertIn('[string]$PublishMode = "NativeAot"', build_ps1)
 
         verify_ps1 = (SCRIPTS_DIR / "verify-package.ps1").read_text(encoding="utf-8")
         self.assertIn("Refusing to run -TestInstallerLifecycle", verify_ps1)
@@ -471,6 +473,8 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertIn('EXPECTED_STORE_BUNDLE="crosspaste-${VER}-store.msixbundle"', win_release_wf)
         self.assertIn("Microsoft.VisualStudio.Component.VC.Tools.ARM64", win_release_wf)
         self.assertIn("TestMsixSideload", win_release_wf)
+        self.assertIn("default: NativeAot", win_release_wf)
+        self.assertIn("- SelfContained", win_release_wf)
 
         msstore_wf = (workflows_dir / "windows-msstore-publish.yml").read_text(encoding="utf-8")
         self.assertIn("version: v0.4.4", msstore_wf)
