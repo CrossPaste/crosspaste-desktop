@@ -55,16 +55,34 @@
 </div>
 
 > [!IMPORTANT]
-> **⚡ Native Architektur (v3.0 – veröffentlicht)**: CrossPaste Desktop **v3.0.0** ist jetzt offiziell auf der nativen Rust-Architektur veröffentlicht – ein gemeinsamer Rust-Kern mit nativen Oberflächen für macOS (SwiftUI + AppKit), Windows (WinUI 3) und Linux (GTK4 / Wayland & X11) für schnellen Start, geringen Speicherverbrauch und volle Kompatibilität mit bestehenden Kotlin-2.x-Daten und gekoppelten Geräten.
+> **CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) ist jetzt verfügbar!** Von Grund auf mit einem gemeinsamen **Rust**-Kern und echten nativen UI-Shells neu entwickelt — **SwiftUI + AppKit** (macOS), **WinUI 3** (Windows x64 & ARM64) und **GTK4** (Linux Wayland & X11) — für bis zu **95% weniger Speicherverbrauch**, **Start unter einer Sekunde**, bis zu **84% kleinere Pakete** und ein **100% nahtloses In-Place-Upgrade** von Kotlin 2.x.
 >
 > Die bisherige Kotlin-Compose-Desktop-Codebasis (**v2.x**, letztes Release `2.3.2`) ist im Branch [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) archiviert.
+
+## 🚀 Neu in v3.0 — Von Grund auf nativ neu aufgebaut
+
+| | v2.x (Kotlin / JVM) | v3.0 (Natives Rust) | Verbesserung |
+| --- | --- | --- | --- |
+| **Kern & UI** | JVM + Compose Desktop | Rust-Kern + **SwiftUI / WinUI 3 / GTK4** | Natives IME, Fokus, HiDPI & Wayland |
+| **Speicher (macOS)** | ~473 MB Leerlauf / ~973 MB Last | **~22–26 MB** Leerlauf / **135 → 88 MB** Last | **Bis zu ~95% weniger** (`footprint`) |
+| **Speicher (Windows 11)** | ~500 MB Hintergrund | **~87 MB** Leerlauf (Private WS; nach Ausblenden niedriger) | **~83% weniger** (Task-Manager) |
+| **Speicher (Linux)** | JVM-Laufzeit | **~64 MiB** Leerlauf (`VmRSS`, GNOME Wayland) | Kein JVM-Overhead |
+| **Kaltstart** | ~2.8 s | **~0.12–0.5 s** (Linux / Windows) | **Start unter einer Sekunde** |
+| **macOS-Paket** | ~152–154 MiB / Arch | **59.8 MiB** Universal-`.dmg` | **~61% kleiner** (ARM64 + Intel in einem) |
+| **Windows-Installer** | 158.6 MiB selbstsignierte MSIX | **70–74 MiB** Certum-signierte `.exe` | **~54% kleiner** + natives **ARM64** |
+| **Linux-Pakete** | 137–159 MiB (`.deb` / `.rpm`) | **22–29 MiB** (`.deb` / `.rpm`) · 52–54 MiB AppImage | **Bis zu ~84% kleiner** |
+
+- **⚡ Speichereffiziente native Oberfläche**: Virtualisierte horizontale Kartenleisten, byte-begrenzte LRU-Mediencaches, 2048 px Decodierungslimit samt Top-Slicing langer Screenshots und automatische Speicherfreigabe beim Ausblenden von Fenstern — kombiniert mit nativem IME, Tastaturnavigation, Drag-and-Drop sowie Wayland/HiDPI.
+- **🔒 Protocol v4 (TLS 1.3 / mTLS) & stabilere Verbindungen**: Mutual TLS 1.3 über einen einzigen Port (`https://` / `wss://`) mit gerätespezifischen P-256-Zertifikaten, SPKI-SHA-256-Pinning, automatischer Zertifikatsmigration und Anti-Downgrade-Ratchet (abwärtskompatibel zu v3), plus umgekehrte WebSocket-Kanalwiederverwendung bei asymmetrischen NATs/Firewalls und manuelle Kopplung per IP oder Hostname.
+- **📦 Native Verteilung & Multi-Architektur**: Beglaubigtes macOS Universal-`.dmg` (Sparkle 2), Certum-signiertes Windows Inno Setup (`x64` & `ARM64`), Multi-Arch Microsoft Store `.msixbundle` (10 Sprachen), signierte Linux-Pakete für APT / DNF / `.AppImage` / `.tar.gz` sowie native Rust-CLI `crosspaste` und `--headless`-Daemon mit Shell-Vervollständigungen.
+- **🔄 100% nahtloses Upgrade von v2.x**: Direktes In-Place-Upgrade unter macOS (Conveyor → Sparkle 2), Windows Portable ZIP, Microsoft Store und Linux APT/DNF — SQLite-Verlauf, `appConfig.json` und gekoppelte Geräte bleiben ohne erneutes Koppeln erhalten.
 
 ## ✨ Funktionen
 
 - **🔄 Echtzeit-Freigabe**: Teile Inhalte der Zwischenablage sofort und nahtlos zwischen deinen Geräten.
 - **🖥️ Einheitlich plattformübergreifend**: Konsistente Oberfläche auf macOS, Windows und Linux – ohne deine Gewohnheiten umzustellen.
 - **📋 Vielfältige Datentypen**: Unterstützt zahlreiche Formate der Zwischenablage: Text, Farbe, URL, HTML, RTF, Bild und Datei.
-- **🔒 Ende-zu-Ende-Verschlüsselung**: Verwendet asymmetrische Verschlüsselung und PAKE-Kopplung (v3) für umfassenden Schutz deiner Daten.
+- **🔒 Ende-zu-Ende-Verschlüsselung**: Verwendet TLS 1.3 / mTLS-Transport (Protocol v4) mit SPKI-Pinning, asymmetrischer Verschlüsselung und PAKE-Kopplung (v3) für umfassenden Schutz deiner Daten.
 - **🌐 Nur im LAN & serverlos**: Lokale Speicherung, serverlose Architektur. Volle Kontrolle über deine Privatsphäre.
 - **🧹 Intelligente Speicherverwaltung**: Nutzungsstatistiken, automatische Bereinigung, sichere Speichermigration sowie Import/Export.
 - **🔍 Integrierte OCR**: Extrahiere Text lokal aus Bildern – ohne Netzwerkaufrufe, deine Screenshots verlassen niemals das Gerät.

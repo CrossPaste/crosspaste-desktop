@@ -55,16 +55,34 @@
 </div>
 
 > [!IMPORTANT]
-> **⚡ Native Architecture (v3.0 — Released)**: CrossPaste Desktop **v3.0.0** is now officially released on the native Rust architecture — a shared Rust core with native SwiftUI + AppKit (macOS), WinUI 3 (Windows), and GTK4 (Linux Wayland & X11) shells for fast startup, low memory usage, and full compatibility with existing Kotlin 2.x data and paired devices.
+> **CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) is out now!** Rebuilt from the ground up with a shared **Rust** core and true native UI shells — **SwiftUI + AppKit** (macOS), **WinUI 3** (Windows x64 & ARM64), and **GTK4** (Linux Wayland & X11) — delivering up to **95% lower memory usage**, **sub-second startup**, and up to **84% smaller packages**, with **100% seamless in-place upgrade** from Kotlin 2.x.
 >
 > The previous Kotlin Compose Desktop codebase (**v2.x**, final release `2.3.2`) is archived on the [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) branch.
+
+## 🚀 What's New in v3.0 — Rebuilt Native from the Ground Up
+
+| | v2.x (Kotlin / JVM) | v3.0 (Native Rust) | Improvement |
+| --- | --- | --- | --- |
+| **Core & UI** | JVM + Compose Desktop | Rust core + **SwiftUI / WinUI 3 / GTK4** | Native IME, focus, HiDPI & Wayland |
+| **Memory (macOS)** | ~473 MB idle / ~973 MB heavy | **~22–26 MB** idle / **135 → 88 MB** heavy | **Up to ~95% lower** (`footprint`) |
+| **Memory (Windows 11)** | ~500 MB background | **~87 MB** idle (Private WS; lower after hide) | **~83% lower** (Task Manager) |
+| **Memory (Linux)** | JVM runtime | **~64 MiB** idle (`VmRSS`, GNOME Wayland) | Zero JVM overhead |
+| **Cold Startup** | ~2.8 s | **~0.12–0.5 s** (Linux / Windows) | **Sub-second launch** |
+| **macOS Package** | ~152–154 MiB / arch | **59.8 MiB** Universal `.dmg` | **~61% smaller** (ARM64 + Intel in one) |
+| **Windows Installer** | 158.6 MiB self-signed MSIX | **70–74 MiB** Certum-signed `.exe` | **~54% smaller** + native **ARM64** |
+| **Linux Packages** | 137–159 MiB (`.deb` / `.rpm`) | **22–29 MiB** (`.deb` / `.rpm`) · 52–54 MiB AppImage | **Up to ~84% smaller** |
+
+- **⚡ Memory-First Native Experience**: Virtualized horizontal card strips, byte-budgeted LRU media caches, 2048 px decode cap + long-screenshot top-slicing, and automatic idle memory reclamation on window hide — paired with crisp native IME, keyboard navigation, drag-and-drop, and Wayland/HiDPI support.
+- **🔒 Protocol v4 (TLS 1.3 / mTLS) & Stronger Connectivity**: Single-port mutual TLS 1.3 (`https://` / `wss://`) with per-device P-256 certificates, SPKI SHA-256 pinning, automatic cert migration, and per-peer anti-downgrade ratchet (backward-compatible with v3 peers), plus reverse WebSocket channel reuse across asymmetric NATs/firewalls and manual pairing by IP or hostname.
+- **📦 Native Distribution & Cross-Architecture Builds**: Notarized macOS Universal `.dmg` (Sparkle 2), Certum-signed Windows Inno Setup (`x64` & `ARM64`), multi-arch Microsoft Store `.msixbundle` (10 languages), signed Linux APT / DNF / `.AppImage` / `.tar.gz`, and native Rust `crosspaste` CLI & `--headless` daemon with shell completions.
+- **🔄 100% Seamless Upgrade from v2.x**: Direct in-place upgrade on macOS (Conveyor → Sparkle 2), Windows Portable ZIP, Microsoft Store, and Linux APT/DNF — preserving your existing SQLite history, `appConfig.json`, and paired devices with zero re-pairing.
 
 ## ✨ Features
 
 - **🔄 Real-time Sharing**: Instantly share clipboard content across devices, seamlessly.
 - **🖥️ Unified Cross-platform**: Consistent interface on macOS, Windows, and Linux. No need to change habits.
 - **📋 Rich Type Support**: Handle various clipboard types: Text, Color, URL, HTML, RTF, Image, and File.
-- **🔒 End-to-End Encryption**: Uses asymmetric encryption and PAKE pairing (v3) to protect your data security.
+- **🔒 End-to-End Encryption**: Uses TLS 1.3 / mTLS transport (Protocol v4) with SPKI pinning, asymmetric encryption, and PAKE pairing (v3) to protect your data security.
 - **🌐 LAN-only Serverless**: Local storage, serverless architecture. Privacy protection, in your control.
 - **🧹 Smart Space Management**: Usage statistics, auto-cleanup, safe storage migration, and import/export.
 - **🔍 Built-in OCR**: Extract text from images locally — no network calls, your screenshots never leave the device.

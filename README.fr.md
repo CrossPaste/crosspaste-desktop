@@ -55,16 +55,34 @@
 </div>
 
 > [!IMPORTANT]
-> **⚡ Architecture native (v3.0 — publiée)** : CrossPaste Desktop **v3.0.0** est désormais officiellement publié sur l'architecture native en Rust — un noyau Rust partagé avec des interfaces natives pour macOS (SwiftUI + AppKit), Windows (WinUI 3) et Linux (GTK4 / Wayland et X11) offrant un démarrage rapide, une faible empreinte mémoire et une compatibilité totale avec les données et appareils appairés Kotlin 2.x.
+> **CrossPaste Desktop [v3.0.0](https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.0.0.3190) est disponible !** Réécrit de zéro avec un noyau **Rust** partagé et de vraies interfaces natives — **SwiftUI + AppKit** (macOS), **WinUI 3** (Windows x64 & ARM64) et **GTK4** (Linux Wayland & X11) — offrant jusqu'à **95% de mémoire en moins**, un **démarrage inférieur à la seconde**, des paquets jusqu'à **84% plus légers** et une **mise à niveau sur place 100% fluide** depuis Kotlin 2.x.
 >
 > L'ancienne base de code Kotlin Compose Desktop (**v2.x**, dernière version `2.3.2`) est archivée sur la branche [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2).
+
+## 🚀 Nouveautés de la v3.0 — Réécrit en natif de fond en comble
+
+| | v2.x (Kotlin / JVM) | v3.0 (Rust natif) | Amélioration |
+| --- | --- | --- | --- |
+| **Noyau & UI** | JVM + Compose Desktop | Noyau Rust + **SwiftUI / WinUI 3 / GTK4** | IME, focus, HiDPI & Wayland natifs |
+| **Mémoire (macOS)** | ~473 MB au repos / ~973 MB chargé | **~22–26 MB** au repos / **135 → 88 MB** chargé | **Jusqu'à ~95% en moins** (`footprint`) |
+| **Mémoire (Windows 11)** | ~500 MB en arrière-plan | **~87 MB** au repos (Private WS ; moins après masquage) | **~83% en moins** (Gestionnaire des tâches) |
+| **Mémoire (Linux)** | Runtime JVM | **~64 MiB** au repos (`VmRSS`, GNOME Wayland) | Zéro surcoût JVM |
+| **Démarrage à froid** | ~2.8 s | **~0.12–0.5 s** (Linux / Windows) | **Lancement en moins d'une seconde** |
+| **Paquet macOS** | ~152–154 MiB / arch. | **59.8 MiB** `.dmg` universel | **~61% plus léger** (ARM64 + Intel) |
+| **Installateur Windows** | 158.6 MiB MSIX auto-signé | **70–74 MiB** `.exe` signé Certum | **~54% plus léger** + **ARM64** natif |
+| **Paquets Linux** | 137–159 MiB (`.deb` / `.rpm`) | **22–29 MiB** (`.deb` / `.rpm`) · 52–54 MiB AppImage | **Jusqu'à ~84% plus légers** |
+
+- **⚡ Expérience native économe en mémoire** : Listes horizontales virtualisées, caches médias LRU limités en octets, plafond de décodage à 2048 px avec recadrage supérieur des captures longues et libération automatique de la mémoire au masquage des fenêtres — avec IME, navigation clavier, glisser-déposer et Wayland/HiDPI natifs.
+- **🔒 Protocol v4 (TLS 1.3 / mTLS) & connectivité renforcée** : TLS 1.3 mutuel sur port unique (`https://` / `wss://`) avec certificats P-256 par appareil, pinning SPKI SHA-256, migration automatique et verrou anti-rétrogradation (compatible v3), plus réutilisation inversée du canal WebSocket derrière NAT/pare-feu asymétriques et appairage manuel par IP ou nom d'hôte.
+- **📦 Distribution native & multi-architectures** : `.dmg` universel macOS notarié (Sparkle 2), installeur Windows Inno Setup signé Certum (`x64` & `ARM64`), `.msixbundle` Microsoft Store multi-arch (10 langues), paquets Linux APT / DNF / `.AppImage` / `.tar.gz` signés, et CLI `crosspaste` + démon `--headless` natifs en Rust avec complétions shell.
+- **🔄 Mise à niveau 100% fluide depuis la v2.x** : Mise à niveau directe sur macOS (Conveyor → Sparkle 2), Windows Portable ZIP, Microsoft Store et Linux APT/DNF — l'historique SQLite, `appConfig.json` et les appareils appairés sont conservés sans ré-appairage.
 
 ## ✨ Fonctionnalités
 
 - **🔄 Partage en temps réel** : Partagez instantanément et de manière transparente le contenu du presse-papiers entre vos appareils.
 - **🖥️ Multiplateforme unifié** : Interface cohérente sur macOS, Windows et Linux. Inutile de changer vos habitudes.
 - **📋 Prise en charge de types riches** : Gère de nombreux types de contenu : texte, couleur, URL, HTML, RTF, image, fichier.
-- **🔒 Chiffrement de bout en bout** : Utilise le chiffrement asymétrique et l'appairage PAKE (v3) pour protéger intégralement vos données.
+- **🔒 Chiffrement de bout en bout** : Utilise le transport TLS 1.3 / mTLS (Protocol v4) avec pinning SPKI, le chiffrement asymétrique et l'appairage PAKE (v3) pour protéger intégralement vos données.
 - **🌐 Réseau local uniquement et sans serveur** : Stockage local, architecture sans serveur. La protection de votre vie privée reste entre vos mains.
 - **🧹 Gestion intelligente de l'espace** : Statistiques d'utilisation, nettoyage automatique, migration sécurisée du stockage et import/export.
 - **🔍 OCR intégré** : Extrayez du texte à partir d'images localement — aucun appel réseau, vos captures d'écran ne quittent jamais l'appareil.
