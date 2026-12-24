@@ -55,9 +55,9 @@
 </div>
 
 > [!IMPORTANT]
-> **⚡ ネイティブアーキテクチャ（v3.0・継続開発中）**：`main` ブランチは現在、ネイティブ Rust による再実装版に移行しています。共通の Rust コアと macOS（SwiftUI + AppKit）、Windows（WinUI 3）、Linux（GTK4 / Wayland・X11）のネイティブ UI により、高速起動と低メモリを実現し、既存の Kotlin 2.x データやペアリング済みデバイスと完全互換です。
+> **⚡ ネイティブアーキテクチャ（v3.0 正式リリース）**：CrossPaste Desktop **v3.0.0** はネイティブ Rust アーキテクチャとして正式リリースされました。共通の Rust コアと macOS（SwiftUI + AppKit）、Windows（WinUI 3）、Linux（GTK4 / Wayland・X11）のネイティブ UI により、高速起動と低メモリを実現し、既存の Kotlin 2.x データやペアリング済みデバイスと完全互換です。
 >
-> 従来の Kotlin Compose Desktop コードベース（**v2.x**、現行の `2.3.x` リリースに対応）は [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) ブランチにアーカイブされています。
+> 従来の Kotlin Compose Desktop コードベース（**v2.x**、最終リリース `2.3.2`）は [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) ブランチにアーカイブされています。
 
 ## ✨ 主な機能
 

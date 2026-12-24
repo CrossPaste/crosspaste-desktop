@@ -55,9 +55,9 @@
 </div>
 
 > [!IMPORTANT]
-> **⚡ معماری بومی (v3.0 — در حال توسعه و تکمیل فعال)**: شاخه `main` اکنون میزبان نسخه بازنویسی‌شده بومی با Rust است؛ هسته مشترک Rust با رابط‌های بومی در macOS (SwiftUI + AppKit)، Windows (WinUI 3) و Linux (GTK4 / Wayland و X11) برای اجرای سریع‌تر، مصرف حافظه کمتر و سازگاری کامل با داده‌ها و دستگاه‌های جفت‌شده Kotlin 2.x.
+> **⚡ معماری بومی (v3.0 — منتشرشده)**: CrossPaste Desktop **v3.0.0** اکنون به‌صورت رسمی بر پایه معماری بومی Rust منتشر شده است؛ هسته مشترک Rust با رابط‌های بومی در macOS (SwiftUI + AppKit)، Windows (WinUI 3) و Linux (GTK4 / Wayland و X11) برای اجرای سریع‌تر، مصرف حافظه کمتر و سازگاری کامل با داده‌ها و دستگاه‌های جفت‌شده Kotlin 2.x.
 >
-> کدبیس قبلی Kotlin Compose Desktop (**v2.x**، مطابق با نسخه‌های فعلی `2.3.x`) در شاخه [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) بایگانی شده است.
+> کدبیس قبلی Kotlin Compose Desktop (**v2.x**، آخرین نسخه `2.3.2`) در شاخه [`archive/kotlin-v2`](https://github.com/CrossPaste/crosspaste-desktop/tree/archive/kotlin-v2) بایگانی شده است.
 
 ## ✨ ویژگی‌ها
 
