@@ -682,8 +682,7 @@ for md_file in "$WHATS_NEW_DIR"/*.md; do
     continue
   fi
   if command -v python3 >/dev/null 2>&1; then
-    char_len="${#notes_text}"
-    u16_len="$(printf '%s' "$notes_text" | python3 -c 'import sys; s = sys.stdin.buffer.read().decode("utf-8"); print(len(s.encode("utf-16-le")) // 2)')"
+    read -r char_len u16_len < <(printf '%s' "$notes_text" | python3 -c 'import sys; s = sys.stdin.buffer.read().decode("utf-8"); print(len(s), len(s.encode("utf-16-le")) // 2)')
   else
     char_len="$(printf '%s' "$notes_text" | jq -jRs 'length')"
     u16_len="$(printf '%s' "$notes_text" | jq -jRs 'explode | map(if . > 65535 then 2 else 1 end) | add // 0')"
