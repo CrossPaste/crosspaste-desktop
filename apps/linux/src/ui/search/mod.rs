@@ -428,7 +428,7 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
             } else {
                 info!("CrossPaste is already running in the background");
             }
-            return glib::ExitCode::SUCCESS.into();
+            return glib::ExitCode::SUCCESS;
         }
 
         if let Some(display) = gdk::Display::default() {
@@ -474,7 +474,7 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
         }
 
         shell.start_host();
-        glib::ExitCode::SUCCESS.into()
+        glib::ExitCode::SUCCESS
     });
 
     // Support direct D-Bus `org.freedesktop.Application.Activate` invocations (e.g. `gapplication launch`).

@@ -1058,7 +1058,7 @@ fn resolve_file_gtk_image(
     }
 
     if let Some(path) = card.primary_file_path.as_deref() {
-        let (mime, _) = gio::content_type_guess(Some(path), &[]);
+        let (mime, _) = gio::content_type_guess(Some(path), None);
         let gicon = gio::content_type_get_icon(&mime);
         let img = gtk4::Image::from_gicon(&gicon);
         img.set_pixel_size(pixel_size);
