@@ -84,6 +84,11 @@ CloseApplications=force
 CloseApplicationsFilter=*.exe,*.dll
 RestartApplications=no
 ChangesEnvironment=yes
+#ifdef MySignTool
+SignTool=crosspaste
+SignedUninstaller=yes
+SignToolRetryCount=0
+#endif
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

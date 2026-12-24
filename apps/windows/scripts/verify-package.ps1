@@ -31,6 +31,8 @@ param(
 
     [switch]$TestInstallerLifecycle,
 
+    [switch]$TestMsixSideload,
+
     [int]$SmokeTimeoutSeconds = 30
 )
 
@@ -48,6 +50,41 @@ function Assert-Condition {
     if (-not $Condition) {
         throw "Verification failed: $Message"
     }
+}
+
+function Resolve-WindowsSdkTool {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ToolName,
+
+        [switch]$Optional
+    )
+
+    $cmd = Get-Command $ToolName -ErrorAction SilentlyContinue
+    if ($cmd) {
+        return $cmd.Source
+    }
+
+    $kitsRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+    if (Test-Path -LiteralPath $kitsRoot -PathType Container) {
+        $hostArch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64) { "arm64" } else { "x64" }
+        $candidates = Get-ChildItem -LiteralPath $kitsRoot -Directory |
+            Sort-Object Name -Descending |
+            ForEach-Object {
+                Join-Path $_.FullName "$hostArch\$ToolName"
+                Join-Path $_.FullName "x64\$ToolName"
+                Join-Path $_.FullName "x86\$ToolName"
+            } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+        if ($candidates) {
+            return $candidates[0]
+        }
+    }
+
+    if ($Optional) {
+        return $null
+    }
+    throw "$ToolName was not found on PATH or under Windows Kits 10. Install the Windows 10/11 SDK."
 }
 
 function Invoke-RuntimeSmoke {
@@ -232,6 +269,39 @@ function Assert-MsixArchive {
         $protocols = @($fw.SelectNodes("./desktop2:Rule", $ns) | ForEach-Object { $_.Attributes["IPProtocol"].Value })
         foreach ($proto in @("TCP", "UDP")) {
             Assert-Condition ($protocols -contains $proto) "$Label firewall rules missing protocol '$proto'"
+        }
+
+        $makePriExe = Resolve-WindowsSdkTool -ToolName "makepri.exe" -Optional
+        if (-not [string]::IsNullOrWhiteSpace($makePriExe)) {
+            $priTempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("crosspaste-pri-verify-" + [Guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Force -Path $priTempDir | Out-Null
+            try {
+                $priEntry = $msix.GetEntry("resources.pri")
+                if ($null -eq $priEntry) {
+                    $priEntry = $msix.Entries | Where-Object { ($_.FullName -replace '\\', '/').ToLowerInvariant() -eq "resources.pri" } | Select-Object -First 1
+                }
+                Assert-Condition ($null -ne $priEntry) "$Label failed to locate resources.pri entry"
+                $tempPri = Join-Path $priTempDir "resources.pri"
+                $tempPriXml = Join-Path $priTempDir "resources.pri.xml"
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($priEntry, $tempPri, $true)
+                & $makePriExe dump /if $tempPri /of $tempPriXml /dt Basic /o | Out-Null
+                Assert-Condition ($LASTEXITCODE -eq 0) "$Label makepri.exe dump failed with exit code $LASTEXITCODE"
+                [xml]$priDoc = Get-Content -LiteralPath $tempPriXml -Raw -Encoding UTF8
+                Assert-Condition ($null -ne $priDoc.PriInfo) "$Label resources.pri XML dump is missing <PriInfo>"
+                $priLangs = [System.Collections.Generic.SortedSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                foreach ($candNode in $priDoc.SelectNodes("//*[@Qualifiers]")) {
+                    $qualifiers = $candNode.Attributes["Qualifiers"].Value
+                    foreach ($match in [regex]::Matches($qualifiers, '(?:^|;)\s*Language=([^;,\s]+)')) {
+                        $null = $priLangs.Add($match.Groups[1].Value)
+                    }
+                }
+                $priLangSummary = if ($priLangs.Count -gt 0) { ($priLangs -join ", ") } else { "none" }
+                Write-Host "    [$Label] resources.pri verified via makepri.exe dump (PRI qualifiers languages: $priLangSummary)"
+            } finally {
+                if (Test-Path -LiteralPath $priTempDir) {
+                    Remove-Item -LiteralPath $priTempDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
         }
     } finally {
         $msix.Dispose()
@@ -520,6 +590,9 @@ if ($TestInstallerLifecycle) {
 
     $tempInstallDir = Join-Path ([System.IO.Path]::GetTempPath()) ("crosspaste-install-e2e-" + [Guid]::NewGuid().ToString("N"))
     try {
+        $installerSig = Get-AuthenticodeSignature -LiteralPath $ResolvedInstallerPath
+        $expectSignedInstall = $installerSig.Status -eq [System.Management.Automation.SignatureStatus]::Valid
+
         Write-Host "==> Running silent Inno Setup install test -> $tempInstallDir"
         $installProc = Start-Process -FilePath $ResolvedInstallerPath -ArgumentList @(
             "/VERYSILENT",
@@ -533,6 +606,18 @@ if ($TestInstallerLifecycle) {
 
         $uninstaller = Join-Path $tempInstallDir "unins000.exe"
         Assert-Condition (Test-Path -LiteralPath $uninstaller -PathType Leaf) "expected unins000.exe after silent install"
+
+        if ($expectSignedInstall) {
+            foreach ($relBin in @("unins000.exe", "CrossPaste.exe", "crosspaste_ffi.dll", "bin\crosspaste-cli.exe")) {
+                $binPath = Join-Path $tempInstallDir $relBin
+                Assert-Condition (Test-Path -LiteralPath $binPath -PathType Leaf) "expected installed binary '$relBin'"
+                $binSig = Get-AuthenticodeSignature -LiteralPath $binPath
+                Assert-Condition ($binSig.Status -eq [System.Management.Automation.SignatureStatus]::Valid) "installed binary '$relBin' Authenticode status is '$($binSig.Status)', expected Valid"
+            }
+            $uninstSig = Get-AuthenticodeSignature -LiteralPath $uninstaller
+            Assert-Condition ($uninstSig.SignerCertificate.Thumbprint -eq $installerSig.SignerCertificate.Thumbprint) "unins000.exe signer thumbprint does not match setup installer"
+            Write-Host "==> Signed uninstaller (unins000.exe) Authenticode verification PASSED"
+        }
 
         if ($RunSmoke) {
             Invoke-RuntimeSmoke -InstallRoot $tempInstallDir -Label "Installed" -TimeoutSeconds $SmokeTimeoutSeconds
@@ -556,6 +641,140 @@ if ($TestInstallerLifecycle) {
     } finally {
         if (Test-Path -LiteralPath $tempInstallDir) {
             Remove-Item -LiteralPath $tempInstallDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+if ($TestMsixSideload) {
+    $sideloadIsBundle = -not [string]::IsNullOrWhiteSpace($MsixBundlePath)
+    if ($sideloadIsBundle) {
+        Assert-Condition (Test-Path -LiteralPath $MsixBundlePath -PathType Leaf) "-TestMsixSideload requires a valid -MsixBundlePath or -MsixPath"
+        $sideloadSourcePath = (Resolve-Path -LiteralPath $MsixBundlePath).Path
+    } else {
+        Assert-Condition (-not [string]::IsNullOrWhiteSpace($MsixPath) -and (Test-Path -LiteralPath $MsixPath -PathType Leaf)) "-TestMsixSideload requires a valid -MsixBundlePath or -MsixPath"
+        $sideloadSourcePath = (Resolve-Path -LiteralPath $MsixPath).Path
+    }
+
+    $sideloadIdentityName = "ShenzhenCompileFutureTech.CrossPaste"
+    $sideloadPublisher = "CN=85A51CE1-8911-4CD3-94A0-F98F4E742FED"
+    $existingPkg = Get-AppxPackage -Name $sideloadIdentityName -ErrorAction SilentlyContinue
+    if ($null -ne $existingPkg) {
+        throw "Refusing to run -TestMsixSideload because $sideloadIdentityName is already installed ($($existingPkg.PackageFullName)). Run MSIX sideload verification only on a clean/isolated Windows test environment."
+    }
+
+    $signToolExe = Resolve-WindowsSdkTool -ToolName "signtool.exe"
+    $makeAppxExe = if ($sideloadIsBundle) { Resolve-WindowsSdkTool -ToolName "makeappx.exe" } else { $null }
+    $sideloadTempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("crosspaste-msix-sideload-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $sideloadTempDir | Out-Null
+
+    $ephemeralCert = $null
+    $thumbprint = $null
+    $installedByTest = $false
+    try {
+        Write-Host "==> Running MSIX sideload verification ($(if ($sideloadIsBundle) { 'msixbundle' } else { 'msix' }))..."
+        $ephemeralCert = New-SelfSignedCertificate `
+            -Type Custom `
+            -Subject $sideloadPublisher `
+            -KeyUsage DigitalSignature `
+            -FriendlyName "CrossPaste Ephemeral Sideload Test" `
+            -CertStoreLocation "Cert:\CurrentUser\My" `
+            -KeyAlgorithm RSA `
+            -KeyLength 2048 `
+            -HashAlgorithm SHA256 `
+            -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}") `
+            -NotAfter (Get-Date).AddHours(2)
+        $thumbprint = $ephemeralCert.Thumbprint
+
+        $cerPath = Join-Path $sideloadTempDir "sideload-test.cer"
+        Export-Certificate -Cert $ephemeralCert -FilePath $cerPath | Out-Null
+        Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\LocalMachine\TrustedPeople" | Out-Null
+        Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\LocalMachine\Root" | Out-Null
+
+        if ($sideloadIsBundle) {
+            $innerDir = Join-Path $sideloadTempDir "inner"
+            New-Item -ItemType Directory -Force -Path $innerDir | Out-Null
+            $bundleZip = [System.IO.Compression.ZipFile]::OpenRead($sideloadSourcePath)
+            try {
+                $bmEntry = $bundleZip.Entries | Where-Object { ($_.FullName -replace '\\', '/').ToLowerInvariant() -eq "appxmetadata/appxbundlemanifest.xml" } | Select-Object -First 1
+                Assert-Condition ($null -ne $bmEntry) "MSIX Bundle missing AppxMetadata/AppxBundleManifest.xml for sideloading"
+                $bmReader = New-Object System.IO.StreamReader($bmEntry.Open(), [System.Text.Encoding]::UTF8)
+                try { [xml]$bmDoc = $bmReader.ReadToEnd() } finally { $bmReader.Dispose() }
+                $bns = New-Object System.Xml.XmlNamespaceManager($bmDoc.NameTable)
+                $bns.AddNamespace("b", $bmDoc.DocumentElement.NamespaceURI)
+                $bundleVersion = $bmDoc.SelectSingleNode("/b:Bundle/b:Identity", $bns).Attributes["Version"].Value
+
+                foreach ($pkgNode in $bmDoc.SelectNodes("/b:Bundle/b:Packages/b:Package[@Type='application']", $bns)) {
+                    $fileAttr = ($pkgNode.Attributes["FileName"].Value -replace '\\', '/')
+                    $entry = $bundleZip.Entries | Where-Object { ($_.FullName -replace '\\', '/').ToLowerInvariant() -eq $fileAttr.ToLowerInvariant() } | Select-Object -First 1
+                    Assert-Condition ($null -ne $entry) "MSIX Bundle missing inner package '$fileAttr' for sideloading"
+                    $innerPath = Join-Path $innerDir (Split-Path -Leaf $fileAttr)
+                    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $innerPath, $true)
+                    & $signToolExe sign /fd SHA256 /s My /sha1 $thumbprint $innerPath | Out-Null
+                    Assert-Condition ($LASTEXITCODE -eq 0) "signtool failed to sign inner MSIX '$fileAttr' for sideloading (exit code $LASTEXITCODE)"
+                }
+            } finally {
+                $bundleZip.Dispose()
+            }
+
+            $tempPkgPath = Join-Path $sideloadTempDir "sideload.msixbundle"
+            & $makeAppxExe bundle /d $innerDir /p $tempPkgPath /bv $bundleVersion /o | Out-Null
+            Assert-Condition ($LASTEXITCODE -eq 0) "makeappx bundle failed during sideload preparation (exit code $LASTEXITCODE)"
+            & $signToolExe sign /fd SHA256 /s My /sha1 $thumbprint $tempPkgPath | Out-Null
+            Assert-Condition ($LASTEXITCODE -eq 0) "signtool failed to sign temporary MSIX bundle for sideloading (exit code $LASTEXITCODE)"
+        } else {
+            $tempPkgPath = Join-Path $sideloadTempDir "sideload.msix"
+            Copy-Item -LiteralPath $sideloadSourcePath -Destination $tempPkgPath -Force
+            & $signToolExe sign /fd SHA256 /s My /sha1 $thumbprint $tempPkgPath | Out-Null
+            Assert-Condition ($LASTEXITCODE -eq 0) "signtool failed to sign temporary MSIX for sideloading (exit code $LASTEXITCODE)"
+        }
+
+        Add-AppxPackage -Path $tempPkgPath
+        $installedByTest = $true
+
+        $pkg = Get-AppxPackage -Name $sideloadIdentityName -ErrorAction Stop
+        Assert-Condition ($null -ne $pkg) "Get-AppxPackage returned null after Add-AppxPackage"
+        if (-not [string]::IsNullOrWhiteSpace($Version)) {
+            Assert-Condition ($pkg.Version -eq "$Version.0") "Sideloaded MSIX version '$($pkg.Version)' does not match expected '$Version.0'"
+        }
+        $expectedHostArch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64) { "arm64" } else { "x64" }
+        Assert-Condition ($pkg.Architecture.ToString().ToLowerInvariant() -eq $expectedHostArch) "Sideloaded MSIX architecture '$($pkg.Architecture)' does not match host '$expectedHostArch'"
+
+        $manifest = Get-AppxPackageManifest -Package $pkg.PackageFullName
+        $mns = New-Object System.Xml.XmlNamespaceManager($manifest.NameTable)
+        $mns.AddNamespace("m", "http://schemas.microsoft.com/appx/manifest/foundation/windows10")
+        $installedLangs = @($manifest.SelectNodes("/m:Package/m:Resources/m:Resource", $mns) | ForEach-Object { $_.Attributes["Language"].Value })
+        $expectedLangs = @("en", "zh-Hans", "zh-Hant", "de", "es", "fa", "fr", "ja", "ko", "pt-BR", "pt")
+        Assert-Condition (($installedLangs -join ",") -eq ($expectedLangs -join ",")) "Sideloaded MSIX manifest <Resources> '$($installedLangs -join ', ')' do not match expected '$($expectedLangs -join ', ')'"
+
+        foreach ($relFile in @("CrossPaste.exe", "crosspaste_ffi.dll", "bin\crosspaste-cli.exe", "resources.pri")) {
+            $fullFile = Join-Path $pkg.InstallLocation $relFile
+            Assert-Condition (Test-Path -LiteralPath $fullFile -PathType Leaf) "Sideloaded MSIX missing '$relFile' under '$($pkg.InstallLocation)'"
+        }
+
+        $cliVer = & (Join-Path $pkg.InstallLocation "bin\crosspaste-cli.exe") --version
+        Assert-Condition ($LASTEXITCODE -eq 0) "Sideloaded crosspaste-cli.exe --version failed with exit code $LASTEXITCODE"
+        Write-Host "==> MSIX sideload verification PASSED ($($pkg.PackageFullName) | arch=$($pkg.Architecture) | langs=$($installedLangs -join ',') | cli=$cliVer)"
+
+        if ($RunSmoke) {
+            Invoke-RuntimeSmoke -InstallRoot $pkg.InstallLocation -Label "MsixSideload" -TimeoutSeconds $SmokeTimeoutSeconds
+        }
+    } finally {
+        if ($installedByTest) {
+            Get-AppxPackage -Name $sideloadIdentityName -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue
+        }
+        if (-not [string]::IsNullOrWhiteSpace($thumbprint)) {
+            foreach ($storePath in @(
+                "Cert:\LocalMachine\TrustedPeople\$thumbprint",
+                "Cert:\LocalMachine\Root\$thumbprint",
+                "Cert:\CurrentUser\My\$thumbprint"
+            )) {
+                if (Test-Path -LiteralPath $storePath) {
+                    Remove-Item -LiteralPath $storePath -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        if (Test-Path -LiteralPath $sideloadTempDir) {
+            Remove-Item -LiteralPath $sideloadTempDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
 }

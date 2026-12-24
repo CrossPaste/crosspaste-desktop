@@ -337,6 +337,10 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertIn("--minimize", iss_text)
         self.assertIn("ArchitecturesAllowed=arm64", iss_text)
         self.assertIn("ArchitecturesAllowed=x64compatible", iss_text)
+        self.assertIn("#ifdef MySignTool", iss_text)
+        self.assertIn("SignTool=crosspaste", iss_text)
+        self.assertIn("SignedUninstaller=yes", iss_text)
+        self.assertIn("SignToolRetryCount=0", iss_text)
 
         lang_dir = WINDOWS_DIR / "packaging" / "Languages"
         self.assertTrue((lang_dir / "LICENSE.txt").is_file())
@@ -391,6 +395,9 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertNotIn("& $SignScript -Files @($MsixPath)", build_ps1)
         self.assertIn("& dotnet build $TestProj -c $Configuration", build_ps1)
         self.assertNotIn('--filter "Category!=FfiSmoke"', build_ps1)
+        self.assertIn('"/DMySignTool=1"', build_ps1)
+        self.assertIn('"/Scrosspaste=$SignToolCmd"', build_ps1)
+        self.assertIn("Get-AuthenticodeSignature -LiteralPath $InstallerPath", build_ps1)
 
         verify_ps1 = (SCRIPTS_DIR / "verify-package.ps1").read_text(encoding="utf-8")
         self.assertIn("Refusing to run -TestInstallerLifecycle", verify_ps1)
@@ -410,6 +417,10 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         self.assertIn('"appxmetadata/appxbundlemanifest.xml"', verify_ps1)
         self.assertIn('"resources.pri"', verify_ps1)
         self.assertIn('$expectedLangs = @("en", "zh-Hans", "zh-Hant", "de", "es", "fa", "fr", "ja", "ko", "pt-BR", "pt")', verify_ps1)
+        self.assertIn("[switch]$TestMsixSideload", verify_ps1)
+        self.assertIn("makepri.exe", verify_ps1)
+        self.assertIn("Signed uninstaller (unins000.exe) Authenticode verification PASSED", verify_ps1)
+        self.assertIn("Get-AppxPackageManifest", verify_ps1)
 
         package_msix_ps1 = (SCRIPTS_DIR / "package-msix.ps1").read_text(encoding="utf-8")
         self.assertIn("GetUnresolvedProviderPathFromPSPath($OutputPath)", package_msix_ps1)
@@ -455,9 +466,11 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         )
         self.assertIn("bundle-msix:", win_release_wf)
         self.assertIn("package-msix-bundle.ps1", win_release_wf)
-        self.assertIn("-MsixBundlePath $bundlePath", win_release_wf)
+        self.assertIn("MsixBundlePath = $bundlePath", win_release_wf)
         self.assertIn("dist-windows/*.msixbundle", win_release_wf)
         self.assertIn('EXPECTED_STORE_BUNDLE="crosspaste-${VER}-store.msixbundle"', win_release_wf)
+        self.assertIn("Microsoft.VisualStudio.Component.VC.Tools.ARM64", win_release_wf)
+        self.assertIn("TestMsixSideload", win_release_wf)
 
         msstore_wf = (workflows_dir / "windows-msstore-publish.yml").read_text(encoding="utf-8")
         self.assertIn("version: v0.4.4", msstore_wf)

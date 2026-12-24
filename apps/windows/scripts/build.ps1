@@ -313,15 +313,25 @@ if ($WantInstaller) {
         Remove-Item -LiteralPath $InstallerPath -Force
     }
     Write-Host "==> Building Inno Setup installer ($ArchTag | v$QuadVersion)..."
-    & $IsccExe `
-        "/DMyAppVersion=$AppVersion" `
-        "/DMyAppFullVersion=$QuadVersion" `
-        "/DMyArch=$ArchTag" `
-        "/DMySourceDir=$OutDir" `
-        "/DMyOutputDir=$DistDir" `
-        "/DMyOutputBaseFilename=$BaseName" `
-        "/DMyRepoRoot=$RepoRoot" `
-        $IssPath
+    $IsccArgs = @(
+        "/DMyAppVersion=$AppVersion",
+        "/DMyAppFullVersion=$QuadVersion",
+        "/DMyArch=$ArchTag",
+        "/DMySourceDir=$OutDir",
+        "/DMyOutputDir=$DistDir",
+        "/DMyOutputBaseFilename=$BaseName",
+        "/DMyRepoRoot=$RepoRoot"
+    )
+    if ($ShouldSign) {
+        $PowerShellExe = (Get-Process -Id $PID).Path
+        $EscapedPwsh = $PowerShellExe.Replace('$', '$$')
+        $EscapedSignScript = $SignScript.Replace('$', '$$')
+        $SignToolCmd = "`$q$EscapedPwsh`$q -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `$q$EscapedSignScript`$q -Files `$f"
+        $IsccArgs += "/DMySignTool=1"
+        $IsccArgs += "/Scrosspaste=$SignToolCmd"
+    }
+    $IsccArgs += $IssPath
+    & $IsccExe @IsccArgs
     if ($LASTEXITCODE -ne 0) {
         throw "ISCC.exe failed with exit code $LASTEXITCODE."
     }
@@ -329,7 +339,11 @@ if ($WantInstaller) {
         throw "Expected installer executable missing: $InstallerPath"
     }
     if ($ShouldSign) {
-        & $SignScript -Files @($InstallerPath)
+        $instSig = Get-AuthenticodeSignature -LiteralPath $InstallerPath
+        if ($instSig.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
+            throw "Signed installer verification failed for $InstallerPath (Authenticode status: $($instSig.Status))."
+        }
+        Write-Host "==> Verified Inno Setup installer Authenticode signature (with SignedUninstaller)."
     }
     $InstMb = [math]::Round((Get-Item -LiteralPath $InstallerPath).Length / 1MB, 2)
     Write-Host "==> Packaged Desktop Installer: $InstallerPath ($InstMb MB)"
