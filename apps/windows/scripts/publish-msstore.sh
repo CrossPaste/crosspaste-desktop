@@ -666,23 +666,75 @@ jq -e '.Status and .Status != "Published"' >/dev/null <<<"$SUBMISSION_JSON" || {
   exit 1
 }
 
-jq -e '.Listings["en-us"].BaseListing' >/dev/null <<<"$SUBMISSION_JSON" || {
-  echo "Submission has no en-us listing (or the JSON shape changed); refusing to guess." >&2
+jq -e '.Listings | type == "object"' >/dev/null <<<"$SUBMISSION_JSON" || {
+  echo "Submission JSON missing object 'Listings' (top-level keys: $(jq -r 'keys | join(", ")' <<<"$SUBMISSION_JSON")); refusing to guess." >&2
   exit 1
 }
 
-PATCHED_JSON="$(jq -c --arg en "$NOTES_EN" --arg zh "$NOTES_ZH" '
-  .Listings["en-us"].BaseListing.ReleaseNotes = $en
-  | if .Listings["zh-cn"] and ($zh != "") then .Listings["zh-cn"].BaseListing.ReleaseNotes = $zh else . end
+LISTING_KEYS="$(jq -r '.Listings | keys | join(", ")' <<<"$SUBMISSION_JSON")"
+echo "Found submission listing locales: ${LISTING_KEYS:-<none>}"
+
+EN_KEY="$(jq -r '
+  [ .Listings | to_entries[] | select(.value.BaseListing | type == "object") | .key ] as $keys
+  | (
+      ($keys | map(select(ascii_downcase == "en-us")) | first)
+      // ($keys | map(select(ascii_downcase == "en")) | first)
+      // ($keys | map(select(ascii_downcase | startswith("en-"))) | sort | first)
+      // ""
+    )
 ' <<<"$SUBMISSION_JSON")"
 
-jq -e --arg en "$NOTES_EN" '.Listings["en-us"].BaseListing.ReleaseNotes == $en' >/dev/null <<<"$PATCHED_JSON" || {
-  echo "Release-notes patch did not take effect; aborting." >&2
-  exit 1
-}
+ZH_KEY="$(jq -r '
+  [ .Listings | to_entries[] | select(.value.BaseListing | type == "object") | .key ] as $keys
+  | (
+      ($keys | map(select(ascii_downcase == "zh-cn")) | first)
+      // ($keys | map(select(ascii_downcase == "zh-hans")) | first)
+      // ($keys | map(select(ascii_downcase == "zh-sg")) | first)
+      // ($keys
+          | map(select(
+              (ascii_downcase | startswith("zh-"))
+              and ((ascii_downcase) as $lc
+                | ($lc != "zh-tw" and $lc != "zh-hk" and $lc != "zh-mo"
+                   and $lc != "zh-hant" and ($lc | startswith("zh-hant-") | not)))
+            ))
+          | sort | first)
+      // ""
+    )
+' <<<"$SUBMISSION_JSON")"
 
-if [[ -n "$NOTES_ZH" ]] && ! jq -e '.Listings["zh-cn"]' >/dev/null <<<"$SUBMISSION_JSON"; then
-  echo "WARNING: no zh-cn listing in the submission — Chinese release notes will NOT be published." >&2
+if [[ -z "$EN_KEY" && ( -z "$ZH_KEY" || -z "$NOTES_ZH" ) ]]; then
+  echo "No matching English or Simplified Chinese listing with BaseListing found in submission (found keys: ${LISTING_KEYS:-<none>}); refusing to guess." >&2
+  exit 1
+fi
+
+if [[ -z "$EN_KEY" ]]; then
+  echo "WARNING: no English listing in the submission (found keys: ${LISTING_KEYS:-<none>}) — English release notes will NOT be published." >&2
+fi
+if [[ -n "$NOTES_ZH" && -z "$ZH_KEY" ]]; then
+  echo "WARNING: no Simplified Chinese listing in the submission (found keys: ${LISTING_KEYS:-<none>}) — Chinese release notes will NOT be published." >&2
+fi
+
+echo "Patching release notes for listing(s): en=${EN_KEY:-<none>}, zh=${ZH_KEY:-<none>}"
+PATCHED_JSON="$(jq -c \
+  --arg enKey "$EN_KEY" \
+  --arg en "$NOTES_EN" \
+  --arg zhKey "$ZH_KEY" \
+  --arg zh "$NOTES_ZH" '
+  (if $enKey != "" then .Listings[$enKey].BaseListing.ReleaseNotes = $en else . end)
+  | (if $zhKey != "" and $zh != "" then .Listings[$zhKey].BaseListing.ReleaseNotes = $zh else . end)
+' <<<"$SUBMISSION_JSON")"
+
+if [[ -n "$EN_KEY" ]]; then
+  jq -e --arg k "$EN_KEY" --arg v "$NOTES_EN" '.Listings[$k].BaseListing.ReleaseNotes == $v' >/dev/null <<<"$PATCHED_JSON" || {
+    echo "Release-notes patch did not take effect for listing '$EN_KEY'; aborting." >&2
+    exit 1
+  }
+fi
+if [[ -n "$ZH_KEY" && -n "$NOTES_ZH" ]]; then
+  jq -e --arg k "$ZH_KEY" --arg v "$NOTES_ZH" '.Listings[$k].BaseListing.ReleaseNotes == $v' >/dev/null <<<"$PATCHED_JSON" || {
+    echo "Release-notes patch did not take effect for listing '$ZH_KEY'; aborting." >&2
+    exit 1
+  }
 fi
 
 echo "Updating submission metadata (release notes) ..."
