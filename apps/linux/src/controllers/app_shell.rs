@@ -688,6 +688,17 @@ impl AppShellCoordinator {
             .run_plugin_on_paste(directory_path, paste_id, action_id)
     }
 
+    pub fn open_service_plugin_settings(&self, directory_path: String) -> Result<(), UiError> {
+        self.require_host()?
+            .open_service_plugin_settings(directory_path)
+    }
+
+    pub fn restart_service_plugin(&self, directory_path: String) -> Result<(), UiError> {
+        self.require_host()?
+            .restart_service_plugin(directory_path)
+            .map(|_| ())
+    }
+
     pub fn load_saved_notifications(&self) -> Result<NotificationCenterSnapshot, UiError> {
         self.require_host()?.load_saved_notifications()
     }

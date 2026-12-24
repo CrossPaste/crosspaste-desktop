@@ -27,8 +27,10 @@ public static class PluginApprovalMatcher
         return new PluginEnableApproval(
             Id: plugin.Id,
             Version: plugin.Version,
+            Runtime: plugin.Runtime,
             PasteTypes: plugin.PasteTypes,
-            Hosts: plugin.Hosts);
+            Hosts: plugin.Hosts,
+            Capabilities: plugin.Capabilities);
     }
 
     /// <summary>
@@ -288,6 +290,93 @@ public sealed class PluginsStore : IDisposable
     }
 
     /// <summary>
+    /// Opens a running service plugin's own settings UI off the UI thread.
+    /// </summary>
+    public void OpenSettings(string directoryPath)
+    {
+        var host = _host;
+        if (host is null)
+        {
+            return;
+        }
+
+        var epoch = Volatile.Read(ref _attachEpoch);
+        _ = Task.Run(() =>
+        {
+            if (epoch != Volatile.Read(ref _attachEpoch))
+            {
+                return;
+            }
+
+            try
+            {
+                host.OpenServicePluginSettings(directoryPath);
+            }
+            catch
+            {
+                // Host already emits a localized error notification.
+            }
+        });
+    }
+
+    /// <summary>
+    /// Restarts an enabled service plugin off the UI thread and applies the refreshed snapshot.
+    /// </summary>
+    public void RestartServicePlugin(string directoryPath)
+    {
+        var host = _host;
+        if (host is null)
+        {
+            return;
+        }
+
+        var epoch = Volatile.Read(ref _attachEpoch);
+        _ = Task.Run(async () =>
+        {
+            PluginListSnapshot? snapshot = null;
+            await _managementGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (epoch != Volatile.Read(ref _attachEpoch))
+                {
+                    return;
+                }
+
+                try
+                {
+                    snapshot = host.RestartServicePlugin(directoryPath);
+                }
+                catch
+                {
+                    // Host already emits a localized error notification.
+                }
+            }
+            finally
+            {
+                _managementGate.Release();
+            }
+
+            if (snapshot is null)
+            {
+                return;
+            }
+
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (epoch != Volatile.Read(ref _attachEpoch))
+                {
+                    return;
+                }
+
+                if (ApplySnapshotCore(snapshot))
+                {
+                    PluginsChanged?.Invoke();
+                }
+            });
+        });
+    }
+
+    /// <summary>
     /// Returns contributed context-menu entries for <paramref name="kind"/>, reading only the
     /// cached plugin list (matching Kotlin <c>PluginMenuContributor.contribute</c>).
     /// </summary>
@@ -301,7 +390,7 @@ public sealed class PluginsStore : IDisposable
         var result = new List<PluginContributedMenuItem>();
         foreach (var plugin in _plugins)
         {
-            if (!plugin.Runnable)
+            if (!plugin.Runnable || plugin.IsService)
             {
                 continue;
             }

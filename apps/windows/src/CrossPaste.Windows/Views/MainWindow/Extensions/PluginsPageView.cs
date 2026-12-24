@@ -4,6 +4,7 @@ using CrossPaste.Windows.Icons;
 using Microsoft.UI;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
@@ -275,6 +276,7 @@ internal sealed partial class PluginsPageView : Grid
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var badge = new Border
         {
@@ -326,7 +328,40 @@ internal sealed partial class PluginsPageView : Grid
         Grid.SetColumn(textStack, 1);
         grid.Children.Add(textStack);
 
-        Grid.SetColumn(toggle, 2);
+        if (plugin.HasSettingsUi || plugin.CanRestart)
+        {
+            var actionPanel = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 4,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+
+            if (plugin.HasSettingsUi)
+            {
+                var label = _localeStore.T("plugin_open_settings");
+                var settingsBtn = CreateServiceActionButton(
+                    CrossPasteIcon.Settings,
+                    label,
+                    () => _pluginsStore.OpenSettings(plugin.DirectoryPath));
+                actionPanel.Children.Add(settingsBtn);
+            }
+
+            if (plugin.CanRestart)
+            {
+                var label = _localeStore.T("plugin_restart");
+                var restartBtn = CreateServiceActionButton(
+                    CrossPasteIcon.Refresh,
+                    label,
+                    () => _pluginsStore.RestartServicePlugin(plugin.DirectoryPath));
+                actionPanel.Children.Add(restartBtn);
+            }
+
+            Grid.SetColumn(actionPanel, 2);
+            grid.Children.Add(actionPanel);
+        }
+
+        Grid.SetColumn(toggle, 3);
         grid.Children.Add(toggle);
 
         if (plugin.Toggleable)
@@ -345,6 +380,34 @@ internal sealed partial class PluginsPageView : Grid
         }
 
         return grid;
+    }
+
+    private Button CreateServiceActionButton(CrossPasteIcon icon, string tooltip, Action onClick)
+    {
+        var button = new Button
+        {
+            Width = 28,
+            Height = 28,
+            MinWidth = 0,
+            MinHeight = 0,
+            Padding = new Thickness(0),
+            BorderThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(6),
+            Background = new SolidColorBrush(Colors.Transparent),
+            VerticalAlignment = VerticalAlignment.Center,
+            Content = new CrossPasteIconView
+            {
+                Icon = icon,
+                IconSize = 16,
+                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        };
+        ToolTipService.SetToolTip(button, tooltip);
+        AutomationProperties.SetName(button, tooltip);
+        button.Click += (_, _) => onClick();
+        return button;
     }
 }
 

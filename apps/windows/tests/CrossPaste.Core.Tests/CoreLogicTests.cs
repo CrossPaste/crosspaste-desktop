@@ -923,6 +923,8 @@ internal sealed class FakeHost : ICrossPasteHost
     public Func<PluginListSnapshot>? OnReloadPlugins { get; set; }
     public Func<string, bool, PluginEnableApproval?, PluginListSnapshot>? OnSetPluginEnabled { get; set; }
     public Func<string, long, string?, PluginRunResult>? OnRunPluginOnPaste { get; set; }
+    public Action<string>? OnOpenServicePluginSettings { get; set; }
+    public Func<string, PluginListSnapshot>? OnRestartServicePlugin { get; set; }
 
     public PluginListSnapshot CurrentPlugins() =>
         OnCurrentPlugins is not null
@@ -951,6 +953,14 @@ internal sealed class FakeHost : ICrossPasteHost
         OnRunPluginOnPaste is not null
             ? OnRunPluginOnPaste(directoryPath, pasteId, actionId)
             : new PluginRunResult(OpenedUrl: null);
+
+    public void OpenServicePluginSettings(string directoryPath) =>
+        OnOpenServicePluginSettings?.Invoke(directoryPath);
+
+    public PluginListSnapshot RestartServicePlugin(string directoryPath) =>
+        OnRestartServicePlugin is not null
+            ? OnRestartServicePlugin(directoryPath)
+            : CurrentPlugins();
 
     public long? ConsumeDroppedContent(DroppedPastePayload payload)
     {

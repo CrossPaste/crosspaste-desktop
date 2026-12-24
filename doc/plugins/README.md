@@ -1,7 +1,10 @@
 # CrossPaste Plugins (desktop)
 
-A plugin adds an entry to the right-click menu of clipboard items of the types it declares. On desktop a plugin is a
-directory with a `manifest.json` and a script or program that CrossPaste runs as a child process.
+A plugin is a directory with a `manifest.json` and an executable or script inside the CrossPaste plugins folder.
+Desktop supports two runtimes:
+
+- **`runtime: "process"`**: runs on demand when clicked in a clipboard item's right-click menu.
+- **`runtime: "service"`**: runs as a long-lived background daemon supervised by CrossPaste with a local NDJSON control channel and capability-gated `/plugin/v1` API.
 
 ## Installing
 
@@ -10,8 +13,9 @@ directory with a `manifest.json` and a script or program that CrossPaste runs as
    directory).
 2. Copy the plugin into its own sub-folder, e.g. `plugins/uppercase/manifest.json`.
 3. Click **Reload plugins**, then turn the plugin on. Plugins start disabled; enabling one asks for confirmation and
-   shows the network hosts it declares. Replacing a plugin with a different `version` turns it off again until you
-   re-confirm.
+   shows the network hosts (and, for `service` plugins, declared capabilities) it requests. Replacing a plugin with a
+   different `version`, `runtime`, `pasteTypes`, `hosts`, or `capabilities` turns it off again or dismisses an open
+   consent dialog until you re-confirm.
 
 CrossPaste ships one plugin, **Translate** (a submenu of target languages; the source language is detected), and
 copies it into the plugin folder on first launch (disabled, like any
@@ -52,9 +56,11 @@ PowerShell on Windows. It is copied only once, so deleting or editing it sticks.
 | `version` | Semver. |
 | `minAppVersion` | Optional. Oldest CrossPaste version the plugin works with. |
 | `name` | Menu label per language (`en`, `zh`, `zh_hant`, `ja`, ...). Falls back to English. |
-| `pasteTypes` | Any of `text`, `html`, `rtf`, `url`, `color`, `image`, `files`. |
-| `runtime` | `process` (the only desktop runtime today). |
-| `hosts` | Hosts the plugin sends data to. Shown on the enable confirmation; not enforced for process plugins. |
+| `pasteTypes` | Required for `process` plugins (optional for `service`). Any of `text`, `html`, `rtf`, `url`, `color`, `image`, `files`. |
+| `runtime` | `process` (right-click action) or `service` (background daemon). |
+| `hosts` | Hosts the plugin sends data to. Shown on the enable confirmation; not enforced for process/service plugins. |
+| `capabilities` | `service` plugins only. Supported values: `devices.read`, `peer.psk`, `clipboard.sync`. Shown on the enable confirmation and enforced by `/plugin/v1`. |
+| `service` | Optional `service` lifecycle tuning: `startupTimeoutMs` (`100..=60000`, default `10000`), `shutdownTimeoutMs` (`100..=30000`, default `5000`), `restartPolicy` (`onFailure` default, or `never`). |
 | `platforms` | One entry per supported OS (`macos`, `windows`, `linux`). An OS that is missing is unsupported. |
 | `platforms.*.arch` | Optional `arm64` / `x64` list; omit for architecture-independent scripts. |
 | `platforms.*.command` | argv, run **without a shell**. The working directory is the plugin directory, so `run.sh` resolves there; an executable path with a separator (`./bin/tool`) is resolved against it too. |
@@ -93,3 +99,41 @@ are found either way.
 - **macOS**: running a script through an interpreter (`/bin/sh run.sh`) is not affected by Gatekeeper quarantine;
   a downloaded native binary is.
 - **Linux**: scripts run through `/bin/sh` need no executable bit; native binaries do.
+
+## Service plugins (`runtime: "service"`)
+
+Service plugins do not appear in clipboard card context menus. While enabled and compatible, CrossPaste starts them
+under a supervisor, isolates persistent data under `<storage_root>/plugin-data/<id>`, and stops them cleanly on
+disable, manifest reload, or app exit (terminating the Unix process group / Windows Job Object if shutdown times out).
+
+### Control protocol (NDJSON v1 over `stdin`/`stdout`)
+
+Each message is a single UTF-8 JSON line (maximum 64 KiB, `camelCase` fields, discriminated by `type`).
+
+- **Host → Plugin (`stdin`)**:
+  - `bootstrap`: `{ protocolVersion: 1, pluginId, pluginVersion, runId, api: { endpoint, token }, dataDir, language, capabilities }`
+  - `localeChanged`: `{ language }`
+  - `openSettings`: asks the plugin to open its own settings UI
+  - `shutdown`: `{ reason: "disabled" | "reload" | "appExit" }`
+- **Plugin → Host (`stdout`)**:
+  - `ready`: `{ hasSettingsUi?, summary? }`
+  - `status`: `{ state: "running" | "degraded" | "permissionRequired", message?, permissionHint? }` (known hints: `macos_accessibility`, `linux_input_group`, `linux_uinput_access`)
+  - `notify`: `{ level: "info" | "success" | "warning" | "error", title, message? }`
+  - `heartbeat`
+
+Plugins that exit `0` after reporting `ready` remain `Stopped` until manually restarted or re-enabled. Unexpected exits
+apply exponential backoff and open a crash circuit breaker after repeated failures; users can recover from the
+**Plugins** page using **Restart plugin**.
+
+### Local control-plane API (`/plugin/v1`)
+
+The `api.endpoint` from `bootstrap` serves `/plugin/v1/*` alongside the local CLI transport, using an isolated ephemeral
+per-run bearer token (`Authorization: Bearer <token>`) that is revoked immediately when the plugin stops or exits:
+
+| Endpoint | Capability | Purpose |
+|---|---|---|
+| `GET /plugin/v1/self` | (valid session) | Local device identity, platform, and bound sync port |
+| `GET /plugin/v1/devices` | `devices.read` | Paired devices and current online status |
+| `GET /plugin/v1/devices/watch` | `devices.read` | Stream/poll device list and transport changes |
+| `POST /plugin/v1/peers/{id}/derive-psk` | `peer.psk` | Domain-separated peer PSK derived from long-term ECDH keys |
+| `POST /plugin/v1/clipboard/sync-hint` | `clipboard.sync` | Trigger reconnect hint for a disconnected paired peer |

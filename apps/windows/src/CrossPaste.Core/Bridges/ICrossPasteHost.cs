@@ -134,6 +134,8 @@ public interface ICrossPasteHost : IDisposable
     PluginListSnapshot SetPluginEnabled(string directoryPath, bool enabled, PluginEnableApproval? approval);
     IPluginsSubscriptionHandle SubscribePlugins(PluginsListener listener);
     PluginRunResult RunPluginOnPaste(string directoryPath, long pasteId, string? actionId);
+    void OpenServicePluginSettings(string directoryPath);
+    PluginListSnapshot RestartServicePlugin(string directoryPath);
     long? ConsumeDroppedContent(DroppedPastePayload payload);
 
     void ReleaseIdleMemory();
@@ -350,6 +352,10 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
         => _inner.SubscribePlugins(listener);
     public PluginRunResult RunPluginOnPaste(string directoryPath, long pasteId, string? actionId)
         => _inner.RunPluginOnPaste(directoryPath, pasteId, actionId);
+    public void OpenServicePluginSettings(string directoryPath)
+        => _inner.OpenServicePluginSettings(directoryPath);
+    public PluginListSnapshot RestartServicePlugin(string directoryPath)
+        => _inner.RestartServicePlugin(directoryPath);
 
     public long? ConsumeDroppedContent(DroppedPastePayload payload)
         => _inner.ConsumeDroppedContent(payload);

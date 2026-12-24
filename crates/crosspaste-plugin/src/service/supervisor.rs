@@ -154,6 +154,10 @@ enum CoordinatorCommand {
         directory: PathBuf,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    Restart {
+        directory: PathBuf,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 struct RuntimeStateStore {
@@ -391,6 +395,25 @@ impl ServicePluginSupervisor {
             .map_err(|_| "service plugin supervisor dropped request".to_owned())?
     }
 
+    pub async fn restart(&self, directory: &Path) -> Result<(), String> {
+        let tx = self
+            .coordinator
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cmd_tx
+            .clone()
+            .ok_or_else(|| "service plugin supervisor is not running".to_owned())?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(CoordinatorCommand::Restart {
+            directory: directory.to_path_buf(),
+            reply: reply_tx,
+        })
+        .map_err(|_| "service plugin supervisor stopped".to_owned())?;
+        reply_rx
+            .await
+            .map_err(|_| "service plugin supervisor dropped request".to_owned())?
+    }
+
     pub fn current_states(&self) -> HashMap<PathBuf, ServicePluginRuntimeState> {
         self.state_store
             .lock()
@@ -472,6 +495,64 @@ async fn run_coordinator(
                         if worker.cmd_tx.send(WorkerCommand::OpenSettings(reply)).await.is_err() {
                             tracing::debug!(directory = %directory.display(), "Failed to forward openSettings to exited worker");
                         }
+                    }
+                    Some(CoordinatorCommand::Restart { directory, reply }) => {
+                        let Some(endpoint) = api_endpoint.as_deref() else {
+                            let _ = reply.send(Err("service plugin supervisor is not running".to_owned()));
+                            continue;
+                        };
+                        let plugins = ctx.repository.current_plugins();
+                        let env = ctx.repository.environment();
+                        let Some(spec) = plugins.iter().find_map(|plugin| {
+                            if plugin.directory != directory {
+                                return None;
+                            }
+                            let manifest = plugin.manifest.as_ref()?;
+                            if !manifest.is_service() || !plugin.is_runnable() {
+                                return None;
+                            }
+                            let platform = plugin.platform(env)?;
+                            if platform.command.is_empty() {
+                                return None;
+                            }
+                            let language = ctx
+                                .language
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .clone();
+                            Some(DesiredServiceSpec {
+                                fingerprint: LaunchFingerprint {
+                                    directory: plugin.directory.clone(),
+                                    plugin_id: manifest.id.clone(),
+                                    plugin_version: manifest.version.clone(),
+                                    command: platform.command.clone(),
+                                    capabilities: manifest.capabilities.clone(),
+                                    service_config: manifest.effective_service_config(),
+                                },
+                                display_name: manifest.display_name(&language).to_owned(),
+                            })
+                        }) else {
+                            let _ = reply.send(Err("service plugin is not enabled and runnable".to_owned()));
+                            continue;
+                        };
+                        if let Some(worker) = workers.remove(&directory) {
+                            let _ = worker.cmd_tx.send(WorkerCommand::Stop(ShutdownReason::Reload)).await;
+                            let _ = worker.handle.await;
+                        }
+                        let (cmd_tx, cmd_rx) = mpsc::channel(WORKER_CHANNEL_CAPACITY);
+                        let worker_ctx = ctx.clone();
+                        let endpoint = endpoint.to_owned();
+                        let fingerprint = spec.fingerprint.clone();
+                        let handle = tokio::spawn(run_service_worker(worker_ctx, spec, endpoint, cmd_rx));
+                        workers.insert(
+                            directory,
+                            ManagedWorker {
+                                fingerprint,
+                                cmd_tx,
+                                handle,
+                            },
+                        );
+                        let _ = reply.send(Ok(()));
                     }
                     Some(CoordinatorCommand::Stop { ack }) => {
                         stop_all_workers(&mut workers, ShutdownReason::AppExit).await;
@@ -2185,5 +2266,66 @@ exit 7
             !marker.exists(),
             "helper holding stdout must be terminated immediately on main child exit"
         );
+    }
+
+    #[tokio::test]
+    async fn manual_restart_revives_crashed_service_plugin_and_resets_restart_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugins_dir = tmp.path().join("plugins");
+        let gate_file = tmp.path().join("allow-run");
+        let script = format!(
+            r#"
+IFS= read -r _
+if [ ! -f "{gate}" ]; then
+  exit 1
+fi
+printf '{{"type":"ready","hasSettingsUi":true,"summary":"healthy"}}\n'
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"shutdown"'*) exit 0 ;;
+  esac
+done
+"#,
+            gate = gate_file.display()
+        );
+        let dir = write_service_plugin(
+            &plugins_dir,
+            "revivable",
+            "com.example.revivable",
+            "1.0.0",
+            &script,
+            "onFailure",
+            1000,
+        );
+        let timing = ServiceSupervisorTiming {
+            backoff_schedule: vec![Duration::from_millis(20)],
+            crash_window: Duration::from_secs(10),
+            max_crashes_in_window: 2,
+            healthy_reset_duration: Duration::from_secs(30),
+        };
+        let (repo, registry, supervisor) = make_supervisor(tmp.path().to_path_buf(), timing);
+        supervisor.start("/tmp/test-plugin.sock".to_owned());
+        enable_plugin(&repo, &dir).await;
+
+        let crashed = wait_for_state(&supervisor, &dir, |s| {
+            s.state == ServiceLifecycleState::Crashed
+        })
+        .await;
+        assert!(crashed.restart_count >= 1);
+        assert_eq!(registry.active_count(), 0);
+
+        std::fs::write(&gate_file, b"ok").unwrap();
+        supervisor.restart(&dir).await.unwrap();
+
+        let running = wait_for_state(&supervisor, &dir, |s| {
+            s.state == ServiceLifecycleState::Running
+        })
+        .await;
+        assert_eq!(running.restart_count, 0);
+        assert!(running.has_settings_ui);
+        assert_eq!(registry.active_count(), 1);
+
+        supervisor.stop().await;
+        assert_eq!(registry.active_count(), 0);
     }
 }

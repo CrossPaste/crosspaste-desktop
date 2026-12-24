@@ -187,6 +187,7 @@ impl AppHost {
         let plugins = PluginsService::new(
             app.plugin_repository().clone(),
             app.plugin_runner().clone(),
+            app.plugin_supervisor().clone(),
             paste_service.clone(),
             localization.clone(),
             notifications.clone(),

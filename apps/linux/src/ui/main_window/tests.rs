@@ -2043,17 +2043,24 @@ pub(crate) fn assert_xvfb_main_window_in_place_updates() {
             id: Some("com.crosspaste.translate".into()),
             directory_name: "translate".into(),
             directory_path: "/tmp/plugins/translate".into(),
+            runtime: "process".into(),
+            is_service: false,
             display_name: "Translate".into(),
             version: Some("1.0.0".into()),
             paste_types: vec!["text".into()],
             supported_kinds: vec![PasteKind::Text],
             hosts: vec!["api.example.com".into()],
+            capabilities: Vec::new(),
+            capability_labels: Vec::new(),
             actions: Vec::new(),
             enabled: false,
             toggleable: true,
             runnable: false,
             status_text: "Ready".into(),
             has_error_status: false,
+            service_status: None,
+            has_settings_ui: false,
+            can_restart: false,
         };
         ctrl.stores.plugins.borrow_mut().set_snapshot(Some(
             crosspaste_ui_core::PluginListSnapshot {
@@ -2101,6 +2108,82 @@ pub(crate) fn assert_xvfb_main_window_in_place_updates() {
         assert!(
             !ctrl.devices_modal_host.is_visible(),
             "Manifest drift must auto-dismiss open EnablePlugin consent modal"
+        );
+
+        // 4b. Service plugin consent modal displays capabilities, capability drift dismisses,
+        // and service row renders action buttons without nesting buttons.
+        let service_plugin = PluginItemViewModel {
+            id: Some("com.crosspaste.daemon".into()),
+            directory_name: "daemon".into(),
+            directory_path: "/tmp/plugins/daemon".into(),
+            runtime: "service".into(),
+            is_service: true,
+            display_name: "Daemon".into(),
+            version: Some("1.0.0".into()),
+            paste_types: Vec::new(),
+            supported_kinds: Vec::new(),
+            hosts: Vec::new(),
+            capabilities: vec!["devices.read".into()],
+            capability_labels: vec!["Read paired devices and online status".into()],
+            actions: Vec::new(),
+            enabled: false,
+            toggleable: true,
+            runnable: false,
+            status_text: "1.0.0 · Background service".into(),
+            has_error_status: false,
+            service_status: Some(crosspaste_ui_core::ServicePluginStatus::Stopped),
+            has_settings_ui: true,
+            can_restart: true,
+        };
+        ctrl.stores.plugins.borrow_mut().set_snapshot(Some(
+            crosspaste_ui_core::PluginListSnapshot {
+                revision: 3,
+                plugins_directory: "/tmp/plugins".into(),
+                plugins: vec![service_plugin.clone()],
+            },
+        ));
+        ctrl.on_plugins_updated();
+        while ctx.iteration(false) {}
+        let mut svc_btns: Vec<gtk4::Button> = Vec::new();
+        collect_widgets(ctrl.content_container.upcast_ref(), &mut svc_btns);
+        assert_eq!(
+            svc_btns
+                .iter()
+                .filter(|b| b.has_css_class("cp-plugin-action-btn"))
+                .count(),
+            2,
+            "Service plugin with settings UI and restart enabled must show two sibling action buttons"
+        );
+        let svc_row = svc_btns
+            .iter()
+            .find(|b| b.has_css_class("cp-plugin-row"))
+            .cloned()
+            .expect("Toggleable service plugin must render clickable cp-plugin-row");
+        svc_row.emit_clicked();
+        while ctx.iteration(false) {}
+        assert!(ctrl.devices_modal_host.is_visible());
+        let mut svc_modal_labels: Vec<gtk4::Label> = Vec::new();
+        collect_widgets(ctrl.devices_modal_host.upcast_ref(), &mut svc_modal_labels);
+        assert!(
+            svc_modal_labels
+                .iter()
+                .any(|l| l.text().contains("Read paired devices and online status")),
+            "Service plugin consent modal must list requested capabilities"
+        );
+        let mut cap_drifted = service_plugin;
+        cap_drifted.capabilities.push("peer.psk".into());
+        ctrl.stores.plugins.borrow_mut().set_snapshot(Some(
+            crosspaste_ui_core::PluginListSnapshot {
+                revision: 4,
+                plugins_directory: "/tmp/plugins".into(),
+                plugins: vec![cap_drifted],
+            },
+        ));
+        ctrl.on_plugins_updated();
+        while ctx.iteration(false) {}
+        assert!(
+            !ctrl.devices_modal_host.is_visible(),
+            "Capability drift must auto-dismiss open EnablePlugin consent modal"
         );
 
         // 5. Notification Center + Clear All modal

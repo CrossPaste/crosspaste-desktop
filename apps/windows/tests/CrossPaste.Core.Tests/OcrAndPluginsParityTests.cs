@@ -33,23 +33,38 @@ public sealed class OcrAndPluginsParityTests
         bool runnable = true,
         bool hasErrorStatus = false,
         string statusText = "1.0.0 · text",
-        string[]? hosts = null)
+        string[]? hosts = null,
+        string runtime = "process",
+        bool isService = false,
+        string[]? pasteTypes = null,
+        string[]? capabilities = null,
+        string[]? capabilityLabels = null,
+        ServicePluginStatus? serviceStatus = null,
+        bool hasSettingsUi = false,
+        bool canRestart = false)
     {
         return new PluginItemViewModel(
             DirectoryPath: $@"C:\plugins\{dirName}",
             DirectoryName: dirName,
             Id: $"com.example.{dirName}",
             Version: "1.0.0",
+            Runtime: runtime,
+            IsService: isService,
             DisplayName: displayName,
             StatusText: statusText,
             HasErrorStatus: hasErrorStatus,
-            PasteTypes: ["text"],
+            PasteTypes: pasteTypes ?? ["text"],
             SupportedKinds: supportedKinds,
             Hosts: hosts ?? ["api.example.com"],
+            Capabilities: capabilities ?? Array.Empty<string>(),
+            CapabilityLabels: capabilityLabels ?? Array.Empty<string>(),
             Actions: actions ?? Array.Empty<PluginActionViewModel>(),
             Enabled: enabled,
             Toggleable: toggleable,
-            Runnable: runnable);
+            Runnable: runnable,
+            ServiceStatus: serviceStatus,
+            HasSettingsUi: hasSettingsUi,
+            CanRestart: canRestart);
     }
 
     // -------------------------------------------------------------------------
@@ -210,6 +225,79 @@ public sealed class OcrAndPluginsParityTests
         Assert.False(PluginApprovalMatcher.StillValid(pending, null));
 
         Assert.Equal("com.example.translate 1.0.0 · text", PluginApprovalMatcher.FormatMetadataLine(pending));
+
+        var service = MakePlugin(
+            "daemon",
+            "Daemon",
+            [PasteKind.Text],
+            runtime: "service",
+            isService: true,
+            pasteTypes: Array.Empty<string>(),
+            capabilities: ["devices.read"],
+            capabilityLabels: ["Read paired devices and online status"],
+            serviceStatus: ServicePluginStatus.Running,
+            hasSettingsUi: true,
+            canRestart: false);
+        Assert.Equal("com.example.daemon 1.0.0", PluginApprovalMatcher.FormatMetadataLine(service));
+        Assert.False(PluginApprovalMatcher.StillValid(service, service with { Runtime = "process" }));
+        Assert.False(PluginApprovalMatcher.StillValid(service, service with { Capabilities = ["devices.read", "peer.psk"] }));
+        var serviceApproval = PluginApprovalMatcher.CreateApproval(service);
+        Assert.NotNull(serviceApproval);
+        Assert.Equal("service", serviceApproval!.Runtime);
+        Assert.Equal(["devices.read"], serviceApproval.Capabilities);
+    }
+
+    [Fact]
+    public async Task PluginsStore_ServicePluginsExcludedFromMenusAndSupportSettingsAndRestart()
+    {
+        var host = new FakeHost();
+        var crashed = MakePlugin(
+            "daemon",
+            "Daemon",
+            [PasteKind.Text],
+            runtime: "service",
+            isService: true,
+            pasteTypes: Array.Empty<string>(),
+            capabilities: ["devices.read"],
+            capabilityLabels: ["Read paired devices and online status"],
+            enabled: true,
+            runnable: true,
+            hasErrorStatus: true,
+            statusText: "1.0.0 · Crashed",
+            serviceStatus: ServicePluginStatus.Crashed,
+            hasSettingsUi: false,
+            canRestart: true);
+        var running = crashed with
+        {
+            Runnable = false,
+            HasErrorStatus = false,
+            StatusText = "1.0.0 · Running",
+            ServiceStatus = ServicePluginStatus.Running,
+            HasSettingsUi = true,
+            CanRestart = false,
+        };
+        host.OnCurrentPlugins = () => new PluginListSnapshot(1, @"C:\plugins", [crashed]);
+        var restartedPathTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnRestartServicePlugin = dir =>
+        {
+            restartedPathTcs.TrySetResult(dir);
+            return new PluginListSnapshot(2, @"C:\plugins", [running]);
+        };
+        var settingsPathTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnOpenServicePluginSettings = dir => settingsPathTcs.TrySetResult(dir);
+
+        using var store = new PluginsStore(new ImmediateDispatcher());
+        store.Attach(host);
+
+        Assert.Empty(store.ContributedMenuItems(PasteKind.Text));
+
+        store.RestartServicePlugin(crashed.DirectoryPath);
+        Assert.Equal(crashed.DirectoryPath, await restartedPathTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(ServicePluginStatus.Running, store.Plugins[0].ServiceStatus);
+        Assert.True(store.Plugins[0].HasSettingsUi);
+
+        store.OpenSettings(crashed.DirectoryPath);
+        Assert.Equal(crashed.DirectoryPath, await settingsPathTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
     // -------------------------------------------------------------------------
