@@ -201,7 +201,19 @@ pub fn migrate_storage(
         return Err(err.to_string());
     }
 
-    // Config now points at the target copy; clean up origin data and managed asset directories.
+    // Ensure `.bak` also points at the committed target path BEFORE deleting the origin copy so
+    // corruption recovery cannot roll back to an already-deleted storage directory. If syncing
+    // `.bak` fails, abort without deleting either the target or the origin copy.
+    if let Err(err) = config_manager.sync_backup() {
+        error!(
+            %err,
+            "Committed new storage path to config.json, but failed to sync config.json.bak; keeping both origin and target data intact"
+        );
+        return Err(err.to_string());
+    }
+
+    // Both config.json and config.json.bak now point at the target copy; clean up origin data and
+    // managed asset directories.
     if origin_data_dir.exists() {
         delete_quietly(&origin_data_dir);
     }
@@ -703,5 +715,86 @@ mod tests {
             &target_provider,
         );
         assert_eq!(resolved_c, vec![personal_dir.join("notes.txt")]);
+    }
+
+    #[test]
+    fn migrate_storage_syncs_config_backup_before_deleting_origin_and_preserves_both_on_bak_error()
+    {
+        use crate::config::{CONFIG_FILE_NAME, ConfigStore, JsonConfigStore};
+
+        // Case 1: Successful migration syncs `.bak` to target before deleting origin, so
+        // corrupting `config.json` immediately after migration still recovers `target`.
+        let dir = tempfile::tempdir().unwrap();
+        let user_dir = dir.path().join("user");
+        let origin = dir.path().join("origin");
+        let target = dir.path().join("target");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(origin.join("data")).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(origin.join("data").join(DB_NAME), b"sqlite-bytes").unwrap();
+
+        let store = JsonConfigStore::for_user_dir(&user_dir);
+        store.save(&AppConfig::default()).unwrap();
+        let config_manager = ConfigManager::for_user_dir(&user_dir, AppConfig::default());
+        migrate_storage(&origin, &target, &config_manager).unwrap();
+        assert!(!origin.join("data").exists());
+        assert!(target.join("data").join(DB_NAME).exists());
+
+        fs::write(user_dir.join(CONFIG_FILE_NAME), b"{ corrupted").unwrap();
+        let recovered = store.load().unwrap();
+        assert!(!recovered.storage.use_default_path);
+        assert_eq!(
+            recovered.storage.custom_path,
+            target.to_string_lossy().as_ref()
+        );
+
+        // Case 2: If syncing `.bak` fails after committing `config.json`, abort without deleting
+        // either origin or target copies.
+        struct FailingSyncBackupStore(JsonConfigStore);
+        impl ConfigStore for FailingSyncBackupStore {
+            fn load(&self) -> io::Result<AppConfig> {
+                self.0.load()
+            }
+            fn update(
+                &self,
+                mutator: &mut (dyn FnMut(&mut AppConfig) -> io::Result<()> + Send),
+            ) -> io::Result<AppConfig> {
+                self.0.update(mutator)
+            }
+            fn update_if(
+                &self,
+                missing_baseline: Option<&AppConfig>,
+                mutator: &mut (dyn FnMut(&mut AppConfig) -> io::Result<bool> + Send),
+            ) -> io::Result<(bool, AppConfig)> {
+                self.0.update_if(missing_baseline, mutator)
+            }
+            fn sync_backup(&self) -> io::Result<()> {
+                Err(io::Error::other("simulated backup sync failure"))
+            }
+        }
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let user_dir2 = dir2.path().join("user");
+        let origin2 = dir2.path().join("origin");
+        let target2 = dir2.path().join("target");
+        fs::create_dir_all(&user_dir2).unwrap();
+        fs::create_dir_all(origin2.join("data")).unwrap();
+        fs::create_dir_all(&target2).unwrap();
+        fs::write(origin2.join("data").join(DB_NAME), b"sqlite-bytes-2").unwrap();
+
+        let inner_store2 = JsonConfigStore::for_user_dir(&user_dir2);
+        inner_store2.save(&AppConfig::default()).unwrap();
+        let config_manager2 = ConfigManager::new(
+            std::sync::Arc::new(FailingSyncBackupStore(inner_store2)),
+            AppConfig::default(),
+        );
+        assert!(migrate_storage(&origin2, &target2, &config_manager2).is_err());
+        assert!(origin2.join("data").join(DB_NAME).exists());
+        assert!(target2.join("data").join(DB_NAME).exists());
+        assert!(!config_manager2.current().storage.use_default_path);
+        assert_eq!(
+            config_manager2.current().storage.custom_path,
+            target2.to_string_lossy().as_ref()
+        );
     }
 }

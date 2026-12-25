@@ -683,7 +683,9 @@ fn concurrent_unblock_device_preserves_both_removals() {
         let guard = host.service_host.read().unwrap();
         let config = guard.as_ref().unwrap().app().unwrap().config_manager();
         config
-            .update(|cfg| cfg.sync.blacklist = vec![make_info("peer-a"), make_info("peer-b")])
+            .update(|cfg| {
+                cfg.sync.blacklist = vec![make_info("peer-a").into(), make_info("peer-b").into()];
+            })
             .unwrap();
     }
 

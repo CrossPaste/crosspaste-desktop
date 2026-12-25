@@ -5,11 +5,13 @@
 //! Every object preserves unknown keys via `extra` so downgrading from a newer release never
 //! drops future settings.
 
+use std::ops::{Deref, DerefMut};
+
 use crosspaste_core::dto::sync::SyncInfo;
 use crosspaste_core::paste::{PasteData, PasteItem, PasteType};
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value};
 
 pub const CONFIG_FILE_NAME: &str = "config.json";
 pub const LEGACY_CONFIG_FILE_NAME: &str = "appConfig.json";
@@ -223,9 +225,9 @@ pub struct SyncConfig {
     /// User-selected network interface names; empty means auto-select.
     #[serde(default)]
     pub network_interfaces: Vec<String>,
-    /// Blocked nearby devices.
+    /// Blocked nearby devices (preserves unknown nested JSON fields across updates).
     #[serde(default)]
-    pub blacklist: Vec<SyncInfo>,
+    pub blacklist: Vec<BlacklistEntry>,
     #[serde(default)]
     pub enable_encrypt_sync: bool,
     #[serde(default)]
@@ -722,24 +724,193 @@ fn default_search_window_height() -> i32 {
     DEFAULT_SEARCH_WINDOW_HEIGHT
 }
 
-/// Decodes a JSON [`Value`] into [`AppConfig`], validating root object type and `schemaVersion`.
+/// Persisted `sync.blacklist` entry pairing a typed [`SyncInfo`] with its original JSON object so
+/// unrecognized fields at any nested depth (`appInfo`, `endpointInfo`, `platform`, `hostInfoList`)
+/// survive read-modify-write updates verbatim while removals and known-field updates apply cleanly.
+#[derive(Debug, Clone)]
+pub struct BlacklistEntry {
+    pub info: SyncInfo,
+    raw_base: Option<Map<String, Value>>,
+}
+
+impl BlacklistEntry {
+    pub fn new(info: SyncInfo) -> Self {
+        Self {
+            info,
+            raw_base: None,
+        }
+    }
+
+    pub fn into_sync_info(self) -> SyncInfo {
+        self.info
+    }
+
+    fn to_merged_value(&self) -> Result<Value, serde_json::Error> {
+        let typed = serde_json::to_value(&self.info)?;
+        let Some(base) = &self.raw_base else {
+            return Ok(typed);
+        };
+        let mut merged = merge_json_objects(base, typed);
+        // If known optional `skip_serializing_if = "Option::is_none"` fields on `AppInfo` are
+        // `None`, ensure stale values from `raw_base` are not resurrected.
+        if let Some(app_obj) = merged.get_mut("appInfo").and_then(Value::as_object_mut) {
+            if self.info.app_info.max_transport_version.is_none() {
+                app_obj.shift_remove("maxTransportVersion");
+            }
+            if self.info.app_info.tls_cert_spki_sha256.is_none() {
+                app_obj.shift_remove("tlsCertSpkiSha256");
+            }
+        }
+        Ok(merged)
+    }
+}
+
+impl From<SyncInfo> for BlacklistEntry {
+    fn from(info: SyncInfo) -> Self {
+        Self::new(info)
+    }
+}
+
+impl From<BlacklistEntry> for SyncInfo {
+    fn from(entry: BlacklistEntry) -> Self {
+        entry.info
+    }
+}
+
+impl Deref for BlacklistEntry {
+    type Target = SyncInfo;
+
+    fn deref(&self) -> &Self::Target {
+        &self.info
+    }
+}
+
+impl DerefMut for BlacklistEntry {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.info
+    }
+}
+
+impl AsRef<SyncInfo> for BlacklistEntry {
+    fn as_ref(&self) -> &SyncInfo {
+        &self.info
+    }
+}
+
+impl PartialEq for BlacklistEntry {
+    fn eq(&self, other: &Self) -> bool {
+        if self.info != other.info {
+            return false;
+        }
+        match (self.to_merged_value(), other.to_merged_value()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => true,
+        }
+    }
+}
+
+impl Eq for BlacklistEntry {}
+
+impl Serialize for BlacklistEntry {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let merged = self.to_merged_value().map_err(serde::ser::Error::custom)?;
+        merged.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for BlacklistEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let Some(raw_map) = value.as_object().cloned() else {
+            return Err(serde::de::Error::custom(
+                "blacklist entry must be a JSON object",
+            ));
+        };
+        let info: SyncInfo = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            info,
+            raw_base: Some(raw_map),
+        })
+    }
+}
+
+fn merge_json_objects(base: &Map<String, Value>, typed: Value) -> Value {
+    let Value::Object(typed_map) = typed else {
+        return typed;
+    };
+    let mut out = base.clone();
+    for (k, typed_val) in typed_map {
+        match (out.get(&k), &typed_val) {
+            (Some(Value::Object(base_child)), Value::Object(_)) => {
+                let merged_child = merge_json_objects(base_child, typed_val);
+                out.insert(k, merged_child);
+            }
+            (Some(Value::Array(base_arr)), Value::Array(_)) if k == "hostInfoList" => {
+                let merged_arr = merge_host_info_arrays(base_arr, typed_val);
+                out.insert(k, merged_arr);
+            }
+            _ => {
+                out.insert(k, typed_val);
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+fn merge_host_info_arrays(base_arr: &[Value], typed: Value) -> Value {
+    let Value::Array(typed_arr) = typed else {
+        return typed;
+    };
+    let merged = typed_arr
+        .into_iter()
+        .map(|typed_item| {
+            let base_match = typed_item
+                .as_object()
+                .and_then(|obj| {
+                    let addr = obj.get("hostAddress")?;
+                    let prefix = obj.get("networkPrefixLength")?;
+                    base_arr.iter().find(|cand| {
+                        cand.as_object().is_some_and(|c| {
+                            c.get("hostAddress") == Some(addr)
+                                && c.get("networkPrefixLength") == Some(prefix)
+                        })
+                    })
+                })
+                .and_then(Value::as_object);
+            match base_match {
+                Some(base_obj) => merge_json_objects(base_obj, typed_item),
+                None => typed_item,
+            }
+        })
+        .collect();
+    Value::Array(merged)
+}
+
+/// Decodes a JSON [`Value`] into [`AppConfig`], validating root object type and explicit
+/// `schemaVersion >= 2`.
 ///
 /// Future versions (`schemaVersion > CONFIG_SCHEMA_VERSION`) are preserved verbatim alongside
 /// any unrecognized fields.
 pub fn decode_app_config_value(value: Value) -> Result<AppConfig, String> {
-    if !value.is_object() {
+    let Some(map) = value.as_object() else {
         return Err("config root must be a JSON object".into());
+    };
+    let Some(version_val) = map.get("schemaVersion") else {
+        return Err("missing required field schemaVersion".into());
+    };
+    let Some(version) = version_val.as_u64() else {
+        return Err("schemaVersion must be an integer >= 2".into());
+    };
+    if version < u64::from(CONFIG_SCHEMA_VERSION) || u32::try_from(version).is_err() {
+        return Err(format!("invalid config schemaVersion {version}"));
     }
-    let mut cfg: AppConfig = serde_json::from_value(value).map_err(|e| e.to_string())?;
-    if cfg.schema_version < 2 {
-        return Err(format!(
-            "invalid config schemaVersion {}",
-            cfg.schema_version
-        ));
-    }
-    if cfg.schema_version < CONFIG_SCHEMA_VERSION {
-        cfg.schema_version = CONFIG_SCHEMA_VERSION;
-    }
+    let cfg: AppConfig = serde_json::from_value(value).map_err(|e| e.to_string())?;
     Ok(cfg)
 }
 

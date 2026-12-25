@@ -7,16 +7,34 @@
 use std::io;
 use std::path::Path;
 
-use crosspaste_core::dto::sync::SyncInfo;
 use serde_json::{Map, Value};
 
 use crate::persist::{OneFilePersist, ReadError};
-use crate::state::{AppState, JsonStateStore, StateStore};
+use crate::state::{
+    AppState, JsonStateStore, StateStore, decode_app_state_value, encode_app_state_value,
+};
 
 use super::schema::{
-    AppConfig, DEFAULT_PORT, LEGACY_CONFIG_FILE_NAME, PastePanelButtonSize, ProxyType, ThemeMode,
+    AppConfig, BlacklistEntry, DEFAULT_PORT, LEGACY_CONFIG_FILE_NAME, PastePanelButtonSize,
+    ProxyType, ThemeMode, decode_app_config_value, encode_app_config_value,
 };
 use super::{ConfigStore, JsonConfigStore};
+
+/// Top-level keys owned by the v2 `config.json` schema. Unknown legacy `appConfig.json` entries
+/// colliding with any of these names are stored in a dedicated namespace inside `AppConfig.extra`
+/// rather than at root level so they can never overwrite typed v2 fields (such as `schemaVersion`).
+const V2_RESERVED_ROOT_KEYS: &[&str] = &[
+    "schemaVersion",
+    "general",
+    "appearance",
+    "pasteboard",
+    "sync",
+    "storage",
+    "proxy",
+    "mcp",
+    "desktop",
+    "platform",
+];
 
 /// All legacy flat keys recognized during v1 -> (v2 config, v1 state) migration.
 /// Any key outside this set is preserved in `AppConfig.extra` (except `appInstanceId`, which
@@ -330,12 +348,46 @@ pub fn migrate_legacy_value(legacy: &Value) -> io::Result<(AppConfig, AppState)>
         state.platform.ios.show_share_sync_tip = v;
     }
 
-    // Preserve unknown legacy keys at root level (excluding appInstanceId, which lives in .metadata).
+    // Preserve unknown legacy keys at root level (excluding appInstanceId, which lives in
+    // .metadata). Any unknown key colliding with a v2 reserved root key (e.g. `schemaVersion`,
+    // `general`) is isolated in a non-colliding namespace so serialization can never overwrite
+    // typed v2 fields.
+    let mut conflicting_legacy = Map::new();
     for (k, v) in map {
-        if !KNOWN_LEGACY_KEYS.contains(&k.as_str()) {
+        if KNOWN_LEGACY_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        if V2_RESERVED_ROOT_KEYS.contains(&k.as_str()) {
+            conflicting_legacy.insert(k.clone(), v.clone());
+        } else {
             cfg.extra.insert(k.clone(), v.clone());
         }
     }
+    if !conflicting_legacy.is_empty() {
+        let target_key = if !cfg.extra.contains_key("legacyConflictingKeys") {
+            "legacyConflictingKeys".to_owned()
+        } else {
+            let mut suffix = 1u32;
+            loop {
+                let candidate = format!("legacyConflictingKeys_{suffix}");
+                if !cfg.extra.contains_key(&candidate) {
+                    break candidate;
+                }
+                suffix += 1;
+            }
+        };
+        cfg.extra
+            .insert(target_key, Value::Object(conflicting_legacy));
+    }
+
+    // Confirm the migrated config and state round-trip cleanly through the v2/v1 decoders before
+    // returning so migration can never emit an unreadable payload.
+    let encoded_cfg = encode_app_config_value(&cfg)?;
+    decode_app_config_value(encoded_cfg)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let encoded_state = encode_app_state_value(&state)?;
+    decode_app_state_value(encoded_state)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
 
     Ok((cfg, state))
 }
@@ -343,7 +395,9 @@ pub fn migrate_legacy_value(legacy: &Value) -> io::Result<(AppConfig, AppState)>
 /// Loads `config.json` and `state.json` for the single-instance owner, migrating once from
 /// legacy `appConfig.json` when `config.json` (and its `.bak`) do not yet exist.
 ///
-/// Legacy `appConfig.json` is left untouched on disk (read-only) for rollback safety.
+/// Legacy `appConfig.json` is left untouched on disk (read-only) for rollback safety. Transient
+/// I/O errors reading `config.json`, `state.json`, or `appConfig.json` propagate to the caller so
+/// services never start with default settings and permanently skip migration.
 pub fn load_or_migrate_owner(user_dir: &Path) -> io::Result<(AppConfig, AppState)> {
     let config_store = JsonConfigStore::for_user_dir(user_dir);
     let state_store = JsonStateStore::for_user_dir(user_dir);
@@ -355,11 +409,6 @@ pub fn load_or_migrate_owner(user_dir: &Path) -> io::Result<(AppConfig, AppState
     }
 
     let legacy_persist = OneFilePersist::new(user_dir.join(LEGACY_CONFIG_FILE_NAME));
-    if !legacy_persist.exists() {
-        let state = state_store.load()?;
-        return Ok((AppConfig::default(), state));
-    }
-
     match legacy_persist.read::<Value>() {
         Ok(Some(legacy_val)) => match migrate_legacy_value(&legacy_val) {
             Ok((migrated_cfg, migrated_state)) => {
@@ -399,11 +448,10 @@ pub fn load_or_migrate_owner(user_dir: &Path) -> io::Result<(AppConfig, AppState
         }
         Err(ReadError::Io(e)) => {
             tracing::error!(
-                "failed to read legacy app config {} ({e}); using defaults without modifying disk",
+                "failed to read legacy app config {} ({e}); aborting owner startup so migration is not skipped",
                 legacy_persist.path().display()
             );
-            let state = state_store.load()?;
-            Ok((AppConfig::default(), state))
+            Err(e)
         }
         Err(ReadError::Corrupt(e)) => {
             tracing::error!(
@@ -492,13 +540,13 @@ fn get_string_list(map: &Map<String, Value>, key: &str) -> Option<Vec<String>> {
     }
 }
 
-fn get_blacklist(map: &Map<String, Value>, key: &str) -> Option<Vec<SyncInfo>> {
+fn get_blacklist(map: &Map<String, Value>, key: &str) -> Option<Vec<BlacklistEntry>> {
     let val = map.get(key)?;
     match val {
-        Value::String(raw) => serde_json::from_str::<Vec<SyncInfo>>(raw)
+        Value::String(raw) => serde_json::from_str::<Vec<BlacklistEntry>>(raw)
             .ok()
             .or(Some(Vec::new())),
-        Value::Array(_) => serde_json::from_value::<Vec<SyncInfo>>(val.clone())
+        Value::Array(_) => serde_json::from_value::<Vec<BlacklistEntry>>(val.clone())
             .ok()
             .or(Some(Vec::new())),
         _ => Some(Vec::new()),

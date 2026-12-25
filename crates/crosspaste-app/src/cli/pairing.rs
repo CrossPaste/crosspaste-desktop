@@ -154,7 +154,7 @@ impl CliPairingService {
                 .iter()
                 .any(|item| item.app_info.app_instance_id == app_instance_id)
             {
-                cfg.sync.blacklist.push(sync_info);
+                cfg.sync.blacklist.push(sync_info.into());
             }
         }) {
             return BlockOutcome::Error(error.to_string());
@@ -828,7 +828,7 @@ impl CliPairingService {
             .sync
             .blacklist
             .into_iter()
-            .map(|info| info.app_info.app_instance_id)
+            .map(|entry| entry.info.app_info.app_instance_id)
             .collect();
 
         let local_device_id = self.sync_manager.local_device_id();

@@ -136,23 +136,23 @@ fn default_true() -> bool {
     true
 }
 
-/// Decodes a JSON [`Value`] into [`AppState`], validating it is an object with `schemaVersion >= 1`.
-/// Future versions (`schemaVersion > STATE_SCHEMA_VERSION`) are preserved verbatim alongside any
-/// unknown keys.
+/// Decodes a JSON [`Value`] into [`AppState`], validating it is an object with an explicit
+/// `schemaVersion >= 1`. Future versions (`schemaVersion > STATE_SCHEMA_VERSION`) are preserved
+/// verbatim alongside any unknown keys.
 pub fn decode_app_state_value(value: Value) -> Result<AppState, String> {
-    if !value.is_object() {
+    let Some(map) = value.as_object() else {
         return Err("state root must be a JSON object".into());
+    };
+    let Some(version_val) = map.get("schemaVersion") else {
+        return Err("missing required field schemaVersion".into());
+    };
+    let Some(version) = version_val.as_u64() else {
+        return Err("schemaVersion must be an integer >= 1".into());
+    };
+    if version < u64::from(STATE_SCHEMA_VERSION) || u32::try_from(version).is_err() {
+        return Err(format!("invalid state schemaVersion {version}"));
     }
-    let mut state: AppState = serde_json::from_value(value).map_err(|e| e.to_string())?;
-    if state.schema_version < 1 {
-        return Err(format!(
-            "invalid state schemaVersion {}",
-            state.schema_version
-        ));
-    }
-    if state.schema_version < STATE_SCHEMA_VERSION {
-        state.schema_version = STATE_SCHEMA_VERSION;
-    }
+    let state: AppState = serde_json::from_value(value).map_err(|e| e.to_string())?;
     Ok(state)
 }
 
@@ -201,22 +201,16 @@ impl JsonStateStore {
     }
 
     /// Reads `state.json` without modifying disk or quarantining corrupt files.
+    ///
+    /// Falls back to `state.json.bak` on missing, syntactically corrupt, or schema-invalid
+    /// primary files.
     pub fn load_readonly(&self) -> AppState {
-        match self.file.read_raw_readonly() {
-            Ok(Some(raw)) => match decode_app_state_value(raw) {
-                Ok(state) => state,
-                Err(err) => {
-                    tracing::error!(
-                        "failed to decode app state {} ({err}); using defaults without modifying disk",
-                        self.file.path().display()
-                    );
-                    AppState::default()
-                }
-            },
+        match self.file.read_typed_readonly(decode_app_state_value) {
+            Ok(Some(state)) => state,
             Ok(None) => AppState::default(),
-            Err(e) => {
+            Err(err) => {
                 tracing::error!(
-                    "failed to read app state {} ({e:?}); using defaults without modifying disk",
+                    "failed to read app state {} ({err}); using defaults without modifying disk",
                     self.file.path().display()
                 );
                 AppState::default()
@@ -267,10 +261,10 @@ impl StateStore for JsonStateStore {
             }
             Err(e) => {
                 tracing::error!(
-                    "failed to read app state {} ({e}); using defaults",
+                    "failed to read app state {} ({e})",
                     self.file.path().display()
                 );
-                Ok(AppState::default())
+                Err(e)
             }
         }
     }
@@ -476,5 +470,16 @@ mod tests {
         let recovered = store.load().unwrap();
         assert_eq!(recovered.last_pasteboard_change_count, 10);
         assert!(dir.path().join("state.json.corrupt").is_file());
+
+        // Missing `schemaVersion` (`{}`) and schema-invalid primary fall back to `.bak` on both
+        // readonly and owner paths.
+        std::fs::write(
+            store.path(),
+            br#"{"schemaVersion":1,"lastPasteboardChangeCount":"bad"}"#,
+        )
+        .unwrap();
+        assert_eq!(store.load_readonly().last_pasteboard_change_count, 10);
+        std::fs::write(store.path(), b"{}").unwrap();
+        assert_eq!(store.load().unwrap().last_pasteboard_change_count, 10);
     }
 }

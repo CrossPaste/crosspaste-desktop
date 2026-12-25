@@ -3,12 +3,11 @@
 
 use std::collections::BTreeMap;
 
-use crosspaste_core::dto::sync::SyncInfo;
 use serde_json::Value;
 
 use crate::clean::CLEAN_TIME_OPTIONS;
 
-use super::schema::{AppConfig, PastePanelButtonSize, ProxyType, ThemeMode};
+use super::schema::{AppConfig, BlacklistEntry, PastePanelButtonSize, ProxyType, ThemeMode};
 
 pub const MIN_STORAGE_MIB: i64 = 256;
 pub const MIN_CLEANUP_PERCENTAGE: i32 = 10;
@@ -35,6 +34,10 @@ const CLI_BLOCKED_CANONICAL_KEYS: &[(&str, &str)] = &[
     (
         "pasteboard.listening",
         "use the pasteboard controls in the app instead.",
+    ),
+    (
+        "pasteboard.skipPreLaunchContent",
+        "desktop always ignores pre-launch and pre-resume clipboard content to protect source exclusions.",
     ),
     (
         "mcp.enabled",
@@ -304,7 +307,7 @@ pub fn apply_cli_config_set(
         }
         "sync.blacklist" => {
             cfg.sync.blacklist =
-                serde_json::from_str::<Vec<SyncInfo>>(raw_value).map_err(|_| bad(key))?;
+                serde_json::from_str::<Vec<BlacklistEntry>>(raw_value).map_err(|_| bad(key))?;
         }
         "sync.enableEncryptSync" => {
             cfg.sync.enable_encrypt_sync = parse_bool(raw_value).ok_or_else(|| bad(key))?;

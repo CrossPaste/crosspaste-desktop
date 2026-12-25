@@ -170,29 +170,73 @@ impl AtomicJsonFile {
 
     /// Reads the JSON value without acquiring the write lock or modifying disk.
     ///
-    /// Falls back to `.bak` if the primary file is missing or corrupt. Transient I/O errors are
-    /// returned as `Err(ReadError::Io(_))`.
+    /// Falls back to `.bak` if the primary file is missing or corrupt. Transient I/O errors on
+    /// either file are returned as `Err(ReadError::Io(_))`.
     pub fn read_raw_readonly(&self) -> Result<Option<Value>, ReadError> {
         match read_json_file::<Value>(&self.path) {
             Ok(Some(v)) => Ok(Some(v)),
             Ok(None) => match read_json_file::<Value>(&self.bak_path) {
                 Ok(v) => Ok(v),
-                Err(_) => Ok(None),
+                Err(ReadError::Io(e)) => Err(ReadError::Io(e)),
+                Err(ReadError::Corrupt(_)) => Ok(None),
             },
             Err(ReadError::Io(e)) => Err(ReadError::Io(e)),
             Err(ReadError::Corrupt(primary_err)) => match read_json_file::<Value>(&self.bak_path) {
                 Ok(Some(v)) => Ok(Some(v)),
-                _ => Err(ReadError::Corrupt(primary_err)),
+                Err(ReadError::Io(e)) => Err(ReadError::Io(e)),
+                Ok(None) | Err(ReadError::Corrupt(_)) => Err(ReadError::Corrupt(primary_err)),
+            },
+        }
+    }
+
+    /// Reads and decodes the file without acquiring write locks or modifying disk.
+    ///
+    /// Falls back to `.bak` whenever the primary file is missing, has corrupt JSON, or fails
+    /// schema-level `decode`. Transient I/O errors are returned as `Err(_)` without masking them.
+    pub fn read_typed_readonly<T, E, F>(&self, mut decode: F) -> Result<Option<T>, String>
+    where
+        F: FnMut(Value) -> Result<T, E>,
+        E: std::fmt::Display,
+    {
+        match read_json_file::<Value>(&self.path) {
+            Ok(Some(raw)) => match decode(raw) {
+                Ok(v) => Ok(Some(v)),
+                Err(primary_err) => match read_json_file::<Value>(&self.bak_path) {
+                    Ok(Some(bak_raw)) => match decode(bak_raw) {
+                        Ok(v) => Ok(Some(v)),
+                        Err(_) => Err(primary_err.to_string()),
+                    },
+                    Err(ReadError::Io(e)) => Err(e.to_string()),
+                    Ok(None) | Err(ReadError::Corrupt(_)) => Err(primary_err.to_string()),
+                },
+            },
+            Ok(None) => match read_json_file::<Value>(&self.bak_path) {
+                Ok(Some(bak_raw)) => match decode(bak_raw) {
+                    Ok(v) => Ok(Some(v)),
+                    Err(_) => Ok(None),
+                },
+                Ok(None) | Err(ReadError::Corrupt(_)) => Ok(None),
+                Err(ReadError::Io(e)) => Err(e.to_string()),
+            },
+            Err(ReadError::Io(e)) => Err(e.to_string()),
+            Err(ReadError::Corrupt(primary_err)) => match read_json_file::<Value>(&self.bak_path) {
+                Ok(Some(bak_raw)) => match decode(bak_raw) {
+                    Ok(v) => Ok(Some(v)),
+                    Err(_) => Err(primary_err.to_string()),
+                },
+                Err(ReadError::Io(e)) => Err(e.to_string()),
+                Ok(None) | Err(ReadError::Corrupt(_)) => Err(primary_err.to_string()),
             },
         }
     }
 
     /// Loads and decodes the file while holding both in-process and cross-process locks.
     ///
-    /// - Transient I/O errors propagate untouched (never quarantine or overwrite).
-    /// - Corrupt JSON or schema decode failures quarantine the primary file to `.corrupt`,
-    ///   restore from `.bak` if valid (rewriting primary atomically), or report
-    ///   [`LoadOutcome::CorruptNoBackup`].
+    /// - Transient I/O errors on either primary or `.bak` propagate untouched (never quarantine
+    ///   or overwrite).
+    /// - Corrupt JSON or schema decode failures read `.bak` first, then quarantine the primary
+    ///   file to `.corrupt`, restore from `.bak` if valid (rewriting primary atomically), or
+    ///   report [`LoadOutcome::CorruptNoBackup`].
     pub fn load_or_recover<T, E, F>(&self, mut decode: F) -> io::Result<LoadOutcome<T>>
     where
         F: FnMut(Value) -> Result<T, E>,
@@ -214,17 +258,17 @@ impl AtomicJsonFile {
             },
             Ok(None) => {
                 // Primary absent; check if a valid backup exists from a partial recovery.
-                if let Ok(Some((bak_bytes, bak_raw))) = read_json_bytes_and_value(&self.bak_path)
-                    && let Ok(value) = decode(bak_raw)
-                {
-                    write_bytes_atomically(&self.path, &bak_bytes, self.private)?;
-                    return Ok(LoadOutcome::RecoveredFromBackup {
-                        value,
-                        corrupt_backup: None,
-                        reason: "primary file missing; restored from backup".into(),
-                    });
+                match self.read_backup_typed(&mut decode)? {
+                    BackupLoad::Valid { bytes, value } => {
+                        write_bytes_atomically(&self.path, &bytes, self.private)?;
+                        Ok(LoadOutcome::RecoveredFromBackup {
+                            value,
+                            corrupt_backup: None,
+                            reason: "primary file missing; restored from backup".into(),
+                        })
+                    }
+                    BackupLoad::MissingOrCorrupt => Ok(LoadOutcome::Missing),
                 }
-                Ok(LoadOutcome::Missing)
             }
             Err(ReadError::Io(e)) => Err(e),
             Err(ReadError::Corrupt(parse_err)) => {
@@ -246,7 +290,8 @@ impl AtomicJsonFile {
         let new_bytes = encode_pretty_json(value)?;
         let prev_valid = match read_json_bytes_and_value(&self.path) {
             Ok(Some((bytes, _))) => Some(bytes),
-            _ => None,
+            Ok(None) | Err(ReadError::Corrupt(_)) => None,
+            Err(ReadError::Io(e)) => return Err(e),
         };
         if prev_valid.as_deref() == Some(new_bytes.as_slice()) {
             return Ok(());
@@ -257,6 +302,48 @@ impl AtomicJsonFile {
         write_bytes_atomically(&self.path, &new_bytes, self.private)
     }
 
+    /// Atomically synchronizes `<name>.bak` to match the current valid primary file while holding
+    /// both in-process and cross-process locks.
+    ///
+    /// Used after irreversible transitions (such as storage directory migration) so corruption
+    /// recovery cannot roll back to a pre-transition payload whose external data has been deleted.
+    pub fn sync_backup(&self) -> io::Result<()> {
+        let _mem_guard = self
+            .in_process_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _file_guard = self.acquire_file_lock()?;
+
+        let primary_bytes = match read_json_bytes_and_value(&self.path) {
+            Ok(Some((bytes, _))) => bytes,
+            Ok(None) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "cannot sync backup because primary file {} does not exist",
+                        self.path.display()
+                    ),
+                ));
+            }
+            Err(ReadError::Io(e)) => return Err(e),
+            Err(ReadError::Corrupt(e)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "cannot sync backup because primary file {} is corrupt: {e}",
+                        self.path.display()
+                    ),
+                ));
+            }
+        };
+        match read_json_bytes_and_value(&self.bak_path) {
+            Ok(Some((bak_bytes, _))) if bak_bytes == primary_bytes => return Ok(()),
+            Ok(_) | Err(ReadError::Corrupt(_)) => {}
+            Err(ReadError::Io(e)) => return Err(e),
+        }
+        write_bytes_atomically(&self.bak_path, &primary_bytes, self.private)
+    }
+
     /// Executes a typed atomic read-modify-write transaction under in-process + cross-process
     /// locks, handling both JSON syntax corruption and schema-level decode corruption uniformly:
     ///
@@ -265,10 +352,11 @@ impl AtomicJsonFile {
     /// - If the primary file has corrupt JSON or fails `decode`, recovery tries `.bak` (via
     ///   `decode`) before falling back to `default_value()`, runs `mutator`, and only quarantines
     ///   the corrupt primary to `.corrupt` once `mutator` succeeds.
-    /// - Transient I/O errors propagate immediately without quarantining or modifying disk.
+    /// - Transient I/O errors on either primary or `.bak` propagate immediately without
+    ///   quarantining or modifying disk.
     pub fn update_typed<T, R, E, D, Def, Enc, Mut>(
         &self,
-        mut decode: D,
+        decode: D,
         default_value: Def,
         encode: Enc,
         mutator: Mut,
@@ -279,6 +367,37 @@ impl AtomicJsonFile {
         Def: FnOnce() -> T,
         Enc: FnOnce(&T) -> io::Result<Value>,
         Mut: FnOnce(T) -> io::Result<(T, R)>,
+    {
+        self.update_typed_conditional(
+            decode,
+            |_is_corrupt| default_value(),
+            encode,
+            |current| {
+                let (next, result) = mutator(current)?;
+                Ok((Some(next), result))
+            },
+        )
+    }
+
+    /// Conditional variant of [`Self::update_typed`]: `mutator` runs against the locked, freshly
+    /// decoded on-disk value and returns `Ok((None, result))` to skip writing or quarantining disk
+    /// when a precondition no longer holds.
+    ///
+    /// Calls `default_value(false)` when neither primary nor `.bak` exists on disk, and
+    /// `default_value(true)` when primary is corrupt and no valid `.bak` is available.
+    pub fn update_typed_conditional<T, R, E, D, Def, Enc, Mut>(
+        &self,
+        mut decode: D,
+        default_value: Def,
+        encode: Enc,
+        mutator: Mut,
+    ) -> io::Result<(R, UpdateMetadata)>
+    where
+        D: FnMut(Value) -> Result<T, E>,
+        E: std::fmt::Display,
+        Def: FnOnce(bool) -> T,
+        Enc: FnOnce(&T) -> io::Result<Value>,
+        Mut: FnOnce(T) -> io::Result<(Option<T>, R)>,
     {
         let _mem_guard = self
             .in_process_lock
@@ -298,45 +417,47 @@ impl AtomicJsonFile {
                 }
                 Err(err) => {
                     corrupt_reason = Some(err.to_string());
-                    match read_json_bytes_and_value(&self.bak_path) {
-                        Ok(Some((_bak_bytes, bak_raw))) => match decode(bak_raw) {
-                            Ok(bak_val) => {
-                                recovered_from_backup = true;
-                                bak_val
-                            }
-                            Err(_) => default_value(),
-                        },
-                        _ => default_value(),
+                    match self.read_backup_typed(&mut decode)? {
+                        BackupLoad::Valid { value, .. } => {
+                            recovered_from_backup = true;
+                            value
+                        }
+                        BackupLoad::MissingOrCorrupt => default_value(true),
                     }
                 }
             },
-            Ok(None) => match read_json_bytes_and_value(&self.bak_path) {
-                Ok(Some((_bak_bytes, bak_raw))) => match decode(bak_raw) {
-                    Ok(bak_val) => {
-                        recovered_from_backup = true;
-                        bak_val
-                    }
-                    Err(_) => default_value(),
-                },
-                _ => default_value(),
+            Ok(None) => match self.read_backup_typed(&mut decode)? {
+                BackupLoad::Valid { value, .. } => {
+                    recovered_from_backup = true;
+                    value
+                }
+                BackupLoad::MissingOrCorrupt => default_value(false),
             },
             Err(ReadError::Io(e)) => return Err(e),
             Err(ReadError::Corrupt(err)) => {
                 corrupt_reason = Some(err.to_string());
-                match read_json_bytes_and_value(&self.bak_path) {
-                    Ok(Some((_bak_bytes, bak_raw))) => match decode(bak_raw) {
-                        Ok(bak_val) => {
-                            recovered_from_backup = true;
-                            bak_val
-                        }
-                        Err(_) => default_value(),
-                    },
-                    _ => default_value(),
+                match self.read_backup_typed(&mut decode)? {
+                    BackupLoad::Valid { value, .. } => {
+                        recovered_from_backup = true;
+                        value
+                    }
+                    BackupLoad::MissingOrCorrupt => default_value(true),
                 }
             }
         };
 
-        let (next_typed, result) = mutator(current)?;
+        let (maybe_next, result) = mutator(current)?;
+        let Some(next_typed) = maybe_next else {
+            return Ok((
+                result,
+                UpdateMetadata {
+                    corrupt_backup: None,
+                    corrupt_reason: None,
+                    recovered_from_backup: false,
+                    wrote_disk: false,
+                },
+            ));
+        };
         let next_value = encode(&next_typed)?;
         let new_bytes = encode_pretty_json(&next_value)?;
 
@@ -406,7 +527,8 @@ impl AtomicJsonFile {
                     recovered_from_backup = true;
                     Some(bak_value)
                 }
-                _ => None,
+                Ok(None) | Err(ReadError::Corrupt(_)) => None,
+                Err(ReadError::Io(e)) => return Err(e),
             },
             Err(ReadError::Io(e)) => return Err(e),
             Err(ReadError::Corrupt(e)) => {
@@ -416,7 +538,8 @@ impl AtomicJsonFile {
                         recovered_from_backup = true;
                         Some(bak_value)
                     }
-                    _ => None,
+                    Ok(None) | Err(ReadError::Corrupt(_)) => None,
+                    Err(ReadError::Io(e)) => return Err(e),
                 }
             }
         };
@@ -472,6 +595,20 @@ impl AtomicJsonFile {
         quarantine_file(&self.path)
     }
 
+    fn read_backup_typed<T, E, F>(&self, decode: &mut F) -> io::Result<BackupLoad<T>>
+    where
+        F: FnMut(Value) -> Result<T, E>,
+    {
+        match read_json_bytes_and_value(&self.bak_path) {
+            Ok(Some((bytes, bak_raw))) => match decode(bak_raw) {
+                Ok(value) => Ok(BackupLoad::Valid { bytes, value }),
+                Err(_) => Ok(BackupLoad::MissingOrCorrupt),
+            },
+            Ok(None) | Err(ReadError::Corrupt(_)) => Ok(BackupLoad::MissingOrCorrupt),
+            Err(ReadError::Io(e)) => Err(e),
+        }
+    }
+
     fn recover_corrupt_locked<T, E, F>(
         &self,
         reason: String,
@@ -481,21 +618,24 @@ impl AtomicJsonFile {
         F: FnMut(Value) -> Result<T, E>,
         E: std::fmt::Display,
     {
+        // Read `.bak` BEFORE quarantining primary so a transient I/O error on `.bak` aborts
+        // cleanly without disturbing the primary file.
+        let backup = self.read_backup_typed(&mut decode)?;
         let corrupt_backup = quarantine_file(&self.path)?;
-        if let Ok(Some((bak_bytes, bak_raw))) = read_json_bytes_and_value(&self.bak_path)
-            && let Ok(value) = decode(bak_raw)
-        {
-            write_bytes_atomically(&self.path, &bak_bytes, self.private)?;
-            return Ok(LoadOutcome::RecoveredFromBackup {
-                value,
+        match backup {
+            BackupLoad::Valid { bytes, value } => {
+                write_bytes_atomically(&self.path, &bytes, self.private)?;
+                Ok(LoadOutcome::RecoveredFromBackup {
+                    value,
+                    corrupt_backup,
+                    reason,
+                })
+            }
+            BackupLoad::MissingOrCorrupt => Ok(LoadOutcome::CorruptNoBackup {
                 corrupt_backup,
                 reason,
-            });
+            }),
         }
-        Ok(LoadOutcome::CorruptNoBackup {
-            corrupt_backup,
-            reason,
-        })
     }
 
     fn acquire_file_lock(&self) -> io::Result<FileLockGuard> {
@@ -521,6 +661,11 @@ impl AtomicJsonFile {
             .map_err(|e| path_context(&self.lock_path, e, "lock"))?;
         Ok(FileLockGuard { file })
     }
+}
+
+enum BackupLoad<T> {
+    Valid { bytes: Vec<u8>, value: T },
+    MissingOrCorrupt,
 }
 
 struct FileLockGuard {
@@ -1029,5 +1174,34 @@ mod tests {
             "missing"
         )));
         assert_eq!(RENAME_RETRY_BACKOFF_MS.len(), 6);
+    }
+
+    #[test]
+    fn backup_io_error_propagates_without_quarantining_primary_or_writing_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AtomicJsonFile::new(dir.path().join("config.json"));
+        fs::write(store.path(), b"{ broken primary").unwrap();
+        // Make `.bak` a directory so reading it produces an I/O error portably on all OSes.
+        fs::create_dir(store.bak_path()).unwrap();
+
+        assert!(store.load_or_recover::<Value, String, _>(Ok).is_err());
+        assert!(
+            store
+                .update_typed::<Value, (), String, _, _, _, _>(
+                    Ok,
+                    || json!({"default": true}),
+                    |v| Ok(v.clone()),
+                    |v| Ok((v, ())),
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .update_raw(|cur| Ok((cur.unwrap_or_else(|| json!({"default": true})), ())))
+                .is_err()
+        );
+        // Primary file was never quarantined or overwritten with defaults.
+        assert_eq!(fs::read(store.path()).unwrap(), b"{ broken primary");
+        assert!(!dir.path().join("config.json.corrupt").exists());
     }
 }

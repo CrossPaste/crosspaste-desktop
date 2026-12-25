@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use crosspaste_app::config::ConfigManager;
+use crosspaste_app::config::{BlacklistEntry, ConfigManager};
 use crosspaste_app::device::{
     device_id, device_name, is_same_app_instance_id, is_self_runtime_info, is_self_sync_info,
 };
@@ -1082,7 +1082,7 @@ impl DevicesService {
             .collect();
         let mut blocked_devices: Vec<NearbyDeviceViewModel> = blacklist_entries
             .iter()
-            .map(sync_info_to_nearby_vm)
+            .map(|entry| sync_info_to_nearby_vm(&entry.info))
             .collect();
         blocked_devices.sort_by(|a, b| a.app_instance_id.cmp(&b.app_instance_id));
 
@@ -1327,7 +1327,7 @@ impl DevicesService {
     /// unblock calls never clobber one another's changes.
     fn mutate_blacklist(
         &self,
-        mutate: impl FnOnce(&mut Vec<SyncInfo>) -> bool + Send,
+        mutate: impl FnOnce(&mut Vec<BlacklistEntry>) -> bool + Send,
     ) -> Result<bool, UiError> {
         let _guard = self
             .blacklist_lock
@@ -1382,7 +1382,7 @@ impl DevicesService {
             {
                 return false;
             }
-            list.push(target);
+            list.push(target.into());
             true
         })?;
 

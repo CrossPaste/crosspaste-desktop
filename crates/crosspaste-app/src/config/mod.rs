@@ -16,13 +16,13 @@ use crate::persist::{AtomicJsonFile, LoadOutcome};
 
 pub use self::migration::{load_or_migrate_owner, load_readonly, migrate_legacy_value};
 pub use self::schema::{
-    AndroidConfig, AppConfig, AppearanceConfig, CONFIG_FILE_NAME, CONFIG_SCHEMA_VERSION,
-    DEFAULT_PORT, DEFAULT_SEARCH_WINDOW_HEIGHT, DesktopConfig, ExpirationCleanupConfig,
-    GeneralConfig, IosConfig, LEGACY_CONFIG_FILE_NAME, LinuxConfig, MacosConfig, McpConfig,
-    PastePanelButtonSize, PasteSyncConfig, PasteboardConfig, PlatformConfig, ProxyConfig,
-    ProxyType, StorageConfig, SyncConfig, SyncContentTypesConfig, SyncFileSizeLimitConfig,
-    ThemeMode, ThresholdCleanupConfig, WindowsConfig, decode_app_config_value,
-    encode_app_config_value,
+    AndroidConfig, AppConfig, AppearanceConfig, BlacklistEntry, CONFIG_FILE_NAME,
+    CONFIG_SCHEMA_VERSION, DEFAULT_PORT, DEFAULT_SEARCH_WINDOW_HEIGHT, DesktopConfig,
+    ExpirationCleanupConfig, GeneralConfig, IosConfig, LEGACY_CONFIG_FILE_NAME, LinuxConfig,
+    MacosConfig, McpConfig, PastePanelButtonSize, PasteSyncConfig, PasteboardConfig,
+    PlatformConfig, ProxyConfig, ProxyType, StorageConfig, SyncConfig, SyncContentTypesConfig,
+    SyncFileSizeLimitConfig, ThemeMode, ThresholdCleanupConfig, WindowsConfig,
+    decode_app_config_value, encode_app_config_value,
 };
 
 /// Abstract persistence backend for [`AppConfig`].
@@ -36,6 +36,21 @@ pub trait ConfigStore: Send + Sync {
         &self,
         mutator: &mut (dyn FnMut(&mut AppConfig) -> io::Result<()> + Send),
     ) -> io::Result<AppConfig>;
+
+    /// Conditionally applies `mutator` against the latest locked on-disk [`AppConfig`].
+    /// Returning `Ok(false)` skips disk writes and returns `(false, latest)`.
+    /// When neither primary nor `.bak` exists on disk yet, uses `missing_baseline` (or defaults).
+    fn update_if(
+        &self,
+        missing_baseline: Option<&AppConfig>,
+        mutator: &mut (dyn FnMut(&mut AppConfig) -> io::Result<bool> + Send),
+    ) -> io::Result<(bool, AppConfig)>;
+
+    /// Synchronizes the recovery backup (`.bak`) to match the currently committed primary file.
+    /// No-op for stores without a separate backup file.
+    fn sync_backup(&self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Cross-process locked, crash-safe `config.json` (v2) implementation of [`ConfigStore`].
@@ -69,22 +84,16 @@ impl JsonConfigStore {
     }
 
     /// Reads `config.json` without modifying disk or quarantining corrupt files.
+    ///
+    /// Falls back to `config.json.bak` on missing, syntactically corrupt, or schema-invalid
+    /// primary files.
     pub fn load_readonly(&self) -> AppConfig {
-        match self.file.read_raw_readonly() {
-            Ok(Some(raw)) => match decode_app_config_value(raw) {
-                Ok(cfg) => cfg,
-                Err(err) => {
-                    tracing::error!(
-                        "failed to decode app config {} ({err}); using defaults without modifying disk",
-                        self.file.path().display()
-                    );
-                    AppConfig::default()
-                }
-            },
+        match self.file.read_typed_readonly(decode_app_config_value) {
+            Ok(Some(cfg)) => cfg,
             Ok(None) => AppConfig::default(),
-            Err(e) => {
+            Err(err) => {
                 tracing::error!(
-                    "failed to read app config {} ({e:?}); using defaults without modifying disk",
+                    "failed to read app config {} ({err}); using defaults without modifying disk",
                     self.file.path().display()
                 );
                 AppConfig::default()
@@ -135,10 +144,10 @@ impl ConfigStore for JsonConfigStore {
             }
             Err(e) => {
                 tracing::error!(
-                    "failed to read app config {} ({e}); using defaults",
+                    "failed to read app config {} ({e})",
                     self.file.path().display()
                 );
-                Ok(AppConfig::default())
+                Err(e)
             }
         }
     }
@@ -147,14 +156,37 @@ impl ConfigStore for JsonConfigStore {
         &self,
         mutator: &mut (dyn FnMut(&mut AppConfig) -> io::Result<()> + Send),
     ) -> io::Result<AppConfig> {
-        let (updated, meta) = self.file.update_typed(
+        let mut conditional = |cfg: &mut AppConfig| -> io::Result<bool> {
+            mutator(cfg)?;
+            Ok(true)
+        };
+        let (_, updated) = self.update_if(None, &mut conditional)?;
+        Ok(updated)
+    }
+
+    fn update_if(
+        &self,
+        missing_baseline: Option<&AppConfig>,
+        mutator: &mut (dyn FnMut(&mut AppConfig) -> io::Result<bool> + Send),
+    ) -> io::Result<(bool, AppConfig)> {
+        let ((applied, snapshot), meta) = self.file.update_typed_conditional(
             decode_app_config_value,
-            AppConfig::default,
+            |is_corrupt| {
+                if is_corrupt {
+                    AppConfig::default()
+                } else {
+                    missing_baseline.cloned().unwrap_or_default()
+                }
+            },
             encode_app_config_value,
             |mut current| {
-                mutator(&mut current)?;
+                let applied = mutator(&mut current)?;
                 let snapshot = current.clone();
-                Ok((current, snapshot))
+                if applied {
+                    Ok((Some(current), (true, snapshot)))
+                } else {
+                    Ok((None, (false, snapshot)))
+                }
             },
         )?;
         if let Some(reason) = meta.corrupt_reason {
@@ -175,7 +207,11 @@ impl ConfigStore for JsonConfigStore {
                 );
             }
         }
-        Ok(updated)
+        Ok((applied, snapshot))
+    }
+
+    fn sync_backup(&self) -> io::Result<()> {
+        self.file.sync_backup()
     }
 }
 
@@ -249,41 +285,59 @@ impl ConfigManager {
             .update_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let baseline = self.tx.borrow().1.clone();
         let mut mutate = Some(mutate);
-        let mut thunk = |cfg: &mut AppConfig| -> io::Result<()> {
-            (mutate.take().expect("config mutator called once"))(cfg)
+        let mut thunk = |cfg: &mut AppConfig| -> io::Result<bool> {
+            (mutate.take().expect("config mutator called once"))(cfg)?;
+            Ok(true)
         };
-        let updated = self.store.update(&mut thunk)?;
+        let (_, updated) = self.store.update_if(Some(&baseline), &mut thunk)?;
         let next_rev = self.tx.borrow().0.saturating_add(1);
         self.tx.send_replace((next_rev, updated.clone()));
         Ok((next_rev, updated))
     }
 
-    /// Conditionally applies `mutate` while holding `update_lock` iff `predicate(&current)` holds.
-    /// Returns `(true, updated)` when written, or `(false, current)` when skipped because a
-    /// concurrent update changed the configuration before this call acquired the lock.
+    /// Conditionally applies `mutate` inside the locked store transaction iff `predicate(&latest)`
+    /// holds against the freshly read on-disk configuration.
+    ///
+    /// Returns `(true, updated)` when applied, or `(false, latest)` when skipped (updating the
+    /// in-memory snapshot if another process had committed newer values).
     pub fn update_if<P, F>(&self, predicate: P, mutate: F) -> io::Result<(bool, AppConfig)>
     where
-        P: FnOnce(&AppConfig) -> bool,
+        P: FnOnce(&AppConfig) -> bool + Send,
         F: FnOnce(&mut AppConfig) + Send,
     {
         let _guard = self
             .update_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let current = self.tx.borrow().1.clone();
-        if !predicate(&current) {
-            return Ok((false, current));
-        }
+        let prev = self.tx.borrow().1.clone();
+        let mut predicate = Some(predicate);
         let mut mutate = Some(mutate);
-        let mut thunk = |cfg: &mut AppConfig| -> io::Result<()> {
+        let mut thunk = |cfg: &mut AppConfig| -> io::Result<bool> {
+            let pred = predicate.take().expect("config predicate called once");
+            if !pred(cfg) {
+                return Ok(false);
+            }
             (mutate.take().expect("config mutator called once"))(cfg);
-            Ok(())
+            Ok(true)
         };
-        let updated = self.store.update(&mut thunk)?;
-        let next_rev = self.tx.borrow().0.saturating_add(1);
-        self.tx.send_replace((next_rev, updated.clone()));
-        Ok((true, updated))
+        let (applied, latest) = self.store.update_if(Some(&prev), &mut thunk)?;
+        if applied || latest != prev {
+            let next_rev = self.tx.borrow().0.saturating_add(1);
+            self.tx.send_replace((next_rev, latest.clone()));
+        }
+        Ok((applied, latest))
+    }
+
+    /// Atomically synchronizes the recovery backup (`.bak`) to match the committed primary
+    /// `config.json`.
+    pub fn sync_backup(&self) -> io::Result<()> {
+        let _guard = self
+            .update_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.store.sync_backup()
     }
 }
 
@@ -463,6 +517,15 @@ mod tests {
                 mutator(&mut cfg)?;
                 Ok(cfg.clone())
             }
+            fn update_if(
+                &self,
+                _missing_baseline: Option<&AppConfig>,
+                mutator: &mut (dyn FnMut(&mut AppConfig) -> io::Result<bool> + Send),
+            ) -> io::Result<(bool, AppConfig)> {
+                let mut cfg = self.0.lock().unwrap();
+                let applied = mutator(&mut cfg)?;
+                Ok((applied, cfg.clone()))
+            }
         }
 
         let store = Arc::new(InMemoryStore(Mutex::new(AppConfig::default())));
@@ -489,7 +552,10 @@ mod tests {
             b"   ",
             b"null",
             b"[]",
+            b"{}",
+            br#"{"schemaVersion":null}"#,
             br#"{"schemaVersion":0}"#,
+            br#"{"schemaVersion":1}"#,
             br#"{"schemaVersion":2,"sync":{"port":null}}"#,
             br#"{"schemaVersion":2,"sync":{"port":"13129"}}"#,
             br#"{"schemaVersion":2,"sync":{"port":70000}}"#,
@@ -525,6 +591,13 @@ mod tests {
         );
         assert!(blocked_key_hint(resolve_cli_key("port").unwrap()).is_some());
         assert!(blocked_key_hint(resolve_cli_key("sync.port").unwrap()).is_some());
+        assert!(
+            blocked_key_hint(resolve_cli_key("pasteboard.skipPreLaunchContent").unwrap()).is_some()
+        );
+        assert!(
+            blocked_key_hint(resolve_cli_key("enableSkipPreLaunchPasteboardContent").unwrap())
+                .is_some()
+        );
 
         let mut cfg = AppConfig::default();
         apply_cli_config_set(
@@ -593,5 +666,190 @@ mod tests {
         assert!(!sync.allows_paste(&file_paste));
         sync.file_size_limit.max_size_mib = -9_000_000_000_000;
         assert!(!sync.allows_paste(&file_paste));
+    }
+
+    #[test]
+    fn owner_migration_propagates_legacy_io_error_without_creating_config() {
+        let dir = tempfile::tempdir().unwrap();
+        // Make legacy appConfig.json a directory so reading it produces an I/O error portably.
+        std::fs::create_dir(dir.path().join(LEGACY_CONFIG_FILE_NAME)).unwrap();
+
+        assert!(load_or_migrate_owner(dir.path()).is_err());
+        assert!(!dir.path().join(CONFIG_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn update_if_evaluates_predicate_against_latest_locked_disk_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_a = ConfigManager::for_user_dir(dir.path(), AppConfig::default());
+        let store_b = ConfigManager::for_user_dir(dir.path(), AppConfig::default());
+
+        // Manager B persists user selection `["en5"]`.
+        store_b
+            .update(|cfg| cfg.sync.network_interfaces = vec!["en5".into()])
+            .unwrap();
+
+        // Manager A still holds stale empty `network_interfaces` in memory, so `update_if` must
+        // re-check against disk under lock, skip writing, and refresh A's snapshot.
+        let (applied, latest) = store_a
+            .update_if(
+                |cfg| cfg.sync.network_interfaces.is_empty(),
+                |cfg| cfg.sync.network_interfaces = vec!["en0".into()],
+            )
+            .unwrap();
+        assert!(!applied);
+        assert_eq!(latest.sync.network_interfaces, vec!["en5"]);
+        assert_eq!(store_a.current().sync.network_interfaces, vec!["en5"]);
+        assert_eq!(
+            JsonConfigStore::for_user_dir(dir.path())
+                .load()
+                .unwrap()
+                .sync
+                .network_interfaces,
+            vec!["en5"]
+        );
+    }
+
+    #[test]
+    fn readonly_load_recovers_from_backup_on_schema_error_and_missing_schema_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonConfigStore::for_user_dir(dir.path());
+        store
+            .update(&mut |cfg| {
+                cfg.storage.use_default_path = false;
+                cfg.storage.custom_path = "/custom-data".into();
+                cfg.pasteboard.listening = false;
+                Ok(())
+            })
+            .unwrap();
+        // Rotate `/custom-data` into `.bak`.
+        store
+            .update(&mut |cfg| {
+                cfg.appearance.font = "Inter".into();
+                Ok(())
+            })
+            .unwrap();
+
+        // Valid JSON but wrong field type -> readonly falls back to `.bak` without modifying disk.
+        std::fs::write(
+            store.path(),
+            br#"{"schemaVersion":2,"sync":{"port":"bad"}}"#,
+        )
+        .unwrap();
+        let (readonly_cfg, _) = load_readonly(dir.path());
+        assert_eq!(readonly_cfg.storage.custom_path, "/custom-data");
+        assert!(!dir.path().join("config.json.corrupt").exists());
+
+        // Missing required `schemaVersion` (`{}`) -> owner load recovers `.bak` instead of defaults.
+        std::fs::write(store.path(), b"{}").unwrap();
+        let recovered = store.load().unwrap();
+        assert_eq!(recovered.storage.custom_path, "/custom-data");
+        assert!(!recovered.pasteboard.listening);
+    }
+
+    #[test]
+    fn legacy_migration_isolates_conflicting_v2_reserved_root_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(LEGACY_CONFIG_FILE_NAME),
+            br#"{"schemaVersion":1,"general":"legacy-string","enablePasteboardListening":false}"#,
+        )
+        .unwrap();
+
+        let (migrated, _) = load_or_migrate_owner(dir.path()).unwrap();
+        assert_eq!(migrated.schema_version, CONFIG_SCHEMA_VERSION);
+        assert!(!migrated.pasteboard.listening);
+
+        // Second launch must decode cleanly without reverting to defaults.
+        let (reloaded, _) = load_or_migrate_owner(dir.path()).unwrap();
+        assert_eq!(reloaded.schema_version, CONFIG_SCHEMA_VERSION);
+        assert!(!reloaded.pasteboard.listening);
+        assert_eq!(
+            reloaded.extra["legacyConflictingKeys"]["schemaVersion"],
+            json!(1)
+        );
+        assert_eq!(
+            reloaded.extra["legacyConflictingKeys"]["general"],
+            json!("legacy-string")
+        );
+    }
+
+    #[test]
+    fn blacklist_preserves_nested_unknown_fields_and_respects_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonConfigStore::for_user_dir(dir.path());
+        std::fs::write(
+            store.path(),
+            r#"{
+                "schemaVersion": 2,
+                "sync": {
+                    "blacklist": [
+                        {
+                            "futureEntryFlag": true,
+                            "appInfo": {
+                                "appInstanceId": "peer-1",
+                                "appVersion": "3.0.0",
+                                "appRevision": "100",
+                                "userName": "u",
+                                "pairingVersion": 3,
+                                "futureAppKey": "keep-app"
+                            },
+                            "endpointInfo": {
+                                "deviceId": "d1",
+                                "deviceName": "Phone",
+                                "platform": {
+                                    "name": "Android",
+                                    "arch": "arm64",
+                                    "bitMode": 64,
+                                    "version": "15",
+                                    "futurePlatformKey": 42
+                                },
+                                "hostInfoList": [
+                                    {
+                                        "networkPrefixLength": 24,
+                                        "hostAddress": "192.168.1.5",
+                                        "lastSeen": 0,
+                                        "futureHostKey": "keep-host"
+                                    }
+                                ],
+                                "port": 13129,
+                                "futureEndpointKey": "keep-endpoint"
+                            }
+                        }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = store.load().unwrap();
+        let manager = ConfigManager::for_user_dir(dir.path(), loaded);
+        // Unrelated edit must preserve all unknown nested fields in blacklist.
+        manager
+            .update(|cfg| cfg.general.enable_sound_effect = false)
+            .unwrap();
+        let raw: Value =
+            serde_json::from_str(&std::fs::read_to_string(store.path()).unwrap()).unwrap();
+        let entry = &raw["sync"]["blacklist"][0];
+        assert_eq!(entry["futureEntryFlag"], json!(true));
+        assert_eq!(entry["appInfo"]["futureAppKey"], json!("keep-app"));
+        assert_eq!(
+            entry["endpointInfo"]["futureEndpointKey"],
+            json!("keep-endpoint")
+        );
+        assert_eq!(
+            entry["endpointInfo"]["platform"]["futurePlatformKey"],
+            json!(42)
+        );
+        assert_eq!(
+            entry["endpointInfo"]["hostInfoList"][0]["futureHostKey"],
+            json!("keep-host")
+        );
+
+        // Removing the device cleanly deletes the entry.
+        manager.update(|cfg| cfg.sync.blacklist.clear()).unwrap();
+        let raw_after: Value =
+            serde_json::from_str(&std::fs::read_to_string(store.path()).unwrap()).unwrap();
+        assert_eq!(raw_after["sync"]["blacklist"], json!([]));
     }
 }
