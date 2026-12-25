@@ -25,9 +25,9 @@ use crate::ui::main_window::widgets::{
     SettingCounterHandle, SettingRowOptions, animated_segmented_control,
     animated_segmented_control_with_handle, apply_inline_css, circle_remove_button,
     compact_checkbox_row, open_file_chooser_in_dir, open_folder_chooser, row_divider,
-    section_header, setting_counter_control, setting_dropdown_button, setting_list_item,
-    setting_list_item_with_options, setting_popover_nav_row, setting_section_card,
-    setting_switch_item, setting_switch_item_with_options, theme_mode_slider,
+    section_header, section_header_with_info, setting_counter_control, setting_dropdown_button,
+    setting_list_item, setting_list_item_with_options, setting_popover_nav_row,
+    setting_section_card, setting_switch_item, setting_switch_item_with_options, theme_mode_slider,
     wrap_centered_modal_card,
 };
 use crate::ui::main_window::{ActiveAppModal, MainWindowController, clear_box};

@@ -74,6 +74,13 @@ public final class SettingsStore: ObservableObject {
             enableSoundEffect: true,
             sourceExclusions: [],
             sourceExclusionPatterns: [],
+            enableRecordText: true,
+            enableRecordUrl: true,
+            enableRecordHtml: true,
+            enableRecordRtf: true,
+            enableRecordImage: true,
+            enableRecordFile: true,
+            enableRecordColor: true,
             maxNonFilePasteSizeMib: 8,
             maxBackupFileSizeMib: 32,
             largeFileDestinationPath: "",
@@ -550,6 +557,13 @@ public final class SettingsStore: ObservableObject {
             }
             next.sourceExclusionPatterns = deduped
         }
+        if let v = patch.enableRecordText { next.enableRecordText = v }
+        if let v = patch.enableRecordUrl { next.enableRecordUrl = v }
+        if let v = patch.enableRecordHtml { next.enableRecordHtml = v }
+        if let v = patch.enableRecordRtf { next.enableRecordRtf = v }
+        if let v = patch.enableRecordImage { next.enableRecordImage = v }
+        if let v = patch.enableRecordFile { next.enableRecordFile = v }
+        if let v = patch.enableRecordColor { next.enableRecordColor = v }
         if let v = patch.maxNonFilePasteSizeMib { next.maxNonFilePasteSizeMib = v }
         if let v = patch.maxBackupFileSizeMib { next.maxBackupFileSizeMib = v }
         if let v = patch.largeFileDestinationPath {

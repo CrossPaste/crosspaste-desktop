@@ -507,6 +507,7 @@ async fn the_polling_service_records_a_change_on_a_named_pasteboard() {
             enable_pasteboard_listening: true,
             last_pasteboard_change_count: initial_change_count,
             paste_write_scope: PasteWriteScope::PrimaryCategory,
+            content_types: crate::config::ContentTypeFlags::all_enabled(),
         },
     ));
     service.start();

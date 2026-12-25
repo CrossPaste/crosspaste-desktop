@@ -84,6 +84,13 @@ public sealed class SettingsStore : IDisposable
         EnableSoundEffect: true,
         SourceExclusions: Array.Empty<string>(),
         SourceExclusionPatterns: Array.Empty<string>(),
+        EnableRecordText: true,
+        EnableRecordUrl: true,
+        EnableRecordHtml: true,
+        EnableRecordRtf: true,
+        EnableRecordImage: true,
+        EnableRecordFile: true,
+        EnableRecordColor: true,
         MaxNonFilePasteSizeMib: 8,
         MaxBackupFileSizeMib: 32,
         LargeFileDestinationPath: string.Empty,
@@ -629,6 +636,13 @@ public sealed class SettingsStore : IDisposable
             EnableSoundEffect = patch.EnableSoundEffect ?? _snapshot.EnableSoundEffect,
             SourceExclusions = patch.SourceExclusions ?? _snapshot.SourceExclusions,
             SourceExclusionPatterns = patch.SourceExclusionPatterns ?? _snapshot.SourceExclusionPatterns,
+            EnableRecordText = patch.EnableRecordText ?? _snapshot.EnableRecordText,
+            EnableRecordUrl = patch.EnableRecordUrl ?? _snapshot.EnableRecordUrl,
+            EnableRecordHtml = patch.EnableRecordHtml ?? _snapshot.EnableRecordHtml,
+            EnableRecordRtf = patch.EnableRecordRtf ?? _snapshot.EnableRecordRtf,
+            EnableRecordImage = patch.EnableRecordImage ?? _snapshot.EnableRecordImage,
+            EnableRecordFile = patch.EnableRecordFile ?? _snapshot.EnableRecordFile,
+            EnableRecordColor = patch.EnableRecordColor ?? _snapshot.EnableRecordColor,
             MaxNonFilePasteSizeMib = patch.MaxNonFilePasteSizeMib ?? _snapshot.MaxNonFilePasteSizeMib,
             MaxBackupFileSizeMib = patch.MaxBackupFileSizeMib ?? _snapshot.MaxBackupFileSizeMib,
             LargeFileDestinationPath = patch.LargeFileDestinationPath ?? _snapshot.LargeFileDestinationPath,
@@ -711,6 +725,13 @@ public sealed class SettingsStore : IDisposable
             && a.EnableSoundEffect == b.EnableSoundEffect
             && a.SourceExclusions.SequenceEqual(b.SourceExclusions, StringComparer.Ordinal)
             && a.SourceExclusionPatterns.SequenceEqual(b.SourceExclusionPatterns, StringComparer.Ordinal)
+            && a.EnableRecordText == b.EnableRecordText
+            && a.EnableRecordUrl == b.EnableRecordUrl
+            && a.EnableRecordHtml == b.EnableRecordHtml
+            && a.EnableRecordRtf == b.EnableRecordRtf
+            && a.EnableRecordImage == b.EnableRecordImage
+            && a.EnableRecordFile == b.EnableRecordFile
+            && a.EnableRecordColor == b.EnableRecordColor
             && a.MaxNonFilePasteSizeMib == b.MaxNonFilePasteSizeMib
             && a.MaxBackupFileSizeMib == b.MaxBackupFileSizeMib
             && string.Equals(a.LargeFileDestinationPath, b.LargeFileDestinationPath, StringComparison.Ordinal)

@@ -3,15 +3,125 @@
 //! released row. Kotlin keys the work by AWT flavor group; here each representation the
 //! platform layer normalized is one group, read by the plugin that accepts it.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use crosspaste_core::html::is_image_only_html_wrapper;
+use crosspaste_core::net::url_validity::is_valid_url;
+use crosspaste_core::paste::color_parser::to_color;
+use crosspaste_core::paste::create;
 use crosspaste_platform::pasteboard::{PasteboardContents, Representation};
 use crosspaste_storage::paste::SqlPasteDao;
+
+use crate::config::ContentTypeFlags;
 
 use super::PasteSourceContext;
 use super::paste_collector::PasteCollector;
 use super::paste_release_service::PasteReleaseService;
+use super::plugin::process_plugin::{is_all_previewable_image_files, is_url_shortcut_file};
 use super::plugin::type_plugin::{LoadContext, PasteTypePlugin};
+
+/// Optional per-type local recording filter passed by [`super::pasteboard_service::PasteboardService`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CaptureFilterOptions {
+    /// Local recording content type toggles. `None` allows all types (for explicit actions such
+    /// as drag-and-drop).
+    pub content_types: Option<ContentTypeFlags>,
+    /// `true` when the platform clipboard advertised an image format that was skipped before
+    /// reading its bytes because `content_types.image` was `false`.
+    pub skipped_image: bool,
+}
+
+fn is_file_scheme_url(raw: &str) -> bool {
+    raw.trim_start()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+}
+
+fn line_matches_any_path(raw_line: &str, paths: &[PathBuf]) -> bool {
+    let trimmed = raw_line.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return false;
+    }
+    if is_file_scheme_url(trimmed)
+        && let Ok(parsed) = url::Url::parse(trimmed)
+        && let Ok(uri_path) = parsed.to_file_path()
+        && paths.iter().any(|p| p == &uri_path)
+    {
+        return true;
+    }
+    paths.iter().any(|path| {
+        path.to_string_lossy() == trimmed
+            || path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy() == trimmed)
+    })
+}
+
+/// Returns `true` when `text` consists exclusively of filenames, paths, or `file:` URIs matching
+/// `paths` (as attached by Finder, Nautilus, Dolphin, etc. alongside copied files).
+fn is_file_companion_text(text: &str, paths: &[PathBuf]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let mut lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return false;
+    }
+    if lines.len() > 1 && matches!(lines[0], "copy" | "cut") {
+        lines.remove(0);
+    }
+    lines
+        .into_iter()
+        .all(|line| line_matches_any_path(line, paths))
+}
+
+fn files_allowed(paths: &[PathBuf], filter: ContentTypeFlags) -> bool {
+    if is_all_previewable_image_files(paths) {
+        filter.image
+    } else if filter.file == filter.url {
+        filter.file
+    } else if is_url_shortcut_file(paths) {
+        filter.url
+    } else {
+        filter.file
+    }
+}
+
+fn should_collect_representation(
+    representation: &Representation,
+    contents: &PasteboardContents,
+    filter: ContentTypeFlags,
+    had_image: bool,
+    suppressed_file_paths: Option<&[PathBuf]>,
+) -> bool {
+    match representation {
+        Representation::Files(_) => suppressed_file_paths.is_none(),
+        Representation::Image(_) => filter.image && !contents.has_files(),
+        Representation::Html(html) => {
+            filter.html && !(had_image && !filter.image && is_image_only_html_wrapper(html))
+        }
+        Representation::Rtf(_) => filter.rtf,
+        Representation::Url(url) => {
+            filter.url && !(suppressed_file_paths.is_some() && is_file_scheme_url(url))
+        }
+        Representation::Text(text) => {
+            if suppressed_file_paths.is_some_and(|paths| is_file_companion_text(text, paths)) {
+                return false;
+            }
+            if filter.text {
+                true
+            } else {
+                (filter.url && is_valid_url(create::normalize_url(text)))
+                    || (filter.color && to_color(text).is_some())
+            }
+        }
+    }
+}
 
 pub struct TransferableConsumer {
     app_instance_id: String,
@@ -51,7 +161,53 @@ impl TransferableConsumer {
         contents: &PasteboardContents,
         source_context: PasteSourceContext,
     ) -> Result<Option<i64>, crosspaste_storage::Error> {
+        self.consume_with_options(contents, source_context, CaptureFilterOptions::default())
+    }
+
+    /// Records the contents as a paste while honoring `options` (per-type local recording toggles
+    /// and pre-read skipped-image hints).
+    pub fn consume_with_options(
+        &self,
+        contents: &PasteboardContents,
+        source_context: PasteSourceContext,
+        options: CaptureFilterOptions,
+    ) -> Result<Option<i64>, crosspaste_storage::Error> {
+        if let Some(filter) = options.content_types
+            && filter.is_all_disabled()
+        {
+            return Ok(None);
+        }
+
         let representations = &contents.representations;
+        let had_image = options.skipped_image
+            || representations
+                .iter()
+                .any(|r| matches!(r, Representation::Image(_)));
+        let suppressed_file_paths: Option<&[PathBuf]> = options.content_types.and_then(|filter| {
+            representations.iter().find_map(|r| match r {
+                Representation::Files(paths) if !files_allowed(paths, filter) => {
+                    Some(paths.as_slice())
+                }
+                _ => None,
+            })
+        });
+
+        let allowed: Vec<bool> = match options.content_types {
+            None => vec![true; representations.len()],
+            Some(filter) => representations
+                .iter()
+                .map(|r| {
+                    should_collect_representation(
+                        r,
+                        contents,
+                        filter,
+                        had_image,
+                        suppressed_file_paths,
+                    )
+                })
+                .collect(),
+        };
+
         let mut collector = PasteCollector::new(
             representations.len(),
             &self.app_instance_id,
@@ -61,6 +217,9 @@ impl TransferableConsumer {
         );
 
         for (index, representation) in representations.iter().enumerate() {
+            if !allowed[index] {
+                continue;
+            }
             let Some(plugin) = self.plugin(representation) else {
                 continue;
             };
@@ -77,6 +236,9 @@ impl TransferableConsumer {
             contents,
         };
         for (index, representation) in representations.iter().enumerate() {
+            if !allowed[index] {
+                continue;
+            }
             let Some(plugin) = self.plugin(representation) else {
                 continue;
             };
@@ -92,7 +254,7 @@ impl TransferableConsumer {
                 Err(error) => collector.collect_error(id, index, &error),
             }
         }
-        Ok(collector.complete_collect(id))
+        Ok(collector.complete_collect_with_filter(id, options.content_types))
     }
 }
 
@@ -229,5 +391,390 @@ mod tests {
             .unwrap();
         let row = dao.get_loaded_paste_data(4).unwrap().unwrap();
         assert_eq!(row.paste_type(), PasteType::TEXT);
+    }
+
+    #[test]
+    fn content_type_filters_strip_disabled_parts_of_composite_and_derived_clipboards() {
+        let (dir, dao, consumer, _) = harness();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let pdf = src.join("report.pdf");
+        let pic = src.join("photo.png");
+        let shortcut = src.join("bookmark.url");
+        std::fs::write(&pdf, b"pdf-data").unwrap();
+        std::fs::write(&pic, b"png-data").unwrap();
+        std::fs::write(
+            &shortcut,
+            "[InternetShortcut]\r\nURL=https://example.com\r\n",
+        )
+        .unwrap();
+
+        let all = ContentTypeFlags::all_enabled();
+
+        // 1. HTML off on webpage copy (`[Html, Text]`): strips HTML, keeps Text.
+        let html_off = ContentTypeFlags { html: false, ..all };
+        let id = consumer
+            .consume_with_options(
+                &PasteboardContents {
+                    representations: vec![
+                        Representation::Html("<b>Hello</b>".into()),
+                        Representation::Text("Hello".into()),
+                    ],
+                },
+                PasteSourceContext::default(),
+                CaptureFilterOptions {
+                    content_types: Some(html_off),
+                    skipped_image: false,
+                },
+            )
+            .unwrap()
+            .expect("text part should still be recorded");
+        let row = dao.get_loaded_paste_data(id).unwrap().unwrap();
+        assert_eq!(row.paste_type(), PasteType::TEXT);
+        assert!(row.paste_collection.paste_items.is_empty());
+
+        // 2. HTML-only copy with HTML off: nothing recorded.
+        assert_eq!(
+            consumer
+                .consume_with_options(
+                    &PasteboardContents {
+                        representations: vec![Representation::Html("<b>only</b>".into())],
+                    },
+                    PasteSourceContext::default(),
+                    CaptureFilterOptions {
+                        content_types: Some(html_off),
+                        skipped_image: false,
+                    },
+                )
+                .unwrap(),
+            None
+        );
+
+        // 3. URL off + Text on: copying a URL falls back to plain Text (no URL item).
+        let url_off = ContentTypeFlags { url: false, ..all };
+        let id = consumer
+            .consume_with_options(
+                &PasteboardContents {
+                    representations: vec![
+                        Representation::Url("https://example.com".into()),
+                        Representation::Text("https://example.com".into()),
+                    ],
+                },
+                PasteSourceContext::default(),
+                CaptureFilterOptions {
+                    content_types: Some(url_off),
+                    skipped_image: false,
+                },
+            )
+            .unwrap()
+            .expect("plain text fallback should be recorded");
+        let row = dao.get_loaded_paste_data(id).unwrap().unwrap();
+        assert_eq!(row.paste_type(), PasteType::TEXT);
+        assert!(row.paste_collection.paste_items.is_empty());
+
+        // 4. Color off + Text on: copying a hex color falls back to plain Text.
+        let color_off = ContentTypeFlags {
+            color: false,
+            ..all
+        };
+        let id = consumer
+            .consume_with_options(
+                &PasteboardContents {
+                    representations: vec![Representation::Text("#FF0000".into())],
+                },
+                PasteSourceContext::default(),
+                CaptureFilterOptions {
+                    content_types: Some(color_off),
+                    skipped_image: false,
+                },
+            )
+            .unwrap()
+            .expect("plain text fallback should be recorded");
+        let row = dao.get_loaded_paste_data(id).unwrap().unwrap();
+        assert_eq!(row.paste_type(), PasteType::TEXT);
+        assert!(row.paste_collection.paste_items.is_empty());
+
+        // 5. Text off + URL/Color on: URL and Color still derive from text, with Text stripped.
+        let text_off = ContentTypeFlags { text: false, ..all };
+        let url_id = consumer
+            .consume_with_options(
+                &PasteboardContents {
+                    representations: vec![Representation::Text("https://rust-lang.org".into())],
+                },
+                PasteSourceContext::default(),
+                CaptureFilterOptions {
+                    content_types: Some(text_off),
+                    skipped_image: false,
+                },
+            )
+            .unwrap()
+            .expect("derived URL should still be recorded");
+        let url_row = dao.get_loaded_paste_data(url_id).unwrap().unwrap();
+        assert_eq!(url_row.paste_type(), PasteType::URL);
+        assert!(url_row.paste_collection.paste_items.is_empty());
+
+        let color_id = consumer
+            .consume_with_options(
+                &PasteboardContents {
+                    representations: vec![Representation::Text("#00FF00".into())],
+                },
+                PasteSourceContext::default(),
+                CaptureFilterOptions {
+                    content_types: Some(text_off),
+                    skipped_image: false,
+                },
+            )
+            .unwrap()
+            .expect("derived Color should still be recorded");
+        let color_row = dao.get_loaded_paste_data(color_id).unwrap().unwrap();
+        assert_eq!(color_row.paste_type(), PasteType::COLOR);
+        assert!(color_row.paste_collection.paste_items.is_empty());
+
+        // Captured pure-color record must still re-copy cleanly in both write scopes.
+        let producer = crate::paste::transferable_producer::TransferableProducer::new(
+            type_plugins(FilePluginDependencies {
+                app_instance_id: "app".into(),
+                max_backup_file_size: 1,
+                user_data_path_provider: Arc::new(UserDataPathProvider::new(
+                    dir.path().join("storage"),
+                )),
+                image_writer: Arc::new(Recorder::default()),
+            }),
+        );
+        for scope in [
+            crate::paste::plugin::type_plugin::PasteWriteScope::PrimaryCategory,
+            crate::paste::plugin::type_plugin::PasteWriteScope::All,
+        ] {
+            let recopied = producer
+                .produce_paste(&color_row, true, scope)
+                .expect("pure-color history row must produce clipboard text when re-copied");
+            assert_eq!(
+                recopied.contents.representations,
+                vec![Representation::Text("#00FF00FF".into())]
+            );
+        }
+
+        // Plain non-URL, non-color text with Text off: completely ignored without DB row.
+        assert_eq!(
+            consumer
+                .consume_with_options(
+                    &PasteboardContents {
+                        representations: vec![Representation::Text("just plain words".into())],
+                    },
+                    PasteSourceContext::default(),
+                    CaptureFilterOptions {
+                        content_types: Some(text_off),
+                        skipped_image: false,
+                    },
+                )
+                .unwrap(),
+            None
+        );
+
+        // 6. Browser "Copy Image" (`[Html("<img ...>")]` + `skipped_image = true`) with Image off:
+        //    single-img HTML wrapper (including >512 KiB embedded data URLs) is suppressed, while
+        //    HTML with direct text nodes or rich markup alongside an image is preserved.
+        let image_off = ContentTypeFlags {
+            image: false,
+            ..all
+        };
+        assert_eq!(
+            consumer
+                .consume_with_options(
+                    &PasteboardContents {
+                        representations: vec![Representation::Html(
+                            "<img src=\"https://example.com/a.png\">".into(),
+                        )],
+                    },
+                    PasteSourceContext::default(),
+                    CaptureFilterOptions {
+                        content_types: Some(image_off),
+                        skipped_image: true,
+                    },
+                )
+                .unwrap(),
+            None
+        );
+        let oversized_img_html = format!(
+            "<html><body><!--StartFragment--><img src=\"data:image/png;base64,{}\"><!--EndFragment--></body></html>",
+            "A".repeat(crosspaste_core::html::MAX_HTML_PARSE_BYTES + 256 * 1024)
+        );
+        assert_eq!(
+            consumer
+                .consume_with_options(
+                    &PasteboardContents {
+                        representations: vec![Representation::Html(oversized_img_html)],
+                    },
+                    PasteSourceContext::default(),
+                    CaptureFilterOptions {
+                        content_types: Some(image_off),
+                        skipped_image: true,
+                    },
+                )
+                .unwrap(),
+            None
+        );
+        let direct_text_img_id = consumer
+            .consume_with_options(
+                &PasteboardContents {
+                    representations: vec![Representation::Html(
+                        "caption<img src=\"https://example.com/a.png\">".into(),
+                    )],
+                },
+                PasteSourceContext::default(),
+                CaptureFilterOptions {
+                    content_types: Some(image_off),
+                    skipped_image: true,
+                },
+            )
+            .unwrap()
+            .expect("HTML with direct text node next to <img> must be preserved");
+        assert_eq!(
+            dao.get_loaded_paste_data(direct_text_img_id)
+                .unwrap()
+                .unwrap()
+                .paste_type(),
+            PasteType::HTML
+        );
+        let mixed_html_id = consumer
+            .consume_with_options(
+                &PasteboardContents {
+                    representations: vec![
+                        Representation::Html(
+                            "<p>caption</p><img src=\"https://example.com/a.png\">".into(),
+                        ),
+                        Representation::Text("caption".into()),
+                    ],
+                },
+                PasteSourceContext::default(),
+                CaptureFilterOptions {
+                    content_types: Some(image_off),
+                    skipped_image: true,
+                },
+            )
+            .unwrap()
+            .expect("mixed HTML should still be recorded when image is off");
+        assert_eq!(
+            dao.get_loaded_paste_data(mixed_html_id)
+                .unwrap()
+                .unwrap()
+                .paste_type(),
+            PasteType::HTML
+        );
+
+        // 7. File off: Finder-style file copy (`[Text("report.pdf"), Url("file:/..."), Files, Image(icon)]`)
+        //    drops everything and writes no managed file or image.
+        let file_off = ContentTypeFlags { file: false, ..all };
+        assert_eq!(
+            consumer
+                .consume_with_options(
+                    &PasteboardContents {
+                        representations: vec![
+                            Representation::Text("report.pdf".into()),
+                            Representation::Url(format!("file:{}", pdf.display())),
+                            Representation::Files(vec![pdf.clone()]),
+                            Representation::Image(b"finder-icon".to_vec()),
+                        ],
+                    },
+                    PasteSourceContext::default(),
+                    CaptureFilterOptions {
+                        content_types: Some(file_off),
+                        skipped_image: false,
+                    },
+                )
+                .unwrap(),
+            None
+        );
+        assert!(!dir.path().join("storage/files").exists());
+        assert!(!dir.path().join("storage/images").exists());
+
+        // 8. Image file copied in Finder: controlled by `image` toggle, not `file` toggle.
+        assert_eq!(
+            consumer
+                .consume_with_options(
+                    &PasteboardContents {
+                        representations: vec![
+                            Representation::Text("photo.png".into()),
+                            Representation::Url(format!("file:{}", pic.display())),
+                            Representation::Files(vec![pic.clone()]),
+                            Representation::Image(b"finder-icon".to_vec()),
+                        ],
+                    },
+                    PasteSourceContext::default(),
+                    CaptureFilterOptions {
+                        content_types: Some(image_off),
+                        skipped_image: true,
+                    },
+                )
+                .unwrap(),
+            None
+        );
+        assert!(!dir.path().join("storage/images").exists());
+
+        let img_file_id = consumer
+            .consume_with_options(
+                &PasteboardContents {
+                    representations: vec![
+                        Representation::Text("photo.png".into()),
+                        Representation::Url(format!("file:{}", pic.display())),
+                        Representation::Files(vec![pic]),
+                        Representation::Image(b"finder-icon".to_vec()),
+                    ],
+                },
+                PasteSourceContext::default(),
+                CaptureFilterOptions {
+                    content_types: Some(file_off),
+                    skipped_image: false,
+                },
+            )
+            .unwrap()
+            .expect("image file should record when image=true even if file=false");
+        assert_eq!(
+            dao.get_loaded_paste_data(img_file_id)
+                .unwrap()
+                .unwrap()
+                .paste_type(),
+            PasteType::IMAGE
+        );
+
+        // 9. Windows `.url` shortcut file: controlled by `url` toggle.
+        assert_eq!(
+            consumer
+                .consume_with_options(
+                    &PasteboardContents {
+                        representations: vec![
+                            Representation::Url(format!("file:{}", shortcut.display())),
+                            Representation::Files(vec![shortcut.clone()]),
+                        ],
+                    },
+                    PasteSourceContext::default(),
+                    CaptureFilterOptions {
+                        content_types: Some(url_off),
+                        skipped_image: false,
+                    },
+                )
+                .unwrap(),
+            None
+        );
+        let shortcut_id = consumer
+            .consume_with_options(
+                &PasteboardContents {
+                    representations: vec![Representation::Files(vec![shortcut])],
+                },
+                PasteSourceContext::default(),
+                CaptureFilterOptions {
+                    content_types: Some(file_off),
+                    skipped_image: false,
+                },
+            )
+            .unwrap()
+            .expect(".url shortcut should record as URL when url=true even if file=false");
+        assert_eq!(
+            dao.get_loaded_paste_data(shortcut_id)
+                .unwrap()
+                .unwrap()
+                .paste_type(),
+            PasteType::URL
+        );
     }
 }

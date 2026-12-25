@@ -23,7 +23,8 @@ use std::time::Duration;
 use crosspaste_core::app_info::APP_NAME;
 use crosspaste_core::paste::{PasteData, PasteItem};
 use crosspaste_platform::pasteboard::{
-    ActiveApp, FullscreenState, Pasteboard, PasteboardChange, PasteboardContents,
+    ActiveApp, FullscreenState, Pasteboard, PasteboardChange, PasteboardReadOptions,
+    PasteboardSnapshot,
 };
 use crosspaste_storage::path::UserDataPathProvider;
 use tokio::sync::Notify;
@@ -31,6 +32,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 use tracing::{debug, error, info, warn};
 
+use crate::config::ContentTypeFlags;
 use crate::ports::{RemotePasteSink, SyncPeerCatalog};
 
 use super::capture_policy::{
@@ -39,7 +41,7 @@ use super::capture_policy::{
 };
 use super::plugin::type_plugin::PasteWriteScope;
 use super::source_exclusion::DesktopSourceExclusionService;
-use super::transferable_consumer::TransferableConsumer;
+use super::transferable_consumer::{CaptureFilterOptions, TransferableConsumer};
 use super::transferable_producer::{PasteboardWrite, TransferableProducer};
 use icon_saver::SourceIconSaver;
 
@@ -60,12 +62,13 @@ const MIN_SOURCE_LOOKUP: Duration = Duration::from_millis(20);
 const READ_RETRY_INITIAL: Duration = Duration::from_millis(20);
 const READ_RETRY_BUDGET: Duration = Duration::from_millis(1000);
 
-/// The pasteboard settings of `appConfig.json`.
+/// The pasteboard settings of `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PasteboardConfig {
     pub enable_pasteboard_listening: bool,
     pub last_pasteboard_change_count: i64,
     pub paste_write_scope: PasteWriteScope,
+    pub content_types: ContentTypeFlags,
 }
 
 /// Platform-agnostic clipboard capture, ownership tracking, and write service backed by any
@@ -247,6 +250,14 @@ impl PasteboardService {
             .get()
             .map_or(self.config.enable_pasteboard_listening, |m| {
                 m.current().pasteboard.listening
+            })
+    }
+
+    fn capture_content_types(&self) -> ContentTypeFlags {
+        self.config_manager
+            .get()
+            .map_or(self.config.content_types, |m| {
+                m.current().pasteboard.content_type_flags()
             })
     }
 
@@ -669,6 +680,26 @@ impl PasteboardService {
         change: PasteboardChange,
         first_change: bool,
     ) -> Option<JoinHandle<()>> {
+        let content_types = self.capture_content_types();
+        if content_types.is_all_disabled() {
+            debug!("Ignoring pasteboard change: all local recording content types are disabled");
+            return None;
+        }
+        let read_options = PasteboardReadOptions {
+            include_image: content_types.image,
+        };
+        if !read_options.include_image {
+            let change_for_probe = change.clone();
+            if blocking(&self.pasteboard, move |p| {
+                p.can_skip_read(&change_for_probe, read_options)
+            })
+            .await
+            {
+                debug!("Skipping pasteboard read: clipboard only contains disabled image formats");
+                return None;
+            }
+        }
+
         let expected_change_count = change.change_count;
         let metadata = ClipboardMetadata::from_change(&change);
         let decision = self
@@ -722,27 +753,31 @@ impl PasteboardService {
             saver.schedule(app.bundle_id, app.name);
         }
 
-        let contents: PasteboardContents = read_unchanged_snapshot(
+        let snapshot: PasteboardSnapshot = read_unchanged_snapshot(
             expected_change_count,
             blocking(&self.pasteboard, |p| p.change_count()),
             exponential_backoff_until_some(READ_RETRY_INITIAL, READ_RETRY_BUDGET, || {
-                blocking(&self.pasteboard, |p| p.read())
+                blocking(&self.pasteboard, move |p| p.read_with_options(read_options))
             }),
         )
         .await?;
 
-        if *self.stop_tx.borrow() {
+        if *self.stop_tx.borrow() || snapshot.contents.representations.is_empty() {
             return None;
         }
         let consumer = self.consumer.clone();
         let pasteboard = self.pasteboard.clone();
         let current_paste = self.current_paste.clone();
         let stop_rx = self.stop_tx.subscribe();
+        let filter_options = CaptureFilterOptions {
+            content_types: Some(content_types),
+            skipped_image: snapshot.skipped_image,
+        };
         Some(tokio::task::spawn_blocking(move || {
             if *stop_rx.borrow() {
                 return;
             }
-            match consumer.consume(&contents, context) {
+            match consumer.consume_with_options(&snapshot.contents, context, filter_options) {
                 Ok(Some(released_id)) => {
                     if !*stop_rx.borrow() && pasteboard.change_count() == expected_change_count {
                         *crate::concurrency::lock(&current_paste) =

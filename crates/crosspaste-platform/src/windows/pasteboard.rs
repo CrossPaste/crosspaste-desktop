@@ -53,7 +53,8 @@ use crate::pasteboard::markers::{
     WINDOWS_CROSSPASTE_FORMAT, WINDOWS_EXCLUDE_FROM_MONITORING,
 };
 use crate::pasteboard::{
-    ActiveApp, Pasteboard, PasteboardChange, PasteboardContents, RemoteSource, Representation,
+    ActiveApp, Pasteboard, PasteboardChange, PasteboardContents, PasteboardReadOptions,
+    PasteboardSnapshot, RemoteSource, Representation,
 };
 
 use super::app_icon::extract_app_icon_png;
@@ -198,14 +199,46 @@ impl Pasteboard for WindowsPasteboard {
     }
 
     fn read(&self) -> Option<PasteboardContents> {
+        self.read_with_options(PasteboardReadOptions::default())
+            .map(|snapshot| snapshot.contents)
+    }
+
+    fn can_skip_read(&self, change: &PasteboardChange, options: PasteboardReadOptions) -> bool {
+        if options.include_image {
+            return false;
+        }
+        let seq_before = self.change_count();
+        if seq_before != change.change_count {
+            return false;
+        }
+        let formats = FormatIds::get();
+        let has_image = is_format_available(formats.png)
+            || is_format_available(u32::from(CF_DIBV5.0))
+            || is_format_available(u32::from(CF_DIB.0))
+            || is_format_available(u32::from(CF_TIFF.0));
+        if !has_image {
+            return false;
+        }
+        let has_non_image = is_format_available(u32::from(CF_UNICODETEXT.0))
+            || is_format_available(u32::from(CF_TEXT.0))
+            || is_format_available(formats.html)
+            || is_format_available(formats.rtf)
+            || is_format_available(formats.url_w)
+            || is_format_available(formats.url_a)
+            || is_format_available(u32::from(CF_HDROP.0));
+        !has_non_image && self.change_count() == seq_before
+    }
+
+    fn read_with_options(&self, options: PasteboardReadOptions) -> Option<PasteboardSnapshot> {
         let formats = FormatIds::get();
 
-        // Read non-image buffers and at most the highest-priority image candidate in one brief
-        // OpenClipboard/CloseClipboard critical section so we never hold the clipboard lock while
-        // running WIC image codecs, and never trigger unnecessary OS `CF_DIB` <-> `CF_DIBV5`
-        // synthesis or redundant `WM_RENDERFORMAT` callbacks when `"PNG"` (or the native DIB
-        // format) already decodes cleanly.
-        let (raw, image_candidates, first_image, mut snapshot_seq) = {
+        // Read non-image buffers and (when `options.include_image` is true) at most the
+        // highest-priority image candidate in one brief OpenClipboard/CloseClipboard critical
+        // section so we never hold the clipboard lock while running WIC image codecs, and never
+        // trigger unnecessary OS `CF_DIB` <-> `CF_DIBV5` synthesis or redundant `WM_RENDERFORMAT`
+        // callbacks when `"PNG"` (or the native DIB format) already decodes cleanly or when image
+        // collection is turned off.
+        let (raw, image_candidates, first_image, skipped_image, mut snapshot_seq) = {
             let _guard = OwnedReadClipboardGuard::open()?;
             let available = enumerate_clipboard_formats();
             if available.is_empty() {
@@ -240,9 +273,14 @@ impl Pasteboard for WindowsPasteboard {
             };
 
             let image_candidates = order_image_candidates(&available, formats.png);
-            let first_image = image_candidates.first().copied().and_then(|candidate| {
-                read_clipboard_bytes(candidate.format_id()).map(|bytes| (candidate, bytes))
-            });
+            let skipped_image = !options.include_image && !image_candidates.is_empty();
+            let first_image = if options.include_image {
+                image_candidates.first().copied().and_then(|candidate| {
+                    read_clipboard_bytes(candidate.format_id()).map(|bytes| (candidate, bytes))
+                })
+            } else {
+                None
+            };
             // SAFETY: Clipboard is open; record the sequence number after pass 1 so any fallback
             // image read can verify no concurrent writer replaced the clipboard in between.
             let snapshot_seq = unsafe { GetClipboardSequenceNumber() };
@@ -257,6 +295,7 @@ impl Pasteboard for WindowsPasteboard {
                 },
                 image_candidates,
                 first_image,
+                skipped_image,
                 snapshot_seq,
             )
         };
@@ -288,11 +327,15 @@ impl Pasteboard for WindowsPasteboard {
             representations.push(Representation::Files(raw.files));
         }
 
-        let mut image = first_image
-            .as_ref()
-            .and_then(|(candidate, bytes)| decode_image_candidate(*candidate, bytes));
+        let mut image = if options.include_image {
+            first_image
+                .as_ref()
+                .and_then(|(candidate, bytes)| decode_image_candidate(*candidate, bytes))
+        } else {
+            None
+        };
 
-        if image.is_none() && image_candidates.len() > 1 {
+        if options.include_image && image.is_none() && image_candidates.len() > 1 {
             for &candidate in &image_candidates[1..] {
                 let candidate_bytes = {
                     let Some(_guard) = OwnedReadClipboardGuard::open() else {
@@ -320,7 +363,10 @@ impl Pasteboard for WindowsPasteboard {
             representations.push(Representation::Image(image));
         }
 
-        Some(PasteboardContents { representations })
+        Some(PasteboardSnapshot {
+            contents: PasteboardContents { representations },
+            skipped_image,
+        })
     }
 
     fn active_app(&self) -> Option<ActiveApp> {

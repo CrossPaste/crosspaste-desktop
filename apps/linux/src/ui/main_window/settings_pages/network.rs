@@ -242,8 +242,9 @@ pub fn build_network_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
     root.append(&setting_section_card(sync_rows, DIVIDER_INSET_NORMAL));
 
     // Section 3: Content types to sync (exact order & PasteTypeExt icons)
-    root.append(&section_header(
+    root.append(&section_header_with_info(
         &ctrl.translate("sync_content_types"),
+        &ctrl.translate("sync_content_types_desc"),
         16,
         None,
     ));

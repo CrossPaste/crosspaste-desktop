@@ -14,6 +14,8 @@ use indexmap::IndexMap;
 use serde_json::Value;
 use tracing::error;
 
+use crate::config::ContentTypeFlags;
+
 use super::PasteSourceContext;
 use super::paste_release_service::PasteReleaseService;
 
@@ -119,6 +121,16 @@ impl<'a> PasteCollector<'a> {
     /// Returns `Some(id)` when the paste was released as `LOADED`, or `None` when it was deleted
     /// or discarded as a duplicate.
     pub fn complete_collect(&self, id: i64) -> Option<i64> {
+        self.complete_collect_with_filter(id, None)
+    }
+
+    /// Like [`Self::complete_collect`], forwarding an optional per-type local recording filter
+    /// to [`PasteReleaseService::release_local_paste_data_with_filter`].
+    pub fn complete_collect_with_filter(
+        &self,
+        id: i64,
+        content_types: Option<ContentTypeFlags>,
+    ) -> Option<i64> {
         let mut active =
             (0..self.pre_collectors.len()).filter(|&i| !self.pre_collectors[i].is_empty());
         let none_active = active.clone().next().is_none();
@@ -135,10 +147,11 @@ impl<'a> PasteCollector<'a> {
                 }
             }
         }
-        match self.release_service.release_local_paste_data(
+        match self.release_service.release_local_paste_data_with_filter(
             id,
             items,
             self.source_context.target_app_instance_ids.clone(),
+            content_types,
         ) {
             Ok(released_id) => released_id,
             Err(e) => {

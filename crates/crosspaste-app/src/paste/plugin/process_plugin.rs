@@ -108,6 +108,21 @@ fn extension(path: &Path) -> String {
     }
 }
 
+/// Returns `true` when every path in `paths` has a previewable image extension (matching
+/// [`FilesToImagesPlugin`]).
+pub(crate) fn is_all_previewable_image_files(paths: &[PathBuf]) -> bool {
+    !paths.is_empty() && paths.iter().all(|path| can_preview_image(&extension(path)))
+}
+
+/// Returns `true` when `paths` is a single Windows Internet Shortcut (`.url`) file with a
+/// parseable `URL=` entry (matching [`FileToUrlPlugin`]).
+pub(crate) fn is_url_shortcut_file(paths: &[PathBuf]) -> bool {
+    matches!(
+        paths,
+        [path] if extension(path) == "url" && FileToUrlPlugin::extract_url_from_file(path).is_some()
+    )
+}
+
 /// Drops items without usable content (`PasteItem.isValid`).
 pub struct RemoveInvalidPlugin;
 
@@ -445,11 +460,7 @@ impl PasteProcessPlugin for FilesToImagesPlugin {
                     return item;
                 };
                 let file_paths = get_file_paths(&item, &self.user_data_path_provider);
-                let all_images = !file_paths.is_empty()
-                    && file_paths
-                        .iter()
-                        .all(|path| can_preview_image(&extension(path)));
-                if !all_images {
+                if !is_all_previewable_image_files(&file_paths) {
                     return item;
                 }
                 if files.base_path.is_none()
