@@ -12,12 +12,15 @@ struct SettingSectionHeader: View {
     @Environment(\.crossPasteTheme) private var theme
 
     var body: some View {
-        HStack(spacing: CrossPasteUISize.tiny3X) {
+        HStack(alignment: .center, spacing: CrossPasteUISize.tiny3X) {
             Text(title)
                 .font(theme.font(size: 14, weight: .semibold))
                 .foregroundStyle(theme.sectionTitleColor)
             if let infoTooltip, !infoTooltip.isEmpty {
                 SectionInfoBadge(tooltip: infoTooltip)
+                    // Compensate for macOS 14pt SF Pro / PingFang line-box headroom so the
+                    // circular info icon sits optically centered against both CJK and Latin titles.
+                    .alignmentGuide(VerticalAlignment.center) { $0[VerticalAlignment.center] - 1 }
             }
             Spacer()
         }
