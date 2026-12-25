@@ -42,6 +42,10 @@ CLI 二进制随所有桌面安装包一起分发，各平台的差异只在于�
 | `token` | 当其他设备正在与本机配对时，显示本机的 6 位配对码——`pair` 的被配对方（acceptor）对应命令，本机运行 headless 守护进程时必需。`--wait` 阻塞等待配对请求到来（`--timeout` 秒，默认 600）。 |
 | `config` | 查看配置；`config set <key> <value>` 修改配置。 |
 | `tags` | 管理粘贴标签（`create`、`delete`）。 |
+| `plugins` / `plugins list` | 列出已安装的本地 `process` / `service` 插件，显示插件目录、运行时、启用状态、声明能力与服务实时状态。 |
+| `plugins enable <plugin>` | 审阅插件的运行时、粘贴类型、声明的网络主机与服务能力后审批启用（脚本场景可用 `--yes` / `-y` 跳过交互确认）。支持传入插件 `id` 或目录名。 |
+| `plugins disable <plugin>` | 禁用已启用的插件（会优雅停止运行中的 `service` 插件）。支持传入插件 `id` 或目录名。 |
+| `plugins restart <plugin>` | 重启已启用的 `service` 插件（例如授予系统权限或崩溃恢复后）。 |
 | `version` | 显示 CLI 版本。 |
 | `watch` | 实时流式输出新到达的粘贴（包括从其他设备同步来的条目），每条一行，直到中断。过滤：`--type`（可重复）、`--tag`；`--format line\|json\|id`。 |
 
@@ -181,6 +185,30 @@ crosspaste pair --address <daemon-host>[:port]
 ```
 
 配对码单独占一行输出到 stdout（脚本里可用 `CODE=$(crosspaste token)`），所有说明文字都走 stderr。不加 `--wait` 时，仅当已有配对尝试在进行中才会显示配对码，否则以退出码 1 结束。
+
+## 在终端里管理插件
+
+本地 `process` 与 `service` 插件（如 `crosspaste-mouse`）可以直接在终端中查看、审批启用、禁用与重启——在运行 headless 守护进程的服务器上无需打开桌面界面：
+
+```sh
+# 列出已安装插件以及插件目录路径
+crosspaste plugins list
+
+# 审阅权限（网络主机 / 服务能力）并审批启用插件
+# 支持传入插件目录名或 manifest id
+crosspaste plugins enable crosspaste-mouse
+
+# 非交互脚本需在确认 manifest 后显式传入 --yes
+crosspaste plugins enable com.crosspaste.mouse --yes
+
+# 重启运行中、降级或已崩溃的 service 插件
+crosspaste plugins restart crosspaste-mouse
+
+# 禁用插件（会优雅停止运行中的 service 插件）
+crosspaste plugins disable crosspaste-mouse
+```
+
+默认情况下，`plugins enable` 会将插件的运行时、粘贴类型、声明的网络主机和服务能力输出到 stderr 并要求显式确认（`[y/N]`）；若确认前磁盘上的 `manifest.json` 发生变更，守护进程会拒绝过期的审批。在非交互终端中，未传入 `--yes`（`-y`）时会直接以退出码 2 失败。所有 `plugins` 子命令均支持 `--json`。
 
 ## headless 守护进程（Linux 服务器）
 

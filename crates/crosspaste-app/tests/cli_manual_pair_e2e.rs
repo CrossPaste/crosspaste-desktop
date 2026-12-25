@@ -46,6 +46,9 @@ use crosspaste_app::paste::image_handler::DesktopImageHandler;
 use crosspaste_app::paste::paste_release_service::PasteReleaseService;
 use crosspaste_app::paste::plugin::process_plugin::process_plugins_with_hooks;
 use crosspaste_app::platform_utils::platform;
+use crosspaste_app::plugin::{
+    PluginEnvironment, PluginRepository, PluginSessionRegistry, ServicePluginSupervisor,
+};
 use crosspaste_app::rendering::{OpenGraphScheduler, OpenGraphService};
 use crosspaste_app::routing::control_challenge_store::ControlChallengeStore;
 use crosspaste_app::routing::paste::PasteRouting;
@@ -428,6 +431,24 @@ impl CliTestPeer {
             Arc::new(DesktopImageHandler::new(image_writer.clone())),
             Arc::new(DesktopResourcesClient::new(config_manager.clone())),
         ));
+        let plugin_repository = Arc::new(PluginRepository::new(
+            PluginEnvironment::desktop_default(
+                crosspaste_core::platform::Platform {
+                    name: crosspaste_core::platform::Platform::LINUX.to_owned(),
+                    arch: "x86_64".to_owned(),
+                    bit_mode: 64,
+                    version: "6.0".to_owned(),
+                },
+                app_info.app_version.clone(),
+            ),
+            Arc::new(crosspaste_storage::plugin::PluginStateDao::new(db.clone())),
+            paths.clone(),
+        ));
+        let plugin_supervisor = Arc::new(ServicePluginSupervisor::new(
+            plugin_repository.clone(),
+            Arc::new(PluginSessionRegistry::new()),
+            paths.clone(),
+        ));
         let cli_app = cli_router(CliRouterState {
             app_info,
             cli_pairing_service,
@@ -439,6 +460,8 @@ impl CliTestPeer {
             paste_release_service,
             paste_tag_dao,
             open_graph_scheduler: Arc::new(OpenGraphScheduler::new(open_graph_service)),
+            plugin_repository,
+            plugin_supervisor,
             sync_manager: sync_manager.clone(),
             sync_runtime_info_dao: sync_runtime_dao,
             user_data_path_provider: paths,
