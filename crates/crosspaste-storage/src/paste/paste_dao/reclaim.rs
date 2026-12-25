@@ -352,6 +352,25 @@ LIMIT ?3",
         self.mark_delete(id, true)
     }
 
+    /// Atomically marks an active (`LOADING` or `LOADED`) paste as `DELETED` and queues its
+    /// delete task inside a single `BEGIN IMMEDIATE` transaction. Returns `false` if the row
+    /// does not exist or is already marked `DELETED`.
+    pub fn mark_delete_active_paste_data(&self, id: i64) -> Result<bool> {
+        let mut conn = self.database.write_connection();
+        let tx = immediate(&mut conn)?;
+        let active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState != ?2)",
+            params![id, paste_state::DELETED],
+            |row| row.get(0),
+        )?;
+        if !active {
+            return Ok(false);
+        }
+        mark_deleted_and_queue_tasks(&tx, &[id], true)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Kotlin `markDeleteFailedReceive`: as `mark_delete_paste_data`, but the pending receive
     /// stays, so a failed receive may be retried.
     pub fn mark_delete_failed_receive(&self, id: i64) -> Result<Vec<i64>> {

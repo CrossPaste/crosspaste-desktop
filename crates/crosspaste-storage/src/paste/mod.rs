@@ -1,17 +1,22 @@
 //! Port of Kotlin `db/paste`: the paste rows (`SqlPasteDao`), the tags (`SqlPasteTagDao`), and
 //! the FTS5 query a search runs (`pasteSearchFtsQuery`).
 
+pub mod editor;
 pub mod files;
 mod icon;
 mod paste_dao;
 mod tag_dao;
 
+pub use editor::{
+    GUIDE_INDEX_KEY, rebuild_raw_collection_for_edit, strip_guide_index,
+    strip_guide_index_from_item,
+};
 pub use icon::SourceIcon;
 pub use paste_dao::{
     DeleteReclaimCache, FileReceivePrepare, LivePasteReceipt, PasteCursor, PastePage,
     PasteResourceInfo, PasteSearch, RawPasteSnapshot, SqlPasteDao, rewrite_managed_base_paths,
 };
-pub use tag_dao::{SqlPasteTagDao, SwitchPinOutcome};
+pub use tag_dao::{SqlPasteTagDao, SwitchPinOutcome, TagLinkOutcome};
 
 /// Kotlin `pasteSearchFtsQuery`: the FTS5 MATCH expression for a paste search. Every term must
 /// prefix-match the search content. Each term is quoted as an FTS5 string literal so

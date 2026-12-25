@@ -17,6 +17,7 @@ pub mod config;
 pub mod device;
 pub mod endpoint_info_factory;
 pub use crosspaste_mcp as mcp;
+mod mcp_bridge;
 mod metadata;
 pub mod net;
 pub mod pairing;

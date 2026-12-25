@@ -8,7 +8,9 @@ use std::sync::Arc;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use crosspaste_core::paste::reader::{get_summary, to_hex_string};
-use crosspaste_core::paste::{ColorPasteItem, PasteData, PasteItem, PasteType, paste_state};
+use crosspaste_core::paste::{
+    ColorPasteItem, PasteData, PasteItem, PasteTag, PasteType, paste_state,
+};
 use crosspaste_platform::image::ImageWriter;
 use crosspaste_storage::paste::files::get_file_paths;
 use crosspaste_storage::paste::{PasteSearch, SqlPasteDao};
@@ -68,6 +70,10 @@ impl McpPasteItemFormatter {
     }
 
     pub fn format_text(&self, paste_data: &PasteData) -> String {
+        self.format_text_with_tags(paste_data, &[])
+    }
+
+    pub fn format_text_with_tags(&self, paste_data: &PasteData, tags: &[PasteTag]) -> String {
         let mut out = String::new();
         out.push_str(&format!("Paste Item #{}\n", paste_data.id));
         out.push_str(&format!("Type: {}\n", paste_data.paste_type().name));
@@ -79,6 +85,25 @@ impl McpPasteItemFormatter {
         out.push_str(&format!("Size: {} bytes\n", paste_data.size));
         out.push_str(&format!("Created: {}\n", paste_data.create_time));
         out.push_str(&format!("Remote: {}\n", paste_data.remote));
+        if !paste_data.hash.is_empty() {
+            out.push_str(&format!("Hash: {}\n", paste_data.hash));
+        }
+        if let Some(title) = paste_data
+            .paste_appear_item
+            .as_ref()
+            .and_then(PasteItem::user_edit_name)
+            && !title.is_empty()
+        {
+            out.push_str(&format!("Title: {title}\n"));
+        }
+        if !tags.is_empty() {
+            let formatted = tags
+                .iter()
+                .map(|tag| format!("[{}] {}", tag.id, tag.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("Tags: {formatted}\n"));
+        }
         out.push('\n');
         out.push_str("--- Content ---\n");
         self.append_content(&mut out, paste_data);
@@ -236,4 +261,98 @@ pub fn to_rgba_string(item: &ColorPasteItem) -> String {
         format!("{alpha_f}")
     };
     format!("rgba({red}, {green}, {blue}, {alpha_str})")
+}
+
+#[cfg(test)]
+mod tests {
+    use crosspaste_core::app_info::AppInfo;
+    use crosspaste_core::paste::{ExtraInfo, PasteCollection, create, properties};
+    use crosspaste_platform::image::system_image_writer;
+    use crosspaste_storage::{DB_NAME, Database};
+    use serde_json::json;
+
+    use super::*;
+
+    fn test_formatter() -> (tempfile::TempDir, McpPasteItemFormatter) {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let db = Arc::new(Database::open(&data_dir.join(DB_NAME)).unwrap());
+        let app_info = AppInfo {
+            app_instance_id: "fmt-test".into(),
+            app_version: "3.0.0".into(),
+            app_revision: "1".into(),
+            user_name: "tester".into(),
+            pairing_version: None,
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
+        };
+        let path_provider = Arc::new(UserDataPathProvider::new(data_dir));
+        let paste_dao = Arc::new(SqlPasteDao::new(app_info, db, path_provider.clone()));
+        (
+            dir,
+            McpPasteItemFormatter::new(paste_dao, path_provider, system_image_writer()),
+        )
+    }
+
+    #[test]
+    fn to_rgba_string_formats_opaque_transparent_and_fractional_alpha() {
+        let opaque = create::color(Vec::new(), 0xFFFF_8000_u32 as i32, None);
+        assert_eq!(to_rgba_string(&opaque), "rgba(255, 128, 0, 1.0)");
+
+        let transparent = create::color(Vec::new(), 0x0010_2030, None);
+        assert_eq!(to_rgba_string(&transparent), "rgba(16, 32, 48, 0.0)");
+
+        let half = create::color(Vec::new(), 0x8000_FF00_u32 as i32, None);
+        assert!(to_rgba_string(&half).starts_with("rgba(0, 255, 0, 0.50"));
+    }
+
+    #[test]
+    fn format_summary_and_text_cover_loading_title_url_and_tags() {
+        let (_dir, formatter) = test_formatter();
+
+        let loading = PasteData {
+            id: 5,
+            paste_state: paste_state::LOADING,
+            ..PasteData::default()
+        };
+        assert_eq!(
+            McpPasteItemFormatter::format_summary(&loading),
+            "Loading..."
+        );
+        assert!(McpPasteItemFormatter::loading_message(&loading).contains("#5"));
+
+        let mut extra = ExtraInfo::new();
+        extra.insert(properties::TITLE.to_owned(), json!("Example Site"));
+        extra.insert(properties::NAME.to_owned(), json!("Docs Link"));
+        let url_item = PasteItem::Url(create::url(
+            vec!["application/x-java-url".into()],
+            "https://example.com/docs",
+            Some(extra),
+        ));
+        let paste = PasteData {
+            id: 9,
+            paste_type: PasteType::URL.code,
+            size: url_item.size(),
+            hash: url_item.hash().to_owned(),
+            paste_appear_item: Some(url_item),
+            paste_collection: PasteCollection::default(),
+            source: Some("Browser".into()),
+            paste_state: paste_state::LOADED,
+            ..PasteData::default()
+        };
+        assert_eq!(McpPasteItemFormatter::format_summary(&paste), "Docs Link");
+
+        let tags = vec![PasteTag {
+            id: 3,
+            name: "Pinned".into(),
+            color: 0,
+            sort_order: 1,
+        }];
+        let rendered = formatter.format_text_with_tags(&paste, &tags);
+        assert!(rendered.contains("Paste Item #9"));
+        assert!(rendered.contains("Title: Docs Link"));
+        assert!(rendered.contains("Tags: [3] Pinned"));
+        assert!(rendered.contains("URL: https://example.com/docs"));
+        assert!(rendered.contains("Title: Example Site"));
+    }
 }

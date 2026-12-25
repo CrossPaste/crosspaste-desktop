@@ -14,16 +14,15 @@
 //!   concurrent edits or deletions as [`PasteEditOutcome::Conflict`].
 
 use crosspaste_core::paste::{
-    ExtraInfo, PasteItem, create, paste_state, reader, search_content::create_search_content,
+    PasteItem, create, paste_state, reader, search_content::create_search_content,
+};
+pub use crosspaste_storage::paste::{
+    GUIDE_INDEX_KEY, rebuild_raw_collection_for_edit, strip_guide_index,
+    strip_guide_index_from_item,
 };
 use crosspaste_storage::paste::{RawPasteSnapshot, SqlPasteDao};
-use serde_json::Value;
 
 use super::paste_service::PasteServiceError;
-
-/// `extraInfo` key tagging built-in onboarding guide cards so locale switches can refresh
-/// unmodified cards without overwriting user edits.
-pub const GUIDE_INDEX_KEY: &str = "guideIndex";
 
 /// Outcome of a guarded paste content edit, matching Kotlin `PasteContentEditor.EditOutcome`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,33 +51,6 @@ pub enum PasteEditTarget {
         html: String,
         background_argb: Option<i32>,
     },
-}
-
-/// Returns a cloned `ExtraInfo` with `guideIndex` stripped so user-edited guide cards are never
-/// overwritten by subsequent locale refreshes.
-pub fn strip_guide_index(extra_info: Option<&ExtraInfo>) -> Option<ExtraInfo> {
-    let mut map = extra_info?.clone();
-    map.remove(GUIDE_INDEX_KEY);
-    (!map.is_empty()).then_some(map)
-}
-
-/// Removes `guideIndex` in-place from a `PasteItem`'s `extraInfo` (clearing `extra_info` to `None`
-/// if no other keys remain).
-pub fn strip_guide_index_from_item(item: &mut PasteItem) {
-    let slot = match item {
-        PasteItem::Color(i) => &mut i.extra_info,
-        PasteItem::Files(i) | PasteItem::Images(i) => &mut i.extra_info,
-        PasteItem::Html(i) => &mut i.extra_info,
-        PasteItem::Rtf(i) => &mut i.extra_info,
-        PasteItem::Text(i) => &mut i.extra_info,
-        PasteItem::Url(i) => &mut i.extra_info,
-    };
-    if let Some(map) = slot.as_mut() {
-        map.remove(GUIDE_INDEX_KEY);
-        if map.is_empty() {
-            *slot = None;
-        }
-    }
 }
 
 /// Loads a `LOADED` text or HTML paste for editing.
@@ -236,60 +208,6 @@ pub(crate) fn update_paste_color(
         None,
         &expected_hash,
     )
-}
-
-/// Rebuilds a stored `pasteCollection` JSON array element-by-element after an in-place content
-/// edit: plain-text companions are re-derived from `derived_text` (or dropped when empty), stale
-/// text-like companions (`Html`, `Rtf`, `Url`, `Color`) are dropped, file/image companions are
-/// kept intact, and unknown/undecodable companion entries are preserved verbatim so newer formats
-/// survive edits. Returns `None` if `raw_collection` is not a valid JSON array.
-pub(crate) fn rebuild_raw_collection_for_edit(
-    raw_collection: &str,
-    derived_text: &str,
-) -> Option<(String, i64)> {
-    let raw_entries = serde_json::from_str::<Vec<Value>>(raw_collection).ok()?;
-    let mut new_raw_entries: Vec<Value> = Vec::with_capacity(raw_entries.len());
-    let mut companions_size_delta: i64 = 0;
-
-    for entry in raw_entries {
-        match entry.as_str().and_then(PasteItem::from_stored_json) {
-            Some(PasteItem::Text(text_item)) => {
-                if !derived_text.is_empty() {
-                    let rebuilt = PasteItem::Text(create::text(
-                        text_item.identifiers.clone(),
-                        derived_text.to_owned(),
-                        text_item.extra_info.clone(),
-                    ));
-                    companions_size_delta += rebuilt.size() - text_item.size;
-                    new_raw_entries.push(Value::String(rebuilt.to_stored_json()));
-                } else {
-                    companions_size_delta -= text_item.size;
-                }
-            }
-            // Drop underivable text-like flavors rather than leaving stale copies.
-            Some(
-                item @ (PasteItem::Html(_)
-                | PasteItem::Rtf(_)
-                | PasteItem::Url(_)
-                | PasteItem::Color(_)),
-            ) => {
-                companions_size_delta -= item.size();
-            }
-            // Keep non-text companions untouched in their original stored representation.
-            Some(PasteItem::Files(_) | PasteItem::Images(_)) => {
-                new_raw_entries.push(entry);
-            }
-            // Preserve unknown/undecodable companion entries verbatim so newer formats survive.
-            None => {
-                new_raw_entries.push(entry);
-            }
-        }
-    }
-
-    Some((
-        Value::Array(new_raw_entries).to_string(),
-        companions_size_delta,
-    ))
 }
 
 fn apply_edit(

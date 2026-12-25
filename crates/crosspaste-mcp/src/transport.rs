@@ -182,14 +182,16 @@ pub(crate) fn mcp_router(state: TransportState) -> Router {
 /// Rejects cross-origin browser requests and non-loopback `Host` headers to prevent DNS rebinding
 /// against the local unauthenticated MCP server (matching Kotlin MCP SDK's origin validation).
 async fn validate_loopback_origin_and_host(request: Request, next: Next) -> Response {
-    if let Some(origin) = request.headers().get(ORIGIN) {
+    for origin in request.headers().get_all(ORIGIN) {
         let valid = origin.to_str().ok().is_some_and(is_loopback_origin);
         if !valid {
             return (StatusCode::FORBIDDEN, "Invalid Origin header").into_response();
         }
     }
-    if let Some(host) = request.headers().get(HOST) {
-        let valid = host.to_str().ok().is_some_and(is_loopback_host);
+    let mut host_count = 0usize;
+    for host in request.headers().get_all(HOST) {
+        host_count += 1;
+        let valid = host_count == 1 && host.to_str().ok().is_some_and(is_loopback_host);
         if !valid {
             return (StatusCode::FORBIDDEN, "Invalid Host header").into_response();
         }
@@ -208,8 +210,7 @@ fn is_loopback_origin(origin: &str) -> bool {
     let Some(rest) = rest else {
         return false;
     };
-    let authority = rest.split('/').next().unwrap_or("");
-    is_loopback_host(authority)
+    is_loopback_host(rest)
 }
 
 fn is_loopback_host(authority: &str) -> bool {
@@ -218,21 +219,24 @@ fn is_loopback_host(authority: &str) -> bool {
         return false;
     }
     if let Some(rest) = authority.strip_prefix("[::1]") {
-        return rest.is_empty()
-            || rest
-                .strip_prefix(':')
-                .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+        return rest.is_empty() || rest.strip_prefix(':').is_some_and(is_valid_port);
     }
     let (host, port) = match authority.split_once(':') {
         Some((h, p)) => (h, Some(p)),
         None => (authority, None),
     };
     if let Some(port) = port
-        && (port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()))
+        && !is_valid_port(port)
     {
         return false;
     }
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+        && port.parse::<u16>().ok().is_some_and(|p| p > 0)
 }
 
 // MARK: - Streamable HTTP (`/mcp`)
@@ -287,7 +291,9 @@ async fn handle_streamable_post(
         }
     }
 
-    let is_initialize = parsed_requests.iter().any(|r| r.method == "initialize");
+    let is_initialize = parsed_requests
+        .iter()
+        .any(|r| r.jsonrpc.as_deref() == Some("2.0") && r.id.is_some() && r.method == "initialize");
 
     let now = Instant::now();
     let session_id = if is_initialize {
@@ -587,6 +593,89 @@ impl Stream for SseChannelStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_origin_and_host_reject_dns_rebinding_and_smuggling_variants() {
+        for valid_host in [
+            "localhost",
+            "LOCALHOST",
+            "localhost:13130",
+            "127.0.0.1",
+            "127.0.0.1:13130",
+            "[::1]",
+            "[::1]:13130",
+        ] {
+            assert!(
+                is_loopback_host(valid_host),
+                "expected valid loopback host: {valid_host}"
+            );
+        }
+
+        for invalid_host in [
+            "",
+            "   ",
+            "example.com",
+            "localhost.evil.com",
+            "127.0.0.1.evil.com",
+            "127.0.0.2",
+            "127.0.0.2:13130",
+            "0.0.0.0:13130",
+            "[::]:13130",
+            "localhost:",
+            "localhost:0",
+            "localhost:65536",
+            "localhost:abc",
+            "localhost:+80",
+            "[::1]:0",
+            "[::1]:70000",
+            "[::1]extra",
+            "localhost@evil.com",
+            "localhost/path",
+        ] {
+            assert!(
+                !is_loopback_host(invalid_host),
+                "expected invalid host to be rejected: {invalid_host}"
+            );
+        }
+
+        for valid_origin in [
+            "http://localhost",
+            "https://localhost:3000",
+            "http://127.0.0.1:13130",
+            "https://127.0.0.1",
+            "http://[::1]:13130",
+            "https://[::1]",
+        ] {
+            assert!(
+                is_loopback_origin(valid_origin),
+                "expected valid loopback origin: {valid_origin}"
+            );
+        }
+
+        for invalid_origin in [
+            "",
+            "null",
+            "NULL",
+            "https://example.com",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com:13130",
+            "http://localhost@evil.com",
+            "http://localhost:13130/path",
+            "http://localhost:13130?q=1",
+            "http://localhost:13130#frag",
+            "http://localhost:0",
+            "http://localhost:99999",
+            "file:///etc/passwd",
+            "ftp://127.0.0.1:21",
+            "javascript:alert(1)",
+            "ws://127.0.0.1:13130",
+        ] {
+            assert!(
+                !is_loopback_origin(invalid_origin),
+                "expected invalid origin to be rejected: {invalid_origin}"
+            );
+        }
+    }
 
     #[test]
     fn stream_cleanup_drop_recovers_from_poisoned_mutex_without_aborting() {

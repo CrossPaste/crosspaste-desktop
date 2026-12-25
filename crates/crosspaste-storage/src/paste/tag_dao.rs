@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crosspaste_core::paste::{PasteTag, paste_state};
-use rusqlite::{Connection, Result, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Result, params, params_from_iter};
 
 use super::in_list;
 use crate::Database;
@@ -20,6 +20,19 @@ use crate::database::immediate;
 pub enum SwitchPinOutcome {
     Updated(Vec<i64>),
     PasteNotFound,
+    TagNotFound,
+}
+
+/// Outcome of an idempotent, validated tag bind/unbind inside a single SQLite write transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TagLinkOutcome {
+    /// The link was created (bind) or removed (unbind).
+    Changed,
+    /// The link was already present (bind) or already absent (unbind).
+    AlreadyInState,
+    /// The paste does not exist or is marked deleted.
+    PasteNotFound,
+    /// The tag does not exist.
     TagNotFound,
 }
 
@@ -46,6 +59,19 @@ impl SqlPasteTagDao {
                 })
             })?
             .collect()
+    }
+
+    pub fn get_tag(&self, id: i64) -> Result<Option<PasteTag>> {
+        let conn = self.database.read_connection()?;
+        conn.query_row("SELECT * FROM TagEntity WHERE id = ?", [id], |row| {
+            Ok(PasteTag {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                color: row.get(2)?,
+                sort_order: row.get(3)?,
+            })
+        })
+        .optional()
     }
 
     pub fn get_max_sort_order(&self) -> Result<i64> {
@@ -163,6 +189,54 @@ impl SqlPasteTagDao {
         Ok(SwitchPinOutcome::Updated(tag_ids))
     }
 
+    /// Idempotently binds `paste_tag_id` to `paste_data_id` inside a single `BEGIN IMMEDIATE`
+    /// transaction after verifying both a live (non-deleted) paste and an existing tag.
+    pub fn bind_paste_tag_checked(
+        &self,
+        paste_data_id: i64,
+        paste_tag_id: i64,
+    ) -> Result<TagLinkOutcome> {
+        let mut conn = self.database.write_connection();
+        let tx = immediate(&mut conn)?;
+        if let Some(missing) = check_paste_and_tag_exist(&tx, paste_data_id, paste_tag_id)? {
+            return Ok(missing);
+        }
+        let changed = tx.execute(
+            "INSERT OR IGNORE INTO PasteTagEntity(pasteId, tagId) VALUES (?, ?)",
+            [paste_data_id, paste_tag_id],
+        )?;
+        tx.commit()?;
+        Ok(if changed > 0 {
+            TagLinkOutcome::Changed
+        } else {
+            TagLinkOutcome::AlreadyInState
+        })
+    }
+
+    /// Idempotently unbinds `paste_tag_id` from `paste_data_id` inside a single `BEGIN IMMEDIATE`
+    /// transaction after verifying both a live (non-deleted) paste and an existing tag.
+    pub fn unbind_paste_tag_checked(
+        &self,
+        paste_data_id: i64,
+        paste_tag_id: i64,
+    ) -> Result<TagLinkOutcome> {
+        let mut conn = self.database.write_connection();
+        let tx = immediate(&mut conn)?;
+        if let Some(missing) = check_paste_and_tag_exist(&tx, paste_data_id, paste_tag_id)? {
+            return Ok(missing);
+        }
+        let changed = tx.execute(
+            "DELETE FROM PasteTagEntity WHERE pasteId = ? AND tagId = ?",
+            [paste_data_id, paste_tag_id],
+        )?;
+        tx.commit()?;
+        Ok(if changed > 0 {
+            TagLinkOutcome::Changed
+        } else {
+            TagLinkOutcome::AlreadyInState
+        })
+    }
+
     /// Kotlin `getPasteTagsBlock`: the ids of the tags linked to the paste.
     pub fn get_paste_tags(&self, paste_data_id: i64) -> Result<Vec<i64>> {
         let conn = self.database.read_connection()?;
@@ -215,6 +289,30 @@ impl SqlPasteTagDao {
         tx.execute("DELETE FROM TagEntity WHERE id = ?", [id])?;
         tx.commit()
     }
+}
+
+fn check_paste_and_tag_exist(
+    conn: &Connection,
+    paste_data_id: i64,
+    paste_tag_id: i64,
+) -> Result<Option<TagLinkOutcome>> {
+    let paste_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM PasteDataEntity WHERE id = ? AND pasteState != ?)",
+        params![paste_data_id, paste_state::DELETED],
+        |row| row.get(0),
+    )?;
+    if !paste_exists {
+        return Ok(Some(TagLinkOutcome::PasteNotFound));
+    }
+    let tag_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM TagEntity WHERE id = ?)",
+        [paste_tag_id],
+        |row| row.get(0),
+    )?;
+    if !tag_exists {
+        return Ok(Some(TagLinkOutcome::TagNotFound));
+    }
+    Ok(None)
 }
 
 fn max_sort_order(conn: &Connection) -> Result<i64> {
@@ -326,5 +424,58 @@ mod tests {
             HashMap::from([(a, 1), (b, 1)])
         );
         assert!(dao.count_tags_for_pastes(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bind_and_unbind_checked_validate_entities_and_are_idempotent() {
+        let (database, dao) = setup();
+        let paste_id = insert_text(&database, "tagged content");
+        let tag_id = dao.create_paste_tag("Favorite", 0xFF0000).unwrap();
+
+        assert_eq!(
+            dao.bind_paste_tag_checked(999_999, tag_id).unwrap(),
+            TagLinkOutcome::PasteNotFound
+        );
+        assert_eq!(
+            dao.bind_paste_tag_checked(paste_id, 999_999).unwrap(),
+            TagLinkOutcome::TagNotFound
+        );
+        assert_eq!(
+            dao.bind_paste_tag_checked(paste_id, tag_id).unwrap(),
+            TagLinkOutcome::Changed
+        );
+        assert_eq!(
+            dao.bind_paste_tag_checked(paste_id, tag_id).unwrap(),
+            TagLinkOutcome::AlreadyInState
+        );
+        assert_eq!(dao.get_paste_tags(paste_id).unwrap(), vec![tag_id]);
+
+        assert_eq!(
+            dao.unbind_paste_tag_checked(paste_id, tag_id).unwrap(),
+            TagLinkOutcome::Changed
+        );
+        assert_eq!(
+            dao.unbind_paste_tag_checked(paste_id, tag_id).unwrap(),
+            TagLinkOutcome::AlreadyInState
+        );
+        assert!(dao.get_paste_tags(paste_id).unwrap().is_empty());
+
+        // Soft-deleted pastes cannot be tagged or untagged.
+        database
+            .write_connection()
+            .execute(
+                "UPDATE PasteDataEntity SET pasteState = ? WHERE id = ?",
+                params![paste_state::DELETED, paste_id],
+            )
+            .unwrap();
+        assert_eq!(
+            dao.bind_paste_tag_checked(paste_id, tag_id).unwrap(),
+            TagLinkOutcome::PasteNotFound
+        );
+        assert_eq!(
+            dao.unbind_paste_tag_checked(paste_id, tag_id).unwrap(),
+            TagLinkOutcome::PasteNotFound
+        );
+        assert!(dao.get_paste_tags(paste_id).unwrap().is_empty());
     }
 }
