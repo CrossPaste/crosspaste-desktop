@@ -44,9 +44,10 @@ fn explicit_pull_grant_path(paths: &UserDataPathProvider, peer: &str, paste_id: 
     explicit_pull_grants_dir(paths).join(format!("{paste_id}-{hex}.grant"))
 }
 
-/// Records a short-lived per-peer pull grant so a local-only MCP file/image item explicitly
-/// sent by the user (GUI or `send-file` CLI) can be served via `/pull/file` to that target peer
-/// if push preparation falls back to pull, without exposing MCP items to automatic history pulls.
+/// Records a short-lived per-peer pull grant so a file/image paste delivered via push->pull
+/// fallback (explicit manual sends — including MCP items and items excluded by auto-sync
+/// content-type or file-size settings — as well as relayed remote pastes) can be served over
+/// `/pull/file` to that target peer without exposing it to automatic history pulls.
 pub(crate) fn grant_explicit_file_pull(
     paths: &UserDataPathProvider,
     peer: &str,
@@ -175,18 +176,16 @@ impl FilePushService {
                     code == Code::NOT_FOUND_API.code() || code == Code::PUSH_SESSION_REJECTED.code()
                 }) =>
             {
-                // Verify that the sender can serve the same source through /pull/file.
-                // Relayed remote pastes and local-only MCP pastes are not served to arbitrary
-                // pull callers, so record a scoped per-peer grant before triggering fallback pull.
+                // Verify that the sender can serve the same source through /pull/file and record a
+                // scoped per-peer grant so explicit manual sends (including MCP items or items
+                // excluded by auto-sync content-type / file-size settings) and relayed remote
+                // pastes can complete fallback pull without opening automatic history pulls.
                 let paths = self.paths.clone();
                 let source = paste.clone();
-                let grant_peer = (paste.remote || paste.source.as_deref() == Some("MCP"))
-                    .then(|| peer.to_owned());
+                let target_peer = peer.to_owned();
                 tokio::task::spawn_blocking(move || {
                     let index = FilesIndex::for_send(&source, &paths, CHUNK_SIZE, total_size)?;
-                    if let Some(target_peer) = grant_peer {
-                        grant_explicit_file_pull(&paths, &target_peer, source.id)?;
-                    }
+                    grant_explicit_file_pull(&paths, &target_peer, source.id)?;
                     Ok::<_, std::io::Error>(index)
                 })
                 .await
@@ -532,7 +531,7 @@ mod tests {
     #[tokio::test]
     async fn only_explicit_prepare_refusals_fall_back_to_a_pull_notification() {
         let (_dir, paths, paste) = source();
-        let service = service(paths, Duration::from_millis(100));
+        let service = service(paths.clone(), Duration::from_millis(100));
         for code in [
             Code::NOT_FOUND_API,
             Code::PUSH_SESSION_REJECTED,
@@ -557,6 +556,7 @@ mod tests {
                 }),
             ))
             .await;
+            let _ = fs::remove_dir_all(explicit_pull_grants_dir(&paths));
             let result = service
                 .push_files(
                     paste.clone(),
@@ -567,9 +567,11 @@ mod tests {
             if matches!(code, Code::NOT_FOUND_API | Code::PUSH_SESSION_REJECTED) {
                 assert_eq!(result, Ok(FileSendOutcome::PullAccepted));
                 assert_eq!(notifications.load(Ordering::Relaxed), 1);
+                assert!(is_explicit_file_pull_granted(&paths, "receiver", paste.id));
             } else {
                 assert_eq!(result.unwrap_err().error_code(), Some(code.code()));
                 assert_eq!(notifications.load(Ordering::Relaxed), 0);
+                assert!(!is_explicit_file_pull_granted(&paths, "receiver", paste.id));
             }
         }
         let state = Arc::new(AtomicUsize::new(0));
