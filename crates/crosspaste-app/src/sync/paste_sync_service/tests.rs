@@ -492,7 +492,7 @@ async fn local_release_honors_sync_policy_delivers_file_metadata_and_skips_exten
         desktop.secure_store.clone(),
     ));
     let mut config = AppConfig::default();
-    config.paste_sync.enable_sync_text = false;
+    config.sync.content_types.text = false;
     let (service, queue) = PasteSyncService::new(
         desktop.id().into(),
         dao.clone(),
@@ -604,10 +604,8 @@ async fn http_to_ws_fallback_caches_endpoint_invalidates_and_skips_policy_refusa
         responder.id().into(),
         responder.secure_store.clone(),
     ));
-    let cfg = AppConfig {
-        enable_encrypt_sync: false,
-        ..AppConfig::default()
-    };
+    let mut cfg = AppConfig::default();
+    cfg.sync.enable_encrypt_sync = false;
     let (responder_sync, _queue) = PasteSyncService::new(
         responder.id().into(),
         responder_dao.clone(),
@@ -1136,10 +1134,8 @@ async fn reverse_channel_loopback_integration_delivers_and_acks_against_closed_h
     let initiator = Device::new("initiator");
     responder.pair(&initiator);
 
-    let cfg = AppConfig {
-        enable_encrypt_sync: true,
-        ..AppConfig::default()
-    };
+    let mut cfg = AppConfig::default();
+    cfg.sync.enable_encrypt_sync = true;
 
     let responder_dir = tempfile::tempdir().unwrap();
     let responder_dao = Arc::new(SqlPasteDao::new(

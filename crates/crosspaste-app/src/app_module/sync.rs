@@ -10,7 +10,7 @@ use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, sync_state};
 
 use crate::app_info_factory::PAIRING_VERSION;
-use crate::config::{AppConfig, ConfigValue, PasteSyncConfig};
+use crate::config::{AppConfig, PasteSyncConfig};
 use crate::endpoint_info_factory::EndpointInfoFactory;
 use crate::net::HostAndPort;
 use crate::net::client_api::pairing_v3::PairingV3ClientApi;
@@ -94,8 +94,8 @@ impl SyncNetworkCore {
 
         let network_interface_service = Arc::new(
             NetworkInterfaceService::new(DiscoverySelection {
-                enable_discovery: config.enable_discovery,
-                use_network_interfaces: config.use_network_interfaces.clone(),
+                enable_discovery: config.sync.enable_discovery,
+                network_interfaces: config.sync.network_interfaces.clone(),
             })
             .with_config_manager(storage.config_manager.clone()),
         );
@@ -128,11 +128,12 @@ impl SyncNetworkCore {
         );
         let sync_client_api = Arc::new(SyncClientApi::new(paste_client.clone()));
         let pull_client_api = Arc::new(
-            PullClientApi::new(paste_client.clone(), config.enable_encrypt_sync)
+            PullClientApi::new(paste_client.clone(), config.sync.enable_encrypt_sync)
                 .with_config_manager(storage.config_manager.clone()),
         );
-        let push_client_api = PushClientApi::new(paste_client.clone(), config.enable_encrypt_sync)
-            .with_config_manager(storage.config_manager.clone());
+        let push_client_api =
+            PushClientApi::new(paste_client.clone(), config.sync.enable_encrypt_sync)
+                .with_config_manager(storage.config_manager.clone());
         let telnet_helper = Arc::new(TelnetHelper::new(
             network_interface_service.clone(),
             paste_client.clone(),
@@ -149,7 +150,7 @@ impl SyncNetworkCore {
             storage.paste_dao.clone(),
         ));
         let (paste_sync_queue, sync_queue) = PasteSyncQueue::new(
-            config.enable_clipboard_relay,
+            config.sync.enable_clipboard_relay,
             Some(storage.config_manager.clone()),
         );
         let (ws_inbound_paste, ws_inbound_paste_rx) = WsInboundPasteChannel::new();
@@ -320,7 +321,7 @@ impl SyncSubsystem {
         let paste_pull_trigger = PastePullTrigger::new(
             core.sync_manager.clone(),
             paste_pull_service.clone(),
-            config.enable_auto_paste_pull,
+            config.sync.enable_auto_paste_pull,
         )
         .with_config_manager(storage.config_manager.clone());
 
@@ -340,7 +341,7 @@ impl SyncSubsystem {
                 app_info.app_instance_id.clone(),
                 storage.paste_dao.clone(),
                 core.sync_manager.clone(),
-                config.paste_sync.clone(),
+                config.sync.paste_sync_policy(),
             )
             .with_config_manager(storage.config_manager.clone()),
         );
@@ -363,7 +364,7 @@ impl SyncSubsystem {
                 app_info.app_instance_id.clone(),
                 core.sync_manager.clone(),
                 storage.paste_dao.clone(),
-                config.max_non_file_paste_size,
+                config.sync.max_non_file_paste_size_mib,
                 push_sessions.clone(),
             )
             .with_config_manager(storage.config_manager.clone())
@@ -378,7 +379,7 @@ impl SyncSubsystem {
             sync_info_factory: core.sync_info_factory,
             sync_manager: core.sync_manager.clone(),
             control_challenge_store: ControlChallengeStore::default(),
-            enable_remote_show_pairing_code: config.enable_remote_show_pairing_code,
+            enable_remote_show_pairing_code: config.sync.enable_remote_show_pairing_code,
             config_manager: Some(storage.config_manager.clone()),
             acceptance_window: core.pairing_protocol_v3_service.acceptance_window().clone(),
             show_pairing_code_tx: Some(show_pairing_code_tx),
@@ -389,7 +390,7 @@ impl SyncSubsystem {
             nearby_devices: core.discovery.as_ref().map(|d| d.nearby_devices()),
         });
         let paste_server = PasteServer::new(
-            config.port,
+            i32::from(config.sync.port),
             server_module(
                 core.pairing_protocol_v3_service.clone(),
                 storage.secure_store.clone(),
@@ -417,7 +418,7 @@ impl SyncSubsystem {
             show_pairing_code_receiver,
             paste_client: core.paste_client,
             sync_manager: core.sync_manager,
-            paste_sync_config: config.paste_sync.clone(),
+            paste_sync_config: config.sync.paste_sync_policy(),
             file_push_service: core.file_push_service,
             network_interface_service: core.network_interface_service,
             discovery: core.discovery,
@@ -434,6 +435,13 @@ impl SyncSubsystem {
             push_sweep: None,
             paste_server,
             tls_init_error,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_configured_port_for_test(&mut self, port: i32) {
+        if let Some(server) = &mut self.paste_server {
+            server.set_configured_port_for_test(port);
         }
     }
 
@@ -608,12 +616,10 @@ impl SyncSubsystem {
                 // collides and falls back to a random port, persist the resolved port so future
                 // launches reuse it without another collision. Leave synthetic `port == 0`
                 // ephemeral bindings untouched so test/in-memory configs are not overwritten.
-                let configured_port = storage.config_manager.current().port;
+                let configured_port = storage.config_manager.current().sync.port;
                 if configured_port > 0
-                    && i32::from(port) != configured_port
-                    && let Err(error) = storage
-                        .config_manager
-                        .update_fields(&[("port", ConfigValue::Int(i64::from(port)))])
+                    && port != configured_port
+                    && let Err(error) = storage.config_manager.update(|cfg| cfg.sync.port = port)
                 {
                     tracing::warn!(port, %error, "Failed to persist resolved sync port");
                 }

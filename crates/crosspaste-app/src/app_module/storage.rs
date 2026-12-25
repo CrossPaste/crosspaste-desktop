@@ -17,6 +17,7 @@ use crate::config::ConfigManager;
 use crate::paths;
 use crate::secure::SecureStore;
 use crate::shortcut_keys::ShortcutKeysManager;
+use crate::state::StateManager;
 
 /// Long-lived database, DAO, secure key store, path provider, and user configuration state.
 pub(super) struct StorageContext {
@@ -29,6 +30,7 @@ pub(super) struct StorageContext {
     pub(super) task_dao: Arc<SqlTaskDao>,
     pub(super) user_data_path_provider: Arc<UserDataPathProvider>,
     pub(super) config_manager: Arc<ConfigManager>,
+    pub(super) state_manager: Arc<StateManager>,
     pub(super) shortcut_keys_manager: Arc<ShortcutKeysManager>,
     pub(super) effective_storage_root: PathBuf,
 }
@@ -57,6 +59,10 @@ impl StorageContext {
             &bootstrap.user_dir,
             bootstrap.config.clone(),
         ));
+        let state_manager = Arc::new(StateManager::for_user_dir(
+            &bootstrap.user_dir,
+            bootstrap.state.clone(),
+        ));
         let shortcut_keys_manager =
             Arc::new(ShortcutKeysManager::for_user_dir(&bootstrap.user_dir));
         let secure_store = Arc::new(SecureStore::with_tls_identity(
@@ -75,6 +81,7 @@ impl StorageContext {
             task_dao,
             user_data_path_provider,
             config_manager,
+            state_manager,
             shortcut_keys_manager,
             effective_storage_root,
         })

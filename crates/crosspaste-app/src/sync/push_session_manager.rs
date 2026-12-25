@@ -579,11 +579,10 @@ mod tests {
     }
 
     fn external_config(base: &std::path::Path) -> AppConfig {
-        AppConfig {
-            max_backup_file_size: 0,
-            large_file_destination_path: base.to_str().unwrap().into(),
-            ..AppConfig::default()
-        }
+        let mut cfg = AppConfig::default();
+        cfg.sync.max_backup_file_size_mib = 0;
+        cfg.sync.large_file_destination_path = base.to_str().unwrap().into();
+        cfg
     }
 
     #[tokio::test(start_paused = true)]

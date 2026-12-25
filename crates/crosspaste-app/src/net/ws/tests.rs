@@ -789,10 +789,11 @@ fn paste_service(
             device.secure_store.clone(),
         )),
         connector.sessions.clone(),
-        &crate::config::AppConfig {
-            enable_encrypt_sync: true,
-            enable_clipboard_relay,
-            ..Default::default()
+        &{
+            let mut cfg = crate::config::AppConfig::default();
+            cfg.sync.enable_encrypt_sync = true;
+            cfg.sync.enable_clipboard_relay = enable_clipboard_relay;
+            cfg
         },
     );
     (Arc::new(service), dao, queue)
@@ -1380,10 +1381,11 @@ async fn relays_only_new_live_pastes_to_unseen_compatible_peers() {
                 b.secure_store.clone(),
             )),
             b_ws.sessions.clone(),
-            &crate::config::AppConfig {
-                enable_encrypt_sync: true,
-                enable_clipboard_relay: true,
-                ..Default::default()
+            &{
+                let mut cfg = crate::config::AppConfig::default();
+                cfg.sync.enable_encrypt_sync = true;
+                cfg.sync.enable_clipboard_relay = true;
+                cfg
             },
         );
         (

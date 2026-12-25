@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crosspaste_app::config::{ConfigManager, ConfigValue};
+use crosspaste_app::state::StateManager;
 pub use crosspaste_platform::network_profile::NetworkProfile;
 use crosspaste_platform::network_profile::query_windows_network_snapshot;
 use tokio::runtime::Handle;
@@ -29,8 +29,6 @@ const NETWORK_CHANGE_RECHECK_DEBOUNCE: Duration = Duration::from_millis(500);
 /// Matches Kotlin `DesktopNetworkProfileService.OPEN_NETWORK_SETTINGS_COMMAND`.
 pub const OPEN_NETWORK_SETTINGS_COMMAND: &str =
     "control.exe /name Microsoft.NetworkAndSharingCenter /page Advanced";
-
-const DISMISSED_FINGERPRINT_KEY: &str = "networkBlockingDismissedFingerprint";
 
 /// Network diagnosis combining Windows network profile category and firewall Network Discovery
 /// rule evaluation, matching Kotlin `NetworkDiagnosis`.
@@ -164,16 +162,16 @@ impl InnerState {
 /// attention-gated background polling, and the Control Panel Advanced Sharing Settings launcher.
 pub struct NetworkProfileService {
     is_windows: bool,
-    config_manager: Arc<ConfigManager>,
+    state_manager: Arc<StateManager>,
     notifications: Arc<NotificationService>,
     localization: Arc<LocalizationService>,
     runtime: Handle,
     detect: DetectFn,
     open_settings: OpenSettingsFn,
     /// Serializes dismissal persistence against diagnosis fingerprint reconciliation + state
-    /// publication without ever holding `state` across config disk I/O (lock order:
-    /// `config_write_lock` -> `state`).
-    config_write_lock: Arc<Mutex<()>>,
+    /// publication without ever holding `state` across state disk I/O (lock order:
+    /// `state_write_lock` -> `state`).
+    state_write_lock: Arc<Mutex<()>>,
     state: Arc<Mutex<InnerState>>,
     snapshot_tx: watch::Sender<NetworkProfileSnapshot>,
     attention_tx: watch::Sender<bool>,
@@ -186,7 +184,7 @@ impl NetworkProfileService {
     /// Constructs the production service using the real Windows COM probe on Windows and a no-op
     /// `NOT_APPLICABLE` state on macOS/Linux.
     pub fn new(
-        config_manager: Arc<ConfigManager>,
+        state_manager: Arc<StateManager>,
         notifications: Arc<NotificationService>,
         localization: Arc<LocalizationService>,
         runtime: Handle,
@@ -194,7 +192,7 @@ impl NetworkProfileService {
         let is_windows = cfg!(windows);
         Self::new_with_hooks(
             is_windows,
-            config_manager,
+            state_manager,
             notifications,
             localization,
             runtime,
@@ -209,7 +207,7 @@ impl NetworkProfileService {
     #[allow(clippy::too_many_arguments)]
     fn new_with_hooks(
         is_windows: bool,
-        config_manager: Arc<ConfigManager>,
+        state_manager: Arc<StateManager>,
         notifications: Arc<NotificationService>,
         localization: Arc<LocalizationService>,
         runtime: Handle,
@@ -233,13 +231,13 @@ impl NetworkProfileService {
 
         let service = Arc::new(Self {
             is_windows,
-            config_manager,
+            state_manager,
             notifications,
             localization,
             runtime: runtime.clone(),
             detect,
             open_settings,
-            config_write_lock: Arc::new(Mutex::new(())),
+            state_write_lock: Arc::new(Mutex::new(())),
             state: Arc::new(Mutex::new(initial_state)),
             snapshot_tx,
             attention_tx,
@@ -406,8 +404,8 @@ impl NetworkProfileService {
             return;
         }
         let detect = Arc::clone(&self.detect);
-        let config_manager = Arc::clone(&self.config_manager);
-        let config_write_lock = Arc::clone(&self.config_write_lock);
+        let state_manager = Arc::clone(&self.state_manager);
+        let state_write_lock = Arc::clone(&self.state_write_lock);
         let state = Arc::clone(&self.state);
         let snapshot_tx = self.snapshot_tx.clone();
         match self
@@ -415,11 +413,11 @@ impl NetworkProfileService {
             .spawn_blocking(move || {
                 let diagnosis = detect()?;
                 tracing::info!(?diagnosis, "Network diagnosis");
-                let _write_guard = config_write_lock
+                let _write_guard = state_write_lock
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let (stored, effective_stored) =
-                    reconcile_dismissed_fingerprint(&config_manager, diagnosis);
+                    reconcile_dismissed_fingerprint(&state_manager, diagnosis);
                 apply_detected_state_in(
                     &state,
                     &snapshot_tx,
@@ -486,7 +484,7 @@ impl NetworkProfileService {
     /// same blocking state stays quiet across polls and restarts.
     pub fn dismiss_warning(&self) {
         let _write_guard = self
-            .config_write_lock
+            .state_write_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let fingerprint_to_persist = {
@@ -511,12 +509,13 @@ impl NetworkProfileService {
             return;
         };
 
-        // Persist outside `self.state` so file I/O never stalls readers, while `config_write_lock`
+        // Persist outside `self.state` so file I/O never stalls readers, while `state_write_lock`
         // keeps dismissal writes strictly ordered with concurrent diagnosis reconciliation.
-        match self.config_manager.update_fields(&[(
-            DISMISSED_FINGERPRINT_KEY,
-            ConfigValue::String(fingerprint.clone()),
-        )]) {
+        let fp = fingerprint.clone();
+        match self
+            .state_manager
+            .update(|st| st.platform.windows.network_blocking_dismissed_fingerprint = fp)
+        {
             Ok(_) => {
                 let mut guard = self
                     .state
@@ -590,8 +589,10 @@ impl NetworkProfileService {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Failed detection must NOT clear the stored dismissal fingerprint.
         let stored = self
-            .config_manager
+            .state_manager
             .current()
+            .platform
+            .windows
             .network_blocking_dismissed_fingerprint;
         let next = NetworkDiagnosis::UNKNOWN;
         let dismissed = !stored.is_empty() && stored == next.fingerprint();
@@ -615,11 +616,11 @@ impl NetworkProfileService {
     #[cfg(test)]
     fn publish_detected(&self, diagnosis: NetworkDiagnosis) {
         let _write_guard = self
-            .config_write_lock
+            .state_write_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (stored, effective_stored) =
-            reconcile_dismissed_fingerprint(&self.config_manager, diagnosis);
+            reconcile_dismissed_fingerprint(&self.state_manager, diagnosis);
         apply_detected_state_in(
             &self.state,
             &self.snapshot_tx,
@@ -692,19 +693,23 @@ impl Drop for NetworkProfileService {
 /// Reads and, when a conclusive new diagnosis supersedes a previous dismissed blocking state,
 /// clears `networkBlockingDismissedFingerprint` outside `NetworkProfileService::state`.
 fn reconcile_dismissed_fingerprint(
-    config_manager: &ConfigManager,
+    state_manager: &StateManager,
     diagnosis: NetworkDiagnosis,
 ) -> (String, String) {
     let fingerprint = diagnosis.fingerprint();
-    let stored = config_manager
+    let stored = state_manager
         .current()
+        .platform
+        .windows
         .network_blocking_dismissed_fingerprint;
     let effective_stored =
         if diagnosis.is_conclusive() && !stored.is_empty() && stored != fingerprint {
-            match config_manager.update_fields(&[(
-                DISMISSED_FINGERPRINT_KEY,
-                ConfigValue::String(String::new()),
-            )]) {
+            match state_manager.update(|st| {
+                st.platform
+                    .windows
+                    .network_blocking_dismissed_fingerprint
+                    .clear();
+            }) {
                 Ok(_) => String::new(),
                 Err(err) => {
                     tracing::warn!(
@@ -858,7 +863,7 @@ fn default_open_windows_network_settings() -> Result<(), String> {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use crosspaste_app::config::{AppConfig, ConfigManager, ConfigValue, JsonConfigStore};
+    use crosspaste_app::state::{AppState, JsonStateStore, STATE_FILE_NAME, StateManager};
 
     use super::*;
     use crate::notifications::{NotificationListener, UiNotification};
@@ -881,7 +886,7 @@ mod tests {
     ) -> (
         tempfile::TempDir,
         tokio::runtime::Runtime,
-        Arc<ConfigManager>,
+        Arc<StateManager>,
         Arc<NotificationService>,
         Arc<LocalizationService>,
     ) {
@@ -891,23 +896,21 @@ mod tests {
             .enable_all()
             .build()
             .expect("runtime");
-        let store = Arc::new(JsonConfigStore::new(dir.path().join("appConfig.json")));
-        let config_manager = Arc::new(ConfigManager::new(store, AppConfig::default()));
+        let store = Arc::new(JsonStateStore::new(dir.path().join(STATE_FILE_NAME)));
+        let state_manager = Arc::new(StateManager::new(store, AppState::default()));
         if !stored_fingerprint.is_empty() {
-            config_manager
-                .update_fields(&[(
-                    DISMISSED_FINGERPRINT_KEY,
-                    ConfigValue::String(stored_fingerprint.to_owned()),
-                )])
+            let fp = stored_fingerprint.to_owned();
+            state_manager
+                .update(|st| st.platform.windows.network_blocking_dismissed_fingerprint = fp)
                 .expect("seed fingerprint");
         }
         let notifications = Arc::new(NotificationService::new(rt.handle().clone()));
         let localization = Arc::new(LocalizationService::new(Some("en"), rt.handle().clone()));
-        (dir, rt, config_manager, notifications, localization)
+        (dir, rt, state_manager, notifications, localization)
     }
 
     fn new_service(
-        config_manager: Arc<ConfigManager>,
+        state_manager: Arc<StateManager>,
         notifications: Arc<NotificationService>,
         localization: Arc<LocalizationService>,
         handle: Handle,
@@ -915,7 +918,7 @@ mod tests {
     ) -> Arc<NetworkProfileService> {
         NetworkProfileService::new_with_hooks(
             true,
-            config_manager,
+            state_manager,
             notifications,
             localization,
             handle,
@@ -927,9 +930,11 @@ mod tests {
         )
     }
 
-    fn stored_fingerprint(config_manager: &ConfigManager) -> String {
-        config_manager
+    fn stored_fingerprint(state_manager: &StateManager) -> String {
+        state_manager
             .current()
+            .platform
+            .windows
             .network_blocking_dismissed_fingerprint
     }
 
@@ -1238,25 +1243,31 @@ mod tests {
 
     #[test]
     fn slow_dismiss_warning_write_cannot_clobber_concurrent_network_recovery() {
-        use crosspaste_app::config::ConfigStore;
+        use crosspaste_app::state::StateStore;
         use std::sync::Condvar;
 
-        struct PausableConfigStore {
-            inner: JsonConfigStore,
+        struct PausableStateStore {
+            inner: JsonStateStore,
             pause_value: String,
             gate: Arc<(Mutex<(bool, bool)>, Condvar)>, // (entered, released)
         }
 
-        impl ConfigStore for PausableConfigStore {
-            fn load(&self) -> std::io::Result<AppConfig> {
+        impl StateStore for PausableStateStore {
+            fn load(&self) -> std::io::Result<AppState> {
                 self.inner.load()
             }
 
-            fn update_fields(&self, updates: &[(&str, ConfigValue)]) -> std::io::Result<AppConfig> {
-                let should_pause = updates.iter().any(|(key, val)| {
-                    *key == DISMISSED_FINGERPRINT_KEY
-                        && matches!(val, ConfigValue::String(s) if *s == self.pause_value)
-                });
+            fn update(
+                &self,
+                mutator: &mut (dyn FnMut(&mut AppState) -> std::io::Result<()> + Send),
+            ) -> std::io::Result<AppState> {
+                let mut probe = self.inner.load()?;
+                mutator(&mut probe)?;
+                let should_pause = probe
+                    .platform
+                    .windows
+                    .network_blocking_dismissed_fingerprint
+                    == self.pause_value;
                 if should_pause {
                     let (lock, cv) = &*self.gate;
                     let mut state = lock.lock().unwrap();
@@ -1266,7 +1277,14 @@ mod tests {
                         state = cv.wait(state).unwrap();
                     }
                 }
-                self.inner.update_fields(updates)
+                let next_fp = probe
+                    .platform
+                    .windows
+                    .network_blocking_dismissed_fingerprint;
+                self.inner.update(&mut |st| {
+                    st.platform.windows.network_blocking_dismissed_fingerprint = next_fp.clone();
+                    Ok(())
+                })
             }
         }
 
@@ -1277,12 +1295,12 @@ mod tests {
             .build()
             .unwrap();
         let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
-        let store = Arc::new(PausableConfigStore {
-            inner: JsonConfigStore::new(dir.path().join("appConfig.json")),
+        let store = Arc::new(PausableStateStore {
+            inner: JsonStateStore::new(dir.path().join(STATE_FILE_NAME)),
             pause_value: PUBLIC_BLOCKING.fingerprint(),
             gate: gate.clone(),
         });
-        let cfg = Arc::new(ConfigManager::new(store, AppConfig::default()));
+        let cfg = Arc::new(StateManager::new(store, AppState::default()));
         let notif = Arc::new(NotificationService::new(rt.handle().clone()));
         let i18n = Arc::new(LocalizationService::new(Some("en"), rt.handle().clone()));
         let next_diagnosis = Arc::new(Mutex::new(PUBLIC_BLOCKING));

@@ -66,7 +66,7 @@ impl PasteRouting {
         self.config_manager
             .as_ref()
             .map_or(self.max_non_file_bytes, |m| {
-                non_file_limit_bytes(m.current().max_non_file_paste_size)
+                non_file_limit_bytes(m.current().sync.max_non_file_paste_size_mib)
             })
     }
     pub fn with_paste_sync(mut self, paste_sync: Arc<PasteSyncService>) -> Self {

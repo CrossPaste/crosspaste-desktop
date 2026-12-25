@@ -55,9 +55,9 @@ impl PasteSyncQueue {
     }
 
     pub fn live_enable_relay(&self) -> bool {
-        self.config_manager
-            .as_ref()
-            .map_or(self.enable_relay, |m| m.current().enable_clipboard_relay)
+        self.config_manager.as_ref().map_or(self.enable_relay, |m| {
+            m.current().sync.enable_clipboard_relay
+        })
     }
 
     /// Disables local auto-sync enqueueing (used when sync degrades to unavailable in GUI mode).

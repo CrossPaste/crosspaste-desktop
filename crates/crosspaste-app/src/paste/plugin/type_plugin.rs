@@ -553,7 +553,7 @@ impl PasteTypePlugin for DesktopFilesTypePlugin {
             .config_manager
             .as_ref()
             .map_or(self.max_backup_file_size, |m| {
-                m.current().max_backup_file_size
+                m.current().sync.max_backup_file_size_mib
             });
         let max_backup_file_size = max_backup_mib.saturating_mul(1024 * 1024);
         let copy_size_exceeding =

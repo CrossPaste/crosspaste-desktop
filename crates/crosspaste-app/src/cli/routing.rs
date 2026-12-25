@@ -22,13 +22,12 @@ use crosspaste_storage::path::UserDataPathProvider;
 use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
 use tokio::sync::{Semaphore, mpsc};
 use tracing::warn;
 
 use crate::app_startup::sync_launch_at_login_from_config;
-use crate::clean::CLEAN_TIME_OPTIONS;
-use crate::config::{AppConfig, ConfigManager, ConfigValue};
+use crate::config::ConfigManager;
+use crate::config::cli_keys::{apply_cli_config_set, blocked_key_hint, resolve_cli_key};
 use crate::paste::paste_release_service::PasteReleaseService;
 use crate::paste::pasteboard_service::PasteboardService;
 use crate::rendering::OpenGraphScheduler;
@@ -57,11 +56,6 @@ const WATCH_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const CLI_TEXT_IDENTIFIER: &str = "text/plain";
 const MAX_CLI_JSON_BODY_BYTES: usize = 128 * 1024 * 1024;
 const JSON_BODY_METADATA_OVERHEAD_BYTES: usize = 64 * 1024;
-const MIN_STORAGE_MIB: i64 = 256;
-const MIN_CLEANUP_PERCENTAGE: i64 = 10;
-const MAX_CLEANUP_PERCENTAGE: i64 = 50;
-const MIN_SEARCH_WINDOW_HEIGHT: i64 = 250;
-const MAX_SEARCH_WINDOW_HEIGHT: i64 = 420;
 
 /// Kotlin `PasteTag.colors` palette for new tags created via CLI.
 const TAG_COLORS: [i64; 8] = [
@@ -73,32 +67,6 @@ const TAG_COLORS: [i64; 8] = [
     0xFFAF_52DE,
     0xFFFF_2D55,
     0xFF8E_8E93,
-];
-
-/// Config keys that require multi-step workflows (migration, restart, service lifecycle) and
-/// therefore cannot be mutated through generic `PUT /cli/config`.
-const CLI_BLOCKED_CONFIG_KEYS: [(&str, &str); 6] = [
-    (
-        "storagePath",
-        "use the storage settings in the app instead.",
-    ),
-    (
-        "useDefaultStoragePath",
-        "use the storage settings in the app instead.",
-    ),
-    ("port", "the sync port is managed automatically by the app."),
-    (
-        "enablePasteboardListening",
-        "use the pasteboard controls in the app instead.",
-    ),
-    (
-        "enableMcpServer",
-        "use the MCP server settings in the app instead.",
-    ),
-    (
-        "mcpServerPort",
-        "use the MCP server settings in the app instead.",
-    ),
 ];
 
 #[derive(Clone)]
@@ -249,8 +217,8 @@ async fn handle_status(State(state): State<CliRouterState>) -> Response {
             app_version: state.app_info.app_version.clone(),
             app_instance_id: state.app_info.app_instance_id.clone(),
             api_version: CLI_API_VERSION,
-            port: config.port,
-            pasteboard_listening: config.enable_pasteboard_listening,
+            port: i32::from(config.sync.port),
+            pasteboard_listening: config.pasteboard.listening,
             device_count,
             paste_count,
         })
@@ -476,7 +444,11 @@ async fn handle_paste_update(
         Ok(id) => id,
         Err((status, message)) => return msg(status, message),
     };
-    let max_mb = state.config_manager.current().max_non_file_paste_size;
+    let max_mb = state
+        .config_manager
+        .current()
+        .sync
+        .max_non_file_paste_size_mib;
     let request: CliPasteUpdateRequest = match read_bounded_json(body, max_mb, "Content").await {
         Ok(req) => req,
         Err((status, message)) => return msg(status, message),
@@ -581,7 +553,11 @@ async fn handle_paste_delete(
 }
 
 async fn handle_copy(State(state): State<CliRouterState>, body: Body) -> Response {
-    let max_mb = state.config_manager.current().max_non_file_paste_size;
+    let max_mb = state
+        .config_manager
+        .current()
+        .sync
+        .max_non_file_paste_size_mib;
     let request: CliCopyRequest = match read_bounded_json(body, max_mb, "Text").await {
         Ok(req) => req,
         Err((status, message)) => return msg(status, message),
@@ -1047,10 +1023,14 @@ async fn handle_config_set(
     State(state): State<CliRouterState>,
     Json(request): Json<CliConfigSetRequest>,
 ) -> Response {
-    if let Some((_, hint)) = CLI_BLOCKED_CONFIG_KEYS
-        .iter()
-        .find(|(blocked, _)| *blocked == request.key)
-    {
+    let Some(resolved) = resolve_cli_key(&request.key) else {
+        return msg(
+            StatusCode::BAD_REQUEST,
+            format!("Unknown config key: '{}'.", request.key),
+        );
+    };
+
+    if let Some(hint) = blocked_key_hint(resolved) {
         return msg(
             StatusCode::BAD_REQUEST,
             format!(
@@ -1060,90 +1040,46 @@ async fn handle_config_set(
         );
     }
 
-    if request.key == "enableAutoStartUp" && !state.supports_paste_copy.load(Ordering::Acquire) {
+    let canonical = resolved.canonical_path();
+    if canonical == "general.enableAutoStartUp"
+        && !state.supports_paste_copy.load(Ordering::Acquire)
+    {
         return msg(
             StatusCode::BAD_REQUEST,
-            "Config key 'enableAutoStartUp' cannot be changed via the CLI in headless mode; use the desktop app settings instead.",
+            format!(
+                "Config key '{}' cannot be changed via the CLI in headless mode; use the desktop app settings instead.",
+                request.key
+            ),
         );
     }
 
-    let current = state.config_manager.current();
-    let Ok(Value::Object(current_map)) = serde_json::to_value(&current) else {
-        return msg(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to inspect configuration.",
-        );
-    };
-
-    let Some(existing) = current_map.get(&request.key) else {
-        return msg(
-            StatusCode::BAD_REQUEST,
-            format!("Unknown config key: '{}'.", request.key),
-        );
-    };
-
-    let Some(parsed) = parse_config_value(existing, &request.key, &request.value) else {
-        return msg(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "Invalid value '{}' for config key '{}'.",
-                request.value, request.key
-            ),
-        );
-    };
-
-    let parsed = match validate_config_value(&request.key, parsed) {
-        Ok(validated) => validated,
-        Err(reason) => return msg(StatusCode::BAD_REQUEST, reason),
-    };
-
-    // Validate the candidate deserializes cleanly into AppConfig before persisting.
-    let mut candidate_map = current_map.clone();
-    let candidate_json_val = config_value_to_json(&parsed);
-    candidate_map.insert(request.key.clone(), candidate_json_val.clone());
-    let Ok(candidate_cfg) = serde_json::from_value::<AppConfig>(Value::Object(candidate_map))
-    else {
-        return msg(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "Invalid value '{}' for config key '{}'.",
-                request.value, request.key
-            ),
-        );
-    };
-    let observed_candidate = serde_json::to_value(&candidate_cfg)
-        .ok()
-        .and_then(|v| v.get(&request.key).cloned());
-    if observed_candidate.as_ref() != Some(&candidate_json_val) {
-        return msg(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "Invalid value '{}' for config key '{}'.",
-                request.value, request.key
-            ),
-        );
+    // Dry-run validation against a clone before acquiring blocking disk I/O so invalid values
+    // fail fast with HTTP 400.
+    let mut preview = state.config_manager.current();
+    if let Err(reason) = apply_cli_config_set(&mut preview, resolved, &request.value) {
+        return msg(StatusCode::BAD_REQUEST, reason);
     }
 
     let config_manager = state.config_manager.clone();
-    let key = request.key.clone();
-    let parsed_for_write = parsed.clone();
+    let req_key = request.key.clone();
+    let req_val = request.value.clone();
     let updated = tokio::task::spawn_blocking(move || {
-        config_manager.update_fields(&[(key.as_str(), parsed_for_write)])
+        config_manager.try_update_with_revision(|cfg| {
+            let resolved = resolve_cli_key(&req_key).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Unknown config key: '{req_key}'."),
+                )
+            })?;
+            apply_cli_config_set(cfg, resolved, &req_val)
+                .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidInput, reason))
+        })
     })
     .await;
 
     match updated {
-        Ok(Ok(after)) => {
-            let observed = serde_json::to_value(&after)
-                .ok()
-                .and_then(|v| v.get(&request.key).cloned());
-            if observed.as_ref() != Some(&candidate_json_val) {
-                return msg(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Config '{}' was not applied.", request.key),
-                );
-            }
-            if request.key == "enableAutoStartUp"
+        Ok(Ok(_)) => {
+            if canonical == "general.enableAutoStartUp"
                 && state.apply_launch_at_login.load(Ordering::Acquire)
             {
                 let config_manager = state.config_manager.clone();
@@ -1152,84 +1088,20 @@ async fn handle_config_set(
                 })
                 .await;
             }
-            msg(
-                StatusCode::OK,
-                format!("Config '{}' set to '{}'.", request.key, request.value),
-            )
+            let summary = match resolved.used_alias() {
+                Some(alias) => format!(
+                    "Config '{canonical}' (alias '{alias}') set to '{}'.",
+                    request.value
+                ),
+                None => format!("Config '{canonical}' set to '{}'.", request.value),
+            };
+            msg(StatusCode::OK, summary)
+        }
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::InvalidInput => {
+            msg(StatusCode::BAD_REQUEST, err.to_string())
         }
         Ok(Err(err)) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         Err(err) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-    }
-}
-
-fn validate_config_value(key: &str, value: ConfigValue) -> Result<ConfigValue, String> {
-    match (key, &value) {
-        ("maxStorage", ConfigValue::Int(v)) if *v < MIN_STORAGE_MIB => Err(format!(
-            "Config 'maxStorage' must be at least {MIN_STORAGE_MIB} MiB (set 'enableThresholdCleanup' to false to disable threshold cleanup)."
-        )),
-        ("cleanupPercentage", ConfigValue::Int(v))
-            if !(MIN_CLEANUP_PERCENTAGE..=MAX_CLEANUP_PERCENTAGE).contains(v) =>
-        {
-            Err(format!(
-                "Config 'cleanupPercentage' must be between {MIN_CLEANUP_PERCENTAGE} and {MAX_CLEANUP_PERCENTAGE}."
-            ))
-        }
-        ("searchWindowHeight", ConfigValue::Int(v))
-            if !(MIN_SEARCH_WINDOW_HEIGHT..=MAX_SEARCH_WINDOW_HEIGHT).contains(v) =>
-        {
-            Err(format!(
-                "Config 'searchWindowHeight' must be between {MIN_SEARCH_WINDOW_HEIGHT} and {MAX_SEARCH_WINDOW_HEIGHT}."
-            ))
-        }
-        ("imageCleanTimeIndex" | "fileCleanTimeIndex", ConfigValue::Int(v))
-            if *v < 0 || *v >= CLEAN_TIME_OPTIONS.len() as i64 =>
-        {
-            Err(format!(
-                "Config '{key}' must be between 0 and {}.",
-                CLEAN_TIME_OPTIONS.len() - 1
-            ))
-        }
-        ("maxNonFilePasteSize" | "maxSyncFileSize", ConfigValue::Int(v)) if *v < 1 => {
-            Err(format!("Config '{key}' must be at least 1 MiB."))
-        }
-        ("maxBackupFileSize", ConfigValue::Int(v)) if *v < 0 => {
-            Err("Config 'maxBackupFileSize' must be at least 0 MiB.".into())
-        }
-        ("pastePanelButtonSize", ConfigValue::String(s)) => {
-            match s.trim().to_ascii_lowercase().as_str() {
-                "normal" => Ok(ConfigValue::String("normal".into())),
-                "small" => Ok(ConfigValue::String("small".into())),
-                _ => Err("Config 'pastePanelButtonSize' must be 'normal' or 'small'.".into()),
-            }
-        }
-        ("proxyType", ConfigValue::String(s)) => match s.trim().to_ascii_uppercase().as_str() {
-            "HTTP" => Ok(ConfigValue::String("HTTP".into())),
-            "SOCKS" => Ok(ConfigValue::String("SOCKS".into())),
-            _ => Err("Config 'proxyType' must be 'HTTP' or 'SOCKS'.".into()),
-        },
-        _ => Ok(value),
-    }
-}
-
-fn parse_config_value(existing: &Value, key: &str, raw: &str) -> Option<ConfigValue> {
-    match existing {
-        Value::Bool(_) => match raw.to_ascii_lowercase().as_str() {
-            "true" => Some(ConfigValue::Bool(true)),
-            "false" => Some(ConfigValue::Bool(false)),
-            _ => None,
-        },
-        Value::Number(_) => raw.parse::<i64>().ok().map(ConfigValue::Int),
-        Value::String(_) => Some(ConfigValue::String(raw.to_owned())),
-        Value::Null if key == "language" => Some(ConfigValue::String(raw.to_owned())),
-        _ => None,
-    }
-}
-
-fn config_value_to_json(val: &ConfigValue) -> Value {
-    match val {
-        ConfigValue::Bool(v) => Value::Bool(*v),
-        ConfigValue::Int(v) => Value::Number((*v).into()),
-        ConfigValue::String(v) => Value::String(v.clone()),
     }
 }
 

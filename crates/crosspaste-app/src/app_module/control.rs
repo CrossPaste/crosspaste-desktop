@@ -71,7 +71,7 @@ impl ControlSubsystem {
         ));
 
         let mcp_server = Arc::new(DesktopMcpServer::new(
-            bootstrap.config.mcp_server_port,
+            i32::from(bootstrap.config.mcp.port),
             app_info.clone(),
             storage.paste_dao.clone(),
             storage.paste_tag_dao.clone(),
@@ -153,7 +153,7 @@ impl ControlSubsystem {
     }
 
     pub(super) async fn start_mcp_if_enabled(&self, storage: &StorageContext) {
-        if storage.config_manager.current().enable_mcp_server
+        if storage.config_manager.current().mcp.enabled
             && let Err(error) = self.mcp_server.start().await
         {
             tracing::warn!(%error, "MCP server failed to start on launch");

@@ -12,9 +12,18 @@ use crate::app_info_factory::create_app_info;
 use crate::bootstrap::Bootstrap;
 use crate::config::AppConfig;
 use crate::routing::paste::PasteRouting;
+use crate::state::AppState;
 use crate::sync::push_session_manager::PushSessionManager;
 
 use super::AppModule;
+
+fn test_app_config() -> AppConfig {
+    let mut cfg = AppConfig::default();
+    cfg.sync.port = 0;
+    cfg.sync.enable_discovery = false;
+    cfg.pasteboard.listening = false;
+    cfg
+}
 
 /// A started module serves the pairing routes on the port it reports, and stops serving on
 /// shutdown. No platform key store is touched: the key pair is generated here.
@@ -27,12 +36,8 @@ async fn starts_serves_and_shuts_down() {
         app_instance_id: "module-test".into(),
         secure_key_pair: SecureKeyPair::generate(),
         tls_identity: TlsIdentity::generate(),
-        config: AppConfig {
-            port: 0,
-            enable_discovery: false,
-            enable_pasteboard_listening: false,
-            ..AppConfig::default()
-        },
+        config: test_app_config(),
+        state: AppState::default(),
     })
     .unwrap();
     let pid_path = data_dir.path().join(crate::pid_file::PID_FILE_NAME);
@@ -137,12 +142,8 @@ async fn shutdown_tells_peers_over_their_session_before_closing_it() {
         app_instance_id: "module-test".into(),
         secure_key_pair: key_pair,
         tls_identity: TlsIdentity::generate(),
-        config: AppConfig {
-            port: 0,
-            enable_discovery: false,
-            enable_pasteboard_listening: false,
-            ..AppConfig::default()
-        },
+        config: test_app_config(),
+        state: AppState::default(),
     })
     .unwrap();
     app.start().await.unwrap();
@@ -221,12 +222,8 @@ async fn files_from_an_extension_are_pulled_over_its_session() {
         app_instance_id: "module-test".into(),
         secure_key_pair: key_pair,
         tls_identity: TlsIdentity::generate(),
-        config: AppConfig {
-            port: 0,
-            enable_discovery: false,
-            enable_pasteboard_listening: false,
-            ..AppConfig::default()
-        },
+        config: test_app_config(),
+        state: AppState::default(),
     })
     .unwrap();
     let port = app.start().await.unwrap();
@@ -282,12 +279,8 @@ async fn starts_when_interrupted_receive_cleanup_fails() {
         app_instance_id: "module-test".into(),
         secure_key_pair: SecureKeyPair::generate(),
         tls_identity: TlsIdentity::generate(),
-        config: AppConfig {
-            port: 0,
-            enable_discovery: false,
-            enable_pasteboard_listening: false,
-            ..AppConfig::default()
-        },
+        config: test_app_config(),
+        state: AppState::default(),
     })
     .unwrap();
     let database = Arc::new(Database::open(&data_dir.path().join(DB_NAME)).unwrap());
@@ -366,6 +359,7 @@ async fn sends_a_loaded_local_file_only_to_a_connected_peer_with_permission() {
         secure_key_pair: SecureKeyPair::generate(),
         tls_identity: TlsIdentity::generate(),
         config: AppConfig::default(),
+        state: AppState::default(),
     })
     .unwrap();
     let info = receiver
@@ -515,12 +509,8 @@ async fn tls_init_error_degrades_gracefully_in_gui_and_errors_in_headless() {
             app_instance_id: "tls-fallback-test".into(),
             secure_key_pair: SecureKeyPair::generate(),
             tls_identity: TlsIdentity::generate(),
-            config: AppConfig {
-                port: 0,
-                enable_discovery: false,
-                enable_pasteboard_listening: false,
-                ..AppConfig::default()
-            },
+            config: test_app_config(),
+            state: AppState::default(),
         })
         .unwrap();
         app.sync

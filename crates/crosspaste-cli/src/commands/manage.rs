@@ -211,12 +211,11 @@ pub(super) async fn cmd_config(ctx: CliRunContext, args: ConfigArgs) -> u8 {
                 } else {
                     println!("Configuration:");
                     println!();
-                    let mut entries: Vec<(&String, &Value)> = config.iter().collect();
-                    entries.sort_by(|a, b| a.0.cmp(b.0));
-                    let max_len = entries.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
-                    for (k, v) in entries {
+                    let flat = crosspaste_app::config::cli_keys::flatten_config_json(&config);
+                    let max_len = flat.keys().map(String::len).max().unwrap_or(0);
+                    for (k, v) in flat {
                         let rendered = match v {
-                            Value::String(s) => s.clone(),
+                            Value::String(s) => s,
                             other => other.to_string(),
                         };
                         println!("  {k:<max_len$}  {rendered}");

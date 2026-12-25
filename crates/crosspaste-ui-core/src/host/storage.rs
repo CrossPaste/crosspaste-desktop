@@ -87,7 +87,7 @@ impl AppHost {
     }
 
     /// Stops all services, closes SQLite, migrates managed storage into `target_path` while still
-    /// holding `app.lock`, updates `appConfig.json`, removes origin storage directories, and
+    /// holding `app.lock`, updates `config.json`, removes origin storage directories, and
     /// releases `app.lock` so the shell can relaunch the application cleanly.
     ///
     /// Waits for any in-flight import, export, or untagged-cleanup operation to finish first and

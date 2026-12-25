@@ -38,7 +38,7 @@ fn sync_launch_at_login_with(config_manager: &ConfigManager, apply: impl FnOnce(
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let enabled = config_manager.current().enable_auto_start_up;
+    let enabled = config_manager.current().general.enable_auto_start_up;
     apply(enabled);
 }
 
@@ -1008,16 +1008,12 @@ mod tests {
         use std::sync::Arc;
         use std::sync::mpsc;
 
-        use crate::config::{AppConfig, ConfigValue};
+        use crate::config::AppConfig;
 
         let dir = tempfile::tempdir().unwrap();
-        let mgr = Arc::new(ConfigManager::for_user_dir(
-            dir.path(),
-            AppConfig {
-                enable_auto_start_up: true,
-                ..AppConfig::default()
-            },
-        ));
+        let mut initial = AppConfig::default();
+        initial.general.enable_auto_start_up = true;
+        let mgr = Arc::new(ConfigManager::for_user_dir(dir.path(), initial));
 
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -1035,7 +1031,7 @@ mod tests {
 
         // Wait until first sync holds the lock, then commit `false` and start a second sync.
         entered_rx.recv().unwrap();
-        mgr.update_fields(&[("enableAutoStartUp", ConfigValue::Bool(false))])
+        mgr.update(|c| c.general.enable_auto_start_up = false)
             .unwrap();
 
         let mgr_b = mgr.clone();

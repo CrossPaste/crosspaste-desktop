@@ -160,17 +160,16 @@ where
 }
 
 fn make_app_config(port: u16, enable_encrypt_sync: bool) -> AppConfig {
-    AppConfig {
-        port: i32::from(port),
-        enable_discovery: false,
-        enable_pasteboard_listening: false,
-        enable_auto_start_up: false,
-        enable_url_preview: false,
-        enable_encrypt_sync,
-        enable_auto_paste_pull: false,
-        max_backup_file_size: 100,
-        ..AppConfig::default()
-    }
+    let mut cfg = AppConfig::default();
+    cfg.sync.port = port;
+    cfg.sync.enable_discovery = false;
+    cfg.pasteboard.listening = false;
+    cfg.general.enable_auto_start_up = false;
+    cfg.general.enable_url_preview = false;
+    cfg.sync.enable_encrypt_sync = enable_encrypt_sync;
+    cfg.sync.enable_auto_paste_pull = false;
+    cfg.sync.max_backup_file_size_mib = 100;
+    cfg
 }
 
 /// Records every HTTP/WebSocket request that reaches a test server's Axum router (after TCP
@@ -330,7 +329,7 @@ impl FullNode {
         let network_interface_service = Arc::new(NetworkInterfaceService::with_enumerate(
             DiscoverySelection {
                 enable_discovery: false,
-                use_network_interfaces: "[]".into(),
+                network_interfaces: Vec::new(),
             },
             Box::new(move || interfaces.clone()),
         ));
@@ -362,7 +361,7 @@ impl FullNode {
             .with_progress_manager(sync_progress.clone()),
         );
         let (paste_sync_queue, sync_queue) =
-            PasteSyncQueue::new(config.enable_clipboard_relay, None);
+            PasteSyncQueue::new(config.sync.enable_clipboard_relay, None);
         let (ws_inbound_paste, ws_inbound_paste_rx) = WsInboundPasteChannel::new();
 
         let paste_release_service = Arc::new(
@@ -370,7 +369,7 @@ impl FullNode {
                 paste_dao.clone(),
                 paths.clone(),
                 process_plugins_with_hooks(
-                    non_file_limit_bytes(config.max_non_file_paste_size),
+                    non_file_limit_bytes(config.sync.max_non_file_paste_size_mib),
                     None,
                     paths.clone(),
                     None,
@@ -540,7 +539,7 @@ impl FullNode {
                 id.to_owned(),
                 sync_manager.clone(),
                 paste_dao.clone(),
-                config.max_non_file_paste_size,
+                config.sync.max_non_file_paste_size_mib,
                 push_sessions,
             )
             .with_paste_sync(paste_sync.clone())

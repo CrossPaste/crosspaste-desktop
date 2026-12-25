@@ -721,11 +721,9 @@ async fn file_push_follows_kotlin_chunk_order_and_retries_missing_or_failed_chun
     let base = crosspaste_storage::path::normalize_windows_verbatim_path(
         &external.path().canonicalize().unwrap(),
     );
-    let config = AppConfig {
-        max_backup_file_size: 1,
-        large_file_destination_path: base.to_str().unwrap().into(),
-        ..AppConfig::default()
-    };
+    let mut config = AppConfig::default();
+    config.sync.max_backup_file_size_mib = 1;
+    config.sync.large_file_destination_path = base.to_str().unwrap().into();
     let f = Fixture::with_config(false, false, &config, None).await;
     let directory = FileInfoTree::Dir {
         tree: [("z".into(), file(3)), ("a".into(), file(4))]
@@ -922,11 +920,9 @@ async fn external_push_rejects_replacement_before_write_or_finalization() {
         let base = crosspaste_storage::path::normalize_windows_verbatim_path(
             &external.path().canonicalize().unwrap(),
         );
-        let config = AppConfig {
-            max_backup_file_size: 0,
-            large_file_destination_path: base.to_str().unwrap().into(),
-            ..AppConfig::default()
-        };
+        let mut config = AppConfig::default();
+        config.sync.max_backup_file_size_mib = 0;
+        config.sync.large_file_destination_path = base.to_str().unwrap().into();
         let f = Fixture::with_config(false, false, &config, None).await;
         let data = paste(
             25,
@@ -1005,11 +1001,9 @@ async fn push_falls_back_to_downloads_only_above_the_backup_limit() {
     );
     let unavailable = base.join("unmounted");
     let downloads = base.join("Downloads");
-    let config = AppConfig {
-        max_backup_file_size: 1,
-        large_file_destination_path: unavailable.to_str().unwrap().into(),
-        ..AppConfig::default()
-    };
+    let mut config = AppConfig::default();
+    config.sync.max_backup_file_size_mib = 1;
+    config.sync.large_file_destination_path = unavailable.to_str().unwrap().into();
     let push = Fixture::with_config(false, false, &config, Some(downloads.clone())).await;
 
     for (id, size) in [(1, CHUNK_SIZE - 1), (2, CHUNK_SIZE)] {
@@ -1067,10 +1061,8 @@ async fn secure_image_push_survives_a_permission_change_and_confirms_after_resta
     let base = crosspaste_storage::path::normalize_windows_verbatim_path(
         &external.path().canonicalize().unwrap(),
     );
-    let config = AppConfig {
-        large_file_destination_path: base.to_str().unwrap().into(),
-        ..AppConfig::default()
-    };
+    let mut config = AppConfig::default();
+    config.sync.large_file_destination_path = base.to_str().unwrap().into();
     let f = Fixture::with_config(true, false, &config, None).await;
     let bytes = b"image fixture";
     let mut paste = paste(21, true, [("clip.png", file(bytes.len()))]);

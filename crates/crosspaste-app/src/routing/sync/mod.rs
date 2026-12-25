@@ -89,7 +89,7 @@ impl SyncRouting {
         self.config_manager
             .as_ref()
             .map_or(self.enable_remote_show_pairing_code, |m| {
-                m.current().enable_remote_show_pairing_code
+                m.current().sync.enable_remote_show_pairing_code
             })
     }
 

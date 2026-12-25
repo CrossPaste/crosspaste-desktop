@@ -900,31 +900,31 @@ async fn local_capture_caches_source_app_icon_once_and_skips_excluded_and_unsafe
 
 #[tokio::test(flavor = "multi_thread")]
 async fn resume_after_pause_always_skips_pre_resume_content() {
-    use crate::config::{AppConfig, ConfigManager, ConfigValue};
+    use crate::config::{AppConfig, ConfigManager};
+    use crate::state::{AppState, StateManager};
 
     let f = fixture(RECORD_PRE_LAUNCH, "[]");
     let cfg_dir = tempfile::tempdir().unwrap();
-    let manager = Arc::new(ConfigManager::for_user_dir(
+    let mut initial = AppConfig::default();
+    initial.pasteboard.listening = true;
+    initial.pasteboard.source_exclusions = vec!["1Password".into()];
+    let manager = Arc::new(ConfigManager::for_user_dir(cfg_dir.path(), initial));
+    let state_manager = Arc::new(StateManager::for_user_dir(
         cfg_dir.path(),
-        AppConfig {
-            enable_pasteboard_listening: true,
-            source_exclusions: r#"["1Password"]"#.into(),
-            ..AppConfig::default()
-        },
+        AppState::default(),
     ));
     f.service.attach_config_manager(&manager);
+    f.service.attach_state_manager(&state_manager);
 
     // Initial active copy establishes change_count = 1.
     f.pasteboard.copy("initial");
     assert!(poll(&f, false).await);
     assert_eq!(texts(&f), ["initial"]);
 
-    // Pause listening -> persists lastPasteboardChangeCount = 1.
-    manager
-        .update_fields(&[("enablePasteboardListening", ConfigValue::Bool(false))])
-        .unwrap();
+    // Pause listening -> persists lastPasteboardChangeCount = 1 in state.json (not config.json).
+    manager.update(|c| c.pasteboard.listening = false).unwrap();
     assert!(!poll(&f, false).await);
-    assert_eq!(manager.current().last_pasteboard_change_count, 1);
+    assert_eq!(state_manager.current().last_pasteboard_change_count, 1);
 
     // Copy from an excluded app while paused -> change_count becomes 2.
     f.pasteboard.state.lock().unwrap().app = Some("1Password".into());
@@ -933,9 +933,7 @@ async fn resume_after_pause_always_skips_pre_resume_content() {
 
     // Resume while CrossPaste is in front -> skips "secret-while-paused", syncs to 2.
     f.pasteboard.state.lock().unwrap().app = Some(APP_NAME.into());
-    manager
-        .update_fields(&[("enablePasteboardListening", ConfigValue::Bool(true))])
-        .unwrap();
+    manager.update(|c| c.pasteboard.listening = true).unwrap();
     assert!(!poll(&f, false).await);
     assert_eq!(texts(&f), ["initial"]);
 
@@ -946,20 +944,16 @@ async fn resume_after_pause_always_skips_pre_resume_content() {
     assert_eq!(texts(&f), ["after-resume-1", "initial"]);
 
     // Pause and resume with NO clipboard change -> must not duplicate.
-    manager
-        .update_fields(&[("enablePasteboardListening", ConfigValue::Bool(false))])
-        .unwrap();
+    manager.update(|c| c.pasteboard.listening = false).unwrap();
     assert!(!poll(&f, false).await);
-    manager
-        .update_fields(&[("enablePasteboardListening", ConfigValue::Bool(true))])
-        .unwrap();
+    manager.update(|c| c.pasteboard.listening = true).unwrap();
     assert!(!poll(&f, false).await);
     assert_eq!(texts(&f), ["after-resume-1", "initial"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn live_source_exclusion_updates_take_effect_without_restart() {
-    use crate::config::{AppConfig, ConfigManager, ConfigValue};
+    use crate::config::{AppConfig, ConfigManager};
 
     let f = fixture(RECORD_PRE_LAUNCH, "[]");
     let cfg_dir = tempfile::tempdir().unwrap();
@@ -975,22 +969,16 @@ async fn live_source_exclusion_updates_take_effect_without_restart() {
     assert_eq!(texts(&f), ["before-exclude"]);
 
     manager
-        .update_fields(&[(
-            "sourceExclusions",
-            ConfigValue::String(r#"["Bitwarden"]"#.into()),
-        )])
+        .update(|c| c.pasteboard.source_exclusions = vec!["Bitwarden".into()])
         .unwrap();
     f.pasteboard.copy("after-exact-exclude");
     assert!(!poll(&f, false).await);
 
     manager
-        .update_fields(&[
-            ("sourceExclusions", ConfigValue::String("[]".into())),
-            (
-                "sourceExclusionPatterns",
-                ConfigValue::String(r#"["warden"]"#.into()),
-            ),
-        ])
+        .update(|c| {
+            c.pasteboard.source_exclusions.clear();
+            c.pasteboard.source_exclusion_patterns = vec!["warden".into()];
+        })
         .unwrap();
     f.pasteboard.copy("after-pattern-exclude");
     assert!(!poll(&f, false).await);
@@ -1514,11 +1502,8 @@ async fn legacy_software_compatibility_config_forwards_supplement_ansi_text_opti
     ));
     assert!(service.try_write_pasteboard_item(&item, true).await);
 
-    cm.update_fields(&[(
-        "legacySoftwareCompatibility",
-        crate::config::ConfigValue::Bool(true),
-    )])
-    .unwrap();
+    cm.update(|c| c.platform.windows.legacy_software_compatibility = true)
+        .unwrap();
     assert!(service.try_write_pasteboard_item(&item, true).await);
 
     assert_eq!(*recorded.lock().unwrap(), vec![false, true]);

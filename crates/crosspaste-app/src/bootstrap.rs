@@ -10,13 +10,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::app_lock::AppLock;
-use crate::config::{self, AppConfig, CONFIG_FILE_NAME};
+use crate::config::{self, AppConfig, LEGACY_CONFIG_FILE_NAME};
 use crate::device;
 use crate::metadata::{self, METADATA_FILE_NAME};
 use crate::paths;
 use crate::persist::OneFilePersist;
 use crate::pid_file;
 use crate::secure_store::{self, Protector, SECURE_DATA_FILE_NAME, TLS_IDENTITY_FILE_NAME};
+use crate::state::AppState;
 use crosspaste_crypto::{SecureKeyPair, TlsIdentity};
 
 /// What startup resolved.
@@ -26,8 +27,10 @@ pub struct Bootstrap {
     pub app_instance_id: String,
     pub secure_key_pair: SecureKeyPair,
     pub tls_identity: TlsIdentity,
-    /// `appConfig.json`, read once at startup.
+    /// Structured `config.json` (v2), loaded/migrated once at startup.
     pub config: AppConfig,
+    /// Separated internal runtime state (`state.json` v1), loaded/migrated once at startup.
+    pub state: AppState,
 }
 
 /// Startup failure for [`bootstrap_single_instance`], distinguishing an already-running
@@ -151,15 +154,15 @@ fn bootstrap_in(
     quarantine_corrupt_config: bool,
 ) -> io::Result<Bootstrap> {
     create_dir(&user_dir)?;
-    let config_persist = OneFilePersist::new(user_dir.join(CONFIG_FILE_NAME));
+    let legacy_config_persist = OneFilePersist::new(user_dir.join(LEGACY_CONFIG_FILE_NAME));
     let metadata_persist = OneFilePersist::new(user_dir.join(METADATA_FILE_NAME));
 
-    metadata::migrate_app_instance_id_if_needed(&metadata_persist, &config_persist)?;
+    metadata::migrate_app_instance_id_if_needed(&metadata_persist, &legacy_config_persist)?;
     let app_instance_id = metadata::load_or_create_app_instance_id(&metadata_persist, create_id)?;
-    let app_config = if quarantine_corrupt_config {
-        config::load_app_config(&config_persist)
+    let (app_config, app_state) = if quarantine_corrupt_config {
+        config::load_or_migrate_owner(&user_dir)?
     } else {
-        config::load_app_config_readonly(&config_persist)
+        config::load_readonly(&user_dir)
     };
     let data_dir = paths::data_dir(&paths::storage_root(&user_dir, &app_config));
     create_dir(&data_dir)?;
@@ -180,6 +183,7 @@ fn bootstrap_in(
         secure_key_pair,
         tls_identity,
         config: app_config,
+        state: app_state,
     })
 }
 
@@ -253,7 +257,7 @@ mod tests {
         let user_dir = root.path().to_path_buf();
         write(
             &user_dir,
-            CONFIG_FILE_NAME,
+            LEGACY_CONFIG_FILE_NAME,
             r#"{"appInstanceId":"legacy-id","language":"en"}"#,
         );
 
@@ -264,9 +268,9 @@ mod tests {
             read(&user_dir, METADATA_FILE_NAME),
             r#"{"appInstanceId":"legacy-id"}"#
         );
-        // The config file is not rewritten.
+        // The legacy config file is not rewritten.
         assert_eq!(
-            read(&user_dir, CONFIG_FILE_NAME),
+            read(&user_dir, LEGACY_CONFIG_FILE_NAME),
             r#"{"appInstanceId":"legacy-id","language":"en"}"#
         );
     }
@@ -278,7 +282,7 @@ mod tests {
         write(&user_dir, METADATA_FILE_NAME, "{ broken");
         write(
             &user_dir,
-            CONFIG_FILE_NAME,
+            LEGACY_CONFIG_FILE_NAME,
             r#"{"appInstanceId":"legacy-id"}"#,
         );
 
@@ -293,7 +297,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let user_dir = root.path().to_path_buf();
         write(&user_dir, METADATA_FILE_NAME, "{ broken");
-        write(&user_dir, CONFIG_FILE_NAME, r#"{"language":"en"}"#);
+        write(&user_dir, LEGACY_CONFIG_FILE_NAME, r#"{"language":"en"}"#);
 
         let bootstrap = bootstrap_in(user_dir.clone(), generated, plain, false).unwrap();
 
@@ -328,7 +332,7 @@ mod tests {
             r#"{{"appInstanceId":"id","useDefaultStoragePath":false,"storagePath":"{}"}}"#,
             live.display().to_string().replace('\\', "\\\\")
         );
-        write(&user_dir, CONFIG_FILE_NAME, &config);
+        write(&user_dir, LEGACY_CONFIG_FILE_NAME, &config);
 
         let bootstrap = bootstrap_in(user_dir.clone(), must_not_generate, plain, false).unwrap();
 
@@ -398,20 +402,22 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let user_dir = root.path().join("CrossPaste");
         fs::create_dir_all(&user_dir).unwrap();
-        write(&user_dir, CONFIG_FILE_NAME, "{ broken");
+        write(&user_dir, config::CONFIG_FILE_NAME, "{ broken");
 
         // Lock-free CLI bootstrap reads defaults without modifying or quarantining disk.
         let cli_boot = bootstrap_in(user_dir.clone(), generated, plain, false).unwrap();
         assert_eq!(cli_boot.config, crate::config::AppConfig::default());
-        assert_eq!(read(&user_dir, CONFIG_FILE_NAME), "{ broken");
-        assert!(!user_dir.join("appConfig.json.corrupt").exists());
+        assert_eq!(read(&user_dir, config::CONFIG_FILE_NAME), "{ broken");
+        assert!(!user_dir.join("config.json.corrupt").exists());
 
         // Single-instance bootstrap owns `app.lock` and quarantines the corrupt file cleanly.
         let single =
             bootstrap_single_instance_in(user_dir.clone(), must_not_generate, plain).unwrap();
         let (boot, _lock) = single.into_parts();
         assert_eq!(boot.config, crate::config::AppConfig::default());
-        assert_eq!(read(&user_dir, "appConfig.json.corrupt"), "{ broken");
-        assert_eq!(read(&user_dir, CONFIG_FILE_NAME), "{}");
+        assert_eq!(read(&user_dir, "config.json.corrupt"), "{ broken");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&read(&user_dir, config::CONFIG_FILE_NAME)).unwrap();
+        assert_eq!(parsed["schemaVersion"], config::CONFIG_SCHEMA_VERSION);
     }
 }

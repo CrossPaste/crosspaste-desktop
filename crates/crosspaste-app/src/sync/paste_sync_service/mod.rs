@@ -84,7 +84,7 @@ impl PasteSyncService {
         sessions: Arc<WsSessionManager>,
         config: &crate::config::AppConfig,
     ) -> (Self, mpsc::UnboundedReceiver<SyncJob>) {
-        let (sync_queue, incoming) = PasteSyncQueue::new(config.enable_clipboard_relay, None);
+        let (sync_queue, incoming) = PasteSyncQueue::new(config.sync.enable_clipboard_relay, None);
         (
             Self::new_with_queue(local_id, dao, peers, client, sessions, config, sync_queue),
             incoming,
@@ -106,10 +106,10 @@ impl PasteSyncService {
             peers,
             client,
             sessions,
-            config: config.paste_sync.clone(),
-            encrypt: config.enable_encrypt_sync,
-            enable_relay: config.enable_clipboard_relay,
-            max_non_file_bytes: non_file_limit_bytes(config.max_non_file_paste_size),
+            config: config.sync.paste_sync_policy(),
+            encrypt: config.sync.enable_encrypt_sync,
+            enable_relay: config.sync.enable_clipboard_relay,
+            max_non_file_bytes: non_file_limit_bytes(config.sync.max_non_file_paste_size_mib),
             retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
             http_send_timeout: HTTP_SEND_TIMEOUT,
             reverse_channel_endpoints: Mutex::default(),
@@ -177,21 +177,22 @@ impl PasteSyncService {
     }
 
     fn live_paste_sync_config(&self) -> PasteSyncConfig {
-        self.config_manager
-            .as_ref()
-            .map_or_else(|| self.config.clone(), |m| m.current().paste_sync)
+        self.config_manager.as_ref().map_or_else(
+            || self.config.clone(),
+            |m| m.current().sync.paste_sync_policy(),
+        )
     }
 
     fn live_encrypt(&self) -> bool {
         self.config_manager
             .as_ref()
-            .map_or(self.encrypt, |m| m.current().enable_encrypt_sync)
+            .map_or(self.encrypt, |m| m.current().sync.enable_encrypt_sync)
     }
 
     fn live_enable_relay(&self) -> bool {
-        self.config_manager
-            .as_ref()
-            .map_or(self.enable_relay, |m| m.current().enable_clipboard_relay)
+        self.config_manager.as_ref().map_or(self.enable_relay, |m| {
+            m.current().sync.enable_clipboard_relay
+        })
     }
 
     /// Disables local auto-sync enqueueing (used when sync degrades to unavailable in GUI mode).
@@ -246,7 +247,7 @@ impl PasteSyncService {
             .config_manager
             .as_ref()
             .map_or(self.max_non_file_bytes, |m| {
-                non_file_limit_bytes(m.current().max_non_file_paste_size)
+                non_file_limit_bytes(m.current().sync.max_non_file_paste_size_mib)
             });
         let enable_relay = self.live_enable_relay();
         let sync_queue = self.sync_queue.clone();

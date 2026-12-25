@@ -42,9 +42,12 @@ pub(super) struct FileReceiveDestination {
 impl FileReceiveDestination {
     pub(super) fn new(config: &AppConfig) -> Self {
         Self {
-            max_backup_bytes: config.max_backup_file_size.saturating_mul(1024 * 1024),
-            configured: (!config.large_file_destination_path.trim().is_empty())
-                .then(|| PathBuf::from(&config.large_file_destination_path)),
+            max_backup_bytes: config
+                .sync
+                .max_backup_file_size_mib
+                .saturating_mul(1024 * 1024),
+            configured: (!config.sync.large_file_destination_path.trim().is_empty())
+                .then(|| PathBuf::from(&config.sync.large_file_destination_path)),
             downloads: downloads_dir().ok(),
             config_manager: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
@@ -69,14 +72,17 @@ impl FileReceiveDestination {
         self.config_manager
             .get()
             .map_or(self.max_backup_bytes, |m| {
-                m.current().max_backup_file_size.saturating_mul(1024 * 1024)
+                m.current()
+                    .sync
+                    .max_backup_file_size_mib
+                    .saturating_mul(1024 * 1024)
             })
     }
 
     fn live_configured(&self) -> Option<PathBuf> {
         if let Some(manager) = self.config_manager.get() {
             let cfg = manager.current();
-            let trimmed = cfg.large_file_destination_path.trim();
+            let trimmed = cfg.sync.large_file_destination_path.trim();
             (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
         } else {
             self.configured.clone()

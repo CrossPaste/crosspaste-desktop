@@ -79,5 +79,6 @@ The Kotlin app names the Keychain entry after its environment (`crosspaste-PRODU
 | [Three-platform UI design patterns](rewrite/ui-patterns.md) | Shared 4-layer UI architecture, UDF + coalescing mailbox contract, canonical Store/Controller catalog, and `crosspaste-ui-core` shared presentation modules across macOS, Windows, and Linux. |
 | [UI 1:1 parity specs](rewrite/ui-spec/README.md) | Per-window Kotlin UI specifications, design tokens, and Kotlin source maps for macOS, Windows, and Linux. |
 | [Golden fixtures](rewrite/golden-fixtures.md) | The Kotlin-generated fixtures that gate every wire and storage format, and how to regenerate them. |
+| [Cross-platform config & state storage](config-storage.md) | Unified `config.json` (v2) and `state.json` (v1) schemas, atomic persistence protocol, legacy migration, and CLI key aliases. |
 | [Known, intentional divergences](rewrite/divergences/README.md) | Every deliberate behavior difference from Kotlin, split by area. |
 | [Release & OSS publishing runbook](release.md) | Unified cross-platform release packaging, OSS staging, publishing, rollback, and legacy upgrade compatibility. |

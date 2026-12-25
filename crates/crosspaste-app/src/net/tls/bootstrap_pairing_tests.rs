@@ -166,7 +166,7 @@ impl Step6Peer {
         let network_interface_service = Arc::new(NetworkInterfaceService::with_enumerate(
             DiscoverySelection {
                 enable_discovery: true,
-                use_network_interfaces: "[]".into(),
+                network_interfaces: Vec::new(),
             },
             Box::new(move || interfaces.clone()),
         ));

@@ -4,8 +4,8 @@
 //! - The RemoteDesktop portal is the only standard mechanism that can deliver synthetic paste
 //!   keystrokes into native Wayland windows (XTest stops at the XWayland boundary).
 //! - Requests a persistent keyboard session (`types = 1`, `persist_mode = 2`) and persists the
-//!   single-use `restore_token` in `AppConfig.linuxRemoteDesktopRestoreToken` so subsequent
-//!   sessions — including across app restarts — skip the desktop permission dialog.
+//!   single-use `restore_token` in `AppState` (`state.json` `platform.linux.remoteDesktopRestoreToken`)
+//!   so subsequent sessions — including across app restarts — skip the desktop permission dialog.
 //! - Failure semantics match Kotlin 1:1:
 //!   - User denial (`Start` response != 0): drops any spent restore token and stops prompting for
 //!     the remainder of the process (`given_up = true`).
@@ -154,7 +154,7 @@ pub trait RemoteDesktopBackend: Send + 'static {
     fn close_session(&mut self, session_path: &str);
 }
 
-/// Token persistence callbacks (wired to `AppConfig.linuxRemoteDesktopRestoreToken`).
+/// Token persistence callbacks (wired to `state.json` `platform.linux.remoteDesktopRestoreToken`).
 pub trait RestoreTokenStore: Send + Sync + 'static {
     fn load(&self) -> String;
     fn save(&self, token: String);

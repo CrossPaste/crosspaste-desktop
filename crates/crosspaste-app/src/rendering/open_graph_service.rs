@@ -356,7 +356,7 @@ impl OpenGraphService {
     /// Fetches OpenGraph metadata and preview image for `paste_id` when it contains an HTTP(S)
     /// URL item and `enableUrlPreview` is enabled.
     pub async fn render_by_id(&self, paste_id: i64) {
-        if !self.config_manager.current().enable_url_preview {
+        if !self.config_manager.current().general.enable_url_preview {
             return;
         }
         let _guard = self.paste_locks.lock(&paste_id).await;
@@ -383,7 +383,7 @@ impl OpenGraphService {
     /// Direct entry point matching Kotlin `OpenGraphService.render(pasteData)` (used by tests and
     /// [`Self::render_by_id`]).
     pub async fn render(&self, paste_data: &PasteData) {
-        if !self.config_manager.current().enable_url_preview {
+        if !self.config_manager.current().general.enable_url_preview {
             return;
         }
         let _guard = self.paste_locks.lock(&paste_data.id).await;
@@ -799,10 +799,8 @@ mod tests {
             tls_cert_spki_sha256: None,
         };
         let dao = Arc::new(SqlPasteDao::new(app_info, database, storage.clone()));
-        let cfg = AppConfig {
-            enable_url_preview,
-            ..AppConfig::default()
-        };
+        let mut cfg = AppConfig::default();
+        cfg.general.enable_url_preview = enable_url_preview;
         let config_manager = Arc::new(ConfigManager::for_user_dir(dir.path(), cfg));
         let client = Arc::new(FakeResourcesClient::new(responses));
         let image_handler = Arc::new(DesktopImageHandler::new(Arc::new(FakeImageWriter)));
@@ -1137,13 +1135,9 @@ mod tests {
                 fetched_from_public: true,
             }),
         );
-        let config_manager = Arc::new(ConfigManager::for_user_dir(
-            dir.path(),
-            AppConfig {
-                enable_url_preview: true,
-                ..AppConfig::default()
-            },
-        ));
+        let mut cfg = AppConfig::default();
+        cfg.general.enable_url_preview = true;
+        let config_manager = Arc::new(ConfigManager::for_user_dir(dir.path(), cfg));
         let service = OpenGraphService::new(
             config_manager,
             dao.clone(),

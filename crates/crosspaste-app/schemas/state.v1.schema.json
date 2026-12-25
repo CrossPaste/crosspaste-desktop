@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://crosspaste.com/schemas/state.v1.schema.json",
+  "title": "CrossPaste Internal Runtime State (v1)",
+  "description": "High-frequency runtime cursors, one-time onboarding/permission prompts, and session restore tokens kept separate from user preferences.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["schemaVersion"],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 1,
+      "description": "Monotonic schema version. Clients reading a higher schemaVersion preserve it and unknown keys verbatim."
+    },
+    "lastPasteboardChangeCount": {
+      "type": "integer",
+      "default": -1
+    },
+    "lastSeenChangelogVersion": {
+      "type": "string",
+      "default": ""
+    },
+    "platform": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "macos": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "showGrantAccessibility": {
+              "type": "boolean",
+              "default": true
+            },
+            "showInstallCliPrompt": {
+              "type": "boolean",
+              "default": true
+            }
+          }
+        },
+        "windows": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "networkBlockingDismissedFingerprint": {
+              "type": "string",
+              "default": ""
+            }
+          }
+        },
+        "linux": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "remoteDesktopRestoreToken": {
+              "type": "string",
+              "default": ""
+            }
+          }
+        },
+        "android": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {}
+        },
+        "ios": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "showShareSyncTip": {
+              "type": "boolean",
+              "default": true
+            }
+          }
+        }
+      }
+    }
+  }
+}

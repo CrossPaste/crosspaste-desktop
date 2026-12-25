@@ -35,6 +35,7 @@ mod secure_store;
 pub mod server;
 pub mod service_host;
 pub mod shortcut_keys;
+pub mod state;
 pub mod storage_migration;
 mod striped_mutex;
 pub mod sync;

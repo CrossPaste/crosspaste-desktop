@@ -18,7 +18,7 @@ use if_addrs::IfAddr;
 use tokio::sync::watch;
 
 use crate::concurrency::lock;
-use crate::config::{ConfigManager, ConfigValue};
+use crate::config::ConfigManager;
 
 /// Coarse physical/transport classification of a network interface, derived from OS adapter
 /// metadata (such as Win32 `GetAdaptersAddresses` `IfType`) or interface-name heuristics.
@@ -221,8 +221,8 @@ fn infer_kind_from_name(name: &str, is_likely_virtual: bool) -> NetworkInterface
 #[derive(Debug, Clone)]
 pub struct DiscoverySelection {
     pub enable_discovery: bool,
-    /// Kotlin's `useNetworkInterfaces`: the chosen interface names, as a JSON array string.
-    pub use_network_interfaces: String,
+    /// Chosen network interface names (empty means auto-select).
+    pub network_interfaces: Vec<String>,
 }
 
 type Enumerate = Box<dyn Fn() -> Vec<NetworkInterfaceInfo> + Send + Sync>;
@@ -250,7 +250,7 @@ impl NetworkInterfaceService {
     }
 
     pub fn with_enumerate(selection: DiscoverySelection, enumerate: Enumerate) -> Self {
-        let chosen = parse_interface_names(&selection.use_network_interfaces);
+        let chosen = selection.network_interfaces;
         let (network_changes_tx, _) = watch::channel(0u64);
         let (unresolved_legacy_tx, _) = watch::channel(Vec::new());
         Self {
@@ -331,10 +331,7 @@ impl NetworkInterfaceService {
     fn current_selection(&self) -> (bool, Vec<String>) {
         if let Some(config_manager) = &self.config_manager {
             let cfg = config_manager.current();
-            return (
-                cfg.enable_discovery,
-                parse_interface_names(&cfg.use_network_interfaces),
-            );
+            return (cfg.sync.enable_discovery, cfg.sync.network_interfaces);
         }
         (self.enable_discovery, self.chosen.clone())
     }
@@ -415,21 +412,17 @@ impl NetworkInterfaceService {
             let Some(preferred) = sort_addresses(all.clone()).into_iter().next() else {
                 return Vec::new();
             };
-            if let Some(config_manager) = &self.config_manager
-                && let Ok(encoded) = serde_json::to_string(&[&preferred.name])
-            {
-                match config_manager.update_fields_if(
-                    |cfg| {
-                        cfg.enable_discovery
-                            && parse_interface_names(&cfg.use_network_interfaces).is_empty()
-                    },
-                    &[("useNetworkInterfaces", ConfigValue::String(encoded))],
+            if let Some(config_manager) = &self.config_manager {
+                let preferred_name = preferred.name.clone();
+                match config_manager.update_if(
+                    |cfg| cfg.sync.enable_discovery && cfg.sync.network_interfaces.is_empty(),
+                    |cfg| cfg.sync.network_interfaces = vec![preferred_name],
                 ) {
                     Ok((true, _)) => return vec![preferred],
                     Ok((false, latest)) => {
                         let outcome = resolve_selection(
-                            latest.enable_discovery,
-                            &parse_interface_names(&latest.use_network_interfaces),
+                            latest.sync.enable_discovery,
+                            &latest.sync.network_interfaces,
                             all,
                             self.windows_legacy_migration,
                         );
@@ -449,14 +442,11 @@ impl NetworkInterfaceService {
         self.update_unresolved_legacy(outcome.unresolved_legacy);
         if let Some(migrated) = outcome.migrated_names
             && let Some(config_manager) = &self.config_manager
-            && let Ok(encoded) = serde_json::to_string(&migrated)
         {
-            match config_manager.update_fields_if(
-                |cfg| {
-                    cfg.enable_discovery
-                        && parse_interface_names(&cfg.use_network_interfaces) == chosen
-                },
-                &[("useNetworkInterfaces", ConfigValue::String(encoded))],
+            let migrated_for_write = migrated.clone();
+            match config_manager.update_if(
+                |cfg| cfg.sync.enable_discovery && cfg.sync.network_interfaces == chosen,
+                |cfg| cfg.sync.network_interfaces = migrated_for_write,
             ) {
                 Ok((true, _)) => {
                     tracing::info!(
@@ -468,8 +458,8 @@ impl NetworkInterfaceService {
                 }
                 Ok((false, latest)) => {
                     let latest_outcome = resolve_selection(
-                        latest.enable_discovery,
-                        &parse_interface_names(&latest.use_network_interfaces),
+                        latest.sync.enable_discovery,
+                        &latest.sync.network_interfaces,
                         all,
                         self.windows_legacy_migration,
                     );
@@ -685,6 +675,7 @@ fn resolve_selection(
     }
 }
 
+#[cfg(test)]
 fn parse_interface_names(raw: &str) -> Vec<String> {
     serde_json::from_str(raw).unwrap_or_else(|e| {
         tracing::warn!("useNetworkInterfaces is not a JSON list of names: {e}");
@@ -864,7 +855,7 @@ mod tests {
         NetworkInterfaceService::with_enumerate(
             DiscoverySelection {
                 enable_discovery,
-                use_network_interfaces: chosen.into(),
+                network_interfaces: parse_interface_names(chosen),
             },
             Box::new(move || all.clone()),
         )
@@ -1110,14 +1101,12 @@ mod tests {
 
     #[test]
     fn follows_live_config_changes_for_enable_discovery_and_interfaces() {
-        use crate::config::{AppConfig, ConfigManager, ConfigValue};
+        use crate::config::{AppConfig, ConfigManager};
 
         let dir = tempfile::tempdir().unwrap();
-        let initial = AppConfig {
-            enable_discovery: false,
-            use_network_interfaces: r#"["en0"]"#.into(),
-            ..AppConfig::default()
-        };
+        let mut initial = AppConfig::default();
+        initial.sync.enable_discovery = false;
+        initial.sync.network_interfaces = vec!["en0".into()];
         let cm = Arc::new(ConfigManager::for_user_dir(dir.path(), initial.clone()));
         let all = vec![
             nic("en0", 24, "192.168.1.10"),
@@ -1125,8 +1114,8 @@ mod tests {
         ];
         let svc = NetworkInterfaceService::with_enumerate(
             DiscoverySelection {
-                enable_discovery: initial.enable_discovery,
-                use_network_interfaces: initial.use_network_interfaces,
+                enable_discovery: initial.sync.enable_discovery,
+                network_interfaces: initial.sync.network_interfaces,
             },
             Box::new(move || all.clone()),
         )
@@ -1135,8 +1124,7 @@ mod tests {
         assert!(svc.get_current_use_network_interfaces().is_empty());
         assert!(svc.advertise_host_info("192.168.1.10", None).is_empty());
 
-        cm.update_fields(&[("enableDiscovery", ConfigValue::Bool(true))])
-            .unwrap();
+        cm.update(|c| c.sync.enable_discovery = true).unwrap();
         assert_eq!(
             svc.get_current_use_network_interfaces()
                 .iter()
@@ -1146,11 +1134,8 @@ mod tests {
         );
         assert_eq!(svc.advertise_host_info("192.168.1.10", None).len(), 1);
 
-        cm.update_fields(&[(
-            "useNetworkInterfaces",
-            ConfigValue::String(r#"["en1"]"#.into()),
-        )])
-        .unwrap();
+        cm.update(|c| c.sync.network_interfaces = vec!["en1".into()])
+            .unwrap();
         assert_eq!(
             svc.get_current_use_network_interfaces()
                 .iter()
@@ -1159,8 +1144,7 @@ mod tests {
             ["en1"]
         );
 
-        cm.update_fields(&[("enableDiscovery", ConfigValue::Bool(false))])
-            .unwrap();
+        cm.update(|c| c.sync.enable_discovery = false).unwrap();
         assert!(svc.get_current_use_network_interfaces().is_empty());
         assert!(svc.advertise_host_info("192.168.1.20", None).is_empty());
     }
@@ -1169,21 +1153,19 @@ mod tests {
     fn resolve_persists_bootstrap_default_and_preserves_offline_user_preference() {
         use std::sync::Mutex as StdMutex;
 
-        use crate::config::{AppConfig, ConfigManager, ConfigValue};
+        use crate::config::{AppConfig, ConfigManager};
 
         let dir = tempfile::tempdir().unwrap();
-        let initial = AppConfig {
-            enable_discovery: true,
-            use_network_interfaces: "[]".into(),
-            ..AppConfig::default()
-        };
+        let mut initial = AppConfig::default();
+        initial.sync.enable_discovery = true;
+        initial.sync.network_interfaces = Vec::new();
         let cm = Arc::new(ConfigManager::for_user_dir(dir.path(), initial.clone()));
         let live = Arc::new(StdMutex::new(Vec::<NetworkInterfaceInfo>::new()));
         let live_reader = live.clone();
         let svc = NetworkInterfaceService::with_enumerate(
             DiscoverySelection {
-                enable_discovery: initial.enable_discovery,
-                use_network_interfaces: initial.use_network_interfaces,
+                enable_discovery: initial.sync.enable_discovery,
+                network_interfaces: initial.sync.network_interfaces,
             },
             Box::new(move || live_reader.lock().unwrap().clone()),
         )
@@ -1191,69 +1173,61 @@ mod tests {
 
         // Offline at cold start: nothing bound and preference stays empty.
         assert!(svc.resolve_network_interfaces().is_empty());
-        assert_eq!(cm.current().use_network_interfaces, "[]");
+        assert!(cm.current().sync.network_interfaces.is_empty());
 
         // Network appears: auto-selects preferred interface and persists bootstrap default.
         *live.lock().unwrap() = vec![nic("en0", 24, "192.168.1.5"), nic("en5", 24, "10.0.0.5")];
         assert_eq!(names(&svc.resolve_network_interfaces()), ["en0"]);
-        assert_eq!(cm.current().use_network_interfaces, r#"["en0"]"#);
+        assert_eq!(cm.current().sync.network_interfaces, vec!["en0"]);
 
         // User explicitly picks en5; when en5 goes offline, fall back to en0 in memory WITHOUT
         // clobbering the persisted preference.
-        cm.update_fields(&[(
-            "useNetworkInterfaces",
-            ConfigValue::String(r#"["en5"]"#.into()),
-        )])
-        .unwrap();
+        cm.update(|c| c.sync.network_interfaces = vec!["en5".into()])
+            .unwrap();
         assert_eq!(names(&svc.resolve_network_interfaces()), ["en5"]);
 
         *live.lock().unwrap() = vec![nic("en0", 24, "192.168.1.5")];
         assert_eq!(names(&svc.resolve_network_interfaces()), ["en0"]);
-        assert_eq!(cm.current().use_network_interfaces, r#"["en5"]"#);
+        assert_eq!(cm.current().sync.network_interfaces, vec!["en5"]);
 
         // en5 returns: heals back to user's explicit choice.
         *live.lock().unwrap() = vec![nic("en0", 24, "192.168.1.5"), nic("en5", 24, "10.0.0.5")];
         assert_eq!(names(&svc.resolve_network_interfaces()), ["en5"]);
 
         // Discovery turned off with empty selection: binds nothing and does not persist.
-        cm.update_fields(&[
-            ("useNetworkInterfaces", ConfigValue::String("[]".into())),
-            ("enableDiscovery", ConfigValue::Bool(false)),
-        ])
+        cm.update(|c| {
+            c.sync.network_interfaces.clear();
+            c.sync.enable_discovery = false;
+        })
         .unwrap();
         assert!(svc.resolve_network_interfaces().is_empty());
-        assert_eq!(cm.current().use_network_interfaces, "[]");
+        assert!(cm.current().sync.network_interfaces.is_empty());
     }
 
     #[test]
     fn resolve_does_not_overwrite_concurrent_user_selection_or_disable_during_enumeration() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use crate::config::{AppConfig, ConfigManager, ConfigValue};
+        use crate::config::{AppConfig, ConfigManager};
 
         // Case 1: user selects ["en5"] while resolve_network_interfaces() is enumerating.
         let dir = tempfile::tempdir().unwrap();
-        let initial = AppConfig {
-            enable_discovery: true,
-            use_network_interfaces: "[]".into(),
-            ..AppConfig::default()
-        };
+        let mut initial = AppConfig::default();
+        initial.sync.enable_discovery = true;
+        initial.sync.network_interfaces = Vec::new();
         let cm = Arc::new(ConfigManager::for_user_dir(dir.path(), initial.clone()));
         let cm_for_enum = cm.clone();
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_for_enum = calls.clone();
         let svc = NetworkInterfaceService::with_enumerate(
             DiscoverySelection {
-                enable_discovery: initial.enable_discovery,
-                use_network_interfaces: initial.use_network_interfaces,
+                enable_discovery: initial.sync.enable_discovery,
+                network_interfaces: initial.sync.network_interfaces,
             },
             Box::new(move || {
                 if calls_for_enum.fetch_add(1, Ordering::SeqCst) == 0 {
                     cm_for_enum
-                        .update_fields(&[(
-                            "useNetworkInterfaces",
-                            ConfigValue::String(r#"["en5"]"#.into()),
-                        )])
+                        .update(|c| c.sync.network_interfaces = vec!["en5".into()])
                         .unwrap();
                 }
                 vec![nic("en0", 24, "192.168.1.5"), nic("en5", 24, "10.0.0.5")]
@@ -1262,33 +1236,28 @@ mod tests {
         .with_config_manager(cm.clone());
 
         assert_eq!(names(&svc.resolve_network_interfaces()), ["en5"]);
-        assert_eq!(cm.current().use_network_interfaces, r#"["en5"]"#);
+        assert_eq!(cm.current().sync.network_interfaces, vec!["en5"]);
 
         // Case 2: user disables discovery while resolve_network_interfaces() is enumerating.
         let dir2 = tempfile::tempdir().unwrap();
-        let cm2 = Arc::new(ConfigManager::for_user_dir(
-            dir2.path(),
-            AppConfig {
-                enable_discovery: true,
-                use_network_interfaces: "[]".into(),
-                ..AppConfig::default()
-            },
-        ));
+        let mut init2 = AppConfig::default();
+        init2.sync.enable_discovery = true;
+        let cm2 = Arc::new(ConfigManager::for_user_dir(dir2.path(), init2));
         let cm2_for_enum = cm2.clone();
         let calls2 = Arc::new(AtomicUsize::new(0));
         let calls2_for_enum = calls2.clone();
         let svc2 = NetworkInterfaceService::with_enumerate(
             DiscoverySelection {
                 enable_discovery: true,
-                use_network_interfaces: "[]".into(),
+                network_interfaces: Vec::new(),
             },
             Box::new(move || {
                 if calls2_for_enum.fetch_add(1, Ordering::SeqCst) == 0 {
                     cm2_for_enum
-                        .update_fields(&[
-                            ("useNetworkInterfaces", ConfigValue::String("[]".into())),
-                            ("enableDiscovery", ConfigValue::Bool(false)),
-                        ])
+                        .update(|c| {
+                            c.sync.network_interfaces.clear();
+                            c.sync.enable_discovery = false;
+                        })
                         .unwrap();
                 }
                 vec![nic("en0", 24, "192.168.1.5")]
@@ -1297,8 +1266,8 @@ mod tests {
         .with_config_manager(cm2.clone());
 
         assert!(svc2.resolve_network_interfaces().is_empty());
-        assert!(!cm2.current().enable_discovery);
-        assert_eq!(cm2.current().use_network_interfaces, "[]");
+        assert!(!cm2.current().sync.enable_discovery);
+        assert!(cm2.current().sync.network_interfaces.is_empty());
     }
 
     #[test]
@@ -1450,11 +1419,9 @@ mod tests {
         // Two-adapter Windows setup: 1 localized Ethernet + 1 Wi-Fi, with migrated Kotlin ["eth0"].
         // Wi-Fi has a higher last octet so a naive top-ranked fallback would wrongly pick "WLAN".
         let dir = tempfile::tempdir().unwrap();
-        let initial = AppConfig {
-            enable_discovery: true,
-            use_network_interfaces: r#"["eth0"]"#.into(),
-            ..AppConfig::default()
-        };
+        let mut initial = AppConfig::default();
+        initial.sync.enable_discovery = true;
+        initial.sync.network_interfaces = vec!["eth0".into()];
         let cm = Arc::new(ConfigManager::for_user_dir(dir.path(), initial.clone()));
         let adapters = vec![
             NetworkInterfaceInfo {
@@ -1482,7 +1449,7 @@ mod tests {
         let svc = NetworkInterfaceService::with_enumerate(
             DiscoverySelection {
                 enable_discovery: true,
-                use_network_interfaces: initial.use_network_interfaces,
+                network_interfaces: initial.sync.network_interfaces,
             },
             Box::new(move || adapters.clone()),
         )
@@ -1492,20 +1459,18 @@ mod tests {
         let selected = svc.resolve_network_interfaces();
         assert_eq!(names(&selected), ["以太网"]);
         assert!(svc.unresolved_legacy_interfaces().is_empty());
-        assert_eq!(cm.current().use_network_interfaces, r#"["以太网"]"#);
+        assert_eq!(cm.current().sync.network_interfaces, vec!["以太网"]);
     }
 
     #[test]
     fn windows_legacy_jdk_migration_flags_ambiguous_two_ethernet_setup_without_silent_fallback() {
-        use crate::config::{AppConfig, ConfigManager, ConfigValue};
+        use crate::config::{AppConfig, ConfigManager};
 
         // Two-adapter Windows setup with TWO physical Ethernet adapters + migrated Kotlin ["eth1"].
         let dir = tempfile::tempdir().unwrap();
-        let initial = AppConfig {
-            enable_discovery: true,
-            use_network_interfaces: r#"["eth1"]"#.into(),
-            ..AppConfig::default()
-        };
+        let mut initial = AppConfig::default();
+        initial.sync.enable_discovery = true;
+        initial.sync.network_interfaces = vec!["eth1".into()];
         let cm = Arc::new(ConfigManager::for_user_dir(dir.path(), initial.clone()));
         let adapters = vec![
             NetworkInterfaceInfo {
@@ -1526,7 +1491,7 @@ mod tests {
         let svc = NetworkInterfaceService::with_enumerate(
             DiscoverySelection {
                 enable_discovery: true,
-                use_network_interfaces: initial.use_network_interfaces,
+                network_interfaces: initial.sync.network_interfaces,
             },
             Box::new(move || adapters.clone()),
         )
@@ -1540,14 +1505,11 @@ mod tests {
         );
         assert_eq!(svc.unresolved_legacy_interfaces(), vec!["eth1"]);
         // Persisted config remains untouched until user re-selects.
-        assert_eq!(cm.current().use_network_interfaces, r#"["eth1"]"#);
+        assert_eq!(cm.current().sync.network_interfaces, vec!["eth1"]);
 
         // Once user re-selects a Win32 adapter name, unresolved state clears immediately.
-        cm.update_fields(&[(
-            "useNetworkInterfaces",
-            ConfigValue::String(r#"["以太网 2"]"#.into()),
-        )])
-        .unwrap();
+        cm.update(|c| c.sync.network_interfaces = vec!["以太网 2".into()])
+            .unwrap();
         assert_eq!(names(&svc.resolve_network_interfaces()), ["以太网 2"]);
         assert!(svc.unresolved_legacy_interfaces().is_empty());
     }
