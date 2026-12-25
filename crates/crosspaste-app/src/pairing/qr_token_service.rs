@@ -26,7 +26,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
-use crate::net::network_interface::NetworkInterfaceService;
+use crate::net::network_interface::{NetworkInterfaceInfo, NetworkInterfaceService};
 use crate::net::sync_info_factory::SyncInfoFactory;
 use crate::pairing::{Clock, lock};
 
@@ -380,11 +380,12 @@ impl QrTokenService {
                 let legacy_token = random_six_digit_token();
                 let qr_token_id = random_qr_token_id();
                 let qr_secret = random_qr_secret();
-                let host_info_list = service
+                let selected_interfaces = service
                     .network_interface_service
-                    .get_current_use_network_interfaces()
-                    .into_iter()
-                    .map(|info| info.to_host_info())
+                    .get_current_use_network_interfaces();
+                let host_info_list = selected_interfaces
+                    .iter()
+                    .map(NetworkInterfaceInfo::to_host_info)
                     .collect();
                 let mut sync_info = service
                     .sync_info_factory
@@ -394,7 +395,28 @@ impl QrTokenService {
                     sync_info.app_info.tls_cert_spki_sha256 = Some(spki.to_vec());
                 }
 
-                let qr_uri = service.build_qr_uri(&sync_info, qr_token_id, &qr_secret);
+                // When discovery is off, `get_current_use_network_interfaces()` is intentionally
+                // empty for legacy mDNS/SyncInfo advertisements, so fall back to live interfaces
+                // for the explicit in-person QR URI (mirroring `SyncInfoAdvertiser`).
+                let qr_host_candidates: Vec<String> = if selected_interfaces.is_empty() {
+                    service
+                        .network_interface_service
+                        .get_sorted_network_interface_info()
+                        .into_iter()
+                        .map(|info| info.host_address)
+                        .collect()
+                } else {
+                    selected_interfaces
+                        .into_iter()
+                        .map(|info| info.host_address)
+                        .collect()
+                };
+                let qr_uri = service.build_qr_uri(
+                    &sync_info,
+                    &qr_host_candidates,
+                    qr_token_id,
+                    &qr_secret,
+                );
                 let payload = match service.payload_format {
                     QrPayloadFormat::LegacyBase64 => match qr_code::encode(&sync_info, legacy_token)
                     {
@@ -520,6 +542,7 @@ impl QrTokenService {
     fn build_qr_uri(
         &self,
         sync_info: &crosspaste_core::dto::sync::SyncInfo,
+        host_candidates: &[String],
         qr_token_id: [u8; QR_TOKEN_ID_LEN],
         qr_secret: &Zeroizing<String>,
     ) -> Option<String> {
@@ -527,13 +550,7 @@ impl QrTokenService {
         let port = u16::try_from(sync_info.endpoint_info.port)
             .ok()
             .filter(|&p| p > 0)?;
-        let hosts = select_qr_hosts(
-            sync_info
-                .endpoint_info
-                .host_info_list
-                .iter()
-                .map(|h| h.host_address.as_str()),
-        );
+        let hosts = select_qr_hosts(host_candidates.iter().map(String::as_str));
         if hosts.is_empty() {
             return None;
         }
@@ -868,6 +885,55 @@ mod tests {
         // Simulate a 10-hour forward wall-clock jump (NTP / timezone / manual adjustment).
         wall_clock.advance(10 * 60 * 60 * 1000);
         assert!(service.same_token(token));
+        service.stop();
+    }
+
+    #[tokio::test]
+    async fn uri_format_mode_emits_uri_when_discovery_is_disabled() {
+        let interfaces = Arc::new(NetworkInterfaceService::with_enumerate(
+            DiscoverySelection {
+                enable_discovery: false,
+                network_interfaces: Vec::new(),
+            },
+            Box::new(|| {
+                vec![NetworkInterfaceInfo {
+                    name: "en0".to_owned(),
+                    host_address: "192.168.1.42".to_owned(),
+                    network_prefix_length: 24,
+                    is_likely_virtual: false,
+                    kind: Default::default(),
+                }]
+            }),
+        ));
+        let (_port_tx, port_rx) = watch::channel(54321u16);
+        let endpoint = EndpointInfoFactory::new(
+            port_rx,
+            Platform {
+                name: Platform::MACOS.to_owned(),
+                arch: "aarch64".to_owned(),
+                bit_mode: 64,
+                version: "15.0".to_owned(),
+            },
+        );
+        let sync_info_factory = Arc::new(SyncInfoFactory::new(
+            create_app_info("local-id".to_owned()),
+            endpoint,
+        ));
+        let service = Arc::new(
+            QrTokenService::with_lifetime(interfaces, sync_info_factory, 30_000, system_clock())
+                .with_sign_key_fingerprint([0x55; 32])
+                .with_tls_spki_sha256([0x66; 32])
+                .with_payload_format(QrPayloadFormat::PairingV3Uri),
+        );
+
+        let mut rx = service.subscribe();
+        service.start(&Handle::current());
+
+        let state = wait_for_payload(&mut rx).await;
+        let parsed = qr_uri::decode(state.payload.as_deref().unwrap())
+            .expect("discovery-off device must still emit Pairing v3 QR URI from live interfaces");
+        assert_eq!(parsed.hosts, vec!["192.168.1.42"]);
+        assert!(service.lookup_qr_secret(&parsed.qr_token_id).is_some());
         service.stop();
     }
 }

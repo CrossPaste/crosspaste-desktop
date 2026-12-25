@@ -710,10 +710,12 @@ impl PairingProtocolV3Service {
         if let PairingSessionTransitionResult::Success(_) = completed {
             self.cleanup_runtime(session_id);
             if session.mode == PairingMode::Qr
-                && let (Some(qr_service), Some(qr_token_id)) =
-                    (&self.qr_token_service, session.qr_token_id)
+                && let Some(qr_token_id) = session.qr_token_id
             {
-                qr_service.consume_and_rotate(&qr_token_id);
+                if let Some(qr_service) = &self.qr_token_service {
+                    qr_service.consume_and_rotate(&qr_token_id);
+                }
+                self.cancel_qr_sessions_for_token(&qr_token_id).await;
             }
             tracing::info!(
                 "pairing v3 session completed session={}",
@@ -798,6 +800,7 @@ impl PairingProtocolV3Service {
             if let Some(qr_service) = &self.qr_token_service
                 && qr_service.record_qr_proof_failure(&qr_token_id)
             {
+                self.cancel_qr_sessions_for_token(&qr_token_id).await;
                 tracing::warn!(
                     "pairing v3 QR slot rotated immediately after repeated proof failures"
                 );

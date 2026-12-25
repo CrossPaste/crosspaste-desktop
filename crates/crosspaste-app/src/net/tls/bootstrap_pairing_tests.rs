@@ -1973,6 +1973,44 @@ async fn pairing_v3_qr_uri_tls_e2e_and_immediate_rotation() {
         platform: Some("macos".into()),
     };
 
+    // Pre-open a bystander QR session on the SAME `qr_token_id` before the legitimate peer commits.
+    let pre_bystander_keys = SecureKeyPair::generate();
+    let pre_bystander_spki = [0x51u8; 32];
+    let mut pre_bystander_intent = PairingQrIntentV3 {
+        protocol_version: 3,
+        request_id: random_bytes(REQUEST_ID_SIZE),
+        initiator_app_instance_id: "pre-opened-bystander".into(),
+        target_app_instance_id: desktop.id.clone(),
+        initiator_display_name: "Bystander".into(),
+        initiator_sign_public_key: pre_bystander_keys.sign_public_key_bytes(),
+        initiator_crypt_public_key: pre_bystander_keys.crypt_public_key_bytes(),
+        initiator_nonce: random_bytes(NONCE_SIZE),
+        supported_ciphersuites: vec![Spake2PakeProvider::new().ciphersuite().to_owned()],
+        qr_token_id: slot.qr_token_id.to_vec(),
+        signature: Vec::new(),
+        initiator_tls_spki_sha256: Some(pre_bystander_spki.to_vec()),
+    };
+    pre_bystander_intent.signature = sign_data(
+        &pre_bystander_keys.sign.secret,
+        &encode_qr_intent_signature_payload(&pre_bystander_intent),
+    );
+    let pre_bystander_offer = desktop
+        .pairing_service
+        .handle_qr_intent_with_tls(
+            &pre_bystander_intent,
+            "pre-opened-bystander",
+            Some("127.0.0.1"),
+            Some(pre_bystander_spki),
+            true,
+        )
+        .await
+        .expect("bystander pre-opened session before commit");
+    let pre_bystander_sid: String = pre_bystander_offer
+        .session_id
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
     // 3. Full automated QR-v3 handshake over strictly Server-SPKI-pinned TLS 1.3.
     let result = mobile
         .pairing_service
@@ -1983,6 +2021,17 @@ async fn pairing_v3_qr_uri_tls_e2e_and_immediate_rotation() {
         PairingV3PinResult::Paired {
             peer_app_instance_id: desktop.id.clone(),
         }
+    );
+
+    // The pre-opened bystander session on the consumed `qr_token_id` must be cancelled immediately.
+    assert_eq!(
+        desktop
+            .pairing_service
+            .session_store()
+            .get(&pre_bystander_sid)
+            .unwrap()
+            .state,
+        crate::pairing::session_state::PairingSessionState::Cancelled
     );
 
     // 4. QR sessions never pop up manual PIN cards in the acceptor's UI stack.
@@ -2173,7 +2222,45 @@ async fn pairing_v3_qr_enforces_security_boundaries_and_degraded_plaintext_and_g
         PairingV3ErrorCode::PairingIdentityInvalid
     );
 
-    // 5. Three wrong-secret proof attempts against the same QR slot immediately rotate it.
+    // 5. Three wrong-secret proof attempts against the same QR slot immediately rotate it and
+    // cancel any other pre-opened session bound to that invalidated `qr_token_id`.
+    let fourth_keys = SecureKeyPair::generate();
+    let fourth_spki = [0x61u8; 32];
+    let mut fourth_intent = PairingQrIntentV3 {
+        protocol_version: 3,
+        request_id: random_bytes(REQUEST_ID_SIZE),
+        initiator_app_instance_id: "pre-opened-fourth".into(),
+        target_app_instance_id: desktop.id.clone(),
+        initiator_display_name: "Fourth".into(),
+        initiator_sign_public_key: fourth_keys.sign_public_key_bytes(),
+        initiator_crypt_public_key: fourth_keys.crypt_public_key_bytes(),
+        initiator_nonce: random_bytes(NONCE_SIZE),
+        supported_ciphersuites: vec![Spake2PakeProvider::new().ciphersuite().to_owned()],
+        qr_token_id: slot.qr_token_id.to_vec(),
+        signature: Vec::new(),
+        initiator_tls_spki_sha256: Some(fourth_spki.to_vec()),
+    };
+    fourth_intent.signature = sign_data(
+        &fourth_keys.sign.secret,
+        &encode_qr_intent_signature_payload(&fourth_intent),
+    );
+    let fourth_offer = desktop
+        .pairing_service
+        .handle_qr_intent_with_tls(
+            &fourth_intent,
+            "pre-opened-fourth",
+            Some("127.0.0.1"),
+            Some(fourth_spki),
+            true,
+        )
+        .await
+        .expect("pre-opened 4th session before 3 failures");
+    let fourth_sid: String = fourth_offer
+        .session_id
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
     let wrong_s_uri = QrPairingUriV1 {
         qr_secret: encode_qr_secret(&[0xFF; 16]),
         tls_spki_sha256: Some(desktop.spki()),
@@ -2193,6 +2280,15 @@ async fn pairing_v3_qr_enforces_security_boundaries_and_degraded_plaintext_and_g
             .qr_token_service
             .lookup_qr_secret(&slot.qr_token_id)
             .is_none()
+    );
+    assert_eq!(
+        desktop
+            .pairing_service
+            .session_store()
+            .get(&fourth_sid)
+            .unwrap()
+            .state,
+        crate::pairing::session_state::PairingSessionState::Cancelled
     );
     let rotated = wait_for_qr_slot(&desktop.qr_token_service, Some(slot.qr_token_id)).await;
     assert_ne!(rotated.qr_token_id, slot.qr_token_id);

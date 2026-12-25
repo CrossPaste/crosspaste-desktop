@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::dto::pairing_v3::PairingV3ErrorCode;
-use crosspaste_crypto::pairing::Spake2PakeProvider;
+use crosspaste_crypto::pairing::{QR_TOKEN_ID_SIZE, Spake2PakeProvider};
 use tokio::task::JoinHandle;
 
 use self::runtime::{AcceptorRuntime, InitiatorRuntime};
@@ -187,6 +187,18 @@ impl PairingProtocolV3Service {
     /// (invoked when the Pairing Code QR screen is closed or hidden).
     pub async fn cancel_active_qr_sessions(&self) {
         for session_id in self.session_store.cancel_active_qr_sessions().await {
+            self.cleanup_runtime(&session_id);
+        }
+    }
+
+    /// Cancels all remaining pre-commit acceptor-role QR sessions bound to `qr_token_id` once
+    /// that slot has been consumed or invalidated.
+    pub(super) async fn cancel_qr_sessions_for_token(&self, qr_token_id: &[u8; QR_TOKEN_ID_SIZE]) {
+        for session_id in self
+            .session_store
+            .cancel_qr_sessions_for_token(qr_token_id)
+            .await
+        {
             self.cleanup_runtime(&session_id);
         }
     }
