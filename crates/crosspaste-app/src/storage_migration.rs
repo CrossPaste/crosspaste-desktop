@@ -224,12 +224,17 @@ pub fn migrate_storage(
         }) => {
             error!(
                 %write_error,
-                %rollback_error,
-                "Storage migration config commit failed and backup rollback also failed; preserving both origin and target data copies for recovery"
+                ?rollback_error,
+                "Storage migration config commit could not be confirmed rolled back; preserving both origin and target data copies for recovery"
             );
-            return Err(format!(
-                "storage migration could not cleanly roll back config backup (write error: {write_error}; backup rollback error: {rollback_error}); both origin and target data were preserved for recovery"
-            ));
+            return Err(match rollback_error {
+                Some(rb) => format!(
+                    "storage migration could not cleanly roll back config backup (write error: {write_error}; backup rollback error: {rb}); both origin and target data were preserved for recovery"
+                ),
+                None => format!(
+                    "storage migration replaced config.json and config.json.bak but failed to confirm directory durability ({write_error}); both origin and target data were preserved for recovery"
+                ),
+            });
         }
     }
 
@@ -826,7 +831,7 @@ mod tests {
             ) -> Result<AppConfig, SyncedBackupUpdateError> {
                 Err(SyncedBackupUpdateError::PartialCommit {
                     write_error: io::Error::other("simulated primary write failure"),
-                    rollback_error: io::Error::other("simulated bak rollback failure"),
+                    rollback_error: Some(io::Error::other("simulated bak rollback failure")),
                 })
             }
         }
