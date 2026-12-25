@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::exception::StandardErrorCode as Code;
-use crosspaste_crypto::pairing::{PROTOCOL_VERSION, Spake2PakeProvider};
+use crosspaste_crypto::pairing::{PROTOCOL_VERSION, Spake2PakeProvider, key_fingerprint};
 use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, sync_state};
 
@@ -28,10 +28,9 @@ use crate::net::ws::{
     WsClientConnector, WsInboundPaste, WsInboundPasteChannel, WsSessionManager,
     spawn_ws_inbound_paste_dispatcher,
 };
-use crate::pairing::Clock;
 use crate::pairing::acceptance_window::PairingAcceptanceWindow;
 use crate::pairing::protocol_service::{PairingProtocolV3Service, PairingV3Timings};
-use crate::pairing::qr_token_service::QrTokenService;
+use crate::pairing::qr_token_service::{QrPayloadFormat, QrTokenService};
 use crate::pairing::rate_limiter::PairingRateLimiter;
 use crate::pairing::receipt_cache::PairingReceiptCache;
 use crate::pairing::session_store::PairingSessionStore;
@@ -61,7 +60,6 @@ use super::{LaunchMode, SyncStartupState};
 
 /// Stage-1 network and sync foundation needed to construct [`PasteSubsystem`] without cycles.
 pub(super) struct SyncNetworkCore {
-    clock: Clock,
     server_port: tokio::sync::watch::Sender<u16>,
     server_port_receiver: tokio::sync::watch::Receiver<u16>,
     network_interface_service: Arc<NetworkInterfaceService>,
@@ -78,6 +76,7 @@ pub(super) struct SyncNetworkCore {
     ws_inbound_paste_rx: tokio::sync::mpsc::UnboundedReceiver<WsInboundPaste>,
     ws_connector: WsClientConnector,
     sync_progress: Arc<PasteSyncProgressManager>,
+    qr_token_service: Arc<QrTokenService>,
     pairing_protocol_v3_service: Arc<PairingProtocolV3Service>,
     pub(super) sync_manager: Arc<SyncManager>,
 }
@@ -166,6 +165,22 @@ impl SyncNetworkCore {
         // advertised pairing version.
         let pairing_v3_enabled = PAIRING_VERSION >= PROTOCOL_VERSION;
         let mono_clock = monotonic_clock();
+        let sign_key_fp = key_fingerprint::sha256(
+            &storage
+                .secure_store
+                .secure_key_pair()
+                .sign_public_key_bytes(),
+        );
+        let qr_token_service = Arc::new(
+            QrTokenService::new(
+                network_interface_service.clone(),
+                sync_info_factory.clone(),
+                clock.clone(),
+            )
+            .with_tls_spki_sha256(*storage.secure_store.tls_identity().spki_sha256())
+            .with_sign_key_fingerprint(sign_key_fp)
+            .with_payload_format(QrPayloadFormat::from_env()),
+        );
         let pairing_protocol_v3_service = Arc::new(
             PairingProtocolV3Service::new(
                 app_info.clone(),
@@ -186,7 +201,8 @@ impl SyncNetworkCore {
                 PairingV3Timings::default(),
                 clock.clone(),
             )
-            .with_monotonic_clock(mono_clock),
+            .with_monotonic_clock(mono_clock)
+            .with_qr_token_service(qr_token_service.clone()),
         );
 
         let sync_device_manager = Arc::new(SyncDeviceManager::new(
@@ -217,7 +233,6 @@ impl SyncNetworkCore {
         ));
 
         Self {
-            clock,
             server_port,
             server_port_receiver,
             network_interface_service,
@@ -234,6 +249,7 @@ impl SyncNetworkCore {
             ws_inbound_paste_rx,
             ws_connector,
             sync_progress,
+            qr_token_service,
             pairing_protocol_v3_service,
             sync_manager,
         }
@@ -325,14 +341,7 @@ impl SyncSubsystem {
         )
         .with_config_manager(storage.config_manager.clone());
 
-        let qr_token_service = Arc::new(
-            QrTokenService::new(
-                core.network_interface_service.clone(),
-                core.sync_info_factory.clone(),
-                core.clock.clone(),
-            )
-            .with_tls_spki_sha256(*storage.secure_store.tls_identity().spki_sha256()),
-        );
+        let qr_token_service = core.qr_token_service;
         let qr_rate_limiter = Arc::new(PairingRateLimiter::with_defaults(monotonic_clock()));
         let version_coordinator = Arc::new(PairingVersionCoordinator::new());
 

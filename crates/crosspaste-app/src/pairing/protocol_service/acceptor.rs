@@ -2,25 +2,30 @@ use std::sync::Arc;
 
 use crosspaste_core::dto::pairing_v3::{
     PairingCancelV3, PairingCommitAckV3, PairingCommitV3, PairingIntentV3, PairingOfferV3,
-    PairingProofResponseV3, PairingProofV3, PairingV3ErrorCode,
+    PairingProofResponseV3, PairingProofV3, PairingQrIntentV3, PairingV3ErrorCode,
 };
 use crosspaste_crypto::SpkiSha256;
-use crosspaste_crypto::pairing::{NONCE_SIZE, PakeRole, SESSION_ID_SIZE, key_fingerprint};
+use crosspaste_crypto::pairing::{
+    NONCE_SIZE, PakeRole, QR_TOKEN_ID_SIZE, SESSION_ID_SIZE, key_fingerprint,
+};
 use crosspaste_crypto::random_bytes;
 
 use super::state_machine::{
     AcceptorCommitPlan, map_begin_proof_for_acceptor, map_complete_proof_for_acceptor,
-    negotiated_capabilities, plan_acceptor_commit, resolve_commit_race_state,
-    resolve_commit_receipt_lookup, validate_acceptor_intent_pre_tls, verify_acceptor_intent_crypto,
-    verify_acceptor_proof, verify_session_tls_binding, verify_spki_ownership,
+    negotiated_capabilities, plan_acceptor_commit, qr_negotiated_capabilities,
+    resolve_commit_race_state, resolve_commit_receipt_lookup, validate_acceptor_intent_pre_tls,
+    validate_acceptor_qr_intent_pre_tls, verify_acceptor_intent_crypto, verify_acceptor_proof,
+    verify_acceptor_qr_intent_crypto, verify_session_tls_binding, verify_spki_ownership,
 };
-use super::validation::{validate_commit_shape, validate_proof_shape};
+use super::validation::{validate_commit_shape, validate_proof_shape, validate_qr_intent_shape};
 use super::{PairingProtocolV3Service, hex, short_id};
 use crate::net::sync_api::MAX_TRANSPORT_VERSION;
+use crate::pairing::DEFAULT_QR_SESSION_TTL_MILLIS;
 use crate::pairing::acceptance_window::ProofAttempt;
+use crate::pairing::qr_token_service::ActiveQrSecret;
 use crate::pairing::rate_limiter::PairingAttemptSource;
 use crate::pairing::receipt_cache::{Lookup, Record};
-use crate::pairing::session::PairingSession;
+use crate::pairing::session::{PairingMode, PairingSession};
 use crate::pairing::session_state::PairingSessionState::*;
 use crate::pairing::session_store::{PairingSessionCreateResult, PairingSessionTransitionResult};
 
@@ -132,6 +137,8 @@ impl PairingProtocolV3Service {
                 session_id: session_id.clone(),
                 session_id_bytes,
                 role: PakeRole::Acceptor,
+                mode: PairingMode::ManualPin,
+                qr_token_id: None,
                 request_id: hex(&intent.request_id),
                 peer_app_instance_id: intent.initiator_app_instance_id.clone(),
                 peer_display_name: intent.initiator_display_name.clone(),
@@ -214,6 +221,242 @@ impl PairingProtocolV3Service {
         }
     }
 
+    /// Acceptor entry point for QR-driven Pairing v3 (`POST /sync/pairing/v3/qr/intent`).
+    pub async fn handle_qr_intent(
+        self: &Arc<Self>,
+        intent: &PairingQrIntentV3,
+        caller_app_instance_id: &str,
+        remote_address: Option<&str>,
+    ) -> Result<PairingOfferV3, PairingV3ErrorCode> {
+        self.handle_qr_intent_with_tls(intent, caller_app_instance_id, remote_address, None, false)
+            .await
+    }
+
+    pub async fn handle_qr_intent_with_tls(
+        self: &Arc<Self>,
+        intent: &PairingQrIntentV3,
+        caller_app_instance_id: &str,
+        remote_address: Option<&str>,
+        observed_client_spki: Option<SpkiSha256>,
+        is_tls: bool,
+    ) -> Result<PairingOfferV3, PairingV3ErrorCode> {
+        if !(self.is_pairing_v3_enabled)()
+            || intent.protocol_version != crosspaste_crypto::pairing::PROTOCOL_VERSION
+        {
+            return Err(PairingVersionUnsupported);
+        }
+        if self.acceptance_window.is_locked() {
+            return Err(PairingDisabled);
+        }
+        let Some(qr_service) = &self.qr_token_service else {
+            return Err(PairingDisabled);
+        };
+        if !qr_service.is_active() {
+            return Err(PairingDisabled);
+        }
+        validate_qr_intent_shape(
+            &self.app_info.app_instance_id,
+            intent,
+            caller_app_instance_id,
+        )?;
+        let qr_token_id: [u8; QR_TOKEN_ID_SIZE] = intent
+            .qr_token_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| PairingIdentityInvalid)?;
+        let Some(slot) = qr_service.lookup_qr_secret(&qr_token_id) else {
+            // Rate-limit unknown/expired `qr_token_id` probes by connection IP + global quota.
+            let probe_source = PairingAttemptSource {
+                peer_key_fingerprint: None,
+                peer_app_instance_id: None,
+                remote_address: remote_address.map(Into::into),
+            };
+            if !self.rate_limiter.try_acquire(&probe_source) {
+                return Err(PairingRateLimited);
+            }
+            return Err(PairingPinExpired);
+        };
+        let candidate_client_spki = validate_acceptor_qr_intent_pre_tls(
+            (self.is_pairing_v3_enabled)(),
+            slot.tls_spki_bound,
+            &self.app_info.app_instance_id,
+            self.pake_provider.ciphersuite(),
+            intent,
+            caller_app_instance_id,
+            observed_client_spki,
+            is_tls,
+        )?;
+        let bound_client_spki = match candidate_client_spki {
+            Some(observed) => {
+                verify_spki_ownership(caller_app_instance_id, self.spki_ownership(&observed))?;
+                Some(observed)
+            }
+            None => None,
+        };
+        let verified = verify_acceptor_qr_intent_crypto(intent)?;
+        if let Some(duplicate) = self.session_store.find_active_acceptor_session_for_intent(
+            &verified.fingerprint,
+            &hex(&intent.request_id),
+            &verified.intent_hash,
+        ) && let Some(runtime) = self.runtime(&duplicate.session_id)
+        {
+            verify_session_tls_binding(duplicate.peer_tls_spki_sha256, observed_client_spki)?;
+            return Ok(runtime.current_offer.lock().await.clone());
+        }
+        // Key rate limiting by verified signing-key fingerprint + IP + global quota (never by a
+        // spoofable unverified appInstanceId).
+        let source = PairingAttemptSource {
+            peer_key_fingerprint: Some(verified.fingerprint.clone()),
+            peer_app_instance_id: None,
+            remote_address: remote_address.map(Into::into),
+        };
+        if !self.rate_limiter.try_acquire(&source) {
+            return Err(PairingRateLimited);
+        }
+        self.create_acceptor_qr_session(
+            intent,
+            &verified.intent_hash,
+            verified.fingerprint,
+            slot,
+            bound_client_spki,
+        )
+        .await
+    }
+
+    async fn create_acceptor_qr_session(
+        self: &Arc<Self>,
+        intent: &PairingQrIntentV3,
+        intent_hash: &[u8; 32],
+        fingerprint: String,
+        slot: ActiveQrSecret,
+        bound_client_spki: Option<SpkiSha256>,
+    ) -> Result<PairingOfferV3, PairingV3ErrorCode> {
+        let local_tls_spki = self.secure_store.tls_identity().spki_sha256();
+        let negotiated = qr_negotiated_capabilities(
+            &slot.qr_token_id,
+            bound_client_spki
+                .as_ref()
+                .map(|client| (client, local_tls_spki)),
+        );
+        let include_acceptor_tls_spki = bound_client_spki.is_some();
+        let remaining_millis = slot
+            .expires_at_mono
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_millis()
+            .min(self.timings.pin_lifetime_millis as u128) as i64;
+        let proof_window_millis = remaining_millis.max(self.timings.generation_grace_millis);
+        let session_ttl_millis = self
+            .timings
+            .session_ttl_millis
+            .min(DEFAULT_QR_SESSION_TTL_MILLIS);
+
+        let mut replaced_peer_session = false;
+        let mut session_id_collisions = 0;
+        loop {
+            let session_id_bytes = random_bytes(SESSION_ID_SIZE);
+            let session_id = hex(&session_id_bytes);
+            let acceptor_nonce = random_bytes(NONCE_SIZE);
+            let material = self
+                .prepare_qr_generation(
+                    &session_id_bytes,
+                    &slot.secret,
+                    &intent.initiator_app_instance_id,
+                    &intent.initiator_sign_public_key,
+                    &intent.initiator_crypt_public_key,
+                    intent_hash,
+                    &acceptor_nonce,
+                    include_acceptor_tls_spki,
+                    proof_window_millis,
+                )
+                .map_err(|_| PairingInvalidState)?;
+            let now = (self.now_epoch_millis)();
+            let mono_now = (self.monotonic_clock)();
+            let session = PairingSession {
+                session_id: session_id.clone(),
+                session_id_bytes,
+                role: PakeRole::Acceptor,
+                mode: PairingMode::Qr,
+                qr_token_id: Some(slot.qr_token_id),
+                request_id: hex(&intent.request_id),
+                peer_app_instance_id: intent.initiator_app_instance_id.clone(),
+                peer_display_name: intent.initiator_display_name.clone(),
+                peer_sign_public_key: intent.initiator_sign_public_key.clone(),
+                peer_crypt_public_key: intent.initiator_crypt_public_key.clone(),
+                peer_key_fingerprint: fingerprint.clone(),
+                local_nonce: acceptor_nonce,
+                peer_nonce: intent.initiator_nonce.clone(),
+                selected_ciphersuite: self.pake_provider.ciphersuite().to_owned(),
+                negotiated_capabilities: negotiated.clone(),
+                peer_tls_spki_sha256: bound_client_spki,
+                intent_hash: Some(intent_hash.to_vec()),
+                offer_hash: Some(material.offer_hash.clone()),
+                local_pake_share: Some(material.local_pake_share.clone()),
+                peer_pake_share: None,
+                token_generation: 1,
+                pin: Some(material.pin.clone()),
+                pin_expires_at: material.pin_expires_at,
+                pin_expires_at_mono: material.pin_expires_at_mono,
+                generation_frozen_until: 0,
+                generation_frozen_until_mono: 0,
+                proof_attempts: 0,
+                pake_session: Some(material.pake_session.clone()),
+                session_keys: None,
+                transcript_hash: None,
+                state: PinAvailable,
+                created_at: now,
+                created_at_mono: mono_now,
+                expires_at: now.saturating_add(session_ttl_millis),
+                expires_at_mono: mono_now.saturating_add(session_ttl_millis),
+            };
+            match self.session_store.create(session) {
+                PairingSessionCreateResult::Created(_) => {
+                    let offer = material.offer.clone();
+                    self.register_qr_acceptor_runtime(&session_id, material.offer);
+                    self.ensure_maintenance();
+                    tracing::info!(
+                        "pairing v3 QR session created session={} peerKey={} tlsBound={}",
+                        short_id(&session_id),
+                        key_fingerprint::display(&fingerprint),
+                        include_acceptor_tls_spki
+                    );
+                    return Ok(offer);
+                }
+                PairingSessionCreateResult::Duplicate(existing) => {
+                    verify_session_tls_binding(existing.peer_tls_spki_sha256, bound_client_spki)?;
+                    return match self.runtime(&existing.session_id) {
+                        Some(runtime) => Ok(runtime.current_offer.lock().await.clone()),
+                        None => Err(PairingInvalidState),
+                    };
+                }
+                PairingSessionCreateResult::PeerAlreadyActive(existing) => {
+                    if replaced_peer_session {
+                        return Err(PairingInvalidState);
+                    }
+                    tracing::info!(
+                        "pairing v3 QR replacing stale session={}",
+                        short_id(&existing.session_id)
+                    );
+                    self.session_store.cancel(&existing.session_id).await;
+                    self.cleanup_runtime(&existing.session_id);
+                    replaced_peer_session = true;
+                }
+                PairingSessionCreateResult::IdentityConflict(_) => {
+                    return Err(PairingIdentityInvalid);
+                }
+                PairingSessionCreateResult::IntentConsumed => return Err(PairingSessionConsumed),
+                PairingSessionCreateResult::SessionIdCollision => {
+                    session_id_collisions += 1;
+                    if session_id_collisions >= MAX_SESSION_ID_COLLISION_RETRIES {
+                        return Err(PairingInvalidState);
+                    }
+                }
+                PairingSessionCreateResult::CapacityExceeded => {
+                    return Err(PairingCapacityExceeded);
+                }
+            }
+        }
+    }
+
     pub async fn handle_proof(
         &self,
         proof: &PairingProofV3,
@@ -240,6 +483,16 @@ impl PairingProtocolV3Service {
                 s.role == PakeRole::Acceptor && s.peer_app_instance_id == caller_app_instance_id
             })
             .ok_or(PairingSessionNotFound)?;
+        if session.mode == PairingMode::Qr
+            && !self
+                .qr_token_service
+                .as_ref()
+                .is_some_and(|qr| qr.is_active())
+        {
+            self.session_store.cancel(&session_id).await;
+            self.cleanup_runtime(&session_id);
+            return Err(PairingDisabled);
+        }
         if verify_session_tls_binding(session.peer_tls_spki_sha256, observed_client_spki).is_err() {
             tracing::warn!(
                 session = %short_id(&session_id),
@@ -456,6 +709,14 @@ impl PairingProtocolV3Service {
         }
         if let PairingSessionTransitionResult::Success(_) = completed {
             self.cleanup_runtime(session_id);
+            if session.mode == PairingMode::Qr
+                && let Some(qr_token_id) = session.qr_token_id
+            {
+                if let Some(qr_service) = &self.qr_token_service {
+                    qr_service.consume_and_rotate(&qr_token_id);
+                }
+                self.cancel_qr_sessions_for_token(&qr_token_id).await;
+            }
             tracing::info!(
                 "pairing v3 session completed session={}",
                 short_id(session_id)
@@ -528,16 +789,34 @@ impl PairingProtocolV3Service {
         session_id: &str,
         proof_attempt: ProofAttempt<'_>,
     ) -> PairingV3ErrorCode {
-        self.session_store.record_proof_failure(session_id).await;
+        let qr_session_token = self
+            .session_store
+            .get(session_id)
+            .filter(|s| s.mode == PairingMode::Qr)
+            .and_then(|s| s.qr_token_id);
+        if let Some(qr_token_id) = qr_session_token {
+            self.session_store.fail(session_id).await;
+            self.cleanup_runtime(session_id);
+            if let Some(qr_service) = &self.qr_token_service
+                && qr_service.record_qr_proof_failure(&qr_token_id)
+            {
+                self.cancel_qr_sessions_for_token(&qr_token_id).await;
+                tracing::warn!(
+                    "pairing v3 QR slot rotated immediately after repeated proof failures"
+                );
+            }
+        } else {
+            self.session_store.record_proof_failure(session_id).await;
+            // The failed proof invalidated the generation: rotate a fresh PIN right away.
+            if let Some(runtime) = self.runtime(session_id) {
+                runtime.rotation_nudge.notify_one();
+            }
+        }
         if proof_attempt.record_failure() {
             tracing::warn!(
                 "pairing v3 acceptance window locked after too many proof failures; \
                  a local Add Device gesture is required to resume"
             );
-        }
-        // The failed proof invalidated the generation: rotate a fresh PIN right away.
-        if let Some(runtime) = self.runtime(session_id) {
-            runtime.rotation_nudge.notify_one();
         }
         tracing::info!(
             "pairing v3 proof rejected session={} reason=proof_invalid",

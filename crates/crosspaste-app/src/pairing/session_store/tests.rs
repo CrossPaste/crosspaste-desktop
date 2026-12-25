@@ -50,6 +50,8 @@ impl Fixture {
             session_id: id.into(),
             session_id_bytes: id.as_bytes().to_vec(),
             role: PakeRole::Acceptor,
+            mode: crate::pairing::session::PairingMode::ManualPin,
+            qr_token_id: None,
             request_id,
             peer_app_instance_id: format!("app-{fingerprint}"),
             peer_display_name: format!("Device {id}"),
@@ -931,4 +933,47 @@ fn ui_snapshot_exposes_sanitized_state_only() {
     assert_eq!(ui[0].pin.as_deref(), Some("123456"));
     assert_eq!(ui[0].peer_key_fingerprint_display, "aabbccdd");
     assert_eq!(ui[0].state, PinAvailable);
+}
+
+#[tokio::test]
+async fn cancel_qr_sessions_skips_committing_and_filters_by_token_id() {
+    let f = Fixture::new();
+    let token_a = [0xA1; 8];
+    let token_b = [0xB2; 8];
+
+    let qr_a_waiting = PairingSession {
+        mode: crate::pairing::session::PairingMode::Qr,
+        qr_token_id: Some(token_a),
+        ..f.session("qr-a-wait")
+    };
+    let qr_a_committing = PairingSession {
+        mode: crate::pairing::session::PairingMode::Qr,
+        qr_token_id: Some(token_a),
+        ..f.session("qr-a-commit")
+    };
+    let qr_b_waiting = PairingSession {
+        mode: crate::pairing::session::PairingMode::Qr,
+        qr_token_id: Some(token_b),
+        ..f.session("qr-b-wait")
+    };
+    f.created(qr_a_waiting);
+    f.created(qr_a_committing);
+    f.created(qr_b_waiting);
+    f.to_committing("qr-a-commit").await;
+
+    // QR sessions are hidden from manual PIN UI cards.
+    assert!(f.store.subscribe_ui_sessions().borrow().is_empty());
+
+    // Cancelling token A aborts only pre-commit token A sessions, leaving committing and token B untouched.
+    let cancelled_a = f.store.cancel_qr_sessions_for_token(&token_a).await;
+    assert_eq!(cancelled_a, vec!["qr-a-wait"]);
+    assert_eq!(f.store.get("qr-a-wait").unwrap().state, Cancelled);
+    assert_eq!(f.store.get("qr-a-commit").unwrap().state, Committing);
+    assert_eq!(f.store.get("qr-b-wait").unwrap().state, PinAvailable);
+
+    // Closing the QR screen cancels remaining pre-commit QR sessions, never Committing ones.
+    let cancelled_all = f.store.cancel_active_qr_sessions().await;
+    assert_eq!(cancelled_all, vec!["qr-b-wait"]);
+    assert_eq!(f.store.get("qr-b-wait").unwrap().state, Cancelled);
+    assert_eq!(f.store.get("qr-a-commit").unwrap().state, Committing);
 }

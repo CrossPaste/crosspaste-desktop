@@ -80,5 +80,6 @@ The Kotlin app names the Keychain entry after its environment (`crosspaste-PRODU
 | [UI 1:1 parity specs](rewrite/ui-spec/README.md) | Per-window Kotlin UI specifications, design tokens, and Kotlin source maps for macOS, Windows, and Linux. |
 | [Golden fixtures](rewrite/golden-fixtures.md) | The Kotlin-generated fixtures that gate every wire and storage format, and how to regenerate them. |
 | [Cross-platform config & state storage](config-storage.md) | Unified `config.json` (v2) and `state.json` (v1) schemas, atomic persistence protocol, legacy migration, and CLI key aliases. |
+| [Pairing v3 QR URI (`crosspaste://pair`)](pairing-v3-qr-uri.md) | Frozen `crosspaste://pair?v=1&...` URI codec, QR-driven Pairing v3 (SPAKE2 + TLS v4 pinning) protocol, three-phase Reader-before-Writer migration plan, and cross-platform golden vectors. |
 | [Known, intentional divergences](rewrite/divergences/README.md) | Every deliberate behavior difference from Kotlin, split by area. |
 | [Release & OSS publishing runbook](release.md) | Unified cross-platform release packaging, OSS staging, publishing, rollback, and legacy upgrade compatibility. |

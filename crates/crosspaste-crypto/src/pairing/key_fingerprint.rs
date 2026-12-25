@@ -8,8 +8,12 @@ use sha2::{Digest, Sha256};
 
 pub const DISPLAY_LENGTH: usize = 8;
 
+pub fn sha256(sign_public_key: &[u8]) -> [u8; 32] {
+    Sha256::digest(sign_public_key).into()
+}
+
 pub fn of(sign_public_key: &[u8]) -> String {
-    Sha256::digest(sign_public_key)
+    sha256(sign_public_key)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()

@@ -228,3 +228,174 @@ fn full_transcript_encoding_vector() {
         )
     );
 }
+
+#[test]
+fn qr_v3_frozen_golden_vectors() {
+    use crosspaste_core::dto::pairing_v3::PairingQrIntentV3;
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
+
+    use super::spake2::derive_w;
+    use super::transcript_codec::{
+        encode_qr_intent_signature_payload, pairing_v3_qr_capability,
+        parse_pairing_v3_qr_capability, qr_intent_hash,
+    };
+    use crate::tls_bootstrap::pairing_v3_tls_capability;
+
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../crosspaste-core/tests/fixtures/pairing_v3_qr_vectors.json"
+    ))
+    .unwrap();
+    let proto = &fixture["protocol"];
+    let expected = &proto["expected"];
+
+    let qr_token_id: [u8; QR_TOKEN_ID_SIZE] = unhex(proto["qrTokenIdHex"].as_str().unwrap())
+        .try_into()
+        .unwrap();
+    let qr_intent = PairingQrIntentV3 {
+        protocol_version: proto["protocolVersion"].as_i64().unwrap() as i32,
+        request_id: unhex(proto["requestIdHex"].as_str().unwrap()),
+        initiator_app_instance_id: proto["initiatorAppInstanceId"].as_str().unwrap().into(),
+        target_app_instance_id: proto["acceptorAppInstanceId"].as_str().unwrap().into(),
+        initiator_display_name: proto["initiatorDisplayName"].as_str().unwrap().into(),
+        initiator_sign_public_key: unhex(proto["initiatorSignPublicKeyHex"].as_str().unwrap()),
+        initiator_crypt_public_key: unhex(proto["initiatorCryptPublicKeyHex"].as_str().unwrap()),
+        initiator_nonce: unhex(proto["initiatorNonceHex"].as_str().unwrap()),
+        supported_ciphersuites: vec![proto["ciphersuite"].as_str().unwrap().into()],
+        qr_token_id: qr_token_id.to_vec(),
+        signature: unhex(proto["qrIntentSignatureHex"].as_str().unwrap()),
+        initiator_tls_spki_sha256: None,
+    };
+
+    let payload = encode_qr_intent_signature_payload(&qr_intent);
+    assert_eq!(
+        payload.len(),
+        expected["qrIntentPayloadLength"].as_u64().unwrap() as usize
+    );
+    assert_eq!(
+        hex(&Sha256::digest(&payload)),
+        expected["qrIntentPayloadSha256Hex"].as_str().unwrap()
+    );
+    let computed_intent_hash = qr_intent_hash(&qr_intent);
+    assert_eq!(
+        hex(&computed_intent_hash),
+        expected["qrIntentHashHex"].as_str().unwrap()
+    );
+
+    // Strictly domain-separated from manual `PairingIntentV3`.
+    let manual_same_fields = PairingIntentV3 {
+        protocol_version: qr_intent.protocol_version,
+        request_id: qr_intent.request_id.clone(),
+        initiator_app_instance_id: qr_intent.initiator_app_instance_id.clone(),
+        target_app_instance_id: qr_intent.target_app_instance_id.clone(),
+        initiator_display_name: qr_intent.initiator_display_name.clone(),
+        initiator_sign_public_key: qr_intent.initiator_sign_public_key.clone(),
+        initiator_crypt_public_key: qr_intent.initiator_crypt_public_key.clone(),
+        initiator_nonce: qr_intent.initiator_nonce.clone(),
+        supported_ciphersuites: qr_intent.supported_ciphersuites.clone(),
+        signature: qr_intent.signature.clone(),
+        initiator_tls_spki_sha256: None,
+    };
+    assert_ne!(
+        encode_intent_signature_payload(&manual_same_fields),
+        payload
+    );
+
+    let session_id = unhex(proto["sessionIdHex"].as_str().unwrap());
+    let pin_context = encode_pin_context(
+        &session_id,
+        proto["tokenGeneration"].as_i64().unwrap(),
+        &qr_intent.target_app_instance_id,
+        &qr_intent.initiator_app_instance_id,
+        &unhex(proto["acceptorSignPublicKeyHex"].as_str().unwrap()),
+        &unhex(proto["acceptorCryptPublicKeyHex"].as_str().unwrap()),
+        &qr_intent.initiator_sign_public_key,
+        &qr_intent.initiator_crypt_public_key,
+    );
+    assert_eq!(
+        hex(&Sha256::digest(&pin_context)),
+        expected["pinContextSha256Hex"].as_str().unwrap()
+    );
+
+    let qr_secret = proto["qrSecretBase64Url"].as_str().unwrap();
+    let w = derive_w(qr_secret.as_bytes(), &pin_context).unwrap();
+    assert_eq!(hex(&w.to_bytes()), expected["spake2WHex"].as_str().unwrap());
+
+    // Real SPAKE2 provider agrees on Ke using the 22-char Base64URL secret.
+    let provider = Spake2PakeProvider::new();
+    let ctx = PakeContext::new(
+        &session_id,
+        qr_intent.initiator_app_instance_id.clone(),
+        qr_intent.target_app_instance_id.clone(),
+        pin_context,
+    )
+    .unwrap();
+    let init = provider
+        .create_session(PakeRole::Initiator, qr_secret, &ctx)
+        .unwrap();
+    let acc = provider
+        .create_session(PakeRole::Acceptor, qr_secret, &ctx)
+        .unwrap();
+    assert_eq!(
+        init.derive_shared_secret(&acc.local_share()).unwrap(),
+        acc.derive_shared_secret(&init.local_share()).unwrap()
+    );
+
+    let qr_cap = pairing_v3_qr_capability(&qr_token_id);
+    assert_eq!(parse_pairing_v3_qr_capability(&qr_cap), Some(qr_token_id));
+    assert_eq!(
+        parse_pairing_v3_qr_capability(&qr_cap.to_ascii_uppercase()),
+        None
+    );
+
+    let init_spki: [u8; 32] = unhex(proto["initiatorTlsSpkiHex"].as_str().unwrap())
+        .try_into()
+        .unwrap();
+    let acc_spki: [u8; 32] = unhex(proto["acceptorTlsSpkiHex"].as_str().unwrap())
+        .try_into()
+        .unwrap();
+    let caps_tls = vec![
+        qr_cap.clone(),
+        pairing_v3_tls_capability(&init_spki, &acc_spki),
+    ];
+    let expected_caps_tls: Vec<String> = expected["negotiatedCapabilitiesTls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(caps_tls, expected_caps_tls);
+
+    let base_transcript = PairingTranscript {
+        protocol_version: qr_intent.protocol_version,
+        selected_ciphersuite: proto["ciphersuite"].as_str().unwrap().into(),
+        session_id,
+        token_generation: proto["tokenGeneration"].as_i64().unwrap(),
+        initiator_app_instance_id: qr_intent.initiator_app_instance_id,
+        acceptor_app_instance_id: qr_intent.target_app_instance_id,
+        initiator_nonce: qr_intent.initiator_nonce,
+        acceptor_nonce: unhex(proto["acceptorNonceHex"].as_str().unwrap()),
+        initiator_sign_public_key: qr_intent.initiator_sign_public_key,
+        initiator_crypt_public_key: qr_intent.initiator_crypt_public_key,
+        acceptor_sign_public_key: unhex(proto["acceptorSignPublicKeyHex"].as_str().unwrap()),
+        acceptor_crypt_public_key: unhex(proto["acceptorCryptPublicKeyHex"].as_str().unwrap()),
+        initiator_pake_share: unhex(proto["initiatorPakeShareHex"].as_str().unwrap()),
+        acceptor_pake_share: unhex(proto["acceptorPakeShareHex"].as_str().unwrap()),
+        intent_hash: computed_intent_hash.to_vec(),
+        offer_hash: unhex(proto["offerHashHex"].as_str().unwrap()),
+        negotiated_capabilities: caps_tls,
+    };
+    assert_eq!(
+        hex(&transcript_hash(&base_transcript)),
+        expected["transcriptHashTlsHex"].as_str().unwrap()
+    );
+
+    let no_tls_transcript = PairingTranscript {
+        negotiated_capabilities: vec![qr_cap],
+        ..base_transcript
+    };
+    assert_eq!(
+        hex(&transcript_hash(&no_tls_transcript)),
+        expected["transcriptHashNoTlsHex"].as_str().unwrap()
+    );
+}

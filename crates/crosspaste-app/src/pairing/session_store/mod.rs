@@ -24,11 +24,11 @@ mod tests;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crosspaste_crypto::pairing::{PakeRole, Spake2Session};
+use crosspaste_crypto::pairing::{PakeRole, QR_TOKEN_ID_SIZE, Spake2Session};
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
-use super::session::{PairingSession, PairingSessionUiState};
+use super::session::{PairingMode, PairingSession, PairingSessionUiState};
 use super::session_state::PairingSessionState;
 use super::{
     Clock, DEFAULT_INTENT_TOMBSTONE_TTL_MILLIS, DEFAULT_MAX_ACTIVE_INCOMING_SESSIONS,
@@ -345,14 +345,76 @@ impl PairingSessionStore {
         true
     }
 
+    /// Cancels all active acceptor-role QR sessions that have not yet entered `Committing`
+    /// (called when the user closes or hides the QR pairing page). Returns the cancelled
+    /// session IDs so the caller can release their runtimes.
+    pub async fn cancel_active_qr_sessions(&self) -> Vec<String> {
+        self.cancel_pre_commit_qr_sessions(None).await
+    }
+
+    /// Atomically cancels all pre-commit acceptor-role QR sessions bound to `qr_token_id`
+    /// (called when a QR slot is consumed on commit or rotated after repeated proof failures so
+    /// pre-opened bystander/attacker sessions cannot outlive the invalidated slot).
+    pub async fn cancel_qr_sessions_for_token(
+        &self,
+        qr_token_id: &[u8; QR_TOKEN_ID_SIZE],
+    ) -> Vec<String> {
+        self.cancel_pre_commit_qr_sessions(Some(*qr_token_id)).await
+    }
+
+    async fn cancel_pre_commit_qr_sessions(
+        &self,
+        filter_token_id: Option<[u8; QR_TOKEN_ID_SIZE]>,
+    ) -> Vec<String> {
+        const PRE_COMMIT_STATES: [PairingSessionState; 4] = [
+            PairingSessionState::IntentReceived,
+            PairingSessionState::PinAvailable,
+            PairingSessionState::PakeNegotiating,
+            PairingSessionState::PeerConfirmed,
+        ];
+        let targets: Vec<String> = self
+            .lock()
+            .sessions
+            .values()
+            .map(|slot| &slot.session)
+            .filter(|session| {
+                session.role == PakeRole::Acceptor
+                    && session.mode == PairingMode::Qr
+                    && PRE_COMMIT_STATES.contains(&session.state)
+                    && filter_token_id.is_none_or(|id| session.qr_token_id == Some(id))
+            })
+            .map(|session| session.session_id.clone())
+            .collect();
+        let mut cancelled = Vec::new();
+        for session_id in targets {
+            // Re-check `PRE_COMMIT_STATES` atomically under the per-session gate lock so a
+            // session that raced into `Committing` before we acquired its gate is never aborted.
+            let transitioned = self
+                .transition(&session_id, &PRE_COMMIT_STATES, |current| PairingSession {
+                    state: PairingSessionState::Cancelled,
+                    ..current.clone()
+                })
+                .await;
+            if matches!(transitioned, PairingSessionTransitionResult::Success(_)) {
+                cancelled.push(session_id);
+            }
+        }
+        cancelled
+    }
+
     /// Publishes the UI list after the caller released the store lock.
+    /// QR-driven sessions are intentionally omitted from the manual PIN popup stack.
     fn publish(&self) {
         publish_latest(
             &self.ui_sessions,
             || {
                 let inner = self.lock();
-                let mut sessions: Vec<&PairingSession> =
-                    inner.sessions.values().map(|slot| &slot.session).collect();
+                let mut sessions: Vec<&PairingSession> = inner
+                    .sessions
+                    .values()
+                    .map(|slot| &slot.session)
+                    .filter(|session| session.mode == PairingMode::ManualPin)
+                    .collect();
                 sessions.sort_by(|a, b| {
                     (a.created_at_mono, &a.session_id).cmp(&(b.created_at_mono, &b.session_id))
                 });
