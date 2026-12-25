@@ -134,7 +134,7 @@ async fn handle_self(
     let sync_port = if bound_port > 0 {
         i32::from(bound_port)
     } else {
-        state.config_manager.current().port
+        i32::from(state.config_manager.current().sync.port)
     };
 
     Json(PluginSelfDto {
@@ -619,7 +619,7 @@ mod tests {
         let network_interface_service =
             Arc::new(NetworkInterfaceService::new(DiscoverySelection {
                 enable_discovery: false,
-                use_network_interfaces: "[]".to_owned(),
+                network_interfaces: Vec::new(),
             }));
         let (_port_tx, port_rx) = tokio::sync::watch::channel(0u16);
         let endpoint_info_factory = crate::endpoint_info_factory::EndpointInfoFactory::new(

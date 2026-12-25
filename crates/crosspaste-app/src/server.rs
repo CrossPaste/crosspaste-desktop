@@ -361,6 +361,11 @@ impl PasteServer {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_configured_port_for_test(&mut self, port: i32) {
+        self.configured_port = port;
+    }
+
     /// Binds every IPv4 interface on the configured port, or on a random port when that one
     /// is taken, and serves in the background. Returns the bound port.
     pub async fn start(&self) -> io::Result<u16> {
@@ -1034,7 +1039,7 @@ mod tests {
         let interfaces = Arc::new(NetworkInterfaceService::with_enumerate(
             DiscoverySelection {
                 enable_discovery: true,
-                use_network_interfaces: "[]".into(),
+                network_interfaces: Vec::new(),
             },
             Box::new(|| {
                 vec![NetworkInterfaceInfo {

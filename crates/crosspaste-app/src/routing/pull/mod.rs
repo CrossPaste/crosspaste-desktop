@@ -264,14 +264,15 @@ impl PullRouting {
         self.config_manager
             .as_ref()
             .map_or(self.enable_encrypt_sync, |m| {
-                m.current().enable_encrypt_sync
+                m.current().sync.enable_encrypt_sync
             })
     }
 
     fn live_paste_sync_config(&self) -> PasteSyncConfig {
-        self.config_manager
-            .as_ref()
-            .map_or_else(|| self.config.clone(), |m| m.current().paste_sync)
+        self.config_manager.as_ref().map_or_else(
+            || self.config.clone(),
+            |m| m.current().sync.paste_sync_policy(),
+        )
     }
 
     fn check_sender(&self, caller: &str) -> Result<(), StandardErrorCode> {

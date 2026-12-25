@@ -3,9 +3,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crosspaste_app::app_startup::sync_launch_at_login_from_config;
-use crosspaste_app::config::{AppConfig, ConfigManager, ConfigValue};
+use crosspaste_app::config::{
+    AppConfig, ConfigManager, PastePanelButtonSize as ConfigButtonSize, ProxyType,
+    ThemeMode as ConfigThemeMode,
+};
 use crosspaste_app::net::network_interface::NetworkInterfaceService;
 use crosspaste_app::paste::source_exclusion::DesktopSourceExclusionService;
+use crosspaste_app::state::{AppState, StateManager};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
@@ -44,9 +48,25 @@ impl ThemeMode {
             Self::Dark => (false, true),
         }
     }
+
+    fn from_app_theme(mode: ConfigThemeMode) -> Self {
+        match mode {
+            ConfigThemeMode::System => Self::System,
+            ConfigThemeMode::Light => Self::Light,
+            ConfigThemeMode::Dark => Self::Dark,
+        }
+    }
+
+    fn to_app_theme(self) -> ConfigThemeMode {
+        match self {
+            Self::System => ConfigThemeMode::System,
+            Self::Light => ConfigThemeMode::Light,
+            Self::Dark => ConfigThemeMode::Dark,
+        }
+    }
 }
 
-/// Floating paste panel button size mapped to Kotlin `pastePanelButtonSize` (`"normal"` / `"small"`).
+/// Floating paste panel button size mapped to `desktop.pastePanelButtonSize` (`"normal"` / `"small"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PastePanelButtonSize {
     Normal,
@@ -66,6 +86,20 @@ impl PastePanelButtonSize {
         match self {
             Self::Normal => "normal",
             Self::Small => "small",
+        }
+    }
+
+    fn from_app_size(size: ConfigButtonSize) -> Self {
+        match size {
+            ConfigButtonSize::Normal => Self::Normal,
+            ConfigButtonSize::Small => Self::Small,
+        }
+    }
+
+    fn to_app_size(self) -> ConfigButtonSize {
+        match self {
+            Self::Normal => ConfigButtonSize::Normal,
+            Self::Small => ConfigButtonSize::Small,
         }
     }
 }
@@ -97,21 +131,18 @@ pub fn load_search_window_startup_prefs() -> SearchWindowStartupPrefs {
     load_search_window_startup_prefs_from_dir(&user_dir)
 }
 
-/// Reads persisted search-window startup preferences from `user_dir/appConfig.json` without
-/// modifying disk.
+/// Reads persisted search-window startup preferences from `user_dir` (`config.json`, falling back
+/// to legacy `appConfig.json` in memory) without modifying disk.
 pub fn load_search_window_startup_prefs_from_dir(
     user_dir: &std::path::Path,
 ) -> SearchWindowStartupPrefs {
-    let persist = crosspaste_app::persist::OneFilePersist::new(
-        user_dir.join(crosspaste_app::config::CONFIG_FILE_NAME),
-    );
-    let config = crosspaste_app::config::load_app_config_readonly(&persist);
+    let config = crosspaste_app::config::load_app_config_readonly_from_dir(user_dir);
     SearchWindowStartupPrefs {
-        search_window_height: config.search_window_height.clamp(
+        search_window_height: config.desktop.search_window_height.clamp(
             MIN_SEARCH_WINDOW_HEIGHT as i32,
             MAX_SEARCH_WINDOW_HEIGHT as i32,
         ) as u32,
-        enable_search_window_animation: config.enable_search_window_animation,
+        enable_search_window_animation: config.desktop.enable_search_window_animation,
     }
 }
 
@@ -272,12 +303,14 @@ impl Drop for SettingsSubscriptionHandle {
     }
 }
 
-/// Presentation-layer facade over [`ConfigManager`].
+/// Presentation-layer facade over [`ConfigManager`] and [`StateManager`].
 ///
-/// Maps raw [`AppConfig`] fields into typed UI snapshots, validates patches, applies OS-level
-/// side effects (such as launch-at-login), and delivers coalesced snapshots to native shells.
+/// Maps structured [`AppConfig`] and runtime [`AppState`] fields into typed UI snapshots,
+/// validates patches, applies OS-level side effects (such as launch-at-login), and delivers
+/// coalesced snapshots to native shells.
 pub struct SettingsService {
     config_manager: Arc<ConfigManager>,
+    state_manager: Arc<StateManager>,
     effective_storage_path: String,
     app_version: String,
     apply_launch_at_login: bool,
@@ -290,6 +323,7 @@ pub struct SettingsService {
 impl SettingsService {
     pub fn new(
         config_manager: Arc<ConfigManager>,
+        state_manager: Arc<StateManager>,
         effective_storage_root: PathBuf,
         app_version: impl Into<String>,
         apply_launch_at_login: bool,
@@ -298,6 +332,7 @@ impl SettingsService {
         let (host_cancel_tx, _) = watch::channel(false);
         Self {
             config_manager,
+            state_manager,
             effective_storage_path: effective_storage_root.to_string_lossy().into_owned(),
             app_version: app_version.into(),
             apply_launch_at_login,
@@ -335,282 +370,419 @@ impl SettingsService {
     }
 
     pub fn current_snapshot(&self) -> SettingsSnapshot {
-        let (rev, cfg) = self.config_manager.current_with_revision();
-        self.build_snapshot(&cfg, rev)
+        let (cfg_rev, cfg) = self.config_manager.current_with_revision();
+        let (state_rev, state) = self.state_manager.current_with_revision();
+        self.build_snapshot(&cfg, &state, combine_revisions(cfg_rev, state_rev))
     }
 
     pub fn update(&self, patch: SettingsPatch) -> Result<SettingsSnapshot, UiError> {
-        let mut updates: Vec<(&str, ConfigValue)> = Vec::new();
-        let discovery_selection_changed =
-            patch.enable_discovery.is_some() || patch.use_network_interfaces.is_some();
-
-        if let Some(font) = patch.font {
-            updates.push(("font", ConfigValue::String(font)));
-        }
-        if let Some(theme_mode) = patch.theme_mode {
-            let (follow_system, is_dark) = theme_mode.to_config_flags();
-            updates.push(("isFollowSystemTheme", ConfigValue::Bool(follow_system)));
-            updates.push(("isDarkTheme", ConfigValue::Bool(is_dark)));
-        }
-        if let Some(enabled) = patch.enable_auto_start_up {
-            updates.push(("enableAutoStartUp", ConfigValue::Bool(enabled)));
-        }
-        if let Some(enabled) = patch.auto_download_update {
-            updates.push(("autoDownloadUpdate", ConfigValue::Bool(enabled)));
-        }
-        if let Some(enabled) = patch.enable_debug_mode {
-            updates.push(("enableDebugMode", ConfigValue::Bool(enabled)));
-        }
-        if let Some(height) = patch.search_window_height {
-            let clamped = height.clamp(MIN_SEARCH_WINDOW_HEIGHT, MAX_SEARCH_WINDOW_HEIGHT);
-            updates.push(("searchWindowHeight", ConfigValue::Int(i64::from(clamped))));
-        }
-        if let Some(enabled) = patch.enable_search_window_animation {
-            updates.push(("enableSearchWindowAnimation", ConfigValue::Bool(enabled)));
-        }
-        if let Some(cover_taskbar) = patch.search_window_cover_taskbar {
-            updates.push(("searchWindowCoverTaskbar", ConfigValue::Bool(cover_taskbar)));
-        }
-        if let Some(show_dock) = patch.show_dock_icon {
-            updates.push(("showDockIcon", ConfigValue::Bool(show_dock)));
-        }
-        if let Some(show_panel_btn) = patch.show_paste_panel_button {
-            updates.push(("showPastePanelButton", ConfigValue::Bool(show_panel_btn)));
-        }
-        if let Some(size) = patch.paste_panel_button_size {
-            updates.push((
-                "pastePanelButtonSize",
-                ConfigValue::String(size.as_config_str().to_owned()),
+        // Validate every constrained field before writing either store so a rejected patch never
+        // partially persists.
+        if let Some(v) = patch.max_non_file_paste_size_mib
+            && !(1..=64).contains(&v)
+        {
+            return Err(UiError::InvalidInput(
+                "max_non_file_paste_size_mib must be between 1 and 64".into(),
             ));
         }
-        if let Some(v) = patch.enable_pasteboard_listening {
-            updates.push(("enablePasteboardListening", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.paste_primary_type_only {
-            updates.push(("pastePrimaryTypeOnly", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.legacy_software_compatibility {
-            updates.push(("legacySoftwareCompatibility", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.enable_url_preview {
-            updates.push(("enableUrlPreview", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.enable_sound_effect {
-            updates.push(("enableSoundEffect", ConfigValue::Bool(v)));
-        }
-        if let Some(exclusions) = patch.source_exclusions {
-            let encoded =
-                DesktopSourceExclusionService::encode_exclusions(exclusions).map_err(|e| {
-                    UiError::InvalidInput(format!("failed to encode source_exclusions: {e}"))
-                })?;
-            updates.push(("sourceExclusions", ConfigValue::String(encoded)));
-        }
-        if let Some(patterns) = patch.source_exclusion_patterns {
-            let encoded =
-                DesktopSourceExclusionService::encode_patterns(patterns).map_err(|e| {
-                    UiError::InvalidInput(format!(
-                        "failed to encode source_exclusion_patterns: {e}"
-                    ))
-                })?;
-            updates.push(("sourceExclusionPatterns", ConfigValue::String(encoded)));
-        }
-        if let Some(v) = patch.max_non_file_paste_size_mib {
-            if !(1..=64).contains(&v) {
-                return Err(UiError::InvalidInput(
-                    "max_non_file_paste_size_mib must be between 1 and 64".into(),
-                ));
-            }
-            updates.push(("maxNonFilePasteSize", ConfigValue::Int(v)));
-        }
-        if let Some(v) = patch.max_backup_file_size_mib {
-            if v < 0 {
-                return Err(UiError::InvalidInput(
-                    "max_backup_file_size_mib must be at least 0".into(),
-                ));
-            }
-            updates.push(("maxBackupFileSize", ConfigValue::Int(v)));
-        }
-        if let Some(path) = patch.large_file_destination_path {
-            updates.push(("largeFileDestinationPath", ConfigValue::String(path)));
-        }
-        if let Some(port) = patch.port {
-            if port < 1024 {
-                return Err(UiError::InvalidInput(
-                    "port must be between 1024 and 65535".into(),
-                ));
-            }
-            updates.push(("port", ConfigValue::Int(i64::from(port))));
-        }
-        if let Some(v) = patch.enable_discovery {
-            updates.push(("enableDiscovery", ConfigValue::Bool(v)));
-        }
-        if let Some(interfaces) = patch.use_network_interfaces {
-            let mut normalized: Vec<String> = Vec::new();
-            for name in interfaces {
-                let trimmed = name.trim();
-                if trimmed.is_empty() || normalized.iter().any(|existing| existing == trimmed) {
-                    continue;
-                }
-                normalized.push(trimmed.to_owned());
-            }
-            let encoded = serde_json::to_string(&normalized).map_err(|e| {
-                UiError::InvalidInput(format!("failed to encode use_network_interfaces: {e}"))
-            })?;
-            updates.push(("useNetworkInterfaces", ConfigValue::String(encoded)));
-        }
-        if let Some(v) = patch.enable_encrypt_sync {
-            updates.push(("enableEncryptSync", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.enable_clipboard_relay {
-            updates.push(("enableClipboardRelay", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.enable_auto_paste_pull {
-            updates.push(("enableAutoPastePull", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.enable_auto_pull_write_clipboard {
-            updates.push(("enableAutoPullWriteClipboard", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.enable_remote_show_pairing_code {
-            updates.push(("enableRemoteShowPairingCode", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.enable_sync_text {
-            updates.push(("enableSyncText", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.enable_sync_url {
-            updates.push(("enableSyncUrl", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.enable_sync_html {
-            updates.push(("enableSyncHtml", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.enable_sync_rtf {
-            updates.push(("enableSyncRtf", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.enable_sync_image {
-            updates.push(("enableSyncImage", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.enable_sync_file {
-            updates.push(("enableSyncFile", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.enable_sync_color {
-            updates.push(("enableSyncColor", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.enabled_sync_file_size_limit {
-            updates.push(("enabledSyncFileSizeLimit", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.max_sync_file_size_mib {
-            if v < 0 {
-                return Err(UiError::InvalidInput(
-                    "max_sync_file_size_mib must be at least 0".into(),
-                ));
-            }
-            updates.push(("maxSyncFileSize", ConfigValue::Int(v)));
-        }
-        if let Some(v) = patch.enable_expiration_cleanup {
-            updates.push(("enableExpirationCleanup", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.image_clean_time_index {
-            let clamped = v.clamp(
-                0,
-                (crosspaste_app::clean::CLEAN_TIME_OPTIONS.len() - 1) as i32,
-            );
-            updates.push(("imageCleanTimeIndex", ConfigValue::Int(i64::from(clamped))));
-        }
-        if let Some(v) = patch.file_clean_time_index {
-            let clamped = v.clamp(
-                0,
-                (crosspaste_app::clean::CLEAN_TIME_OPTIONS.len() - 1) as i32,
-            );
-            updates.push(("fileCleanTimeIndex", ConfigValue::Int(i64::from(clamped))));
-        }
-        if let Some(v) = patch.enable_threshold_cleanup {
-            updates.push(("enableThresholdCleanup", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.max_storage_mib {
-            if v < 256 {
-                return Err(UiError::InvalidInput(
-                    "max_storage_mib must be at least 256".into(),
-                ));
-            }
-            updates.push(("maxStorage", ConfigValue::Int(v)));
-        }
-        if let Some(v) = patch.cleanup_percentage {
-            let clamped = v.clamp(10, 50);
-            updates.push(("cleanupPercentage", ConfigValue::Int(i64::from(clamped))));
-        }
-        if let Some(v) = patch.show_tutorial {
-            updates.push(("showTutorial", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.last_seen_changelog_version {
-            updates.push(("lastSeenChangelogVersion", ConfigValue::String(v)));
-        }
-        if let Some(v) = patch.ocr_language {
-            updates.push(("ocrLanguage", ConfigValue::String(v)));
-        }
-        if let Some(v) = patch.use_manual_proxy {
-            updates.push(("useManualProxy", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.proxy_type {
-            updates.push((
-                "proxyType",
-                ConfigValue::String(normalize_proxy_type(&v).to_owned()),
+        if let Some(v) = patch.max_backup_file_size_mib
+            && v < 0
+        {
+            return Err(UiError::InvalidInput(
+                "max_backup_file_size_mib must be at least 0".into(),
             ));
         }
-        if let Some(v) = patch.proxy_host {
-            updates.push(("proxyHost", ConfigValue::String(v.trim().to_owned())));
+        if let Some(port) = patch.port
+            && port < 1024
+        {
+            return Err(UiError::InvalidInput(
+                "port must be between 1024 and 65535".into(),
+            ));
         }
-        if let Some(v) = patch.proxy_port {
+        if let Some(v) = patch.max_sync_file_size_mib
+            && v < 0
+        {
+            return Err(UiError::InvalidInput(
+                "max_sync_file_size_mib must be at least 0".into(),
+            ));
+        }
+        if let Some(v) = patch.max_storage_mib
+            && v < 256
+        {
+            return Err(UiError::InvalidInput(
+                "max_storage_mib must be at least 256".into(),
+            ));
+        }
+        if let Some(ref v) = patch.proxy_port {
             let trimmed = v.trim();
             if !trimmed.is_empty() && !is_valid_proxy_port(trimmed) {
                 return Err(UiError::InvalidInput(
                     "proxy_port must be between 1 and 65535".into(),
                 ));
             }
-            updates.push(("proxyPort", ConfigValue::String(trimmed.to_owned())));
         }
-        if let Some(v) = patch.show_grant_accessibility {
-            updates.push(("showGrantAccessibility", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.show_install_cli_prompt {
-            updates.push(("showInstallCliPrompt", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.enable_mcp_server {
-            updates.push(("enableMcpServer", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.mcp_server_port {
-            if v < 1024 {
-                return Err(UiError::InvalidInput(
-                    "mcp_server_port must be between 1024 and 65535".into(),
-                ));
-            }
-            updates.push(("mcpServerPort", ConfigValue::Int(i64::from(v))));
-        }
-        if let Some(v) = patch.linux_remote_desktop_restore_token {
-            updates.push(("linuxRemoteDesktopRestoreToken", ConfigValue::String(v)));
+        if let Some(v) = patch.mcp_server_port
+            && v < 1024
+        {
+            return Err(UiError::InvalidInput(
+                "mcp_server_port must be between 1024 and 65535".into(),
+            ));
         }
 
-        if updates.is_empty() {
+        let discovery_selection_changed =
+            patch.enable_discovery.is_some() || patch.use_network_interfaces.is_some();
+        let auto_start_changed = patch.enable_auto_start_up.is_some();
+
+        let has_config_update = patch.font.is_some()
+            || patch.theme_mode.is_some()
+            || patch.enable_auto_start_up.is_some()
+            || patch.auto_download_update.is_some()
+            || patch.enable_debug_mode.is_some()
+            || patch.search_window_height.is_some()
+            || patch.enable_search_window_animation.is_some()
+            || patch.search_window_cover_taskbar.is_some()
+            || patch.show_dock_icon.is_some()
+            || patch.show_paste_panel_button.is_some()
+            || patch.paste_panel_button_size.is_some()
+            || patch.enable_pasteboard_listening.is_some()
+            || patch.paste_primary_type_only.is_some()
+            || patch.legacy_software_compatibility.is_some()
+            || patch.enable_url_preview.is_some()
+            || patch.enable_sound_effect.is_some()
+            || patch.source_exclusions.is_some()
+            || patch.source_exclusion_patterns.is_some()
+            || patch.max_non_file_paste_size_mib.is_some()
+            || patch.max_backup_file_size_mib.is_some()
+            || patch.large_file_destination_path.is_some()
+            || patch.port.is_some()
+            || patch.enable_discovery.is_some()
+            || patch.use_network_interfaces.is_some()
+            || patch.enable_encrypt_sync.is_some()
+            || patch.enable_clipboard_relay.is_some()
+            || patch.enable_auto_paste_pull.is_some()
+            || patch.enable_auto_pull_write_clipboard.is_some()
+            || patch.enable_remote_show_pairing_code.is_some()
+            || patch.enable_sync_text.is_some()
+            || patch.enable_sync_url.is_some()
+            || patch.enable_sync_html.is_some()
+            || patch.enable_sync_rtf.is_some()
+            || patch.enable_sync_image.is_some()
+            || patch.enable_sync_file.is_some()
+            || patch.enable_sync_color.is_some()
+            || patch.enabled_sync_file_size_limit.is_some()
+            || patch.max_sync_file_size_mib.is_some()
+            || patch.enable_expiration_cleanup.is_some()
+            || patch.image_clean_time_index.is_some()
+            || patch.file_clean_time_index.is_some()
+            || patch.enable_threshold_cleanup.is_some()
+            || patch.max_storage_mib.is_some()
+            || patch.cleanup_percentage.is_some()
+            || patch.show_tutorial.is_some()
+            || patch.ocr_language.is_some()
+            || patch.use_manual_proxy.is_some()
+            || patch.proxy_type.is_some()
+            || patch.proxy_host.is_some()
+            || patch.proxy_port.is_some()
+            || patch.enable_mcp_server.is_some()
+            || patch.mcp_server_port.is_some();
+
+        let has_state_update = patch.last_seen_changelog_version.is_some()
+            || patch.show_grant_accessibility.is_some()
+            || patch.show_install_cli_prompt.is_some()
+            || patch.linux_remote_desktop_restore_token.is_some();
+
+        if !has_config_update && !has_state_update {
             return Ok(self.current_snapshot());
         }
 
-        let (rev, updated) = self
-            .config_manager
-            .update_fields_with_revision(&updates)
-            .map_err(|e| UiError::InvalidInput(format!("failed to persist settings: {e}")))?;
+        let SettingsPatch {
+            font,
+            theme_mode,
+            enable_auto_start_up,
+            auto_download_update,
+            enable_debug_mode,
+            search_window_height,
+            enable_search_window_animation,
+            search_window_cover_taskbar,
+            show_dock_icon,
+            show_paste_panel_button,
+            paste_panel_button_size,
+            enable_pasteboard_listening,
+            paste_primary_type_only,
+            legacy_software_compatibility,
+            enable_url_preview,
+            enable_sound_effect,
+            source_exclusions,
+            source_exclusion_patterns,
+            max_non_file_paste_size_mib,
+            max_backup_file_size_mib,
+            large_file_destination_path,
+            port,
+            enable_discovery,
+            use_network_interfaces,
+            enable_encrypt_sync,
+            enable_clipboard_relay,
+            enable_auto_paste_pull,
+            enable_auto_pull_write_clipboard,
+            enable_remote_show_pairing_code,
+            enable_sync_text,
+            enable_sync_url,
+            enable_sync_html,
+            enable_sync_rtf,
+            enable_sync_image,
+            enable_sync_file,
+            enable_sync_color,
+            enabled_sync_file_size_limit,
+            max_sync_file_size_mib,
+            enable_expiration_cleanup,
+            image_clean_time_index,
+            file_clean_time_index,
+            enable_threshold_cleanup,
+            max_storage_mib,
+            cleanup_percentage,
+            show_tutorial,
+            last_seen_changelog_version,
+            ocr_language,
+            use_manual_proxy,
+            proxy_type,
+            proxy_host,
+            proxy_port,
+            show_grant_accessibility,
+            show_install_cli_prompt,
+            enable_mcp_server,
+            mcp_server_port,
+            linux_remote_desktop_restore_token,
+        } = patch;
+
+        let (cfg_rev, updated_cfg) = if has_config_update {
+            self.config_manager
+                .update_with_revision(|cfg| {
+                    if let Some(font) = font {
+                        cfg.appearance.font = font;
+                    }
+                    if let Some(mode) = theme_mode {
+                        cfg.appearance.theme_mode = mode.to_app_theme();
+                    }
+                    if let Some(v) = enable_auto_start_up {
+                        cfg.general.enable_auto_start_up = v;
+                    }
+                    if let Some(v) = auto_download_update {
+                        cfg.general.auto_download_update = v;
+                    }
+                    if let Some(v) = enable_debug_mode {
+                        cfg.general.enable_debug_mode = v;
+                    }
+                    if let Some(height) = search_window_height {
+                        let clamped =
+                            height.clamp(MIN_SEARCH_WINDOW_HEIGHT, MAX_SEARCH_WINDOW_HEIGHT);
+                        cfg.desktop.search_window_height = clamped as i32;
+                    }
+                    if let Some(v) = enable_search_window_animation {
+                        cfg.desktop.enable_search_window_animation = v;
+                    }
+                    if let Some(v) = search_window_cover_taskbar {
+                        cfg.platform.windows.search_window_cover_taskbar = v;
+                    }
+                    if let Some(v) = show_dock_icon {
+                        cfg.platform.macos.show_dock_icon = v;
+                    }
+                    if let Some(v) = show_paste_panel_button {
+                        cfg.desktop.show_paste_panel_button = v;
+                    }
+                    if let Some(size) = paste_panel_button_size {
+                        cfg.desktop.paste_panel_button_size = size.to_app_size();
+                    }
+                    if let Some(v) = enable_pasteboard_listening {
+                        cfg.pasteboard.listening = v;
+                    }
+                    if let Some(v) = paste_primary_type_only {
+                        cfg.pasteboard.primary_type_only = v;
+                    }
+                    if let Some(v) = legacy_software_compatibility {
+                        cfg.platform.windows.legacy_software_compatibility = v;
+                    }
+                    if let Some(v) = enable_url_preview {
+                        cfg.general.enable_url_preview = v;
+                    }
+                    if let Some(v) = enable_sound_effect {
+                        cfg.general.enable_sound_effect = v;
+                    }
+                    if let Some(exclusions) = source_exclusions {
+                        cfg.pasteboard.source_exclusions =
+                            DesktopSourceExclusionService::normalize_exclusions(exclusions);
+                    }
+                    if let Some(patterns) = source_exclusion_patterns {
+                        cfg.pasteboard.source_exclusion_patterns =
+                            DesktopSourceExclusionService::normalize_patterns(patterns);
+                    }
+                    if let Some(v) = max_non_file_paste_size_mib {
+                        cfg.sync.max_non_file_paste_size_mib = v;
+                    }
+                    if let Some(v) = max_backup_file_size_mib {
+                        cfg.sync.max_backup_file_size_mib = v;
+                    }
+                    if let Some(path) = large_file_destination_path {
+                        cfg.sync.large_file_destination_path = path;
+                    }
+                    if let Some(port) = port {
+                        cfg.sync.port = port;
+                    }
+                    if let Some(v) = enable_discovery {
+                        cfg.sync.enable_discovery = v;
+                    }
+                    if let Some(interfaces) = use_network_interfaces {
+                        let mut normalized: Vec<String> = Vec::new();
+                        for name in interfaces {
+                            let trimmed = name.trim();
+                            if trimmed.is_empty()
+                                || normalized.iter().any(|existing| existing == trimmed)
+                            {
+                                continue;
+                            }
+                            normalized.push(trimmed.to_owned());
+                        }
+                        cfg.sync.network_interfaces = normalized;
+                    }
+                    if let Some(v) = enable_encrypt_sync {
+                        cfg.sync.enable_encrypt_sync = v;
+                    }
+                    if let Some(v) = enable_clipboard_relay {
+                        cfg.sync.enable_clipboard_relay = v;
+                    }
+                    if let Some(v) = enable_auto_paste_pull {
+                        cfg.sync.enable_auto_paste_pull = v;
+                    }
+                    if let Some(v) = enable_auto_pull_write_clipboard {
+                        cfg.sync.enable_auto_pull_write_clipboard = v;
+                    }
+                    if let Some(v) = enable_remote_show_pairing_code {
+                        cfg.sync.enable_remote_show_pairing_code = v;
+                    }
+                    if let Some(v) = enable_sync_text {
+                        cfg.sync.content_types.text = v;
+                    }
+                    if let Some(v) = enable_sync_url {
+                        cfg.sync.content_types.url = v;
+                    }
+                    if let Some(v) = enable_sync_html {
+                        cfg.sync.content_types.html = v;
+                    }
+                    if let Some(v) = enable_sync_rtf {
+                        cfg.sync.content_types.rtf = v;
+                    }
+                    if let Some(v) = enable_sync_image {
+                        cfg.sync.content_types.image = v;
+                    }
+                    if let Some(v) = enable_sync_file {
+                        cfg.sync.content_types.file = v;
+                    }
+                    if let Some(v) = enable_sync_color {
+                        cfg.sync.content_types.color = v;
+                    }
+                    if let Some(v) = enabled_sync_file_size_limit {
+                        cfg.sync.file_size_limit.enabled = v;
+                    }
+                    if let Some(v) = max_sync_file_size_mib {
+                        cfg.sync.file_size_limit.max_size_mib = v;
+                    }
+                    if let Some(v) = enable_expiration_cleanup {
+                        cfg.storage.expiration_cleanup.enabled = v;
+                    }
+                    if let Some(v) = image_clean_time_index {
+                        let clamped = v.clamp(
+                            0,
+                            (crosspaste_app::clean::CLEAN_TIME_OPTIONS.len() - 1) as i32,
+                        );
+                        cfg.storage.expiration_cleanup.image_clean_time_index = clamped;
+                    }
+                    if let Some(v) = file_clean_time_index {
+                        let clamped = v.clamp(
+                            0,
+                            (crosspaste_app::clean::CLEAN_TIME_OPTIONS.len() - 1) as i32,
+                        );
+                        cfg.storage.expiration_cleanup.file_clean_time_index = clamped;
+                    }
+                    if let Some(v) = enable_threshold_cleanup {
+                        cfg.storage.threshold_cleanup.enabled = v;
+                    }
+                    if let Some(v) = max_storage_mib {
+                        cfg.storage.threshold_cleanup.max_storage_mib = v;
+                    }
+                    if let Some(v) = cleanup_percentage {
+                        cfg.storage.threshold_cleanup.cleanup_percentage = v.clamp(10, 50);
+                    }
+                    if let Some(v) = show_tutorial {
+                        cfg.general.show_tutorial = v;
+                    }
+                    if let Some(v) = ocr_language {
+                        cfg.general.ocr_language = v;
+                    }
+                    if let Some(v) = use_manual_proxy {
+                        cfg.proxy.use_manual = v;
+                    }
+                    if let Some(v) = proxy_type {
+                        cfg.proxy.proxy_type =
+                            ProxyType::from_str_lenient(normalize_proxy_type(&v));
+                    }
+                    if let Some(v) = proxy_host {
+                        cfg.proxy.host = v.trim().to_owned();
+                    }
+                    if let Some(v) = proxy_port {
+                        cfg.proxy.port = v.trim().to_owned();
+                    }
+                    if let Some(v) = enable_mcp_server {
+                        cfg.mcp.enabled = v;
+                    }
+                    if let Some(v) = mcp_server_port {
+                        cfg.mcp.port = v;
+                    }
+                })
+                .map_err(|e| UiError::InvalidInput(format!("failed to persist settings: {e}")))?
+        } else {
+            self.config_manager.current_with_revision()
+        };
+
+        let (state_rev, updated_state) = if has_state_update {
+            self.state_manager
+                .update_with_revision(|st| {
+                    if let Some(v) = last_seen_changelog_version {
+                        st.last_seen_changelog_version = v;
+                    }
+                    if let Some(v) = show_grant_accessibility {
+                        st.platform.macos.show_grant_accessibility = v;
+                    }
+                    if let Some(v) = show_install_cli_prompt {
+                        st.platform.macos.show_install_cli_prompt = v;
+                    }
+                    if let Some(v) = linux_remote_desktop_restore_token {
+                        st.platform.linux.remote_desktop_restore_token = v;
+                    }
+                })
+                .map_err(|e| UiError::InvalidInput(format!("failed to persist state: {e}")))?
+        } else {
+            self.state_manager.current_with_revision()
+        };
 
         if discovery_selection_changed && let Some(ni) = &self.network_interfaces {
             ni.refresh_unresolved_legacy_interfaces();
         }
 
-        if patch.enable_auto_start_up.is_some() && self.apply_launch_at_login {
+        if auto_start_changed && self.apply_launch_at_login {
             sync_launch_at_login_from_config(&self.config_manager);
         }
 
-        Ok(self.build_snapshot(&updated, rev))
+        Ok(self.build_snapshot(
+            &updated_cfg,
+            &updated_state,
+            combine_revisions(cfg_rev, state_rev),
+        ))
     }
 
     pub fn subscribe(&self, listener: Arc<dyn SettingsListener>) -> SettingsSubscriptionHandle {
         let mut rx = self.config_manager.subscribe();
-        let (initial_rev, initial_cfg) = rx.borrow_and_update().clone();
+        let (initial_cfg_rev, initial_cfg) = rx.borrow_and_update().clone();
+        let mut state_rx = self.state_manager.subscribe();
+        let (initial_state_rev, initial_state) = state_rx.borrow_and_update().clone();
         let mut port_rx = self.server_port.clone();
         let initial_live_port = port_rx.as_mut().map(|p| *p.borrow_and_update());
         let mut unresolved_rx = self
@@ -623,7 +795,8 @@ impl SettingsService {
             .unwrap_or_default();
         let initial = snapshot_from_config(
             &initial_cfg,
-            initial_rev,
+            &initial_state,
+            combine_revisions(initial_cfg_rev, initial_state_rev),
             &self.app_version,
             &self.effective_storage_path,
             initial_live_port,
@@ -666,7 +839,8 @@ impl SettingsService {
                         if changed.is_err() || cancelled_for_task.load(Ordering::SeqCst) {
                             break;
                         }
-                        let (rev, cfg) = rx.borrow_and_update().clone();
+                        let (cfg_rev, cfg) = rx.borrow_and_update().clone();
+                        let (state_rev, state) = state_rx.borrow().clone();
                         let live_port = port_rx.as_ref().map(|p| *p.borrow());
                         let unresolved = unresolved_rx
                             .as_ref()
@@ -674,7 +848,29 @@ impl SettingsService {
                             .unwrap_or_default();
                         snapshot_from_config(
                             &cfg,
-                            rev,
+                            &state,
+                            combine_revisions(cfg_rev, state_rev),
+                            &app_version,
+                            &effective_storage_path,
+                            live_port,
+                            unresolved,
+                        )
+                    }
+                    state_changed = state_rx.changed() => {
+                        if state_changed.is_err() || cancelled_for_task.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let (cfg_rev, cfg) = rx.borrow().clone();
+                        let (state_rev, state) = state_rx.borrow_and_update().clone();
+                        let live_port = port_rx.as_ref().map(|p| *p.borrow());
+                        let unresolved = unresolved_rx
+                            .as_ref()
+                            .map(|u| u.borrow().clone())
+                            .unwrap_or_default();
+                        snapshot_from_config(
+                            &cfg,
+                            &state,
+                            combine_revisions(cfg_rev, state_rev),
                             &app_version,
                             &effective_storage_path,
                             live_port,
@@ -694,7 +890,8 @@ impl SettingsService {
                         if cancelled_for_task.load(Ordering::SeqCst) {
                             break;
                         }
-                        let (rev, cfg) = rx.borrow().clone();
+                        let (cfg_rev, cfg) = rx.borrow().clone();
+                        let (state_rev, state) = state_rx.borrow().clone();
                         let live_port = port_rx.as_mut().map(|p| *p.borrow_and_update());
                         let unresolved = unresolved_rx
                             .as_ref()
@@ -702,7 +899,8 @@ impl SettingsService {
                             .unwrap_or_default();
                         snapshot_from_config(
                             &cfg,
-                            rev,
+                            &state,
+                            combine_revisions(cfg_rev, state_rev),
                             &app_version,
                             &effective_storage_path,
                             live_port,
@@ -722,7 +920,8 @@ impl SettingsService {
                         if cancelled_for_task.load(Ordering::SeqCst) {
                             break;
                         }
-                        let (rev, cfg) = rx.borrow().clone();
+                        let (cfg_rev, cfg) = rx.borrow().clone();
+                        let (state_rev, state) = state_rx.borrow().clone();
                         let live_port = port_rx.as_ref().map(|p| *p.borrow());
                         let unresolved = unresolved_rx
                             .as_mut()
@@ -730,7 +929,8 @@ impl SettingsService {
                             .unwrap_or_default();
                         snapshot_from_config(
                             &cfg,
-                            rev,
+                            &state,
+                            combine_revisions(cfg_rev, state_rev),
                             &app_version,
                             &effective_storage_path,
                             live_port,
@@ -758,7 +958,7 @@ impl SettingsService {
         }
     }
 
-    fn build_snapshot(&self, cfg: &AppConfig, revision: u64) -> SettingsSnapshot {
+    fn build_snapshot(&self, cfg: &AppConfig, state: &AppState, revision: u64) -> SettingsSnapshot {
         let live_port = self.server_port.as_ref().map(|p| *p.borrow());
         let unresolved = self
             .network_interfaces
@@ -767,6 +967,7 @@ impl SettingsService {
             .unwrap_or_default();
         snapshot_from_config(
             cfg,
+            state,
             revision,
             &self.app_version,
             &self.effective_storage_path,
@@ -776,8 +977,13 @@ impl SettingsService {
     }
 }
 
+fn combine_revisions(config_rev: u64, state_rev: u64) -> u64 {
+    config_rev.saturating_add(state_rev).saturating_sub(1)
+}
+
 fn snapshot_from_config(
     cfg: &AppConfig,
+    state: &AppState,
     revision: u64,
     app_version: &str,
     effective_storage_path: &str,
@@ -785,97 +991,98 @@ fn snapshot_from_config(
     unresolved_legacy_network_interfaces: Vec<String>,
 ) -> SettingsSnapshot {
     let language_code = cfg
+        .general
         .language
         .as_deref()
         .and_then(|raw| I18nCatalog::global().locale_info(raw).map(|info| info.code));
-    let search_window_height = cfg.search_window_height.clamp(
+    let search_window_height = cfg.desktop.search_window_height.clamp(
         MIN_SEARCH_WINDOW_HEIGHT as i32,
         MAX_SEARCH_WINDOW_HEIGHT as i32,
     ) as u32;
-    let port = match live_port {
-        Some(p) => p,
-        None if cfg.port <= 0 => 0,
-        None => u16::try_from(cfg.port).unwrap_or(0),
-    };
+    let port = live_port.unwrap_or(cfg.sync.port);
 
     SettingsSnapshot {
         revision,
         app_version: app_version.to_owned(),
         language_code,
-        font: cfg.font.clone(),
-        theme_mode: ThemeMode::from_config(cfg.is_follow_system_theme, cfg.is_dark_theme),
-        enable_auto_start_up: cfg.enable_auto_start_up,
-        auto_download_update: cfg.auto_download_update,
-        enable_debug_mode: cfg.enable_debug_mode,
+        font: cfg.appearance.font.clone(),
+        theme_mode: ThemeMode::from_app_theme(cfg.appearance.theme_mode),
+        enable_auto_start_up: cfg.general.enable_auto_start_up,
+        auto_download_update: cfg.general.auto_download_update,
+        enable_debug_mode: cfg.general.enable_debug_mode,
         search_window_height,
-        enable_search_window_animation: cfg.enable_search_window_animation,
-        search_window_cover_taskbar: cfg.search_window_cover_taskbar,
-        show_dock_icon: cfg.show_dock_icon,
-        show_paste_panel_button: cfg.show_paste_panel_button,
-        paste_panel_button_size: PastePanelButtonSize::from_config(&cfg.paste_panel_button_size),
-        enable_pasteboard_listening: cfg.enable_pasteboard_listening,
-        paste_primary_type_only: cfg.paste_primary_type_only,
-        legacy_software_compatibility: cfg.legacy_software_compatibility,
-        enable_url_preview: cfg.enable_url_preview,
-        enable_sound_effect: cfg.enable_sound_effect,
-        source_exclusions: DesktopSourceExclusionService::decode_list(&cfg.source_exclusions),
-        source_exclusion_patterns: DesktopSourceExclusionService::decode_list(
-            &cfg.source_exclusion_patterns,
+        enable_search_window_animation: cfg.desktop.enable_search_window_animation,
+        search_window_cover_taskbar: cfg.platform.windows.search_window_cover_taskbar,
+        show_dock_icon: cfg.platform.macos.show_dock_icon,
+        show_paste_panel_button: cfg.desktop.show_paste_panel_button,
+        paste_panel_button_size: PastePanelButtonSize::from_app_size(
+            cfg.desktop.paste_panel_button_size,
         ),
-        max_non_file_paste_size_mib: cfg.max_non_file_paste_size,
-        max_backup_file_size_mib: cfg.max_backup_file_size,
-        large_file_destination_path: cfg.large_file_destination_path.clone(),
+        enable_pasteboard_listening: cfg.pasteboard.listening,
+        paste_primary_type_only: cfg.pasteboard.primary_type_only,
+        legacy_software_compatibility: cfg.platform.windows.legacy_software_compatibility,
+        enable_url_preview: cfg.general.enable_url_preview,
+        enable_sound_effect: cfg.general.enable_sound_effect,
+        source_exclusions: cfg.pasteboard.source_exclusions.clone(),
+        source_exclusion_patterns: cfg.pasteboard.source_exclusion_patterns.clone(),
+        max_non_file_paste_size_mib: cfg.sync.max_non_file_paste_size_mib,
+        max_backup_file_size_mib: cfg.sync.max_backup_file_size_mib,
+        large_file_destination_path: cfg.sync.large_file_destination_path.clone(),
         resolved_large_file_destination_path:
             crosspaste_app::storage_migration::resolve_large_file_destination(cfg)
                 .to_string_lossy()
                 .into_owned(),
         port,
-        enable_discovery: cfg.enable_discovery,
-        use_network_interfaces: serde_json::from_str::<Vec<String>>(&cfg.use_network_interfaces)
-            .unwrap_or_default(),
+        enable_discovery: cfg.sync.enable_discovery,
+        use_network_interfaces: cfg.sync.network_interfaces.clone(),
         unresolved_legacy_network_interfaces,
-        enable_encrypt_sync: cfg.enable_encrypt_sync,
-        enable_clipboard_relay: cfg.enable_clipboard_relay,
-        enable_auto_paste_pull: cfg.enable_auto_paste_pull,
-        enable_auto_pull_write_clipboard: cfg.enable_auto_pull_write_clipboard,
-        enable_remote_show_pairing_code: cfg.enable_remote_show_pairing_code,
-        enable_sync_text: cfg.paste_sync.enable_sync_text,
-        enable_sync_url: cfg.paste_sync.enable_sync_url,
-        enable_sync_html: cfg.paste_sync.enable_sync_html,
-        enable_sync_rtf: cfg.paste_sync.enable_sync_rtf,
-        enable_sync_image: cfg.paste_sync.enable_sync_image,
-        enable_sync_file: cfg.paste_sync.enable_sync_file,
-        enable_sync_color: cfg.paste_sync.enable_sync_color,
-        enabled_sync_file_size_limit: cfg.paste_sync.enabled_sync_file_size_limit,
-        max_sync_file_size_mib: cfg.paste_sync.max_sync_file_size,
-        use_default_storage_path: cfg.use_default_storage_path,
-        storage_path: cfg.storage_path.clone(),
+        enable_encrypt_sync: cfg.sync.enable_encrypt_sync,
+        enable_clipboard_relay: cfg.sync.enable_clipboard_relay,
+        enable_auto_paste_pull: cfg.sync.enable_auto_paste_pull,
+        enable_auto_pull_write_clipboard: cfg.sync.enable_auto_pull_write_clipboard,
+        enable_remote_show_pairing_code: cfg.sync.enable_remote_show_pairing_code,
+        enable_sync_text: cfg.sync.content_types.text,
+        enable_sync_url: cfg.sync.content_types.url,
+        enable_sync_html: cfg.sync.content_types.html,
+        enable_sync_rtf: cfg.sync.content_types.rtf,
+        enable_sync_image: cfg.sync.content_types.image,
+        enable_sync_file: cfg.sync.content_types.file,
+        enable_sync_color: cfg.sync.content_types.color,
+        enabled_sync_file_size_limit: cfg.sync.file_size_limit.enabled,
+        max_sync_file_size_mib: cfg.sync.file_size_limit.max_size_mib,
+        use_default_storage_path: cfg.storage.use_default_path,
+        storage_path: cfg.storage.custom_path.clone(),
         effective_storage_path: effective_storage_path.to_owned(),
-        enable_expiration_cleanup: cfg.enable_expiration_cleanup,
-        image_clean_time_index: cfg.image_clean_time_index,
-        file_clean_time_index: cfg.file_clean_time_index,
-        enable_threshold_cleanup: cfg.enable_threshold_cleanup,
-        max_storage_mib: cfg.max_storage,
-        cleanup_percentage: cfg.cleanup_percentage,
-        show_tutorial: cfg.show_tutorial,
-        last_seen_changelog_version: cfg.last_seen_changelog_version.clone(),
+        enable_expiration_cleanup: cfg.storage.expiration_cleanup.enabled,
+        image_clean_time_index: cfg.storage.expiration_cleanup.image_clean_time_index,
+        file_clean_time_index: cfg.storage.expiration_cleanup.file_clean_time_index,
+        enable_threshold_cleanup: cfg.storage.threshold_cleanup.enabled,
+        max_storage_mib: cfg.storage.threshold_cleanup.max_storage_mib,
+        cleanup_percentage: cfg.storage.threshold_cleanup.cleanup_percentage,
+        show_tutorial: cfg.general.show_tutorial,
+        last_seen_changelog_version: state.last_seen_changelog_version.clone(),
         show_changelog_badge: should_show_changelog_badge(
-            &cfg.last_seen_changelog_version,
+            &state.last_seen_changelog_version,
             app_version,
         ),
-        ocr_language: cfg.ocr_language.clone(),
-        use_manual_proxy: cfg.use_manual_proxy,
-        proxy_type: normalize_proxy_type(&cfg.proxy_type).to_owned(),
-        proxy_host: cfg.proxy_host.clone(),
-        proxy_port: cfg.proxy_port.clone(),
-        show_grant_accessibility: cfg.show_grant_accessibility,
-        show_install_cli_prompt: cfg.show_install_cli_prompt,
-        enable_mcp_server: cfg.enable_mcp_server,
-        mcp_server_port: u16::try_from(cfg.mcp_server_port)
-            .ok()
-            .filter(|&p| p >= 1024)
-            .unwrap_or(crosspaste_app::mcp::DEFAULT_PORT),
-        linux_remote_desktop_restore_token: cfg.linux_remote_desktop_restore_token.clone(),
+        ocr_language: cfg.general.ocr_language.clone(),
+        use_manual_proxy: cfg.proxy.use_manual,
+        proxy_type: cfg.proxy.proxy_type.as_str().to_owned(),
+        proxy_host: cfg.proxy.host.clone(),
+        proxy_port: cfg.proxy.port.clone(),
+        show_grant_accessibility: state.platform.macos.show_grant_accessibility,
+        show_install_cli_prompt: state.platform.macos.show_install_cli_prompt,
+        enable_mcp_server: cfg.mcp.enabled,
+        mcp_server_port: if cfg.mcp.port >= 1024 {
+            cfg.mcp.port
+        } else {
+            crosspaste_app::mcp::DEFAULT_PORT
+        },
+        linux_remote_desktop_restore_token: state
+            .platform
+            .linux
+            .remote_desktop_restore_token
+            .clone(),
     }
 }
 
@@ -902,8 +1109,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(JsonConfigStore::for_user_dir(dir.path()));
         let manager = Arc::new(ConfigManager::new(store, AppConfig::default()));
+        let state_manager = Arc::new(StateManager::for_user_dir(dir.path(), AppState::default()));
         let service = SettingsService::new(
             manager,
+            state_manager,
             dir.path().to_path_buf(),
             "2.4.0",
             false,
@@ -952,8 +1161,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(JsonConfigStore::for_user_dir(dir.path()));
         let manager = Arc::new(ConfigManager::new(store.clone(), AppConfig::default()));
+        let state_manager = Arc::new(StateManager::for_user_dir(dir.path(), AppState::default()));
         let service = SettingsService::new(
             manager,
+            state_manager,
             dir.path().to_path_buf(),
             "3.0.0",
             false,
@@ -983,24 +1194,28 @@ mod tests {
         assert_eq!(updated.source_exclusion_patterns, vec!["pass", "vault"]);
 
         let persisted = store.load().unwrap();
-        assert_eq!(persisted.source_exclusions, r#"["1Password","Bitwarden"]"#);
-        assert_eq!(persisted.source_exclusion_patterns, r#"["pass","vault"]"#);
+        assert_eq!(
+            persisted.pasteboard.source_exclusions,
+            vec!["1Password", "Bitwarden"]
+        );
+        assert_eq!(
+            persisted.pasteboard.source_exclusion_patterns,
+            vec!["pass", "vault"]
+        );
     }
 
     #[test]
-    fn settings_service_allows_zero_max_sync_file_size_and_maps_non_positive_port_to_zero() {
+    fn settings_service_allows_zero_max_sync_file_size_and_maps_zero_port() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(JsonConfigStore::for_user_dir(dir.path()));
-        let manager = Arc::new(ConfigManager::new(
-            store,
-            AppConfig {
-                port: -1,
-                ..AppConfig::default()
-            },
-        ));
+        let mut cfg = AppConfig::default();
+        cfg.sync.port = 0;
+        let manager = Arc::new(ConfigManager::new(store, cfg));
+        let state_manager = Arc::new(StateManager::for_user_dir(dir.path(), AppState::default()));
         let service = SettingsService::new(
             manager,
+            state_manager,
             dir.path().to_path_buf(),
             "3.0.0",
             false,
@@ -1030,9 +1245,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(JsonConfigStore::for_user_dir(dir.path()));
         let manager = Arc::new(ConfigManager::new(store, AppConfig::default()));
+        let state_manager = Arc::new(StateManager::for_user_dir(dir.path(), AppState::default()));
         let (port_tx, port_rx) = watch::channel(0u16);
         let service = SettingsService::new(
             manager,
+            state_manager,
             dir.path().to_path_buf(),
             "3.0.0",
             false,
@@ -1058,8 +1275,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(JsonConfigStore::for_user_dir(dir.path()));
         let manager = Arc::new(ConfigManager::new(store.clone(), AppConfig::default()));
+        let state_manager = Arc::new(StateManager::for_user_dir(dir.path(), AppState::default()));
         let service = SettingsService::new(
             manager,
+            state_manager,
             dir.path().to_path_buf(),
             "3.0.0",
             false,
@@ -1077,7 +1296,7 @@ mod tests {
         assert!(updated.legacy_software_compatibility);
 
         let reloaded = store.load().unwrap();
-        assert!(reloaded.legacy_software_compatibility);
+        assert!(reloaded.platform.windows.legacy_software_compatibility);
     }
 
     #[test]
@@ -1088,18 +1307,17 @@ mod tests {
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let initial = AppConfig {
-            enable_discovery: true,
-            use_network_interfaces: r#"["eth1"]"#.into(),
-            ..AppConfig::default()
-        };
+        let mut initial = AppConfig::default();
+        initial.sync.enable_discovery = true;
+        initial.sync.network_interfaces = vec!["eth1".into()];
         let store = Arc::new(JsonConfigStore::for_user_dir(dir.path()));
         let manager = Arc::new(ConfigManager::new(store, initial.clone()));
+        let state_manager = Arc::new(StateManager::for_user_dir(dir.path(), AppState::default()));
         let ni = Arc::new(
             NetworkInterfaceService::with_enumerate(
                 DiscoverySelection {
                     enable_discovery: true,
-                    use_network_interfaces: initial.use_network_interfaces,
+                    network_interfaces: initial.sync.network_interfaces,
                 },
                 Box::new(|| {
                     vec![
@@ -1125,6 +1343,7 @@ mod tests {
         );
         let service = SettingsService::new(
             manager,
+            state_manager,
             dir.path().to_path_buf(),
             "3.0.0",
             false,
@@ -1162,10 +1381,10 @@ mod tests {
                 .exists()
         );
 
-        // Persisted false animation & custom height are honored and clamped.
+        // Persisted v2 false animation & custom height are honored and clamped.
         std::fs::write(
             dir.path().join(crosspaste_app::config::CONFIG_FILE_NAME),
-            br#"{"enableSearchWindowAnimation":false,"searchWindowHeight":390}"#,
+            br#"{"schemaVersion":2,"desktop":{"enableSearchWindowAnimation":false,"searchWindowHeight":390}}"#,
         )
         .unwrap();
         let loaded = load_search_window_startup_prefs_from_dir(dir.path());
@@ -1180,11 +1399,35 @@ mod tests {
         // Out-of-range height is clamped to [MIN, MAX].
         std::fs::write(
             dir.path().join(crosspaste_app::config::CONFIG_FILE_NAME),
-            br#"{"enableSearchWindowAnimation":true,"searchWindowHeight":999}"#,
+            br#"{"schemaVersion":2,"desktop":{"enableSearchWindowAnimation":true,"searchWindowHeight":999}}"#,
         )
         .unwrap();
         let clamped = load_search_window_startup_prefs_from_dir(dir.path());
         assert_eq!(clamped.search_window_height, MAX_SEARCH_WINDOW_HEIGHT);
         assert!(clamped.enable_search_window_animation);
+
+        // Legacy appConfig.json is also honored readonly when config.json does not exist yet.
+        let legacy_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            legacy_dir
+                .path()
+                .join(crosspaste_app::config::LEGACY_CONFIG_FILE_NAME),
+            br#"{"enableSearchWindowAnimation":false,"searchWindowHeight":360}"#,
+        )
+        .unwrap();
+        let from_legacy = load_search_window_startup_prefs_from_dir(legacy_dir.path());
+        assert_eq!(
+            from_legacy,
+            SearchWindowStartupPrefs {
+                search_window_height: 360,
+                enable_search_window_animation: false,
+            }
+        );
+        assert!(
+            !legacy_dir
+                .path()
+                .join(crosspaste_app::config::CONFIG_FILE_NAME)
+                .exists()
+        );
     }
 }

@@ -1,0 +1,480 @@
+//! Internal runtime state (`AppState`, persisted in `state.json` v1) separated from user
+//! preferences (`config.json`).
+//!
+//! Holds high-frequency cursors (`lastPasteboardChangeCount`), one-time prompt/badge flags
+//! (`lastSeenChangelogVersion`, macOS onboarding prompts, iOS share tip), Windows network
+//! diagnosis dismissal fingerprints, and Linux Wayland RemoteDesktop restore tokens.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::watch;
+
+use crate::persist::{AtomicJsonFile, LoadOutcome};
+
+pub const STATE_FILE_NAME: &str = "state.json";
+pub const STATE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppState {
+    #[serde(default = "default_state_schema_version")]
+    pub schema_version: u32,
+    /// Last observed pasteboard change count (macOS/mobile cursor; `-1` when unset).
+    #[serde(default = "default_last_pasteboard_change_count")]
+    pub last_pasteboard_change_count: i64,
+    /// Highest app version whose changelog the user has already dismissed/viewed.
+    #[serde(default)]
+    pub last_seen_changelog_version: String,
+    #[serde(default)]
+    pub platform: PlatformState,
+    #[serde(flatten)]
+    pub extra: IndexMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PlatformState {
+    pub macos: MacosState,
+    pub windows: WindowsState,
+    pub linux: LinuxState,
+    pub android: AndroidState,
+    pub ios: IosState,
+    #[serde(flatten)]
+    pub extra: IndexMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MacosState {
+    #[serde(default = "default_true")]
+    pub show_grant_accessibility: bool,
+    #[serde(default = "default_true")]
+    pub show_install_cli_prompt: bool,
+    #[serde(flatten)]
+    pub extra: IndexMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WindowsState {
+    #[serde(default)]
+    pub network_blocking_dismissed_fingerprint: String,
+    #[serde(flatten)]
+    pub extra: IndexMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LinuxState {
+    #[serde(default)]
+    pub remote_desktop_restore_token: String,
+    #[serde(flatten)]
+    pub extra: IndexMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AndroidState {
+    #[serde(flatten)]
+    pub extra: IndexMap<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IosState {
+    #[serde(default = "default_true")]
+    pub show_share_sync_tip: bool,
+    #[serde(flatten)]
+    pub extra: IndexMap<String, Value>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            schema_version: STATE_SCHEMA_VERSION,
+            last_pasteboard_change_count: default_last_pasteboard_change_count(),
+            last_seen_changelog_version: String::new(),
+            platform: PlatformState::default(),
+            extra: IndexMap::new(),
+        }
+    }
+}
+
+impl Default for MacosState {
+    fn default() -> Self {
+        Self {
+            show_grant_accessibility: true,
+            show_install_cli_prompt: true,
+            extra: IndexMap::new(),
+        }
+    }
+}
+
+impl Default for IosState {
+    fn default() -> Self {
+        Self {
+            show_share_sync_tip: true,
+            extra: IndexMap::new(),
+        }
+    }
+}
+
+fn default_state_schema_version() -> u32 {
+    STATE_SCHEMA_VERSION
+}
+
+fn default_last_pasteboard_change_count() -> i64 {
+    -1
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Decodes a JSON [`Value`] into [`AppState`], validating it is an object with `schemaVersion >= 1`.
+/// Future versions (`schemaVersion > STATE_SCHEMA_VERSION`) are preserved verbatim alongside any
+/// unknown keys.
+pub fn decode_app_state_value(value: Value) -> Result<AppState, String> {
+    if !value.is_object() {
+        return Err("state root must be a JSON object".into());
+    }
+    let mut state: AppState = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    if state.schema_version < 1 {
+        return Err(format!(
+            "invalid state schemaVersion {}",
+            state.schema_version
+        ));
+    }
+    if state.schema_version < STATE_SCHEMA_VERSION {
+        state.schema_version = STATE_SCHEMA_VERSION;
+    }
+    Ok(state)
+}
+
+pub fn encode_app_state_value(state: &AppState) -> io::Result<Value> {
+    serde_json::to_value(state).map_err(io::Error::other)
+}
+
+/// Abstract persistence backend for [`AppState`].
+pub trait StateStore: Send + Sync {
+    fn load(&self) -> io::Result<AppState>;
+
+    fn update(
+        &self,
+        mutator: &mut (dyn FnMut(&mut AppState) -> io::Result<()> + Send),
+    ) -> io::Result<AppState>;
+}
+
+/// Cross-process atomic `state.json` implementation of [`StateStore`].
+pub struct JsonStateStore {
+    file: AtomicJsonFile,
+}
+
+impl JsonStateStore {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            file: AtomicJsonFile::new(path),
+        }
+    }
+
+    pub fn for_user_dir(user_dir: &Path) -> Self {
+        Self::new(user_dir.join(STATE_FILE_NAME))
+    }
+
+    pub fn path(&self) -> &Path {
+        self.file.path()
+    }
+
+    pub fn exists(&self) -> bool {
+        self.file.exists() || self.file.bak_path().exists()
+    }
+
+    /// Saves an initial or migrated state snapshot atomically.
+    pub fn save(&self, state: &AppState) -> io::Result<()> {
+        let value = encode_app_state_value(state)?;
+        self.file.save_raw(&value)
+    }
+
+    /// Reads `state.json` without modifying disk or quarantining corrupt files.
+    pub fn load_readonly(&self) -> AppState {
+        match self.file.read_raw_readonly() {
+            Ok(Some(raw)) => match decode_app_state_value(raw) {
+                Ok(state) => state,
+                Err(err) => {
+                    tracing::error!(
+                        "failed to decode app state {} ({err}); using defaults without modifying disk",
+                        self.file.path().display()
+                    );
+                    AppState::default()
+                }
+            },
+            Ok(None) => AppState::default(),
+            Err(e) => {
+                tracing::error!(
+                    "failed to read app state {} ({e:?}); using defaults without modifying disk",
+                    self.file.path().display()
+                );
+                AppState::default()
+            }
+        }
+    }
+}
+
+impl StateStore for JsonStateStore {
+    fn load(&self) -> io::Result<AppState> {
+        match self.file.load_or_recover(decode_app_state_value) {
+            Ok(LoadOutcome::Loaded(state)) => Ok(state),
+            Ok(LoadOutcome::Missing) => Ok(AppState::default()),
+            Ok(LoadOutcome::RecoveredFromBackup {
+                value,
+                corrupt_backup,
+                reason,
+            }) => {
+                tracing::warn!(
+                    "app state {} was corrupt ({reason}); quarantined to {} and recovered from backup",
+                    self.file.path().display(),
+                    corrupt_backup
+                        .as_deref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default()
+                );
+                Ok(value)
+            }
+            Ok(LoadOutcome::CorruptNoBackup {
+                corrupt_backup,
+                reason,
+            }) => {
+                tracing::error!(
+                    "app state {} is corrupt ({reason}); backed it up to {} and reset to defaults",
+                    self.file.path().display(),
+                    corrupt_backup
+                        .as_deref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default()
+                );
+                let defaults = AppState::default();
+                if let Err(save_err) = self.save(&defaults) {
+                    tracing::error!(
+                        "failed to write clean app state after quarantine ({save_err})"
+                    );
+                }
+                Ok(defaults)
+            }
+            Err(e) => {
+                tracing::error!(
+                    "failed to read app state {} ({e}); using defaults",
+                    self.file.path().display()
+                );
+                Ok(AppState::default())
+            }
+        }
+    }
+
+    fn update(
+        &self,
+        mutator: &mut (dyn FnMut(&mut AppState) -> io::Result<()> + Send),
+    ) -> io::Result<AppState> {
+        let (updated, meta) = self.file.update_typed(
+            decode_app_state_value,
+            AppState::default,
+            encode_app_state_value,
+            |mut current| {
+                mutator(&mut current)?;
+                let snapshot = current.clone();
+                Ok((current, snapshot))
+            },
+        )?;
+        if let Some(reason) = meta.corrupt_reason {
+            let backup = meta
+                .corrupt_backup
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            if meta.recovered_from_backup {
+                tracing::warn!(
+                    "app state {} was corrupt ({reason}); quarantined to {backup} and recovered from backup before applying update",
+                    self.file.path().display()
+                );
+            } else {
+                tracing::error!(
+                    "app state {} is corrupt ({reason}); backed it up to {backup} before applying update",
+                    self.file.path().display()
+                );
+            }
+        }
+        Ok(updated)
+    }
+}
+
+/// Observable in-process runtime state manager, independent of [`crate::config::ConfigManager`]
+/// so frequent runtime cursor updates never rewrite `config.json` or wake settings-only watchers.
+pub struct StateManager {
+    store: Arc<dyn StateStore>,
+    update_lock: Mutex<()>,
+    tx: watch::Sender<(u64, AppState)>,
+}
+
+impl StateManager {
+    pub fn new(store: Arc<dyn StateStore>, initial: AppState) -> Self {
+        let (tx, _) = watch::channel((1, initial));
+        Self {
+            store,
+            update_lock: Mutex::new(()),
+            tx,
+        }
+    }
+
+    pub fn for_user_dir(user_dir: &Path, initial: AppState) -> Self {
+        Self::new(Arc::new(JsonStateStore::for_user_dir(user_dir)), initial)
+    }
+
+    pub fn current(&self) -> AppState {
+        self.tx.borrow().1.clone()
+    }
+
+    pub fn current_with_revision(&self) -> (u64, AppState) {
+        self.tx.borrow().clone()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<(u64, AppState)> {
+        self.tx.subscribe()
+    }
+
+    pub fn update<F>(&self, mutate: F) -> io::Result<AppState>
+    where
+        F: FnOnce(&mut AppState) + Send,
+    {
+        self.try_update_with_revision(|state| {
+            mutate(state);
+            Ok(())
+        })
+        .map(|(_, state)| state)
+    }
+
+    pub fn update_with_revision<F>(&self, mutate: F) -> io::Result<(u64, AppState)>
+    where
+        F: FnOnce(&mut AppState) + Send,
+    {
+        self.try_update_with_revision(|state| {
+            mutate(state);
+            Ok(())
+        })
+    }
+
+    pub fn try_update_with_revision<F>(&self, mutate: F) -> io::Result<(u64, AppState)>
+    where
+        F: FnOnce(&mut AppState) -> io::Result<()> + Send,
+    {
+        let _guard = self
+            .update_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut mutate = Some(mutate);
+        let mut thunk = |state: &mut AppState| -> io::Result<()> {
+            (mutate.take().expect("state mutator called once"))(state)
+        };
+        let updated = self.store.update(&mut thunk)?;
+        let next_rev = self.tx.borrow().0.saturating_add(1);
+        self.tx.send_replace((next_rev, updated.clone()));
+        Ok((next_rev, updated))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_all_state_fields_and_preserves_future_schema_and_unknown_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonStateStore::for_user_dir(dir.path());
+        std::fs::write(
+            store.path(),
+            r#"{
+                "schemaVersion": 99,
+                "lastPasteboardChangeCount": 42,
+                "lastSeenChangelogVersion": "3.1.0",
+                "futureTopLevel": true,
+                "platform": {
+                    "macos": {
+                        "showGrantAccessibility": false,
+                        "showInstallCliPrompt": false,
+                        "futureMacFlag": "keep"
+                    },
+                    "windows": {
+                        "networkBlockingDismissedFingerprint": "PUBLIC|false"
+                    },
+                    "linux": {
+                        "remoteDesktopRestoreToken": "tok-1"
+                    },
+                    "ios": {
+                        "showShareSyncTip": false
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.schema_version, 99);
+        assert_eq!(loaded.last_pasteboard_change_count, 42);
+        assert_eq!(loaded.last_seen_changelog_version, "3.1.0");
+        assert!(!loaded.platform.macos.show_grant_accessibility);
+        assert!(!loaded.platform.macos.show_install_cli_prompt);
+        assert_eq!(
+            loaded
+                .platform
+                .windows
+                .network_blocking_dismissed_fingerprint,
+            "PUBLIC|false"
+        );
+        assert_eq!(loaded.platform.linux.remote_desktop_restore_token, "tok-1");
+        assert!(!loaded.platform.ios.show_share_sync_tip);
+
+        let manager = StateManager::new(Arc::new(store), loaded);
+        let updated = manager
+            .update(|s| {
+                s.last_pasteboard_change_count = 43;
+            })
+            .unwrap();
+        assert_eq!(updated.schema_version, 99);
+        assert_eq!(updated.last_pasteboard_change_count, 43);
+
+        let raw: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(STATE_FILE_NAME)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(raw["schemaVersion"], 99);
+        assert_eq!(raw["lastPasteboardChangeCount"], 43);
+        assert_eq!(raw["futureTopLevel"], true);
+        assert_eq!(raw["platform"]["macos"]["futureMacFlag"], "keep");
+    }
+
+    #[test]
+    fn corrupt_state_recovers_from_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonStateStore::for_user_dir(dir.path());
+        store
+            .update(&mut |s| {
+                s.last_pasteboard_change_count = 10;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .update(&mut |s| {
+                s.last_pasteboard_change_count = 20;
+                Ok(())
+            })
+            .unwrap();
+
+        std::fs::write(store.path(), "{ broken state").unwrap();
+        let recovered = store.load().unwrap();
+        assert_eq!(recovered.last_pasteboard_change_count, 10);
+        assert!(dir.path().join("state.json.corrupt").is_file());
+    }
+}

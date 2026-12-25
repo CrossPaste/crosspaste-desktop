@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crosspaste_app::clean::DelayedDeleteCoordinator;
-use crosspaste_app::config::{AppConfig, CONFIG_FILE_NAME, load_app_config_readonly};
+use crosspaste_app::config::{
+    LEGACY_CONFIG_FILE_NAME, load_app_config_readonly_from_dir, migrate_legacy_value,
+};
 use crosspaste_app::paste::content_editor::{PasteEditOutcome, PasteEditTarget};
 use crosspaste_app::paste::export_import::{
     PasteExportOutcome, PasteExportRequest, PasteImportOutcome,
@@ -24,7 +26,6 @@ use crosspaste_app::paste::export_import::{
 use crosspaste_app::paste::paste_release_service::PasteReleaseService;
 use crosspaste_app::paste::paste_service::{PasteAssetResolver, PastePageQuery, PasteService};
 use crosspaste_app::paste::plugin::process_plugin::process_plugins;
-use crosspaste_app::persist::OneFilePersist;
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::dto::sync::HostInfo;
 use crosspaste_core::paste::{
@@ -100,9 +101,9 @@ fn copy_backup_to_temp(backup_dir: &Path, temp_root: &Path) -> PathBuf {
         }
     }
 
-    let src_cfg = backup_dir.join(CONFIG_FILE_NAME);
+    let src_cfg = backup_dir.join(LEGACY_CONFIG_FILE_NAME);
     if src_cfg.is_file() {
-        fs::copy(&src_cfg, temp_root.join(CONFIG_FILE_NAME)).unwrap();
+        fs::copy(&src_cfg, temp_root.join(LEGACY_CONFIG_FILE_NAME)).unwrap();
     }
     let mut migrated_dirs = Vec::new();
     for sub in ["images", "files", "opengraph", "icons"] {
@@ -277,13 +278,14 @@ fn legacy_expected_opengraph_exists(paste: &PasteData, storage_root: &Path) -> b
 }
 
 fn verify_config_and_metadata(temp_root: &Path, database: &Arc<Database>) {
-    let cfg_path = temp_root.join(CONFIG_FILE_NAME);
+    let cfg_path = temp_root.join(LEGACY_CONFIG_FILE_NAME);
     if cfg_path.is_file() {
-        let raw = fs::read_to_string(&cfg_path).unwrap();
-        let strict: AppConfig =
-            serde_json::from_str(&raw).expect("legacy 2.x appConfig.json must decode cleanly");
-        let loaded = load_app_config_readonly(&OneFilePersist::new(cfg_path));
-        assert_eq!(loaded, strict);
+        let raw: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap())
+            .expect("legacy 2.x appConfig.json must parse as JSON");
+        let (migrated, _state) =
+            migrate_legacy_value(&raw).expect("legacy 2.x appConfig.json must migrate cleanly");
+        let loaded = load_app_config_readonly_from_dir(temp_root);
+        assert_eq!(loaded, migrated);
     }
 
     let raw_devices: HashMap<String, String> = {

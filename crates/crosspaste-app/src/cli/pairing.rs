@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::config::{ConfigManager, ConfigValue};
+use crate::config::ConfigManager;
 use crate::device::{is_same_app_instance_id, is_self_sync_info};
 use crate::net::HostAndPort;
 use crate::net::client_api::sync::SyncClientApi;
@@ -147,38 +147,33 @@ impl CliPairingService {
         let display_name = sync_info.endpoint_info.device_name.clone();
         let instance_id = sync_info.app_info.app_instance_id.clone();
 
-        let mut list = parse_blacklist(&self.config_manager.current().blacklist);
-        if !list
-            .iter()
-            .any(|item| item.app_info.app_instance_id == app_instance_id)
-        {
-            list.push(sync_info);
-            let encoded = match serde_json::to_string(&list) {
-                Ok(v) => v,
-                Err(error) => return BlockOutcome::Error(error.to_string()),
-            };
-            if let Err(error) = self
-                .config_manager
-                .update_fields(&[("blacklist", ConfigValue::String(encoded))])
+        if let Err(error) = self.config_manager.update(|cfg| {
+            if !cfg
+                .sync
+                .blacklist
+                .iter()
+                .any(|item| item.app_info.app_instance_id == app_instance_id)
             {
-                return BlockOutcome::Error(error.to_string());
+                cfg.sync.blacklist.push(sync_info);
             }
+        }) {
+            return BlockOutcome::Error(error.to_string());
         }
         BlockOutcome::Blocked(format!("Blocked {display_name} ({instance_id})."))
     }
 
     pub fn unblock_device(&self, app_instance_id: &str) -> Result<bool, String> {
-        let mut list = parse_blacklist(&self.config_manager.current().blacklist);
-        let before = list.len();
-        list.retain(|item| item.app_info.app_instance_id != app_instance_id);
-        if list.len() == before {
-            return Ok(false);
-        }
-        let encoded = serde_json::to_string(&list).map_err(|e| e.to_string())?;
+        let mut removed = false;
         self.config_manager
-            .update_fields(&[("blacklist", ConfigValue::String(encoded))])
+            .update(|cfg| {
+                let before = cfg.sync.blacklist.len();
+                cfg.sync
+                    .blacklist
+                    .retain(|item| item.app_info.app_instance_id != app_instance_id);
+                removed = cfg.sync.blacklist.len() != before;
+            })
             .map_err(|e| e.to_string())?;
-        Ok(true)
+        Ok(removed)
     }
 
     /// Acceptor-side snapshot of active v3 pairing PINs currently awaiting entry.
@@ -827,11 +822,14 @@ impl CliPairingService {
             .into_iter()
             .map(|info| info.app_instance_id)
             .collect();
-        let blacklisted_ids: HashSet<String> =
-            parse_blacklist(&self.config_manager.current().blacklist)
-                .into_iter()
-                .map(|info| info.app_info.app_instance_id)
-                .collect();
+        let blacklisted_ids: HashSet<String> = self
+            .config_manager
+            .current()
+            .sync
+            .blacklist
+            .into_iter()
+            .map(|info| info.app_info.app_instance_id)
+            .collect();
 
         let local_device_id = self.sync_manager.local_device_id();
         let mut list: Vec<SyncInfo> = discovered
@@ -866,13 +864,6 @@ impl CliPairingService {
                 .unwrap_or(info.device_name)
         })
     }
-}
-
-fn parse_blacklist(raw: &str) -> Vec<SyncInfo> {
-    if raw.trim().is_empty() {
-        return Vec::new();
-    }
-    serde_json::from_str::<Vec<SyncInfo>>(raw).unwrap_or_default()
 }
 
 fn is_six_digits(code: &str) -> bool {

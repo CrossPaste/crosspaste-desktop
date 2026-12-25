@@ -5,8 +5,8 @@ use std::sync::Arc;
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_platform::image::ImageWriter;
 
+use crate::bootstrap::Bootstrap;
 use crate::clean::{CleanScheduler, DelayedDeleteCoordinator};
-use crate::config::AppConfig;
 use crate::net::resources_client::DesktopResourcesClient;
 use crate::paste::image_handler::DesktopImageHandler;
 use crate::paste::paste_release_service::PasteReleaseService;
@@ -44,12 +44,14 @@ impl PasteSubsystem {
     pub(super) fn new(
         app_info: &AppInfo,
         storage: &StorageContext,
-        config: &AppConfig,
+        bootstrap: &Bootstrap,
         sync_manager: Arc<SyncManager>,
         paste_sync_queue: Arc<PasteSyncQueue>,
         image_writer: Arc<dyn ImageWriter>,
         pasteboard: Option<Arc<dyn crosspaste_platform::pasteboard::Pasteboard>>,
     ) -> Self {
+        let config = &bootstrap.config;
+        let state = &bootstrap.state;
         let (oversized_paste_discarded_tx, _) = tokio::sync::watch::channel(0u64);
         let open_graph_service = Arc::new(OpenGraphService::new(
             storage.config_manager.clone(),
@@ -64,7 +66,7 @@ impl PasteSubsystem {
                 storage.paste_dao.clone(),
                 storage.user_data_path_provider.clone(),
                 process_plugins_with_hooks(
-                    non_file_limit_bytes(config.max_non_file_paste_size),
+                    non_file_limit_bytes(config.sync.max_non_file_paste_size_mib),
                     Some(storage.config_manager.clone()),
                     storage.user_data_path_provider.clone(),
                     Some(oversized_paste_discarded_tx.clone()),
@@ -76,7 +78,7 @@ impl PasteSubsystem {
         let plugins = type_plugins_with_config(
             FilePluginDependencies {
                 app_instance_id: app_info.app_instance_id.clone(),
-                max_backup_file_size: config.max_backup_file_size,
+                max_backup_file_size: config.sync.max_backup_file_size_mib,
                 user_data_path_provider: storage.user_data_path_provider.clone(),
                 image_writer,
             },
@@ -95,15 +97,15 @@ impl PasteSubsystem {
                     pasteboard,
                     transferable_consumer.clone(),
                     transferable_producer,
-                    DesktopSourceExclusionService::new(
-                        &config.source_exclusions,
-                        &config.source_exclusion_patterns,
+                    DesktopSourceExclusionService::from_lists(
+                        config.pasteboard.source_exclusions.clone(),
+                        config.pasteboard.source_exclusion_patterns.clone(),
                     ),
                     PasteboardConfig {
-                        enable_pasteboard_listening: config.enable_pasteboard_listening,
-                        last_pasteboard_change_count: config.last_pasteboard_change_count,
+                        enable_pasteboard_listening: config.pasteboard.listening,
+                        last_pasteboard_change_count: state.last_pasteboard_change_count,
                         paste_write_scope: PasteWriteScope::from_paste_primary_type_only(
-                            config.paste_primary_type_only,
+                            config.pasteboard.primary_type_only,
                         ),
                     },
                 )
@@ -112,7 +114,8 @@ impl PasteSubsystem {
                     app_info.app_instance_id.clone(),
                     storage.user_data_path_provider.clone(),
                 )
-                .with_config_manager(storage.config_manager.clone()),
+                .with_config_manager(storage.config_manager.clone())
+                .with_state_manager(storage.state_manager.clone()),
             )
         });
         let delayed_delete = Arc::new(DelayedDeleteCoordinator::new(

@@ -331,19 +331,19 @@ impl DesktopResourcesClient {
 
     fn current_proxy_key(&self, block_private_redirects: bool) -> Option<ProxyKey> {
         let cfg = self.config_manager.current();
-        if !cfg.use_manual_proxy {
+        if !cfg.proxy.use_manual {
             return None;
         }
-        let host = cfg.proxy_host.trim();
+        let host = cfg.proxy.host.trim();
         if host.is_empty() {
             return None;
         }
-        let port: u16 = cfg.proxy_port.trim().parse().ok()?;
+        let port: u16 = cfg.proxy.port.trim().parse().ok()?;
         if port == 0 {
             return None;
         }
         Some(ProxyKey {
-            is_socks: cfg.proxy_type.trim().eq_ignore_ascii_case("SOCKS"),
+            is_socks: cfg.proxy.proxy_type == crate::config::ProxyType::Socks,
             host: host.to_owned(),
             port,
             block_private_redirects,

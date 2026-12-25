@@ -940,10 +940,11 @@ async fn history_downloads_real_file_and_image_chunks_over_plain_and_secure_http
                 secure,
             ),
             manager.clone(),
-            &AppConfig {
-                max_backup_file_size: 1,
-                large_file_destination_path: destination.path().to_str().unwrap().into(),
-                ..AppConfig::default()
+            &{
+                let mut cfg = AppConfig::default();
+                cfg.sync.max_backup_file_size_mib = 1;
+                cfg.sync.large_file_destination_path = destination.path().to_str().unwrap().into();
+                cfg
             },
         );
         for _ in 0..2 {
@@ -1026,11 +1027,10 @@ async fn external_pull_rejects_nested_replacement_before_write_or_finalization()
         let external = base.join("external");
         fs::create_dir(&external).unwrap();
         let dao = paste_dao_at(&desktop, desktop.database.clone(), &base.join("managed"));
-        let destination = FileReceiveDestination::new(&AppConfig {
-            max_backup_file_size: 0,
-            large_file_destination_path: external.to_str().unwrap().into(),
-            ..AppConfig::default()
-        });
+        let mut ext_cfg = AppConfig::default();
+        ext_cfg.sync.max_backup_file_size_mib = 0;
+        ext_cfg.sync.large_file_destination_path = external.to_str().unwrap().into();
+        let destination = FileReceiveDestination::new(&ext_cfg);
         let original = vec![17; CHUNK_SIZE];
         let mut paste = source_paste(
             phone.id(),
@@ -1281,11 +1281,9 @@ async fn check_interrupted_file_pull_recovery(destination_disappears: bool) {
     let downloads = base.join("Downloads");
     let detached = base.join("detached");
     fs::create_dir(&configured).unwrap();
-    let config = AppConfig {
-        max_backup_file_size: 0,
-        large_file_destination_path: configured.to_str().unwrap().into(),
-        ..AppConfig::default()
-    };
+    let mut config = AppConfig::default();
+    config.sync.max_backup_file_size_mib = 0;
+    config.sync.large_file_destination_path = configured.to_str().unwrap().into();
     let desktop = Device::new("desktop");
     let phone = Device::new("phone");
     let peer = phone.id();
@@ -1424,12 +1422,11 @@ async fn check_interrupted_file_pull_recovery(destination_disappears: bool) {
     let unavailable = base.join("unavailable");
     let blocked_downloads = base.join("downloads-file");
     fs::write(&blocked_downloads, b"not a directory").unwrap();
-    let unavailable_destination = FileReceiveDestination::new(&AppConfig {
-        max_backup_file_size: 0,
-        large_file_destination_path: unavailable.to_str().unwrap().into(),
-        ..AppConfig::default()
-    })
-    .with_downloads(blocked_downloads);
+    let mut unavail_cfg = AppConfig::default();
+    unavail_cfg.sync.max_backup_file_size_mib = 0;
+    unavail_cfg.sync.large_file_destination_path = unavailable.to_str().unwrap().into();
+    let unavailable_destination =
+        FileReceiveDestination::new(&unavail_cfg).with_downloads(blocked_downloads);
     assert!(
         FilePullService::new(dao.clone(), unavailable_destination)
             .download(
@@ -1699,10 +1696,8 @@ async fn history_pull_writes_only_newest_paste_when_enabled_and_pulls_non_file_i
             desktop.id().into(),
             desktop.secure_store.clone(),
         ));
-        let config = AppConfig {
-            enable_auto_pull_write_clipboard: write_clipboard,
-            ..AppConfig::default()
-        };
+        let mut config = AppConfig::default();
+        config.sync.enable_auto_pull_write_clipboard = write_clipboard;
         let pull = PastePullService::new(
             dao.clone(),
             PullClientApi::new(client, false),

@@ -12,13 +12,13 @@ use crosspaste_storage::paste::rewrite_managed_base_paths;
 use crosspaste_storage::path::{AppFileType, UserDataPathProvider, normalize_dir_for_comparison};
 use tracing::{error, info, warn};
 
-use crate::config::{AppConfig, ConfigManager, ConfigValue};
+use crate::config::{AppConfig, ConfigManager};
 use crate::paths;
 
 /// Human-readable message returned when storage migration is attempted in a debug build.
 ///
-/// Debug builds always pin storage to `.dev-data` (ignoring custom `storagePath` in
-/// `appConfig.json`), so allowing migration in debug builds would move `.dev-data` away and
+/// Debug builds always pin storage to `.dev-data` (ignoring custom `storage.customPath` in
+/// `config.json`), so allowing migration in debug builds would move `.dev-data` away and
 /// relaunch into an empty database.
 pub const DEBUG_MIGRATION_DISABLED_MESSAGE: &str = "Storage migration is disabled in debug builds";
 
@@ -43,7 +43,7 @@ const MIGRATION_FILE_TYPES: [AppFileType; 13] = [
 /// Kotlin `AppConfig.resolveLargeFileDestination`: returns the configured large-file folder, or
 /// the platform Downloads directory when unconfigured.
 pub fn resolve_large_file_destination(config: &AppConfig) -> PathBuf {
-    let trimmed = config.large_file_destination_path.trim();
+    let trimmed = config.sync.large_file_destination_path.trim();
     if !trimmed.is_empty() {
         return PathBuf::from(trimmed);
     }
@@ -118,7 +118,7 @@ pub fn check_migration_path(
 
 /// Kotlin `DesktopMigration.migration`: copies the SQLite database (plus any lingering `-wal`)
 /// and every managed asset directory from `current_storage_root` into `target_path`, durably
-/// points `appConfig.json` at `target_path`, and finally deletes the copied origin directories.
+/// points `config.json` at `target_path`, and finally deletes the copied origin directories.
 ///
 /// Caller MUST stop all services and close SQLite before invoking this, while still holding
 /// `app.lock`.
@@ -169,7 +169,7 @@ pub fn migrate_storage(
         }
 
         // Rebind absolute `basePath` values pointing inside actually-migrated directories in the
-        // copied target database before switching `appConfig.json` and deleting origin directories.
+        // copied target database before switching `config.json` and deleting origin directories.
         if target_db.exists() && !migrated_dirs.is_empty() {
             let rewritten =
                 rewrite_managed_base_paths(&target_db, &migrated_dirs).map_err(io::Error::other)?;
@@ -183,13 +183,11 @@ pub fn migrate_storage(
             }
         }
 
-        config_manager.update_fields(&[
-            (
-                "storagePath",
-                ConfigValue::String(target_path.to_string_lossy().into_owned()),
-            ),
-            ("useDefaultStoragePath", ConfigValue::Bool(false)),
-        ])?;
+        let target_str = target_path.to_string_lossy().into_owned();
+        config_manager.update(|cfg| {
+            cfg.storage.custom_path = target_str;
+            cfg.storage.use_default_path = false;
+        })?;
         Ok(())
     })();
 
@@ -355,8 +353,8 @@ mod tests {
         assert!(origin.join(".metadata").exists());
 
         let updated = config_manager.current();
-        assert!(!updated.use_default_storage_path);
-        assert_eq!(updated.storage_path, target.to_string_lossy());
+        assert!(!updated.storage.use_default_path);
+        assert_eq!(updated.storage.custom_path, target.to_string_lossy());
     }
 
     #[test]

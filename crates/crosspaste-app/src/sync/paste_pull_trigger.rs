@@ -58,7 +58,7 @@ impl PastePullTrigger {
             async move {
                 let enabled = config_manager
                     .as_ref()
-                    .map_or(static_enabled, |m| m.current().enable_auto_paste_pull);
+                    .map_or(static_enabled, |m| m.current().sync.enable_auto_paste_pull);
                 if enabled {
                     service.pull_device(&peer).await;
                 }

@@ -31,7 +31,7 @@ use crate::app_info_factory::create_app_info;
 use crate::bootstrap::Bootstrap;
 use crate::clean::DelayedDeleteCoordinator;
 use crate::cli::CliServer;
-use crate::config::{ConfigManager, ConfigValue};
+use crate::config::ConfigManager;
 use crate::net::client_api::ClientApiResult;
 use crate::net::client_api::sync::SyncClientApi;
 use crate::net::mdns::MdnsDiscovery;
@@ -48,6 +48,7 @@ use crate::paste::{system_image_writer, system_pasteboard};
 use crate::rendering::OpenGraphScheduler;
 use crate::secure::SecureStore;
 use crate::shortcut_keys::ShortcutKeysManager;
+use crate::state::StateManager;
 use crate::sync::file_push_service::FileSendOutcome;
 use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::progress::PasteSyncProgressManager;
@@ -143,7 +144,7 @@ impl AppModule {
         let paste = PasteSubsystem::new(
             &app_info,
             &storage,
-            &bootstrap.config,
+            &bootstrap,
             sync_core.sync_manager.clone(),
             sync_core.paste_sync_queue.clone(),
             image_writer.clone(),
@@ -231,6 +232,10 @@ impl AppModule {
         &self.storage.config_manager
     }
 
+    pub fn state_manager(&self) -> &Arc<StateManager> {
+        &self.storage.state_manager
+    }
+
     pub fn shortcut_keys_manager(&self) -> &Arc<ShortcutKeysManager> {
         &self.storage.shortcut_keys_manager
     }
@@ -240,17 +245,22 @@ impl AppModule {
     }
 
     pub fn search_window_height(&self) -> i32 {
-        self.storage.config_manager.current().search_window_height
+        self.storage
+            .config_manager
+            .current()
+            .desktop
+            .search_window_height
     }
 
     pub fn initial_language(&self) -> Option<String> {
-        self.storage.config_manager.current().language
+        self.storage.config_manager.current().general.language
     }
 
     pub fn save_language(&self, legacy_code: &str) -> io::Result<()> {
+        let lang = legacy_code.to_owned();
         self.storage
             .config_manager
-            .update_fields(&[("language", ConfigValue::String(legacy_code.to_owned()))])
+            .update(|cfg| cfg.general.language = Some(lang))
             .map(|_| ())?;
         self.control
             .plugin_supervisor
@@ -347,6 +357,11 @@ impl AppModule {
 
     pub fn delayed_delete(&self) -> &Arc<DelayedDeleteCoordinator> {
         &self.paste.delayed_delete
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_server_port_for_test(&mut self, port: i32) {
+        self.sync.set_configured_port_for_test(port);
     }
 
     #[cfg(test)]

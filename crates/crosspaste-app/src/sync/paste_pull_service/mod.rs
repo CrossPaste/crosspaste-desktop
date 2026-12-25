@@ -73,9 +73,9 @@ impl PastePullService {
             pull_client,
             sync_manager,
             pasteboard: None,
-            enable_auto_pull_write_clipboard: config.enable_auto_pull_write_clipboard,
+            enable_auto_pull_write_clipboard: config.sync.enable_auto_pull_write_clipboard,
             config_manager: None,
-            max_non_file_paste_bytes: non_file_limit_bytes(config.max_non_file_paste_size),
+            max_non_file_paste_bytes: non_file_limit_bytes(config.sync.max_non_file_paste_size_mib),
             pull_mutex: StripedMutex::default(),
             live_slots: Arc::new(Semaphore::new(MAX_LIVE_DOWNLOADS)),
             ws_sessions: None,
@@ -129,7 +129,7 @@ impl PastePullService {
         self.config_manager
             .as_ref()
             .map_or(self.max_non_file_paste_bytes, |m| {
-                non_file_limit_bytes(m.current().max_non_file_paste_size)
+                non_file_limit_bytes(m.current().sync.max_non_file_paste_size_mib)
             })
     }
 
@@ -137,7 +137,7 @@ impl PastePullService {
         self.config_manager
             .as_ref()
             .map_or(self.enable_auto_pull_write_clipboard, |m| {
-                m.current().enable_auto_pull_write_clipboard
+                m.current().sync.enable_auto_pull_write_clipboard
             })
     }
 

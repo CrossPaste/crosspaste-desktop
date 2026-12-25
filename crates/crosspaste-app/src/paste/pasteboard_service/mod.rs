@@ -98,6 +98,7 @@ pub struct PasteboardService {
     remote_write_notify: Notify,
     peer_catalog: Option<Arc<dyn SyncPeerCatalog>>,
     config_manager: OnceLock<Arc<crate::config::ConfigManager>>,
+    state_manager: OnceLock<Arc<crate::state::StateManager>>,
     icon_saver: Option<Arc<SourceIconSaver>>,
     universal_clipboard_tx: tokio::sync::watch::Sender<u64>,
     stop_tx: tokio::sync::watch::Sender<bool>,
@@ -201,6 +202,7 @@ impl PasteboardService {
             remote_write_notify: Notify::new(),
             peer_catalog: None,
             config_manager: OnceLock::new(),
+            state_manager: OnceLock::new(),
             icon_saver: None,
             universal_clipboard_tx: tokio::sync::watch::channel(0).0,
             stop_tx: tokio::sync::watch::channel(false).0,
@@ -225,6 +227,15 @@ impl PasteboardService {
         let _ = self.config_manager.set(manager.clone());
     }
 
+    pub fn with_state_manager(self, manager: Arc<crate::state::StateManager>) -> Self {
+        let _ = self.state_manager.set(manager);
+        self
+    }
+
+    pub fn attach_state_manager(&self, manager: &Arc<crate::state::StateManager>) {
+        let _ = self.state_manager.set(manager.clone());
+    }
+
     /// Subscribes to Universal Clipboard change events (monotonic counter bumped on each
     /// observed `RemoteSource::UniversalClipboard` clipboard change).
     pub fn subscribe_universal_clipboard(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -235,12 +246,12 @@ impl PasteboardService {
         self.config_manager
             .get()
             .map_or(self.config.enable_pasteboard_listening, |m| {
-                m.current().enable_pasteboard_listening
+                m.current().pasteboard.listening
             })
     }
 
     fn last_persisted_change_count(&self) -> i64 {
-        self.config_manager
+        self.state_manager
             .get()
             .map_or(self.config.last_pasteboard_change_count, |m| {
                 m.current().last_pasteboard_change_count
@@ -250,9 +261,9 @@ impl PasteboardService {
     fn is_source_excluded(&self, source: Option<&str>) -> bool {
         if let Some(manager) = self.config_manager.get() {
             let cfg = manager.current();
-            DesktopSourceExclusionService::new(
-                &cfg.source_exclusions,
-                &cfg.source_exclusion_patterns,
+            DesktopSourceExclusionService::from_lists(
+                cfg.pasteboard.source_exclusions,
+                cfg.pasteboard.source_exclusion_patterns,
             )
             .is_excluded(source)
         } else {
@@ -261,17 +272,14 @@ impl PasteboardService {
     }
 
     fn persist_last_change_count(&self) {
-        let Some(manager) = self.config_manager.get() else {
+        let Some(manager) = self.state_manager.get() else {
             return;
         };
         let current = self.change_count.load(Ordering::Relaxed);
         if current == manager.current().last_pasteboard_change_count {
             return;
         }
-        if let Err(e) = manager.update_fields(&[(
-            "lastPasteboardChangeCount",
-            crate::config::ConfigValue::Int(current),
-        )]) {
+        if let Err(e) = manager.update(|s| s.last_pasteboard_change_count = current) {
             warn!("Failed to persist lastPasteboardChangeCount ({current}): {e}");
         }
     }
@@ -280,7 +288,9 @@ impl PasteboardService {
         self.config_manager
             .get()
             .map_or(self.config.paste_write_scope, |m| {
-                PasteWriteScope::from_paste_primary_type_only(m.current().paste_primary_type_only)
+                PasteWriteScope::from_paste_primary_type_only(
+                    m.current().pasteboard.primary_type_only,
+                )
             })
     }
 
@@ -449,7 +459,7 @@ impl PasteboardService {
     fn legacy_software_compatibility(&self) -> bool {
         self.config_manager
             .get()
-            .is_some_and(|m| m.current().legacy_software_compatibility)
+            .is_some_and(|m| m.current().platform.windows.legacy_software_compatibility)
     }
 
     async fn write_prepared(&self, write: PasteboardWrite, paste_id: Option<i64>) -> bool {
@@ -591,15 +601,13 @@ impl PasteboardService {
     async fn poll_pasteboard(&self, first_read: bool) -> Option<JoinHandle<()>> {
         if !self.is_listening() {
             if self.was_listening.swap(false, Ordering::Relaxed)
-                && let Some(manager) = self.config_manager.get().cloned()
+                && let Some(manager) = self.state_manager.get().cloned()
             {
                 let current = self.change_count.load(Ordering::Relaxed);
                 if current != manager.current().last_pasteboard_change_count {
                     let _ = tokio::task::spawn_blocking(move || {
-                        if let Err(e) = manager.update_fields(&[(
-                            "lastPasteboardChangeCount",
-                            crate::config::ConfigValue::Int(current),
-                        )]) {
+                        if let Err(e) = manager.update(|s| s.last_pasteboard_change_count = current)
+                        {
                             warn!("Failed to persist lastPasteboardChangeCount ({current}): {e}");
                         }
                     })
