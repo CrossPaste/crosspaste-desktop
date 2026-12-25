@@ -67,9 +67,7 @@ use crate::search_keys::{
 use crate::source_icon_cropper::side_card_request_size;
 use crate::stores::AppStores;
 use crate::stores::bubble_editor_store::{BubbleEditorStore, BubbleSaveCompletion};
-use crate::stores::history_store::{
-    HistoryStore, LoadMoreAction, TailFetchRequest, TailFetchResult,
-};
+use crate::stores::history::{HistoryStore, LoadMoreAction, TailFetchRequest, TailFetchResult};
 use crate::stores::update_check_store::{
     PERIODIC_UPDATE_CHECK_INTERVAL, STARTUP_UPDATE_CHECK_DELAY, UpdateCheckMode,
     build_manual_proxy_url, check_latest_release,

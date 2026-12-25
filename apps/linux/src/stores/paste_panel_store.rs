@@ -10,7 +10,7 @@ use crosspaste_ui_core::layout_metrics as core_metrics;
 use crosspaste_ui_core::{PasteCardViewModel, PastePanelButtonSize, UiError};
 
 use crate::layout_metrics::WindowBounds;
-use crate::stores::history_store::{
+use crate::stores::history::{
     HistoryHost, HistoryStore, LoadMoreAction, TailFetchRequest, TailFetchResult,
 };
 
@@ -653,7 +653,7 @@ mod tests {
 
     #[test]
     fn paste_panel_store_detach_and_clear_releases_loaded_history() {
-        use crate::stores::history_store::HistorySubscription;
+        use crate::stores::history::HistorySubscription;
         use crosspaste_ui_core::{HistoryCursor, HistoryListener, HistoryQuery, HistorySnapshot};
         use std::sync::Arc;
 
@@ -715,7 +715,7 @@ mod tests {
 
     #[test]
     fn paste_panel_store_rejects_stale_tail_fetch_across_detach_and_reopen() {
-        use crate::stores::history_store::HistorySubscription;
+        use crate::stores::history::HistorySubscription;
         use crosspaste_ui_core::{HistoryCursor, HistoryListener, HistoryQuery, HistorySnapshot};
         use std::sync::{Arc, Mutex};
 

@@ -145,7 +145,7 @@ Every desktop domain maps to one canonical Store across all three shells. Names 
 
 | Canonical Store | Responsibility | macOS (`apps/macos`) | Windows (`apps/windows`) | Linux (`apps/linux`) |
 |---|---|---|---|---|
-| `HistoryStore` | Search window query, kind/tag filters, pagination cursor & tail refresh, selection, multi-select, inline tag editing, sync progress overlay | `Stores/History/{HistoryStore,HistoryStore+Pagination,HistoryStore+Tags,HistoryStore+Actions}.swift` | `CrossPaste.Core/Stores/History/{HistoryStore,HistoryStore.Pagination,HistoryStore.Tags,HistoryStore.Actions}.cs` | `stores/history_store.rs` *(with `TailPaginationState` + `CoalescedSubscription`)* |
+| `HistoryStore` | Search window query, kind/tag filters, pagination cursor & tail refresh, selection, multi-select, inline tag editing, sync progress overlay | `Stores/History/{HistoryStore,HistoryStore+Pagination,HistoryStore+Tags,HistoryStore+Actions}.swift` | `CrossPaste.Core/Stores/History/{HistoryStore,HistoryStore.Pagination,HistoryStore.Tags,HistoryStore.Actions}.cs` | `stores/history/{mod,pagination,selection,tests}.rs` *(with `TailPaginationState` + `CoalescedSubscription`)* |
 | `PastePanelStore` | Quick paste panel live list, repeat-press guard, lingering selection, tail pagination | `Stores/PastePanelStore.swift` | `CrossPaste.Core/Stores/PastePanelStore.cs` | `stores/paste_panel_store.rs` |
 | `BubbleEditorStore` | Edit session lifecycle, dirty detection, optimistic-concurrency save, conflict recovery | `Stores/BubbleEditorStore.swift` | `CrossPaste.Core/Stores/BubbleEditorStore.cs` | `stores/bubble_editor_store.rs` |
 | `DevicesStore` | Local/paired/nearby devices, Pairing v3 sessions & token-card countdown, blacklist/note actions | `Stores/DevicesStore.swift` | `CrossPaste.Core/Stores/DevicesStore.cs` | `stores/devices_store.rs` |
@@ -232,7 +232,8 @@ apps/linux/src/
   mailbox.rs                                # L2 LatestValueMailbox<T>, OrderedEventQueue<T>, CoalescingListener, EventQueueListener,
                                             #    CoalescedSubscription, QueuedSubscription (strictly GTK/GLib-free)
   stores/                                   # L2 GTK-free Rust stores (aligned 1:1 with macOS/Windows catalog)
-    history_store.rs, paste_panel_store.rs, bubble_editor_store.rs,
+    history/                                # mod.rs, pagination.rs, selection.rs, tests.rs
+    paste_panel_store.rs, bubble_editor_store.rs,
     devices_store.rs, settings_store.rs,
     shortcuts_store.rs, storage_store.rs, plugins_store.rs,
     notification_store.rs, locale_store.rs, update_check_store.rs
@@ -254,7 +255,7 @@ All three platforms enforce the 4-layer contract with automated unit tests so fu
 |---|---|---|
 | **macOS** | [apps/macos/Tests/CrossPasteTests/ArchitectureBoundaryTests.swift](../../apps/macos/Tests/CrossPasteTests/ArchitectureBoundaryTests.swift) | L4 `Views/` never references `AppHost`, `AppLifecycleController`, or mailbox/subscription primitives; L2 `Stores/` never declares SwiftUI `View`s or references L3 controllers/windows; L2 `Core/` has zero `SwiftUI`/`AppKit` imports or upper-layer references; L3 `Platform/` stays SwiftUI-free and preserves stratified media/cache modules (`CardMediaHelpers.swift` stays removed, `CardDisplayParity.swift` declares no `View`s); `Stores/History/` submodules stay intact |
 | **Windows** | [apps/windows/tests/CrossPaste.Core.Tests/ArchitectureBoundaryTests.cs](../../apps/windows/tests/CrossPaste.Core.Tests/ArchitectureBoundaryTests.cs) | L2 `CrossPaste.Core` stays WinUI-free (`Microsoft.UI.Xaml` / `CrossPaste.Windows`); L4 `CrossPaste.Windows/Views/` never references `ICrossPasteHost`, `AppHost`, `AppLifecycleController`, `MemoryPressureReleaser`, or mailbox/subscription primitives; L3 `CrossPaste.Windows/Controllers/` owns `AppShellCoordinator`, `TrayController`, and `PastePanelWindowController`; `Stores/History/` submodules stay intact |
-| **Linux** | [apps/linux/src/controllers/app_shell.rs](../../apps/linux/src/controllers/app_shell.rs) (`ui_layer_never_imports_app_host_or_lifecycle_controller`, `stores_and_mailbox_never_import_gtk_or_glib`) | L4 `ui/` never imports `AppHost` or `AppLifecycleController` (routes through `AppShellCoordinator` & L2 stores); L2 `stores/` and `mailbox.rs` never import `gtk4`, `gdk4`, `gio`, or `glib` |
+| **Linux** | [apps/linux/src/controllers/app_shell.rs](../../apps/linux/src/controllers/app_shell.rs) (`ui_layer_never_imports_app_host_or_lifecycle_controller`, `stores_and_mailbox_never_import_gtk_or_glib`, `history_store_submodules_exist_and_monolith_is_removed`) | L4 `ui/` never imports `AppHost` or `AppLifecycleController` (routes through `AppShellCoordinator` & L2 stores); L2 `stores/` and `mailbox.rs` never import `gtk4`, `gdk4`, `gio`, or `glib`; `stores/history/` submodules stay intact and monolithic `history_store.rs` stays removed |
 
 ---
 
