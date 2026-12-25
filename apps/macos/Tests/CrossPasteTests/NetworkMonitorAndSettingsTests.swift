@@ -367,12 +367,16 @@ final class NetworkMonitorAndSettingsTests: XCTestCase {
             ]
         )
 
-        // Verify toggling each sync content type updates the matching SettingsSnapshot field.
+        // Verify toggling each sync and record content type updates the matching SettingsSnapshot field independently.
         let store = SettingsStore(allowOfflineMutations: true)
         for item in SyncSettingsSpec.contentTypeItems {
             XCTAssertTrue(SyncSettingsSpec.isEnabled(item.kind, in: store.snapshot))
+            XCTAssertTrue(SyncSettingsSpec.isRecordEnabled(item.kind, in: store.snapshot))
             XCTAssertTrue(store.update(SyncSettingsSpec.patch(for: item.kind, enabled: false)))
             XCTAssertFalse(SyncSettingsSpec.isEnabled(item.kind, in: store.snapshot))
+            XCTAssertTrue(SyncSettingsSpec.isRecordEnabled(item.kind, in: store.snapshot))
+            XCTAssertTrue(store.update(SyncSettingsSpec.recordPatch(for: item.kind, enabled: false)))
+            XCTAssertFalse(SyncSettingsSpec.isRecordEnabled(item.kind, in: store.snapshot))
         }
     }
 }

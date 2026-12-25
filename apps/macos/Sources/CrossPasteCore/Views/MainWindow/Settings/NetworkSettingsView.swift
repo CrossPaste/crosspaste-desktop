@@ -72,6 +72,30 @@ public enum SyncSettingsSpec {
         }
     }
 
+    public static func isRecordEnabled(_ kind: ContentTypeKind, in snapshot: SettingsSnapshot) -> Bool {
+        switch kind {
+        case .text: return snapshot.enableRecordText
+        case .url: return snapshot.enableRecordUrl
+        case .html: return snapshot.enableRecordHtml
+        case .rtf: return snapshot.enableRecordRtf
+        case .image: return snapshot.enableRecordImage
+        case .file: return snapshot.enableRecordFile
+        case .color: return snapshot.enableRecordColor
+        }
+    }
+
+    public static func recordPatch(for kind: ContentTypeKind, enabled: Bool) -> SettingsPatch {
+        switch kind {
+        case .text: return SettingsPatch(enableRecordText: enabled)
+        case .url: return SettingsPatch(enableRecordUrl: enabled)
+        case .html: return SettingsPatch(enableRecordHtml: enabled)
+        case .rtf: return SettingsPatch(enableRecordRtf: enabled)
+        case .image: return SettingsPatch(enableRecordImage: enabled)
+        case .file: return SettingsPatch(enableRecordFile: enabled)
+        case .color: return SettingsPatch(enableRecordColor: enabled)
+        }
+    }
+
     public static func iconColor(
         for kind: ContentTypeKind,
         in typeIcons: PasteTypeIconColorSet

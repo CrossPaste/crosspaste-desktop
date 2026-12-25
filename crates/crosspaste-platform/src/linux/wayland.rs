@@ -29,11 +29,13 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_source_v1::{self, ZwlrDataControlSourceV1},
 };
 
-use crate::pasteboard::{PasteboardChange, PasteboardContents, RemoteSource};
+use crate::pasteboard::{
+    PasteboardChange, PasteboardContents, PasteboardReadOptions, PasteboardSnapshot, RemoteSource,
+};
 
 use super::active_app::{ActiveAppResolver, LinuxActiveApp};
 use super::mime::{
-    build_contents_from_reader, build_mime_payloads, is_concealed, is_from_crosspaste,
+    build_contents_from_reader_with_options, build_mime_payloads, is_concealed, is_from_crosspaste,
     normalize_mime,
 };
 
@@ -247,7 +249,10 @@ impl WaylandBackend {
             .map(|app| (guard.change_count, app))
     }
 
-    pub(crate) fn read(&self) -> Option<PasteboardContents> {
+    pub(crate) fn read_with_options(
+        &self,
+        options: PasteboardReadOptions,
+    ) -> Option<PasteboardSnapshot> {
         if !self.is_alive() {
             return None;
         }
@@ -259,7 +264,7 @@ impl WaylandBackend {
             return None;
         }
 
-        let contents = build_contents_from_reader(&mime_types, |mime| {
+        let snapshot = build_contents_from_reader_with_options(&mime_types, options, |mime| {
             self.read_mime(expected_change_count, mime)
         })?;
 
@@ -267,7 +272,7 @@ impl WaylandBackend {
         if self.change_count() != expected_change_count {
             return None;
         }
-        Some(contents)
+        Some(snapshot)
     }
 
     pub(crate) fn write(&self, contents: &PasteboardContents, local_only: bool) -> Option<i64> {

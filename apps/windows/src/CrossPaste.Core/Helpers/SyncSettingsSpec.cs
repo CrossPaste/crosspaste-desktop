@@ -99,6 +99,30 @@ public static class SyncSettingsSpec
         _ => new SettingsPatch(),
     };
 
+    public static bool IsRecordEnabled(SyncContentTypeKind kind, SettingsSnapshot snapshot) => kind switch
+    {
+        SyncContentTypeKind.Text => snapshot.EnableRecordText,
+        SyncContentTypeKind.Url => snapshot.EnableRecordUrl,
+        SyncContentTypeKind.Html => snapshot.EnableRecordHtml,
+        SyncContentTypeKind.Rtf => snapshot.EnableRecordRtf,
+        SyncContentTypeKind.Image => snapshot.EnableRecordImage,
+        SyncContentTypeKind.File => snapshot.EnableRecordFile,
+        SyncContentTypeKind.Color => snapshot.EnableRecordColor,
+        _ => false,
+    };
+
+    public static SettingsPatch CreateRecordPatch(SyncContentTypeKind kind, bool enabled) => kind switch
+    {
+        SyncContentTypeKind.Text => new SettingsPatch(EnableRecordText: enabled),
+        SyncContentTypeKind.Url => new SettingsPatch(EnableRecordUrl: enabled),
+        SyncContentTypeKind.Html => new SettingsPatch(EnableRecordHtml: enabled),
+        SyncContentTypeKind.Rtf => new SettingsPatch(EnableRecordRtf: enabled),
+        SyncContentTypeKind.Image => new SettingsPatch(EnableRecordImage: enabled),
+        SyncContentTypeKind.File => new SettingsPatch(EnableRecordFile: enabled),
+        SyncContentTypeKind.Color => new SettingsPatch(EnableRecordColor: enabled),
+        _ => new SettingsPatch(),
+    };
+
     /// <summary>
     /// Parses a whole-string integer counter draft and validates it against <paramref name="min"/>
     /// and optional <paramref name="max"/> without overflowing <see cref="long"/>.

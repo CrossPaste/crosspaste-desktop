@@ -296,6 +296,27 @@ pub fn apply_cli_config_set(
             cfg.pasteboard.source_exclusion_patterns =
                 parse_string_array(raw_value).ok_or_else(|| bad(key))?;
         }
+        "pasteboard.contentTypes.text" => {
+            cfg.pasteboard.content_types.text = parse_bool(raw_value).ok_or_else(|| bad(key))?;
+        }
+        "pasteboard.contentTypes.url" => {
+            cfg.pasteboard.content_types.url = parse_bool(raw_value).ok_or_else(|| bad(key))?;
+        }
+        "pasteboard.contentTypes.html" => {
+            cfg.pasteboard.content_types.html = parse_bool(raw_value).ok_or_else(|| bad(key))?;
+        }
+        "pasteboard.contentTypes.rtf" => {
+            cfg.pasteboard.content_types.rtf = parse_bool(raw_value).ok_or_else(|| bad(key))?;
+        }
+        "pasteboard.contentTypes.image" => {
+            cfg.pasteboard.content_types.image = parse_bool(raw_value).ok_or_else(|| bad(key))?;
+        }
+        "pasteboard.contentTypes.file" => {
+            cfg.pasteboard.content_types.file = parse_bool(raw_value).ok_or_else(|| bad(key))?;
+        }
+        "pasteboard.contentTypes.color" => {
+            cfg.pasteboard.content_types.color = parse_bool(raw_value).ok_or_else(|| bad(key))?;
+        }
         "sync.port" => {
             cfg.sync.port = raw_value.parse::<u16>().map_err(|_| bad(key))?;
         }
@@ -554,6 +575,13 @@ fn is_known_canonical_key(key: &str) -> bool {
             | "pasteboard.skipPreLaunchContent"
             | "pasteboard.sourceExclusions"
             | "pasteboard.sourceExclusionPatterns"
+            | "pasteboard.contentTypes.text"
+            | "pasteboard.contentTypes.url"
+            | "pasteboard.contentTypes.html"
+            | "pasteboard.contentTypes.rtf"
+            | "pasteboard.contentTypes.image"
+            | "pasteboard.contentTypes.file"
+            | "pasteboard.contentTypes.color"
             | "sync.port"
             | "sync.enableDiscovery"
             | "sync.networkInterfaces"

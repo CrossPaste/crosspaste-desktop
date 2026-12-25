@@ -76,6 +76,30 @@ internal static partial class SettingsPagesBuilder
                 onClick: () => ctx.Router.Navigate(MainWindowRoute.SourceControl)),
         ]));
 
+        root.Children.Add(CreateSectionHeader(ctx, ctx.LocaleStore.T("record_content_types"), topPadding: 16));
+
+        var recordTypeRows = new List<UIElement>();
+        for (var i = 0; i < SyncSettingsSpec.ContentTypeItems.Count; i++)
+        {
+            if (i > 0)
+            {
+                recordTypeRows.Add(CreateRowDivider(ctx, leadingInset: 48));
+            }
+
+            var item = SyncSettingsSpec.ContentTypeItems[i];
+            recordTypeRows.Add(CreateSwitchRow(
+                ctx,
+                title: ctx.LocaleStore.T(item.LocalizationKey),
+                subtitle: null,
+                icon: SyncContentTypeIcon(item.Kind),
+                iconColor: SyncContentTypeIconColor(item.Kind, ctx.Palette.PasteTypeIcons),
+                isSmall: true,
+                isOn: SyncSettingsSpec.IsRecordEnabled(item.Kind, s),
+                onChange: enabled => ctx.SettingsStore.Update(SyncSettingsSpec.CreateRecordPatch(item.Kind, enabled))));
+        }
+
+        root.Children.Add(CreateSectionCard(ctx, recordTypeRows));
+
         root.Children.Add(CreateSectionHeader(ctx, ctx.LocaleStore.T("pasting"), topPadding: 16));
 
         root.Children.Add(CreateSectionCard(ctx,

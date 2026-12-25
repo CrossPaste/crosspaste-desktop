@@ -16,6 +16,7 @@ use crosspaste_storage::paste::files::{clear_paste_item, get_file_paths};
 use crosspaste_storage::path::UserDataPathProvider;
 use tracing::{debug, info};
 
+use crate::config::ContentTypeFlags;
 use crate::ports::{LocalPasteSyncSink, OpenGraphSink};
 
 use super::plugin::process_plugin::PasteProcessPlugin;
@@ -109,6 +110,19 @@ impl PasteReleaseService {
         items: Vec<PasteItem>,
         target_app_instance_ids: Option<HashSet<String>>,
     ) -> Result<Option<i64>, crosspaste_storage::Error> {
+        self.release_local_paste_data_with_filter(id, items, target_app_instance_ids, None)
+    }
+
+    /// Like [`Self::release_local_paste_data`], optionally stripping items whose [`PasteType`] is
+    /// disabled in `content_types` after process plugins finish (and cleaning up any managed
+    /// files belonging to dropped items).
+    pub fn release_local_paste_data_with_filter(
+        &self,
+        id: i64,
+        items: Vec<PasteItem>,
+        target_app_instance_ids: Option<HashSet<String>>,
+        content_types: Option<ContentTypeFlags>,
+    ) -> Result<Option<i64>, crosspaste_storage::Error> {
         let Some(paste_data) = self.dao.get_loading_paste_data(id)? else {
             self.discard_collected_items_of_deleted_row(id, &items)?;
             return Ok(None);
@@ -118,6 +132,17 @@ impl PasteReleaseService {
         let mut items = items;
         for plugin in &self.plugins {
             items = plugin.process(&coordinate, items, source);
+        }
+        if let Some(filter) = content_types {
+            let mut kept = Vec::with_capacity(items.len());
+            for item in items {
+                if filter.allows_paste_type(item.paste_type()) {
+                    kept.push(item);
+                } else {
+                    clear_paste_item(&item, true, &self.user_data_path_provider);
+                }
+            }
+            items = kept;
         }
         if items.is_empty() {
             self.dao.mark_delete_paste_data(id)?;

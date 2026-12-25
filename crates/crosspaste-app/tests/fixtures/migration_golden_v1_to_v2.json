@@ -25,7 +25,16 @@
           "primaryTypeOnly": true,
           "skipPreLaunchContent": true,
           "sourceExclusions": [],
-          "sourceExclusionPatterns": []
+          "sourceExclusionPatterns": [],
+          "contentTypes": {
+            "text": true,
+            "url": true,
+            "html": true,
+            "rtf": true,
+            "image": true,
+            "file": true,
+            "color": true
+          }
         },
         "sync": {
           "port": 13129,
@@ -216,7 +225,16 @@
           "primaryTypeOnly": false,
           "skipPreLaunchContent": false,
           "sourceExclusions": ["Bitwarden", "1Password"],
-          "sourceExclusionPatterns": ["pass", "vault"]
+          "sourceExclusionPatterns": ["pass", "vault"],
+          "contentTypes": {
+            "text": true,
+            "url": true,
+            "html": true,
+            "rtf": true,
+            "image": true,
+            "file": true,
+            "color": true
+          }
         },
         "sync": {
           "port": 13135,
@@ -377,7 +395,16 @@
           "primaryTypeOnly": true,
           "skipPreLaunchContent": true,
           "sourceExclusions": [],
-          "sourceExclusionPatterns": []
+          "sourceExclusionPatterns": [],
+          "contentTypes": {
+            "text": true,
+            "url": true,
+            "html": true,
+            "rtf": true,
+            "image": true,
+            "file": true,
+            "color": true
+          }
         },
         "sync": {
           "port": 13129,

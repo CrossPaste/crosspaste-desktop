@@ -170,6 +170,13 @@ pub struct SettingsSnapshot {
     pub enable_sound_effect: bool,
     pub source_exclusions: Vec<String>,
     pub source_exclusion_patterns: Vec<String>,
+    pub enable_record_text: bool,
+    pub enable_record_url: bool,
+    pub enable_record_html: bool,
+    pub enable_record_rtf: bool,
+    pub enable_record_image: bool,
+    pub enable_record_file: bool,
+    pub enable_record_color: bool,
     pub max_non_file_paste_size_mib: i64,
     pub max_backup_file_size_mib: i64,
     pub large_file_destination_path: String,
@@ -237,6 +244,13 @@ pub struct SettingsPatch {
     pub enable_sound_effect: Option<bool>,
     pub source_exclusions: Option<Vec<String>>,
     pub source_exclusion_patterns: Option<Vec<String>>,
+    pub enable_record_text: Option<bool>,
+    pub enable_record_url: Option<bool>,
+    pub enable_record_html: Option<bool>,
+    pub enable_record_rtf: Option<bool>,
+    pub enable_record_image: Option<bool>,
+    pub enable_record_file: Option<bool>,
+    pub enable_record_color: Option<bool>,
     pub max_non_file_paste_size_mib: Option<i64>,
     pub max_backup_file_size_mib: Option<i64>,
     pub large_file_destination_path: Option<String>,
@@ -451,6 +465,13 @@ impl SettingsService {
             || patch.enable_sound_effect.is_some()
             || patch.source_exclusions.is_some()
             || patch.source_exclusion_patterns.is_some()
+            || patch.enable_record_text.is_some()
+            || patch.enable_record_url.is_some()
+            || patch.enable_record_html.is_some()
+            || patch.enable_record_rtf.is_some()
+            || patch.enable_record_image.is_some()
+            || patch.enable_record_file.is_some()
+            || patch.enable_record_color.is_some()
             || patch.max_non_file_paste_size_mib.is_some()
             || patch.max_backup_file_size_mib.is_some()
             || patch.large_file_destination_path.is_some()
@@ -514,6 +535,13 @@ impl SettingsService {
             enable_sound_effect,
             source_exclusions,
             source_exclusion_patterns,
+            enable_record_text,
+            enable_record_url,
+            enable_record_html,
+            enable_record_rtf,
+            enable_record_image,
+            enable_record_file,
+            enable_record_color,
             max_non_file_paste_size_mib,
             max_backup_file_size_mib,
             large_file_destination_path,
@@ -614,6 +642,27 @@ impl SettingsService {
                     if let Some(patterns) = source_exclusion_patterns {
                         cfg.pasteboard.source_exclusion_patterns =
                             DesktopSourceExclusionService::normalize_patterns(patterns);
+                    }
+                    if let Some(v) = enable_record_text {
+                        cfg.pasteboard.content_types.text = v;
+                    }
+                    if let Some(v) = enable_record_url {
+                        cfg.pasteboard.content_types.url = v;
+                    }
+                    if let Some(v) = enable_record_html {
+                        cfg.pasteboard.content_types.html = v;
+                    }
+                    if let Some(v) = enable_record_rtf {
+                        cfg.pasteboard.content_types.rtf = v;
+                    }
+                    if let Some(v) = enable_record_image {
+                        cfg.pasteboard.content_types.image = v;
+                    }
+                    if let Some(v) = enable_record_file {
+                        cfg.pasteboard.content_types.file = v;
+                    }
+                    if let Some(v) = enable_record_color {
+                        cfg.pasteboard.content_types.color = v;
                     }
                     if let Some(v) = max_non_file_paste_size_mib {
                         cfg.sync.max_non_file_paste_size_mib = v;
@@ -1025,6 +1074,13 @@ fn snapshot_from_config(
         enable_sound_effect: cfg.general.enable_sound_effect,
         source_exclusions: cfg.pasteboard.source_exclusions.clone(),
         source_exclusion_patterns: cfg.pasteboard.source_exclusion_patterns.clone(),
+        enable_record_text: cfg.pasteboard.content_types.text,
+        enable_record_url: cfg.pasteboard.content_types.url,
+        enable_record_html: cfg.pasteboard.content_types.html,
+        enable_record_rtf: cfg.pasteboard.content_types.rtf,
+        enable_record_image: cfg.pasteboard.content_types.image,
+        enable_record_file: cfg.pasteboard.content_types.file,
+        enable_record_color: cfg.pasteboard.content_types.color,
         max_non_file_paste_size_mib: cfg.sync.max_non_file_paste_size_mib,
         max_backup_file_size_mib: cfg.sync.max_backup_file_size_mib,
         large_file_destination_path: cfg.sync.large_file_destination_path.clone(),

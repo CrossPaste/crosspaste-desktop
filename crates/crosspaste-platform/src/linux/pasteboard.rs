@@ -18,6 +18,7 @@ use x11rb::protocol::xproto::Window;
 
 use crate::pasteboard::{
     ActiveApp, FullscreenState, Pasteboard, PasteboardChange, PasteboardContents,
+    PasteboardReadOptions, PasteboardSnapshot,
 };
 
 use super::active_app::{ActiveAppResolver, LinuxActiveApp, is_wayland_session};
@@ -240,11 +241,20 @@ impl Pasteboard for LinuxPasteboard {
     }
 
     fn read(&self) -> Option<PasteboardContents> {
+        self.read_with_options(PasteboardReadOptions::default())
+            .map(|snapshot| snapshot.contents)
+    }
+
+    fn can_skip_read(&self, change: &PasteboardChange, options: PasteboardReadOptions) -> bool {
+        !options.include_image && super::mime::is_image_only_mimes(&change.types)
+    }
+
+    fn read_with_options(&self, options: PasteboardReadOptions) -> Option<PasteboardSnapshot> {
         self.maybe_fallback_to_x11();
         let guard = self.active.read().unwrap_or_else(|e| e.into_inner());
         match &guard.backend {
-            Backend::Wayland(w) => w.read(),
-            Backend::X11(x) => x.read(),
+            Backend::Wayland(w) => w.read_with_options(options),
+            Backend::X11(x) => x.read_with_options(options),
         }
     }
 

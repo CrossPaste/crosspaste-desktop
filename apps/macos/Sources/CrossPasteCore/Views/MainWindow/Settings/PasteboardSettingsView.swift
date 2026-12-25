@@ -22,6 +22,7 @@ struct PasteboardSettingsView: View {
 
     var body: some View {
         let s = settingsStore.snapshot
+        let typeIcons = theme.palette.pasteTypeIcons
         MainWindowScrollView {
             VStack(spacing: CrossPasteUISize.tiny) {
                 SettingSectionHeader(title: localeStore.t("recording"))
@@ -73,6 +74,28 @@ struct PasteboardSettingsView: View {
                         iconColor: theme.iconColors.red
                     ) {
                         router.navigate(to: .sourceControl)
+                    }
+                }
+
+                SettingSectionHeader(
+                    title: localeStore.t("record_content_types"),
+                    topPadding: CrossPasteUISize.medium
+                )
+
+                SettingSectionCard {
+                    ForEach(Array(SyncSettingsSpec.contentTypeItems.enumerated()), id: \.offset) { index, item in
+                        if index > 0 {
+                            SettingRowDivider()
+                        }
+                        SettingSwitchRow(
+                            title: localeStore.t(item.localizationKey),
+                            icon: item.icon,
+                            iconColor: SyncSettingsSpec.iconColor(for: item.kind, in: typeIcons),
+                            isSmall: true,
+                            isOn: SyncSettingsSpec.isRecordEnabled(item.kind, in: s)
+                        ) { v in
+                            settingsStore.update(SyncSettingsSpec.recordPatch(for: item.kind, enabled: v))
+                        }
                     }
                 }
 

@@ -89,6 +89,33 @@ pub enum Representation {
     Image(Vec<u8>),
 }
 
+/// Options controlling which expensive formats a platform reader fetches during
+/// [`Pasteboard::read_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasteboardReadOptions {
+    /// Whether to fetch and decode raw image payloads from the clipboard. When `false`, platform
+    /// readers skip reading image bytes completely and only record whether an image format was
+    /// advertised via [`PasteboardSnapshot::skipped_image`].
+    pub include_image: bool,
+}
+
+impl Default for PasteboardReadOptions {
+    fn default() -> Self {
+        Self {
+            include_image: true,
+        }
+    }
+}
+
+/// Snapshot returned by [`Pasteboard::read_with_options`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PasteboardSnapshot {
+    pub contents: PasteboardContents,
+    /// `true` when the clipboard advertised an image format that was intentionally skipped
+    /// because [`PasteboardReadOptions::include_image`] was `false`.
+    pub skipped_image: bool,
+}
+
 /// What the capture pipeline reads from the clipboard. At most one representation of each
 /// kind; an empty list is content of types CrossPaste does not record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -146,6 +173,25 @@ pub trait Pasteboard: Send + Sync {
     /// The content, or `None` while the clipboard has no item with a type yet (an app that
     /// cleared it has not written the new content), which the caller retries.
     fn read(&self) -> Option<PasteboardContents>;
+
+    /// Returns `true` when the clipboard at `change` only advertises formats excluded by
+    /// `options` (for example, an image-only clipboard when `options.include_image` is `false`),
+    /// allowing callers to skip reading/opening the clipboard entirely.
+    ///
+    /// Implementations must rely only on format enumeration / lock-free availability probes and
+    /// return `false` whenever non-excluded content may be present.
+    fn can_skip_read(&self, _change: &PasteboardChange, _options: PasteboardReadOptions) -> bool {
+        false
+    }
+
+    /// Reads clipboard representations according to `options`, returning `None` only when the
+    /// clipboard is empty/transitional and should be retried.
+    fn read_with_options(&self, _options: PasteboardReadOptions) -> Option<PasteboardSnapshot> {
+        self.read().map(|contents| PasteboardSnapshot {
+            contents,
+            skipped_image: false,
+        })
+    }
 
     /// The application in front, the source of a capture.
     fn active_app(&self) -> Option<ActiveApp>;
@@ -271,6 +317,14 @@ impl Pasteboard for NamedPasteboard {
 
     fn read(&self) -> Option<PasteboardContents> {
         self.0.read()
+    }
+
+    fn can_skip_read(&self, change: &PasteboardChange, options: PasteboardReadOptions) -> bool {
+        self.0.can_skip_read(change, options)
+    }
+
+    fn read_with_options(&self, options: PasteboardReadOptions) -> Option<PasteboardSnapshot> {
+        self.0.read_with_options(options)
     }
 
     fn active_app(&self) -> Option<ActiveApp> {

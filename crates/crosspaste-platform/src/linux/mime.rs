@@ -13,7 +13,9 @@ use crate::image::ImageWriter;
 use crate::pasteboard::markers::{
     LINUX_CROSSPASTE_ORIGIN_MIME, LINUX_PASSWORD_MANAGER_HINT as MARKER_PASSWORD_MANAGER_HINT,
 };
-use crate::pasteboard::{PasteboardContents, Representation};
+use crate::pasteboard::{
+    PasteboardContents, PasteboardReadOptions, PasteboardSnapshot, Representation,
+};
 
 use super::html_decoder;
 use super::image::{LinuxImageWriter, can_decode};
@@ -178,18 +180,54 @@ fn encode_file_uris(paths: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
-/// Reads the best offered MIME types into [`PasteboardContents`] using `read`.
+/// Returns `true` when any offered MIME type is a supported image format.
+pub fn has_image_mime(mime_types: &[String]) -> bool {
+    mime_types.iter().any(|mime| {
+        let norm = normalize_mime(mime);
+        IMAGE_CANDIDATES
+            .iter()
+            .any(|candidate| norm == normalize_mime(candidate))
+    })
+}
+
+/// Returns `true` when any offered MIME type is a readable non-image format (files, HTML, RTF,
+/// or plain text).
+pub fn has_non_image_mime(mime_types: &[String]) -> bool {
+    if choose_html_target(mime_types).is_some() {
+        return true;
+    }
+    mime_types.iter().any(|mime| {
+        let norm = normalize_mime(mime);
+        norm == URI_LIST_MIME
+            || norm == GNOME_COPIED_FILES_MIME
+            || RTF_CANDIDATES
+                .iter()
+                .any(|candidate| norm == normalize_mime(candidate))
+            || TEXT_CANDIDATES
+                .iter()
+                .any(|(candidate, _)| norm == normalize_mime(candidate))
+    })
+}
+
+/// Returns `true` when `mime_types` advertises at least one supported image MIME and no readable
+/// non-image format, allowing image-only clipboards to be skipped before reading payloads.
+pub fn is_image_only_mimes(mime_types: &[String]) -> bool {
+    has_image_mime(mime_types) && !has_non_image_mime(mime_types)
+}
+
+/// Reads the best offered MIME types into [`PasteboardSnapshot`] honoring `options`.
 ///
 /// Follows Kotlin `WaylandClipboardSnapshot.create`:
 /// 1. Files (`text/uri-list`, fallback `x-special/gnome-copied-files`).
-/// 2. Image (only when no files are present).
+/// 2. Image (only when no files are present and `options.include_image` is `true`).
 /// 3. HTML (best target decoded via [`html_decoder::decode`]).
 /// 4. RTF.
 /// 5. Plain text.
-pub fn build_contents_from_reader<F>(
+pub fn build_contents_from_reader_with_options<F>(
     mime_types: &[String],
+    options: PasteboardReadOptions,
     mut read: F,
-) -> Option<PasteboardContents>
+) -> Option<PasteboardSnapshot>
 where
     F: FnMut(&str) -> Option<Vec<u8>>,
 {
@@ -208,6 +246,7 @@ where
     };
 
     let mut representations = Vec::new();
+    let mut skipped_image = false;
 
     // 1. Files first
     let files = first_offered(&[URI_LIST_MIME])
@@ -227,17 +266,21 @@ where
 
     // 2. Image (only when no files are on the clipboard)
     if !has_files {
-        for candidate in IMAGE_CANDIDATES {
-            let Some(&exact_mime) = offered.get(&normalize_mime(candidate)) else {
-                continue;
-            };
-            if let Some(bytes) = read(exact_mime)
-                && !bytes.is_empty()
-                && can_decode(&bytes)
-            {
-                representations.push(Representation::Image(bytes));
-                break;
+        if options.include_image {
+            for candidate in IMAGE_CANDIDATES {
+                let Some(&exact_mime) = offered.get(&normalize_mime(candidate)) else {
+                    continue;
+                };
+                if let Some(bytes) = read(exact_mime)
+                    && !bytes.is_empty()
+                    && can_decode(&bytes)
+                {
+                    representations.push(Representation::Image(bytes));
+                    break;
+                }
             }
+        } else if has_image_mime(mime_types) {
+            skipped_image = true;
         }
     }
 
@@ -277,10 +320,13 @@ where
         }
     }
 
-    if representations.is_empty() {
+    if representations.is_empty() && !skipped_image {
         None
     } else {
-        Some(PasteboardContents { representations })
+        Some(PasteboardSnapshot {
+            contents: PasteboardContents { representations },
+            skipped_image,
+        })
     }
 }
 
@@ -457,16 +503,21 @@ mod tests {
             "UTF8_STRING".into(),
         ];
         let mut image_read = false;
-        let contents = build_contents_from_reader(&mimes, |mime| match mime {
-            "text/uri-list" => Some(b"file:///tmp/photo.png\r\n".to_vec()),
-            "image/png" => {
-                image_read = true;
-                Some(vec![1, 2, 3])
-            }
-            "UTF8_STRING" => Some(b"/tmp/photo.png".to_vec()),
-            _ => None,
-        })
-        .unwrap();
+        let contents = build_contents_from_reader_with_options(
+            &mimes,
+            PasteboardReadOptions::default(),
+            |mime| match mime {
+                "text/uri-list" => Some(b"file:///tmp/photo.png\r\n".to_vec()),
+                "image/png" => {
+                    image_read = true;
+                    Some(vec![1, 2, 3])
+                }
+                "UTF8_STRING" => Some(b"/tmp/photo.png".to_vec()),
+                _ => None,
+            },
+        )
+        .unwrap()
+        .contents;
 
         assert!(!image_read);
         assert!(contents.has_files());
@@ -491,5 +542,38 @@ mod tests {
 
         let shared = build_mime_payloads(&contents, false);
         assert!(!shared.iter().any(|(m, _)| m == CROSSPASTE_ORIGIN_MIME));
+    }
+
+    #[test]
+    fn image_skip_options_detect_image_only_and_never_read_image_mime() {
+        let image_only = vec!["image/png".to_owned(), "TIMESTAMP".to_owned()];
+        assert!(is_image_only_mimes(&image_only));
+
+        let mixed = vec!["image/png".to_owned(), "text/html".to_owned()];
+        assert!(!is_image_only_mimes(&mixed));
+
+        let mut image_read = false;
+        let snapshot = build_contents_from_reader_with_options(
+            &mixed,
+            PasteboardReadOptions {
+                include_image: false,
+            },
+            |mime| match mime {
+                "image/png" => {
+                    image_read = true;
+                    Some(vec![1, 2, 3])
+                }
+                "text/html" => Some(b"<p>hello</p>".to_vec()),
+                _ => None,
+            },
+        )
+        .unwrap();
+
+        assert!(!image_read, "image MIME must not be read when disabled");
+        assert!(snapshot.skipped_image);
+        assert_eq!(
+            snapshot.contents.representations,
+            vec![Representation::Html("<p>hello</p>".into())]
+        );
     }
 }

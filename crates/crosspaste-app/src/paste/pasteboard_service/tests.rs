@@ -3,7 +3,9 @@ use std::sync::Mutex as StdMutex;
 
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::paste::PasteItem;
-use crosspaste_platform::pasteboard::{PasteboardChange, RemoteSource, Representation};
+use crosspaste_platform::pasteboard::{
+    PasteboardChange, PasteboardContents, RemoteSource, Representation,
+};
 use crosspaste_storage::Database;
 use crosspaste_storage::paste::{SourceIcon, SqlPasteDao};
 use crosspaste_storage::path::UserDataPathProvider;
@@ -98,6 +100,7 @@ pub(crate) fn recording_pasteboard_service(
             enable_pasteboard_listening: true,
             last_pasteboard_change_count: 0,
             paste_write_scope: PasteWriteScope::PrimaryCategory,
+            content_types: ContentTypeFlags::all_enabled(),
         },
     ));
     (service, writes)
@@ -132,6 +135,8 @@ struct FakeState {
     dword_reads: usize,
     icon_png: Option<Vec<u8>>,
     icon_requested_bundle_ids: Vec<String>,
+    read_calls: usize,
+    image_only: bool,
     /// Writes that land while the content is read.
     writes_during_read: i64,
     /// The next change lookup panics.
@@ -181,8 +186,39 @@ impl Pasteboard for FakePasteboard {
 
     fn read(&self) -> Option<PasteboardContents> {
         let mut state = self.state.lock().unwrap();
+        state.read_calls += 1;
         state.change_count += state.writes_during_read;
         state.contents.clone()
+    }
+
+    fn can_skip_read(&self, _change: &PasteboardChange, options: PasteboardReadOptions) -> bool {
+        !options.include_image && self.state.lock().unwrap().image_only
+    }
+
+    fn read_with_options(&self, options: PasteboardReadOptions) -> Option<PasteboardSnapshot> {
+        let mut state = self.state.lock().unwrap();
+        state.read_calls += 1;
+        state.change_count += state.writes_during_read;
+        let contents = state.contents.clone()?;
+        if options.include_image {
+            return Some(PasteboardSnapshot {
+                contents,
+                skipped_image: false,
+            });
+        }
+        let mut skipped_image = false;
+        let mut representations = Vec::new();
+        for rep in contents.representations {
+            if matches!(rep, Representation::Image(_)) {
+                skipped_image = true;
+            } else {
+                representations.push(rep);
+            }
+        }
+        Some(PasteboardSnapshot {
+            contents: PasteboardContents { representations },
+            skipped_image,
+        })
     }
 
     fn active_app(&self) -> Option<ActiveApp> {
@@ -291,6 +327,7 @@ const RECORD_PRE_LAUNCH: PasteboardConfig = PasteboardConfig {
     enable_pasteboard_listening: true,
     last_pasteboard_change_count: -1,
     paste_write_scope: PasteWriteScope::PrimaryCategory,
+    content_types: ContentTypeFlags::all_enabled(),
 };
 
 async fn poll(fixture: &Fixture, first_read: bool) -> bool {
@@ -1183,6 +1220,7 @@ async fn push_change_watcher_wakes_capture_loop_and_drops_on_stop() {
             enable_pasteboard_listening: true,
             last_pasteboard_change_count: 0,
             paste_write_scope: PasteWriteScope::PrimaryCategory,
+            content_types: ContentTypeFlags::all_enabled(),
         },
     ));
 
@@ -1224,6 +1262,7 @@ async fn explicit_source_overrides_frontmost_app_and_honors_exclusions() {
             enable_pasteboard_listening: true,
             last_pasteboard_change_count: 0,
             paste_write_scope: PasteWriteScope::PrimaryCategory,
+            content_types: ContentTypeFlags::all_enabled(),
         },
         r#"["Bitwarden"]"#,
     );
@@ -1273,6 +1312,7 @@ async fn rustdesk_conflict_rule_attributes_local_only_and_skips_frontmost_app() 
             enable_pasteboard_listening: true,
             last_pasteboard_change_count: 0,
             paste_write_scope: PasteWriteScope::PrimaryCategory,
+            content_types: ContentTypeFlags::all_enabled(),
         },
         r#"["Bitwarden"]"#,
     );
@@ -1305,6 +1345,7 @@ async fn universal_clipboard_counter_waits_for_pre_launch_exclusion_and_conceale
             enable_pasteboard_listening: true,
             last_pasteboard_change_count: 0,
             paste_write_scope: PasteWriteScope::PrimaryCategory,
+            content_types: ContentTypeFlags::all_enabled(),
         },
         r#"["Notes"]"#,
     );
@@ -1362,6 +1403,7 @@ async fn windows_can_include_in_history_skips_dword_read_for_excluded_source() {
             enable_pasteboard_listening: true,
             last_pasteboard_change_count: 0,
             paste_write_scope: PasteWriteScope::PrimaryCategory,
+            content_types: ContentTypeFlags::all_enabled(),
         },
         r#"["Bitwarden"]"#,
     );
@@ -1487,6 +1529,7 @@ async fn legacy_software_compatibility_config_forwards_supplement_ansi_text_opti
             enable_pasteboard_listening: true,
             last_pasteboard_change_count: 0,
             paste_write_scope: PasteWriteScope::PrimaryCategory,
+            content_types: ContentTypeFlags::all_enabled(),
         },
     );
     let cm = Arc::new(crate::config::ConfigManager::for_user_dir(
@@ -1516,6 +1559,7 @@ async fn pasteboard_service_resumes_polling_and_remote_writes_after_stop_and_res
             enable_pasteboard_listening: true,
             last_pasteboard_change_count: 0,
             paste_write_scope: PasteWriteScope::PrimaryCategory,
+            content_types: ContentTypeFlags::all_enabled(),
         },
         "[]",
     );
@@ -1603,4 +1647,112 @@ async fn pasteboard_service_resumes_polling_and_remote_writes_after_stop_and_res
     }
 
     f.service.stop();
+}
+
+#[tokio::test]
+async fn disabled_image_skips_read_for_image_only_and_keeps_non_image_in_mixed_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = crate::config::AppConfig::default();
+    cfg.pasteboard.content_types.image = false;
+    let config_manager = Arc::new(crate::config::ConfigManager::for_user_dir(dir.path(), cfg));
+    let f = fixture(
+        PasteboardConfig {
+            content_types: config_manager.current().pasteboard.content_type_flags(),
+            ..RECORD_PRE_LAUNCH
+        },
+        "[]",
+    );
+    f.service.attach_config_manager(&config_manager);
+
+    // 1. Image-only copy: `can_skip_read` short-circuits before `read_with_options`, creating
+    //    no history row and never calling `read` or `active_app`.
+    {
+        let mut state = f.pasteboard.state.lock().unwrap();
+        state.change_count = 1;
+        state.image_only = true;
+        state.app = Some("Preview".into());
+        state.contents = Some(PasteboardContents {
+            representations: vec![Representation::Image(b"png-bytes".to_vec())],
+        });
+    }
+    assert!(!poll(&f, false).await);
+    assert_eq!(f.pasteboard.state.lock().unwrap().read_calls, 0);
+    assert_eq!(f.pasteboard.state.lock().unwrap().active_app_calls, 0);
+    assert!(f.dao.get_paste_data_list(10).unwrap().is_empty());
+
+    // 2. Mixed HTML + Image copy: HTML stays recorded while image is skipped.
+    {
+        let mut state = f.pasteboard.state.lock().unwrap();
+        state.change_count = 2;
+        state.image_only = false;
+        state.contents = Some(PasteboardContents {
+            representations: vec![
+                Representation::Html("<p>hello</p>".into()),
+                Representation::Text("hello".into()),
+                Representation::Image(b"png-bytes".to_vec()),
+            ],
+        });
+    }
+    assert!(poll(&f, false).await);
+    assert_eq!(f.pasteboard.state.lock().unwrap().read_calls, 1);
+    let rows = f.dao.get_paste_data_list(10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].paste_type(),
+        crosspaste_core::paste::PasteType::HTML
+    );
+    assert!(
+        !rows[0]
+            .appear_items()
+            .any(|item| matches!(item, PasteItem::Images(_)))
+    );
+
+    // 3. Runtime config toggle: disabling HTML strips HTML from a webpage copy and keeps Text.
+    config_manager
+        .update(|c| c.pasteboard.content_types.html = false)
+        .unwrap();
+    {
+        let mut state = f.pasteboard.state.lock().unwrap();
+        state.change_count = 3;
+        state.contents = Some(PasteboardContents {
+            representations: vec![
+                Representation::Html("<b>webpage</b>".into()),
+                Representation::Text("webpage".into()),
+            ],
+        });
+    }
+    assert!(poll(&f, false).await);
+    let rows = f.dao.get_paste_data_list(10).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0].paste_type(),
+        crosspaste_core::paste::PasteType::TEXT
+    );
+    assert!(rows[0].paste_collection.paste_items.is_empty());
+
+    // 4. All content types disabled: completely skips reading the clipboard.
+    config_manager
+        .update(|c| {
+            c.pasteboard.content_types = crate::config::ContentTypesConfig {
+                text: false,
+                url: false,
+                html: false,
+                rtf: false,
+                image: false,
+                file: false,
+                color: false,
+                ..Default::default()
+            };
+        })
+        .unwrap();
+    {
+        let mut state = f.pasteboard.state.lock().unwrap();
+        state.change_count = 4;
+        state.contents = Some(PasteboardContents {
+            representations: vec![Representation::Text("ignored".into())],
+        });
+    }
+    assert!(!poll(&f, false).await);
+    assert_eq!(f.pasteboard.state.lock().unwrap().read_calls, 2);
+    assert_eq!(f.dao.get_paste_data_list(10).unwrap().len(), 2);
 }
