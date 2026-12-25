@@ -19,4 +19,4 @@ pub use models::*;
 pub use service::*;
 
 #[cfg(test)]
-use helpers::{fetch_manual_add_sync_info, prepare_manual_add_sync_info};
+use crosspaste_app::net::manual_add::{fetch_manual_add_sync_info, prepare_manual_add_sync_info};

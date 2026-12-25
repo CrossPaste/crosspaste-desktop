@@ -15,6 +15,7 @@ use clap_complete::Shell;
 use serde::Serialize;
 
 use crosspaste_app::cli::api::{CLI_API_VERSION, CliMessageDto};
+use crosspaste_app::net::manual_add::parse_manual_address;
 use crosspaste_app::paths::{USER_DATA_DIR_ENV, user_data_dir_override};
 
 use crate::discovery::{
@@ -24,8 +25,8 @@ use crate::discovery::{
 use crate::transport::{CliClient, CliClientError};
 
 use clipboard::{cmd_copy, cmd_delete, cmd_edit, cmd_history, cmd_paste, cmd_pick, cmd_watch};
-use devices::{cmd_devices, cmd_pair, cmd_token};
-use direct::{run_direct_pair, run_direct_send_file, run_headless};
+use devices::{PairTarget, cmd_devices, cmd_pair, cmd_token};
+use direct::{run_direct_send_file, run_headless};
 use manage::{cmd_config, cmd_status, cmd_tags, cmd_version};
 
 pub const EXIT_OK: u8 = 0;
@@ -132,9 +133,9 @@ pub enum CliSubcommand {
     Edit(EditArgs),
     /// Delete a paste by ID
     Delete(DeleteArgs),
-    /// List paired devices, or remove / block one
+    /// List paired devices, or add / remove / block one
     Devices(DevicesArgs),
-    /// Pair with a nearby device by entering the code it displays
+    /// Pair with a nearby device or a manual `<host>[:port]` address
     Pair(PairArgs),
     /// Show the pairing code when another device is pairing with this one
     Token(TokenArgs),
@@ -285,6 +286,12 @@ pub struct DevicesArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum DevicesSubcommand {
+    /// Manually add or refresh a device by `<host>[:port]` (default port 13129)
+    Add {
+        /// Target device address as `<host>[:port]` (IPv4 or hostname; port defaults to 13129)
+        #[arg(value_name = "HOST[:PORT]")]
+        address: String,
+    },
     /// Unpair a device (it stops syncing until paired again)
     Remove {
         /// App instance id of a paired device; a unique prefix is enough
@@ -305,12 +312,16 @@ pub enum DevicesSubcommand {
 #[derive(Args, Debug)]
 pub struct PairArgs {
     /// App instance id of the device to pair with (skips the interactive device list)
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["address", "address_pos"])]
     pub target: Option<String>,
 
-    /// Legacy direct target `<host>[:port]` for headless pairing without a running daemon
-    #[arg(hide = true)]
-    pub direct_target: Option<String>,
+    /// Manually connect to a device by `<host>[:port]` (IPv4 or hostname; port defaults to 13129)
+    #[arg(long, value_name = "HOST[:PORT]", conflicts_with_all = ["target", "address_pos"])]
+    pub address: Option<String>,
+
+    /// Target device address as `<host>[:port]` (shorthand for `--address`)
+    #[arg(value_name = "HOST[:PORT]", conflicts_with_all = ["target", "address"])]
+    pub address_pos: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -488,6 +499,12 @@ where
             run_with_runtime(|rt| rt.block_on(cmd_delete(ctx, args.id)))
         }
         Some(CliSubcommand::Devices(args)) => {
+            if let Some(DevicesSubcommand::Add { address }) = &args.subcommand
+                && let Err(err) = parse_manual_address(address)
+            {
+                eprintln!("Error: {err}");
+                return ExitCode::from(EXIT_USAGE);
+            }
             run_with_runtime(|rt| rt.block_on(cmd_devices(ctx, args)))
         }
         Some(CliSubcommand::Tags(args)) => run_with_runtime(|rt| rt.block_on(cmd_tags(ctx, args))),
@@ -495,16 +512,28 @@ where
             run_with_runtime(|rt| rt.block_on(cmd_config(ctx, args)))
         }
         Some(CliSubcommand::Pair(args)) => {
-            if let Some(direct) = args.direct_target {
-                return run_direct_pair(&direct);
-            }
+            let pair_target = if let Some(addr) = args.address.or(args.address_pos) {
+                if let Err(err) = parse_manual_address(&addr) {
+                    eprintln!("Error: {err}");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                PairTarget::Address(addr)
+            } else if let Some(id) = args.target {
+                if id.trim().is_empty() {
+                    eprintln!("Error: --target must not be blank");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                PairTarget::InstanceId(id)
+            } else {
+                PairTarget::Interactive
+            };
             if !io::stdin().is_terminal() {
                 eprintln!(
                     "Error: pair requires an interactive terminal: the pairing code shown on the target device has to be typed in."
                 );
                 return ExitCode::from(EXIT_USAGE);
             }
-            run_with_runtime(|rt| rt.block_on(cmd_pair(ctx, args.target)))
+            run_with_runtime(|rt| rt.block_on(cmd_pair(ctx, pair_target)))
         }
         Some(CliSubcommand::Token(args)) => {
             if args.timeout == 0 {
@@ -843,5 +872,60 @@ mod tests {
                 "missing core subcommands in {shell:?} script"
             );
         }
+    }
+
+    #[test]
+    fn devices_add_and_pair_address_args_parse_and_enforce_mutual_exclusion() {
+        let add = RootCli::try_parse_from(["crosspaste", "devices", "add", "192.168.1.20:13200"])
+            .expect("devices add should parse");
+        match add.command {
+            Some(CliSubcommand::Devices(DevicesArgs {
+                subcommand: Some(DevicesSubcommand::Add { address }),
+            })) => assert_eq!(address, "192.168.1.20:13200"),
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let by_flag =
+            RootCli::try_parse_from(["crosspaste", "pair", "--address", "ubuntu.orb.local"])
+                .expect("pair --address should parse");
+        match by_flag.command {
+            Some(CliSubcommand::Pair(args)) => {
+                assert_eq!(args.address.as_deref(), Some("ubuntu.orb.local"));
+                assert_eq!(args.address_pos, None);
+                assert_eq!(args.target, None);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let by_pos = RootCli::try_parse_from(["crosspaste", "pair", "10.0.0.5:13129"])
+            .expect("pair <host:port> should parse");
+        match by_pos.command {
+            Some(CliSubcommand::Pair(args)) => {
+                assert_eq!(args.address, None);
+                assert_eq!(args.address_pos.as_deref(), Some("10.0.0.5:13129"));
+                assert_eq!(args.target, None);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        assert!(
+            RootCli::try_parse_from([
+                "crosspaste",
+                "pair",
+                "--target",
+                "peer-1",
+                "--address",
+                "10.0.0.5",
+            ])
+            .is_err()
+        );
+        assert!(
+            RootCli::try_parse_from(["crosspaste", "pair", "--target", "peer-1", "10.0.0.5"])
+                .is_err()
+        );
+        assert!(
+            RootCli::try_parse_from(["crosspaste", "pair", "--address", "10.0.0.5", "10.0.0.6",])
+                .is_err()
+        );
     }
 }

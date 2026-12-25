@@ -489,10 +489,12 @@ impl NetworkInterfaceService {
     /// `dialed_host`. Normally the selection narrowed to that address; an interface outside
     /// the selection still answers, since the peer just proved it can route there.
     ///
-    /// When the peer dialed a hostname (e.g. `myhost.local`), its HTTP `Host` header will not
-    /// match any interface IP string; prefer `local_address` if it resolves to a routable
-    /// interface address, otherwise fall back to the active discovery selection so discovery-on
-    /// peers still answer while discovery-off peers still return empty (Kotlin `#5386`).
+    /// When the peer dialed a hostname (e.g. `myhost.local`) or reached us across NAT /
+    /// container port-forwarding (where `dialed_host` is an external or loopback IP that does not
+    /// appear on our local interfaces while `local_address` identifies the accepted socket),
+    /// prefer `local_address` if it resolves to a routable interface address, otherwise fall back
+    /// to the active discovery selection so discovery-on peers still answer while discovery-off
+    /// peers still return empty (Kotlin `#5386`).
     pub fn advertise_host_info(
         &self,
         dialed_host: &str,
@@ -505,32 +507,43 @@ impl NetworkInterfaceService {
                 .map(NetworkInterfaceInfo::to_host_info)
                 .collect()
         };
+        let fallback_for_local_socket =
+            |selected: &[NetworkInterfaceInfo], local_addr: Option<&str>| -> Vec<HostInfo> {
+                if let Some(local_ip) = crate::net::normalize_routable_ipv4(local_addr) {
+                    let mut matched = matching(selected.to_vec(), &local_ip);
+                    if matched.is_empty() {
+                        matched = matching(self.get_all_network_interface_info(), &local_ip);
+                    }
+                    if !matched.is_empty() {
+                        return matched;
+                    }
+                }
+                selected
+                    .iter()
+                    .map(NetworkInterfaceInfo::to_host_info)
+                    .collect()
+            };
         let selected = self.get_current_use_network_interfaces();
         if selected.is_empty() {
             return Vec::new();
         }
         if crate::net::is_valid_ip(dialed_host) {
             let canonical_ip = crate::net::normalize_host(dialed_host);
-            let host_info = matching(selected, &canonical_ip);
-            if host_info.is_empty() {
-                return matching(self.get_all_network_interface_info(), &canonical_ip);
+            let host_info = matching(selected.clone(), &canonical_ip);
+            if !host_info.is_empty() {
+                return host_info;
             }
-            return host_info;
+            let from_all = matching(self.get_all_network_interface_info(), &canonical_ip);
+            if !from_all.is_empty() {
+                return from_all;
+            }
+            if local_address.is_some() {
+                return fallback_for_local_socket(&selected, local_address);
+            }
+            return Vec::new();
         }
         if crate::net::is_valid_hostname(dialed_host) {
-            if let Some(local_ip) = crate::net::normalize_routable_ipv4(local_address) {
-                let mut matched = matching(selected.clone(), &local_ip);
-                if matched.is_empty() {
-                    matched = matching(self.get_all_network_interface_info(), &local_ip);
-                }
-                if !matched.is_empty() {
-                    return matched;
-                }
-            }
-            return selected
-                .iter()
-                .map(NetworkInterfaceInfo::to_host_info)
-                .collect();
+            return fallback_for_local_socket(&selected, local_address);
         }
         Vec::new()
     }
@@ -1073,6 +1086,27 @@ mod tests {
             ["192.168.2.1"]
         );
         assert!(selected.advertise_host_info("10.9.9.9", None).is_empty());
+        // DNAT / container port-forwarding or loopback proxy: when discovery is on and the
+        // accepted socket address is known, fall back to the local interface (never reflecting
+        // the foreign Host IP) while still returning empty when discovery is off.
+        assert_eq!(
+            addresses(selected.advertise_host_info("10.9.9.9", Some("192.168.2.1"))),
+            ["192.168.2.1"]
+        );
+        assert_eq!(
+            addresses(selected.advertise_host_info("127.0.0.1", Some("127.0.0.1"))),
+            ["192.168.1.5"]
+        );
+        assert!(
+            service(false, r#"["en0"]"#, all.clone())
+                .advertise_host_info("10.9.9.9", Some("192.168.2.1"))
+                .is_empty()
+        );
+        assert!(
+            service(false, r#"["en0"]"#, all.clone())
+                .advertise_host_info("127.0.0.1", Some("127.0.0.1"))
+                .is_empty()
+        );
         // Hostname dialed: prefers matching local socket IP, otherwise falls back to active selection.
         assert_eq!(
             addresses(selected.advertise_host_info("myhost.local", Some("192.168.2.1"))),

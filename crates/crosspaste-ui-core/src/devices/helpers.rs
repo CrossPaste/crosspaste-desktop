@@ -2,21 +2,20 @@
 //! view-model mapping, and pairing error/recovery helpers for Devices.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 
 use crosspaste_app::device::is_self_sync_info;
 use crosspaste_app::net::sync_api::{MAX_TRANSPORT_VERSION, VersionRelation};
 use crosspaste_app::net::{
-    HostAndPort, MAX_HOSTNAME_LENGTH, is_valid_host as app_is_valid_host,
-    is_valid_hostname as app_is_valid_hostname, is_valid_ip as app_is_valid_ip,
-    normalize_host as app_normalize_host, normalize_routable_ipv4,
+    MAX_HOSTNAME_LENGTH, is_valid_host as app_is_valid_host,
+    is_valid_hostname as app_is_valid_hostname, normalize_host as app_normalize_host,
 };
 use crosspaste_app::pairing::protocol_service::{
     PairingV3PinResult, PairingV3RefreshResult, PairingV3StartResult,
 };
 use crosspaste_app::sync::SyncRuntimeInfo;
 use crosspaste_core::dto::pairing_v3::PairingV3ErrorCode;
-use crosspaste_core::dto::sync::{HostInfo, SyncInfo};
+use crosspaste_core::dto::sync::SyncInfo;
 
 use super::models::{
     DeviceConnectState, DevicePlatformKind, NearbyDeviceViewModel, PairedDeviceViewModel,
@@ -540,81 +539,4 @@ fn pin_recovery(code: PairingV3ErrorCode) -> PairingV3Recovery {
         | PairingV3ErrorCode::PairingRateLimited => PairingV3Recovery::RefreshOffer,
         _ => PairingV3Recovery::None,
     }
-}
-
-/// Fetches `/sync/syncInfo` for manual device add, with a connected/resolved-IPv4 fallback for
-/// older peers (e.g. Kotlin `2.3.2.2845`) whose server only matches literal IPv4 `Host` headers
-/// and thus returns an empty `host_info_list` for hostname requests even when discovery is enabled.
-/// Discovery-off peers still return an empty list on the IPv4 query, preserving the `#5000` guard.
-pub(super) async fn fetch_manual_add_sync_info<FFetch, FetchFut, FResolve, ResolveFut>(
-    dialed_host: &str,
-    dialed_port: u16,
-    local_app_instance_id: &str,
-    local_device_id: &str,
-    fetch_sync_info: FFetch,
-    resolve_ipv4s: FResolve,
-) -> Option<SyncInfo>
-where
-    FFetch: Fn(HostAndPort) -> FetchFut,
-    FetchFut: std::future::Future<Output = Option<(SyncInfo, Option<SocketAddr>)>>,
-    FResolve: FnOnce(String) -> ResolveFut,
-    ResolveFut: std::future::Future<Output = Vec<String>>,
-{
-    let (initial, remote_addr) =
-        fetch_sync_info(HostAndPort::new(dialed_host, dialed_port)).await?;
-    if is_self_sync_info(local_app_instance_id, local_device_id, &initial) {
-        return Some(initial);
-    }
-    if !initial.endpoint_info.host_info_list.is_empty() || app_is_valid_ip(dialed_host) {
-        return Some(initial);
-    }
-
-    // Prefer the exact IPv4 socket address that answered the initial hostname request so
-    // multi-homed hostnames (e.g. unreachable LAN + reachable VPN) retry the reachable peer
-    // instead of guessing the first DNS record.
-    let connected_ip =
-        remote_addr.and_then(|addr| normalize_routable_ipv4(Some(&addr.ip().to_string())));
-    let candidates = if let Some(ip) = connected_ip {
-        vec![ip]
-    } else {
-        resolve_ipv4s(dialed_host.to_owned()).await
-    };
-
-    for candidate_ip in candidates.into_iter().take(4) {
-        let Some((fallback, _)) =
-            fetch_sync_info(HostAndPort::new(candidate_ip, dialed_port)).await
-        else {
-            continue;
-        };
-        if fallback.app_info.app_instance_id == initial.app_info.app_instance_id {
-            if !fallback.endpoint_info.host_info_list.is_empty() {
-                return Some(fallback);
-            }
-            return Some(initial);
-        }
-    }
-    Some(initial)
-}
-
-/// When the user dialed a hostname, prepends it as a `/32` connect candidate so initial connect
-/// and reconnect try the stable name first (even when interface IPs change via DHCP). Only called
-/// after verifying the peer advertised at least one address, preserving the `#4996`/`#5000`
-/// discovery-off guard (Kotlin `#5386`).
-pub(super) fn prepare_manual_add_sync_info(mut sync_info: SyncInfo, dialed_host: &str) -> SyncInfo {
-    if app_is_valid_ip(dialed_host) {
-        return sync_info;
-    }
-    let mut hosts = Vec::with_capacity(sync_info.endpoint_info.host_info_list.len() + 1);
-    hosts.push(HostInfo {
-        network_prefix_length: 32,
-        host_address: dialed_host.to_owned(),
-        last_seen: 0,
-    });
-    for existing in sync_info.endpoint_info.host_info_list {
-        if !existing.host_address.eq_ignore_ascii_case(dialed_host) {
-            hosts.push(existing);
-        }
-    }
-    sync_info.endpoint_info.host_info_list = hosts;
-    sync_info
 }

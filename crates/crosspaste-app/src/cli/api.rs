@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 ///
 /// - 2: `GET /cli/paste/{id}/image` raw-RGBA transcode endpoint (sixel support).
 /// - 3: `GET /cli/pair/token` acceptor-side pairing code endpoint.
-pub const CLI_API_VERSION: i32 = 3;
+/// - 4: `POST /cli/devices/add` manual `host[:port]` add and address-based `POST /cli/pair/initiate`.
+pub const CLI_API_VERSION: i32 = 4;
 
 /// Response headers carrying the exact dimensions of a transcoded image.
 pub const CLI_IMAGE_WIDTH_HEADER: &str = "X-Image-Width";
@@ -122,6 +123,26 @@ pub struct CliDeviceDto {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CliDeviceAddRequest {
+    pub address: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliDeviceAddResultDto {
+    pub app_instance_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub app_version: String,
+    pub host: String,
+    pub port: i32,
+    pub connect_state: i32,
+    pub already_paired: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CliTagDto {
     pub id: i64,
     pub name: String,
@@ -181,7 +202,10 @@ pub struct CliNearbyDeviceDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CliPairInitiateRequest {
-    pub app_instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

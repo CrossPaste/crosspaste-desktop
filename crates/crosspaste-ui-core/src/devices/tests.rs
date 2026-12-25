@@ -395,7 +395,7 @@ fn manual_add_hostname_helpers_sanitize_validate_and_prepend() {
         },
     };
 
-    let prepared = prepare_manual_add_sync_info(sample.clone(), "myhost.local");
+    let prepared = prepare_manual_add_sync_info(sample.clone(), "myhost.local", 13129);
     assert_eq!(
         prepared.endpoint_info.host_info_list,
         vec![
@@ -408,7 +408,7 @@ fn manual_add_hostname_helpers_sanitize_validate_and_prepend() {
         ]
     );
 
-    let unchanged = prepare_manual_add_sync_info(sample.clone(), "192.168.1.20");
+    let unchanged = prepare_manual_add_sync_info(sample.clone(), "192.168.1.20", 13129);
     assert_eq!(unchanged, sample);
 }
 

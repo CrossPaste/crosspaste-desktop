@@ -36,16 +36,18 @@ use crate::sync::sync_manager::SyncManager;
 
 use super::api::{
     CLI_API_VERSION, CLI_AUTH_TOKEN_HEADER, CLI_IMAGE_HEIGHT_HEADER, CLI_IMAGE_WIDTH_HEADER,
-    CliConfigSetRequest, CliCopyRequest, CliCopyResponse, CliDeviceDto, CliMessageDto,
-    CliPairCancelRequest, CliPairInitiateRequest, CliPairSubmitRequest, CliPasteDetailDto,
-    CliPasteListDto, CliPasteSummaryDto, CliPasteUpdateRequest, CliStatusDto, CliTagCreateRequest,
-    CliTagDto, CliTokenArm,
+    CliConfigSetRequest, CliCopyRequest, CliCopyResponse, CliDeviceAddRequest, CliDeviceDto,
+    CliMessageDto, CliPairCancelRequest, CliPairInitiateRequest, CliPairSubmitRequest,
+    CliPasteDetailDto, CliPasteListDto, CliPasteSummaryDto, CliPasteUpdateRequest, CliStatusDto,
+    CliTagCreateRequest, CliTagDto, CliTokenArm,
 };
 use super::editor::{self, EditOutcome};
 use super::image_transcoder::{
     CLI_IMAGE_MAX_SOURCE_BYTES, MAX_BOX_PX, read_image_bytes_bounded, transcode_image,
 };
-use super::pairing::{BlockOutcome, CliPairingService, InitiateOutcome, SubmitOutcome};
+use super::pairing::{
+    AddDeviceOutcome, BlockOutcome, CliPairingService, InitiateOutcome, SubmitOutcome,
+};
 use super::watch::CliWatchTracker;
 
 const DEFAULT_LIST_LIMIT: i64 = 20;
@@ -114,6 +116,7 @@ pub fn cli_router_with_auth(state: CliRouterState, required_auth_token: Option<S
         .route("/cli/history", get(handle_history))
         .route("/cli/watch", get(handle_watch))
         .route("/cli/devices", get(handle_devices))
+        .route("/cli/devices/add", post(handle_device_add))
         .route("/cli/devices/{id}", delete(handle_device_remove))
         .route(
             "/cli/devices/{id}/block",
@@ -900,6 +903,27 @@ async fn handle_devices(State(state): State<CliRouterState>) -> Response {
     }
 }
 
+async fn handle_device_add(
+    State(state): State<CliRouterState>,
+    Json(request): Json<CliDeviceAddRequest>,
+) -> Response {
+    match state
+        .cli_pairing_service
+        .add_device_manually(&request.address)
+        .await
+    {
+        AddDeviceOutcome::Added(result) => Json(result).into_response(),
+        AddDeviceOutcome::InvalidAddress(message) | AddDeviceOutcome::SelfDevice(message) => {
+            msg(StatusCode::BAD_REQUEST, message)
+        }
+        AddDeviceOutcome::NotDiscoverable(message) => {
+            msg(StatusCode::UNPROCESSABLE_ENTITY, message)
+        }
+        AddDeviceOutcome::Unreachable(message) => msg(StatusCode::BAD_GATEWAY, message),
+        AddDeviceOutcome::Error(message) => msg(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+
 async fn handle_device_remove(
     State(state): State<CliRouterState>,
     Path(app_instance_id): Path<String>,
@@ -1138,18 +1162,41 @@ async fn handle_pair_initiate(
     State(state): State<CliRouterState>,
     Json(request): Json<CliPairInitiateRequest>,
 ) -> Response {
-    if request.app_instance_id.trim().is_empty() {
-        return msg(StatusCode::BAD_REQUEST, "appInstanceId must not be blank.");
-    }
-    match state
-        .cli_pairing_service
-        .initiate(&request.app_instance_id)
-        .await
-    {
+    let app_instance_id = request
+        .app_instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let address = request
+        .address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let outcome = match (app_instance_id, address) {
+        (Some(_), Some(_)) => {
+            return msg(
+                StatusCode::BAD_REQUEST,
+                "Provide either appInstanceId or address, not both.",
+            );
+        }
+        (None, None) => {
+            return msg(
+                StatusCode::BAD_REQUEST,
+                "Either appInstanceId or address must be provided.",
+            );
+        }
+        (Some(id), None) => state.cli_pairing_service.initiate(id).await,
+        (None, Some(addr)) => state.cli_pairing_service.initiate_by_address(addr).await,
+    };
+
+    match outcome {
         InitiateOutcome::Started(session) => Json(session).into_response(),
+        InitiateOutcome::InvalidRequest(message) => msg(StatusCode::BAD_REQUEST, message),
         InitiateOutcome::DeviceNotFound(message) => msg(StatusCode::NOT_FOUND, message),
         InitiateOutcome::AlreadyPaired(message) => msg(StatusCode::CONFLICT, message),
         InitiateOutcome::UnsupportedPeer(message) => msg(StatusCode::BAD_REQUEST, message),
+        InitiateOutcome::NotDiscoverable(message) => msg(StatusCode::UNPROCESSABLE_ENTITY, message),
         InitiateOutcome::Unavailable(message) => msg(StatusCode::BAD_GATEWAY, message),
     }
 }

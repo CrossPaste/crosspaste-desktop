@@ -232,12 +232,85 @@ impl SyncManager {
                 }
             }
         };
-        if written
-            && let Some(handler) = self.get_sync_handler(app_instance_id)
-            && handler.current_sync_runtime_info().connect_state
+        if written && let Some(handler) = self.get_sync_handler(app_instance_id) {
+            if let Ok(Some(fresh)) = self
+                .sync_runtime_info_dao
+                .get_sync_runtime_info(app_instance_id)
+            {
+                handler.update_sync_runtime_info(fresh);
+            }
+            if handler.current_sync_runtime_info().connect_state
                 == crosspaste_storage::sync::sync_state::DISCONNECTED
+            {
+                handler.fast_reconnect();
+            }
+        }
+    }
+
+    /// Async counterpart to [`Self::update_sync_info_and_reconnect`] that executes the SQLite
+    /// upsert and refresh read on Tokio's blocking pool so async callers (e.g. `/cli/*` routes)
+    /// do not block Tokio worker threads.
+    pub async fn update_sync_info_and_reconnect_async(&self, sync_info: &SyncInfo) {
+        if self.is_self_sync_info(sync_info) {
+            tracing::warn!(
+                peer = %sync_info.app_info.app_instance_id,
+                device_id = %sync_info.endpoint_info.device_id,
+                "Refusing to update self SyncInfo"
+            );
+            return;
+        }
+        let app_instance_id = sync_info.app_info.app_instance_id.clone();
+        let observed_removal_gen = {
+            let removing = lock(&self.removing_devices);
+            if removing.in_flight.contains(&app_instance_id) {
+                tracing::info!("Drop SyncInfo write for {app_instance_id}: removal in progress");
+                return;
+            }
+            removing.generation(&app_instance_id)
+        };
+        let removing_devices = self.removing_devices.clone();
+        let peer_write_gate = self.sync_resolver.peer_write_gate();
+        let dao = self.sync_runtime_info_dao.clone();
+        let sync_info_owned = sync_info.clone();
+        let peer_id_for_blocking = app_instance_id.clone();
+        let fresh = tokio::task::spawn_blocking(move || {
+            let _write_gate = lock(&peer_write_gate);
+            {
+                let removing = lock(&removing_devices);
+                if removing.in_flight.contains(&peer_id_for_blocking)
+                    || removing.generation(&peer_id_for_blocking) != observed_removal_gen
+                {
+                    tracing::info!(
+                        "Drop SyncInfo write for {peer_id_for_blocking}: removal in progress or superseded"
+                    );
+                    return None;
+                }
+            }
+            match dao.insert_or_update_sync_info(&sync_info_owned, None) {
+                Ok(()) => Some(dao.get_sync_runtime_info(&peer_id_for_blocking).ok().flatten()),
+                Err(e) => {
+                    tracing::error!(
+                        "failed to save the sync info of {peer_id_for_blocking}: {e}"
+                    );
+                    None
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if let Some(maybe_fresh) = fresh
+            && let Some(handler) = self.get_sync_handler(&app_instance_id)
         {
-            handler.fast_reconnect();
+            if let Some(fresh_info) = maybe_fresh {
+                handler.update_sync_runtime_info(fresh_info);
+            }
+            if handler.current_sync_runtime_info().connect_state
+                == crosspaste_storage::sync::sync_state::DISCONNECTED
+            {
+                handler.fast_reconnect();
+            }
         }
     }
 

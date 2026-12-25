@@ -3,6 +3,7 @@
 
 pub mod client_api;
 pub mod client_error;
+pub mod manual_add;
 pub mod mdns;
 pub mod network_interface;
 pub mod paste_client;
