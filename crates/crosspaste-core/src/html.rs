@@ -1555,6 +1555,7 @@ pub fn is_image_only_html_wrapper(html: &str) -> bool {
             i = end + 1;
             continue;
         }
+        let tag_start = i;
         let (next, name_lower, is_closing, self_closing) = match scan_tag(bytes, i + 1) {
             TagScan::Complete {
                 next,
@@ -1570,6 +1571,10 @@ pub fn is_image_only_html_wrapper(html: &str) -> bool {
             if !is_closing && name_lower == "html" {
                 continue;
             }
+            if is_closing && name_lower == "head" {
+                in_leading_head = false;
+                continue;
+            }
             if !is_closing && name_lower == "head" {
                 if !self_closing {
                     i = skip_head_element(bytes, i);
@@ -1577,7 +1582,9 @@ pub fn is_image_only_html_wrapper(html: &str) -> bool {
                 in_leading_head = false;
                 continue;
             }
-            if !is_closing && matches!(name_lower.as_str(), "meta" | "link" | "base") {
+            if !is_closing && is_head_metadata_element(&name_lower) {
+                i = skip_head_element(bytes, tag_start);
+                in_leading_head = false;
                 continue;
             }
             if !is_closing && name_lower == "body" {
@@ -2120,6 +2127,12 @@ mod img_tests {
         assert!(is_image_only_html_wrapper(
             "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>img{}</style></head>\
              <body><!--StartFragment--><img src=\"https://example.com/a.png\"><!--EndFragment--></body></html>"
+        ));
+        assert!(is_image_only_html_wrapper(
+            "<meta charset='utf-8'><style>img{max-width:100%}</style><img src=\"data:image/png;base64,AAAA\">"
+        ));
+        assert!(!is_image_only_html_wrapper(
+            "<meta charset='utf-8'><style>img{}</style>caption<img src=\"a.png\">"
         ));
 
         // Oversized embedded data-URL single-image HTML (>512 KiB) must still be recognized.
