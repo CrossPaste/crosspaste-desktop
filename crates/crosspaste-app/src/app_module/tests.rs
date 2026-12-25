@@ -352,7 +352,7 @@ async fn sends_a_loaded_local_file_only_to_a_connected_peer_with_permission() {
             ))),
         )
         .await;
-    let mut app = AppModule::new(Bootstrap {
+    let app = AppModule::new(Bootstrap {
         user_dir: sender_root.path().into(),
         data_dir: sender_root.path().into(),
         app_instance_id: "sender".into(),
@@ -477,15 +477,15 @@ async fn sends_a_loaded_local_file_only_to_a_connected_peer_with_permission() {
             .error_code(),
         Some(Code::PUSH_NOT_FILE_TYPE.code())
     );
-    app.sync.paste_sync_config.enable_sync_file = false;
-    assert_eq!(
-        app.send_file_paste(id, receiver.id())
-            .await
-            .unwrap_err()
-            .error_code(),
-        Some(Code::SYNC_NOT_ALLOW_SEND_BY_APP.code())
-    );
-    app.sync.paste_sync_config.enable_sync_file = true;
+    // Auto-sync content-type and file-size settings must not block explicit manual sync;
+    // per-device `allow_send` (verified above) still applies.
+    app.config_manager()
+        .update(|cfg| {
+            cfg.sync.content_types.file = false;
+            cfg.sync.file_size_limit.enabled = true;
+            cfg.sync.file_size_limit.max_size_mib = 0;
+        })
+        .unwrap();
     assert!(received.get_paste_data_list(10).unwrap().is_empty());
 
     app.send_file_paste(id, receiver.id()).await.unwrap();
@@ -597,13 +597,19 @@ async fn mcp_sync_paste_to_device_delivers_text_and_file_through_app_bridge() {
         )
         .await;
 
+    let mut sender_config = AppConfig::default();
+    // Explicit MCP sync must still deliver items excluded by auto-sync type and file-size config.
+    sender_config.sync.content_types.text = false;
+    sender_config.sync.content_types.file = false;
+    sender_config.sync.file_size_limit.enabled = true;
+    sender_config.sync.file_size_limit.max_size_mib = 0;
     let app = AppModule::new(Bootstrap {
         user_dir: sender_root.path().into(),
         data_dir: sender_root.path().into(),
         app_instance_id: "mcp-sender".into(),
         secure_key_pair: SecureKeyPair::generate(),
         tls_identity: TlsIdentity::generate(),
-        config: AppConfig::default(),
+        config: sender_config,
         state: AppState::default(),
     })
     .unwrap();

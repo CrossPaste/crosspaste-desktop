@@ -243,10 +243,12 @@ pub(super) fn evaluate_local_batch_results(
 }
 
 /// Validates direct `send_local` preconditions before routing the paste.
+///
+/// Explicit manual sends (`send_local`) override auto-sync content-type and file-size settings;
+/// per-device `allow_send` is still enforced downstream by [`select_delivery_route`].
 pub(super) fn validate_send_local_request<'a>(
     paste: Option<&'a PasteData>,
     peer: Option<&'a SyncRuntimeInfo>,
-    allows_paste: bool,
 ) -> Result<(&'a PasteData, &'a SyncRuntimeInfo), Code> {
     let peer = peer.ok_or(Code::NOT_FOUND_APP_INSTANCE_ID)?;
     let paste = paste
@@ -258,9 +260,6 @@ pub(super) fn validate_send_local_request<'a>(
             .any(|item| matches!(item, PasteItem::Files(_) | PasteItem::Images(_)))
     {
         return Err(Code::SYNC_PASTE_NOT_FOUND_RESOURCE);
-    }
-    if !allows_paste {
-        return Err(Code::SYNC_NOT_ALLOW_SEND_BY_APP);
     }
     Ok((paste, peer))
 }

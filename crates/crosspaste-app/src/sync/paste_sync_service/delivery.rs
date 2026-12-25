@@ -174,12 +174,10 @@ impl PasteSyncService {
         .await
         .map_err(storage_error)?
         .map_err(storage_error)?;
-        let allows_paste = paste
-            .as_ref()
-            .is_some_and(|p| self.live_paste_sync_config().allows_paste(p));
+        // Explicit manual sync overrides auto-sync content-type and file-size filters;
+        // per-device `allow_send` is still enforced by `self.send` -> `select_delivery_route`.
         let (paste, info) =
-            validate_send_local_request(paste.as_ref(), info.as_ref(), allows_paste)
-                .map_err(fail)?;
+            validate_send_local_request(paste.as_ref(), info.as_ref()).map_err(fail)?;
         self.send(paste, info, &[self.local_id.clone(), peer.to_owned()])
             .await
     }

@@ -449,6 +449,7 @@ async fn file_pull_requires_loaded_local_file_pastes_and_available_safe_sources(
 
 #[tokio::test]
 async fn direct_file_pull_enforces_type_and_file_size_policy() {
+    use crate::sync::file_push_service::grant_explicit_file_pull;
     use StandardErrorCode as Code;
 
     let config = PasteSyncConfig {
@@ -468,6 +469,50 @@ async fn direct_file_pull_enforces_type_and_file_size_policy() {
         f.file_chunk(file, 0).await,
         Code::SYNC_NOT_ALLOW_SEND_BY_APP,
     );
+
+    // An explicit manual-send grant for a different peer must not authorize CALLER.
+    grant_explicit_file_pull(
+        f.routing.paste_dao.user_data_path_provider(),
+        "other-peer",
+        image,
+    )
+    .unwrap();
+    assert_failure(
+        f.file_chunk(image, 0).await,
+        Code::SYNC_NOT_ALLOW_SEND_BY_APP,
+    );
+
+    // Explicit manual-send grants for CALLER bypass auto-sync type and file-size filters on
+    // `/pull/file` while keeping automatic history pull closed.
+    grant_explicit_file_pull(f.routing.paste_dao.user_data_path_provider(), CALLER, image).unwrap();
+    grant_explicit_file_pull(f.routing.paste_dao.user_data_path_provider(), CALLER, file).unwrap();
+    assert_eq!(
+        f.file_chunk(image, 0).await,
+        (StatusCode::OK, Bytes::from_static(b"image"))
+    );
+    assert_eq!(
+        f.file_chunk(file, 0).await,
+        (StatusCode::OK, Bytes::from(bytes.clone()))
+    );
+    assert!(f.batch("/pull/pasteBatchById?afterId=0").await.is_empty());
+
+    // Relayed remote pastes remain subject to live auto-sync policy even with a relay grant.
+    let remote_image = f.insert(PasteData {
+        app_instance_id: "third-peer".into(),
+        remote: true,
+        ..f.source_files(&[("remote-image.png", b"remote")], true)
+    });
+    grant_explicit_file_pull(
+        f.routing.paste_dao.user_data_path_provider(),
+        CALLER,
+        remote_image,
+    )
+    .unwrap();
+    assert_failure(
+        f.file_chunk(remote_image, 0).await,
+        Code::SYNC_NOT_ALLOW_SEND_BY_APP,
+    );
+
     let f = Fixture::new(PasteSyncConfig {
         enable_sync_image: true,
         enabled_sync_file_size_limit: false,
