@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crosspaste_core::html::is_single_img_in_body;
+use crosspaste_core::html::is_image_only_html_wrapper;
 use crosspaste_core::net::url_validity::is_valid_url;
 use crosspaste_core::paste::color_parser::to_color;
 use crosspaste_core::paste::create;
@@ -83,6 +83,8 @@ fn is_file_companion_text(text: &str, paths: &[PathBuf]) -> bool {
 fn files_allowed(paths: &[PathBuf], filter: ContentTypeFlags) -> bool {
     if is_all_previewable_image_files(paths) {
         filter.image
+    } else if filter.file == filter.url {
+        filter.file
     } else if is_url_shortcut_file(paths) {
         filter.url
     } else {
@@ -101,7 +103,7 @@ fn should_collect_representation(
         Representation::Files(_) => suppressed_file_paths.is_none(),
         Representation::Image(_) => filter.image && !contents.has_files(),
         Representation::Html(html) => {
-            filter.html && !(had_image && !filter.image && is_single_img_in_body(html))
+            filter.html && !(had_image && !filter.image && is_image_only_html_wrapper(html))
         }
         Representation::Rtf(_) => filter.rtf,
         Representation::Url(url) => {
@@ -528,6 +530,30 @@ mod tests {
         assert_eq!(color_row.paste_type(), PasteType::COLOR);
         assert!(color_row.paste_collection.paste_items.is_empty());
 
+        // Captured pure-color record must still re-copy cleanly in both write scopes.
+        let producer = crate::paste::transferable_producer::TransferableProducer::new(
+            type_plugins(FilePluginDependencies {
+                app_instance_id: "app".into(),
+                max_backup_file_size: 1,
+                user_data_path_provider: Arc::new(UserDataPathProvider::new(
+                    dir.path().join("storage"),
+                )),
+                image_writer: Arc::new(Recorder::default()),
+            }),
+        );
+        for scope in [
+            crate::paste::plugin::type_plugin::PasteWriteScope::PrimaryCategory,
+            crate::paste::plugin::type_plugin::PasteWriteScope::All,
+        ] {
+            let recopied = producer
+                .produce_paste(&color_row, true, scope)
+                .expect("pure-color history row must produce clipboard text when re-copied");
+            assert_eq!(
+                recopied.contents.representations,
+                vec![Representation::Text("#00FF00FF".into())]
+            );
+        }
+
         // Plain non-URL, non-color text with Text off: completely ignored without DB row.
         assert_eq!(
             consumer
@@ -546,7 +572,8 @@ mod tests {
         );
 
         // 6. Browser "Copy Image" (`[Html("<img ...>")]` + `skipped_image = true`) with Image off:
-        //    single-img HTML wrapper is suppressed; rich HTML with text + img is still kept.
+        //    single-img HTML wrapper (including >512 KiB embedded data URLs) is suppressed, while
+        //    HTML with direct text nodes or rich markup alongside an image is preserved.
         let image_off = ContentTypeFlags {
             image: false,
             ..all
@@ -567,6 +594,47 @@ mod tests {
                 )
                 .unwrap(),
             None
+        );
+        let oversized_img_html = format!(
+            "<html><body><!--StartFragment--><img src=\"data:image/png;base64,{}\"><!--EndFragment--></body></html>",
+            "A".repeat(crosspaste_core::html::MAX_HTML_PARSE_BYTES + 256 * 1024)
+        );
+        assert_eq!(
+            consumer
+                .consume_with_options(
+                    &PasteboardContents {
+                        representations: vec![Representation::Html(oversized_img_html)],
+                    },
+                    PasteSourceContext::default(),
+                    CaptureFilterOptions {
+                        content_types: Some(image_off),
+                        skipped_image: true,
+                    },
+                )
+                .unwrap(),
+            None
+        );
+        let direct_text_img_id = consumer
+            .consume_with_options(
+                &PasteboardContents {
+                    representations: vec![Representation::Html(
+                        "caption<img src=\"https://example.com/a.png\">".into(),
+                    )],
+                },
+                PasteSourceContext::default(),
+                CaptureFilterOptions {
+                    content_types: Some(image_off),
+                    skipped_image: true,
+                },
+            )
+            .unwrap()
+            .expect("HTML with direct text node next to <img> must be preserved");
+        assert_eq!(
+            dao.get_loaded_paste_data(direct_text_img_id)
+                .unwrap()
+                .unwrap()
+                .paste_type(),
+            PasteType::HTML
         );
         let mixed_html_id = consumer
             .consume_with_options(
