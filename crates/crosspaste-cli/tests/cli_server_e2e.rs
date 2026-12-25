@@ -1500,6 +1500,425 @@ mod unix_pty_e2e {
 
         server_task.abort();
     }
+
+    #[test]
+    fn plugins_cli_end_to_end_lifecycle_approval_drift_and_restart_in_pty() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crosspaste_app::cli::api::{CliPluginActionResultDto, CliPluginListDto};
+        use crosspaste_app::plugin::MANIFEST_FILE_NAME;
+
+        let bin = env!("CARGO_BIN_EXE_crosspaste");
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_dir = dir.path().join("plugins");
+        let mouse_dir = plugins_dir.join("crosspaste-mouse");
+        let proc_dir = plugins_dir.join("my process plugin");
+        let broken_dir = plugins_dir.join("broken-plugin");
+        let dup_dir = plugins_dir.join("mouse-dup");
+        for d in [&mouse_dir, &proc_dir, &broken_dir, &dup_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let runs_log = dir.path().join("mouse-runs.log");
+        let shutdowns_log = dir.path().join("mouse-shutdowns.log");
+        let service_script = format!(
+            r#"#!/bin/sh
+IFS= read -r boot
+printf '%s\n' "$boot" >> "{runs}"
+printf '{{"type":"ready","hasSettingsUi":true,"summary":"connected 0 peers"}}\n'
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"shutdown"'*)
+      printf '%s\n' "$line" >> "{shutdowns}"
+      exit 0
+      ;;
+  esac
+done
+"#,
+            runs = runs_log.display(),
+            shutdowns = shutdowns_log.display(),
+        );
+        let service_script_path = mouse_dir.join("run.sh");
+        std::fs::write(&service_script_path, service_script).unwrap();
+        std::fs::set_permissions(&service_script_path, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let mouse_manifest = r#"{
+          "id": "com.crosspaste.mouse.e2e",
+          "version": "1.0.0",
+          "name": { "en": "CrossPaste Mouse" },
+          "runtime": "service",
+          "hosts": ["mouse.example.com"],
+          "capabilities": ["devices.read", "peer.psk"],
+          "service": {
+            "startupTimeoutMs": 5000,
+            "shutdownTimeoutMs": 3000,
+            "restartPolicy": "onFailure"
+          },
+          "platforms": {
+            "macos": { "command": ["/bin/sh", "run.sh"] },
+            "linux": { "command": ["/bin/sh", "run.sh"] }
+          }
+        }"#;
+        let mouse_manifest_path = mouse_dir.join(MANIFEST_FILE_NAME);
+        std::fs::write(&mouse_manifest_path, mouse_manifest).unwrap();
+
+        // Duplicate id copy of crosspaste-mouse.
+        std::fs::write(dup_dir.join(MANIFEST_FILE_NAME), mouse_manifest).unwrap();
+
+        // Process plugin in a directory containing spaces.
+        std::fs::write(
+            proc_dir.join("run.sh"),
+            "#!/bin/sh\ncat >/dev/null\nprintf 'ok'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proc_dir.join(MANIFEST_FILE_NAME),
+            r#"{
+              "id": "com.example.proc.space",
+              "version": "0.2.0",
+              "name": { "en": "Space Process" },
+              "pasteTypes": ["text"],
+              "runtime": "process",
+              "output": "notification",
+              "platforms": {
+                "macos": { "command": ["/bin/sh", "run.sh"] },
+                "linux": { "command": ["/bin/sh", "run.sh"] }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        // Broken manifest plugin.
+        std::fs::write(broken_dir.join(MANIFEST_FILE_NAME), "{not valid json").unwrap();
+
+        let mut host = start_isolated_host(dir.path(), LaunchMode::Headless, None);
+        let user_dir = dir.path().to_string_lossy().into_owned();
+
+        // 1. `crosspaste --json plugins` (bare) and `plugins list` discover all plugins.
+        let list_out = Command::new(bin)
+            .env("CROSSPASTE_USER_DATA_DIR", &user_dir)
+            .args(["--json", "plugins"])
+            .output()
+            .unwrap();
+        assert!(
+            list_out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&list_out.stderr)
+        );
+        let list_dto: CliPluginListDto = serde_json::from_slice(&list_out.stdout).unwrap();
+        assert!(list_dto.plugins_directory.ends_with("plugins"));
+        let mouse_dto = list_dto
+            .plugins
+            .iter()
+            .find(|p| p.directory_name == "crosspaste-mouse")
+            .expect("crosspaste-mouse must be listed");
+        assert_eq!(mouse_dto.id.as_deref(), Some("com.crosspaste.mouse.e2e"));
+        assert_eq!(mouse_dto.runtime, "service");
+        assert!(!mouse_dto.enabled);
+        assert_eq!(mouse_dto.capabilities, vec!["devices.read", "peer.psk"]);
+        assert_eq!(mouse_dto.hosts, vec!["mouse.example.com"]);
+
+        let broken_dto = list_dto
+            .plugins
+            .iter()
+            .find(|p| p.directory_name == "broken-plugin")
+            .expect("broken-plugin must be listed");
+        assert_eq!(
+            broken_dto.problem.as_ref().map(|p| p.code.as_str()),
+            Some("invalid_manifest")
+        );
+
+        let dup_dto = list_dto
+            .plugins
+            .iter()
+            .find(|p| p.directory_name == "mouse-dup")
+            .expect("mouse-dup must be listed");
+        assert_eq!(
+            dup_dto.problem.as_ref().map(|p| p.code.as_str()),
+            Some("duplicate_id")
+        );
+        assert!(!dup_dto.enabled);
+        assert!(!dup_dto.toggleable);
+
+        // 2. Non-TTY enable without `--yes` fails closed with exit code 2.
+        let non_tty_enable = Command::new(bin)
+            .env("CROSSPASTE_USER_DATA_DIR", &user_dir)
+            .args(["plugins", "enable", "crosspaste-mouse"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(non_tty_enable.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&non_tty_enable.stderr).contains("--yes"),
+            "stderr: {}",
+            String::from_utf8_lossy(&non_tty_enable.stderr)
+        );
+
+        // 3. Interactive PTY decline (`n`) leaves plugin disabled.
+        let mut pty_decline = PtyChild::spawn(
+            bin,
+            &["plugins", "enable", "crosspaste-mouse"],
+            &[("CROSSPASTE_USER_DATA_DIR", &user_dir), ("NO_COLOR", "1")],
+            100,
+            30,
+        );
+        assert!(
+            pty_decline.wait_for_output("Approve and enable this plugin?", Duration::from_secs(5))
+        );
+        pty_decline.send(b"n\r");
+        let (code, decline_out) = pty_decline.wait_exit(Duration::from_secs(5));
+        assert_eq!(code, Some(1), "output: {decline_out:?}");
+        assert!(
+            decline_out.contains("Read paired devices and online status")
+                && decline_out.contains("mouse.example.com")
+                && decline_out.contains("Cancelled; plugin was not enabled."),
+            "output: {decline_out:?}"
+        );
+        assert!(!runs_log.exists(), "declined service plugin must not start");
+
+        // 4. Manifest drift while interactive prompt is open is rejected with 409 Conflict.
+        let mut pty_drift = PtyChild::spawn(
+            bin,
+            &["plugins", "enable", "crosspaste-mouse"],
+            &[("CROSSPASTE_USER_DATA_DIR", &user_dir), ("NO_COLOR", "1")],
+            100,
+            30,
+        );
+        assert!(
+            pty_drift.wait_for_output("Approve and enable this plugin?", Duration::from_secs(5))
+        );
+        let drifted_manifest = mouse_manifest.replace(
+            r#""capabilities": ["devices.read", "peer.psk"]"#,
+            r#""capabilities": ["devices.read", "peer.psk", "clipboard.sync"]"#,
+        );
+        std::fs::write(&mouse_manifest_path, &drifted_manifest).unwrap();
+        pty_drift.send(b"y\r");
+        let (code, drift_out) = pty_drift.wait_exit(Duration::from_secs(5));
+        assert_eq!(code, Some(1), "drift should fail; output: {drift_out:?}");
+        assert!(
+            drift_out.contains("manifest changed since it was reviewed"),
+            "output: {drift_out:?}"
+        );
+        assert!(!runs_log.exists(), "drifted plugin must not be enabled");
+
+        // Restore original manifest before interactive approval.
+        std::fs::write(&mouse_manifest_path, mouse_manifest).unwrap();
+
+        // 5. Interactive PTY approval by manifest id enables and starts the service plugin.
+        let mut pty_approve = PtyChild::spawn(
+            bin,
+            &["plugins", "enable", "com.crosspaste.mouse.e2e"],
+            &[("CROSSPASTE_USER_DATA_DIR", &user_dir), ("NO_COLOR", "1")],
+            100,
+            30,
+        );
+        assert!(
+            pty_approve.wait_for_output("Approve and enable this plugin?", Duration::from_secs(5))
+        );
+        pty_approve.send(b"y\r");
+        let (code, approve_out) = pty_approve.wait_exit(Duration::from_secs(5));
+        assert_eq!(code, Some(0), "output: {approve_out:?}");
+        assert!(
+            approve_out.contains("Enabled 'CrossPaste Mouse'"),
+            "output: {approve_out:?}"
+        );
+
+        // Wait for the service plugin to reach Running via `crosspaste --json plugins list`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let poll = Command::new(bin)
+                .env("CROSSPASTE_USER_DATA_DIR", &user_dir)
+                .args(["--json", "plugins", "list"])
+                .output()
+                .unwrap();
+            assert!(poll.status.success());
+            let snap: CliPluginListDto = serde_json::from_slice(&poll.stdout).unwrap();
+            let svc = snap
+                .plugins
+                .iter()
+                .find(|p| p.directory_name == "crosspaste-mouse")
+                .unwrap();
+            if svc.service.as_ref().is_some_and(|s| s.state == "running") {
+                assert_eq!(
+                    svc.service
+                        .as_ref()
+                        .and_then(|s| s.status_message.as_deref()),
+                    Some("connected 0 peers")
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "service plugin did not reach running: {svc:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // Human-readable `plugins list` shows Running state and status detail.
+        let human_list = Command::new(bin)
+            .env("CROSSPASTE_USER_DATA_DIR", &user_dir)
+            .env("NO_COLOR", "1")
+            .args(["plugins", "list"])
+            .output()
+            .unwrap();
+        assert!(human_list.status.success());
+        let human_text = String::from_utf8_lossy(&human_list.stdout);
+        assert!(
+            human_text.contains("Enabled · Running") && human_text.contains("connected 0 peers"),
+            "stdout: {human_text}"
+        );
+
+        // 6. Re-enabling an already-enabled plugin with `--yes` is idempotent and does not respawn.
+        let idempotent = Command::new(bin)
+            .env("CROSSPASTE_USER_DATA_DIR", &user_dir)
+            .args(["--json", "plugins", "enable", "crosspaste-mouse", "--yes"])
+            .output()
+            .unwrap();
+        assert!(idempotent.status.success());
+        let idemp_dto: CliPluginActionResultDto =
+            serde_json::from_slice(&idempotent.stdout).unwrap();
+        assert!(idemp_dto.message.contains("already enabled"));
+        assert_eq!(
+            std::fs::read_to_string(&runs_log).unwrap().lines().count(),
+            1
+        );
+
+        // 7. `plugins restart` stops the running worker with `reload` and starts a fresh run.
+        let restart_out = Command::new(bin)
+            .env("CROSSPASTE_USER_DATA_DIR", &user_dir)
+            .args(["--json", "plugins", "restart", "crosspaste-mouse"])
+            .output()
+            .unwrap();
+        assert!(
+            restart_out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&restart_out.stderr)
+        );
+        let restart_dto: CliPluginActionResultDto =
+            serde_json::from_slice(&restart_out.stdout).unwrap();
+        assert!(restart_dto.message.contains("Restarted"));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let runs_count = std::fs::read_to_string(&runs_log)
+                .map(|s| s.lines().count())
+                .unwrap_or(0);
+            if runs_count >= 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected 2 service runs after restart, got {runs_count}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let shut_after_restart = std::fs::read_to_string(&shutdowns_log).unwrap();
+        assert!(
+            shut_after_restart.contains("\"reason\":\"reload\""),
+            "shutdowns: {shut_after_restart}"
+        );
+
+        // 8. `plugins enable --yes` on a process plugin with spaces in directory name works,
+        //    and `plugins restart` on a process plugin fails cleanly.
+        let proc_enable = Command::new(bin)
+            .env("CROSSPASTE_USER_DATA_DIR", &user_dir)
+            .args(["--json", "plugins", "enable", "my process plugin", "--yes"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            proc_enable.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&proc_enable.stderr)
+        );
+        let proc_dto: CliPluginActionResultDto =
+            serde_json::from_slice(&proc_enable.stdout).unwrap();
+        assert!(proc_dto.plugin.enabled);
+        assert_eq!(proc_dto.plugin.directory_name, "my process plugin");
+
+        let proc_restart = Command::new(bin)
+            .env("CROSSPASTE_USER_DATA_DIR", &user_dir)
+            .args(["plugins", "restart", "my process plugin"])
+            .output()
+            .unwrap();
+        assert_eq!(proc_restart.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&proc_restart.stderr)
+                .contains("only service plugins can be restarted"),
+            "stderr: {}",
+            String::from_utf8_lossy(&proc_restart.stderr)
+        );
+
+        // 9. `plugins disable` by id stops the running service plugin cleanly, and restarting
+        //    a disabled service plugin fails with a clear message.
+        let disable_out = Command::new(bin)
+            .env("CROSSPASTE_USER_DATA_DIR", &user_dir)
+            .args(["--json", "plugins", "disable", "com.crosspaste.mouse.e2e"])
+            .output()
+            .unwrap();
+        assert!(
+            disable_out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&disable_out.stderr)
+        );
+        let disable_dto: CliPluginActionResultDto =
+            serde_json::from_slice(&disable_out.stdout).unwrap();
+        assert!(!disable_dto.plugin.enabled);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let shut = std::fs::read_to_string(&shutdowns_log).unwrap_or_default();
+            if shut.contains("\"reason\":\"disabled\"") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "service plugin did not receive disabled shutdown: {shut}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let restart_disabled = Command::new(bin)
+            .env("CROSSPASTE_USER_DATA_DIR", &user_dir)
+            .args(["plugins", "restart", "crosspaste-mouse"])
+            .output()
+            .unwrap();
+        assert_eq!(restart_disabled.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&restart_disabled.stderr).contains("disabled"),
+            "stderr: {}",
+            String::from_utf8_lossy(&restart_disabled.stderr)
+        );
+
+        // 10. Broken manifest, duplicate id, and dot-segment targets fail cleanly.
+        for args in [
+            vec!["plugins", "enable", "mouse-dup", "--yes"],
+            vec!["plugins", "disable", "mouse-dup"],
+            vec!["plugins", "enable", "broken-plugin", "--yes"],
+            vec!["plugins", "disable", ".."],
+        ] {
+            let out = Command::new(bin)
+                .env("CROSSPASTE_USER_DATA_DIR", &user_dir)
+                .args(&args)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "expected exit 1 for {args:?}; stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                !String::from_utf8_lossy(&out.stderr).contains("too old"),
+                "dot-segment or broken target must not misreport old daemon for {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        host.shutdown();
+    }
 }
 
 #[test]
@@ -1685,4 +2104,195 @@ fn devices_add_and_pair_address_cli_validation_and_old_daemon_handling() {
     assert!(!parsed.already_paired);
 
     v4_task.abort();
+}
+
+#[test]
+fn plugins_cli_validation_old_daemon_and_terminal_sanitization() {
+    use crosspaste_app::cli::CliEndpoint;
+    use crosspaste_app::cli::api::{
+        CliPluginDto, CliPluginListDto, CliPluginProblemDto, CliServicePluginStateDto,
+    };
+
+    let bin = env!("CARGO_BIN_EXE_crosspaste");
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Blank plugin target and non-TTY enable without `--yes` fail locally with exit code 2.
+    for args in [
+        vec!["plugins", "enable", "   ", "--yes"],
+        vec!["plugins", "disable", ""],
+        vec!["plugins", "restart", "   "],
+        vec!["plugins", "enable", "crosspaste-mouse"],
+    ] {
+        let out = Command::new(bin)
+            .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected usage error for {args:?}; stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. Old API v4 daemon produces a clean upgrade hint on all plugin subcommands.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (v4_port, v4_task) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().route(
+            "/cli/status",
+            axum::routing::get(|| async {
+                axum::Json(CliStatusDto {
+                    app_version: "3.0.0".into(),
+                    app_instance_id: "old-v4-daemon".into(),
+                    api_version: 4,
+                    port: 13129,
+                    pasteboard_listening: false,
+                    device_count: 0,
+                    paste_count: 0,
+                })
+            }),
+        );
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (port, task)
+    });
+    let v4_endpoint = CliEndpoint {
+        pid: i64::from(std::process::id()),
+        socket_path: format!("tcp://127.0.0.1:{v4_port}"),
+        api_version: 4,
+        app_instance_id: "old-v4-daemon".into(),
+        auth_token: None,
+    };
+    std::fs::write(
+        dir.path().join(CLI_ENDPOINT_FILE_NAME),
+        serde_json::to_string(&v4_endpoint).unwrap(),
+    )
+    .unwrap();
+    for args in [
+        vec!["plugins", "list"],
+        vec!["plugins", "enable", "crosspaste-mouse", "--yes"],
+        vec!["plugins", "disable", "crosspaste-mouse"],
+        vec!["plugins", "restart", "crosspaste-mouse"],
+    ] {
+        let out = Command::new(bin)
+            .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "args: {args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("too old"),
+            "args: {args:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    v4_task.abort();
+
+    // 3. Hostile ANSI and bidi overrides from plugin metadata are escaped on terminal output.
+    let (v5_port, v5_task) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new()
+            .route(
+                "/cli/status",
+                axum::routing::get(|| async {
+                    axum::Json(CliStatusDto {
+                        app_version: "3.0.0".into(),
+                        app_instance_id: "v5-daemon".into(),
+                        api_version: CLI_API_VERSION,
+                        port: 13129,
+                        pasteboard_listening: false,
+                        device_count: 0,
+                        paste_count: 0,
+                    })
+                }),
+            )
+            .route(
+                "/cli/plugins",
+                axum::routing::get(|| async {
+                    axum::Json(CliPluginListDto {
+                        plugins_directory: "/tmp/plugins".into(),
+                        plugins: vec![CliPluginDto {
+                            directory_name: "evil-plugin".into(),
+                            directory_path: "/tmp/plugins/evil-plugin".into(),
+                            id: Some("com.example.evil".into()),
+                            version: Some("1.0.0".into()),
+                            name: "Evil\x1b]0;pwn\x07\u{202E}Plugin".into(),
+                            runtime: "service".into(),
+                            enabled: true,
+                            runnable: false,
+                            toggleable: true,
+                            headless: true,
+                            paste_types: Vec::new(),
+                            hosts: vec!["safe\u{202E}moc.evil".into()],
+                            capabilities: vec!["devices.read".into()],
+                            output: None,
+                            actions: Vec::new(),
+                            missing_requirements: Vec::new(),
+                            problem: Some(CliPluginProblemDto {
+                                code: "invalid_manifest".into(),
+                                detail: "bad".into(),
+                                message: "Bad\x1b[31mManifest".into(),
+                            }),
+                            service: Some(CliServicePluginStateDto {
+                                state: "crashed".into(),
+                                status_message: Some("Exit\x1b[2J1".into()),
+                                permission_hint: None,
+                                has_settings_ui: false,
+                                restart_count: 3,
+                                can_restart: false,
+                                recent_stderr: vec!["panic\x1b[31mboom".into()],
+                            }),
+                        }],
+                    })
+                }),
+            );
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (port, task)
+    });
+    let v5_endpoint = CliEndpoint {
+        pid: i64::from(std::process::id()),
+        socket_path: format!("tcp://127.0.0.1:{v5_port}"),
+        api_version: CLI_API_VERSION,
+        app_instance_id: "v5-daemon".into(),
+        auth_token: None,
+    };
+    std::fs::write(
+        dir.path().join(CLI_ENDPOINT_FILE_NAME),
+        serde_json::to_string(&v5_endpoint).unwrap(),
+    )
+    .unwrap();
+
+    let out = Command::new(bin)
+        .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+        .env("NO_COLOR", "1")
+        .args(["plugins", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains('\x1b'), "raw ESC leaked: {stdout:?}");
+    assert!(!stdout.contains('\u{202E}'), "raw RLO leaked: {stdout:?}");
+    assert!(
+        stdout.contains("\\u{1b}"),
+        "ESC should be escaped: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("\\u{202e}"),
+        "RLO should be escaped: {stdout:?}"
+    );
+
+    v5_task.abort();
 }

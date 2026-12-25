@@ -42,6 +42,10 @@ The CLI binary is bundled with every desktop package. What differs per platform 
 | `token` | Show this device's 6-digit pairing code while another device is pairing with it — the acceptor-side counterpart of `pair`, needed when this machine runs the headless daemon. `--wait` blocks until a pairing request arrives (`--timeout` seconds, default 600). |
 | `config` | View configuration; `config set <key> <value>` changes it. |
 | `tags` | Manage paste tags (`create`, `delete`). |
+| `plugins` / `plugins list` | List installed local `process` and `service` plugins, their directory, runtime, enable state, capabilities, and live service status. |
+| `plugins enable <plugin>` | Review a plugin's runtime, paste types, declared hosts, and capabilities, then approve and enable it (`--yes` / `-y` skips the interactive prompt for scripts). Accepts a plugin `id` or directory name. |
+| `plugins disable <plugin>` | Disable an enabled plugin (stops running `service` plugins). Accepts a plugin `id` or directory name. |
+| `plugins restart <plugin>` | Restart an enabled `service` plugin (for example after granting permissions or recovering from a crash). |
 | `version` | Show the CLI version. |
 | `watch` | Stream new pastes as they arrive — including entries synced from other devices — one per line, until interrupted. Filters: `--type` (repeat for several), `--tag`; `--format line\|json\|id`. |
 
@@ -181,6 +185,30 @@ crosspaste pair --address <daemon-host>[:port]
 ```
 
 The code goes to stdout on its own line (`CODE=$(crosspaste token)` works in scripts); all explanatory text goes to stderr. Without `--wait` the command reports the code only if a pairing attempt is already in progress, and exits with code 1 otherwise.
+
+## Managing plugins from the terminal
+
+Local `process` and `service` plugins (such as `crosspaste-mouse`) can be inspected and managed entirely from the terminal — including on servers running the headless daemon:
+
+```sh
+# List installed plugins and see the plugins directory path
+crosspaste plugins list
+
+# Review permissions (hosts / capabilities) and approve enabling a plugin
+# Accepts either the plugin's directory name or manifest id
+crosspaste plugins enable crosspaste-mouse
+
+# Non-interactive scripts must opt in explicitly after reviewing the manifest
+crosspaste plugins enable com.crosspaste.mouse --yes
+
+# Restart a running, degraded, or crashed service plugin
+crosspaste plugins restart crosspaste-mouse
+
+# Disable a plugin (stops running service plugins cleanly)
+crosspaste plugins disable crosspaste-mouse
+```
+
+By default `plugins enable` prints the plugin's runtime, paste types, declared network hosts, and service capabilities to stderr and asks for explicit confirmation (`[y/N]`); if `manifest.json` changes on disk before you confirm, the daemon rejects the stale approval. Without a terminal, `plugins enable` fails with exit code 2 unless `--yes` (`-y`) is passed. All `plugins` subcommands support `--json`.
 
 ## Headless daemon (Linux servers)
 

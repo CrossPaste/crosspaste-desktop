@@ -4,6 +4,7 @@ mod clipboard;
 mod devices;
 mod direct;
 mod manage;
+mod plugins;
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
@@ -28,6 +29,7 @@ use clipboard::{cmd_copy, cmd_delete, cmd_edit, cmd_history, cmd_paste, cmd_pick
 use devices::{PairTarget, cmd_devices, cmd_pair, cmd_token};
 use direct::{run_direct_send_file, run_headless};
 use manage::{cmd_config, cmd_status, cmd_tags, cmd_version};
+use plugins::cmd_plugins;
 
 pub const EXIT_OK: u8 = 0;
 pub const EXIT_ERROR: u8 = 1;
@@ -143,6 +145,8 @@ pub enum CliSubcommand {
     Config(ConfigArgs),
     /// Manage paste tags
     Tags(TagsArgs),
+    /// Manage local process and service plugins (list, enable, disable, restart)
+    Plugins(PluginsArgs),
     /// Show CLI version
     Version,
     /// Send an existing local file or image paste directly to a connected peer
@@ -373,6 +377,36 @@ pub enum TagsSubcommand {
 }
 
 #[derive(Args, Debug)]
+pub struct PluginsArgs {
+    #[command(subcommand)]
+    pub subcommand: Option<PluginsSubcommand>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PluginsSubcommand {
+    /// List installed plugins and their status (default when no subcommand is given)
+    List,
+    /// Review permissions and enable a plugin
+    Enable {
+        /// Plugin id or directory name
+        plugin: String,
+        /// Skip the interactive confirmation prompt (for non-interactive scripts)
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Disable an enabled plugin (stops running service plugins)
+    Disable {
+        /// Plugin id or directory name
+        plugin: String,
+    },
+    /// Restart an enabled service plugin
+    Restart {
+        /// Plugin id or directory name
+        plugin: String,
+    },
+}
+
+#[derive(Args, Debug)]
 pub struct SendFileArgs {
     pub paste_id: i64,
     pub peer_id: String,
@@ -508,6 +542,32 @@ where
             run_with_runtime(|rt| rt.block_on(cmd_devices(ctx, args)))
         }
         Some(CliSubcommand::Tags(args)) => run_with_runtime(|rt| rt.block_on(cmd_tags(ctx, args))),
+        Some(CliSubcommand::Plugins(args)) => {
+            match &args.subcommand {
+                Some(PluginsSubcommand::Enable { plugin, yes }) => {
+                    if plugin.trim().is_empty() {
+                        eprintln!("Error: plugin id or directory name must not be blank");
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                    if !*yes && !io::stdin().is_terminal() {
+                        eprintln!(
+                            "Error: enabling a plugin requires an interactive terminal to review its permissions; re-run in a terminal, or pass --yes after inspecting it with 'crosspaste plugins list'."
+                        );
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                }
+                Some(
+                    PluginsSubcommand::Disable { plugin } | PluginsSubcommand::Restart { plugin },
+                ) => {
+                    if plugin.trim().is_empty() {
+                        eprintln!("Error: plugin id or directory name must not be blank");
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                }
+                None | Some(PluginsSubcommand::List) => {}
+            }
+            run_with_runtime(|rt| rt.block_on(cmd_plugins(ctx, args)))
+        }
         Some(CliSubcommand::Config(args)) => {
             run_with_runtime(|rt| rt.block_on(cmd_config(ctx, args)))
         }
@@ -868,7 +928,10 @@ mod tests {
                 "missing command name in {shell:?} script"
             );
             assert!(
-                script.contains("history") && script.contains("status") && script.contains("pick"),
+                script.contains("history")
+                    && script.contains("status")
+                    && script.contains("pick")
+                    && script.contains("plugins"),
                 "missing core subcommands in {shell:?} script"
             );
         }
@@ -927,5 +990,80 @@ mod tests {
             RootCli::try_parse_from(["crosspaste", "pair", "--address", "10.0.0.5", "10.0.0.6",])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn plugins_subcommands_parse_correctly() {
+        let bare =
+            RootCli::try_parse_from(["crosspaste", "plugins"]).expect("bare plugins should parse");
+        assert!(matches!(
+            bare.command,
+            Some(CliSubcommand::Plugins(PluginsArgs { subcommand: None }))
+        ));
+
+        let list = RootCli::try_parse_from(["crosspaste", "plugins", "list"])
+            .expect("plugins list should parse");
+        assert!(matches!(
+            list.command,
+            Some(CliSubcommand::Plugins(PluginsArgs {
+                subcommand: Some(PluginsSubcommand::List),
+            }))
+        ));
+
+        let enable =
+            RootCli::try_parse_from(["crosspaste", "plugins", "enable", "crosspaste-mouse"])
+                .expect("plugins enable should parse");
+        match enable.command {
+            Some(CliSubcommand::Plugins(PluginsArgs {
+                subcommand: Some(PluginsSubcommand::Enable { plugin, yes }),
+            })) => {
+                assert_eq!(plugin, "crosspaste-mouse");
+                assert!(!yes);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let enable_yes = RootCli::try_parse_from([
+            "crosspaste",
+            "--json",
+            "plugins",
+            "enable",
+            "-y",
+            "com.crosspaste.mouse",
+        ])
+        .expect("plugins enable -y should parse");
+        assert!(enable_yes.json);
+        match enable_yes.command {
+            Some(CliSubcommand::Plugins(PluginsArgs {
+                subcommand: Some(PluginsSubcommand::Enable { plugin, yes }),
+            })) => {
+                assert_eq!(plugin, "com.crosspaste.mouse");
+                assert!(yes);
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let disable = RootCli::try_parse_from(["crosspaste", "plugins", "disable", "translate"])
+            .expect("plugins disable should parse");
+        match disable.command {
+            Some(CliSubcommand::Plugins(PluginsArgs {
+                subcommand: Some(PluginsSubcommand::Disable { plugin }),
+            })) => assert_eq!(plugin, "translate"),
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        let restart =
+            RootCli::try_parse_from(["crosspaste", "plugins", "restart", "crosspaste-mouse"])
+                .expect("plugins restart should parse");
+        match restart.command {
+            Some(CliSubcommand::Plugins(PluginsArgs {
+                subcommand: Some(PluginsSubcommand::Restart { plugin }),
+            })) => assert_eq!(plugin, "crosspaste-mouse"),
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+
+        assert!(RootCli::try_parse_from(["crosspaste", "plugins", "enable"]).is_err());
+        assert!(RootCli::try_parse_from(["crosspaste", "plugins", "disable"]).is_err());
+        assert!(RootCli::try_parse_from(["crosspaste", "plugins", "restart"]).is_err());
     }
 }
