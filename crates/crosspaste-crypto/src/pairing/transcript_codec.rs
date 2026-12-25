@@ -4,13 +4,13 @@
 //! Field ids, field order, and domain strings are frozen by the golden vectors; changing any
 //! of them is a wire-breaking protocol change.
 
-use crosspaste_core::dto::pairing_v3::{PairingIntentV3, PairingOfferV3};
+use crosspaste_core::dto::pairing_v3::{PairingIntentV3, PairingOfferV3, PairingQrIntentV3};
 use sha2::{Digest, Sha256};
 
 use super::canonical::u32_be;
 use super::{
-    CanonicalWriter, DOMAIN_INTENT, DOMAIN_OFFER, DOMAIN_PIN, DOMAIN_TRANSCRIPT, PROTOCOL_VERSION,
-    PairingTranscript,
+    CanonicalWriter, DOMAIN_INTENT, DOMAIN_OFFER, DOMAIN_PIN, DOMAIN_QR_INTENT, DOMAIN_TRANSCRIPT,
+    PAIRING_V3_QR_CAPABILITY_PREFIX, PROTOCOL_VERSION, PairingTranscript, QR_TOKEN_ID_SIZE,
 };
 
 /// Payload covered by the intent signature: every intent field except the signature.
@@ -98,9 +98,63 @@ pub fn transcript_hash(transcript: &PairingTranscript) -> [u8; 32] {
     Sha256::digest(encode_transcript(transcript)).into()
 }
 
+/// Payload covered by the QR intent signature (`POST /sync/pairing/v3/qr/intent`): domain
+/// `CrossPaste-Pairing-v3-QR-Intent`, fields 0..=8 matching [`PairingIntentV3`] plus field 9
+/// (`qr_token_id`). Strictly domain-separated from manual PIN intents.
+pub fn encode_qr_intent_signature_payload(intent: &PairingQrIntentV3) -> Vec<u8> {
+    CanonicalWriter::new(DOMAIN_QR_INTENT)
+        .int(0, intent.protocol_version)
+        .bytes(1, &intent.request_id)
+        .string(2, &intent.initiator_app_instance_id)
+        .string(3, &intent.target_app_instance_id)
+        .string(4, &intent.initiator_display_name)
+        .bytes(5, &intent.initiator_sign_public_key)
+        .bytes(6, &intent.initiator_crypt_public_key)
+        .bytes(7, &intent.initiator_nonce)
+        .strings(8, &intent.supported_ciphersuites)
+        .bytes(9, &intent.qr_token_id)
+        .build()
+}
+
+/// Formats the Pairing v3 `negotiated_capabilities` capability string binding a QR-driven session
+/// to the scanned QR slot (`qr_v3:<16-char lowercase hex>`).
+pub fn pairing_v3_qr_capability(qr_token_id: &[u8; QR_TOKEN_ID_SIZE]) -> String {
+    let mut hex =
+        String::with_capacity(PAIRING_V3_QR_CAPABILITY_PREFIX.len() + QR_TOKEN_ID_SIZE * 2);
+    hex.push_str(PAIRING_V3_QR_CAPABILITY_PREFIX);
+    for b in qr_token_id {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Parses a Pairing v3 QR capability string back into its 8-byte `qr_token_id`.
+pub fn parse_pairing_v3_qr_capability(capability: &str) -> Option<[u8; QR_TOKEN_ID_SIZE]> {
+    let hex = capability.strip_prefix(PAIRING_V3_QR_CAPABILITY_PREFIX)?;
+    if hex.len() != QR_TOKEN_ID_SIZE * 2
+        || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let mut out = [0u8; QR_TOKEN_ID_SIZE];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
 /// Hash of the complete intent including its signature; the offer's `requestHash`.
 pub fn intent_hash(intent: &PairingIntentV3) -> [u8; 32] {
     signed_hash(&encode_intent_signature_payload(intent), &intent.signature)
+}
+
+/// Hash of the complete QR intent including its signature; the offer's `requestHash`.
+pub fn qr_intent_hash(intent: &PairingQrIntentV3) -> [u8; 32] {
+    signed_hash(
+        &encode_qr_intent_signature_payload(intent),
+        &intent.signature,
+    )
 }
 
 /// Hash of the complete offer including its signature, bound into the transcript.

@@ -13,16 +13,29 @@ use std::fmt;
 use std::sync::Arc;
 
 use crosspaste_crypto::SpkiSha256;
-use crosspaste_crypto::pairing::{PairingSessionKeys, PakeRole, Spake2Session, key_fingerprint};
+use crosspaste_crypto::pairing::{
+    PairingSessionKeys, PakeRole, QR_TOKEN_ID_SIZE, Spake2Session, key_fingerprint,
+};
 use zeroize::Zeroizing;
 
 use super::session_state::PairingSessionState;
+
+/// How a Pairing v3 session was initiated: manual 6-digit PIN card or QR-driven secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PairingMode {
+    #[default]
+    ManualPin,
+    Qr,
+}
 
 #[derive(Clone)]
 pub struct PairingSession {
     pub session_id: String,
     pub session_id_bytes: Vec<u8>,
     pub role: PakeRole,
+    pub mode: PairingMode,
+    /// Present for [`PairingMode::Qr`] sessions: the 8-byte `qid` bound into `negotiated_capabilities`.
+    pub qr_token_id: Option<[u8; QR_TOKEN_ID_SIZE]>,
     pub request_id: String,
     pub peer_app_instance_id: String,
     pub peer_display_name: String,
@@ -105,6 +118,7 @@ impl fmt::Debug for PairingSession {
         f.debug_struct("PairingSession")
             .field("session_id", &self.session_id)
             .field("role", &self.role)
+            .field("mode", &self.mode)
             .field("peer_app_instance_id", &self.peer_app_instance_id)
             .field("token_generation", &self.token_generation)
             .field("state", &self.state)

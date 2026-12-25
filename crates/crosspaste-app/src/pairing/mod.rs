@@ -24,6 +24,8 @@ pub(crate) use crate::concurrency::{lock, publish_latest};
 pub const DEFAULT_PIN_LIFETIME_MILLIS: i64 = 30 * 1000;
 pub const DEFAULT_GENERATION_GRACE_MILLIS: i64 = 15 * 1000;
 pub const DEFAULT_SESSION_TTL_MILLIS: i64 = 10 * 60 * 1000;
+/// Bounded lifetime for QR-driven sessions (automated 3-RTT handshake; no manual typing wait).
+pub const DEFAULT_QR_SESSION_TTL_MILLIS: i64 = 60 * 1000;
 pub const DEFAULT_RECEIPT_TTL_MILLIS: i64 = 10 * 60 * 1000;
 /// How long a consumed intent stays replay-blocked; outlives the session TTL so a replayed
 /// completed or rejected intent cannot open a fresh session with a new PIN.

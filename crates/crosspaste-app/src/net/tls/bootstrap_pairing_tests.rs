@@ -31,7 +31,7 @@ use axum::routing::{get, post};
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::dto::pairing_v3::{
     PairingCancelV3, PairingCommitAckV3, PairingCommitV3, PairingIntentV3, PairingOfferV3,
-    PairingProofResponseV3, PairingProofV3, PairingV3ErrorCode,
+    PairingProofResponseV3, PairingProofV3, PairingQrIntentV3, PairingV3ErrorCode,
 };
 use crosspaste_core::dto::secure::{PairingRequest, TrustRequest, TrustResponse};
 use crosspaste_core::dto::sync::{EndpointInfo, HostInfo, SyncInfo};
@@ -42,10 +42,15 @@ use crosspaste_core::dto::tls::{
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::net::fail::FailResponse;
 use crosspaste_core::net::qr_code;
+use crosspaste_core::net::qr_uri::{QR_URI_VERSION_V1, QrPairingUriV1, encode_qr_secret};
 use crosspaste_core::platform::Platform;
 use crosspaste_crypto::key_pair::decode_public_key;
-use crosspaste_crypto::pairing::transcript_codec::encode_intent_signature_payload;
-use crosspaste_crypto::pairing::{NONCE_SIZE, REQUEST_ID_SIZE, Spake2PakeProvider};
+use crosspaste_crypto::pairing::transcript_codec::{
+    encode_intent_signature_payload, encode_qr_intent_signature_payload,
+};
+use crosspaste_crypto::pairing::{
+    NONCE_SIZE, REQUEST_ID_SIZE, Spake2PakeProvider, key_fingerprint,
+};
 use crosspaste_crypto::signature::{sign_data, sign_pairing_request, verify_pairing_response};
 use crosspaste_crypto::tls_bootstrap::{
     TLS_BOOTSTRAP_CHALLENGE_ID_SIZE, TLS_BOOTSTRAP_NONCE_SIZE, TlsBootstrapTranscript,
@@ -188,31 +193,15 @@ impl Step6Peer {
             clock.clone(),
         ));
         acceptance_window.open(WindowOpenSource::Local, 60_000);
-        let pairing_service = Arc::new(PairingProtocolV3Service::new(
-            app_info.clone(),
-            pairing_transport,
-            Arc::new(Spake2PakeProvider::new()),
-            Arc::new(PairingReceiptCache::with_defaults(clock.clone())),
-            Arc::new(PairingRateLimiter::new(
-                10,
-                DEFAULT_MAX_GLOBAL,
-                DEFAULT_WINDOW_MILLIS,
-                clock.clone(),
-            )),
-            secure_store.clone(),
-            Arc::new(PairingSessionStore::with_defaults(clock.clone())),
-            acceptance_window.clone(),
-            Arc::new(|| true),
-            PairingV3Timings::default(),
-            clock.clone(),
-        ));
-
+        let sign_key_fp =
+            key_fingerprint::sha256(&secure_store.secure_key_pair().sign_public_key_bytes());
         let qr_token_service = {
             let svc = QrTokenService::new(
                 network_interface_service.clone(),
                 sync_info_factory.clone(),
-                clock,
-            );
+                clock.clone(),
+            )
+            .with_sign_key_fingerprint(sign_key_fp);
             let svc = if enable_tls {
                 svc.with_tls_spki_sha256(*secure_store.tls_identity().spki_sha256())
             } else {
@@ -220,6 +209,27 @@ impl Step6Peer {
             };
             Arc::new(svc)
         };
+        let pairing_service = Arc::new(
+            PairingProtocolV3Service::new(
+                app_info.clone(),
+                pairing_transport,
+                Arc::new(Spake2PakeProvider::new()),
+                Arc::new(PairingReceiptCache::with_defaults(clock.clone())),
+                Arc::new(PairingRateLimiter::new(
+                    10,
+                    DEFAULT_MAX_GLOBAL,
+                    DEFAULT_WINDOW_MILLIS,
+                    clock.clone(),
+                )),
+                secure_store.clone(),
+                Arc::new(PairingSessionStore::with_defaults(clock.clone())),
+                acceptance_window.clone(),
+                Arc::new(|| true),
+                PairingV3Timings::default(),
+                clock,
+            )
+            .with_qr_token_service(qr_token_service.clone()),
+        );
 
         let sync_runtime_dao = Arc::new(SqlSyncRuntimeInfoDao::new(db.clone()));
         let paths = Arc::new(UserDataPathProvider::new(temp_dir.path().to_path_buf()));
@@ -1880,4 +1890,409 @@ async fn v4_acceptor_rejects_plaintext_intent_carrying_initiator_tls_spki_while_
     assert_eq!(offer.acceptor_tls_spki_sha256, None);
 
     acceptor.stop().await;
+}
+
+async fn wait_for_qr_slot(
+    qr: &QrTokenService,
+    previous_token_id: Option<[u8; 8]>,
+) -> crate::pairing::qr_token_service::ActiveQrSecret {
+    let mut rx = qr.subscribe();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(slot) = qr.current_qr_slot_for_test()
+                && previous_token_id.is_none_or(|prev| slot.qr_token_id != prev)
+            {
+                return slot;
+            }
+            rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("active QR slot emitted")
+}
+
+#[tokio::test]
+async fn pairing_v3_qr_uri_tls_e2e_and_immediate_rotation() {
+    let desktop = Step6Peer::start("qr-v3-desktop", true).await;
+    let mobile = Step6Peer::start("qr-v3-mobile", true).await;
+
+    // 1. Before the QR page is opened, `POST /sync/pairing/v3/qr/intent` is refused.
+    let closed_uri = QrPairingUriV1 {
+        version: QR_URI_VERSION_V1,
+        app_instance_id: desktop.id.clone(),
+        port: desktop.port,
+        hosts: vec!["192.168.1.42".into()],
+        qr_token_id: [0x11; 8],
+        qr_secret: encode_qr_secret(&[0x22; 16]),
+        sign_key_fingerprint: key_fingerprint::sha256(
+            &desktop
+                .secure_store
+                .secure_key_pair()
+                .sign_public_key_bytes(),
+        ),
+        tls_spki_sha256: Some(desktop.spki()),
+        device_name: Some("Desktop".into()),
+        platform: Some("macos".into()),
+    };
+    assert_eq!(
+        mobile
+            .pairing_service
+            .pair_by_qr_uri(&closed_uri, &desktop.endpoint())
+            .await,
+        PairingV3PinResult::Refused(PairingV3ErrorCode::PairingDisabled)
+    );
+
+    // 2. Open the QR page: Phase 1 keeps rendering the legacy Base64 payload while
+    // simultaneously serving QR-v3 `qr_token_id` + 128-bit `qr_secret`.
+    desktop
+        .qr_token_service
+        .start(&tokio::runtime::Handle::current());
+    let slot = wait_for_qr_slot(&desktop.qr_token_service, None).await;
+    let legacy_payload = desktop
+        .qr_token_service
+        .current_state()
+        .payload
+        .expect("Phase 1 QR payload");
+    assert!(qr_code::decode(&legacy_payload).is_ok());
+
+    let uri = QrPairingUriV1 {
+        version: QR_URI_VERSION_V1,
+        app_instance_id: desktop.id.clone(),
+        port: desktop.port,
+        hosts: vec!["192.168.1.42".into()],
+        qr_token_id: slot.qr_token_id,
+        qr_secret: (*slot.secret).clone(),
+        sign_key_fingerprint: key_fingerprint::sha256(
+            &desktop
+                .secure_store
+                .secure_key_pair()
+                .sign_public_key_bytes(),
+        ),
+        tls_spki_sha256: Some(desktop.spki()),
+        device_name: Some("Desktop".into()),
+        platform: Some("macos".into()),
+    };
+
+    // 3. Full automated QR-v3 handshake over strictly Server-SPKI-pinned TLS 1.3.
+    let result = mobile
+        .pairing_service
+        .pair_by_qr_uri(&uri, &desktop.endpoint())
+        .await;
+    assert_eq!(
+        result,
+        PairingV3PinResult::Paired {
+            peer_app_instance_id: desktop.id.clone(),
+        }
+    );
+
+    // 4. QR sessions never pop up manual PIN cards in the acceptor's UI stack.
+    assert!(
+        desktop
+            .pairing_service
+            .session_store()
+            .subscribe_ui_sessions()
+            .borrow()
+            .is_empty()
+    );
+
+    // 5. Both sides atomically persisted ECDH crypt public key + v4 TLS SPKI pin.
+    assert!(
+        desktop
+            .secure_store
+            .exist_crypt_public_key(&mobile.id)
+            .unwrap()
+    );
+    assert!(
+        mobile
+            .secure_store
+            .exist_crypt_public_key(&desktop.id)
+            .unwrap()
+    );
+    assert_eq!(
+        pinned_spki(&desktop.secure_store, &mobile.id),
+        Some(mobile.spki())
+    );
+    assert_eq!(
+        pinned_spki(&mobile.secure_store, &desktop.id),
+        Some(desktop.spki())
+    );
+    assert_eq!(
+        desktop
+            .secure_store
+            .peer_min_transport_version(&mobile.id)
+            .unwrap(),
+        MAX_TRANSPORT_VERSION
+    );
+    assert_eq!(
+        mobile
+            .secure_store
+            .peer_min_transport_version(&desktop.id)
+            .unwrap(),
+        MAX_TRANSPORT_VERSION
+    );
+
+    // 6. Commit immediately consumed & rotated the QR slot without grace so bystanders cannot
+    // reuse the just-paired frame.
+    assert!(
+        desktop
+            .qr_token_service
+            .lookup_qr_secret(&slot.qr_token_id)
+            .is_none()
+    );
+    let next_slot = wait_for_qr_slot(&desktop.qr_token_service, Some(slot.qr_token_id)).await;
+    assert_ne!(next_slot.qr_token_id, slot.qr_token_id);
+
+    // Replaying the consumed URI from another mobile fails with PairingPinExpired.
+    let bystander = Step6Peer::start("qr-v3-bystander", true).await;
+    assert_eq!(
+        bystander
+            .pairing_service
+            .pair_by_qr_uri(&uri, &desktop.endpoint())
+            .await,
+        PairingV3PinResult::Refused(PairingV3ErrorCode::PairingPinExpired)
+    );
+
+    desktop.qr_token_service.stop();
+    bystander.stop().await;
+    mobile.stop().await;
+    desktop.stop().await;
+}
+
+#[tokio::test]
+async fn pairing_v3_qr_enforces_security_boundaries_and_degraded_plaintext_and_grace() {
+    let desktop = Step6Peer::start("qr-sec-desktop", true).await;
+    let mobile = Step6Peer::start("qr-sec-mobile", true).await;
+    desktop
+        .qr_token_service
+        .start(&tokio::runtime::Handle::current());
+    let slot = wait_for_qr_slot(&desktop.qr_token_service, None).await;
+    let desktop_sign_fp = key_fingerprint::sha256(
+        &desktop
+            .secure_store
+            .secure_key_pair()
+            .sign_public_key_bytes(),
+    );
+
+    // 1. Plaintext downgrade against a TLS-bound QR slot is strictly rejected.
+    let mut downgraded_uri = QrPairingUriV1 {
+        version: QR_URI_VERSION_V1,
+        app_instance_id: desktop.id.clone(),
+        port: desktop.port,
+        hosts: vec!["192.168.1.42".into()],
+        qr_token_id: slot.qr_token_id,
+        qr_secret: (*slot.secret).clone(),
+        sign_key_fingerprint: desktop_sign_fp,
+        tls_spki_sha256: None, // attacker strips `t` to force plaintext HTTP
+        device_name: None,
+        platform: None,
+    };
+    assert_eq!(
+        mobile
+            .pairing_service
+            .pair_by_qr_uri(&downgraded_uri, &desktop.endpoint())
+            .await,
+        PairingV3PinResult::Refused(PairingV3ErrorCode::PairingIdentityInvalid)
+    );
+
+    // 2. Wrong `t` (Server TLS SPKI pin) fails at TLS handshake without falling back to HTTP.
+    downgraded_uri.tls_spki_sha256 = Some([0xEE; 32]);
+    assert!(matches!(
+        mobile
+            .pairing_service
+            .pair_by_qr_uri(&downgraded_uri, &desktop.endpoint())
+            .await,
+        PairingV3PinResult::NetworkError {
+            commit_pending: false,
+            ..
+        }
+    ));
+
+    // 3. Wrong `k` (signing public key fingerprint) aborts locally before sending proof.
+    let bad_k_uri = QrPairingUriV1 {
+        sign_key_fingerprint: [0x99; 32],
+        tls_spki_sha256: Some(desktop.spki()),
+        ..downgraded_uri.clone()
+    };
+    assert_eq!(
+        mobile
+            .pairing_service
+            .pair_by_qr_uri(&bad_k_uri, &desktop.endpoint())
+            .await,
+        PairingV3PinResult::Refused(PairingV3ErrorCode::PairingIdentityInvalid)
+    );
+
+    // 4. Cross-mode domain separation: a manual `PairingIntentV3` signature is rejected by
+    // `/sync/pairing/v3/qr/intent` even if `qrTokenId` is injected alongside the same fields.
+    let init_keys = SecureKeyPair::generate();
+    let suites = vec![Spake2PakeProvider::new().ciphersuite().to_owned()];
+    let request_id = random_bytes(REQUEST_ID_SIZE);
+    let nonce = random_bytes(NONCE_SIZE);
+    let manual_intent = PairingIntentV3 {
+        protocol_version: 3,
+        request_id: request_id.clone(),
+        initiator_app_instance_id: "cross-mode-peer".into(),
+        target_app_instance_id: desktop.id.clone(),
+        initiator_display_name: "Attacker".into(),
+        initiator_sign_public_key: init_keys.sign_public_key_bytes(),
+        initiator_crypt_public_key: init_keys.crypt_public_key_bytes(),
+        initiator_nonce: nonce.clone(),
+        supported_ciphersuites: suites.clone(),
+        signature: Vec::new(),
+        initiator_tls_spki_sha256: Some(mobile.spki().to_vec()),
+    };
+    let manual_sig = sign_data(
+        &init_keys.sign.secret,
+        &encode_intent_signature_payload(&manual_intent),
+    );
+    let replayed_as_qr = PairingQrIntentV3 {
+        protocol_version: 3,
+        request_id,
+        initiator_app_instance_id: "cross-mode-peer".into(),
+        target_app_instance_id: desktop.id.clone(),
+        initiator_display_name: "Attacker".into(),
+        initiator_sign_public_key: init_keys.sign_public_key_bytes(),
+        initiator_crypt_public_key: init_keys.crypt_public_key_bytes(),
+        initiator_nonce: nonce,
+        supported_ciphersuites: suites,
+        qr_token_id: slot.qr_token_id.to_vec(),
+        signature: manual_sig,
+        initiator_tls_spki_sha256: Some(mobile.spki().to_vec()),
+    };
+    assert_eq!(
+        desktop
+            .pairing_service
+            .handle_qr_intent_with_tls(
+                &replayed_as_qr,
+                "cross-mode-peer",
+                Some("127.0.0.1"),
+                Some(mobile.spki()),
+                true,
+            )
+            .await
+            .unwrap_err(),
+        PairingV3ErrorCode::PairingIdentityInvalid
+    );
+
+    // 5. Three wrong-secret proof attempts against the same QR slot immediately rotate it.
+    let wrong_s_uri = QrPairingUriV1 {
+        qr_secret: encode_qr_secret(&[0xFF; 16]),
+        tls_spki_sha256: Some(desktop.spki()),
+        ..downgraded_uri.clone()
+    };
+    for _ in 0..3 {
+        assert_eq!(
+            mobile
+                .pairing_service
+                .pair_by_qr_uri(&wrong_s_uri, &desktop.endpoint())
+                .await,
+            PairingV3PinResult::Refused(PairingV3ErrorCode::PairingProofInvalid)
+        );
+    }
+    assert!(
+        desktop
+            .qr_token_service
+            .lookup_qr_secret(&slot.qr_token_id)
+            .is_none()
+    );
+    let rotated = wait_for_qr_slot(&desktop.qr_token_service, Some(slot.qr_token_id)).await;
+    assert_ne!(rotated.qr_token_id, slot.qr_token_id);
+
+    // 6. Closing the QR screen mid-handshake cancels active pre-commit QR sessions.
+    let mut mid_intent = PairingQrIntentV3 {
+        protocol_version: 3,
+        request_id: random_bytes(REQUEST_ID_SIZE),
+        initiator_app_instance_id: "mid-close-peer".into(),
+        target_app_instance_id: desktop.id.clone(),
+        initiator_display_name: "Peer".into(),
+        initiator_sign_public_key: init_keys.sign_public_key_bytes(),
+        initiator_crypt_public_key: init_keys.crypt_public_key_bytes(),
+        initiator_nonce: random_bytes(NONCE_SIZE),
+        supported_ciphersuites: vec![Spake2PakeProvider::new().ciphersuite().to_owned()],
+        qr_token_id: rotated.qr_token_id.to_vec(),
+        signature: Vec::new(),
+        initiator_tls_spki_sha256: Some(mobile.spki().to_vec()),
+    };
+    mid_intent.signature = sign_data(
+        &init_keys.sign.secret,
+        &encode_qr_intent_signature_payload(&mid_intent),
+    );
+    let mid_offer = desktop
+        .pairing_service
+        .handle_qr_intent_with_tls(
+            &mid_intent,
+            "mid-close-peer",
+            Some("127.0.0.1"),
+            Some(mobile.spki()),
+            true,
+        )
+        .await
+        .expect("QR intent accepted while screen is open");
+    desktop.qr_token_service.stop();
+    desktop.pairing_service.cancel_active_qr_sessions().await;
+    let mid_session_id = mid_offer
+        .session_id
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    assert_eq!(
+        desktop
+            .pairing_service
+            .session_store()
+            .get(&mid_session_id)
+            .unwrap()
+            .state,
+        crate::pairing::session_state::PairingSessionState::Cancelled
+    );
+
+    mobile.stop().await;
+    desktop.stop().await;
+
+    // 7. Plaintext degraded acceptor (`enable_tls = false`) still pairs cleanly via SPAKE2 + `k`
+    // and honors the 5-second post-rotation grace slot.
+    let plain_desktop = Step6Peer::start("qr-plain-desktop", false).await;
+    let plain_mobile = Step6Peer::start("qr-plain-mobile", false).await;
+    plain_desktop
+        .qr_token_service
+        .start(&tokio::runtime::Handle::current());
+    let plain_slot = wait_for_qr_slot(&plain_desktop.qr_token_service, None).await;
+    let plain_uri = QrPairingUriV1 {
+        version: QR_URI_VERSION_V1,
+        app_instance_id: plain_desktop.id.clone(),
+        port: plain_desktop.port,
+        hosts: vec!["192.168.1.42".into()],
+        qr_token_id: plain_slot.qr_token_id,
+        qr_secret: (*plain_slot.secret).clone(),
+        sign_key_fingerprint: key_fingerprint::sha256(
+            &plain_desktop
+                .secure_store
+                .secure_key_pair()
+                .sign_public_key_bytes(),
+        ),
+        tls_spki_sha256: None,
+        device_name: None,
+        platform: None,
+    };
+    assert_eq!(
+        plain_mobile
+            .pairing_service
+            .pair_by_qr_uri(&plain_uri, &plain_desktop.endpoint())
+            .await,
+        PairingV3PinResult::Paired {
+            peer_app_instance_id: plain_desktop.id.clone(),
+        }
+    );
+    assert!(
+        plain_desktop
+            .secure_store
+            .exist_crypt_public_key(&plain_mobile.id)
+            .unwrap()
+    );
+    assert_eq!(
+        pinned_spki(&plain_desktop.secure_store, &plain_mobile.id),
+        None
+    );
+
+    plain_desktop.qr_token_service.stop();
+    plain_mobile.stop().await;
+    plain_desktop.stop().await;
 }

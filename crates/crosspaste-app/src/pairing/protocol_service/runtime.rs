@@ -140,6 +140,78 @@ impl PairingProtocolV3Service {
         })
     }
 
+    /// Prepares the single generation for a QR-driven Pairing v3 session using the active slot's
+    /// 128-bit `qr_secret` directly as the SPAKE2 password (no 6-digit PIN derivation).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_qr_generation(
+        &self,
+        session_id_bytes: &[u8],
+        qr_secret: &Zeroizing<String>,
+        initiator_app_instance_id: &str,
+        initiator_sign_public_key: &[u8],
+        initiator_crypt_public_key: &[u8],
+        intent_hash: &[u8],
+        acceptor_nonce: &[u8],
+        include_acceptor_tls_spki: bool,
+        proof_window_millis: i64,
+    ) -> Result<GenerationMaterial, PakeError> {
+        let key_pair = self.secure_store.secure_key_pair();
+        let own_sign_public_key = key_pair.sign_public_key_bytes();
+        let own_crypt_public_key = key_pair.crypt_public_key_bytes();
+        let pin_context = encode_pin_context(
+            session_id_bytes,
+            1,
+            &self.app_info.app_instance_id,
+            initiator_app_instance_id,
+            &own_sign_public_key,
+            &own_crypt_public_key,
+            initiator_sign_public_key,
+            initiator_crypt_public_key,
+        );
+        let context = PakeContext::new(
+            session_id_bytes,
+            initiator_app_instance_id.to_owned(),
+            self.app_info.app_instance_id.clone(),
+            pin_context,
+        )?;
+        let pake_session =
+            self.pake_provider
+                .create_session(PakeRole::Acceptor, qr_secret, &context)?;
+        let local_pake_share = pake_session.local_share().to_vec();
+        let pin_expires_at = (self.now_epoch_millis)().saturating_add(proof_window_millis);
+        let pin_expires_at_mono = (self.monotonic_clock)().saturating_add(proof_window_millis);
+        let mut offer = PairingOfferV3 {
+            protocol_version: PROTOCOL_VERSION,
+            selected_ciphersuite: self.pake_provider.ciphersuite().to_owned(),
+            session_id: session_id_bytes.to_vec(),
+            request_hash: intent_hash.to_vec(),
+            token_generation: 1,
+            pin_expires_at,
+            initiator_app_instance_id: initiator_app_instance_id.to_owned(),
+            acceptor_app_instance_id: self.app_info.app_instance_id.clone(),
+            acceptor_sign_public_key: own_sign_public_key,
+            acceptor_crypt_public_key: own_crypt_public_key,
+            acceptor_nonce: acceptor_nonce.to_vec(),
+            acceptor_pake_share: local_pake_share.clone(),
+            signature: Vec::new(),
+            acceptor_tls_spki_sha256: include_acceptor_tls_spki
+                .then(|| self.secure_store.tls_identity().spki_sha256().to_vec()),
+        };
+        offer.signature = sign_data(
+            &key_pair.sign.secret,
+            &encode_offer_signature_payload(&offer),
+        );
+        Ok(GenerationMaterial {
+            pin: qr_secret.clone(),
+            pake_session: Arc::new(pake_session),
+            local_pake_share,
+            offer_hash: offer_hash(&offer).to_vec(),
+            offer,
+            pin_expires_at,
+            pin_expires_at_mono,
+        })
+    }
+
     pub(super) fn runtime(&self, session_id: &str) -> Option<Arc<AcceptorRuntime>> {
         lock(&self.acceptor_runtimes).get(session_id).cloned()
     }
@@ -157,6 +229,17 @@ impl PairingProtocolV3Service {
         lock(&self.acceptor_runtimes).insert(session_id.to_owned(), runtime.clone());
         let task = tokio::spawn(rotation_loop(Arc::downgrade(self), session_id.to_owned()));
         *lock(&runtime.rotation_task) = Some(task);
+    }
+
+    /// Registers an acceptor runtime for a QR-driven session so byte-identical `qr/intent`
+    /// retries return the exact cached offer without spawning a manual PIN rotation task.
+    pub(super) fn register_qr_acceptor_runtime(&self, session_id: &str, offer: PairingOfferV3) {
+        let runtime = Arc::new(AcceptorRuntime {
+            current_offer: tokio::sync::Mutex::new(offer),
+            rotation_nudge: Notify::new(),
+            rotation_task: Mutex::default(),
+        });
+        lock(&self.acceptor_runtimes).insert(session_id.to_owned(), runtime);
     }
 
     /// One rotation step. `None` ends the loop.

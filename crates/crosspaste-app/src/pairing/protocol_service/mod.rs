@@ -33,6 +33,7 @@ use tokio::task::JoinHandle;
 
 use self::runtime::{AcceptorRuntime, InitiatorRuntime};
 use super::acceptance_window::PairingAcceptanceWindow;
+use super::qr_token_service::QrTokenService;
 use super::rate_limiter::PairingRateLimiter;
 use super::receipt_cache::PairingReceiptCache;
 use super::session_store::PairingSessionStore;
@@ -120,6 +121,7 @@ pub struct PairingProtocolV3Service {
     secure_store: Arc<SecureStore>,
     session_store: Arc<PairingSessionStore>,
     acceptance_window: Arc<PairingAcceptanceWindow>,
+    qr_token_service: Option<Arc<QrTokenService>>,
     is_pairing_v3_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
     timings: PairingV3Timings,
     now_epoch_millis: Clock,
@@ -157,6 +159,7 @@ impl PairingProtocolV3Service {
             secure_store,
             session_store,
             acceptance_window,
+            qr_token_service: None,
             is_pairing_v3_enabled,
             timings,
             now_epoch_millis,
@@ -170,6 +173,22 @@ impl PairingProtocolV3Service {
     pub fn with_monotonic_clock(mut self, monotonic_clock: Clock) -> Self {
         self.monotonic_clock = monotonic_clock;
         self
+    }
+
+    /// Wires [`QrTokenService`] so this service accepts `POST /sync/pairing/v3/qr/intent` while
+    /// the local Pairing Code QR view is active, enforces failure-threshold rotation, and rotates
+    /// immediately upon a committed QR-v3 pairing.
+    pub fn with_qr_token_service(mut self, qr_token_service: Arc<QrTokenService>) -> Self {
+        self.qr_token_service = Some(qr_token_service);
+        self
+    }
+
+    /// Cancels all active acceptor-role QR sessions that have not yet entered `Committing`
+    /// (invoked when the Pairing Code QR screen is closed or hidden).
+    pub async fn cancel_active_qr_sessions(&self) {
+        for session_id in self.session_store.cancel_active_qr_sessions().await {
+            self.cleanup_runtime(&session_id);
+        }
     }
 
     pub fn acceptance_window(&self) -> &Arc<PairingAcceptanceWindow> {

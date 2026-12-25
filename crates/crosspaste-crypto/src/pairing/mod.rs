@@ -29,9 +29,14 @@ pub const PROTOCOL_VERSION: i32 = 3;
 pub const CIPHERSUITE_SPAKE2_P256: &str = "SPAKE2-P256-SHA256-HKDF-SHA256-HMAC-SHA256";
 
 pub const DOMAIN_INTENT: &str = "CrossPaste-Pairing-v3-Intent";
+pub const DOMAIN_QR_INTENT: &str = "CrossPaste-Pairing-v3-QR-Intent";
 pub const DOMAIN_OFFER: &str = "CrossPaste-Pairing-v3-Offer";
 pub const DOMAIN_PIN: &str = "CrossPaste-Pairing-v3-PIN";
 pub const DOMAIN_TRANSCRIPT: &str = "CrossPaste-Pairing-v3-Transcript";
+
+/// Prefix for the Pairing v3 `negotiated_capabilities` entry binding a QR-driven session to its
+/// displayed QR slot (`qr_v3:<16-char lowercase hex of qr_token_id>`).
+pub const PAIRING_V3_QR_CAPABILITY_PREFIX: &str = "qr_v3:";
 
 pub const LABEL_CONFIRM_INITIATOR: &str = "crosspaste-v3-confirm-initiator";
 pub const LABEL_CONFIRM_ACCEPTOR: &str = "crosspaste-v3-confirm-acceptor";
@@ -47,6 +52,7 @@ pub const CONTEXT_ACCEPTOR_COMMIT_ACK: &str = "ACCEPTOR-COMMIT-ACK";
 
 pub const SESSION_ID_SIZE: usize = 16;
 pub const REQUEST_ID_SIZE: usize = 16;
+pub const QR_TOKEN_ID_SIZE: usize = 8;
 pub const NONCE_SIZE: usize = 16;
 pub const PIN_SECRET_SIZE: usize = 32;
 pub const PIN_LENGTH: usize = 6;

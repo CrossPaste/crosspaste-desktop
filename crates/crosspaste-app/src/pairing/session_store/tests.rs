@@ -50,6 +50,8 @@ impl Fixture {
             session_id: id.into(),
             session_id_bytes: id.as_bytes().to_vec(),
             role: PakeRole::Acceptor,
+            mode: crate::pairing::session::PairingMode::ManualPin,
+            qr_token_id: None,
             request_id,
             peer_app_instance_id: format!("app-{fingerprint}"),
             peer_display_name: format!("Device {id}"),

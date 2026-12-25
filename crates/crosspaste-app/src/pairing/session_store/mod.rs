@@ -28,7 +28,7 @@ use crosspaste_crypto::pairing::{PakeRole, Spake2Session};
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
-use super::session::{PairingSession, PairingSessionUiState};
+use super::session::{PairingMode, PairingSession, PairingSessionUiState};
 use super::session_state::PairingSessionState;
 use super::{
     Clock, DEFAULT_INTENT_TOMBSTONE_TTL_MILLIS, DEFAULT_MAX_ACTIVE_INCOMING_SESSIONS,
@@ -345,14 +345,48 @@ impl PairingSessionStore {
         true
     }
 
+    /// Cancels all active acceptor-role QR sessions that have not yet entered `Committing`
+    /// (called when the user closes or hides the QR pairing page). Returns the cancelled
+    /// session IDs so the caller can release their runtimes.
+    pub async fn cancel_active_qr_sessions(&self) -> Vec<String> {
+        let targets: Vec<String> = self
+            .lock()
+            .sessions
+            .values()
+            .map(|slot| &slot.session)
+            .filter(|session| {
+                session.role == PakeRole::Acceptor
+                    && session.mode == PairingMode::Qr
+                    && session.is_active()
+                    && session.state != PairingSessionState::Committing
+            })
+            .map(|session| session.session_id.clone())
+            .collect();
+        let mut cancelled = Vec::new();
+        for session_id in targets {
+            if matches!(
+                self.cancel(&session_id).await,
+                PairingSessionTransitionResult::Success(_)
+            ) {
+                cancelled.push(session_id);
+            }
+        }
+        cancelled
+    }
+
     /// Publishes the UI list after the caller released the store lock.
+    /// QR-driven sessions are intentionally omitted from the manual PIN popup stack.
     fn publish(&self) {
         publish_latest(
             &self.ui_sessions,
             || {
                 let inner = self.lock();
-                let mut sessions: Vec<&PairingSession> =
-                    inner.sessions.values().map(|slot| &slot.session).collect();
+                let mut sessions: Vec<&PairingSession> = inner
+                    .sessions
+                    .values()
+                    .map(|slot| &slot.session)
+                    .filter(|session| session.mode == PairingMode::ManualPin)
+                    .collect();
                 sessions.sort_by(|a, b| {
                     (a.created_at_mono, &a.session_id).cmp(&(b.created_at_mono, &b.session_id))
                 });

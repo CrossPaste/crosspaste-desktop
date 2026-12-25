@@ -1,0 +1,88 @@
+{
+  "description": "Frozen cross-platform golden vectors for CrossPaste Pairing v3 QR URI (crosspaste://pair?v=1&...). Shared between crosspaste-desktop (Rust) and crosspaste-mobile (Kotlin/Swift).",
+  "uri": {
+    "fullTls": {
+      "version": 1,
+      "appInstanceId": "acc-inst-001",
+      "port": 13129,
+      "hosts": ["192.168.1.42", "fd7a:115c:a1e0::1"],
+      "qrTokenIdHex": "a1b2c3d4e5f60718",
+      "qrTokenIdBase64Url": "obLD1OX2Bxg",
+      "qrSecretRawHex": "101112131415161718191a1b1c1d1e1f",
+      "qrSecretBase64Url": "EBESExQVFhcYGRobHB0eHw",
+      "signKeyFingerprintHex": "352302489bc2fcf025cf00cda8308033f97ac87712ce90b4d7cd72c58e4c3af9",
+      "signKeyFingerprintBase64Url": "NSMCSJvC_PAlzwDNqDCAM_l6yHcSzpC0181yxY5MOvk",
+      "tlsSpkiSha256Hex": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "tlsSpkiSha256Base64Url": "zMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMw",
+      "deviceName": "MacBook Pro (Alice)",
+      "platform": "macos",
+      "encoded": "crosspaste://pair?v=1&id=acc-inst-001&p=13129&h=192.168.1.42,fd7a:115c:a1e0::1&qid=obLD1OX2Bxg&s=EBESExQVFhcYGRobHB0eHw&k=NSMCSJvC_PAlzwDNqDCAM_l6yHcSzpC0181yxY5MOvk&t=zMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMw&n=MacBook%20Pro%20%28Alice%29&pl=macos"
+    },
+    "minimalNoTls": {
+      "version": 1,
+      "appInstanceId": "acc-inst-001",
+      "port": 13129,
+      "hosts": ["192.168.1.42"],
+      "qrTokenIdHex": "a1b2c3d4e5f60718",
+      "qrSecretBase64Url": "EBESExQVFhcYGRobHB0eHw",
+      "signKeyFingerprintHex": "352302489bc2fcf025cf00cda8308033f97ac87712ce90b4d7cd72c58e4c3af9",
+      "encoded": "crosspaste://pair?v=1&id=acc-inst-001&p=13129&h=192.168.1.42&qid=obLD1OX2Bxg&s=EBESExQVFhcYGRobHB0eHw&k=NSMCSJvC_PAlzwDNqDCAM_l6yHcSzpC0181yxY5MOvk"
+    },
+    "percentEncodedHostsVariant": "crosspaste://pair?v=1&id=acc-inst-001&p=13129&h=192.168.1.42%2Cfd7a%3A115c%3Aa1e0%3A%3A1&qid=obLD1OX2Bxg&s=EBESExQVFhcYGRobHB0eHw&k=NSMCSJvC_PAlzwDNqDCAM_l6yHcSzpC0181yxY5MOvk&t=zMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMw&n=MacBook%20Pro%20%28Alice%29&pl=macos",
+    "unsupportedFutureVersion": "crosspaste://pair?v=2&id=acc-inst-001&p=13129&h=192.168.1.42&qid=obLD1OX2Bxg&s=EBESExQVFhcYGRobHB0eHw&k=NSMCSJvC_PAlzwDNqDCAM_l6yHcSzpC0181yxY5MOvk",
+    "rejected": [
+      "https://pair?v=1&id=acc-inst-001&p=13129&h=192.168.1.42&qid=obLD1OX2Bxg&s=EBESExQVFhcYGRobHB0eHw&k=NSMCSJvC_PAlzwDNqDCAM_l6yHcSzpC0181yxY5MOvk",
+      "crosspaste://copy?id=123",
+      "crosspaste://pair/extra?v=1&id=acc-inst-001&p=13129&h=192.168.1.42&qid=obLD1OX2Bxg&s=EBESExQVFhcYGRobHB0eHw&k=NSMCSJvC_PAlzwDNqDCAM_l6yHcSzpC0181yxY5MOvk",
+      "crosspaste://pair?v=0&id=acc-inst-001&p=13129&h=192.168.1.42&qid=obLD1OX2Bxg&s=EBESExQVFhcYGRobHB0eHw&k=NSMCSJvC_PAlzwDNqDCAM_l6yHcSzpC0181yxY5MOvk",
+      "crosspaste://pair?v=1&id=acc-inst-001&p=0&h=192.168.1.42&qid=obLD1OX2Bxg&s=EBESExQVFhcYGRobHB0eHw&k=NSMCSJvC_PAlzwDNqDCAM_l6yHcSzpC0181yxY5MOvk",
+      "crosspaste://pair?v=1&id=acc-inst-001&p=70000&h=192.168.1.42&qid=obLD1OX2Bxg&s=EBESExQVFhcYGRobHB0eHw&k=NSMCSJvC_PAlzwDNqDCAM_l6yHcSzpC0181yxY5MOvk",
+      "crosspaste://pair?v=1&id=acc-inst-001&p=13129&h=127.0.0.1&qid=obLD1OX2Bxg&s=EBESExQVFhcYGRobHB0eHw&k=NSMCSJvC_PAlzwDNqDCAM_l6yHcSzpC0181yxY5MOvk",
+      "crosspaste://pair?v=1&id=acc-inst-001&p=13129&h=fe80::1&qid=obLD1OX2Bxg&s=EBESExQVFhcYGRobHB0eHw&k=NSMCSJvC_PAlzwDNqDCAM_l6yHcSzpC0181yxY5MOvk",
+      "crosspaste://pair?v=1&id=acc-inst-001&p=13129&h=evil.example.com&qid=obLD1OX2Bxg&s=EBESExQVFhcYGRobHB0eHw&k=NSMCSJvC_PAlzwDNqDCAM_l6yHcSzpC0181yxY5MOvk",
+      "crosspaste://pair?v=1&id=acc-inst-001&p=13129&h=192.168.1.42&qid=obLD1OX2Bxg=&s=EBESExQVFhcYGRobHB0eHw&k=NSMCSJvC_PAlzwDNqDCAM_l6yHcSzpC0181yxY5MOvk",
+      "crosspaste://pair?v=1&id=acc-inst-001&p=13129&h=192.168.1.42&qid=obLD1OX2Bxg&s=EBESExQVFhcYGRobHB0eHw&k=NSMCSJvC_PAlzwDNqDCAM_l6yHcSzpC0181yxY5MOvk&k=NSMCSJvC_PAlzwDNqDCAM_l6yHcSzpC0181yxY5MOvk",
+      "crosspaste://pair?v=1&id=acc-inst-001&p=13129&h=192.168.1.42&qid=obLD1OX2Bxg&s=EBESExQVFhcYGRobHB0eHw&k=NSMCSJvC_PAlzwDNqDCAM_l6yHcSzpC0181yxY5MOvk#frag"
+    ]
+  },
+  "protocol": {
+    "protocolVersion": 3,
+    "ciphersuite": "SPAKE2-P256-SHA256-HKDF-SHA256-HMAC-SHA256",
+    "requestIdHex": "11111111111111111111111111111111",
+    "sessionIdHex": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+    "tokenGeneration": 1,
+    "initiatorAppInstanceId": "init-inst-001",
+    "acceptorAppInstanceId": "acc-inst-001",
+    "initiatorDisplayName": "Alice iPhone",
+    "initiatorSignPublicKeyHex": "4444444444444444444444444444444444444444444444444444444444444444",
+    "initiatorCryptPublicKeyHex": "5555555555555555555555555555555555555555555555555555555555555555",
+    "acceptorSignPublicKeyHex": "6666666666666666666666666666666666666666666666666666666666666666",
+    "acceptorCryptPublicKeyHex": "7777777777777777777777777777777777777777777777777777777777777777",
+    "initiatorNonceHex": "22222222222222222222222222222222",
+    "acceptorNonceHex": "33333333333333333333333333333333",
+    "qrTokenIdHex": "a1b2c3d4e5f60718",
+    "qrSecretBase64Url": "EBESExQVFhcYGRobHB0eHw",
+    "qrIntentSignatureHex": "99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999",
+    "initiatorPakeShareHex": "04aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "acceptorPakeShareHex": "04bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "offerHashHex": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "initiatorTlsSpkiHex": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "acceptorTlsSpkiHex": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "expected": {
+      "qrIntentPayloadLength": 280,
+      "qrIntentPayloadSha256Hex": "a35a85c6176eae0d86975e03903be25082526163b784da39633b960c8be73984",
+      "qrIntentHashHex": "00d5d89f3d1fc0be4f142a6a81518e2d729065f567b0c7b479af63d39495c3c5",
+      "pinContextSha256Hex": "ffb3dd048c1ab72ae006ac67c7d44b4cb0e447b41aa62e28dca2c8490a55f152",
+      "spake2WHex": "31b2eb8d85aa4c160f61a1060253ea83674217c76e30badd1124da6252b782b3",
+      "negotiatedCapabilitiesTls": [
+        "qr_v3:a1b2c3d4e5f60718",
+        "tls_mtls_v4:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      ],
+      "transcriptHashTlsHex": "9765157ded9172b5bfe2249fc5c1af84c9f251e6867d68d6792e239aaf406257",
+      "negotiatedCapabilitiesNoTls": [
+        "qr_v3:a1b2c3d4e5f60718"
+      ],
+      "transcriptHashNoTlsHex": "6a338dfd97e2a9a17c30a6b68103ac49e16f65abe2ef68a2c656109a48b13a91"
+    }
+  }
+}

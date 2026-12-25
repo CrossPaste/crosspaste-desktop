@@ -804,3 +804,172 @@ async fn wall_clock_rollback_does_not_stall_acceptor_pin_rotation() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qr_grace_slot_completes_after_rotation_and_stays_hidden_from_pin_cards() {
+    use crosspaste_core::net::qr_uri::{QR_URI_VERSION_V1, QrPairingUriV1};
+    use crosspaste_core::platform::Platform;
+    use crosspaste_crypto::pairing::key_fingerprint;
+    use crosspaste_storage::Database;
+    use crosspaste_storage::secure::SqlSecureDao;
+
+    use crate::app_info_factory::create_app_info;
+    use crate::endpoint_info_factory::EndpointInfoFactory;
+    use crate::net::HostAndPort;
+    use crate::net::network_interface::{
+        DiscoverySelection, NetworkInterfaceInfo, NetworkInterfaceService,
+    };
+    use crate::net::sync_info_factory::SyncInfoFactory;
+    use crate::pairing::acceptance_window::WindowOpenSource;
+    use crate::pairing::qr_token_service::QrTokenService;
+    use crate::pairing::test_support::service;
+
+    let clock = crate::pairing::system_clock();
+    let secure_io = Arc::new(SqlSecureDao::new(Arc::new(
+        Database::open_in_memory().unwrap(),
+    )));
+    let acceptor_keys = Arc::new(SecureKeyPair::generate());
+    let sign_fp = key_fingerprint::sha256(&acceptor_keys.sign_public_key_bytes());
+    let interfaces = Arc::new(NetworkInterfaceService::with_enumerate(
+        DiscoverySelection {
+            enable_discovery: true,
+            network_interfaces: Vec::new(),
+        },
+        Box::new(|| {
+            vec![NetworkInterfaceInfo {
+                name: "en0".into(),
+                host_address: "192.168.1.42".into(),
+                network_prefix_length: 24,
+                is_likely_virtual: false,
+                kind: Default::default(),
+            }]
+        }),
+    ));
+    let (_port_tx, port_rx) = tokio::sync::watch::channel(13129u16);
+    let endpoint = EndpointInfoFactory::new(
+        port_rx,
+        Platform {
+            name: Platform::MACOS.into(),
+            arch: "aarch64".into(),
+            bit_mode: 64,
+            version: "15.0".into(),
+        },
+    );
+    let sync_info_factory = Arc::new(SyncInfoFactory::new(
+        create_app_info(ACCEPTOR_ID.into()),
+        endpoint,
+    ));
+    let qr_service = Arc::new(
+        QrTokenService::with_lifetime(interfaces, sync_info_factory, 600, clock.clone())
+            .with_grace_millis(500)
+            .with_sign_key_fingerprint(sign_fp),
+    );
+
+    // Construct both peers before starting the short-lived rotation timer so setup time cannot
+    // trigger an extra rotation before the grace-slot handshake runs.
+    let window = Arc::new(PairingAcceptanceWindow::with_defaults(clock.clone()));
+    window.open(WindowOpenSource::Local, 60_000);
+    let acceptor = Arc::new(
+        PairingProtocolV3Service::new(
+            AppInfo {
+                app_instance_id: ACCEPTOR_ID.into(),
+                app_version: "3.0.0".into(),
+                app_revision: "Unknown".into(),
+                user_name: "Acceptor".into(),
+                pairing_version: Some(3),
+                max_transport_version: None,
+                tls_cert_spki_sha256: None,
+            },
+            Arc::new(PeerTransport::default()),
+            Arc::new(Spake2PakeProvider::new()),
+            Arc::new(PairingReceiptCache::with_defaults(clock.clone())),
+            Arc::new(PairingRateLimiter::with_defaults(clock.clone())),
+            Arc::new(SecureStore::new(acceptor_keys, secure_io.clone())),
+            Arc::new(PairingSessionStore::with_defaults(clock.clone())),
+            window,
+            Arc::new(|| true),
+            PairingV3Timings::default(),
+            clock,
+        )
+        .with_qr_token_service(qr_service.clone()),
+    );
+    let transport = Arc::new(PeerTransport::default());
+    let _ = transport.peer.set(acceptor.clone());
+    let (initiator, initiator_io, _) = service(INITIATOR_ID, Options::default(), transport);
+
+    qr_service.start(&tokio::runtime::Handle::current());
+    let mut qr_rx = qr_service.subscribe();
+    let first_slot = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(slot) = qr_service.current_qr_slot_for_test() {
+                return slot;
+            }
+            qr_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    // Wait for one normal 600ms rotation so `first_slot` moves into the 500ms grace slot.
+    let second_slot = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(slot) = qr_service.current_qr_slot_for_test()
+                && slot.qr_token_id != first_slot.qr_token_id
+            {
+                return slot;
+            }
+            qr_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_ne!(first_slot.qr_token_id, second_slot.qr_token_id);
+    assert!(
+        qr_service
+            .lookup_qr_secret(&first_slot.qr_token_id)
+            .is_some()
+    );
+
+    let grace_uri = QrPairingUriV1 {
+        version: QR_URI_VERSION_V1,
+        app_instance_id: ACCEPTOR_ID.into(),
+        port: 13129,
+        hosts: vec!["192.168.1.42".into()],
+        qr_token_id: first_slot.qr_token_id,
+        qr_secret: (*first_slot.secret).clone(),
+        sign_key_fingerprint: sign_fp,
+        tls_spki_sha256: None,
+        device_name: None,
+        platform: None,
+    };
+
+    assert_eq!(
+        initiator
+            .pair_by_qr_uri(&grace_uri, &HostAndPort::new("10.0.0.1", 13129))
+            .await,
+        PairingV3PinResult::Paired {
+            peer_app_instance_id: ACCEPTOR_ID.into(),
+        }
+    );
+    assert!(
+        secure_io
+            .serialized_public_key(INITIATOR_ID)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        initiator_io
+            .serialized_public_key(ACCEPTOR_ID)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        acceptor
+            .session_store()
+            .subscribe_ui_sessions()
+            .borrow()
+            .is_empty()
+    );
+
+    qr_service.stop();
+}
