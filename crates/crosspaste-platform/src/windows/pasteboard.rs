@@ -28,7 +28,7 @@ use windows::Win32::Globalization::{
     CP_ACP, GetUserDefaultLCID, MultiByteToWideChar, WideCharToMultiByte,
 };
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, CountClipboardFormats, EmptyClipboard,
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats,
     GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
     OpenClipboard, RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
@@ -200,64 +200,65 @@ impl Pasteboard for WindowsPasteboard {
     fn read(&self) -> Option<PasteboardContents> {
         let formats = FormatIds::get();
 
-        // Read all raw buffers in one brief OpenClipboard/CloseClipboard critical section so we
-        // never hold the clipboard lock while running WIC image codecs.
-        let raw = {
-            let _guard = ClipboardGuard::open(None)?;
-            // SAFETY: Clipboard is open.
-            if unsafe { CountClipboardFormats() } == 0 {
+        // Read non-image buffers and at most the highest-priority image candidate in one brief
+        // OpenClipboard/CloseClipboard critical section so we never hold the clipboard lock while
+        // running WIC image codecs, and never trigger unnecessary OS `CF_DIB` <-> `CF_DIBV5`
+        // synthesis or redundant `WM_RENDERFORMAT` callbacks when `"PNG"` (or the native DIB
+        // format) already decodes cleanly.
+        let (raw, image_candidates, first_image, mut snapshot_seq) = {
+            let _guard = OwnedReadClipboardGuard::open()?;
+            let available = enumerate_clipboard_formats();
+            if available.is_empty() {
                 return None;
             }
+            let has = |fmt: u32| fmt != 0 && available.contains(&fmt);
 
-            let html_bytes = is_format_available(formats.html)
+            let html_bytes = has(formats.html)
                 .then(|| read_clipboard_bytes(formats.html))
                 .flatten();
-            let rtf_bytes = is_format_available(formats.rtf)
+            let rtf_bytes = has(formats.rtf)
                 .then(|| read_clipboard_bytes(formats.rtf))
                 .flatten();
-            let text = if is_format_available(u32::from(CF_UNICODETEXT.0)) {
+            let text = if has(u32::from(CF_UNICODETEXT.0)) {
                 read_clipboard_utf16(u32::from(CF_UNICODETEXT.0))
-            } else if is_format_available(u32::from(CF_TEXT.0)) {
+            } else if has(u32::from(CF_TEXT.0)) {
                 read_clipboard_ansi(u32::from(CF_TEXT.0))
             } else {
                 None
             };
-            let url_raw = if is_format_available(formats.url_w) {
+            let url_raw = if has(formats.url_w) {
                 read_clipboard_utf16(formats.url_w)
-            } else if is_format_available(formats.url_a) {
+            } else if has(formats.url_a) {
                 read_clipboard_bytes(formats.url_a).map(|b| decode_nul_utf8(&b))
             } else {
                 None
             };
-            let files = if is_format_available(u32::from(CF_HDROP.0)) {
+            let files = if has(u32::from(CF_HDROP.0)) {
                 read_clipboard_hdrop()
             } else {
                 Vec::new()
             };
-            let png_bytes = is_format_available(formats.png)
-                .then(|| read_clipboard_bytes(formats.png))
-                .flatten();
-            let dibv5_bytes = is_format_available(u32::from(CF_DIBV5.0))
-                .then(|| read_clipboard_bytes(u32::from(CF_DIBV5.0)))
-                .flatten();
-            let dib_bytes = is_format_available(u32::from(CF_DIB.0))
-                .then(|| read_clipboard_bytes(u32::from(CF_DIB.0)))
-                .flatten();
-            let tiff_bytes = is_format_available(u32::from(CF_TIFF.0))
-                .then(|| read_clipboard_bytes(u32::from(CF_TIFF.0)))
-                .flatten();
 
-            RawClipboardRead {
-                html_bytes,
-                rtf_bytes,
-                text,
-                url_raw,
-                files,
-                png_bytes,
-                dibv5_bytes,
-                dib_bytes,
-                tiff_bytes,
-            }
+            let image_candidates = order_image_candidates(&available, formats.png);
+            let first_image = image_candidates.first().copied().and_then(|candidate| {
+                read_clipboard_bytes(candidate.format_id()).map(|bytes| (candidate, bytes))
+            });
+            // SAFETY: Clipboard is open; record the sequence number after pass 1 so any fallback
+            // image read can verify no concurrent writer replaced the clipboard in between.
+            let snapshot_seq = unsafe { GetClipboardSequenceNumber() };
+
+            (
+                RawClipboardRead {
+                    html_bytes,
+                    rtf_bytes,
+                    text,
+                    url_raw,
+                    files,
+                },
+                image_candidates,
+                first_image,
+                snapshot_seq,
+            )
         };
 
         let mut representations = Vec::new();
@@ -287,12 +288,35 @@ impl Pasteboard for WindowsPasteboard {
             representations.push(Representation::Files(raw.files));
         }
 
-        if let Some(image) = decode_best_image(
-            raw.png_bytes.as_deref(),
-            raw.dibv5_bytes.as_deref(),
-            raw.dib_bytes.as_deref(),
-            raw.tiff_bytes.as_deref(),
-        ) {
+        let mut image = first_image
+            .as_ref()
+            .and_then(|(candidate, bytes)| decode_image_candidate(*candidate, bytes));
+
+        if image.is_none() && image_candidates.len() > 1 {
+            for &candidate in &image_candidates[1..] {
+                let candidate_bytes = {
+                    let Some(_guard) = OwnedReadClipboardGuard::open() else {
+                        break;
+                    };
+                    // SAFETY: Clipboard is open; abort fallback if another writer superseded this
+                    // snapshot so we never mix formats across two different copies.
+                    if unsafe { GetClipboardSequenceNumber() } != snapshot_seq {
+                        break;
+                    }
+                    let bytes = read_clipboard_bytes(candidate.format_id());
+                    snapshot_seq = unsafe { GetClipboardSequenceNumber() };
+                    bytes
+                };
+                if let Some(bytes) = candidate_bytes
+                    && let Some(decoded) = decode_image_candidate(candidate, &bytes)
+                {
+                    image = Some(decoded);
+                    break;
+                }
+            }
+        }
+
+        if let Some(image) = image {
             representations.push(Representation::Image(image));
         }
 
@@ -508,10 +532,68 @@ struct RawClipboardRead {
     text: Option<String>,
     url_raw: Option<String>,
     files: Vec<PathBuf>,
-    png_bytes: Option<Vec<u8>>,
-    dibv5_bytes: Option<Vec<u8>>,
-    dib_bytes: Option<Vec<u8>>,
-    tiff_bytes: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageCandidate {
+    Png(u32),
+    DibV5,
+    Dib,
+    Tiff,
+}
+
+impl ImageCandidate {
+    fn format_id(self) -> u32 {
+        match self {
+            Self::Png(id) => id,
+            Self::DibV5 => u32::from(CF_DIBV5.0),
+            Self::Dib => u32::from(CF_DIB.0),
+            Self::Tiff => u32::from(CF_TIFF.0),
+        }
+    }
+}
+
+fn enumerate_clipboard_formats() -> Vec<u32> {
+    const MAX_FORMATS: usize = 4096;
+    let mut formats = Vec::new();
+    let mut current = 0u32;
+    while formats.len() < MAX_FORMATS {
+        // SAFETY: Caller holds `ClipboardGuard`.
+        current = unsafe { EnumClipboardFormats(current) };
+        if current == 0 {
+            break;
+        }
+        formats.push(current);
+    }
+    formats
+}
+
+/// Orders available clipboard image formats so [`WindowsPasteboard::read`] fetches at most one
+/// image format on the common path and avoids triggering unnecessary OS `CF_DIB` <-> `CF_DIBV5`
+/// synthesis or redundant delayed-rendering (`WM_RENDERFORMAT`) callbacks:
+/// 1. `"PNG"` first when present (compressed, lossless alpha, never OS-synthesized).
+/// 2. `CF_DIBV5` / `CF_DIB` next in their `EnumClipboardFormats` order, because Win32 lists
+///    explicitly placed (native) formats before OS-synthesized conversions.
+/// 3. `CF_TIFF` last.
+fn order_image_candidates(available: &[u32], png_format: u32) -> Vec<ImageCandidate> {
+    let mut candidates = Vec::with_capacity(4);
+    if png_format != 0 && available.contains(&png_format) {
+        candidates.push(ImageCandidate::Png(png_format));
+    }
+    let dibv5 = u32::from(CF_DIBV5.0);
+    let dib = u32::from(CF_DIB.0);
+    for &fmt in available {
+        if fmt == dibv5 && !candidates.contains(&ImageCandidate::DibV5) {
+            candidates.push(ImageCandidate::DibV5);
+        } else if fmt == dib && !candidates.contains(&ImageCandidate::Dib) {
+            candidates.push(ImageCandidate::Dib);
+        }
+    }
+    let tiff = u32::from(CF_TIFF.0);
+    if available.contains(&tiff) {
+        candidates.push(ImageCandidate::Tiff);
+    }
+    candidates
 }
 
 fn is_format_available(format: u32) -> bool {
@@ -519,7 +601,7 @@ fn is_format_available(format: u32) -> bool {
 }
 
 fn read_clipboard_dword_standalone(format: u32) -> Option<u32> {
-    let _guard = ClipboardGuard::open(None)?;
+    let _guard = OwnedReadClipboardGuard::open()?;
     let bytes = read_clipboard_bytes(format)?;
     if bytes.len() < 4 {
         return None;
@@ -527,35 +609,18 @@ fn read_clipboard_dword_standalone(format: u32) -> Option<u32> {
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-fn decode_best_image(
-    png: Option<&[u8]>,
-    dibv5: Option<&[u8]>,
-    dib: Option<&[u8]>,
-    tiff: Option<&[u8]>,
-) -> Option<Vec<u8>> {
-    if let Some(bytes) = png
-        && can_decode(bytes)
-    {
-        return Some(bytes.to_vec());
-    }
-    for candidate in [dibv5, dib].into_iter().flatten() {
-        if let Some(rgba) = decode_dib_32bpp(candidate)
-            && let Some(png) = encode_rgba_to_png(&rgba)
-        {
-            return Some(png);
-        }
-        if let Some(bmp) = dib_to_bmp_file(candidate)
-            && can_decode(&bmp)
-        {
-            return Some(bmp);
+fn decode_image_candidate(candidate: ImageCandidate, bytes: &[u8]) -> Option<Vec<u8>> {
+    match candidate {
+        ImageCandidate::Png(_) | ImageCandidate::Tiff => can_decode(bytes).then(|| bytes.to_vec()),
+        ImageCandidate::DibV5 | ImageCandidate::Dib => {
+            if let Some(rgba) = decode_dib_32bpp(bytes)
+                && let Some(png) = encode_rgba_to_png(&rgba)
+            {
+                return Some(png);
+            }
+            dib_to_bmp_file(bytes).filter(|bmp| can_decode(bmp))
         }
     }
-    if let Some(bytes) = tiff
-        && can_decode(bytes)
-    {
-        return Some(bytes.to_vec());
-    }
-    None
 }
 
 fn read_clipboard_bytes(format: u32) -> Option<Vec<u8>> {
@@ -889,6 +954,27 @@ impl Drop for TempMessageWindow {
             // SAFETY: `self.hwnd` was created on this thread by `TempMessageWindow::new`.
             let _ = unsafe { DestroyWindow(self.hwnd) };
         }
+    }
+}
+
+/// Opens the clipboard associated with a short-lived message-only window so Win32 retains the
+/// clipboard lock across `EnumClipboardFormats` and delayed-rendered `GetClipboardData` calls
+/// (passing `NULL` to `OpenClipboard` can drop the lock with `ERROR_CLIPBOARD_NOT_OPEN`).
+struct OwnedReadClipboardGuard {
+    // Rust drops struct fields in declaration order: `_guard` closes the clipboard before
+    // `_window` destroys the associated message-only window.
+    _guard: ClipboardGuard,
+    _window: TempMessageWindow,
+}
+
+impl OwnedReadClipboardGuard {
+    fn open() -> Option<Self> {
+        let window = TempMessageWindow::new()?;
+        let guard = ClipboardGuard::open(Some(window.hwnd))?;
+        Some(Self {
+            _guard: guard,
+            _window: window,
+        })
     }
 }
 
@@ -1380,5 +1466,226 @@ mod tests {
         assert_eq!(ansi_roundtrip.as_deref(), Some("Hello Legacy App"));
         assert_eq!(to_ansi_nul_bytes(""), Some(vec![0u8]));
         assert_eq!(to_ansi_nul_bytes("abc"), Some(b"abc\0".to_vec()));
+    }
+
+    #[test]
+    fn order_image_candidates_prefers_png_and_preserves_native_dib_order() {
+        let png_fmt = 49_464u32;
+        let dibv5 = u32::from(CF_DIBV5.0);
+        let dib = u32::from(CF_DIB.0);
+        let tiff = u32::from(CF_TIFF.0);
+
+        // Browser copy: PNG + native CF_DIBV5 + OS-synthesized CF_DIB -> PNG first, then CF_DIBV5.
+        assert_eq!(
+            order_image_candidates(&[png_fmt, dibv5, 49_389, 2, dib], png_fmt),
+            vec![
+                ImageCandidate::Png(png_fmt),
+                ImageCandidate::DibV5,
+                ImageCandidate::Dib,
+            ]
+        );
+
+        // Legacy CF_DIB-only copy: native CF_DIB precedes OS-synthesized CF_DIBV5 -> read CF_DIB
+        // first without forcing Windows `CF_DIB -> CF_DIBV5` synthesis.
+        assert_eq!(
+            order_image_candidates(&[dib, 2, dibv5], png_fmt),
+            vec![ImageCandidate::Dib, ImageCandidate::DibV5]
+        );
+
+        // Native CF_DIBV5 copy without PNG: CF_DIBV5 precedes OS-synthesized CF_DIB.
+        assert_eq!(
+            order_image_candidates(&[dibv5, 2, dib], png_fmt),
+            vec![ImageCandidate::DibV5, ImageCandidate::Dib]
+        );
+
+        // TIFF-only clipboard and unregistered PNG format ID (0).
+        assert_eq!(
+            order_image_candidates(&[tiff], 0),
+            vec![ImageCandidate::Tiff]
+        );
+    }
+
+    #[test]
+    fn read_short_circuits_delayed_render_image_formats_after_png() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_RENDERFORMAT;
+
+        let _lock = CLIPBOARD_TEST_LOCK.lock().unwrap();
+        let pb = WindowsPasteboard::system();
+        let formats = FormatIds::get();
+        let png = super::super::image::tests_support::sample("png");
+        let rgba = WindowsImageWriter.decode_rgba(&png).unwrap();
+        let dib = rgba_to_dibv5(&rgba).unwrap();
+        let html = encode_cf_html("<img src=\"https://example.com/a.png\"/>");
+
+        struct DelayedOwnerState {
+            html_fmt: u32,
+            png_fmt: u32,
+            html: Vec<u8>,
+            png: Vec<u8>,
+            dib: Vec<u8>,
+            rendered: Arc<Mutex<Vec<u32>>>,
+        }
+
+        unsafe extern "system" fn delayed_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            match msg {
+                WM_NCCREATE => {
+                    let create = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+                    if !create.lpCreateParams.is_null() {
+                        unsafe {
+                            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize)
+                        };
+                    }
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
+                WM_RENDERFORMAT => {
+                    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
+                        as *const DelayedOwnerState;
+                    if !ptr.is_null() {
+                        let state = unsafe { &*ptr };
+                        let fmt = wparam.0 as u32;
+                        state.rendered.lock().unwrap().push(fmt);
+                        if fmt == state.html_fmt {
+                            let _ = set_clipboard_bytes(fmt, &state.html);
+                        } else if fmt == state.png_fmt {
+                            let _ = set_clipboard_bytes(fmt, &state.png);
+                        } else if fmt == u32::from(CF_DIBV5.0) || fmt == u32::from(CF_DIB.0) {
+                            let _ = set_clipboard_bytes(fmt, &state.dib);
+                        }
+                    }
+                    LRESULT(0)
+                }
+                WM_NCDESTROY => {
+                    let ptr =
+                        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut DelayedOwnerState;
+                    if !ptr.is_null() {
+                        unsafe {
+                            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                            drop(Box::from_raw(ptr));
+                        }
+                    }
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
+                _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+            }
+        }
+
+        static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
+        const CLASS_NAME: PCWSTR = w!("CrossPasteDelayedRenderTestWindow");
+        CLASS_REGISTERED.get_or_init(|| {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(delayed_wnd_proc),
+                lpszClassName: CLASS_NAME,
+                ..Default::default()
+            };
+            unsafe { RegisterClassW(&wc) };
+        });
+
+        let rendered = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let html_fmt = formats.html;
+        let png_fmt = formats.png;
+        let png_expected = png.clone();
+        let state = Box::new(DelayedOwnerState {
+            html_fmt,
+            png_fmt,
+            html,
+            png,
+            dib,
+            rendered: rendered.clone(),
+        });
+        let state_ptr = Box::into_raw(state);
+        // Keep the delayed-render owner window on the calling thread so `GetClipboardData`
+        // dispatches `WM_RENDERFORMAT` synchronously into `delayed_wnd_proc` without hitting
+        // Win32's same-process cross-thread delayed-render restriction (`ERROR_CLIPBOARD_NOT_OPEN`).
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                CLASS_NAME,
+                w!("CrossPasteDelayedRenderTest"),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                Some(state_ptr.cast()),
+            )
+        }
+        .expect("create delayed-render owner window");
+
+        {
+            let _guard = ClipboardGuard::open(Some(hwnd)).expect("open clipboard for delayed");
+            unsafe { EmptyClipboard() }.expect("empty clipboard");
+            unsafe {
+                let _ = SetClipboardData(html_fmt, None);
+                let _ = SetClipboardData(png_fmt, None);
+                let _ = SetClipboardData(u32::from(CF_DIBV5.0), None);
+            }
+        }
+
+        let read = pb.read().expect("delayed-render read should succeed");
+
+        // Clear ownership before destroying the owner window so `WM_RENDERALLFORMATS` is not sent.
+        {
+            let win = TempMessageWindow::new().unwrap();
+            let _guard = ClipboardGuard::open(Some(win.hwnd)).unwrap();
+            let _ = unsafe { EmptyClipboard() };
+        }
+        let _ = unsafe { DestroyWindow(hwnd) };
+
+        let rendered_formats = rendered.lock().unwrap().clone();
+        let read_image = read.representations.iter().find_map(|r| match r {
+            Representation::Image(bytes) => Some(bytes.as_slice()),
+            _ => None,
+        });
+        assert_eq!(
+            read_image,
+            Some(png_expected.as_slice()),
+            "unexpected delayed-render read={read:?}, rendered={rendered_formats:?}, png_fmt={png_fmt}, html_fmt={html_fmt}"
+        );
+        assert!(rendered_formats.contains(&png_fmt));
+        assert!(
+            !rendered_formats.contains(&u32::from(CF_DIBV5.0)),
+            "CF_DIBV5 must not be rendered when PNG already succeeded: {rendered_formats:?}"
+        );
+        assert!(
+            !rendered_formats.contains(&u32::from(CF_DIB.0)),
+            "CF_DIB must not be rendered when PNG already succeeded: {rendered_formats:?}"
+        );
+    }
+
+    #[test]
+    fn read_falls_back_to_dibv5_when_png_is_corrupt() {
+        let _lock = CLIPBOARD_TEST_LOCK.lock().unwrap();
+        let pb = WindowsPasteboard::system();
+        let formats = FormatIds::get();
+        let png = super::super::image::tests_support::sample("png");
+        let rgba = WindowsImageWriter.decode_rgba(&png).unwrap();
+        let dibv5 = rgba_to_dibv5(&rgba).unwrap();
+
+        {
+            let win = TempMessageWindow::new().unwrap();
+            let _guard = ClipboardGuard::open(Some(win.hwnd)).unwrap();
+            unsafe { EmptyClipboard() }.unwrap();
+            assert!(set_clipboard_bytes(formats.png, b"not-a-valid-png"));
+            assert!(set_clipboard_bytes(u32::from(CF_DIBV5.0), &dibv5));
+        }
+
+        let read = pb.read().expect("fallback read should succeed");
+        let img = read
+            .representations
+            .iter()
+            .find_map(|r| match r {
+                Representation::Image(bytes) => Some(bytes.as_slice()),
+                _ => None,
+            })
+            .expect("corrupt PNG should fall back to CF_DIBV5");
+        assert_eq!(WindowsImageWriter.decode_rgba(img).unwrap(), rgba);
     }
 }
