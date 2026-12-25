@@ -11,11 +11,11 @@ use crosspaste_app::device::{
     device_id, device_name, is_same_app_instance_id, is_self_runtime_info, is_self_sync_info,
 };
 use crosspaste_app::net::client_api::sync::SyncClientApi;
+use crosspaste_app::net::manual_add::{ManualAddFetchOutcome, fetch_and_prepare_manual_add};
 use crosspaste_app::net::mdns::MdnsDiscovery;
 use crosspaste_app::net::sync_api::VersionRelation;
 use crosspaste_app::net::{
     HostAndPort, is_valid_host as app_is_valid_host, normalize_host as app_normalize_host,
-    resolve_hostname_to_ipv4s,
 };
 use crosspaste_app::pairing::acceptance_window::{
     DEFAULT_WINDOW_DURATION_MILLIS, WindowOpenSource,
@@ -40,9 +40,8 @@ use crate::notifications::{
 use crate::subscription::{dispatch_listener_blocking, wait_cancelled};
 
 use super::helpers::{
-    StickyDeviceGroups, fetch_manual_add_sync_info, filter_nearby_devices, map_pin_result,
-    map_refresh_result, map_start_result, prepare_manual_add_sync_info, runtime_info_to_paired_vm,
-    sync_info_to_nearby_vm,
+    StickyDeviceGroups, filter_nearby_devices, map_pin_result, map_refresh_result,
+    map_start_result, runtime_info_to_paired_vm, sync_info_to_nearby_vm,
 };
 use super::models::{
     AddDeviceOutcome, DeviceConnectState, DevicePlatformKind, DevicesListener, DevicesSnapshot,
@@ -686,37 +685,26 @@ impl DevicesService {
             ));
         }
 
-        let dialed_host = app_normalize_host(trimmed_host);
+        let target = HostAndPort::new(app_normalize_host(trimmed_host), port);
         let api = self.sync_client_api.clone();
         let local_app_id = self.app_info.app_instance_id.clone();
         let local_device_id = self.sync_manager.local_device_id();
         let mut host_cancel_rx = self.host_cancel_tx.subscribe();
-        let fetched = self.runtime.block_on(async {
+        let outcome = self.runtime.block_on(async {
             tokio::select! {
                 biased;
                 _ = wait_cancelled(&mut host_cancel_rx) => Err(UiError::HostStopped),
-                fetched = fetch_manual_add_sync_info(
-                    &dialed_host,
-                    port,
+                outcome = fetch_and_prepare_manual_add(
+                    &api,
                     &local_app_id,
                     &local_device_id,
-                    move |target| {
-                        let api = api.clone();
-                        async move { api.sync_info_with_remote_addr(&target).await.ok() }
-                    },
-                    |name| async move { resolve_hostname_to_ipv4s(&name).await },
-                ) => Ok(fetched),
+                    &target,
+                ) => Ok(outcome),
             }
         })?;
 
-        match fetched {
-            Some(sync_info)
-                if is_self_sync_info(
-                    &self.app_info.app_instance_id,
-                    &self.sync_manager.local_device_id(),
-                    &sync_info,
-                ) =>
-            {
+        match outcome {
+            ManualAddFetchOutcome::SelfDevice => {
                 let title = self.localization.translate("add_device_failed", &[]);
                 let message = self.localization.translate("add_device_check_address", &[]);
                 self.notifications.send(
@@ -727,11 +715,11 @@ impl DevicesService {
                 );
                 Err(UiError::InvalidInput("cannot add this device".to_owned()))
             }
-            Some(sync_info) if !sync_info.endpoint_info.host_info_list.is_empty() => {
-                let effective_sync_info = prepare_manual_add_sync_info(sync_info, &dialed_host);
+            ManualAddFetchOutcome::Ready(effective_sync_info) => {
+                let effective_sync_info = *effective_sync_info;
                 let peer_id = effective_sync_info.app_info.app_instance_id.clone();
                 let mut host_cancel_rx = self.host_cancel_tx.subscribe();
-                let outcome = self.runtime.block_on(async {
+                let upsert_outcome = self.runtime.block_on(async {
                     tokio::select! {
                         biased;
                         _ = wait_cancelled(&mut host_cancel_rx) => Err(UiError::HostStopped),
@@ -740,7 +728,7 @@ impl DevicesService {
                             .upsert_unpaired_sync_info(&effective_sync_info) => Ok(outcome),
                     }
                 })?;
-                match outcome {
+                match upsert_outcome {
                     UpsertUnpairedOutcome::Inserted | UpsertUnpairedOutcome::UpdatedUnverified => {
                         self.sync_manager.to_verify(&peer_id);
                     }
@@ -752,7 +740,7 @@ impl DevicesService {
                 }
                 Ok(AddDeviceOutcome::Added)
             }
-            Some(_) => {
+            ManualAddFetchOutcome::NotDiscoverable => {
                 let title = self.localization.translate("add_device_failed", &[]);
                 let message = self
                     .localization
@@ -765,7 +753,7 @@ impl DevicesService {
                 );
                 Ok(AddDeviceOutcome::NotDiscoverable)
             }
-            None => {
+            ManualAddFetchOutcome::Unreachable => {
                 // Match Kotlin `AddDeviceDialog.kt`: the proactive banner already explains a
                 // likely-blocking Windows network, so only fall back to the generic IP/firewall
                 // toast when discovery does not look blocked.

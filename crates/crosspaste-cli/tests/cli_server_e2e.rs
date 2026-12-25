@@ -1032,8 +1032,13 @@ mod unix_pty_e2e {
         output: Vec<u8>,
     }
 
+    static PTY_SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
     impl PtyChild {
         fn spawn(bin: &str, args: &[&str], envs: &[(&str, &str)], cols: u16, rows: u16) -> Self {
+            // Serialize `openpty` + `fork`/`exec` and mark PTY fds `FD_CLOEXEC` so concurrent
+            // test threads cannot inherit each other's master/slave descriptors across `fork()`.
+            let _spawn_guard = PTY_SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let mut master_fd: libc::c_int = -1;
             let mut slave_fd: libc::c_int = -1;
             #[cfg(target_os = "linux")]
@@ -1063,6 +1068,10 @@ mod unix_pty_e2e {
                 )
             };
             assert_eq!(rc, 0, "openpty failed");
+            unsafe {
+                let _ = libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                let _ = libc::fcntl(slave_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
             let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
             let slave_in = unsafe { OwnedFd::from_raw_fd(slave_fd) };
             let slave_out = slave_in.try_clone().unwrap();
@@ -1363,4 +1372,317 @@ mod unix_pty_e2e {
 
         host.shutdown();
     }
+
+    #[test]
+    fn pair_cli_address_flag_and_positional_route_through_running_daemon() {
+        use crosspaste_app::cli::CliEndpoint;
+        use crosspaste_app::cli::api::{
+            CliPairInitiateRequest, CliPairSessionDto, CliPairSubmitRequest, CliPairSubmitResultDto,
+        };
+
+        let bin = env!("CARGO_BIN_EXE_crosspaste");
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let seen_addresses = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_for_route = seen_addresses.clone();
+
+        let (port, server_task) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let app = axum::Router::new()
+                .route(
+                    "/cli/status",
+                    axum::routing::get(|| async {
+                        axum::Json(CliStatusDto {
+                            app_version: "3.0.0".into(),
+                            app_instance_id: "pair-mock-daemon".into(),
+                            api_version: CLI_API_VERSION,
+                            port: 13129,
+                            pasteboard_listening: false,
+                            device_count: 0,
+                            paste_count: 0,
+                        })
+                    }),
+                )
+                .route(
+                    "/cli/pair/initiate",
+                    axum::routing::post(
+                        move |axum::Json(req): axum::Json<CliPairInitiateRequest>| {
+                            let seen = seen_for_route.clone();
+                            async move {
+                                assert!(req.app_instance_id.is_none());
+                                let addr = req.address.expect("address must be sent");
+                                seen.lock().unwrap().push(addr);
+                                axum::Json(CliPairSessionDto {
+                                    session_id: "sess-manual-1".into(),
+                                    app_instance_id: "remote-peer-1".into(),
+                                    device_name: "Remote\x1b[31mServer".into(),
+                                    credential_type: "V3_PIN".into(),
+                                    peer_fingerprint: Some("ABCD-1234".into()),
+                                    pin_expires_at: None,
+                                })
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/cli/pair/submit",
+                    axum::routing::post(
+                        |axum::Json(req): axum::Json<CliPairSubmitRequest>| async move {
+                            assert_eq!(req.session_id, "sess-manual-1");
+                            assert_eq!(req.code, "123456");
+                            axum::Json(CliPairSubmitResultDto {
+                                paired: true,
+                                retryable: false,
+                                message: "Paired with Remote\x1b[31mServer.".into(),
+                            })
+                        },
+                    ),
+                );
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (port, task)
+        });
+
+        let endpoint = CliEndpoint {
+            pid: i64::from(std::process::id()),
+            socket_path: format!("tcp://127.0.0.1:{port}"),
+            api_version: CLI_API_VERSION,
+            app_instance_id: "pair-mock-daemon".into(),
+            auth_token: None,
+        };
+        std::fs::write(
+            dir.path().join(CLI_ENDPOINT_FILE_NAME),
+            serde_json::to_string(&endpoint).unwrap(),
+        )
+        .unwrap();
+        let user_dir = dir.path().to_string_lossy().into_owned();
+
+        // 1. `--address host:port` routes through running daemon and sanitizes untrusted peer name.
+        let mut pty_flag = PtyChild::spawn(
+            bin,
+            &["pair", "--address", "10.20.0.5:13200"],
+            &[("CROSSPASTE_USER_DATA_DIR", &user_dir), ("NO_COLOR", "1")],
+            80,
+            24,
+        );
+        assert!(pty_flag.wait_for_output("Enter the PIN", Duration::from_secs(5)));
+        pty_flag.send(b"123456\r");
+        let (code, output) = pty_flag.wait_exit(Duration::from_secs(5));
+        assert_eq!(code, Some(0), "output: {output:?}");
+        assert!(
+            output.contains("Paired with Remote[31mServer."),
+            "output: {output:?}"
+        );
+        assert!(
+            !output.contains("\x1b[31m"),
+            "ANSI escape from peer name must be stripped: {output:?}"
+        );
+
+        // 2. Positional `crosspaste pair <host[:port]>` also routes through running daemon.
+        let mut pty_pos = PtyChild::spawn(
+            bin,
+            &["pair", "ubuntu.orb.local"],
+            &[("CROSSPASTE_USER_DATA_DIR", &user_dir), ("NO_COLOR", "1")],
+            80,
+            24,
+        );
+        assert!(pty_pos.wait_for_output("Enter the PIN", Duration::from_secs(5)));
+        pty_pos.send(b"123456\r");
+        let (code, output) = pty_pos.wait_exit(Duration::from_secs(5));
+        assert_eq!(code, Some(0), "output: {output:?}");
+
+        assert_eq!(
+            seen_addresses.lock().unwrap().as_slice(),
+            &["10.20.0.5:13200", "ubuntu.orb.local"]
+        );
+
+        server_task.abort();
+    }
+}
+
+#[test]
+fn devices_add_and_pair_address_cli_validation_and_old_daemon_handling() {
+    use crosspaste_app::cli::CliEndpoint;
+    use crosspaste_app::cli::api::CliDeviceAddResultDto;
+
+    let bin = env!("CARGO_BIN_EXE_crosspaste");
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Invalid address syntax fails locally with exit code 2 (without needing a running daemon).
+    for args in [
+        vec!["devices", "add", "192.168.1.1:0"],
+        vec!["devices", "add", "http://192.168.1.1:13129"],
+        vec!["devices", "add", "[::1]:13129"],
+        vec!["pair", "--address", "192.168.1.1:99999"],
+        vec!["pair", "http://bad.local"],
+    ] {
+        let out = Command::new(bin)
+            .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected usage error for {args:?}; stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. Valid `pair --address` or `pair <host>` without TTY exits 2 (requires interactive terminal).
+    for args in [
+        vec!["pair", "--address", "192.168.1.20"],
+        vec!["pair", "192.168.1.20:13129"],
+    ] {
+        let out = Command::new(bin)
+            .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("interactive terminal"),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 3. Running an old API v3 daemon produces a clean upgrade message on `devices add`.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (v3_port, v3_task) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().route(
+            "/cli/status",
+            axum::routing::get(|| async {
+                axum::Json(CliStatusDto {
+                    app_version: "2.4.0".into(),
+                    app_instance_id: "old-v3-daemon".into(),
+                    api_version: 3,
+                    port: 13129,
+                    pasteboard_listening: false,
+                    device_count: 0,
+                    paste_count: 0,
+                })
+            }),
+        );
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (port, task)
+    });
+    let v3_endpoint = CliEndpoint {
+        pid: i64::from(std::process::id()),
+        socket_path: format!("tcp://127.0.0.1:{v3_port}"),
+        api_version: 3,
+        app_instance_id: "old-v3-daemon".into(),
+        auth_token: None,
+    };
+    std::fs::write(
+        dir.path().join(CLI_ENDPOINT_FILE_NAME),
+        serde_json::to_string(&v3_endpoint).unwrap(),
+    )
+    .unwrap();
+    let old_add = Command::new(bin)
+        .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+        .args(["devices", "add", "10.20.0.5:13129"])
+        .output()
+        .unwrap();
+    assert_eq!(old_add.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&old_add.stderr).contains("too old"),
+        "stderr: {}",
+        String::from_utf8_lossy(&old_add.stderr)
+    );
+    v3_task.abort();
+
+    // 4. `devices add` against a live v4 mock daemon prints sanitized output and valid `--json`.
+    let (v4_port, v4_task) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new()
+            .route(
+                "/cli/status",
+                axum::routing::get(|| async {
+                    axum::Json(CliStatusDto {
+                        app_version: "3.0.0".into(),
+                        app_instance_id: "v4-daemon".into(),
+                        api_version: CLI_API_VERSION,
+                        port: 13129,
+                        pasteboard_listening: false,
+                        device_count: 0,
+                        paste_count: 0,
+                    })
+                }),
+            )
+            .route(
+                "/cli/devices/add",
+                axum::routing::post(|| async {
+                    axum::Json(CliDeviceAddResultDto {
+                        app_instance_id: "remote-id-1".into(),
+                        device_name: "Evil\x1b]0;pwn\x07Box".into(),
+                        platform: "Linux".into(),
+                        app_version: "3.0.0".into(),
+                        host: "10.20.0.5".into(),
+                        port: 13129,
+                        connect_state: 4,
+                        already_paired: false,
+                        message: "Added".into(),
+                    })
+                }),
+            );
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (port, task)
+    });
+    let v4_endpoint = CliEndpoint {
+        pid: i64::from(std::process::id()),
+        socket_path: format!("tcp://127.0.0.1:{v4_port}"),
+        api_version: CLI_API_VERSION,
+        app_instance_id: "v4-daemon".into(),
+        auth_token: None,
+    };
+    std::fs::write(
+        dir.path().join(CLI_ENDPOINT_FILE_NAME),
+        serde_json::to_string(&v4_endpoint).unwrap(),
+    )
+    .unwrap();
+
+    let human = Command::new(bin)
+        .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+        .env("NO_COLOR", "1")
+        .args(["devices", "add", "10.20.0.5"])
+        .output()
+        .unwrap();
+    assert!(
+        human.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    let stderr = String::from_utf8_lossy(&human.stderr);
+    assert!(stdout.contains("Evil]0;pwnBox"), "stdout: {stdout:?}");
+    assert!(!stdout.contains('\x1b'), "ESC leaked in stdout: {stdout:?}");
+    assert!(
+        stderr.contains("crosspaste pair --target remote-id-1"),
+        "stderr: {stderr:?}"
+    );
+
+    let json_out = Command::new(bin)
+        .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+        .args(["--json", "devices", "add", "10.20.0.5"])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let parsed: CliDeviceAddResultDto = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed.app_instance_id, "remote-id-1");
+    assert_eq!(parsed.port, 13129);
+    assert!(!parsed.already_paired);
+
+    v4_task.abort();
 }

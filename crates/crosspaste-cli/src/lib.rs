@@ -4,7 +4,6 @@
 pub mod commands;
 pub mod discovery;
 pub mod format;
-pub mod pair_command;
 pub mod pick;
 pub mod pin_display;
 pub mod send_command;

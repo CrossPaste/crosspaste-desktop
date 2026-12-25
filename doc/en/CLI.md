@@ -34,10 +34,11 @@ The CLI binary is bundled with every desktop package. What differs per platform 
 | `edit [id]` | Open the most recent paste (or a specific paste by ID) in `$VISUAL`/`$EDITOR` and update it in place: the paste keeps its ID, type, and tags. HTML/RTF edit their source markup and stay HTML/RTF, links edit the URL, colors edit the `#RRGGBBAA` value. Saving without changes updates nothing. Like editing inside the app, the change is not re-synced to devices that already received the original. |
 | `delete <id>` | Delete a paste by ID. |
 | `devices` | List paired devices and their connection state. |
+| `devices add <host[:port]>` | Manually add or refresh a device by IPv4 address or hostname (default port `13129`), for networks without mDNS (containers, VMs/NAT, routed servers, VPNs) or to update a paired device's address. |
 | `devices remove <id>` | Unpair a device (a unique prefix of its app instance id is enough); it stops syncing until paired again. |
 | `devices block <id>` | Hide a nearby unpaired device from discovery (same as Block on the Devices page, a unique prefix is enough). |
 | `devices unblock <id>` | Let a blocked device show up in discovery again (requires the full app instance id). |
-| `pair` | Pair with a nearby device by entering the code it displays (see [Pairing from the terminal](#pairing-from-the-terminal)). |
+| `pair` | Pair with a nearby device, or connect directly with `--address <host[:port]>` (or positional `<host[:port]>`) when mDNS is unavailable (see [Pairing from the terminal](#pairing-from-the-terminal)). |
 | `token` | Show this device's 6-digit pairing code while another device is pairing with it — the acceptor-side counterpart of `pair`, needed when this machine runs the headless daemon. `--wait` blocks until a pairing request arrives (`--timeout` seconds, default 600). |
 | `config` | View configuration; `config set <key> <value>` changes it. |
 | `tags` | Manage paste tags (`create`, `delete`). |
@@ -139,13 +140,30 @@ fi
 
 `crosspaste pair` pairs this machine with another CrossPaste device without touching the UI — the flow every other sync feature builds on:
 
-1. The command lists nearby unpaired devices discovered on the local network (plus devices that are already known but not yet trusted). Pick one by number, or skip the list with `--target <app-instance-id>`.
+1. The command lists nearby unpaired devices discovered on the local network (plus devices that are already known but not yet trusted). Pick one by number, skip the list with `--target <app-instance-id>`, or connect directly to an IPv4 address or hostname with `--address <host[:port]>` (shorthand: `crosspaste pair <host[:port]>`; port defaults to `13129`).
 2. The target device displays a 6-digit code — in the app UI on desktop and mobile, or via `crosspaste token` when the target runs the headless daemon. Confirm on that device if it asks.
 3. Type the code in the terminal (input is hidden). On success the two devices trust each other and start syncing.
 
 Pairing is a human confirmation by design, so `pair` requires an interactive terminal — piping input into it is a usage error. You get up to 5 code attempts per session; on normal exit the CLI cancels an in-progress session, and a session orphaned by an interrupt (Ctrl-C) is reclaimed by a server-side timeout.
 
-If the device list comes up empty, make sure CrossPaste is running on the other device, both machines are on the same network, and multicast/mDNS traffic is not blocked by a firewall.
+If the device list comes up empty, make sure CrossPaste is running on the other device, both machines are on the same network, and multicast/mDNS traffic is not blocked by a firewall — or connect directly by address as shown below.
+
+### Pairing without mDNS (containers, VMs, routed networks, VPNs)
+
+When multicast DNS cannot cross between devices — for example a Docker container, an OrbStack/utility VM behind NAT, a remote server on a routed subnet, or a Tailscale/WireGuard link — supply the peer's IPv4 address or hostname directly (`<host>[:port]`, port defaults to `13129`):
+
+```sh
+# Pair directly through the running daemon or desktop app:
+crosspaste pair --address 10.20.0.5            # default port 13129
+crosspaste pair --address ubuntu.orb.local:13200
+crosspaste pair 10.20.0.5:13129                # positional shorthand
+
+# Or add/update the device first without starting interactive pairing
+# (also reconnects an already-paired device whose IP or port changed):
+crosspaste devices add 10.20.0.5:13129
+```
+
+Make sure the target device has "Discoverable by new devices" (`sync.enableDiscovery`) enabled and its TCP port is reachable.
 
 ### Pairing with a headless daemon
 
@@ -155,9 +173,11 @@ When the device being paired *with* has no screen — it runs the headless daemo
 # On the daemon machine (e.g. over SSH), before or during pairing:
 crosspaste token --wait
 
-# On the other machine, start pairing as usual (terminal or app UI),
-# then type the code the daemon machine printed.
+# On the other machine, start pairing (by mDNS discovery, or directly by address
+# when mDNS is unavailable), then type the code the daemon machine printed.
 crosspaste pair
+# or without mDNS:
+crosspaste pair --address <daemon-host>[:port]
 ```
 
 The code goes to stdout on its own line (`CODE=$(crosspaste token)` works in scripts); all explanatory text goes to stderr. Without `--wait` the command reports the code only if a pairing attempt is already in progress, and exits with code 1 otherwise.
@@ -253,7 +273,7 @@ Then `launchctl load ~/Library/LaunchAgents/com.crosspaste.daemon.plist`.
   - macOS `launchd` LaunchAgent: add `StandardErrorPath` in the plist if you want stderr captured to a file.
   - On-demand auto-launch from the CLI discards the child process's `stderr`; stop the background instance and run it in the foreground or under systemd/launchd when diagnosing startup or sync issues.
 - A second instance refuses to start with an error on stderr and a non-zero exit — that includes trying to start the daemon while the desktop app is running (the GUI and the daemon are one peer per user).
-- Device discovery needs mDNS/multicast on the local network; if `crosspaste pair` finds nothing, check the firewall and that both machines share a network segment.
+- Automatic device discovery needs mDNS/multicast on the local network; if `crosspaste pair` finds nothing (for example in containers, VMs, or routed networks), check the firewall or connect directly with `crosspaste pair --address <host[:port]>` (or `crosspaste devices add <host[:port]>`).
 
 ## Shell completion
 

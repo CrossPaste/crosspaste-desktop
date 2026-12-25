@@ -1,52 +1,14 @@
-//! Direct and foreground headless service commands (`--headless`, `pair <host>`, `send-file`).
+//! Direct and foreground headless service commands (`--headless`, `send-file`).
 
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-use crosspaste_app::app_module::open_with_logging;
 use crosspaste_app::bootstrap;
-use crosspaste_app::net::HostAndPort;
 use crosspaste_app::{LaunchMode, ServiceHost, ServiceHostError};
 
-use crate::{pair_command, pin_display, send_command};
+use crate::{pin_display, send_command};
 
 use super::{EXIT_ERROR, EXIT_OK, EXIT_USAGE, SendFileArgs};
-
-pub(super) fn run_direct_pair(target: &str) -> ExitCode {
-    let to: HostAndPort = match pair_command::parse_target(target) {
-        Ok(to) => to,
-        Err(err) => {
-            eprintln!("Error: {err}");
-            return ExitCode::from(EXIT_USAGE);
-        }
-    };
-    let runtime = match tokio::runtime::Runtime::new() {
-        Ok(rt) => rt,
-        Err(err) => {
-            eprintln!("Error: failed to start the async runtime: {err}");
-            return ExitCode::from(EXIT_ERROR);
-        }
-    };
-    let bootstrap = match bootstrap::bootstrap() {
-        Ok(b) => b,
-        Err(err) => {
-            eprintln!("Error: CrossPaste failed to bootstrap: {err}");
-            return ExitCode::from(EXIT_ERROR);
-        }
-    };
-    runtime.block_on(async move {
-        let Some(app) = open_with_logging(bootstrap) else {
-            return ExitCode::from(EXIT_ERROR);
-        };
-        match pair_command::run_pair(&app, &to).await {
-            Ok(()) => ExitCode::from(EXIT_OK),
-            Err(err) => {
-                eprintln!("{err}");
-                ExitCode::from(EXIT_ERROR)
-            }
-        }
-    })
-}
 
 pub(super) fn run_direct_send_file(args: SendFileArgs) -> ExitCode {
     let parsed = match send_command::parse([

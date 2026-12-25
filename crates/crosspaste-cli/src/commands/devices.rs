@@ -4,8 +4,9 @@ use std::io::{self, BufRead, Write};
 use std::time::Duration;
 
 use crosspaste_app::cli::api::{
-    CliDeviceDto, CliMessageDto, CliNearbyDeviceDto, CliPairCancelRequest, CliPairInitiateRequest,
-    CliPairSessionDto, CliPairSubmitRequest, CliPairSubmitResultDto, CliPairTokenDto,
+    CliDeviceAddRequest, CliDeviceAddResultDto, CliDeviceDto, CliMessageDto, CliNearbyDeviceDto,
+    CliPairCancelRequest, CliPairInitiateRequest, CliPairSessionDto, CliPairSubmitRequest,
+    CliPairSubmitResultDto, CliPairTokenDto,
 };
 
 use crate::format::{
@@ -19,10 +20,19 @@ use super::{
     colorize, print_json, print_message, run_cli,
 };
 
+const ADD_DEVICE_TIMEOUT: Duration = Duration::from_secs(25);
 const NEARBY_TIMEOUT: Duration = Duration::from_secs(20);
-const INITIATE_TIMEOUT: Duration = Duration::from_secs(30);
+const INITIATE_TIMEOUT: Duration = Duration::from_secs(35);
 const SUBMIT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_CODE_ATTEMPTS: usize = 5;
+const MANUAL_ADDRESS_MIN_API_VERSION: i32 = 4;
+
+#[derive(Debug, Clone)]
+pub(super) enum PairTarget {
+    Interactive,
+    InstanceId(String),
+    Address(String),
+}
 
 pub(super) async fn cmd_devices(ctx: CliRunContext, args: DevicesArgs) -> u8 {
     match args.subcommand {
@@ -63,6 +73,57 @@ pub(super) async fn cmd_devices(ctx: CliRunContext, args: DevicesArgs) -> u8 {
                     }
                 }
                 Ok(EXIT_OK)
+            })
+            .await
+        }
+        Some(DevicesSubcommand::Add { address }) => {
+            run_cli(ctx, false, |client| {
+                let address = address.clone();
+                async move {
+                    if client.endpoint().api_version < MANUAL_ADDRESS_MIN_API_VERSION {
+                        eprintln!(
+                            "Error: The running CrossPaste app is too old for this command; update it first."
+                        );
+                        return Ok(EXIT_ERROR);
+                    }
+                    let body = serde_json::to_string(&CliDeviceAddRequest { address })
+                        .map_err(|e| CliClientError::Other(e.to_string()))?;
+                    let result: CliDeviceAddResultDto = match client
+                        .post_json("/cli/devices/add", &body, Some(ADD_DEVICE_TIMEOUT))
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(CliClientError::Http {
+                            status: 404,
+                            has_server_message: false,
+                            ..
+                        }) => {
+                            eprintln!(
+                                "Error: The running CrossPaste app is too old for this command; update it first."
+                            );
+                            return Ok(EXIT_ERROR);
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if ctx.json {
+                        print_json(&result);
+                    } else {
+                        let name = sanitize_terminal_text(&result.device_name);
+                        let id = sanitize_terminal_text(&result.app_instance_id);
+                        let host = sanitize_terminal_text(&result.host);
+                        let state = style_connect_state(result.connect_state);
+                        if result.already_paired {
+                            println!(
+                                "Updated address for paired device '{name}' ({id}) at {host}:{} ({state}).",
+                                result.port
+                            );
+                        } else {
+                            println!("Added '{name}' ({id}) at {host}:{} ({state}).", result.port);
+                            eprintln!("Run `crosspaste pair --target {id}` to complete pairing.");
+                        }
+                    }
+                    Ok(EXIT_OK)
+                }
             })
             .await
         }
@@ -155,26 +216,65 @@ fn style_connect_state(state: i32) -> String {
     colorize(name, ansi)
 }
 
-pub(super) async fn cmd_pair(ctx: CliRunContext, target: Option<String>) -> u8 {
+pub(super) async fn cmd_pair(ctx: CliRunContext, target: PairTarget) -> u8 {
     run_cli(ctx, false, |client| {
         let target = target.clone();
         async move {
-            let target_id = match target {
-                Some(id) => id,
-                None => match select_pair_device(&client).await? {
-                    Some(id) => id,
+            let (init_request, by_address) = match target {
+                PairTarget::Address(address) => {
+                    if client.endpoint().api_version < MANUAL_ADDRESS_MIN_API_VERSION {
+                        eprintln!(
+                            "Error: The running CrossPaste app is too old for pairing by address; update it first."
+                        );
+                        return Ok(EXIT_ERROR);
+                    }
+                    (
+                        CliPairInitiateRequest {
+                            app_instance_id: None,
+                            address: Some(address),
+                        },
+                        true,
+                    )
+                }
+                PairTarget::InstanceId(id) => (
+                    CliPairInitiateRequest {
+                        app_instance_id: Some(id),
+                        address: None,
+                    },
+                    false,
+                ),
+                PairTarget::Interactive => match select_pair_device(&client).await? {
+                    Some(id) => (
+                        CliPairInitiateRequest {
+                            app_instance_id: Some(id),
+                            address: None,
+                        },
+                        false,
+                    ),
                     None => return Ok(EXIT_ERROR),
                 },
             };
 
             eprintln!("Contacting the device...");
-            let init_body = serde_json::to_string(&CliPairInitiateRequest {
-                app_instance_id: target_id,
-            })
-            .map_err(|e| CliClientError::Other(e.to_string()))?;
-            let session: CliPairSessionDto = client
+            let init_body = serde_json::to_string(&init_request)
+                .map_err(|e| CliClientError::Other(e.to_string()))?;
+            let session: CliPairSessionDto = match client
                 .post_json("/cli/pair/initiate", &init_body, Some(INITIATE_TIMEOUT))
-                .await?;
+                .await
+            {
+                Ok(session) => session,
+                Err(CliClientError::Http {
+                    status: 400 | 404 | 422,
+                    has_server_message: false,
+                    ..
+                }) if by_address => {
+                    eprintln!(
+                        "Error: The running CrossPaste app is too old for pairing by address; update it first."
+                    );
+                    return Ok(EXIT_ERROR);
+                }
+                Err(err) => return Err(err),
+            };
 
             let code_label = if session.credential_type == "V3_PIN" {
                 "PIN"
@@ -225,12 +325,12 @@ pub(super) async fn cmd_pair(ctx: CliRunContext, target: Option<String>) -> u8 {
                     if ctx.json {
                         print_json(&result);
                     } else {
-                        println!("{}", result.message);
+                        println!("{}", sanitize_terminal_text(&result.message));
                     }
                     paired = true;
                     break;
                 }
-                eprintln!("{}", result.message);
+                eprintln!("{}", sanitize_terminal_text(&result.message));
                 if !result.retryable {
                     break;
                 }
@@ -297,7 +397,7 @@ async fn select_pair_device(client: &CliClient) -> Result<Option<String>, CliCli
 
     if candidates.is_empty() {
         eprintln!(
-            "Error: No devices available for pairing. Make sure CrossPaste is running on the other device and both are on the same network."
+            "Error: No devices available for pairing. Make sure CrossPaste is running on the other device and both are on the same network, or specify an address directly with 'crosspaste pair --address <host[:port]>'."
         );
         return Ok(None);
     }
