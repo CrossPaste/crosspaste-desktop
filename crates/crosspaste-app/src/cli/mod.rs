@@ -8,6 +8,7 @@ pub mod image_transcoder;
 pub mod pairing;
 pub mod plugin_api;
 pub mod plugin_routing;
+pub mod plugins;
 pub mod routing;
 pub mod server;
 pub mod watch;

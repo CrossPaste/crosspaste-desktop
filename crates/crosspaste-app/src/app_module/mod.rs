@@ -449,6 +449,7 @@ impl AppModule {
         // change count without capturing or writing remote pastes.
         self.paste.start_pasteboard();
         let sync_state = self.sync.start_with_mode(mode, &self.storage).await?;
+        self.control.install_bundled_plugins().await;
         let cli_endpoint = self
             .control
             .start_cli_server(mode, self.paste.pasteboard_service.is_some())

@@ -111,6 +111,8 @@ impl ControlSubsystem {
             paste_release_service: paste.paste_release_service.clone(),
             paste_tag_dao: storage.paste_tag_dao.clone(),
             open_graph_scheduler: paste.open_graph_scheduler.clone(),
+            plugin_repository: plugin_repository.clone(),
+            plugin_supervisor: plugin_supervisor.clone(),
             sync_manager: sync.sync_manager.clone(),
             sync_runtime_info_dao: storage.sync_runtime_info_dao.clone(),
             user_data_path_provider: storage.user_data_path_provider.clone(),
@@ -182,11 +184,14 @@ impl ControlSubsystem {
         self.plugin_supervisor.stop().await;
     }
 
-    pub(super) fn spawn_plugin_init(&mut self) {
+    pub(super) async fn install_bundled_plugins(&self) {
         let bundled_installer = self.bundled_plugin_installer.clone();
+        let _ = tokio::task::spawn_blocking(move || bundled_installer.install()).await;
+    }
+
+    pub(super) fn spawn_plugin_init(&mut self) {
         let plugin_repository = self.plugin_repository.clone();
         self.plugin_init_task = Some(tokio::spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || bundled_installer.install()).await;
             plugin_repository.reload().await;
         }));
     }

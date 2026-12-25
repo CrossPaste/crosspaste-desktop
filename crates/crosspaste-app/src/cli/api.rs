@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 /// - 2: `GET /cli/paste/{id}/image` raw-RGBA transcode endpoint (sixel support).
 /// - 3: `GET /cli/pair/token` acceptor-side pairing code endpoint.
 /// - 4: `POST /cli/devices/add` manual `host[:port]` add and address-based `POST /cli/pair/initiate`.
-pub const CLI_API_VERSION: i32 = 4;
+/// - 5: `/cli/plugins` management endpoints (`list`, `enable`, `disable`, `restart`).
+pub const CLI_API_VERSION: i32 = 5;
 
 /// Response headers carrying the exact dimensions of a transcoded image.
 pub const CLI_IMAGE_WIDTH_HEADER: &str = "X-Image-Width";
@@ -267,4 +268,90 @@ pub struct CliPairRequestDto {
 pub struct CliPairTokenDto {
     #[serde(default)]
     pub requests: Vec<CliPairRequestDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliPluginProblemDto {
+    pub code: String,
+    pub detail: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliServicePluginStateDto {
+    pub state: String,
+    #[serde(default)]
+    pub status_message: Option<String>,
+    #[serde(default)]
+    pub permission_hint: Option<String>,
+    #[serde(default)]
+    pub has_settings_ui: bool,
+    #[serde(default)]
+    pub restart_count: u32,
+    #[serde(default)]
+    pub can_restart: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_stderr: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliPluginDto {
+    pub directory_name: String,
+    pub directory_path: String,
+    pub id: Option<String>,
+    pub version: Option<String>,
+    pub name: String,
+    pub runtime: String,
+    pub enabled: bool,
+    pub runnable: bool,
+    pub toggleable: bool,
+    #[serde(default)]
+    pub headless: bool,
+    #[serde(default)]
+    pub paste_types: Vec<String>,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub actions: Vec<String>,
+    #[serde(default)]
+    pub missing_requirements: Vec<String>,
+    #[serde(default)]
+    pub problem: Option<CliPluginProblemDto>,
+    #[serde(default)]
+    pub service: Option<CliServicePluginStateDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliPluginListDto {
+    pub plugins_directory: String,
+    pub plugins: Vec<CliPluginDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliPluginEnableRequest {
+    pub id: String,
+    pub version: String,
+    pub runtime: String,
+    #[serde(default)]
+    pub paste_types: Vec<String>,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliPluginActionResultDto {
+    pub plugin: CliPluginDto,
+    pub message: String,
 }

@@ -16,6 +16,7 @@ use crosspaste_core::paste::search_content::create_search_terms;
 use crosspaste_core::paste::{PasteData, PasteItem, PasteType, create, paste_state, reader};
 use crosspaste_crypto::pairing::key_schedule::constant_time_equals;
 use crosspaste_platform::image::ImageWriter;
+use crosspaste_plugin::{PluginRepository, ServicePluginSupervisor};
 use crosspaste_storage::paste::files::{clear_rendering_files, get_file_paths};
 use crosspaste_storage::paste::{PasteSearch, SqlPasteDao, SqlPasteTagDao};
 use crosspaste_storage::path::UserDataPathProvider;
@@ -83,6 +84,8 @@ pub struct CliRouterState {
     pub paste_release_service: Arc<PasteReleaseService>,
     pub paste_tag_dao: Arc<SqlPasteTagDao>,
     pub open_graph_scheduler: Arc<OpenGraphScheduler>,
+    pub plugin_repository: Arc<PluginRepository>,
+    pub plugin_supervisor: Arc<ServicePluginSupervisor>,
     pub sync_manager: Arc<SyncManager>,
     pub sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
     pub user_data_path_provider: Arc<UserDataPathProvider>,
@@ -125,6 +128,19 @@ pub fn cli_router_with_auth(state: CliRouterState, required_auth_token: Option<S
         .route("/cli/tags", get(handle_tag_list).post(handle_tag_create))
         .route("/cli/tags/{id}", delete(handle_tag_delete))
         .route("/cli/config", get(handle_config_get).put(handle_config_set))
+        .route("/cli/plugins", get(super::plugins::handle_plugin_list))
+        .route(
+            "/cli/plugins/{id}/enable",
+            post(super::plugins::handle_plugin_enable),
+        )
+        .route(
+            "/cli/plugins/{id}/disable",
+            post(super::plugins::handle_plugin_disable),
+        )
+        .route(
+            "/cli/plugins/{id}/restart",
+            post(super::plugins::handle_plugin_restart),
+        )
         .route(
             "/cli/copy",
             post(handle_copy).layer(DefaultBodyLimit::disable()),

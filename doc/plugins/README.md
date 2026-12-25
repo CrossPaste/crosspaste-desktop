@@ -18,6 +18,9 @@ Desktop supports two runtimes:
      `capabilities` turns it off again on reload until you re-confirm.
    - **Pending consent dialog:** if `version`, `runtime`, `pasteTypes`, `hosts`, or `capabilities` change while the
      enable confirmation dialog is open, the dialog is dismissed and the stale approval is rejected.
+   - **Headless / terminal usage:** you can also manage plugins from the CLI via `crosspaste plugins list`,
+     `crosspaste plugins enable <plugin>` (interactive review prompt, or `--yes` for scripts),
+     `crosspaste plugins disable <plugin>`, and `crosspaste plugins restart <plugin>`.
 
 CrossPaste ships one plugin, **Translate** (a submenu of target languages; the source language is detected), and
 copies it into the plugin folder on first launch (disabled, like any
