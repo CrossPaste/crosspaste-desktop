@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
 
+pub use crate::persist::SyncedBackupUpdateError;
 use crate::persist::{AtomicJsonFile, LoadOutcome};
 
 pub use self::migration::{load_or_migrate_owner, load_readonly, migrate_legacy_value};
@@ -46,10 +47,20 @@ pub trait ConfigStore: Send + Sync {
         mutator: &mut (dyn FnMut(&mut AppConfig) -> io::Result<bool> + Send),
     ) -> io::Result<(bool, AppConfig)>;
 
-    /// Synchronizes the recovery backup (`.bak`) to match the currently committed primary file.
-    /// No-op for stores without a separate backup file.
-    fn sync_backup(&self) -> io::Result<()> {
-        Ok(())
+    /// Atomically updates both `.bak` and primary to the committed [`AppConfig`] under one lock
+    /// acquisition, rolling `.bak` back if writing primary fails.
+    fn update_with_synced_backup(
+        &self,
+        missing_baseline: Option<&AppConfig>,
+        mutator: &mut (dyn FnMut(&mut AppConfig) -> io::Result<()> + Send),
+    ) -> Result<AppConfig, SyncedBackupUpdateError> {
+        let mut conditional = |cfg: &mut AppConfig| -> io::Result<bool> {
+            mutator(cfg)?;
+            Ok(true)
+        };
+        self.update_if(missing_baseline, &mut conditional)
+            .map(|(_, cfg)| cfg)
+            .map_err(SyncedBackupUpdateError::RolledBack)
     }
 }
 
@@ -210,8 +221,46 @@ impl ConfigStore for JsonConfigStore {
         Ok((applied, snapshot))
     }
 
-    fn sync_backup(&self) -> io::Result<()> {
-        self.file.sync_backup()
+    fn update_with_synced_backup(
+        &self,
+        missing_baseline: Option<&AppConfig>,
+        mutator: &mut (dyn FnMut(&mut AppConfig) -> io::Result<()> + Send),
+    ) -> Result<AppConfig, SyncedBackupUpdateError> {
+        let (updated, meta) = self.file.update_typed_and_sync_backup(
+            decode_app_config_value,
+            |is_corrupt| {
+                if is_corrupt {
+                    AppConfig::default()
+                } else {
+                    missing_baseline.cloned().unwrap_or_default()
+                }
+            },
+            encode_app_config_value,
+            |mut current| {
+                mutator(&mut current)?;
+                let snapshot = current.clone();
+                Ok((current, snapshot))
+            },
+        )?;
+        if let Some(reason) = meta.corrupt_reason {
+            let backup = meta
+                .corrupt_backup
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            if meta.recovered_from_backup {
+                tracing::warn!(
+                    "app config {} was corrupt ({reason}); quarantined to {backup} and recovered from backup before synced-backup update",
+                    self.file.path().display()
+                );
+            } else {
+                tracing::error!(
+                    "app config {} is corrupt ({reason}); backed it up to {backup} before synced-backup update",
+                    self.file.path().display()
+                );
+            }
+        }
+        Ok(updated)
     }
 }
 
@@ -330,14 +379,31 @@ impl ConfigManager {
         Ok((applied, latest))
     }
 
-    /// Atomically synchronizes the recovery backup (`.bak`) to match the committed primary
-    /// `config.json`.
-    pub fn sync_backup(&self) -> io::Result<()> {
+    /// Atomically commits `mutate` to both `config.json.bak` and `config.json` under one lock
+    /// acquisition, rolling `.bak` back if committing `config.json` fails.
+    pub fn update_with_synced_backup<F>(
+        &self,
+        mutate: F,
+    ) -> Result<AppConfig, SyncedBackupUpdateError>
+    where
+        F: FnOnce(&mut AppConfig) + Send,
+    {
         let _guard = self
             .update_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.store.sync_backup()
+        let baseline = self.tx.borrow().1.clone();
+        let mut mutate = Some(mutate);
+        let mut thunk = |cfg: &mut AppConfig| -> io::Result<()> {
+            (mutate.take().expect("config mutator called once"))(cfg);
+            Ok(())
+        };
+        let updated = self
+            .store
+            .update_with_synced_backup(Some(&baseline), &mut thunk)?;
+        let next_rev = self.tx.borrow().0.saturating_add(1);
+        self.tx.send_replace((next_rev, updated.clone()));
+        Ok(updated)
     }
 }
 

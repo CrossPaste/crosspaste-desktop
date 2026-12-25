@@ -122,6 +122,45 @@ pub struct UpdateMetadata {
     pub wrote_disk: bool,
 }
 
+/// Failure modes for [`AtomicJsonFile::update_typed_and_sync_backup`].
+#[derive(Debug)]
+pub enum SyncedBackupUpdateError {
+    /// Neither primary nor `.bak` points to the new payload: either the `.bak` write failed before
+    /// touching primary, or `.bak` was cleanly restored after a primary write failure. Callers can
+    /// safely roll back staged external changes and keep using the previous state.
+    RolledBack(io::Error),
+    /// Primary failed to commit AND restoring `.bak` to its previous state also failed. Callers
+    /// must preserve both old and new external data copies and surface a recovery error.
+    PartialCommit {
+        write_error: io::Error,
+        rollback_error: io::Error,
+    },
+}
+
+impl std::fmt::Display for SyncedBackupUpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RolledBack(err) => err.fmt(f),
+            Self::PartialCommit {
+                write_error,
+                rollback_error,
+            } => write!(
+                f,
+                "config commit failed ({write_error}) and rolling back backup also failed ({rollback_error})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SyncedBackupUpdateError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::RolledBack(err) => Some(err),
+            Self::PartialCommit { write_error, .. } => Some(write_error),
+        }
+    }
+}
+
 /// Cross-process locked, crash-safe JSON persistence backed by:
 /// - `<name>` (primary file, pretty-printed UTF-8 JSON with trailing newline)
 /// - `<name>.bak` (last known good copy for automatic corruption recovery)
@@ -302,46 +341,188 @@ impl AtomicJsonFile {
         write_bytes_atomically(&self.path, &new_bytes, self.private)
     }
 
-    /// Atomically synchronizes `<name>.bak` to match the current valid primary file while holding
-    /// both in-process and cross-process locks.
+    /// Atomically updates both `<name>.bak` and `<name>` to the same committed payload under one
+    /// lock acquisition, rolling `<name>.bak` back if committing `<name>` fails.
     ///
-    /// Used after irreversible transitions (such as storage directory migration) so corruption
-    /// recovery cannot roll back to a pre-transition payload whose external data has been deleted.
-    pub fn sync_backup(&self) -> io::Result<()> {
+    /// Used for irreversible transitions (such as storage directory migration) where both old and
+    /// new external data copies exist during the commit window:
+    /// 1. Writes the new payload to `.bak` first so a backup I/O failure never touches primary.
+    /// 2. Commits the new payload to primary.
+    /// 3. If step 2 fails, restores `.bak` to the prior valid bytes (or removes `.bak` if none
+    ///    existed). Returns [`SyncedBackupUpdateError::RolledBack`] only when rollback succeeds,
+    ///    and [`SyncedBackupUpdateError::PartialCommit`] if rollback also fails.
+    pub fn update_typed_and_sync_backup<T, R, E, D, Def, Enc, Mut>(
+        &self,
+        decode: D,
+        default_value: Def,
+        encode: Enc,
+        mutator: Mut,
+    ) -> Result<(R, UpdateMetadata), SyncedBackupUpdateError>
+    where
+        D: FnMut(Value) -> Result<T, E>,
+        E: std::fmt::Display,
+        Def: FnOnce(bool) -> T,
+        Enc: FnOnce(&T) -> io::Result<Value>,
+        Mut: FnOnce(T) -> io::Result<(T, R)>,
+    {
+        self.update_typed_and_sync_backup_with(
+            decode,
+            default_value,
+            encode,
+            mutator,
+            write_bytes_atomically,
+        )
+    }
+
+    fn update_typed_and_sync_backup_with<T, R, E, D, Def, Enc, Mut, W>(
+        &self,
+        mut decode: D,
+        default_value: Def,
+        encode: Enc,
+        mutator: Mut,
+        mut write_atomically: W,
+    ) -> Result<(R, UpdateMetadata), SyncedBackupUpdateError>
+    where
+        D: FnMut(Value) -> Result<T, E>,
+        E: std::fmt::Display,
+        Def: FnOnce(bool) -> T,
+        Enc: FnOnce(&T) -> io::Result<Value>,
+        Mut: FnOnce(T) -> io::Result<(T, R)>,
+        W: FnMut(&Path, &[u8], bool) -> io::Result<()>,
+    {
         let _mem_guard = self
             .in_process_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _file_guard = self.acquire_file_lock()?;
+        let _file_guard = self
+            .acquire_file_lock()
+            .map_err(SyncedBackupUpdateError::RolledBack)?;
 
-        let primary_bytes = match read_json_bytes_and_value(&self.path) {
-            Ok(Some((bytes, _))) => bytes,
-            Ok(None) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "cannot sync backup because primary file {} does not exist",
-                        self.path.display()
-                    ),
-                ));
-            }
-            Err(ReadError::Io(e)) => return Err(e),
-            Err(ReadError::Corrupt(e)) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "cannot sync backup because primary file {} is corrupt: {e}",
-                        self.path.display()
-                    ),
-                ));
+        let mut prev_valid_bytes: Option<Vec<u8>> = None;
+        let mut recovered_bak_bytes: Option<Vec<u8>> = None;
+        let mut corrupt_reason: Option<String> = None;
+        let mut recovered_from_backup = false;
+
+        let current = match read_json_bytes_and_value(&self.path) {
+            Ok(Some((bytes, raw))) => match decode(raw) {
+                Ok(decoded) => {
+                    prev_valid_bytes = Some(bytes);
+                    decoded
+                }
+                Err(err) => {
+                    corrupt_reason = Some(err.to_string());
+                    match self
+                        .read_backup_typed(&mut decode)
+                        .map_err(SyncedBackupUpdateError::RolledBack)?
+                    {
+                        BackupLoad::Valid { bytes, value } => {
+                            recovered_from_backup = true;
+                            recovered_bak_bytes = Some(bytes);
+                            value
+                        }
+                        BackupLoad::MissingOrCorrupt => default_value(true),
+                    }
+                }
+            },
+            Ok(None) => match self
+                .read_backup_typed(&mut decode)
+                .map_err(SyncedBackupUpdateError::RolledBack)?
+            {
+                BackupLoad::Valid { bytes, value } => {
+                    recovered_from_backup = true;
+                    recovered_bak_bytes = Some(bytes);
+                    value
+                }
+                BackupLoad::MissingOrCorrupt => default_value(false),
+            },
+            Err(ReadError::Io(e)) => return Err(SyncedBackupUpdateError::RolledBack(e)),
+            Err(ReadError::Corrupt(err)) => {
+                corrupt_reason = Some(err.to_string());
+                match self
+                    .read_backup_typed(&mut decode)
+                    .map_err(SyncedBackupUpdateError::RolledBack)?
+                {
+                    BackupLoad::Valid { bytes, value } => {
+                        recovered_from_backup = true;
+                        recovered_bak_bytes = Some(bytes);
+                        value
+                    }
+                    BackupLoad::MissingOrCorrupt => default_value(true),
+                }
             }
         };
-        match read_json_bytes_and_value(&self.bak_path) {
-            Ok(Some((bak_bytes, _))) if bak_bytes == primary_bytes => return Ok(()),
-            Ok(_) | Err(ReadError::Corrupt(_)) => {}
-            Err(ReadError::Io(e)) => return Err(e),
+
+        let (next_typed, result) = mutator(current).map_err(SyncedBackupUpdateError::RolledBack)?;
+        let next_value = encode(&next_typed).map_err(SyncedBackupUpdateError::RolledBack)?;
+        let new_bytes =
+            encode_pretty_json(&next_value).map_err(SyncedBackupUpdateError::RolledBack)?;
+
+        // Write `.bak` FIRST so a backup write failure leaves primary completely untouched.
+        write_atomically(&self.bak_path, &new_bytes, self.private)
+            .map_err(SyncedBackupUpdateError::RolledBack)?;
+
+        // If primary already matches `new_bytes` and wasn't corrupt/missing, `.bak` is now synced
+        // and we are done without rewriting primary.
+        if corrupt_reason.is_none()
+            && !recovered_from_backup
+            && prev_valid_bytes.as_deref() == Some(new_bytes.as_slice())
+        {
+            return Ok((
+                result,
+                UpdateMetadata {
+                    corrupt_backup: None,
+                    corrupt_reason: None,
+                    recovered_from_backup: false,
+                    wrote_disk: false,
+                },
+            ));
         }
-        write_bytes_atomically(&self.bak_path, &primary_bytes, self.private)
+
+        let primary_result = (|| -> io::Result<Option<PathBuf>> {
+            let corrupt_backup = if corrupt_reason.is_some() {
+                quarantine_file(&self.path)?
+            } else {
+                None
+            };
+            write_atomically(&self.path, &new_bytes, self.private)?;
+            Ok(corrupt_backup)
+        })();
+
+        match primary_result {
+            Ok(corrupt_backup) => Ok((
+                result,
+                UpdateMetadata {
+                    corrupt_backup,
+                    corrupt_reason,
+                    recovered_from_backup,
+                    wrote_disk: true,
+                },
+            )),
+            Err(write_error) => {
+                // Primary did not commit; roll `.bak` back to the pre-update valid state so
+                // recovery cannot point to the uncommitted payload.
+                let rollback_result = match prev_valid_bytes
+                    .as_deref()
+                    .or(recovered_bak_bytes.as_deref())
+                {
+                    Some(restore_bytes) => {
+                        write_atomically(&self.bak_path, restore_bytes, self.private)
+                    }
+                    None => match fs::remove_file(&self.bak_path) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(e),
+                    },
+                };
+                match rollback_result {
+                    Ok(()) => Err(SyncedBackupUpdateError::RolledBack(write_error)),
+                    Err(rollback_error) => Err(SyncedBackupUpdateError::PartialCommit {
+                        write_error,
+                        rollback_error,
+                    }),
+                }
+            }
+        }
     }
 
     /// Executes a typed atomic read-modify-write transaction under in-process + cross-process
@@ -1203,5 +1384,63 @@ mod tests {
         // Primary file was never quarantined or overwritten with defaults.
         assert_eq!(fs::read(store.path()).unwrap(), b"{ broken primary");
         assert!(!dir.path().join("config.json.corrupt").exists());
+    }
+
+    #[test]
+    fn update_typed_and_sync_backup_rolls_back_bak_on_primary_failure_and_reports_partial_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AtomicJsonFile::new(dir.path().join("config.json"));
+        store.save_raw(&json!({"v": "origin"})).unwrap();
+        store.save_raw(&json!({"v": "origin-2"})).unwrap();
+
+        // Fail the 2nd write (primary) while allowing 1st (`.bak`) and 3rd (`.bak` rollback).
+        let mut calls = 0usize;
+        let err = store
+            .update_typed_and_sync_backup_with(
+                Ok::<Value, String>,
+                |_| json!({}),
+                |v| Ok(v.clone()),
+                |_| Ok((json!({"v": "target"}), ())),
+                |path, bytes, private| {
+                    calls += 1;
+                    if calls == 2 {
+                        return Err(io::Error::other("simulated primary write failure"));
+                    }
+                    write_bytes_atomically(path, bytes, private)
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, SyncedBackupUpdateError::RolledBack(_)));
+        // Both primary and `.bak` point to `origin-2`, never `target`.
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(store.path()).unwrap()).unwrap(),
+            json!({"v": "origin-2"})
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(store.bak_path()).unwrap()).unwrap(),
+            json!({"v": "origin-2"})
+        );
+
+        // Fail BOTH primary (2nd) and `.bak` rollback (3rd) -> reports PartialCommit.
+        let mut calls2 = 0usize;
+        let err2 = store
+            .update_typed_and_sync_backup_with(
+                Ok::<Value, String>,
+                |_| json!({}),
+                |v| Ok(v.clone()),
+                |_| Ok((json!({"v": "target-2"}), ())),
+                |path, bytes, private| {
+                    calls2 += 1;
+                    if calls2 >= 2 {
+                        return Err(io::Error::other("simulated double failure"));
+                    }
+                    write_bytes_atomically(path, bytes, private)
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err2,
+            SyncedBackupUpdateError::PartialCommit { .. }
+        ));
     }
 }
