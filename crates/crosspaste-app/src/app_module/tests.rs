@@ -538,3 +538,205 @@ async fn tls_init_error_degrades_gracefully_in_gui_and_errors_in_headless() {
     assert!(err.to_string().contains("invalid identity cert"));
     headless_app.shutdown().await;
 }
+
+#[tokio::test]
+async fn mcp_sync_paste_to_device_delivers_text_and_file_through_app_bridge() {
+    use std::fs;
+    use std::net::Ipv4Addr;
+
+    use crate::net::ws::WsSessionManager;
+    use crate::sync::paste_sync_service::PasteSyncService;
+    use crate::sync::test_support::{Device, LOOPBACK, wait_until};
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+
+    let sender_root = tempfile::tempdir().unwrap();
+    let receiver_root = tempfile::tempdir().unwrap();
+    let receiver = Device::new("mcp-receiver");
+    receiver.know_as("mcp-sender", 1, Vec::new(), sync_state::DISCONNECTED, None);
+    let manager = receiver.sync_manager();
+    manager.start();
+    wait_until(|| manager.get_sync_handler("mcp-sender").is_some()).await;
+    let paths = Arc::new(UserDataPathProvider::new(receiver_root.path().into()));
+    let received = Arc::new(SqlPasteDao::new(
+        receiver.app_info.clone(),
+        receiver.database.clone(),
+        paths.clone(),
+    ));
+    let receiver_cfg = AppConfig::default();
+    let sessions = Arc::new(PushSessionManager::new(
+        received.clone(),
+        paths.clone(),
+        receiver.secure_store.secure_key_pair().clone(),
+        &receiver_cfg,
+    ));
+    let (receiver_sync, _rx) = PasteSyncService::new(
+        receiver.id().into(),
+        received.clone(),
+        receiver.dao.clone(),
+        Arc::new(crate::net::paste_client::PasteClient::new(
+            receiver.id().into(),
+            receiver.secure_store.clone(),
+        )),
+        Arc::new(WsSessionManager::default()),
+        &receiver_cfg,
+    );
+    let server = receiver
+        .serve_routes(
+            manager.clone(),
+            crate::routing::paste::paste_routing(Arc::new(
+                PasteRouting::new(
+                    receiver.id().into(),
+                    manager.clone(),
+                    received.clone(),
+                    8,
+                    sessions,
+                )
+                .with_paste_sync(Arc::new(receiver_sync)),
+            )),
+        )
+        .await;
+
+    let app = AppModule::new(Bootstrap {
+        user_dir: sender_root.path().into(),
+        data_dir: sender_root.path().into(),
+        app_instance_id: "mcp-sender".into(),
+        secure_key_pair: SecureKeyPair::generate(),
+        tls_identity: TlsIdentity::generate(),
+        config: AppConfig::default(),
+        state: AppState::default(),
+    })
+    .unwrap();
+    let info = receiver
+        .sync_info_factory
+        .create_sync_info(Vec::new())
+        .await;
+    app.sync_runtime_info_dao()
+        .insert_or_update_sync_info(&info, None)
+        .unwrap();
+    let mut peer = app
+        .sync_runtime_info_dao()
+        .get_sync_runtime_info(receiver.id())
+        .unwrap()
+        .unwrap();
+    peer.connect_host_address = Some(LOOPBACK.into());
+    peer.connect_network_prefix_length = Some(8);
+    peer.port = i32::from(server.port);
+    peer.connect_state = sync_state::CONNECTED;
+    app.sync_runtime_info_dao()
+        .update_connect_info(&peer)
+        .unwrap();
+
+    // Start the real wired DesktopMcpServer on an ephemeral loopback port.
+    let mcp_port = {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    app.mcp_server().restart(i32::from(mcp_port)).await.unwrap();
+    let mcp_url = format!("http://127.0.0.1:{mcp_port}/mcp");
+    let client = reqwest::Client::new();
+
+    // 1. Add a text item via MCP and explicitly sync it to the connected peer.
+    let add_text: Value = client
+        .post(&mcp_url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "add_to_clipboard", "arguments": {"content": "hello over mcp bridge"}}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(add_text["result"]["isError"].is_null(), "{add_text}");
+    let text_id = app
+        .paste_dao()
+        .get_latest_loaded_paste_data()
+        .unwrap()
+        .unwrap()
+        .id;
+
+    let sync_text: Value = client
+        .post(&mcp_url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "sync_paste_to_device",
+                "arguments": {"paste_id": text_id, "device_id": receiver.id()}
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(sync_text["result"]["isError"].is_null(), "{sync_text}");
+    let latest_text = received.get_latest_loaded_paste_data().unwrap().unwrap();
+    match latest_text.paste_appear_item.as_ref().unwrap() {
+        crosspaste_core::paste::PasteItem::Text(t) => assert_eq!(t.text, "hello over mcp bridge"),
+        other => panic!("expected synced text paste, got {other:?}"),
+    }
+
+    // 2. Add a file item via MCP and explicitly sync it to the connected peer.
+    let payload = b"mcp bridged file content";
+    let file_path = sender_root.path().join("mcp-bridge.bin");
+    fs::write(&file_path, payload).unwrap();
+    let add_file: Value = client
+        .post(&mcp_url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "add_to_clipboard",
+                "arguments": {"content": file_path.to_string_lossy(), "type": "file"}
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(add_file["result"]["isError"].is_null(), "{add_file}");
+    let file_id = app
+        .paste_dao()
+        .get_latest_loaded_paste_data()
+        .unwrap()
+        .unwrap()
+        .id;
+
+    let sync_file: Value = client
+        .post(&mcp_url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "sync_paste_to_device",
+                "arguments": {"paste_id": file_id, "device_id": receiver.id()}
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(sync_file["result"]["isError"].is_null(), "{sync_file}");
+    let latest_file = received.get_latest_loaded_paste_data().unwrap().unwrap();
+    let received_files = crosspaste_storage::paste::files::get_file_paths(
+        latest_file.paste_appear_item.as_ref().unwrap(),
+        &paths,
+    );
+    assert_eq!(fs::read(&received_files[0]).unwrap(), payload);
+
+    app.mcp_server().stop().await;
+    manager.stop();
+}

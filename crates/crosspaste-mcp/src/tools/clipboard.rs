@@ -1,236 +1,35 @@
-//! MCP tools provider (1:1 port of Kotlin `McpToolProvider.kt`):
-//! - `search_clipboard`
-//! - `get_paste_item`
-//! - `get_clipboard_stats`
-//! - `list_tags`
-//! - `add_to_clipboard`
+//! Read and creation tools for clipboard history (`search_clipboard`, `get_paste_item`,
+//! `get_clipboard_stats`, `add_to_clipboard`).
 
 use std::path::Path;
-use std::sync::Arc;
 
-use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::file_utils::{can_preview_image, format_bytes, get_file_info_tree};
 use crosspaste_core::html::get_html_text;
 use crosspaste_core::paste::color_parser::to_color;
 use crosspaste_core::paste::search_content::create_search_terms;
 use crosspaste_core::paste::{
-    PasteCollection, PasteData, PasteItem, PasteType, create, paste_state,
+    PasteCollection, PasteData, PasteItem, PasteTag, PasteType, create, paste_state, type_ids,
 };
 use crosspaste_core::time::now_epoch_millis;
-use crosspaste_storage::paste::{PasteSearch, SqlPasteDao, SqlPasteTagDao};
+use crosspaste_storage::paste::PasteSearch;
 use indexmap::IndexMap;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
-use crosspaste_core::paste::type_ids;
+use crate::formatter::McpPasteItemFormatter;
+use crate::protocol::{CallToolResult, ContentBlock};
 
-use super::formatter::{MAX_EDGE, MAX_IMAGES, McpPasteItemFormatter};
-use super::protocol::{CallToolResult, ContentBlock, ToolAnnotations, ToolDescriptor};
+use super::{McpToolProvider, primitive_string};
 
 /// Kotlin `DesktopTextTypePlugin.TEXT` identifier stored on MCP-created text items.
 const MCP_TEXT_IDENTIFIER: &str = "text/plain";
 /// Kotlin `DesktopImageTypePlugin.IMAGE` identifier stored on MCP-created image items.
 const MCP_IMAGE_IDENTIFIER: &str = "image";
 
-pub struct McpToolProvider {
-    app_info: AppInfo,
-    paste_dao: Arc<SqlPasteDao>,
-    paste_tag_dao: Arc<SqlPasteTagDao>,
-    formatter: Arc<McpPasteItemFormatter>,
-}
-
 impl McpToolProvider {
-    pub fn new(
-        app_info: AppInfo,
-        paste_dao: Arc<SqlPasteDao>,
-        paste_tag_dao: Arc<SqlPasteTagDao>,
-        formatter: Arc<McpPasteItemFormatter>,
-    ) -> Self {
-        Self {
-            app_info,
-            paste_dao,
-            paste_tag_dao,
-            formatter,
-        }
-    }
-
-    pub fn list_tools(&self) -> Vec<ToolDescriptor> {
-        vec![
-            ToolDescriptor {
-                name: "search_clipboard".to_owned(),
-                description: concat!(
-                    "Search or browse the local clipboard history. Read-only. ",
-                    "Returns up to 'limit' items (default 20, max 100), newest first, each with its numeric ID, ",
-                    "type, source app, favorite flag, size, creation time and a one-line summary; ",
-                    "pass an ID to get_paste_item for the full content. ",
-                    "Omit 'query' to list the most recent items; otherwise every keyword must match ",
-                    "as a prefix of a word in the item's searchable text. ",
-                    "'type' and 'tag' narrow the results and can be combined; tag names come from list_tags. ",
-                    "An unknown 'type' or 'tag' returns an error rather than an empty list. ",
-                    "Use get_clipboard_stats for counts only and add_to_clipboard to create items."
-                )
-                .to_owned(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {
-                        "query": {
-                            "type": "string",
-                            "description": "Space-separated keywords, prefix-matched (e.g. 'invoice 2026'). Omit or leave empty to list recent items."
-                        },
-                        "type": {
-                            "type": "string",
-                            "description": "Only return items of this type: text, link, image, rtf, html, color, file (case-insensitive; note that URLs are type 'link')."
-                        },
-                        "tag": {
-                            "type": "string",
-                            "description": "Only return items carrying this tag, by exact tag name as shown by list_tags (e.g. 'Favorite')."
-                        },
-                        "limit": {
-                            "type": "integer",
-                            "description": "Maximum number of results, 1-100 (default 20; out-of-range values are clamped)"
-                        }
-                    }
-                }),
-                annotations: Some(ToolAnnotations {
-                    read_only_hint: Some(true),
-                    destructive_hint: Some(false),
-                    idempotent_hint: Some(true),
-                    open_world_hint: Some(false),
-                }),
-            },
-            ToolDescriptor {
-                name: "get_paste_item".to_owned(),
-                description: format!(
-                    concat!(
-                        "Return the full content and metadata of one clipboard history item. Read-only. ",
-                        "Omit 'id' to get the most recent item (what the user just copied); otherwise pass an ID ",
-                        "from search_clipboard or add_to_clipboard. ",
-                        "Output starts with a plain-text header (ID, type, source app, favorite flag, size, creation ",
-                        "time, whether it came from a remote device) followed by the content: the text of ",
-                        "text/html/rtf items, the URL and page title of links, hex and RGBA values of colors, or the ",
-                        "absolute local paths of file/image items. Image items also return the images themselves ",
-                        "(JPEG, or PNG when transparent; longest edge at most {}px; ",
-                        "first {} images). ",
-                        "Returns an error if 'id' is not a number or matches no existing item, or if the item ",
-                        "is still being saved (retry shortly)."
-                    ),
-                    MAX_EDGE, MAX_IMAGES
-                ),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {
-                        "id": {
-                            "type": "integer",
-                            "description": "Numeric ID of the clipboard item, as reported by search_clipboard or add_to_clipboard. Omit to get the most recent item."
-                        }
-                    }
-                }),
-                annotations: Some(ToolAnnotations {
-                    read_only_hint: Some(true),
-                    destructive_hint: Some(false),
-                    idempotent_hint: Some(true),
-                    open_world_hint: Some(false),
-                }),
-            },
-            ToolDescriptor {
-                name: "get_clipboard_stats".to_owned(),
-                description: concat!(
-                    "Report how much is stored in the local clipboard history. Read-only, no parameters. ",
-                    "Returns plain text with the total item count and total size, then the count and size ",
-                    "for each type (text, URL, HTML, RTF, image, file, color); ",
-                    "sizes are human-readable (e.g. 1.2 MB). ",
-                    "Use it for an overview only: use search_clipboard to see the items themselves ",
-                    "and list_tags to see tags."
-                )
-                .to_owned(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {}
-                }),
-                annotations: Some(ToolAnnotations {
-                    read_only_hint: Some(true),
-                    destructive_hint: Some(false),
-                    idempotent_hint: Some(true),
-                    open_world_hint: Some(false),
-                }),
-            },
-            ToolDescriptor {
-                name: "list_tags".to_owned(),
-                description: concat!(
-                    "List every tag defined in the local clipboard history. Read-only, no parameters. ",
-                    "Tags are user-created labels (e.g. 'Favorite') attached to clipboard items. ",
-                    "Returns plain text with the tag count followed by one line per tag, in the user's ",
-                    "configured order, showing its numeric ID and name, or 'No tags found.' when there are none. ",
-                    "Pass a tag name to the 'tag' parameter of search_clipboard to find the items carrying it. ",
-                    "This tool cannot create, rename or delete tags."
-                )
-                .to_owned(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {}
-                }),
-                annotations: Some(ToolAnnotations {
-                    read_only_hint: Some(true),
-                    destructive_hint: Some(false),
-                    idempotent_hint: Some(true),
-                    open_world_hint: Some(false),
-                }),
-            },
-            ToolDescriptor {
-                name: "add_to_clipboard".to_owned(),
-                description: concat!(
-                    "Create a new item in the local clipboard history. ",
-                    "This only appends to CrossPaste's history: it does not change the system clipboard ",
-                    "and the item is not sent to other devices. Every call creates a new item, even for ",
-                    "duplicate content, recorded with source 'MCP'. ",
-                    "'type' defaults to 'text'; supported types: text, url, html, rtf, color, file, image. ",
-                    "For file/image, 'content' must be the absolute path of an existing file on this machine ",
-                    "(images: png, jpg, jpeg, gif, bmp, webp, heic, heif, tiff, svg); the file is referenced ",
-                    "by path, not copied. For color, 'content' may be #RGB, #RRGGBB, #RRGGBBAA, rgb(), rgba(), ",
-                    "hsl(), hsla() or a CSS color name. html must contain extractable text and rtf must start ",
-                    "with '{\\rtf'. On success returns the new item's ID (usable with get_paste_item); ",
-                    "on invalid input returns an error and nothing is stored."
-                )
-                .to_owned(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": {
-                        "content": {
-                            "type": "string",
-                            "description": "The content to store, interpreted according to 'type': plain text, a URL, an HTML or RTF document, a color value (e.g. #FF0000), or the absolute path of a file/image. Must not be blank."
-                        },
-                        "type": {
-                            "type": "string",
-                            "description": "Content type: 'text' (default), 'url', 'html', 'rtf', 'color', 'file', 'image'. Unrecognized values are treated as 'text'."
-                        }
-                    },
-                    "required": ["content"]
-                }),
-                annotations: Some(ToolAnnotations {
-                    read_only_hint: Some(false),
-                    destructive_hint: Some(false),
-                    idempotent_hint: Some(false),
-                    open_world_hint: Some(false),
-                }),
-            },
-        ]
-    }
-
-    pub async fn call_tool(
+    pub(super) async fn search_clipboard(
         &self,
-        name: &str,
         arguments: Option<&Map<String, Value>>,
-    ) -> Result<CallToolResult, String> {
-        match name {
-            "search_clipboard" => Ok(self.search_clipboard(arguments).await),
-            "get_paste_item" => Ok(self.get_paste_item(arguments).await),
-            "get_clipboard_stats" => Ok(self.get_clipboard_stats().await),
-            "list_tags" => Ok(self.list_tags().await),
-            "add_to_clipboard" => Ok(self.add_to_clipboard(arguments).await),
-            other => Err(format!("Unknown tool: {other}")),
-        }
-    }
-
-    async fn search_clipboard(&self, arguments: Option<&Map<String, Value>>) -> CallToolResult {
+    ) -> CallToolResult {
         let query = primitive_string(arguments, "query").unwrap_or_default();
         let type_str = primitive_string(arguments, "type");
         let tag_name = primitive_string(arguments, "tag");
@@ -329,7 +128,10 @@ impl McpToolProvider {
         CallToolResult::text(text)
     }
 
-    async fn get_paste_item(&self, arguments: Option<&Map<String, Value>>) -> CallToolResult {
+    pub(super) async fn get_paste_item(
+        &self,
+        arguments: Option<&Map<String, Value>>,
+    ) -> CallToolResult {
         let id_value = arguments
             .and_then(|map| map.get("id"))
             .filter(|v| !v.is_null());
@@ -373,8 +175,28 @@ impl McpToolProvider {
             return CallToolResult::error(McpPasteItemFormatter::loading_message(&paste_data));
         }
 
+        let tag_dao = self.paste_tag_dao.clone();
+        let paste_id = paste_data.id;
+        let attached_tags: Vec<PasteTag> = tokio::task::spawn_blocking(move || {
+            let tag_ids = tag_dao.get_paste_tags(paste_id)?;
+            if tag_ids.is_empty() {
+                return Ok::<_, crosspaste_storage::Error>(Vec::new());
+            }
+            let all = tag_dao.get_all_tags()?;
+            Ok(all
+                .into_iter()
+                .filter(|tag| tag_ids.contains(&tag.id))
+                .collect())
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+
         let mut content = vec![ContentBlock::Text {
-            text: self.formatter.format_text(&paste_data),
+            text: self
+                .formatter
+                .format_text_with_tags(&paste_data, &attached_tags),
         }];
         content.extend(self.formatter.encode_images(&paste_data).await);
         CallToolResult {
@@ -383,7 +205,7 @@ impl McpToolProvider {
         }
     }
 
-    async fn get_clipboard_stats(&self) -> CallToolResult {
+    pub(super) async fn get_clipboard_stats(&self) -> CallToolResult {
         let dao = self.paste_dao.clone();
         let stats =
             match tokio::task::spawn_blocking(move || dao.get_paste_resource_info(None)).await {
@@ -424,25 +246,10 @@ impl McpToolProvider {
         CallToolResult::text(text)
     }
 
-    async fn list_tags(&self) -> CallToolResult {
-        let tag_dao = self.paste_tag_dao.clone();
-        let tags = match tokio::task::spawn_blocking(move || tag_dao.get_all_tags()).await {
-            Ok(Ok(tags)) => tags,
-            Ok(Err(e)) => return CallToolResult::error(format!("Error: {e}")),
-            Err(e) => return CallToolResult::error(format!("Error: {e}")),
-        };
-
-        if tags.is_empty() {
-            return CallToolResult::text("No tags found.");
-        }
-        let mut text = format!("Tags ({}):\n", tags.len());
-        for tag in tags {
-            text.push_str(&format!("  - [{}] {}\n", tag.id, tag.name));
-        }
-        CallToolResult::text(text)
-    }
-
-    async fn add_to_clipboard(&self, arguments: Option<&Map<String, Value>>) -> CallToolResult {
+    pub(super) async fn add_to_clipboard(
+        &self,
+        arguments: Option<&Map<String, Value>>,
+    ) -> CallToolResult {
         let content = primitive_string(arguments, "content");
         let type_str = primitive_string(arguments, "type")
             .map(|s| s.to_lowercase())
@@ -454,12 +261,25 @@ impl McpToolProvider {
             );
         };
 
+        let max_non_file_bytes = self
+            .app_bridge
+            .as_ref()
+            .and_then(|bridge| bridge.max_non_file_paste_bytes());
         let app_instance_id = self.app_info.app_instance_id.clone();
         let dao = self.paste_dao.clone();
         let type_for_msg = type_str.clone();
 
         let created = tokio::task::spawn_blocking(move || {
             let paste_data = build_paste_data(&app_instance_id, &content, &type_str)?;
+            if !paste_data.is_file_type()
+                && let Some(limit) = max_non_file_bytes
+                && paste_data.size > limit
+            {
+                return Err(format!(
+                    "Content ({} bytes) exceeds the configured non-file paste limit of {limit} bytes.",
+                    paste_data.size
+                ));
+            }
             let id = dao
                 .create_paste_data(&paste_data, Some(paste_state::LOADED))
                 .map_err(|e| e.to_string())?;
@@ -477,7 +297,7 @@ impl McpToolProvider {
     }
 }
 
-fn build_paste_data(
+pub(super) fn build_paste_data(
     app_instance_id: &str,
     content: &str,
     item_type: &str,
@@ -642,65 +462,4 @@ fn find_paste_type(name: &str) -> Option<PasteType> {
     PasteType::ALL
         .into_iter()
         .find(|t| t.name.eq_ignore_ascii_case(name))
-}
-
-fn primitive_string(arguments: Option<&Map<String, Value>>, key: &str) -> Option<String> {
-    match arguments?.get(key)? {
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        Value::Bool(b) => Some(b.to_string()),
-        Value::Null | Value::Array(_) | Value::Object(_) => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn build_paste_data_rejects_empty_files_empty_dirs_and_control_only_urls() {
-        let dir = tempfile::tempdir().unwrap();
-        let empty_dir = dir.path().join("empty_dir");
-        std::fs::create_dir(&empty_dir).unwrap();
-        let empty_file = dir.path().join("empty.txt");
-        std::fs::write(&empty_file, b"").unwrap();
-        let empty_png = dir.path().join("empty.png");
-        std::fs::write(&empty_png, b"").unwrap();
-
-        assert!(
-            build_paste_data("inst", empty_dir.to_str().unwrap(), "file").is_err(),
-            "empty directory must be rejected"
-        );
-        assert!(
-            build_paste_data("inst", empty_file.to_str().unwrap(), "file").is_err(),
-            "0-byte file must be rejected"
-        );
-        assert!(
-            build_paste_data("inst", empty_png.to_str().unwrap(), "image").is_err(),
-            "0-byte image must be rejected"
-        );
-        #[cfg(unix)]
-        {
-            let empty_file_link = dir.path().join("alias.txt");
-            std::os::unix::fs::symlink(&empty_file, &empty_file_link).unwrap();
-            assert!(
-                build_paste_data("inst", empty_file_link.to_str().unwrap(), "file").is_err(),
-                "symlink to 0-byte file must be rejected"
-            );
-            let empty_png_link = dir.path().join("alias.png");
-            std::os::unix::fs::symlink(&empty_png, &empty_png_link).unwrap();
-            assert!(
-                build_paste_data("inst", empty_png_link.to_str().unwrap(), "image").is_err(),
-                "symlink to 0-byte image must be rejected"
-            );
-        }
-        assert!(
-            !"\u{001C}\u{001F}".trim().is_empty(),
-            "Rust str::trim leaves ASCII separators intact"
-        );
-        assert!(
-            build_paste_data("inst", "\u{001C}\u{001F}", "url").is_err(),
-            "ASCII-separator-only URL trimming to empty via kotlin_trim must be rejected"
-        );
-    }
 }

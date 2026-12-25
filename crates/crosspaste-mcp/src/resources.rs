@@ -111,3 +111,78 @@ impl McpResourceProvider {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crosspaste_core::app_info::AppInfo;
+    use crosspaste_core::paste::{
+        PasteCollection, PasteData, PasteItem, PasteType, create, paste_state,
+    };
+    use crosspaste_platform::image::system_image_writer;
+    use crosspaste_storage::path::UserDataPathProvider;
+    use crosspaste_storage::{DB_NAME, Database};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn read_resource_handles_empty_loading_loaded_stats_and_unknown_uri() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let db = Arc::new(Database::open(&data_dir.join(DB_NAME)).unwrap());
+        let app_info = AppInfo {
+            app_instance_id: "res-test".into(),
+            app_version: "3.0.0".into(),
+            app_revision: "1".into(),
+            user_name: "tester".into(),
+            pairing_version: None,
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
+        };
+        let path_provider = Arc::new(UserDataPathProvider::new(data_dir));
+        let dao = Arc::new(SqlPasteDao::new(app_info, db, path_provider.clone()));
+        let formatter = Arc::new(McpPasteItemFormatter::new(
+            dao.clone(),
+            path_provider,
+            system_image_writer(),
+        ));
+        let provider = McpResourceProvider::new(dao.clone(), formatter);
+
+        let empty = provider.read_resource("clipboard://latest").await.unwrap();
+        assert_eq!(empty.contents[0].text, "No clipboard items available.");
+
+        let item = PasteItem::Text(create::text(
+            vec!["text/plain".into()],
+            "latest text".into(),
+            None,
+        ));
+        let id = dao
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: "res-test".into(),
+                    paste_type: PasteType::TEXT.code,
+                    size: item.size(),
+                    hash: item.hash().to_owned(),
+                    paste_appear_item: Some(item),
+                    paste_collection: PasteCollection::default(),
+                    create_time: 100,
+                    paste_state: paste_state::LOADING,
+                    ..PasteData::default()
+                },
+                Some(paste_state::LOADING),
+            )
+            .unwrap();
+        let loading = provider.read_resource("clipboard://latest").await.unwrap();
+        assert!(loading.contents[0].text.contains("still being saved"));
+
+        dao.update_paste_state(id, paste_state::LOADED).unwrap();
+        let loaded = provider.read_resource("clipboard://latest").await.unwrap();
+        assert!(loaded.contents[0].text.contains("latest text"));
+
+        let stats = provider.read_resource("clipboard://stats").await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&stats.contents[0].text).unwrap();
+        assert_eq!(parsed["totalCount"], 1);
+        assert_eq!(parsed["types"]["text"]["count"], 1);
+
+        assert!(provider.read_resource("clipboard://nope").await.is_err());
+    }
+}
