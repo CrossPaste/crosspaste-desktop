@@ -458,15 +458,92 @@ internal static partial class SettingsPagesBuilder
         Content = content,
     };
 
-    private static TextBlock CreateSectionHeader(SettingsPageContext ctx, string title, double topPadding) => new()
+    private static UIElement CreateSectionHeader(
+        SettingsPageContext ctx,
+        string title,
+        double topPadding,
+        string? infoTooltip = null)
     {
-        Text = title,
-        FontFamily = ResolveFont(ctx),
-        FontSize = 14,
-        FontWeight = FontWeights.SemiBold,
-        Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Ui.SectionTitleColor),
-        Margin = new Thickness(8, topPadding, 8, 4),
-    };
+        var fontFamily = ResolveFont(ctx);
+        var titleBlock = new TextBlock
+        {
+            Text = title,
+            FontFamily = fontFamily,
+            FontSize = 14,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Ui.SectionTitleColor),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        if (string.IsNullOrWhiteSpace(infoTooltip))
+        {
+            titleBlock.Margin = new Thickness(8, topPadding, 8, 4);
+            return titleBlock;
+        }
+
+        var row = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 4,
+            Margin = new Thickness(8, topPadding, 8, 4),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        row.Children.Add(titleBlock);
+
+        var hoverBackground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface, 0.06);
+        var transparentBackground = new SolidColorBrush(Colors.Transparent);
+        var infoIcon = new CrossPasteIconView
+        {
+            Icon = CrossPasteIcon.Info,
+            IconSize = 14,
+            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Ui.SectionTitleColor),
+            Opacity = 0.75,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        var infoBadge = new Border
+        {
+            Width = 20,
+            Height = 20,
+            CornerRadius = new CornerRadius(10),
+            Background = transparentBackground,
+            Child = infoIcon,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        infoBadge.PointerEntered += (_, _) =>
+        {
+            infoBadge.Background = hoverBackground;
+            infoIcon.Opacity = 1.0;
+        };
+        infoBadge.PointerExited += (_, _) =>
+        {
+            infoBadge.Background = transparentBackground;
+            infoIcon.Opacity = 0.75;
+        };
+        infoBadge.PointerCanceled += (_, _) =>
+        {
+            infoBadge.Background = transparentBackground;
+            infoIcon.Opacity = 0.75;
+        };
+
+        ToolTipService.SetToolTip(infoBadge, new ToolTip
+        {
+            Placement = PlacementMode.Bottom,
+            Content = new TextBlock
+            {
+                Text = infoTooltip,
+                FontFamily = fontFamily,
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+                MaxWidth = 260,
+            },
+        });
+        AutomationProperties.SetName(infoBadge, infoTooltip);
+
+        row.Children.Add(infoBadge);
+        return row;
+    }
 
     private static Border CreateSectionCard(SettingsPageContext ctx, IReadOnlyList<UIElement> children)
     {

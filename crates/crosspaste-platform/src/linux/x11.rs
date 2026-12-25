@@ -27,11 +27,13 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperExt;
 
-use crate::pasteboard::{PasteboardChange, PasteboardContents, RemoteSource};
+use crate::pasteboard::{
+    PasteboardChange, PasteboardContents, PasteboardReadOptions, PasteboardSnapshot, RemoteSource,
+};
 
 use super::active_app::{ActiveAppResolver, LinuxActiveApp};
 use super::mime::{
-    build_contents_from_reader, build_mime_payloads, is_concealed, is_from_crosspaste,
+    build_contents_from_reader_with_options, build_mime_payloads, is_concealed, is_from_crosspaste,
 };
 use super::wayland::{create_nonblocking_pipe, drain_pipe, wake_pipe};
 
@@ -391,7 +393,10 @@ impl X11Backend {
             .map(|app| (guard.change_count, app))
     }
 
-    pub(crate) fn read(&self) -> Option<PasteboardContents> {
+    pub(crate) fn read_with_options(
+        &self,
+        options: PasteboardReadOptions,
+    ) -> Option<PasteboardSnapshot> {
         if !self.is_alive() {
             return None;
         }
@@ -404,15 +409,17 @@ impl X11Backend {
                 .iter()
                 .map(|(m, b)| (m.as_str(), b.as_slice()))
                 .collect();
-            return build_contents_from_reader(&mimes, |mime| map.get(mime).map(|b| b.to_vec()));
+            return build_contents_from_reader_with_options(&mimes, options, |mime| {
+                map.get(mime).map(|b| b.to_vec())
+            });
         }
 
         let expected_change_count = self.change_count();
-        let contents = read_external_clipboard(self.owner_window)?;
+        let snapshot = read_external_clipboard(self.owner_window, options)?;
         if self.change_count() != expected_change_count {
             return None;
         }
-        Some(contents)
+        Some(snapshot)
     }
 
     pub(crate) fn write(&self, contents: &PasteboardContents, local_only: bool) -> Option<i64> {
@@ -1193,7 +1200,10 @@ fn probe_clipboard_targets(timeout: Duration) -> TargetsProbeResult {
     result
 }
 
-fn read_external_clipboard(our_owner_window: Window) -> Option<PasteboardContents> {
+fn read_external_clipboard(
+    our_owner_window: Window,
+    options: PasteboardReadOptions,
+) -> Option<PasteboardSnapshot> {
     let (conn, screen_num) = RustConnection::connect(None).ok()?;
     let root = conn.setup().roots.get(screen_num)?.root;
     let clipboard = intern_atom(&conn, "CLIPBOARD")?;
@@ -1227,9 +1237,17 @@ fn read_external_clipboard(our_owner_window: Window) -> Option<PasteboardContent
                 timestamp: timestamp_before,
             };
 
-            let read_result = build_contents_from_reader(&targets, |target_name| {
-                convert_and_read_target(&conn, window, clipboard, target_name, data_prop, incr_atom)
-            });
+            let read_result =
+                build_contents_from_reader_with_options(&targets, options, |target_name| {
+                    convert_and_read_target(
+                        &conn,
+                        window,
+                        clipboard,
+                        target_name,
+                        data_prop,
+                        incr_atom,
+                    )
+                });
 
             read_result.filter(|_| {
                 let owner_after = current_selection_owner(&conn, clipboard).unwrap_or(0);

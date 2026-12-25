@@ -276,6 +276,21 @@ button.cp-sidebar-item.cp-warning {{
     font-weight: 600;
 }}
 
+.cp-section-info-badge {{
+    min-width: 20px;
+    min-height: 20px;
+    border-radius: 999px;
+    background-color: transparent;
+    color: {section_title};
+    opacity: 0.75;
+    transition: background-color 110ms ease, opacity 110ms ease;
+}}
+
+.cp-section-info-badge:hover {{
+    background-color: {menu_hover_bg};
+    opacity: 1.0;
+}}
+
 .cp-setting-card {{
     background-color: {card_bg};
     border: 1px solid {card_border};

@@ -232,7 +232,11 @@ internal static partial class SettingsPagesBuilder
         root.Children.Add(CreateSectionCard(ctx, syncOptionRows));
 
         // Section 3: Sync content types (`NetworkSettingsContentView.kt` + `PasteTypeExt.kt`)
-        root.Children.Add(CreateSectionHeader(ctx, ctx.LocaleStore.T("sync_content_types"), topPadding: 16));
+        root.Children.Add(CreateSectionHeader(
+            ctx,
+            ctx.LocaleStore.T("sync_content_types"),
+            topPadding: 16,
+            infoTooltip: ctx.LocaleStore.T("sync_content_types_desc")));
 
         var syncTypeRows = new List<UIElement>();
         for (var i = 0; i < SyncSettingsSpec.ContentTypeItems.Count; i++)

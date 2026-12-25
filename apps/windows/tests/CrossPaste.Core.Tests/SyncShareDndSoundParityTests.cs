@@ -66,6 +66,28 @@ public sealed class SyncShareDndSoundParityTests
 
         Assert.Equal(false, SyncSettingsSpec.CreatePatch(SyncContentTypeKind.Rtf, false).EnableSyncRtf);
         Assert.Equal(true, SyncSettingsSpec.CreatePatch(SyncContentTypeKind.File, true).EnableSyncFile);
+
+        var recordSnapshot = SettingsStore.DefaultSnapshot() with
+        {
+            EnableRecordText = false,
+            EnableRecordUrl = true,
+            EnableRecordHtml = false,
+            EnableRecordRtf = true,
+            EnableRecordImage = false,
+            EnableRecordFile = true,
+            EnableRecordColor = false,
+        };
+
+        Assert.False(SyncSettingsSpec.IsRecordEnabled(SyncContentTypeKind.Text, recordSnapshot));
+        Assert.True(SyncSettingsSpec.IsRecordEnabled(SyncContentTypeKind.Url, recordSnapshot));
+        Assert.False(SyncSettingsSpec.IsRecordEnabled(SyncContentTypeKind.Html, recordSnapshot));
+        Assert.True(SyncSettingsSpec.IsRecordEnabled(SyncContentTypeKind.Rtf, recordSnapshot));
+        Assert.False(SyncSettingsSpec.IsRecordEnabled(SyncContentTypeKind.Image, recordSnapshot));
+        Assert.True(SyncSettingsSpec.IsRecordEnabled(SyncContentTypeKind.File, recordSnapshot));
+        Assert.False(SyncSettingsSpec.IsRecordEnabled(SyncContentTypeKind.Color, recordSnapshot));
+
+        Assert.Equal(false, SyncSettingsSpec.CreateRecordPatch(SyncContentTypeKind.Html, false).EnableRecordHtml);
+        Assert.Equal(true, SyncSettingsSpec.CreateRecordPatch(SyncContentTypeKind.Image, true).EnableRecordImage);
     }
 
     [Fact]

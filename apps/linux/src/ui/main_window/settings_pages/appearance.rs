@@ -324,6 +324,103 @@ pub fn build_pasteboard_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::
     ];
     root.append(&setting_section_card(recording_rows, DIVIDER_INSET_NORMAL));
 
+    // Content types to record section (exact order & PasteTypeExt icons matching Sync page)
+    root.append(&section_header_with_info(
+        &ctrl.translate("record_content_types"),
+        &ctrl.translate("record_content_types_desc"),
+        16,
+        None,
+    ));
+    let type_icons = palette.paste_type_icons;
+    let small_opts = SettingRowOptions::small();
+    type RecordPatchBuilder = fn(bool) -> SettingsPatch;
+    let type_switches: [(&str, CrossPasteIcon, _, bool, RecordPatchBuilder); 7] = [
+        (
+            "sync_text",
+            CrossPasteIcon::Title,
+            type_icons.text,
+            settings.enable_record_text,
+            |v| SettingsPatch {
+                enable_record_text: Some(v),
+                ..Default::default()
+            },
+        ),
+        (
+            "sync_url",
+            CrossPasteIcon::Link,
+            type_icons.url,
+            settings.enable_record_url,
+            |v| SettingsPatch {
+                enable_record_url: Some(v),
+                ..Default::default()
+            },
+        ),
+        (
+            "sync_html",
+            CrossPasteIcon::Code,
+            type_icons.html,
+            settings.enable_record_html,
+            |v| SettingsPatch {
+                enable_record_html: Some(v),
+                ..Default::default()
+            },
+        ),
+        (
+            "sync_rtf",
+            CrossPasteIcon::Article,
+            type_icons.rtf,
+            settings.enable_record_rtf,
+            |v| SettingsPatch {
+                enable_record_rtf: Some(v),
+                ..Default::default()
+            },
+        ),
+        (
+            "sync_image",
+            CrossPasteIcon::Image,
+            type_icons.image,
+            settings.enable_record_image,
+            |v| SettingsPatch {
+                enable_record_image: Some(v),
+                ..Default::default()
+            },
+        ),
+        (
+            "sync_file",
+            CrossPasteIcon::Docs,
+            type_icons.file,
+            settings.enable_record_file,
+            |v| SettingsPatch {
+                enable_record_file: Some(v),
+                ..Default::default()
+            },
+        ),
+        (
+            "sync_color",
+            CrossPasteIcon::Palette,
+            type_icons.color,
+            settings.enable_record_color,
+            |v| SettingsPatch {
+                enable_record_color: Some(v),
+                ..Default::default()
+            },
+        ),
+    ];
+    let mut type_rows = Vec::with_capacity(type_switches.len());
+    for (key, icon, color_pair, checked, make_patch) in type_switches {
+        let c = ctrl.clone();
+        type_rows.push(setting_switch_item_with_options(
+            Some((icon, color_pair)),
+            &ctrl.translate(key),
+            None,
+            checked,
+            true,
+            small_opts,
+            Box::new(move |v| c.update_settings_patch(make_patch(v))),
+        ));
+    }
+    root.append(&setting_section_card(type_rows, DIVIDER_INSET_NORMAL));
+
     // Pasting section
     root.append(&section_header(&ctrl.translate("pasting"), 16, None));
     let c5 = ctrl.clone();

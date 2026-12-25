@@ -18,12 +18,12 @@ use crate::persist::{AtomicJsonFile, LoadOutcome};
 pub use self::migration::{load_or_migrate_owner, load_readonly, migrate_legacy_value};
 pub use self::schema::{
     AndroidConfig, AppConfig, AppearanceConfig, BlacklistEntry, CONFIG_FILE_NAME,
-    CONFIG_SCHEMA_VERSION, DEFAULT_PORT, DEFAULT_SEARCH_WINDOW_HEIGHT, DesktopConfig,
-    ExpirationCleanupConfig, GeneralConfig, IosConfig, LEGACY_CONFIG_FILE_NAME, LinuxConfig,
-    MacosConfig, McpConfig, PastePanelButtonSize, PasteSyncConfig, PasteboardConfig,
-    PlatformConfig, ProxyConfig, ProxyType, StorageConfig, SyncConfig, SyncContentTypesConfig,
-    SyncFileSizeLimitConfig, ThemeMode, ThresholdCleanupConfig, WindowsConfig,
-    decode_app_config_value, encode_app_config_value,
+    CONFIG_SCHEMA_VERSION, ContentTypeFlags, ContentTypesConfig, DEFAULT_PORT,
+    DEFAULT_SEARCH_WINDOW_HEIGHT, DesktopConfig, ExpirationCleanupConfig, GeneralConfig, IosConfig,
+    LEGACY_CONFIG_FILE_NAME, LinuxConfig, MacosConfig, McpConfig, PastePanelButtonSize,
+    PasteSyncConfig, PasteboardConfig, PlatformConfig, ProxyConfig, ProxyType, StorageConfig,
+    SyncConfig, SyncContentTypesConfig, SyncFileSizeLimitConfig, ThemeMode, ThresholdCleanupConfig,
+    WindowsConfig, decode_app_config_value, encode_app_config_value,
 };
 
 /// Abstract persistence backend for [`AppConfig`].

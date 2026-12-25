@@ -367,12 +367,56 @@ final class NetworkMonitorAndSettingsTests: XCTestCase {
             ]
         )
 
-        // Verify toggling each sync content type updates the matching SettingsSnapshot field.
+        // Verify toggling each sync and record content type updates the matching SettingsSnapshot field independently.
         let store = SettingsStore(allowOfflineMutations: true)
         for item in SyncSettingsSpec.contentTypeItems {
             XCTAssertTrue(SyncSettingsSpec.isEnabled(item.kind, in: store.snapshot))
+            XCTAssertTrue(SyncSettingsSpec.isRecordEnabled(item.kind, in: store.snapshot))
             XCTAssertTrue(store.update(SyncSettingsSpec.patch(for: item.kind, enabled: false)))
             XCTAssertFalse(SyncSettingsSpec.isEnabled(item.kind, in: store.snapshot))
+            XCTAssertTrue(SyncSettingsSpec.isRecordEnabled(item.kind, in: store.snapshot))
+            XCTAssertTrue(store.update(SyncSettingsSpec.recordPatch(for: item.kind, enabled: false)))
+            XCTAssertFalse(SyncSettingsSpec.isRecordEnabled(item.kind, in: store.snapshot))
         }
+    }
+
+    @MainActor
+    func testHoverTooltipLayoutMeasuresCompactWrappedPanelSize() {
+        let zhRecord = "控制本地剪贴板记录哪些内容类型，与同步设置相互独立。复制包含多种格式的内容时，关闭某类型仅会剔除该部分。"
+        let enRecord = "Controls which content types are saved from the local clipboard, independent of sync settings. When a copy contains multiple formats, turning off a type only omits that format."
+
+        let (_, zhMeasure) = HoverTooltipLayout.makeLabel(
+            text: zhRecord,
+            theme: .dark,
+            isRightToLeft: false
+        )
+        XCTAssertLessThanOrEqual(
+            zhMeasure.panelSize.width,
+            HoverTooltipLayout.maxTextWidth + HoverTooltipLayout.horizontalPadding * 2 + 2
+        )
+        XCTAssertGreaterThan(zhMeasure.panelSize.height, 40)
+        XCTAssertLessThan(zhMeasure.panelSize.height, 110)
+
+        let (_, enMeasure) = HoverTooltipLayout.makeLabel(
+            text: enRecord,
+            theme: .light,
+            isRightToLeft: false
+        )
+        XCTAssertLessThanOrEqual(
+            enMeasure.panelSize.width,
+            HoverTooltipLayout.maxTextWidth + HoverTooltipLayout.horizontalPadding * 2 + 2
+        )
+        XCTAssertGreaterThan(enMeasure.panelSize.height, 40)
+        XCTAssertLessThan(enMeasure.panelSize.height, 130)
+
+        // Placement flips above the anchor when there is not enough room below.
+        let screen = NSRect(x: 0, y: 0, width: 1200, height: 800)
+        let nearBottom = NSRect(x: 300, y: 20, width: 20, height: 20)
+        let flipped = HoverTooltipLayout.panelFrame(
+            for: zhMeasure.panelSize,
+            anchorOnScreen: nearBottom,
+            visibleFrame: screen
+        )
+        XCTAssertGreaterThanOrEqual(flipped.minY, nearBottom.maxY)
     }
 }

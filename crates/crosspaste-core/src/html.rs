@@ -1511,6 +1511,124 @@ pub fn is_single_img_in_body(html: &str) -> bool {
     )
 }
 
+/// Linear `O(N)` detector for browser "Copy Image" HTML wrappers (for example
+/// `<meta charset="utf-8"><img src="...">` or
+/// `<html><body><!--StartFragment--><img src="data:image/png;base64,..."><!--EndFragment--></body></html>`).
+///
+/// Unlike [`is_single_img_in_body`]:
+/// - Rejects any non-whitespace direct text node in the body so mixed prose such as
+///   `caption<img src="a.png">` is preserved rather than discarded.
+/// - Scans linearly without DOM tree construction, so oversized embedded `data:` image wrappers
+///   (>512 KiB) are still recognized and suppressed when image recording is disabled.
+pub fn is_image_only_html_wrapper(html: &str) -> bool {
+    let bytes = html.strip_prefix('\u{FEFF}').unwrap_or(html).as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut in_leading_head = true;
+    let mut in_body = false;
+    let mut saw_body_close = false;
+    let mut img_count: usize = 0;
+
+    while i < len {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if bytes[i] != b'<' {
+            return false;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            let Some(end) = find_bytes(bytes, i + 4, b"-->") else {
+                return false;
+            };
+            i = end + 3;
+            continue;
+        }
+        if in_leading_head
+            && bytes[i..]
+                .get(..9)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<!doctype"))
+        {
+            let Some(end) = find_bytes(bytes, i + 9, b">") else {
+                return false;
+            };
+            i = end + 1;
+            continue;
+        }
+        let tag_start = i;
+        let (next, name_lower, is_closing, self_closing) = match scan_tag(bytes, i + 1) {
+            TagScan::Complete {
+                next,
+                name_lower,
+                is_closing,
+                self_closing,
+            } => (next, name_lower, is_closing, self_closing),
+            TagScan::NotATag | TagScan::Unclosed => return false,
+        };
+        i = next;
+
+        if in_leading_head {
+            if !is_closing && name_lower == "html" {
+                continue;
+            }
+            if is_closing && name_lower == "head" {
+                in_leading_head = false;
+                continue;
+            }
+            if !is_closing && name_lower == "head" {
+                if !self_closing {
+                    i = skip_head_element(bytes, i);
+                }
+                in_leading_head = false;
+                continue;
+            }
+            if !is_closing && is_head_metadata_element(&name_lower) {
+                i = skip_head_element(bytes, tag_start);
+                in_leading_head = false;
+                continue;
+            }
+            if !is_closing && name_lower == "body" {
+                in_leading_head = false;
+                in_body = true;
+                continue;
+            }
+            in_leading_head = false;
+        }
+
+        if is_closing {
+            match name_lower.as_str() {
+                "body" | "html" => {
+                    in_body = false;
+                    saw_body_close = true;
+                }
+                "img" if img_count == 1 && !saw_body_close => {}
+                _ => return false,
+            }
+            continue;
+        }
+
+        if saw_body_close {
+            return false;
+        }
+
+        match name_lower.as_str() {
+            "body" if !in_body && img_count == 0 => {
+                in_body = true;
+            }
+            "meta" => {}
+            "img" => {
+                img_count += 1;
+                if img_count > 1 {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+
+    img_count == 1
+}
+
 /// Kotlin's steps, in two parses:
 ///
 /// 1. Parse the document, put a literal `\n` (backslash, n) text node before every `<br>` and
@@ -1998,5 +2116,47 @@ mod img_tests {
         assert!(!is_single_img_in_body("<p>text</p>"));
         assert!(!is_single_img_in_body("<frameset><frame></frameset>"));
         assert!(!is_single_img_in_body(""));
+    }
+
+    #[test]
+    fn image_only_html_wrapper_preserves_direct_text_and_detects_oversized_data_urls() {
+        assert!(is_image_only_html_wrapper("<img src=\"a.png\">"));
+        assert!(is_image_only_html_wrapper(
+            "<meta charset='utf-8'><img src=\"https://example.com/a.png\" alt=\"a > b\"/>"
+        ));
+        assert!(is_image_only_html_wrapper(
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>img{}</style></head>\
+             <body><!--StartFragment--><img src=\"https://example.com/a.png\"><!--EndFragment--></body></html>"
+        ));
+        assert!(is_image_only_html_wrapper(
+            "<meta charset='utf-8'><style>img{max-width:100%}</style><img src=\"data:image/png;base64,AAAA\">"
+        ));
+        assert!(!is_image_only_html_wrapper(
+            "<meta charset='utf-8'><style>img{}</style>caption<img src=\"a.png\">"
+        ));
+
+        // Oversized embedded data-URL single-image HTML (>512 KiB) must still be recognized.
+        let large_data_img = format!(
+            "<html><body><!--StartFragment--><img src=\"data:image/png;base64,{}\"><!--EndFragment--></body></html>",
+            "A".repeat(MAX_HTML_PARSE_BYTES + 256 * 1024)
+        );
+        assert!(large_data_img.len() > MAX_HTML_PARSE_BYTES);
+        assert!(is_image_only_html_wrapper(&large_data_img));
+
+        // Direct text nodes or other elements around <img> are real HTML content, not wrappers.
+        assert!(!is_image_only_html_wrapper("caption<img src=\"a.png\">"));
+        assert!(!is_image_only_html_wrapper("<img src=\"a.png\">caption"));
+        assert!(!is_image_only_html_wrapper(
+            "<html><body><!-- c --> text <IMG src=\"a.png\"> </body></html>"
+        ));
+        assert!(!is_image_only_html_wrapper(
+            "<p>caption</p><img src=\"a.png\">"
+        ));
+        assert!(!is_image_only_html_wrapper("<img src=a><img src=b>"));
+        assert!(!is_image_only_html_wrapper("<img src=\"a.png\""));
+        assert!(!is_image_only_html_wrapper(
+            "<img src=\"a.png\"><!-- unclosed"
+        ));
+        assert!(!is_image_only_html_wrapper(""));
     }
 }

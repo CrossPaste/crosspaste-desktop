@@ -95,6 +95,19 @@
           "type": "array",
           "items": { "type": "string" },
           "default": []
+        },
+        "contentTypes": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "text": { "type": "boolean", "default": true },
+            "url": { "type": "boolean", "default": true },
+            "html": { "type": "boolean", "default": true },
+            "rtf": { "type": "boolean", "default": true },
+            "image": { "type": "boolean", "default": true },
+            "file": { "type": "boolean", "default": true },
+            "color": { "type": "boolean", "default": true }
+          }
         }
       }
     },

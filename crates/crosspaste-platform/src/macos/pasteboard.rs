@@ -26,7 +26,8 @@ use crate::pasteboard::markers::{
     MACOS_PASTEBOARD_SOURCE_TYPE as PASTEBOARD_SOURCE,
 };
 use crate::pasteboard::{
-    ActiveApp, Pasteboard, PasteboardChange, PasteboardContents, RemoteSource, Representation,
+    ActiveApp, Pasteboard, PasteboardChange, PasteboardContents, PasteboardReadOptions,
+    PasteboardSnapshot, RemoteSource, Representation,
 };
 
 const UTF8_TEXT: &str = "public.utf8-plain-text";
@@ -180,6 +181,19 @@ fn item_image(item: &NSPasteboardItem, types: &[String]) -> Option<Vec<u8>> {
         .find(|data| super::image::decode(data).is_some())
 }
 
+fn has_image_type(types: &[String]) -> bool {
+    types.iter().any(|t| t == PNG || t == TIFF)
+}
+
+fn has_non_image_readable_type(types: &[String]) -> bool {
+    types.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            UTF8_TEXT | UTF16_TEXT | HTML | RTF | URL | FILE_URL
+        )
+    })
+}
+
 fn dict_string(dict: &NSDictionary<NSString, AnyObject>, key: &str) -> Option<String> {
     let value = dict.objectForKey(&NSString::from_str(key))?;
     let s = value.downcast::<NSString>().ok()?;
@@ -279,9 +293,21 @@ impl Pasteboard for MacosPasteboard {
     }
 
     fn read(&self) -> Option<PasteboardContents> {
+        self.read_with_options(PasteboardReadOptions::default())
+            .map(|snapshot| snapshot.contents)
+    }
+
+    fn can_skip_read(&self, change: &PasteboardChange, options: PasteboardReadOptions) -> bool {
+        !options.include_image
+            && has_image_type(&change.types)
+            && !has_non_image_readable_type(&change.types)
+    }
+
+    fn read_with_options(&self, options: PasteboardReadOptions) -> Option<PasteboardSnapshot> {
         autoreleasepool(|_| {
             let items = self.pasteboard().pasteboardItems()?;
             let mut has_type = false;
+            let mut skipped_image = false;
             let mut texts = Vec::new();
             let (mut html, mut rtf, mut url, mut image) = (None, None, None, None);
             let (mut files, mut file_url) = (Vec::new(), None);
@@ -311,8 +337,12 @@ impl Pasteboard for MacosPasteboard {
                     }
                     files.push(path);
                 }
-                if image.is_none() {
-                    image = item_image(&item, &types);
+                if options.include_image {
+                    if image.is_none() {
+                        image = item_image(&item, &types);
+                    }
+                } else if has_image_type(&types) {
+                    skipped_image = true;
                 }
             }
             if !has_type {
@@ -331,7 +361,10 @@ impl Pasteboard for MacosPasteboard {
                 representations.push(Representation::Files(files));
             }
             representations.extend(image.map(Representation::Image));
-            Some(PasteboardContents { representations })
+            Some(PasteboardSnapshot {
+                contents: PasteboardContents { representations },
+                skipped_image,
+            })
         })
     }
 
@@ -883,6 +916,55 @@ mod tests {
             assert_eq!(
                 localhost_path,
                 PathBuf::from("/tmp/crosspaste-local-check.txt")
+            );
+        });
+    }
+
+    #[test]
+    fn read_options_skip_image_only_and_mixed_image_payloads() {
+        let png = super::super::image::tests_support::sample("png");
+        let skip_image = PasteboardReadOptions {
+            include_image: false,
+        };
+
+        with_pasteboard(|pasteboard| {
+            // Image-only clipboard: can_skip_read short-circuits before reading.
+            let count = pasteboard
+                .write(
+                    &PasteboardContents {
+                        representations: vec![Representation::Image(png.clone())],
+                    },
+                    false,
+                )
+                .unwrap();
+            let change = pasteboard.change(count - 1);
+            assert!(pasteboard.can_skip_read(&change, skip_image));
+            assert!(!pasteboard.can_skip_read(&change, PasteboardReadOptions::default()));
+
+            let skipped = pasteboard.read_with_options(skip_image).unwrap();
+            assert!(skipped.skipped_image);
+            assert!(skipped.contents.representations.is_empty());
+
+            // Mixed HTML + Image clipboard: can_skip_read is false, image bytes are skipped, HTML stays.
+            let mixed_count = pasteboard
+                .write(
+                    &PasteboardContents {
+                        representations: vec![
+                            Representation::Html("<p>hi</p>".into()),
+                            Representation::Image(png),
+                        ],
+                    },
+                    false,
+                )
+                .unwrap();
+            let mixed_change = pasteboard.change(mixed_count - 1);
+            assert!(!pasteboard.can_skip_read(&mixed_change, skip_image));
+
+            let mixed = pasteboard.read_with_options(skip_image).unwrap();
+            assert!(mixed.skipped_image);
+            assert_eq!(
+                mixed.contents.representations,
+                vec![Representation::Html("<p>hi</p>".into())]
             );
         });
     }

@@ -73,6 +73,68 @@ pub fn section_header(title: &str, top_margin: i32, trailing: Option<&gtk4::Widg
     row
 }
 
+/// Builds a Kotlin-parity `SectionHeader` row with an inline circular info icon
+/// (hover tooltip only) and an optional right-aligned trailing widget.
+pub fn section_header_with_info(
+    title: &str,
+    info_tooltip: &str,
+    top_margin: i32,
+    trailing: Option<&gtk4::Widget>,
+) -> gtk4::Box {
+    let clean_tooltip = sanitize_for_gtk_label(info_tooltip);
+    if clean_tooltip.trim().is_empty() {
+        return section_header(title, top_margin, trailing);
+    }
+
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    row.set_margin_top(top_margin);
+    row.set_margin_bottom(2);
+    row.set_margin_start(8);
+    row.set_margin_end(8);
+    row.set_valign(gtk4::Align::Center);
+
+    let lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(title)));
+    lbl.add_css_class("cp-section-header");
+    lbl.set_xalign(0.0);
+    row.append(&lbl);
+
+    let badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    badge.add_css_class("cp-section-info-badge");
+    badge.set_size_request(20, 20);
+    badge.set_halign(gtk4::Align::Center);
+    badge.set_valign(gtk4::Align::Center);
+    badge.set_tooltip_text(Some(&clean_tooltip));
+    badge.update_property(&[gtk4::accessible::Property::Label(&clean_tooltip)]);
+
+    let icon = icon_image(CrossPasteIcon::Info, 14);
+    icon.set_hexpand(true);
+    icon.set_halign(gtk4::Align::Center);
+    icon.set_valign(gtk4::Align::Center);
+    badge.append(&icon);
+
+    let tip_text = clean_tooltip.into_owned();
+    badge.connect_query_tooltip(move |_, _, _, _, tooltip| {
+        let tip_lbl = gtk4::Label::new(Some(&tip_text));
+        tip_lbl.set_wrap(true);
+        tip_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+        tip_lbl.set_max_width_chars(34);
+        tip_lbl.set_xalign(0.0);
+        tooltip.set_custom(Some(&tip_lbl));
+        true
+    });
+
+    row.append(&badge);
+
+    let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    row.append(&spacer);
+
+    if let Some(t) = trailing {
+        row.append(t);
+    }
+    row
+}
+
 /// Builds a rounded `SettingSectionCard` containing rows separated by inset horizontal dividers.
 pub fn setting_section_card(rows: Vec<gtk4::Widget>, divider_start_margin: i32) -> gtk4::Box {
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);

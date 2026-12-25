@@ -211,8 +211,17 @@ pub struct PasteboardConfig {
     /// Case-insensitive substrings of excluded application names.
     #[serde(default)]
     pub source_exclusion_patterns: Vec<String>,
+    /// Per-type local clipboard recording toggles (independent of `sync.contentTypes`).
+    #[serde(default)]
+    pub content_types: ContentTypesConfig,
     #[serde(flatten)]
     pub extra: IndexMap<String, Value>,
+}
+
+impl PasteboardConfig {
+    pub fn content_type_flags(&self) -> ContentTypeFlags {
+        self.content_types.flags()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -239,7 +248,7 @@ pub struct SyncConfig {
     #[serde(default = "default_true")]
     pub enable_remote_show_pairing_code: bool,
     #[serde(default)]
-    pub content_types: SyncContentTypesConfig,
+    pub content_types: ContentTypesConfig,
     #[serde(default)]
     pub file_size_limit: SyncFileSizeLimitConfig,
     /// Maximum size in MiB of an individual non-file flavor in a received paste.
@@ -254,9 +263,10 @@ pub struct SyncConfig {
     pub extra: IndexMap<String, Value>,
 }
 
+/// Persisted per-type content toggles shared by `pasteboard.contentTypes` and `sync.contentTypes`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct SyncContentTypesConfig {
+pub struct ContentTypesConfig {
     #[serde(default = "default_true")]
     pub text: bool,
     #[serde(default = "default_true")]
@@ -273,6 +283,90 @@ pub struct SyncContentTypesConfig {
     pub color: bool,
     #[serde(flatten)]
     pub extra: IndexMap<String, Value>,
+}
+
+/// Alias retained for callers referencing the sync content types struct by its original name.
+pub type SyncContentTypesConfig = ContentTypesConfig;
+
+/// Lightweight copyable snapshot of the seven per-type boolean toggles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentTypeFlags {
+    pub text: bool,
+    pub url: bool,
+    pub html: bool,
+    pub rtf: bool,
+    pub image: bool,
+    pub file: bool,
+    pub color: bool,
+}
+
+impl Default for ContentTypeFlags {
+    fn default() -> Self {
+        Self::all_enabled()
+    }
+}
+
+impl ContentTypeFlags {
+    pub const fn all_enabled() -> Self {
+        Self {
+            text: true,
+            url: true,
+            html: true,
+            rtf: true,
+            image: true,
+            file: true,
+            color: true,
+        }
+    }
+
+    pub const fn all_disabled() -> Self {
+        Self {
+            text: false,
+            url: false,
+            html: false,
+            rtf: false,
+            image: false,
+            file: false,
+            color: false,
+        }
+    }
+
+    pub const fn is_all_disabled(self) -> bool {
+        !self.text
+            && !self.url
+            && !self.html
+            && !self.rtf
+            && !self.image
+            && !self.file
+            && !self.color
+    }
+
+    pub fn allows_paste_type(self, paste_type: PasteType) -> bool {
+        match paste_type {
+            PasteType::TEXT => self.text,
+            PasteType::URL => self.url,
+            PasteType::HTML => self.html,
+            PasteType::RTF => self.rtf,
+            PasteType::IMAGE => self.image,
+            PasteType::FILE => self.file,
+            PasteType::COLOR => self.color,
+            _ => true,
+        }
+    }
+}
+
+impl ContentTypesConfig {
+    pub const fn flags(&self) -> ContentTypeFlags {
+        ContentTypeFlags {
+            text: self.text,
+            url: self.url,
+            html: self.html,
+            rtf: self.rtf,
+            image: self.image,
+            file: self.file,
+            color: self.color,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -547,6 +641,7 @@ impl Default for PasteboardConfig {
             skip_pre_launch_content: true,
             source_exclusions: Vec::new(),
             source_exclusion_patterns: Vec::new(),
+            content_types: ContentTypesConfig::default(),
             extra: IndexMap::new(),
         }
     }
@@ -564,7 +659,7 @@ impl Default for SyncConfig {
             enable_auto_paste_pull: true,
             enable_auto_pull_write_clipboard: false,
             enable_remote_show_pairing_code: true,
-            content_types: SyncContentTypesConfig::default(),
+            content_types: ContentTypesConfig::default(),
             file_size_limit: SyncFileSizeLimitConfig::default(),
             max_non_file_paste_size_mib: default_max_non_file_paste_size(),
             max_backup_file_size_mib: default_max_backup_file_size(),
@@ -574,7 +669,7 @@ impl Default for SyncConfig {
     }
 }
 
-impl Default for SyncContentTypesConfig {
+impl Default for ContentTypesConfig {
     fn default() -> Self {
         Self {
             text: true,

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crosspaste_core::paste::{PasteData, PasteItem, PasteType};
+use crosspaste_core::paste::{PasteData, PasteItem, PasteType, reader};
 use crosspaste_platform::pasteboard::PasteboardContents;
 
 use super::plugin::type_plugin::{PasteTypePlugin, PasteWriteScope, PasteboardWriteBuilder};
@@ -50,9 +50,7 @@ impl TransferableProducer {
     #[allow(dead_code)] // Used by single-item clipboard writes once the UI is wired.
     pub fn produce_item(&self, item: &PasteItem, local_only: bool) -> Option<PasteboardWrite> {
         let mut builder = PasteboardWriteBuilder::default();
-        if let Some(plugin) = self.plugins.get(&item.paste_type()) {
-            plugin.build_transferable(item, PasteWriteScope::PrimaryCategory, &mut builder);
-        }
+        self.write_item(item, PasteWriteScope::PrimaryCategory, &mut builder);
         if builder.is_empty() {
             None
         } else {
@@ -60,6 +58,22 @@ impl TransferableProducer {
                 contents: builder.build(),
                 local_only,
             })
+        }
+    }
+
+    fn write_item(
+        &self,
+        item: &PasteItem,
+        scope: PasteWriteScope,
+        builder: &mut PasteboardWriteBuilder,
+    ) {
+        if let Some(plugin) = self.plugins.get(&item.paste_type()) {
+            plugin.build_transferable(item, scope, builder);
+        } else if let PasteItem::Color(color) = item {
+            // Desktop has no native OS color clipboard format; when a color record has no
+            // companion Text item (e.g. text recording disabled), write its hex string without
+            // overwriting any original text representation that was already added.
+            builder.set_text_if_absent(reader::to_hex_string(color));
         }
     }
 
@@ -87,9 +101,7 @@ impl TransferableProducer {
         // the same representation, the primary item's is the one that stays.
         let mut builder = PasteboardWriteBuilder::default();
         for item in items_to_write.into_iter().rev() {
-            if let Some(plugin) = self.plugins.get(&item.paste_type()) {
-                plugin.build_transferable(item, scope, &mut builder);
-            }
+            self.write_item(item, scope, &mut builder);
         }
 
         if builder.is_empty() {
@@ -541,6 +553,54 @@ mod tests {
         assert_eq!(
             written_missing.contents.representations,
             vec![Representation::Files(vec![dir.path().join("missing.png")])]
+        );
+    }
+
+    #[test]
+    fn color_paste_writes_hex_when_alone_and_preserves_companion_text_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let producer = TransferableProducer::new(type_plugins(FilePluginDependencies {
+            app_instance_id: "app".into(),
+            max_backup_file_size: 32,
+            user_data_path_provider: storage,
+            image_writer: Arc::new(ImageRecorder::default()),
+        }));
+
+        let color = PasteItem::Color(create::color(Vec::new(), 0xFF00_FF00_u32 as i32, None));
+        let pure_color_paste = paste_data(Some(color.clone()), vec![]);
+
+        // Pure color record (e.g. text recording disabled) writes hex in both scopes & produce_item.
+        for scope in [PasteWriteScope::PrimaryCategory, PasteWriteScope::All] {
+            let written = producer
+                .produce_paste(&pure_color_paste, true, scope)
+                .expect("pure color paste must be writable");
+            assert_eq!(
+                written.contents.representations,
+                vec![Representation::Text("#00FF00FF".into())]
+            );
+        }
+        let single = producer
+            .produce_item(&color, true)
+            .expect("single color item must be writable");
+        assert_eq!(
+            single.contents.representations,
+            vec![Representation::Text("#00FF00FF".into())]
+        );
+
+        // Color with companion original text keeps the original text verbatim.
+        let text = PasteItem::Text(create::text(
+            vec!["Unicode String".into()],
+            "rgb(0, 255, 0)".into(),
+            None,
+        ));
+        let composite_paste = paste_data(Some(color), vec![text]);
+        let written = producer
+            .produce_paste(&composite_paste, true, PasteWriteScope::PrimaryCategory)
+            .unwrap();
+        assert_eq!(
+            written.contents.representations,
+            vec![Representation::Text("rgb(0, 255, 0)".into())]
         );
     }
 }

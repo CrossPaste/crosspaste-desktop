@@ -76,6 +76,13 @@ pub struct SettingsSnapshot {
     pub enable_sound_effect: bool,
     pub source_exclusions: Vec<String>,
     pub source_exclusion_patterns: Vec<String>,
+    pub enable_record_text: bool,
+    pub enable_record_url: bool,
+    pub enable_record_html: bool,
+    pub enable_record_rtf: bool,
+    pub enable_record_image: bool,
+    pub enable_record_file: bool,
+    pub enable_record_color: bool,
     pub max_non_file_paste_size_mib: i64,
     pub max_backup_file_size_mib: i64,
     pub large_file_destination_path: String,
@@ -145,6 +152,13 @@ impl From<ui::SettingsSnapshot> for SettingsSnapshot {
             enable_sound_effect: s.enable_sound_effect,
             source_exclusions: s.source_exclusions,
             source_exclusion_patterns: s.source_exclusion_patterns,
+            enable_record_text: s.enable_record_text,
+            enable_record_url: s.enable_record_url,
+            enable_record_html: s.enable_record_html,
+            enable_record_rtf: s.enable_record_rtf,
+            enable_record_image: s.enable_record_image,
+            enable_record_file: s.enable_record_file,
+            enable_record_color: s.enable_record_color,
             max_non_file_paste_size_mib: s.max_non_file_paste_size_mib,
             max_backup_file_size_mib: s.max_backup_file_size_mib,
             large_file_destination_path: s.large_file_destination_path,
@@ -230,6 +244,20 @@ pub struct SettingsPatch {
     pub source_exclusions: Option<Vec<String>>,
     #[uniffi(default = None)]
     pub source_exclusion_patterns: Option<Vec<String>>,
+    #[uniffi(default = None)]
+    pub enable_record_text: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_record_url: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_record_html: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_record_rtf: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_record_image: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_record_file: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_record_color: Option<bool>,
     #[uniffi(default = None)]
     pub max_non_file_paste_size_mib: Option<i64>,
     #[uniffi(default = None)]
@@ -327,6 +355,13 @@ impl From<SettingsPatch> for ui::SettingsPatch {
             enable_sound_effect: p.enable_sound_effect,
             source_exclusions: p.source_exclusions,
             source_exclusion_patterns: p.source_exclusion_patterns,
+            enable_record_text: p.enable_record_text,
+            enable_record_url: p.enable_record_url,
+            enable_record_html: p.enable_record_html,
+            enable_record_rtf: p.enable_record_rtf,
+            enable_record_image: p.enable_record_image,
+            enable_record_file: p.enable_record_file,
+            enable_record_color: p.enable_record_color,
             max_non_file_paste_size_mib: p.max_non_file_paste_size_mib,
             max_backup_file_size_mib: p.max_backup_file_size_mib,
             large_file_destination_path: p.large_file_destination_path,

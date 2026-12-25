@@ -107,6 +107,7 @@ impl PasteSubsystem {
                         paste_write_scope: PasteWriteScope::from_paste_primary_type_only(
                             config.pasteboard.primary_type_only,
                         ),
+                        content_types: config.pasteboard.content_type_flags(),
                     },
                 )
                 .with_sync_manager(sync_manager)
