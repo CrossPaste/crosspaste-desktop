@@ -18,21 +18,25 @@ use crate::config::ConfigManager;
 use crate::device::{is_same_app_instance_id, is_self_sync_info};
 use crate::net::HostAndPort;
 use crate::net::client_api::sync::SyncClientApi;
+use crate::net::manual_add::{
+    ManualAddFetchOutcome, fetch_and_prepare_manual_add, parse_manual_address,
+};
 use crate::net::mdns::MdnsDiscovery;
 use crate::pairing::acceptance_window::{DEFAULT_WINDOW_DURATION_MILLIS, WindowOpenSource};
 use crate::pairing::protocol_service::{
     PairingProtocolV3Service, PairingV3PinResult, PairingV3RefreshResult, PairingV3StartResult,
 };
 use crate::pairing::session_state::PairingSessionState;
-use crate::sync::sync_manager::SyncManager;
+use crate::sync::sync_manager::{SyncManager, UpsertUnpairedOutcome};
 
 use super::api::{
-    CliNearbyDeviceDto, CliPairRequestDto, CliPairSessionDto, CliPairSubmitResultDto,
-    CliPairTokenDto, CliTokenArm, pair_credential,
+    CliDeviceAddResultDto, CliNearbyDeviceDto, CliPairRequestDto, CliPairSessionDto,
+    CliPairSubmitResultDto, CliPairTokenDto, CliTokenArm, pair_credential,
 };
 
 const SESSION_TTL_MILLIS: i64 = 10 * 60 * 1000;
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(15);
+const ADD_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 const TRUST_TIMEOUT: Duration = Duration::from_secs(30);
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 const SCAN_START_TIMEOUT: Duration = Duration::from_secs(2);
@@ -60,10 +64,21 @@ struct PairSession {
 
 pub enum InitiateOutcome {
     Started(CliPairSessionDto),
+    InvalidRequest(String),
     DeviceNotFound(String),
     AlreadyPaired(String),
     UnsupportedPeer(String),
+    NotDiscoverable(String),
     Unavailable(String),
+}
+
+pub enum AddDeviceOutcome {
+    Added(CliDeviceAddResultDto),
+    InvalidAddress(String),
+    SelfDevice(String),
+    NotDiscoverable(String),
+    Unreachable(String),
+    Error(String),
 }
 
 pub enum SubmitOutcome {
@@ -223,24 +238,230 @@ impl CliPairingService {
         }
     }
 
+    /// Manually adds or updates a peer by `<host>[:port]` (IPv4 or hostname, defaulting to
+    /// [`crate::config::DEFAULT_PORT`]) via `GET /sync/syncInfo` and persists it into
+    /// `SyncManager` so it can be paired or reconnected without mDNS.
+    pub async fn add_device_manually(&self, address: &str) -> AddDeviceOutcome {
+        let target = match parse_manual_address(address) {
+            Ok(target) => target,
+            Err(err) => return AddDeviceOutcome::InvalidAddress(err),
+        };
+        let local_device_id = self.sync_manager.local_device_id();
+        let effective_sync_info = match fetch_and_prepare_manual_add(
+            &self.sync_client_api,
+            &self.local_app_instance_id,
+            &local_device_id,
+            &target,
+        )
+        .await
+        {
+            ManualAddFetchOutcome::Ready(info) => *info,
+            ManualAddFetchOutcome::SelfDevice => {
+                return AddDeviceOutcome::SelfDevice("Cannot add this device itself.".into());
+            }
+            ManualAddFetchOutcome::NotDiscoverable => {
+                return AddDeviceOutcome::NotDiscoverable(not_discoverable_message(&target));
+            }
+            ManualAddFetchOutcome::Unreachable => {
+                return AddDeviceOutcome::Unreachable(unreachable_message(&target));
+            }
+        };
+
+        let peer_id = effective_sync_info.app_info.app_instance_id.clone();
+        let mut rx = self.sync_manager.subscribe_real_time_sync_runtime_infos();
+        rx.borrow_and_update();
+
+        // Suppress unsolicited GUI auto-verification modals while the user/script drives device
+        // setup from the CLI; desktop users can still click Verify explicitly on the Devices page.
+        self.sync_manager.ignore_verify(&peer_id);
+
+        let upsert = self
+            .sync_manager
+            .upsert_unpaired_sync_info(&effective_sync_info)
+            .await;
+
+        let resolved = match upsert {
+            UpsertUnpairedOutcome::Inserted | UpsertUnpairedOutcome::UpdatedUnverified => self
+                .await_pairable_state_after(rx, &peer_id, Some(&target), ADD_RESOLVE_TIMEOUT)
+                .await
+                .or_else(|| self.find_runtime_info(&peer_id)),
+            UpsertUnpairedOutcome::AlreadyPaired => {
+                self.sync_manager
+                    .update_sync_info_and_reconnect_async(&effective_sync_info)
+                    .await;
+                let needs_refresh = self
+                    .find_runtime_info(&peer_id)
+                    .is_none_or(|info| info.connect_state != sync_state::CONNECTED);
+                if needs_refresh {
+                    let _ = tokio::time::timeout(
+                        ADD_RESOLVE_TIMEOUT,
+                        self.sync_manager.refresh_one(&peer_id),
+                    )
+                    .await;
+                    await_pairable_state_on_rx(rx, &peer_id, None, false, Duration::from_secs(2))
+                        .await
+                        .or_else(|| self.find_runtime_info(&peer_id))
+                } else {
+                    self.find_runtime_info(&peer_id)
+                }
+            }
+            UpsertUnpairedOutcome::Skipped => {
+                return AddDeviceOutcome::Error(
+                    "Device removal is currently in progress; retry in a moment.".into(),
+                );
+            }
+        };
+
+        let display_name = resolved
+            .as_ref()
+            .and_then(|info| {
+                info.note_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or(Some(info.device_name.as_str()))
+            })
+            .unwrap_or(&effective_sync_info.endpoint_info.device_name)
+            .to_owned();
+        let host = resolved
+            .as_ref()
+            .and_then(|info| info.connect_host_address.as_deref())
+            .filter(|h| !h.is_empty())
+            .unwrap_or(&target.host)
+            .to_owned();
+        let port = resolved
+            .as_ref()
+            .map(|info| info.port)
+            .filter(|&p| p > 0)
+            .unwrap_or_else(|| i32::from(target.port));
+        let connect_state = resolved
+            .as_ref()
+            .map(|info| info.connect_state)
+            .unwrap_or(sync_state::DISCONNECTED);
+        let already_paired = upsert == UpsertUnpairedOutcome::AlreadyPaired
+            && connect_state != sync_state::UNVERIFIED;
+        let message = if already_paired {
+            format!(
+                "Updated address for paired device '{display_name}' ({peer_id}) at {host}:{port} ({}).",
+                connect_state_name(connect_state)
+            )
+        } else {
+            format!(
+                "Added '{display_name}' ({peer_id}) at {host}:{port}. Run 'crosspaste pair --target {peer_id}' to pair."
+            )
+        };
+
+        AddDeviceOutcome::Added(CliDeviceAddResultDto {
+            app_instance_id: peer_id,
+            device_name: display_name,
+            platform: effective_sync_info.endpoint_info.platform.name,
+            app_version: effective_sync_info.app_info.app_version,
+            host,
+            port,
+            connect_state,
+            already_paired,
+            message,
+        })
+    }
+
+    /// Initiates Pairing v3 directly against a manually supplied `<host>[:port]` address
+    /// without requiring mDNS discovery.
+    pub async fn initiate_by_address(&self, address: &str) -> InitiateOutcome {
+        let target = match parse_manual_address(address) {
+            Ok(target) => target,
+            Err(err) => return InitiateOutcome::InvalidRequest(err),
+        };
+        let local_device_id = self.sync_manager.local_device_id();
+        let effective_sync_info = match fetch_and_prepare_manual_add(
+            &self.sync_client_api,
+            &self.local_app_instance_id,
+            &local_device_id,
+            &target,
+        )
+        .await
+        {
+            ManualAddFetchOutcome::Ready(info) => *info,
+            ManualAddFetchOutcome::SelfDevice => {
+                return InitiateOutcome::InvalidRequest(
+                    "Cannot pair with this device itself.".into(),
+                );
+            }
+            ManualAddFetchOutcome::NotDiscoverable => {
+                return InitiateOutcome::NotDiscoverable(not_discoverable_message(&target));
+            }
+            ManualAddFetchOutcome::Unreachable => {
+                return InitiateOutcome::Unavailable(unreachable_message(&target));
+            }
+        };
+
+        let advertised_pairing_version = effective_sync_info.app_info.pairing_version;
+        if advertised_pairing_version.is_some_and(|v| v < 3) {
+            return InitiateOutcome::UnsupportedPeer(
+                "The device does not support pairing v3; update CrossPaste on it first.".into(),
+            );
+        }
+
+        let peer_id = effective_sync_info.app_info.app_instance_id.clone();
+        let _guard = self.initiate_lock.lock().await;
+        self.evict_expired_sessions();
+        self.cancel_superseded_sessions(&peer_id).await;
+
+        if self
+            .find_runtime_info(&peer_id)
+            .is_some_and(|info| info.connect_state == sync_state::CONNECTED)
+        {
+            return InitiateOutcome::AlreadyPaired("Device is already paired.".into());
+        }
+
+        // The CLI owns this pairing flow: suppress automatic GUI Unverified modals before writing
+        // the peer row so a running desktop shell never spawns a competing `start_pairing` session.
+        self.sync_manager.ignore_verify(&peer_id);
+
+        let mut rx = self.sync_manager.subscribe_real_time_sync_runtime_infos();
+        rx.borrow_and_update();
+
+        let resolved = match self
+            .sync_manager
+            .upsert_unpaired_sync_info(&effective_sync_info)
+            .await
+        {
+            UpsertUnpairedOutcome::Inserted | UpsertUnpairedOutcome::UpdatedUnverified => {
+                self.await_pairable_state_after(rx, &peer_id, Some(&target), RESOLVE_TIMEOUT)
+                    .await
+            }
+            UpsertUnpairedOutcome::AlreadyPaired => {
+                self.sync_manager
+                    .update_sync_info_and_reconnect_async(&effective_sync_info)
+                    .await;
+                let _ =
+                    tokio::time::timeout(RESOLVE_TIMEOUT, self.sync_manager.refresh_one(&peer_id))
+                        .await;
+                self.await_pairable_state(&peer_id).await
+            }
+            UpsertUnpairedOutcome::Skipped => {
+                return InitiateOutcome::Unavailable(
+                    "Device removal is currently in progress; retry in a moment.".into(),
+                );
+            }
+        };
+
+        let Some(resolved) = resolved else {
+            return InitiateOutcome::Unavailable(format!(
+                "Device did not become reachable within {}s.",
+                RESOLVE_TIMEOUT.as_secs()
+            ));
+        };
+
+        self.start_v3_session_for_resolved(&peer_id, resolved, advertised_pairing_version)
+            .await
+    }
+
     pub async fn initiate(&self, app_instance_id: &str) -> InitiateOutcome {
         if is_same_app_instance_id(&self.local_app_instance_id, app_instance_id) {
             return InitiateOutcome::DeviceNotFound("Cannot pair with this device itself.".into());
         }
         let _guard = self.initiate_lock.lock().await;
         self.evict_expired_sessions();
-
-        // Cancel any previous in-flight session for the same peer.
-        let superseded: Vec<String> = {
-            let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            map.values()
-                .filter(|s| s.app_instance_id == app_instance_id)
-                .map(|s| s.session_id.clone())
-                .collect()
-        };
-        for old_id in superseded {
-            self.cancel(&old_id).await;
-        }
+        self.cancel_superseded_sessions(app_instance_id).await;
 
         let nearby = self
             .visible_nearby_sync_infos()
@@ -284,6 +505,29 @@ impl CliPairingService {
             ));
         };
 
+        self.start_v3_session_for_resolved(app_instance_id, resolved, advertised_pairing_version)
+            .await
+    }
+
+    async fn cancel_superseded_sessions(&self, app_instance_id: &str) {
+        let superseded: Vec<String> = {
+            let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            map.values()
+                .filter(|s| s.app_instance_id == app_instance_id)
+                .map(|s| s.session_id.clone())
+                .collect()
+        };
+        for old_id in superseded {
+            self.cancel(&old_id).await;
+        }
+    }
+
+    async fn start_v3_session_for_resolved(
+        &self,
+        app_instance_id: &str,
+        resolved: SyncRuntimeInfo,
+        advertised_pairing_version: Option<i32>,
+    ) -> InitiateOutcome {
         if resolved.connect_state == sync_state::CONNECTED {
             return InitiateOutcome::AlreadyPaired("Device is already paired.".into());
         }
@@ -776,39 +1020,18 @@ impl CliPairingService {
     }
 
     async fn await_pairable_state(&self, app_instance_id: &str) -> Option<SyncRuntimeInfo> {
-        let mut rx = self.sync_manager.subscribe_real_time_sync_runtime_infos();
-        let target = app_instance_id.to_owned();
-        tokio::time::timeout(RESOLVE_TIMEOUT, async move {
-            loop {
-                let candidate = {
-                    let infos = rx.borrow();
-                    infos
-                        .iter()
-                        .find(|info| info.app_instance_id == target)
-                        .cloned()
-                };
-                if let Some(info) = candidate {
-                    let ready = match info.connect_state {
-                        sync_state::CONNECTED
-                        | sync_state::UNMATCHED
-                        | sync_state::INCOMPATIBLE => true,
-                        sync_state::UNVERIFIED => info
-                            .connect_host_address
-                            .as_deref()
-                            .is_some_and(|addr| !addr.is_empty()),
-                        _ => false,
-                    };
-                    if ready {
-                        return info;
-                    }
-                }
-                if rx.changed().await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-            }
-        })
-        .await
-        .ok()
+        let rx = self.sync_manager.subscribe_real_time_sync_runtime_infos();
+        await_pairable_state_on_rx(rx, app_instance_id, None, false, RESOLVE_TIMEOUT).await
+    }
+
+    async fn await_pairable_state_after(
+        &self,
+        rx: tokio::sync::watch::Receiver<Vec<SyncRuntimeInfo>>,
+        app_instance_id: &str,
+        expected_target: Option<&HostAndPort>,
+        timeout: Duration,
+    ) -> Option<SyncRuntimeInfo> {
+        await_pairable_state_on_rx(rx, app_instance_id, expected_target, true, timeout).await
     }
 
     fn visible_nearby_sync_infos(&self) -> Vec<SyncInfo> {
@@ -868,6 +1091,81 @@ impl CliPairingService {
 
 fn is_six_digits(code: &str) -> bool {
     code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())
+}
+
+async fn await_pairable_state_on_rx(
+    mut rx: tokio::sync::watch::Receiver<Vec<SyncRuntimeInfo>>,
+    app_instance_id: &str,
+    expected_target: Option<&HostAndPort>,
+    require_change_first: bool,
+    timeout: Duration,
+) -> Option<SyncRuntimeInfo> {
+    let target = app_instance_id.to_owned();
+    let expected = expected_target.cloned();
+    tokio::time::timeout(timeout, async move {
+        let mut must_wait = require_change_first;
+        loop {
+            if must_wait {
+                must_wait = false;
+                if rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+            let candidate = {
+                let infos = rx.borrow();
+                infos
+                    .iter()
+                    .find(|info| info.app_instance_id == target)
+                    .cloned()
+            };
+            if let Some(info) = candidate {
+                let ready = match info.connect_state {
+                    sync_state::CONNECTED | sync_state::UNMATCHED | sync_state::INCOMPATIBLE => {
+                        true
+                    }
+                    sync_state::UNVERIFIED => {
+                        let has_host = info
+                            .connect_host_address
+                            .as_deref()
+                            .is_some_and(|addr| !addr.is_empty());
+                        let matches_expected = match &expected {
+                            Some(exp) => {
+                                info.port == i32::from(exp.port)
+                                    && info
+                                        .host_info_list
+                                        .iter()
+                                        .any(|h| h.host_address.eq_ignore_ascii_case(&exp.host))
+                            }
+                            None => true,
+                        };
+                        has_host && matches_expected
+                    }
+                    _ => false,
+                };
+                if ready {
+                    return info;
+                }
+            }
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    })
+    .await
+    .ok()
+}
+
+fn not_discoverable_message(target: &HostAndPort) -> String {
+    format!(
+        "Reached {target}, but the device is not discoverable. Enable \"Discoverable by new devices\" (sync.enableDiscovery) on the target device and retry."
+    )
+}
+
+fn unreachable_message(target: &HostAndPort) -> String {
+    format!(
+        "Could not reach CrossPaste at {target}. Check that CrossPaste is running on the target device, the address and port are correct, and no firewall blocks TCP port {}.",
+        target.port
+    )
 }
 
 fn sync_info_to_nearby_dto(info: SyncInfo) -> CliNearbyDeviceDto {

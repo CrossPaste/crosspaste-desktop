@@ -34,10 +34,11 @@ CLI 二进制随所有桌面安装包一起分发，各平台的差异只在于�
 | `edit [id]` | 在 `$VISUAL`/`$EDITOR` 中打开最近一条（或指定 ID 的）粘贴，**原地更新**该条目：ID、类型、标签均保持不变。HTML/RTF 编辑其源码且保持原类型，链接编辑 URL，颜色编辑 `#RRGGBBAA` 值。保存但未修改则不更新。与在应用内编辑一致，修改不会重新同步到已收到原条目的设备。 |
 | `delete <id>` | 按 ID 删除一条粘贴。 |
 | `devices` | 列出已配对设备及连接状态。 |
+| `devices add <host[:port]>` | 按 IPv4 地址或主机名手动添加或刷新设备（端口默认 `13129`），用于无 mDNS 网络（容器、VM/NAT、跨网段服务器、VPN）或更新已配对设备的地址。 |
 | `devices remove <id>` | 解除与某设备的配对（app instance id 的唯一前缀即可），重新配对前不再同步。 |
 | `devices block <id>` | 屏蔽附近某台未配对设备，不再出现在发现列表（等同设备页的屏蔽操作，唯一前缀即可）。 |
 | `devices unblock <id>` | 取消屏蔽某设备，重新允许其出现在发现列表（需要提供完整的 app instance id）。 |
-| `pair` | 与附近设备配对：输入对方屏幕上显示的配对码（见[在终端里配对](#在终端里配对)）。 |
+| `pair` | 与附近设备配对，或在无 mDNS 网络下通过 `--address <host[:port]>`（或位置参数 `<host[:port]>`）直连配对（见[在终端里配对](#在终端里配对)）。 |
 | `token` | 当其他设备正在与本机配对时，显示本机的 6 位配对码——`pair` 的被配对方（acceptor）对应命令，本机运行 headless 守护进程时必需。`--wait` 阻塞等待配对请求到来（`--timeout` 秒，默认 600）。 |
 | `config` | 查看配置；`config set <key> <value>` 修改配置。 |
 | `tags` | 管理粘贴标签（`create`、`delete`）。 |
@@ -139,13 +140,30 @@ fi
 
 `crosspaste pair` 让这台机器不经任何 UI 就能与另一台 CrossPaste 设备配对——这是所有同步功能的前提：
 
-1. 命令列出局域网内发现的附近未配对设备（以及已知但尚未信任的设备）。按序号选择，或用 `--target <app-instance-id>` 跳过列表。
+1. 命令列出局域网内发现的附近未配对设备（以及已知但尚未信任的设备）。按序号选择、用 `--target <app-instance-id>` 跳过列表，或在无 mDNS 环境下用 `--address <host[:port]>`（简写：`crosspaste pair <host[:port]>`，端口默认 `13129`）按 IPv4 地址或主机名直连。
 2. 目标设备会显示一个 6 位配对码——桌面和移动端显示在应用界面里，目标是 headless 守护进程时则通过 `crosspaste token` 查看；如有弹窗请在该设备上确认。
 3. 在终端输入配对码（输入不回显）。成功后两台设备互相信任并开始同步。
 
 配对本质是一次人工确认，因此 `pair` 要求交互式终端——向它管道输入会被视为参数错误。每个会话最多允许输入 5 次配对码；命令正常退出时会取消进行中的会话，被中断（Ctrl-C）遗留的会话则由服务端超时兜底回收。
 
-如果设备列表为空，请确认对方设备上的 CrossPaste 正在运行、两台机器在同一网络，且防火墙没有拦截 multicast/mDNS 流量。
+如果设备列表为空，请确认对方设备上的 CrossPaste 正在运行、两台机器在同一网络，且防火墙没有拦截 multicast/mDNS 流量；或按下方说明通过地址直连。
+
+### 无 mDNS 网络配对（容器、虚拟机、跨网段服务器、VPN）
+
+当 multicast DNS 无法跨网络到达对端——例如 Docker 容器、处于 NAT 后的 OrbStack/虚拟机、跨网段路由的服务器或 Tailscale/WireGuard 网络——可以直接指定对端的 IPv4 地址或主机名（`<host>[:port]`，端口默认 `13129`）：
+
+```sh
+# 通过运行中的守护进程或桌面应用直接按地址发起配对：
+crosspaste pair --address 10.20.0.5            # 默认端口 13129
+crosspaste pair --address ubuntu.orb.local:13200
+crosspaste pair 10.20.0.5:13129                # 位置参数简写
+
+# 或先手动添加/更新设备而不立即进入交互配对
+# （也可用于刷新已配对设备变更后的 IP 或端口并触发重连）：
+crosspaste devices add 10.20.0.5:13129
+```
+
+请确认目标设备已开启“允许新设备发现本机”（`sync.enableDiscovery`），且 TCP 端口可达。
 
 ### 与 headless 守护进程配对
 
@@ -155,9 +173,11 @@ fi
 # 在守护进程所在机器上（例如通过 SSH），配对前或配对中执行：
 crosspaste token --wait
 
-# 在另一台机器上照常发起配对（终端或应用界面均可），
+# 在另一台机器上发起配对（局域网 mDNS 发现，或在无 mDNS 网络中直连地址），
 # 然后输入守护进程机器上打印出的配对码。
 crosspaste pair
+# 无 mDNS 环境下：
+crosspaste pair --address <daemon-host>[:port]
 ```
 
 配对码单独占一行输出到 stdout（脚本里可用 `CODE=$(crosspaste token)`），所有说明文字都走 stderr。不加 `--wait` 时，仅当已有配对尝试在进行中才会显示配对码，否则以退出码 1 结束。
@@ -253,7 +273,7 @@ headless 的 macOS 机器很少见，等价方式是 LaunchAgent。只在桌面�
   - macOS `launchd` LaunchAgent：如需落盘保存日志，可在 plist 中添加 `StandardErrorPath`。
   - 通过 CLI 按需自动拉起后台进程时，子进程的 `stderr` 会被丢弃；排查启动或同步问题时请先停掉后台进程，再改用前台运行或 systemd/launchd 收集日志。
 - 第二个实例会拒绝启动（stderr 报错 + 非零退出码）——包括桌面应用运行时再启动守护进程（图形应用与守护进程是同一用户下的同一个 peer）。
-- 设备发现依赖局域网 mDNS/multicast；`crosspaste pair` 找不到设备时，请检查防火墙以及两台机器是否在同一网段。
+- 自动设备发现依赖局域网 mDNS/multicast；`crosspaste pair` 找不到设备时（例如在容器、虚拟机或跨网段网络中），请检查防火墙，或改用 `crosspaste pair --address <host[:port]>`（及 `crosspaste devices add <host[:port]>`）直连。
 
 ## Shell 补全
 
