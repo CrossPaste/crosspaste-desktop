@@ -284,7 +284,8 @@ struct NetworkSettingsView: View {
 
                 SettingSectionHeader(
                     title: localeStore.t("sync_content_types"),
-                    topPadding: CrossPasteUISize.medium
+                    topPadding: CrossPasteUISize.medium,
+                    infoTooltip: localeStore.t("sync_content_types_desc")
                 )
 
                 SettingSectionCard {

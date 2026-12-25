@@ -76,7 +76,11 @@ internal static partial class SettingsPagesBuilder
                 onClick: () => ctx.Router.Navigate(MainWindowRoute.SourceControl)),
         ]));
 
-        root.Children.Add(CreateSectionHeader(ctx, ctx.LocaleStore.T("record_content_types"), topPadding: 16));
+        root.Children.Add(CreateSectionHeader(
+            ctx,
+            ctx.LocaleStore.T("record_content_types"),
+            topPadding: 16,
+            infoTooltip: ctx.LocaleStore.T("record_content_types_desc")));
 
         var recordTypeRows = new List<UIElement>();
         for (var i = 0; i < SyncSettingsSpec.ContentTypeItems.Count; i++)

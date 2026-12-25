@@ -458,15 +458,125 @@ internal static partial class SettingsPagesBuilder
         Content = content,
     };
 
-    private static TextBlock CreateSectionHeader(SettingsPageContext ctx, string title, double topPadding) => new()
+    private static UIElement CreateSectionHeader(
+        SettingsPageContext ctx,
+        string title,
+        double topPadding,
+        string? infoTooltip = null)
     {
-        Text = title,
-        FontFamily = ResolveFont(ctx),
-        FontSize = 14,
-        FontWeight = FontWeights.SemiBold,
-        Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Ui.SectionTitleColor),
-        Margin = new Thickness(8, topPadding, 8, 4),
-    };
+        var fontFamily = ResolveFont(ctx);
+        var titleBlock = new TextBlock
+        {
+            Text = title,
+            FontFamily = fontFamily,
+            FontSize = 14,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Ui.SectionTitleColor),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        if (string.IsNullOrWhiteSpace(infoTooltip))
+        {
+            titleBlock.Margin = new Thickness(8, topPadding, 8, 4);
+            return titleBlock;
+        }
+
+        var row = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 4,
+            Margin = new Thickness(8, topPadding, 8, 4),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        row.Children.Add(titleBlock);
+
+        var infoIcon = new CrossPasteIconView
+        {
+            Icon = CrossPasteIcon.Info,
+            IconSize = 14,
+            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Ui.SectionTitleColor),
+            Opacity = 0.75,
+        };
+
+        var infoBtn = new Button
+        {
+            Width = 20,
+            Height = 20,
+            MinWidth = 20,
+            MinHeight = 20,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(10),
+            BorderThickness = new Thickness(0),
+            Background = new SolidColorBrush(Colors.Transparent),
+            Content = infoIcon,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        infoBtn.Resources["ButtonBackgroundPointerOver"] = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface, 0.06);
+        infoBtn.Resources["ButtonBackgroundPressed"] = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface, 0.10);
+        infoBtn.Resources["ButtonBorderBrushPointerOver"] = new SolidColorBrush(Colors.Transparent);
+        infoBtn.Resources["ButtonBorderBrushPressed"] = new SolidColorBrush(Colors.Transparent);
+
+        var isHovered = false;
+        var isFlyoutOpen = false;
+        void SyncIconOpacity() => infoIcon.Opacity = (isHovered || isFlyoutOpen) ? 1.0 : 0.75;
+
+        infoBtn.PointerEntered += (_, _) =>
+        {
+            isHovered = true;
+            SyncIconOpacity();
+        };
+        infoBtn.PointerExited += (_, _) =>
+        {
+            isHovered = false;
+            SyncIconOpacity();
+        };
+        infoBtn.PointerCanceled += (_, _) =>
+        {
+            isHovered = false;
+            SyncIconOpacity();
+        };
+
+        var flyout = new Flyout
+        {
+            Placement = FlyoutPlacementMode.Bottom,
+            Content = new TextBlock
+            {
+                Text = infoTooltip,
+                FontFamily = fontFamily,
+                FontSize = 12,
+                Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface),
+                TextWrapping = TextWrapping.Wrap,
+                MaxWidth = 280,
+            },
+        };
+        flyout.Opened += (_, _) =>
+        {
+            isFlyoutOpen = true;
+            SyncIconOpacity();
+        };
+        flyout.Closed += (_, _) =>
+        {
+            isFlyoutOpen = false;
+            SyncIconOpacity();
+        };
+        infoBtn.Flyout = flyout;
+
+        ToolTipService.SetToolTip(infoBtn, new ToolTip
+        {
+            Content = new TextBlock
+            {
+                Text = infoTooltip,
+                FontFamily = fontFamily,
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+                MaxWidth = 280,
+            },
+        });
+        AutomationProperties.SetName(infoBtn, infoTooltip);
+
+        row.Children.Add(infoBtn);
+        return row;
+    }
 
     private static Border CreateSectionCard(SettingsPageContext ctx, IReadOnlyList<UIElement> children)
     {

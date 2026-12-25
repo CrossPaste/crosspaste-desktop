@@ -325,8 +325,9 @@ pub fn build_pasteboard_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::
     root.append(&setting_section_card(recording_rows, DIVIDER_INSET_NORMAL));
 
     // Content types to record section (exact order & PasteTypeExt icons matching Sync page)
-    root.append(&section_header(
+    root.append(&section_header_with_info(
         &ctrl.translate("record_content_types"),
+        &ctrl.translate("record_content_types_desc"),
         16,
         None,
     ));

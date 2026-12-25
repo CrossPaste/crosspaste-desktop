@@ -7,19 +7,66 @@ import SwiftUI
 struct SettingSectionHeader: View {
     let title: String
     var topPadding: CGFloat = 0
+    var infoTooltip: String? = nil
 
     @Environment(\.crossPasteTheme) private var theme
 
     var body: some View {
-        HStack {
+        HStack(spacing: CrossPasteUISize.tiny3X) {
             Text(title)
                 .font(theme.font(size: 14, weight: .semibold))
                 .foregroundStyle(theme.sectionTitleColor)
+            if let infoTooltip, !infoTooltip.isEmpty {
+                SectionInfoBadge(tooltip: infoTooltip)
+            }
             Spacer()
         }
         .padding(.top, topPadding)
         .padding(.horizontal, CrossPasteUISize.tiny)
         .padding(.bottom, CrossPasteUISize.tiny3X)
+    }
+}
+
+private struct SectionInfoBadge: View {
+    let tooltip: String
+
+    @Environment(\.crossPasteTheme) private var theme
+    @State private var isHovered = false
+    @State private var isPopoverPresented = false
+
+    var body: some View {
+        let isHighlighted = isHovered || isPopoverPresented
+        Button {
+            isPopoverPresented.toggle()
+        } label: {
+            CrossPasteIconView(.info, size: 14)
+                .foregroundStyle(
+                    isHighlighted
+                        ? theme.sectionTitleColor
+                        : theme.sectionTitleColor.opacity(0.75)
+                )
+                .frame(width: 20, height: 20)
+                .background(
+                    Circle()
+                        .fill(isHighlighted ? theme.onSurface.opacity(0.06) : Color.clear)
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(tooltip)
+        .accessibilityLabel(tooltip)
+        .popover(isPresented: $isPopoverPresented, arrowEdge: .bottom) {
+            Text(tooltip)
+                .font(theme.font(size: 12, weight: .regular))
+                .foregroundStyle(theme.onSurface)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 260, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .preferredColorScheme(theme.colorScheme)
+        }
     }
 }
 

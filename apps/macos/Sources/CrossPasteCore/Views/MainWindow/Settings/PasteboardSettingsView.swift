@@ -79,7 +79,8 @@ struct PasteboardSettingsView: View {
 
                 SettingSectionHeader(
                     title: localeStore.t("record_content_types"),
-                    topPadding: CrossPasteUISize.medium
+                    topPadding: CrossPasteUISize.medium,
+                    infoTooltip: localeStore.t("record_content_types_desc")
                 )
 
                 SettingSectionCard {
