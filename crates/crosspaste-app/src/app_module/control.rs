@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crosspaste_core::app_info::AppInfo;
-use crosspaste_mcp::DesktopMcpServer;
+use crosspaste_mcp::{DesktopMcpServer, McpServerDeps};
 use crosspaste_platform::image::ImageWriter;
 use crosspaste_plugin::{
     BundledPluginInstaller, PluginEnvironment, PluginRepository, PluginSessionRegistry,
@@ -17,6 +17,7 @@ use crate::cli::{
     CliEndpoint, CliEndpointFile, CliPairingService, CliRouterState, CliServer, PluginRouterState,
     dev_cli_endpoint_pointer_path,
 };
+use crate::mcp_bridge::AppMcpBridge;
 use crate::paste::AppPluginPasteSink;
 use crate::pid_file::DesktopPidFileService;
 use crate::platform_utils::platform;
@@ -83,13 +84,23 @@ impl ControlSubsystem {
             plugin_repository.plugins_directory(),
         ));
 
+        let mcp_bridge = Arc::new(AppMcpBridge::new(
+            sync.paste_sender(storage),
+            storage.config_manager.clone(),
+            paste.open_graph_scheduler.clone(),
+            paste.clean_scheduler.drain_notifier(),
+        ));
         let mcp_server = Arc::new(DesktopMcpServer::new(
             i32::from(bootstrap.config.mcp.port),
-            app_info.clone(),
-            storage.paste_dao.clone(),
-            storage.paste_tag_dao.clone(),
-            storage.user_data_path_provider.clone(),
-            image_writer.clone(),
+            McpServerDeps {
+                app_info: app_info.clone(),
+                paste_dao: storage.paste_dao.clone(),
+                paste_tag_dao: storage.paste_tag_dao.clone(),
+                sync_runtime_info_dao: storage.sync_runtime_info_dao.clone(),
+                path_provider: storage.user_data_path_provider.clone(),
+                image_writer: image_writer.clone(),
+                app_bridge: Some(mcp_bridge),
+            },
         ));
 
         let cli_pairing_service = Arc::new(CliPairingService::new(

@@ -281,3 +281,270 @@ impl McpDispatcher {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crosspaste_core::app_info::AppInfo;
+    use crosspaste_platform::image::system_image_writer;
+    use crosspaste_storage::paste::{SqlPasteDao, SqlPasteTagDao};
+    use crosspaste_storage::path::UserDataPathProvider;
+    use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
+    use crosspaste_storage::{DB_NAME, Database};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::formatter::McpPasteItemFormatter;
+
+    fn test_dispatcher() -> (tempfile::TempDir, McpDispatcher) {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let db = Arc::new(Database::open(&data_dir.join(DB_NAME)).unwrap());
+        let app_info = AppInfo {
+            app_instance_id: "proto-test".into(),
+            app_version: "3.0.0".into(),
+            app_revision: "1".into(),
+            user_name: "tester".into(),
+            pairing_version: Some(3),
+            max_transport_version: None,
+            tls_cert_spki_sha256: None,
+        };
+        let path_provider = Arc::new(UserDataPathProvider::new(data_dir));
+        let paste_dao = Arc::new(SqlPasteDao::new(
+            app_info.clone(),
+            db.clone(),
+            path_provider.clone(),
+        ));
+        let tag_dao = Arc::new(SqlPasteTagDao::new(db.clone()));
+        let sync_dao = Arc::new(SqlSyncRuntimeInfoDao::new(db));
+        let formatter = Arc::new(McpPasteItemFormatter::new(
+            paste_dao.clone(),
+            path_provider.clone(),
+            system_image_writer(),
+        ));
+        let tools = Arc::new(McpToolProvider::new(
+            app_info,
+            paste_dao.clone(),
+            tag_dao,
+            sync_dao,
+            path_provider,
+            formatter.clone(),
+            None,
+        ));
+        let resources = Arc::new(McpResourceProvider::new(paste_dao, formatter));
+        (dir, McpDispatcher::new(tools, resources))
+    }
+
+    fn req(id: Option<Value>, method: &str, params: Option<Value>) -> JsonRpcRequest {
+        JsonRpcRequest {
+            jsonrpc: Some("2.0".to_owned()),
+            id,
+            method: method.to_owned(),
+            params,
+        }
+    }
+
+    #[tokio::test]
+    async fn initialize_negotiates_supported_versions_and_falls_back_to_latest() {
+        let (_dir, dispatcher) = test_dispatcher();
+
+        for &version in SUPPORTED_PROTOCOL_VERSIONS {
+            let resp = dispatcher
+                .handle(req(
+                    Some(json!(1)),
+                    "initialize",
+                    Some(json!({"protocolVersion": version})),
+                ))
+                .await
+                .unwrap();
+            let result = resp.result.unwrap();
+            assert_eq!(result["protocolVersion"], version);
+            assert_eq!(result["serverInfo"]["name"], SERVER_NAME);
+            assert_eq!(result["serverInfo"]["version"], SERVER_VERSION);
+            assert_eq!(result["capabilities"]["tools"]["listChanged"], true);
+            assert_eq!(result["capabilities"]["resources"]["subscribe"], false);
+        }
+
+        for params in [
+            None,
+            Some(json!({})),
+            Some(json!({"protocolVersion": "1999-01-01"})),
+            Some(json!({"protocolVersion": 2025})),
+        ] {
+            let resp = dispatcher
+                .handle(req(Some(json!("init-fallback")), "initialize", params))
+                .await
+                .unwrap();
+            assert_eq!(resp.id, Some(json!("init-fallback")));
+            assert_eq!(
+                resp.result.unwrap()["protocolVersion"],
+                SUPPORTED_PROTOCOL_VERSIONS[0]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn jsonrpc_version_validation_notifications_and_unknown_methods() {
+        let (_dir, dispatcher) = test_dispatcher();
+
+        // Wrong or missing jsonrpc on a request returns ERR_INVALID_REQUEST.
+        let bad_ver = dispatcher
+            .handle(JsonRpcRequest {
+                jsonrpc: Some("1.0".into()),
+                id: Some(json!(7)),
+                method: "ping".into(),
+                params: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(bad_ver.id, Some(json!(7)));
+        assert_eq!(bad_ver.error.unwrap().code, ERR_INVALID_REQUEST);
+
+        let missing_ver = dispatcher
+            .handle(JsonRpcRequest {
+                jsonrpc: None,
+                id: Some(json!(8)),
+                method: "ping".into(),
+                params: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(missing_ver.error.unwrap().code, ERR_INVALID_REQUEST);
+
+        // Notifications (including bad-version notifications) produce no response.
+        assert!(
+            dispatcher
+                .handle(JsonRpcRequest {
+                    jsonrpc: Some("1.0".into()),
+                    id: None,
+                    method: "notifications/initialized".into(),
+                    params: None,
+                })
+                .await
+                .is_none()
+        );
+        assert!(
+            dispatcher
+                .handle(req(None, "notifications/initialized", None))
+                .await
+                .is_none()
+        );
+
+        // Standard discovery methods.
+        assert_eq!(
+            dispatcher
+                .handle(req(Some(json!(1)), "ping", None))
+                .await
+                .unwrap()
+                .result,
+            Some(json!({}))
+        );
+        assert_eq!(
+            dispatcher
+                .handle(req(Some(json!(2)), "resources/templates/list", None))
+                .await
+                .unwrap()
+                .result,
+            Some(json!({"resourceTemplates": []}))
+        );
+        assert_eq!(
+            dispatcher
+                .handle(req(Some(json!(3)), "prompts/list", None))
+                .await
+                .unwrap()
+                .result,
+            Some(json!({"prompts": []}))
+        );
+
+        // Unknown method returns ERR_METHOD_NOT_FOUND.
+        let unknown = dispatcher
+            .handle(req(Some(json!(4)), "nonexistent/method", None))
+            .await
+            .unwrap();
+        assert_eq!(unknown.error.unwrap().code, ERR_METHOD_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn tools_call_and_resources_read_validate_params_and_errors() {
+        let (_dir, dispatcher) = test_dispatcher();
+
+        // Malformed tools/call parameters -> ERR_INVALID_PARAMS.
+        for bad_params in [
+            None,
+            Some(json!("not-an-object")),
+            Some(json!({})),
+            Some(json!({"name": 123})),
+            Some(json!({"name": "list_tags", "arguments": [1, 2]})),
+            Some(json!({"name": "list_tags", "arguments": "raw"})),
+            Some(json!({"name": "unknown_tool", "arguments": {}})),
+        ] {
+            let resp = dispatcher
+                .handle(req(Some(json!(1)), "tools/call", bad_params.clone()))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.error.as_ref().map(|e| e.code),
+                Some(ERR_INVALID_PARAMS),
+                "expected ERR_INVALID_PARAMS for {bad_params:?}"
+            );
+        }
+
+        // Omitted and null arguments are both valid on tools/call.
+        for args_params in [
+            json!({"name": "list_tags"}),
+            json!({"name": "list_tags", "arguments": null}),
+        ] {
+            let resp = dispatcher
+                .handle(req(Some(json!(2)), "tools/call", Some(args_params)))
+                .await
+                .unwrap();
+            assert!(resp.error.is_none());
+            assert_eq!(resp.result.unwrap()["content"][0]["text"], "No tags found.");
+        }
+
+        // Tool-level validation failure returns JSON-RPC ok with isError=true (MCP contract).
+        let tool_err = dispatcher
+            .handle(req(
+                Some(json!(3)),
+                "tools/call",
+                Some(json!({"name": "delete_paste_item", "arguments": {"id": 999}})),
+            ))
+            .await
+            .unwrap();
+        assert!(tool_err.error.is_none());
+        assert_eq!(tool_err.result.unwrap()["isError"], true);
+
+        // resources/list + resources/read validation.
+        let list = dispatcher
+            .handle(req(Some(json!(4)), "resources/list", None))
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        let uris: Vec<&str> = list["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["uri"].as_str().unwrap())
+            .collect();
+        assert_eq!(uris, vec!["clipboard://latest", "clipboard://stats"]);
+
+        for bad_res in [
+            None,
+            Some(json!({})),
+            Some(json!({"uri": 42})),
+            Some(json!({"uri": "clipboard://secret"})),
+        ] {
+            let resp = dispatcher
+                .handle(req(Some(json!(5)), "resources/read", bad_res.clone()))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.error.as_ref().map(|e| e.code),
+                Some(ERR_INVALID_PARAMS),
+                "expected ERR_INVALID_PARAMS for {bad_res:?}"
+            );
+        }
+    }
+}

@@ -4,6 +4,7 @@
 //! at `http://127.0.0.1:<port>/` so existing clients configured for Kotlin CrossPaste migrate
 //! transparently without changing their configuration.
 
+pub mod bridge;
 pub mod formatter;
 pub mod protocol;
 pub mod resources;
@@ -16,14 +17,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
-use crosspaste_core::app_info::AppInfo;
-use crosspaste_platform::image::ImageWriter;
-use crosspaste_storage::paste::{SqlPasteDao, SqlPasteTagDao};
-use crosspaste_storage::path::UserDataPathProvider;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task::JoinHandle;
 
+pub use self::bridge::{McpAppBridge, McpServerDeps, McpSyncFuture};
 use self::formatter::McpPasteItemFormatter;
 use self::protocol::McpDispatcher;
 use self::resources::McpResourceProvider;
@@ -59,26 +57,22 @@ pub struct DesktopMcpServer {
 }
 
 impl DesktopMcpServer {
-    pub fn new(
-        configured_port: i32,
-        app_info: AppInfo,
-        paste_dao: Arc<SqlPasteDao>,
-        paste_tag_dao: Arc<SqlPasteTagDao>,
-        path_provider: Arc<UserDataPathProvider>,
-        image_writer: Arc<dyn ImageWriter>,
-    ) -> Self {
+    pub fn new(configured_port: i32, deps: McpServerDeps) -> Self {
         let formatter = Arc::new(McpPasteItemFormatter::new(
-            paste_dao.clone(),
-            path_provider,
-            image_writer,
+            deps.paste_dao.clone(),
+            deps.path_provider.clone(),
+            deps.image_writer,
         ));
         let tool_provider = Arc::new(McpToolProvider::new(
-            app_info,
-            paste_dao.clone(),
-            paste_tag_dao,
+            deps.app_info,
+            deps.paste_dao.clone(),
+            deps.paste_tag_dao,
+            deps.sync_runtime_info_dao,
+            deps.path_provider,
             formatter.clone(),
+            deps.app_bridge,
         ));
-        let resource_provider = Arc::new(McpResourceProvider::new(paste_dao, formatter));
+        let resource_provider = Arc::new(McpResourceProvider::new(deps.paste_dao, formatter));
         let dispatcher = Arc::new(McpDispatcher::new(tool_provider, resource_provider));
         Self {
             dispatcher,
@@ -213,6 +207,7 @@ mod tests {
     };
     use crosspaste_storage::paste::{SqlPasteDao, SqlPasteTagDao};
     use crosspaste_storage::path::UserDataPathProvider;
+    use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
     use crosspaste_storage::{DB_NAME, Database};
     use serde_json::{Value, json};
     use tokio::net::TcpListener;
@@ -225,11 +220,16 @@ mod tests {
         data_dir: PathBuf,
         paste_dao: Arc<SqlPasteDao>,
         tag_dao: Arc<SqlPasteTagDao>,
+        sync_dao: Arc<SqlSyncRuntimeInfoDao>,
         server: DesktopMcpServer,
     }
 
     impl TestFixture {
         fn new() -> Self {
+            Self::with_bridge(None)
+        }
+
+        fn with_bridge(app_bridge: Option<Arc<dyn McpAppBridge>>) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let data_dir = dir.path().to_path_buf();
             let db = Arc::new(Database::open(&data_dir.join(DB_NAME)).unwrap());
@@ -248,20 +248,26 @@ mod tests {
                 db.clone(),
                 path_provider.clone(),
             ));
-            let tag_dao = Arc::new(SqlPasteTagDao::new(db));
+            let tag_dao = Arc::new(SqlPasteTagDao::new(db.clone()));
+            let sync_dao = Arc::new(SqlSyncRuntimeInfoDao::new(db));
             let server = DesktopMcpServer::new(
                 0,
-                app_info,
-                paste_dao.clone(),
-                tag_dao.clone(),
-                path_provider,
-                system_image_writer(),
+                McpServerDeps {
+                    app_info,
+                    paste_dao: paste_dao.clone(),
+                    paste_tag_dao: tag_dao.clone(),
+                    sync_runtime_info_dao: sync_dao.clone(),
+                    path_provider,
+                    image_writer: system_image_writer(),
+                    app_bridge,
+                },
             );
             Self {
                 _dir: dir,
                 data_dir,
                 paste_dao,
                 tag_dao,
+                sync_dao,
                 server,
             }
         }
@@ -363,7 +369,7 @@ mod tests {
         .await;
         assert_eq!(notif_resp.status(), reqwest::StatusCode::ACCEPTED);
 
-        // 5. tools/list returns all 5 Kotlin-compatible tools.
+        // 5. tools/list returns all 11 tools.
         let tools_json: Value = mcp_post(
             &client,
             &mcp_url,
@@ -388,6 +394,12 @@ mod tests {
                 "get_clipboard_stats",
                 "list_tags",
                 "add_to_clipboard",
+                "edit_paste_item",
+                "delete_paste_item",
+                "add_tag_to_paste",
+                "remove_tag_from_paste",
+                "list_devices",
+                "sync_paste_to_device",
             ]
         );
 
@@ -1024,5 +1036,440 @@ mod tests {
 
         state.close_all_streams();
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn transport_security_boundaries_and_jsonrpc_edge_cases() {
+        let fx = TestFixture::new();
+        let port = free_port().await;
+        fx.server.restart(i32::from(port)).await.unwrap();
+
+        let base = format!("http://127.0.0.1:{port}");
+        let mcp_url = format!("{base}/mcp");
+        let client = reqwest::Client::new();
+
+        // 1. Duplicate Origin header smuggling (first valid loopback, second evil) -> 403.
+        let mut smuggled_headers = reqwest::header::HeaderMap::new();
+        smuggled_headers.append(
+            reqwest::header::ORIGIN,
+            reqwest::header::HeaderValue::from_static("http://localhost:13130"),
+        );
+        smuggled_headers.append(
+            reqwest::header::ORIGIN,
+            reqwest::header::HeaderValue::from_static("https://evil.example"),
+        );
+        let smuggled = client
+            .post(&mcp_url)
+            .headers(smuggled_headers)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(smuggled.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 2. Origin with path or null -> 403.
+        for bad_origin in ["null", "http://127.0.0.1:13130/evil", "file:///etc/passwd"] {
+            let resp = client
+                .post(&mcp_url)
+                .header("Origin", bad_origin)
+                .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "origin {bad_origin} must be rejected"
+            );
+        }
+
+        // 3. Non-loopback Host header (DNS rebinding) -> 403.
+        let bad_host = client
+            .post(&mcp_url)
+            .header("Host", "rebind.attacker.example:13130")
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_host.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 4. Malformed JSON -> 400 + JSON-RPC ERR_PARSE (-32700).
+        let parse_err = client
+            .post(&mcp_url)
+            .header("Content-Type", "application/json")
+            .body("{broken json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(parse_err.status(), reqwest::StatusCode::BAD_REQUEST);
+        let parse_json: Value = parse_err.json().await.unwrap();
+        assert_eq!(parse_json["error"]["code"], protocol::ERR_PARSE);
+
+        // 5. Empty batch [] and primitive payload -> 400 + ERR_INVALID_REQUEST (-32600).
+        for raw in ["[]", "42"] {
+            let resp = client
+                .post(&mcp_url)
+                .header("Content-Type", "application/json")
+                .body(raw)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["error"]["code"], protocol::ERR_INVALID_REQUEST);
+        }
+
+        // 6. Malformed initialize (wrong jsonrpc version) must NOT mint a session ID.
+        let bad_init = mcp_post(
+            &client,
+            &mcp_url,
+            None,
+            json!({"jsonrpc": "1.0", "id": 1, "method": "initialize"}),
+        )
+        .await;
+        assert_eq!(bad_init.status(), reqwest::StatusCode::OK);
+        assert!(bad_init.headers().get("Mcp-Session-Id").is_none());
+        let bad_init_json: Value = bad_init.json().await.unwrap();
+        assert_eq!(
+            bad_init_json["error"]["code"],
+            protocol::ERR_INVALID_REQUEST
+        );
+
+        // 7. JSON-RPC batch with mixed requests and notifications returns array of responses.
+        let batch_resp = mcp_post(
+            &client,
+            &mcp_url,
+            None,
+            json!([
+                {"jsonrpc": "2.0", "id": 10, "method": "ping"},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 11, "method": "prompts/list"}
+            ]),
+        )
+        .await;
+        assert_eq!(batch_resp.status(), reqwest::StatusCode::OK);
+        let batch_json: Value = batch_resp.json().await.unwrap();
+        let arr = batch_json.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], 10);
+        assert_eq!(arr[1]["id"], 11);
+
+        // 8. Notification-only batch returns 202 Accepted.
+        let notif_batch = mcp_post(
+            &client,
+            &mcp_url,
+            None,
+            json!([{"jsonrpc": "2.0", "method": "notifications/initialized"}]),
+        )
+        .await;
+        assert_eq!(notif_batch.status(), reqwest::StatusCode::ACCEPTED);
+
+        // 9. SSE-only Accept on POST /mcp returns text/event-stream message frame.
+        let sse_post = client
+            .post(&mcp_url)
+            .header("Accept", "text/event-stream")
+            .json(&json!({"jsonrpc": "2.0", "id": 99, "method": "ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_post.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            sse_post
+                .headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "text/event-stream"
+        );
+        let sse_body = sse_post.text().await.unwrap();
+        assert!(sse_body.starts_with("event: message\ndata: "), "{sse_body}");
+        assert!(sse_body.contains("\"id\":99"), "{sse_body}");
+
+        // 10. GET /mcp without Accept: text/event-stream -> 405; unknown session -> 404.
+        let no_sse = client.get(&mcp_url).send().await.unwrap();
+        assert_eq!(no_sse.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+        let bad_get_session = client
+            .get(&mcp_url)
+            .header("Accept", "text/event-stream")
+            .header("Mcp-Session-Id", "nonexistent")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_get_session.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // 11. DELETE /mcp without header -> 400; unknown session -> 404.
+        let del_missing = client.delete(&mcp_url).send().await.unwrap();
+        assert_eq!(del_missing.status(), reqwest::StatusCode::BAD_REQUEST);
+        let del_unknown = client
+            .delete(&mcp_url)
+            .header("Mcp-Session-Id", "nonexistent")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_unknown.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // 12. Legacy `/sse` + `/message` alias works and rejects missing sessionId / bad JSON.
+        let no_sid = client
+            .post(format!("{base}/message"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_sid.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let mut alias_sse = client
+            .get(format!("{base}/sse"))
+            .header("Accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alias_sse.status(), reqwest::StatusCode::OK);
+        let ep_chunk = alias_sse.chunk().await.unwrap().unwrap();
+        let endpoint = String::from_utf8(ep_chunk.to_vec())
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap()
+            .to_owned();
+        assert!(endpoint.starts_with("/message?sessionId="), "{endpoint}");
+
+        let bad_legacy_json = client
+            .post(format!("{base}{endpoint}"))
+            .body("{invalid")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_legacy_json.status(), reqwest::StatusCode::BAD_REQUEST);
+        let err_chunk = alias_sse.chunk().await.unwrap().unwrap();
+        let err_text = String::from_utf8(err_chunk.to_vec()).unwrap();
+        assert!(err_text.contains("-32700"), "{err_text}");
+
+        fx.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn streamable_http_end_to_end_edit_tag_device_sync_and_delete() {
+        use std::sync::Mutex;
+
+        use crosspaste_core::dto::sync::{EndpointInfo, SyncInfo};
+        use crosspaste_core::platform::Platform;
+        use crosspaste_storage::sync::ConnectInfo;
+
+        struct MockSyncBridge {
+            calls: Mutex<Vec<(i64, bool, String)>>,
+        }
+        impl McpAppBridge for MockSyncBridge {
+            fn sync_paste_to_device<'a>(
+                &'a self,
+                paste_id: i64,
+                is_file_type: bool,
+                device_id: &'a str,
+            ) -> McpSyncFuture<'a> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((paste_id, is_file_type, device_id.to_owned()));
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let bridge = Arc::new(MockSyncBridge {
+            calls: Mutex::new(Vec::new()),
+        });
+        let fx = TestFixture::with_bridge(Some(bridge.clone()));
+        let port = free_port().await;
+        fx.server.restart(i32::from(port)).await.unwrap();
+
+        let tag_id = fx.tag_dao.create_paste_tag("Important", 0xFF0000).unwrap();
+        fx.sync_dao
+            .insert_or_update_sync_info(
+                &SyncInfo {
+                    app_info: AppInfo {
+                        app_instance_id: "peer-laptop".into(),
+                        app_version: "3.0.0".into(),
+                        app_revision: "1".into(),
+                        user_name: "u".into(),
+                        pairing_version: Some(3),
+                        max_transport_version: None,
+                        tls_cert_spki_sha256: None,
+                    },
+                    endpoint_info: EndpointInfo {
+                        device_id: "dev-1".into(),
+                        device_name: "Laptop".into(),
+                        platform: Platform {
+                            name: Platform::MACOS.into(),
+                            arch: "arm64".into(),
+                            bit_mode: 64,
+                            version: "15.0".into(),
+                        },
+                        host_info_list: Vec::new(),
+                        port: 13129,
+                    },
+                },
+                Some(&ConnectInfo {
+                    network_prefix_length: 24,
+                    host_address: "10.0.0.5".into(),
+                }),
+            )
+            .unwrap();
+
+        let mcp_url = format!("http://127.0.0.1:{port}/mcp");
+        let client = reqwest::Client::new();
+
+        // Add -> Edit -> Tag -> List devices -> Sync -> Untag -> Delete.
+        let add: Value = mcp_post(
+            &client,
+            &mcp_url,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "add_to_clipboard", "arguments": {"content": "draft text"}}
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert!(add["result"]["isError"].is_null());
+        let paste_id = fx
+            .paste_dao
+            .get_latest_loaded_paste_data()
+            .unwrap()
+            .unwrap()
+            .id;
+
+        let edit: Value = mcp_post(
+            &client,
+            &mcp_url,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "edit_paste_item",
+                    "arguments": {"id": paste_id, "content": "final text", "title": "Final"}
+                }
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert!(edit["result"]["isError"].is_null(), "{edit}");
+
+        let tag_add: Value = mcp_post(
+            &client,
+            &mcp_url,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "add_tag_to_paste",
+                    "arguments": {"paste_id": paste_id, "tag_id": tag_id}
+                }
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert!(tag_add["result"]["isError"].is_null(), "{tag_add}");
+
+        let devices: Value = mcp_post(
+            &client,
+            &mcp_url,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "list_devices", "arguments": {"connected_only": true}}
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert!(
+            devices["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("peer-laptop")
+        );
+
+        let sync_res: Value = mcp_post(
+            &client,
+            &mcp_url,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "sync_paste_to_device",
+                    "arguments": {"paste_id": paste_id, "device_id": "peer-laptop"}
+                }
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert!(sync_res["result"]["isError"].is_null(), "{sync_res}");
+        assert_eq!(
+            *bridge.calls.lock().unwrap(),
+            vec![(paste_id, false, "peer-laptop".to_owned())]
+        );
+
+        let tag_rm: Value = mcp_post(
+            &client,
+            &mcp_url,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "remove_tag_from_paste",
+                    "arguments": {"paste_id": paste_id, "tag": "Important"}
+                }
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert!(tag_rm["result"]["isError"].is_null(), "{tag_rm}");
+
+        let delete_res: Value = mcp_post(
+            &client,
+            &mcp_url,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": "delete_paste_item", "arguments": {"id": paste_id}}
+            }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        assert!(delete_res["result"]["isError"].is_null(), "{delete_res}");
+        assert!(
+            fx.paste_dao
+                .get_no_delete_paste_data(paste_id)
+                .unwrap()
+                .is_none()
+        );
+
+        fx.server.stop().await;
     }
 }
