@@ -505,27 +505,41 @@ fn update_paste_title_cancel_cut_and_connected_devices_work() {
     assert!(managed_file_path.exists());
     host.schedule_cut_deletion(file_paste_id, 50).unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while managed_file_path.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        !managed_file_path.exists(),
-        "expired cut must physically delete managed file"
-    );
     {
         let (paste_dao, task_dao) = host.paste_and_task_daos().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let file_removed = !managed_file_path.exists();
+            let row_removed = paste_dao
+                .get_delete_paste_data(file_paste_id)
+                .unwrap()
+                .is_none();
+            let tasks_cleared = task_dao
+                .get_preparing_delayed_delete_tasks()
+                .unwrap()
+                .is_empty();
+            if file_removed && row_removed && tasks_cleared {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !managed_file_path.exists(),
+            "expired cut must physically delete managed file"
+        );
         assert!(
             paste_dao
                 .get_delete_paste_data(file_paste_id)
                 .unwrap()
-                .is_none()
+                .is_none(),
+            "expired cut must physically delete paste row"
         );
         assert!(
             task_dao
                 .get_preparing_delayed_delete_tasks()
                 .unwrap()
-                .is_empty()
+                .is_empty(),
+            "expired cut must clear preparing delayed-delete tasks"
         );
     }
 
@@ -2091,10 +2105,18 @@ fn startup_resumes_executing_delayed_delete_tasks_honoring_execute_after() {
     // Restart AppHost on the same directory to trigger full startup reconciliation + resume.
     let restarted = start_test_host(dir.path(), 0);
 
-    // Wait until the short EXECUTING cut expires and is physically reclaimed.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while short_file.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
+    // Wait until the short EXECUTING cut expires and both file and DB row are physically reclaimed.
+    {
+        let (paste_dao, _) = restarted.paste_and_task_daos().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let file_removed = !short_file.exists();
+            let row_removed = paste_dao.get_delete_paste_data(short_id).unwrap().is_none();
+            if file_removed && row_removed {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     assert!(
         !short_file.exists(),
