@@ -112,7 +112,7 @@ pub fn section_header_with_info(
     icon.set_valign(gtk4::Align::Center);
     badge.append(&icon);
 
-    let tip_text = clean_tooltip.clone();
+    let tip_text = clean_tooltip.into_owned();
     badge.connect_query_tooltip(move |_, _, _, _, tooltip| {
         let tip_lbl = gtk4::Label::new(Some(&tip_text));
         tip_lbl.set_wrap(true);
