@@ -1,7 +1,8 @@
 name: Linux UI
 
 on:
-  # Trigger manually for now instead of on PR/push to avoid consuming GitHub Actions CI quota.
+  # Fast Linux fmt, clippy, unit tests, and dependency-boundary checks run automatically in `ci.yml`.
+  # Keep this workflow manual (`workflow_dispatch`) for heavier session-probe and tarball/.deb packaging checks.
   workflow_dispatch:
 
 jobs:
