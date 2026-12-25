@@ -266,11 +266,11 @@ All deterministic cross-platform UI logic now lives in `crates/crosspaste-ui-cor
 | Module in `crosspaste-ui-core` | FFI Facade (`crosspaste-ffi`) | Shared Responsibilities |
 |---|---|---|
 | `layout_metrics.rs` | `layout.rs` | 1:1 Kotlin window placement, clamping, card sizing, bubble anchor/tail geometry, paste-panel docking, scrollbar & segmented-control metrics |
-| `card_display.rs` | `card_display.rs` | Card title fallback, subtitle/metadata formatting, preview truncation, URL/file/color/HTML display normalization, Top-9 badge rules, open-target resolution |
+| `card_display/` | `card_display.rs` | Card title fallback, subtitle/metadata formatting, preview truncation, URL/file/color/HTML/RTF display normalization, Top-9 badge rules, open-target resolution |
 | `color.rs` | `theme.rs` | Hex/RGB/HSL/HSV formatting & parsing, WCAG contrast (`getBestTextColor`), RGBA dominant-color extraction, source-icon bounding-box crop math |
 | `search_navigation.rs` | `search_navigation.rs` | Pure keyboard navigation reducer (arrows, Home/End, Tab, Top-9 shortcuts, tag reorder, multi-select range transitions) |
 | `history_window.rs`, `history.rs`, `virtual_strip.rs` | `history_window.rs`, `history.rs` | Keyset ordering, contiguous live-snapshot merging, deduplication, in-place removal detection, ordered multi-selection reconciliation, `HistoryWindowReducer` pagination/tail-refresh state machine, virtualized horizontal card strip geometry |
-| `devices.rs`, `network_interfaces.rs`, `network_profile.rs` | `devices.rs` | Device view models, Pairing v3 acceptor token-card filtering & PIN countdown progress, network interface & profile helpers |
+| `devices/`, `network_interfaces.rs`, `network_profile.rs` | `devices.rs` | Device view models, Pairing v3 acceptor token-card filtering & PIN countdown progress, network interface & profile helpers |
 | `theme.rs`, `glyph.rs`, `rich_text.rs`, `relative_time.rs`, `i18n.rs`, `image_size.rs` | `theme.rs`, `glyph.rs`, `i18n.rs` | Theme palette tokens, vector glyph specs, rich-text document model, relative timestamps, Fluent localization & RTL layout direction |
 | `editor.rs`, `extensions.rs`, `plugins.rs`, `share.rs`, `shortcuts.rs`, `settings.rs`, `storage.rs`, `notifications.rs`, `notification_center.rs`, `sync_progress.rs`, `changelog.rs`, `updates.rs`, `cli_tool.rs`, `guide.rs` | Matching domain modules in `crates/crosspaste-ffi/src/` | Typed snapshots, command/validation DTOs, changelog inline markdown parsing, update-check metadata, CLI installer & share helpers |
 | `host/` | `host.rs` | `AppHost` query/command/subscription facade consumed by Linux L3 `AppShellCoordinator` directly and by macOS/Windows via UniFFI |
