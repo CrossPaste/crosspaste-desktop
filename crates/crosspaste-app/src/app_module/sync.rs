@@ -10,7 +10,7 @@ use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, sync_state};
 
 use crate::app_info_factory::PAIRING_VERSION;
-use crate::config::{AppConfig, PasteSyncConfig};
+use crate::config::AppConfig;
 use crate::endpoint_info_factory::EndpointInfoFactory;
 use crate::net::HostAndPort;
 use crate::net::client_api::pairing_v3::PairingV3ClientApi;
@@ -265,7 +265,6 @@ pub(super) struct SyncSubsystem {
     pub(super) show_pairing_code_receiver: tokio::sync::watch::Receiver<u64>,
     pub(super) paste_client: Arc<PasteClient>,
     pub(super) sync_manager: Arc<SyncManager>,
-    pub(super) paste_sync_config: PasteSyncConfig,
     pub(super) file_push_service: Arc<FilePushService>,
     pub(super) network_interface_service: Arc<NetworkInterfaceService>,
     pub(super) discovery: Option<Arc<MdnsDiscovery>>,
@@ -427,7 +426,6 @@ impl SyncSubsystem {
             show_pairing_code_receiver,
             paste_client: core.paste_client,
             sync_manager: core.sync_manager,
-            paste_sync_config: config.sync.paste_sync_policy(),
             file_push_service: core.file_push_service,
             network_interface_service: core.network_interface_service,
             discovery: core.discovery,
@@ -475,7 +473,6 @@ pub struct PasteSender {
     paste_sync: Arc<PasteSyncService>,
     paste_dao: Arc<SqlPasteDao>,
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
-    paste_sync_config: PasteSyncConfig,
     file_push_service: Arc<FilePushService>,
 }
 
@@ -533,15 +530,8 @@ impl PasteSender {
                 "Expected a file or image paste",
             ));
         }
-        // Product design: explicit manual sync ("Sync to" / CLI send-file) has highest priority
-        // and keeps its existing startup-configured check rather than blocking on runtime auto-sync
-        // type toggle changes.
-        if !self.paste_sync_config.allows_paste(&paste) {
-            return Err(ClientApiError::with_code(
-                Code::SYNC_NOT_ALLOW_SEND_BY_APP,
-                "Paste is excluded by sync settings",
-            ));
-        }
+        // Explicit manual sync ("Sync to" / CLI send-file / MCP sync_paste_to_device) overrides
+        // auto-sync content-type and file-size settings while preserving per-device `allow_send`.
         self.file_push_service
             .push_files(paste, peer, &HostAndPort::new(host, port))
             .await
@@ -554,7 +544,6 @@ impl SyncSubsystem {
             paste_sync: self.paste_sync.clone(),
             paste_dao: storage.paste_dao.clone(),
             sync_runtime_info_dao: storage.sync_runtime_info_dao.clone(),
-            paste_sync_config: self.paste_sync_config.clone(),
             file_push_service: self.file_push_service.clone(),
         }
     }

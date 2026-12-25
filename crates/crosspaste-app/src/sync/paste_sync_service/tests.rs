@@ -564,6 +564,24 @@ async fn local_release_honors_sync_policy_delivers_file_metadata_and_skips_exten
         assert_eq!(got[0].paste_type(), PasteType::FILE);
     }
 
+    // 3. Explicit manual sync overrides disabled auto-sync content type, while still honoring
+    //    per-device `allow_send`.
+    service.send_local(text_id, "peer").await.unwrap();
+    {
+        let got = received.lock().unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[1].id, text_id);
+        assert_eq!(got[1].paste_type(), PasteType::TEXT);
+    }
+    let mut peer_info = desktop.stored("peer");
+    peer_info.allow_send = false;
+    desktop.dao.update_allow_send(&peer_info).unwrap();
+    let err = service.send_local(text_id, "peer").await.unwrap_err();
+    assert_eq!(
+        err.error_code(),
+        Some(Code::SYNC_NOT_ALLOW_SEND_BY_USER.code())
+    );
+
     worker.abort();
     let _ = worker.await;
     manager.stop();

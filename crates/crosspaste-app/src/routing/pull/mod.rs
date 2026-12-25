@@ -301,25 +301,29 @@ impl PullRouting {
                 tracing::error!(id, %error, "Failed to read paste for file pull");
                 Code::UNKNOWN_ERROR
             })?
-            .filter(|paste| {
-                paste.is_file_type()
-                    && ((!paste.remote
-                        && paste.app_instance_id == self.app_instance_id
-                        && (paste.source.as_deref() != Some("MCP")
-                            || is_explicit_file_pull_granted(
-                                self.paste_dao.user_data_path_provider(),
-                                caller,
-                                paste.id,
-                            )))
-                        || (paste.remote
-                            && is_explicit_file_pull_granted(
-                                self.paste_dao.user_data_path_provider(),
-                                caller,
-                                paste.id,
-                            )))
-            })
+            .filter(|paste| paste.is_file_type())
             .ok_or(Code::NOT_FOUND_FILES_INDEX)?;
-        if !self.live_paste_sync_config().allows_paste(&paste) {
+        let is_local_owned = !paste.remote && paste.app_instance_id == self.app_instance_id;
+        if !is_local_owned && !paste.remote {
+            return Err(Code::NOT_FOUND_FILES_INDEX);
+        }
+        let explicitly_granted = is_explicit_file_pull_granted(
+            self.paste_dao.user_data_path_provider(),
+            caller,
+            paste.id,
+        );
+        let authorized = if is_local_owned {
+            paste.source.as_deref() != Some("MCP") || explicitly_granted
+        } else {
+            explicitly_granted
+        };
+        if !authorized {
+            return Err(Code::NOT_FOUND_FILES_INDEX);
+        }
+        // Explicit manual sends of local pastes override auto-sync content-type and file-size
+        // settings, while automatic pulls and relayed remote pastes still follow live sync policy.
+        let manual_local_override = is_local_owned && explicitly_granted;
+        if !manual_local_override && !self.live_paste_sync_config().allows_paste(&paste) {
             return Err(Code::SYNC_NOT_ALLOW_SEND_BY_APP);
         }
         let unavailable = |error: std::io::Error| {
