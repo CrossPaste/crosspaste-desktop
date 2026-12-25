@@ -94,13 +94,22 @@ impl Pasteboard for IsolatedTestPasteboard {
     }
 }
 
-fn single_instance_for(dir: &Path, port: i32) -> SingleInstanceBootstrap {
+fn test_host_config(port: u16) -> AppConfig {
+    let mut cfg = AppConfig::default();
+    cfg.sync.port = port;
+    cfg.sync.enable_discovery = false;
+    cfg.pasteboard.listening = false;
+    cfg.general.enable_auto_start_up = false;
+    cfg
+}
+
+fn single_instance_for(dir: &Path, port: u16) -> SingleInstanceBootstrap {
     single_instance_for_launch(dir, port, false)
 }
 
 fn single_instance_for_launch(
     dir: &Path,
-    port: i32,
+    port: u16,
     first_launch: bool,
 ) -> SingleInstanceBootstrap {
     let mut app_lock = AppLock::new(dir);
@@ -112,24 +121,19 @@ fn single_instance_for_launch(
         app_instance_id: "ui-core-test".into(),
         secure_key_pair: SecureKeyPair::generate(),
         tls_identity: TlsIdentity::generate(),
-        config: AppConfig {
-            port,
-            enable_discovery: false,
-            enable_pasteboard_listening: false,
-            enable_auto_start_up: false,
-            ..AppConfig::default()
-        },
+        config: test_host_config(port),
+        state: crosspaste_app::state::AppState::default(),
     };
     SingleInstanceBootstrap::from_parts(bootstrap, app_lock, first_launch)
 }
 
-fn start_test_host(dir: &Path, port: i32) -> AppHost {
+fn start_test_host(dir: &Path, port: u16) -> AppHost {
     start_test_host_with_pasteboard(dir, port, Arc::new(IsolatedTestPasteboard::default()))
 }
 
 fn start_test_host_with_pasteboard(
     dir: &Path,
-    port: i32,
+    port: u16,
     pasteboard: Arc<dyn Pasteboard>,
 ) -> AppHost {
     AppHost::start_with_single_instance(
@@ -350,20 +354,16 @@ fn negative_search_window_height_clamps_to_minimum() {
     let mut app_lock = AppLock::new(dir.path());
     let state = app_lock.acquire_lock();
     assert!(state.acquired_lock);
+    let mut config = test_host_config(0);
+    config.desktop.search_window_height = -1;
     let bootstrap = Bootstrap {
         user_dir: dir.path().to_path_buf(),
         data_dir: dir.path().to_path_buf(),
         app_instance_id: "ui-core-height-test".into(),
         secure_key_pair: SecureKeyPair::generate(),
         tls_identity: TlsIdentity::generate(),
-        config: AppConfig {
-            port: 0,
-            enable_discovery: false,
-            enable_pasteboard_listening: false,
-            enable_auto_start_up: false,
-            search_window_height: -1,
-            ..AppConfig::default()
-        },
+        config,
+        state: crosspaste_app::state::AppState::default(),
     };
     let single = SingleInstanceBootstrap::from_parts(bootstrap, app_lock, state.first_launch);
     let host = AppHost::start_with_single_instance(
@@ -679,15 +679,13 @@ fn concurrent_unblock_device_preserves_both_removals() {
 
     let dir = tempfile::tempdir().unwrap();
     let host = Arc::new(start_test_host(dir.path(), 0));
-    let encoded = serde_json::to_string(&vec![make_info("peer-a"), make_info("peer-b")]).unwrap();
     {
         let guard = host.service_host.read().unwrap();
         let config = guard.as_ref().unwrap().app().unwrap().config_manager();
         config
-            .update_fields(&[(
-                "blacklist",
-                crosspaste_app::config::ConfigValue::String(encoded),
-            )])
+            .update(|cfg| {
+                cfg.sync.blacklist = vec![make_info("peer-a").into(), make_info("peer-b").into()];
+            })
             .unwrap();
     }
 
@@ -711,7 +709,7 @@ fn concurrent_unblock_device_preserves_both_removals() {
     let remaining = {
         let guard = host.service_host.read().unwrap();
         let config = guard.as_ref().unwrap().app().unwrap().config_manager();
-        crate::devices::parse_blacklist(&config.current().blacklist)
+        config.current().sync.blacklist
     };
     assert!(
         remaining.is_empty(),
@@ -1056,13 +1054,8 @@ fn concurrent_import_and_migration_preserves_all_reported_imported_records() {
             app_instance_id: "ui-core-test".into(),
             secure_key_pair: SecureKeyPair::generate(),
             tls_identity: TlsIdentity::generate(),
-            config: AppConfig {
-                port: 0,
-                enable_discovery: false,
-                enable_pasteboard_listening: false,
-                enable_auto_start_up: false,
-                ..AppConfig::default()
-            },
+            config: test_host_config(0),
+            state: crosspaste_app::state::AppState::default(),
         };
         SingleInstanceBootstrap::from_parts(bootstrap, app_lock, false)
     };
@@ -1227,19 +1220,16 @@ fn universal_clipboard_saves_one_time_hint_when_apple_peer_is_paired() {
     let mut app_lock = AppLock::new(dir.path());
     let lock_state = app_lock.acquire_lock();
     assert!(lock_state.acquired_lock);
+    let mut uc_config = test_host_config(0);
+    uc_config.pasteboard.listening = true;
     let bootstrap = Bootstrap {
         user_dir: dir.path().to_path_buf(),
         data_dir: dir.path().to_path_buf(),
         app_instance_id: "ui-core-uc-test".into(),
         secure_key_pair: SecureKeyPair::generate(),
         tls_identity: TlsIdentity::generate(),
-        config: AppConfig {
-            port: 0,
-            enable_discovery: false,
-            enable_pasteboard_listening: true,
-            enable_auto_start_up: false,
-            ..AppConfig::default()
-        },
+        config: uc_config,
+        state: crosspaste_app::state::AppState::default(),
     };
     let single = SingleInstanceBootstrap::from_parts(bootstrap, app_lock, lock_state.first_launch);
     let host = AppHost::start_with_single_instance(
@@ -1350,7 +1340,6 @@ fn universal_clipboard_saves_one_time_hint_when_apple_peer_is_paired() {
 fn consume_dropped_content_records_paste_and_warns_when_oversized() {
     use crosspaste_app::app_lock::AppLock;
     use crosspaste_app::bootstrap::Bootstrap;
-    use crosspaste_app::config::AppConfig;
     use crosspaste_crypto::{SecureKeyPair, TlsIdentity};
 
     struct ToastCollector(Mutex<Vec<crate::notifications::UiNotification>>);
@@ -1370,13 +1359,8 @@ fn consume_dropped_content_records_paste_and_warns_when_oversized() {
         app_instance_id: "ui-core-drop-test".into(),
         secure_key_pair: SecureKeyPair::generate(),
         tls_identity: TlsIdentity::generate(),
-        config: AppConfig {
-            port: 0,
-            enable_discovery: false,
-            enable_pasteboard_listening: false,
-            enable_auto_start_up: false,
-            ..AppConfig::default()
-        },
+        config: test_host_config(0),
+        state: crosspaste_app::state::AppState::default(),
     };
     let single = SingleInstanceBootstrap::from_parts(bootstrap, app_lock, lock_state.first_launch);
     let host = AppHost::start_with_single_instance(
@@ -1451,13 +1435,8 @@ fn mcp_server_settings_start_restart_preserve_on_busy_port_and_stop() {
         app_instance_id: "ui-core-mcp-test".into(),
         secure_key_pair: SecureKeyPair::generate(),
         tls_identity: TlsIdentity::generate(),
-        config: AppConfig {
-            port: 0,
-            enable_discovery: false,
-            enable_pasteboard_listening: false,
-            enable_auto_start_up: false,
-            ..AppConfig::default()
-        },
+        config: test_host_config(0),
+        state: crosspaste_app::state::AppState::default(),
     };
     let single = SingleInstanceBootstrap::from_parts(bootstrap, app_lock, lock_state.first_launch);
     let host = AppHost::start_with_single_instance(
@@ -1547,13 +1526,8 @@ fn concurrent_storage_statistics_and_migration_preserves_uncheckpointed_wal_reco
             app_instance_id: "ui-core-test".into(),
             secure_key_pair: SecureKeyPair::generate(),
             tls_identity: TlsIdentity::generate(),
-            config: AppConfig {
-                port: 0,
-                enable_discovery: false,
-                enable_pasteboard_listening: false,
-                enable_auto_start_up: false,
-                ..AppConfig::default()
-            },
+            config: test_host_config(0),
+            state: crosspaste_app::state::AppState::default(),
         };
         SingleInstanceBootstrap::from_parts(bootstrap, app_lock, false)
     };

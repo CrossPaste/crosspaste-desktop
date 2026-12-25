@@ -62,7 +62,7 @@ pub fn fixture_with_pairing(
     let network_interface_service = NetworkInterfaceService::with_enumerate(
         DiscoverySelection {
             enable_discovery,
-            use_network_interfaces: "[]".into(),
+            network_interfaces: Vec::new(),
         },
         Box::new(move || interfaces.clone()),
     );

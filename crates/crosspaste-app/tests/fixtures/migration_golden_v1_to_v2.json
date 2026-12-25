@@ -1,0 +1,478 @@
+{
+  "description": "Cross-platform migration golden fixtures from legacy flat appConfig.json (v1) to structured config.json (v2) + state.json (v1).",
+  "cases": [
+    {
+      "name": "empty_legacy_object_yields_defaults",
+      "legacy": {},
+      "expectedConfig": {
+        "schemaVersion": 2,
+        "general": {
+          "language": null,
+          "enableAutoStartUp": true,
+          "autoDownloadUpdate": true,
+          "enableDebugMode": false,
+          "enableSoundEffect": true,
+          "enableUrlPreview": true,
+          "showTutorial": true,
+          "ocrLanguage": ""
+        },
+        "appearance": {
+          "themeMode": "system",
+          "font": ""
+        },
+        "pasteboard": {
+          "listening": true,
+          "primaryTypeOnly": true,
+          "skipPreLaunchContent": true,
+          "sourceExclusions": [],
+          "sourceExclusionPatterns": []
+        },
+        "sync": {
+          "port": 13129,
+          "enableDiscovery": true,
+          "networkInterfaces": [],
+          "blacklist": [],
+          "enableEncryptSync": false,
+          "enableClipboardRelay": false,
+          "enableAutoPastePull": true,
+          "enableAutoPullWriteClipboard": false,
+          "enableRemoteShowPairingCode": true,
+          "contentTypes": {
+            "text": true,
+            "url": true,
+            "html": true,
+            "rtf": true,
+            "image": true,
+            "file": true,
+            "color": true
+          },
+          "fileSizeLimit": {
+            "enabled": true,
+            "maxSizeMib": 512
+          },
+          "maxNonFilePasteSizeMib": 8,
+          "maxBackupFileSizeMib": 32,
+          "largeFileDestinationPath": ""
+        },
+        "storage": {
+          "useDefaultPath": true,
+          "customPath": "",
+          "expirationCleanup": {
+            "enabled": true,
+            "imageCleanTimeIndex": 6,
+            "fileCleanTimeIndex": 6
+          },
+          "thresholdCleanup": {
+            "enabled": true,
+            "maxStorageMib": 2048,
+            "cleanupPercentage": 20
+          }
+        },
+        "proxy": {
+          "useManual": false,
+          "type": "HTTP",
+          "host": "127.0.0.1",
+          "port": "7890"
+        },
+        "mcp": {
+          "enabled": false,
+          "port": 0
+        },
+        "desktop": {
+          "searchWindowHeight": 332,
+          "enableSearchWindowAnimation": true,
+          "showPastePanelButton": false,
+          "pastePanelButtonSize": "normal"
+        },
+        "platform": {
+          "macos": {
+            "showDockIcon": true
+          },
+          "windows": {
+            "legacySoftwareCompatibility": false,
+            "searchWindowCoverTaskbar": false
+          },
+          "linux": {},
+          "android": {},
+          "ios": {
+            "enableAutoPullPasteboard": true,
+            "showUsageTipsEntry": true
+          }
+        }
+      },
+      "expectedState": {
+        "schemaVersion": 1,
+        "lastPasteboardChangeCount": -1,
+        "lastSeenChangelogVersion": "",
+        "platform": {
+          "macos": {
+            "showGrantAccessibility": true,
+            "showInstallCliPrompt": true
+          },
+          "windows": {
+            "networkBlockingDismissedFingerprint": ""
+          },
+          "linux": {
+            "remoteDesktopRestoreToken": ""
+          },
+          "android": {},
+          "ios": {
+            "showShareSyncTip": true
+          }
+        }
+      }
+    },
+    {
+      "name": "full_legacy_config_splits_state_expands_json_strings_and_drops_app_instance_id",
+      "legacy": {
+        "appInstanceId": "legacy-device-id-must-not-copy",
+        "language": "zh_hant",
+        "font": "Inter",
+        "enableAutoStartUp": false,
+        "autoDownloadUpdate": false,
+        "enableDebugMode": true,
+        "isFollowSystemTheme": false,
+        "isDarkTheme": true,
+        "showDockIcon": false,
+        "showPastePanelButton": true,
+        "pastePanelButtonSize": "SMALL",
+        "enableSoundEffect": false,
+        "enableUrlPreview": false,
+        "enableExpirationCleanup": false,
+        "imageCleanTimeIndex": 2,
+        "fileCleanTimeIndex": 3,
+        "enableThresholdCleanup": false,
+        "maxStorage": 4096,
+        "cleanupPercentage": 35,
+        "showTutorial": false,
+        "lastSeenChangelogVersion": "3.0.0",
+        "networkBlockingDismissedFingerprint": "PUBLIC|false",
+        "useDefaultStoragePath": false,
+        "storagePath": "/data/crosspaste",
+        "port": 13135,
+        "enableDiscovery": false,
+        "useNetworkInterfaces": "[\"en0\", \"eth0\"]",
+        "blacklist": "[{\"appInfo\":{\"appInstanceId\":\"peer-1\",\"appVersion\":\"3.0.0\",\"appRevision\":\"100\",\"userName\":\"u\",\"pairingVersion\":3},\"endpointInfo\":{\"deviceId\":\"d1\",\"deviceName\":\"Phone\",\"platform\":{\"name\":\"Android\",\"arch\":\"arm64\",\"bitMode\":64,\"version\":\"15\"},\"hostInfoList\":[{\"networkPrefixLength\":24,\"hostAddress\":\"192.168.1.5\",\"lastSeen\":0}],\"port\":13129}}]",
+        "enableAutoPastePull": false,
+        "enableAutoPullWriteClipboard": true,
+        "enableEncryptSync": true,
+        "enableClipboardRelay": true,
+        "maxNonFilePasteSize": 16,
+        "maxBackupFileSize": 64,
+        "largeFileDestinationPath": "/tmp/large",
+        "enableRemoteShowPairingCode": false,
+        "enablePasteboardListening": false,
+        "pastePrimaryTypeOnly": false,
+        "enableSkipPreLaunchPasteboardContent": false,
+        "legacySoftwareCompatibility": true,
+        "lastPasteboardChangeCount": 4711,
+        "sourceExclusions": "[\"Bitwarden\", \"1Password\"]",
+        "sourceExclusionPatterns": "[\"pass\", \"vault\"]",
+        "searchWindowHeight": 400,
+        "enableSearchWindowAnimation": false,
+        "searchWindowCoverTaskbar": true,
+        "ocrLanguage": "eng+chi_sim",
+        "useManualProxy": true,
+        "proxyType": "socks",
+        "proxyHost": "127.0.0.1",
+        "proxyPort": "1080",
+        "showGrantAccessibility": false,
+        "showInstallCliPrompt": false,
+        "enableMcpServer": true,
+        "mcpServerPort": 13140,
+        "linuxRemoteDesktopRestoreToken": "wayland-token-xyz",
+        "enableSyncText": false,
+        "enableSyncUrl": false,
+        "enableSyncHtml": false,
+        "enableSyncRtf": false,
+        "enableSyncImage": false,
+        "enableSyncFile": false,
+        "enableSyncColor": false,
+        "enabledSyncFileSizeLimit": false,
+        "maxSyncFileSize": 128,
+        "enableAutoPullPasteboard": false,
+        "showUsageTipsEntry": false,
+        "showShareSyncTip": false,
+        "customUnknownLegacyKey": { "flag": true }
+      },
+      "expectedConfig": {
+        "schemaVersion": 2,
+        "general": {
+          "language": "zh_hant",
+          "enableAutoStartUp": false,
+          "autoDownloadUpdate": false,
+          "enableDebugMode": true,
+          "enableSoundEffect": false,
+          "enableUrlPreview": false,
+          "showTutorial": false,
+          "ocrLanguage": "eng+chi_sim"
+        },
+        "appearance": {
+          "themeMode": "dark",
+          "font": "Inter"
+        },
+        "pasteboard": {
+          "listening": false,
+          "primaryTypeOnly": false,
+          "skipPreLaunchContent": false,
+          "sourceExclusions": ["Bitwarden", "1Password"],
+          "sourceExclusionPatterns": ["pass", "vault"]
+        },
+        "sync": {
+          "port": 13135,
+          "enableDiscovery": false,
+          "networkInterfaces": ["en0", "eth0"],
+          "blacklist": [
+            {
+              "appInfo": {
+                "appInstanceId": "peer-1",
+                "appVersion": "3.0.0",
+                "appRevision": "100",
+                "userName": "u",
+                "pairingVersion": 3
+              },
+              "endpointInfo": {
+                "deviceId": "d1",
+                "deviceName": "Phone",
+                "platform": {
+                  "name": "Android",
+                  "arch": "arm64",
+                  "bitMode": 64,
+                  "version": "15"
+                },
+                "hostInfoList": [
+                  {
+                    "networkPrefixLength": 24,
+                    "hostAddress": "192.168.1.5",
+                    "lastSeen": 0
+                  }
+                ],
+                "port": 13129
+              }
+            }
+          ],
+          "enableEncryptSync": true,
+          "enableClipboardRelay": true,
+          "enableAutoPastePull": false,
+          "enableAutoPullWriteClipboard": true,
+          "enableRemoteShowPairingCode": false,
+          "contentTypes": {
+            "text": false,
+            "url": false,
+            "html": false,
+            "rtf": false,
+            "image": false,
+            "file": false,
+            "color": false
+          },
+          "fileSizeLimit": {
+            "enabled": false,
+            "maxSizeMib": 128
+          },
+          "maxNonFilePasteSizeMib": 16,
+          "maxBackupFileSizeMib": 64,
+          "largeFileDestinationPath": "/tmp/large"
+        },
+        "storage": {
+          "useDefaultPath": false,
+          "customPath": "/data/crosspaste",
+          "expirationCleanup": {
+            "enabled": false,
+            "imageCleanTimeIndex": 2,
+            "fileCleanTimeIndex": 3
+          },
+          "thresholdCleanup": {
+            "enabled": false,
+            "maxStorageMib": 4096,
+            "cleanupPercentage": 35
+          }
+        },
+        "proxy": {
+          "useManual": true,
+          "type": "SOCKS",
+          "host": "127.0.0.1",
+          "port": "1080"
+        },
+        "mcp": {
+          "enabled": true,
+          "port": 13140
+        },
+        "desktop": {
+          "searchWindowHeight": 400,
+          "enableSearchWindowAnimation": false,
+          "showPastePanelButton": true,
+          "pastePanelButtonSize": "small"
+        },
+        "platform": {
+          "macos": {
+            "showDockIcon": false
+          },
+          "windows": {
+            "legacySoftwareCompatibility": true,
+            "searchWindowCoverTaskbar": true
+          },
+          "linux": {},
+          "android": {},
+          "ios": {
+            "enableAutoPullPasteboard": false,
+            "showUsageTipsEntry": false
+          }
+        },
+        "customUnknownLegacyKey": { "flag": true }
+      },
+      "expectedState": {
+        "schemaVersion": 1,
+        "lastPasteboardChangeCount": 4711,
+        "lastSeenChangelogVersion": "3.0.0",
+        "platform": {
+          "macos": {
+            "showGrantAccessibility": false,
+            "showInstallCliPrompt": false
+          },
+          "windows": {
+            "networkBlockingDismissedFingerprint": "PUBLIC|false"
+          },
+          "linux": {
+            "remoteDesktopRestoreToken": "wayland-token-xyz"
+          },
+          "android": {},
+          "ios": {
+            "showShareSyncTip": false
+          }
+        }
+      }
+    },
+    {
+      "name": "malformed_legacy_nested_json_strings_and_blank_language_degrade_safely",
+      "legacy": {
+        "language": "",
+        "isFollowSystemTheme": false,
+        "isDarkTheme": false,
+        "useNetworkInterfaces": "not-json",
+        "blacklist": "null",
+        "sourceExclusions": "[123, null]",
+        "sourceExclusionPatterns": "{bad}",
+        "port": 99999,
+        "mcpServerPort": -5,
+        "proxyType": "INVALID"
+      },
+      "expectedConfig": {
+        "schemaVersion": 2,
+        "general": {
+          "language": null,
+          "enableAutoStartUp": true,
+          "autoDownloadUpdate": true,
+          "enableDebugMode": false,
+          "enableSoundEffect": true,
+          "enableUrlPreview": true,
+          "showTutorial": true,
+          "ocrLanguage": ""
+        },
+        "appearance": {
+          "themeMode": "light",
+          "font": ""
+        },
+        "pasteboard": {
+          "listening": true,
+          "primaryTypeOnly": true,
+          "skipPreLaunchContent": true,
+          "sourceExclusions": [],
+          "sourceExclusionPatterns": []
+        },
+        "sync": {
+          "port": 13129,
+          "enableDiscovery": true,
+          "networkInterfaces": [],
+          "blacklist": [],
+          "enableEncryptSync": false,
+          "enableClipboardRelay": false,
+          "enableAutoPastePull": true,
+          "enableAutoPullWriteClipboard": false,
+          "enableRemoteShowPairingCode": true,
+          "contentTypes": {
+            "text": true,
+            "url": true,
+            "html": true,
+            "rtf": true,
+            "image": true,
+            "file": true,
+            "color": true
+          },
+          "fileSizeLimit": {
+            "enabled": true,
+            "maxSizeMib": 512
+          },
+          "maxNonFilePasteSizeMib": 8,
+          "maxBackupFileSizeMib": 32,
+          "largeFileDestinationPath": ""
+        },
+        "storage": {
+          "useDefaultPath": true,
+          "customPath": "",
+          "expirationCleanup": {
+            "enabled": true,
+            "imageCleanTimeIndex": 6,
+            "fileCleanTimeIndex": 6
+          },
+          "thresholdCleanup": {
+            "enabled": true,
+            "maxStorageMib": 2048,
+            "cleanupPercentage": 20
+          }
+        },
+        "proxy": {
+          "useManual": false,
+          "type": "HTTP",
+          "host": "127.0.0.1",
+          "port": "7890"
+        },
+        "mcp": {
+          "enabled": false,
+          "port": 0
+        },
+        "desktop": {
+          "searchWindowHeight": 332,
+          "enableSearchWindowAnimation": true,
+          "showPastePanelButton": false,
+          "pastePanelButtonSize": "normal"
+        },
+        "platform": {
+          "macos": {
+            "showDockIcon": true
+          },
+          "windows": {
+            "legacySoftwareCompatibility": false,
+            "searchWindowCoverTaskbar": false
+          },
+          "linux": {},
+          "android": {},
+          "ios": {
+            "enableAutoPullPasteboard": true,
+            "showUsageTipsEntry": true
+          }
+        }
+      },
+      "expectedState": {
+        "schemaVersion": 1,
+        "lastPasteboardChangeCount": -1,
+        "lastSeenChangelogVersion": "",
+        "platform": {
+          "macos": {
+            "showGrantAccessibility": true,
+            "showInstallCliPrompt": true
+          },
+          "windows": {
+            "networkBlockingDismissedFingerprint": ""
+          },
+          "linux": {
+            "remoteDesktopRestoreToken": ""
+          },
+          "android": {},
+          "ios": {
+            "showShareSyncTip": true
+          }
+        }
+      }
+    }
+  ]
+}

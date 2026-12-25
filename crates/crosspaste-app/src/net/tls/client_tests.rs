@@ -142,10 +142,8 @@ impl FullPeerServer {
             )
             .with_encrypt_sync(enable_encrypt_sync),
         );
-        let app_config = AppConfig {
-            enable_encrypt_sync,
-            ..AppConfig::default()
-        };
+        let mut app_config = AppConfig::default();
+        app_config.sync.enable_encrypt_sync = enable_encrypt_sync;
         let paste_runtime_dao = Arc::new(crosspaste_storage::sync::SqlSyncRuntimeInfoDao::new(db));
         let ws_sessions = Arc::new(WsSessionManager::default());
         let (paste_sync, _sync_rx) = PasteSyncService::new(
@@ -912,9 +910,10 @@ async fn v4_wss_mtls_bidirectional_delivery_disables_frame_encryption() {
         client.dao.clone(),
         client_http,
         client_sessions.clone(),
-        &AppConfig {
-            enable_encrypt_sync: true,
-            ..AppConfig::default()
+        &{
+            let mut cfg = AppConfig::default();
+            cfg.sync.enable_encrypt_sync = true;
+            cfg
         },
     );
     let client_paste_sync = Arc::new(client_paste_sync);

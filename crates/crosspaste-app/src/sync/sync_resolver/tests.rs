@@ -1258,7 +1258,7 @@ async fn discovery_off_but_online_reconnects_paired_peer_and_advertises_return_a
     let discovery_off_interfaces = Arc::new(NetworkInterfaceService::with_enumerate(
         DiscoverySelection {
             enable_discovery: false,
-            use_network_interfaces: "[]".into(),
+            network_interfaces: Vec::new(),
         },
         Box::new(|| {
             vec![NetworkInterfaceInfo {
@@ -1822,7 +1822,7 @@ async fn verify_connection_skips_interface_enumeration_for_healthy_tls_and_plain
     let counting_interfaces = Arc::new(NetworkInterfaceService::with_enumerate(
         DiscoverySelection {
             enable_discovery: true,
-            use_network_interfaces: "[]".into(),
+            network_interfaces: Vec::new(),
         },
         Box::new({
             let enumerate_calls = enumerate_calls.clone();

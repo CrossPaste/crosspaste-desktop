@@ -150,6 +150,7 @@ impl AppHost {
         let settings = Arc::new(
             SettingsService::new(
                 app.config_manager().clone(),
+                app.state_manager().clone(),
                 app.effective_storage_root().to_path_buf(),
                 env!("CARGO_PKG_VERSION"),
                 apply_launch_at_login,
@@ -163,7 +164,7 @@ impl AppHost {
             runtime.clone(),
         ));
         let network_profile = NetworkProfileService::new(
-            app.config_manager().clone(),
+            app.state_manager().clone(),
             notifications.clone(),
             localization.clone(),
             runtime.clone(),

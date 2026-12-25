@@ -150,10 +150,10 @@ fn platform_user_dir(home: &Path) -> PathBuf {
 /// migration remains enabled).
 pub fn storage_root(user_dir: &Path, config: &AppConfig) -> PathBuf {
     if cfg!(debug_assertions) {
-        if !config.use_default_storage_path {
+        if !config.storage.use_default_path {
             tracing::warn!(
                 "debug build: ignoring the configured storage path {} and using {}",
-                config.storage_path,
+                config.storage.custom_path,
                 user_dir.display()
             );
         }
@@ -164,10 +164,10 @@ pub fn storage_root(user_dir: &Path, config: &AppConfig) -> PathBuf {
 
 /// The default storage path is the user directory on every desktop platform.
 fn configured_storage_root(user_dir: &Path, config: &AppConfig) -> PathBuf {
-    if config.use_default_storage_path {
+    if config.storage.use_default_path {
         user_dir.to_path_buf()
     } else {
-        PathBuf::from(&config.storage_path)
+        PathBuf::from(&config.storage.custom_path)
     }
 }
 
@@ -229,11 +229,9 @@ mod tests {
     fn configured_storage_root_follows_config() {
         let user = Path::new("/u");
         assert_eq!(configured_storage_root(user, &AppConfig::default()), user);
-        let custom = AppConfig {
-            use_default_storage_path: false,
-            storage_path: "/mnt/cp".to_string(),
-            ..AppConfig::default()
-        };
+        let mut custom = AppConfig::default();
+        custom.storage.use_default_path = false;
+        custom.storage.custom_path = "/mnt/cp".to_string();
         assert_eq!(configured_storage_root(user, &custom), Path::new("/mnt/cp"));
         assert_eq!(data_dir(Path::new("/mnt/cp")), Path::new("/mnt/cp/data"));
     }
@@ -242,11 +240,9 @@ mod tests {
     #[test]
     fn debug_build_storage_root_stays_in_the_user_dir() {
         let user = Path::new("/u");
-        let custom = AppConfig {
-            use_default_storage_path: false,
-            storage_path: "/live/data".to_string(),
-            ..AppConfig::default()
-        };
+        let mut custom = AppConfig::default();
+        custom.storage.use_default_path = false;
+        custom.storage.custom_path = "/live/data".to_string();
         assert_eq!(storage_root(user, &custom), user);
     }
 

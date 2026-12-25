@@ -123,7 +123,7 @@ impl From<BootstrapError> for ServiceHostError {
 #[derive(Clone)]
 pub struct ServiceHostOptions {
     /// Whether startup should synchronize the OS launch-at-login registration (for example,
-    /// macOS `~/Library/LaunchAgents`) with `appConfig.json`.
+    /// macOS `~/Library/LaunchAgents`) with `config.json`.
     ///
     /// Defaults to `true` for [`LaunchMode::Gui`] and `false` for [`LaunchMode::Headless`].
     /// Tests can disable this explicitly so `--release` test runs never touch the host user's
@@ -234,6 +234,18 @@ impl ServiceHost {
     where
         F: FnOnce(&AppModule),
     {
+        Self::start_with_options_mut(mode, single, options, |app| before_start(app))
+    }
+
+    fn start_with_options_mut<F>(
+        mode: LaunchMode,
+        single: SingleInstanceBootstrap,
+        options: ServiceHostOptions,
+        before_start: F,
+    ) -> Result<Self, ServiceHostError>
+    where
+        F: FnOnce(&mut AppModule),
+    {
         let first_launch = single.first_launch();
         let (bootstrap, mut app_lock) = single.into_parts();
         let user_dir = bootstrap.user_dir.clone();
@@ -270,7 +282,7 @@ impl ServiceHost {
             }
         };
 
-        before_start(&app);
+        before_start(&mut app);
 
         // Sync launch-at-login before starting services and publishing `cli-endpoint.json`,
         // reading the latest committed config under the shared launch-at-login sync lock.
@@ -451,6 +463,7 @@ mod tests {
     use crate::config::AppConfig;
     use crate::pid_file::PID_FILE_NAME;
     use crate::secure_store::{PlainProtector, Protector};
+    use crate::state::AppState;
 
     use super::*;
 
@@ -469,18 +482,18 @@ mod tests {
             secure_key_pair: SecureKeyPair::generate(),
             tls_identity: TlsIdentity::generate(),
             config,
+            state: AppState::default(),
         };
         SingleInstanceBootstrap::from_parts(bootstrap, app_lock, state.first_launch)
     }
 
-    fn test_config(port: i32) -> AppConfig {
-        AppConfig {
-            port,
-            enable_discovery: false,
-            enable_pasteboard_listening: false,
-            enable_auto_start_up: false,
-            ..AppConfig::default()
-        }
+    fn test_config(port: u16) -> AppConfig {
+        let mut cfg = AppConfig::default();
+        cfg.sync.port = port;
+        cfg.sync.enable_discovery = false;
+        cfg.pasteboard.listening = false;
+        cfg.general.enable_auto_start_up = false;
+        cfg
     }
 
     fn start_test_host(
@@ -495,6 +508,23 @@ mod tests {
                 pasteboard: None,
                 allow_storage_migration: !cfg!(debug_assertions),
             },
+        )
+    }
+
+    fn start_test_host_with_port_override(
+        mode: LaunchMode,
+        single: SingleInstanceBootstrap,
+        override_port: i32,
+    ) -> Result<ServiceHost, ServiceHostError> {
+        ServiceHost::start_with_options_mut(
+            mode,
+            single,
+            ServiceHostOptions {
+                apply_launch_at_login: false,
+                pasteboard: None,
+                allow_storage_migration: !cfg!(debug_assertions),
+            },
+            |app| app.set_server_port_for_test(override_port),
         )
     }
 
@@ -579,7 +609,7 @@ mod tests {
         let busy_port = blocker.local_addr().unwrap().port();
 
         let dir = tempfile::tempdir().unwrap();
-        let single = single_instance_for(dir.path(), test_config(i32::from(busy_port)));
+        let single = single_instance_for(dir.path(), test_config(busy_port));
         let mut host = start_test_host(LaunchMode::Gui, single)
             .expect("host should fall back to an ephemeral port when configured port is busy");
 
@@ -589,8 +619,8 @@ mod tests {
         assert_ne!(port, 0);
         assert_ne!(port, busy_port);
         assert_eq!(
-            host.app().unwrap().config_manager().current().port,
-            i32::from(port)
+            host.app().unwrap().config_manager().current().sync.port,
+            port
         );
 
         host.shutdown();
@@ -602,9 +632,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join(PID_FILE_NAME);
         // Port 70_000 is outside u16 and deterministically fails PasteServer::start().
-        let single = single_instance_for(dir.path(), test_config(70_000));
+        let single = single_instance_for(dir.path(), test_config(0));
 
-        let mut host = start_test_host(LaunchMode::Gui, single)
+        let mut host = start_test_host_with_port_override(LaunchMode::Gui, single, 70_000)
             .expect("GUI host should degrade instead of failing when sync port cannot bind");
         assert_eq!(host.mode(), LaunchMode::Gui);
         assert!(matches!(
@@ -659,9 +689,9 @@ mod tests {
     fn headless_fails_and_releases_lock_when_sync_port_cannot_bind() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join(PID_FILE_NAME);
-        let single = single_instance_for(dir.path(), test_config(70_000));
+        let single = single_instance_for(dir.path(), test_config(0));
 
-        let error = start_test_host(LaunchMode::Headless, single)
+        let error = start_test_host_with_port_override(LaunchMode::Headless, single, 70_000)
             .err()
             .expect("headless host must fail when sync port cannot bind");
         assert!(matches!(error, ServiceHostError::Startup(_)));

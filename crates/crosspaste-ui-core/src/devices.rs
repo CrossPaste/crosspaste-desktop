@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use crosspaste_app::config::{ConfigManager, ConfigValue};
+use crosspaste_app::config::{BlacklistEntry, ConfigManager};
 use crosspaste_app::device::{
     device_id, device_name, is_same_app_instance_id, is_self_runtime_info, is_self_sync_info,
 };
@@ -1075,14 +1075,14 @@ impl DevicesService {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .partition(paired_vms);
 
-        let blacklist_entries = parse_blacklist(&self.config_manager.current().blacklist);
+        let blacklist_entries = self.config_manager.current().sync.blacklist;
         let blacklisted_ids: HashSet<String> = blacklist_entries
             .iter()
             .map(|info| info.app_info.app_instance_id.clone())
             .collect();
         let mut blocked_devices: Vec<NearbyDeviceViewModel> = blacklist_entries
             .iter()
-            .map(sync_info_to_nearby_vm)
+            .map(|entry| sync_info_to_nearby_vm(&entry.info))
             .collect();
         blocked_devices.sort_by(|a, b| a.app_instance_id.cmp(&b.app_instance_id));
 
@@ -1323,26 +1323,26 @@ impl DevicesService {
         Ok(())
     }
 
-    /// Serializes read-modify-write updates to `config.blacklist` so concurrent block /
+    /// Serializes read-modify-write updates to `config.sync.blacklist` so concurrent block /
     /// unblock calls never clobber one another's changes.
     fn mutate_blacklist(
         &self,
-        mutate: impl FnOnce(&mut Vec<SyncInfo>) -> bool,
+        mutate: impl FnOnce(&mut Vec<BlacklistEntry>) -> bool + Send,
     ) -> Result<bool, UiError> {
         let _guard = self
             .blacklist_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut list = parse_blacklist(&self.config_manager.current().blacklist);
-        if !mutate(&mut list) {
-            return Ok(false);
-        }
-        let encoded = serde_json::to_string(&list)
-            .map_err(|e| UiError::InvalidInput(format!("failed to encode blacklist: {e}")))?;
+        let mut changed = false;
+        let mut mutate = Some(mutate);
         self.config_manager
-            .update_fields(&[("blacklist", ConfigValue::String(encoded))])
+            .try_update_with_revision(|cfg| {
+                let f = mutate.take().expect("blacklist mutator called once");
+                changed = f(&mut cfg.sync.blacklist);
+                Ok(())
+            })
             .map_err(|e| UiError::InvalidInput(format!("failed to update blacklist: {e}")))?;
-        Ok(true)
+        Ok(changed)
     }
 
     /// Blocks a discovered nearby device by adding it to `config.blacklist` and emitting
@@ -1382,7 +1382,7 @@ impl DevicesService {
             {
                 return false;
             }
-            list.push(target);
+            list.push(target.into());
             true
         })?;
 

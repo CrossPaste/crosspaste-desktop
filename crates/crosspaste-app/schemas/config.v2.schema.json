@@ -1,0 +1,338 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://crosspaste.com/schemas/config.v2.schema.json",
+  "title": "CrossPaste Application Configuration (v2)",
+  "description": "Unified cross-platform user configuration schema shared by macOS, Windows, Linux, Android, and iOS.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["schemaVersion"],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "minimum": 2,
+      "default": 2,
+      "description": "Monotonic schema version. Clients reading a higher schemaVersion preserve it and unknown keys verbatim."
+    },
+    "general": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "language": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Explicit UI locale code (e.g. 'en', 'zh', 'zh_hant'). null means follow OS preferred locale."
+        },
+        "enableAutoStartUp": {
+          "type": "boolean",
+          "default": true
+        },
+        "autoDownloadUpdate": {
+          "type": "boolean",
+          "default": true
+        },
+        "enableDebugMode": {
+          "type": "boolean",
+          "default": false
+        },
+        "enableSoundEffect": {
+          "type": "boolean",
+          "default": true
+        },
+        "enableUrlPreview": {
+          "type": "boolean",
+          "default": true
+        },
+        "showTutorial": {
+          "type": "boolean",
+          "default": true
+        },
+        "ocrLanguage": {
+          "type": "string",
+          "default": "",
+          "description": "Plus-separated OCR language codes (e.g. 'eng+chi_sim')."
+        }
+      }
+    },
+    "appearance": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "themeMode": {
+          "type": "string",
+          "enum": ["system", "light", "dark"],
+          "default": "system"
+        },
+        "font": {
+          "type": "string",
+          "default": "",
+          "description": "Custom UI font family name; empty string means OS default."
+        }
+      }
+    },
+    "pasteboard": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "listening": {
+          "type": "boolean",
+          "default": true
+        },
+        "primaryTypeOnly": {
+          "type": "boolean",
+          "default": true,
+          "description": "Desktop default is true; mobile default is false."
+        },
+        "skipPreLaunchContent": {
+          "type": "boolean",
+          "default": true
+        },
+        "sourceExclusions": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        },
+        "sourceExclusionPatterns": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        }
+      }
+    },
+    "sync": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "port": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535,
+          "default": 13129
+        },
+        "enableDiscovery": {
+          "type": "boolean",
+          "default": true
+        },
+        "networkInterfaces": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        },
+        "blacklist": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["appInfo", "endpointInfo"],
+            "properties": {
+              "appInfo": { "type": "object", "additionalProperties": true },
+              "endpointInfo": { "type": "object", "additionalProperties": true }
+            }
+          },
+          "default": []
+        },
+        "enableEncryptSync": {
+          "type": "boolean",
+          "default": false
+        },
+        "enableClipboardRelay": {
+          "type": "boolean",
+          "default": false
+        },
+        "enableAutoPastePull": {
+          "type": "boolean",
+          "default": true
+        },
+        "enableAutoPullWriteClipboard": {
+          "type": "boolean",
+          "default": false,
+          "description": "Desktop/Android default is false; iOS writes pulled items to system clipboard on foreground catch-up."
+        },
+        "enableRemoteShowPairingCode": {
+          "type": "boolean",
+          "default": true
+        },
+        "contentTypes": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "text": { "type": "boolean", "default": true },
+            "url": { "type": "boolean", "default": true },
+            "html": { "type": "boolean", "default": true },
+            "rtf": { "type": "boolean", "default": true },
+            "image": { "type": "boolean", "default": true },
+            "file": { "type": "boolean", "default": true },
+            "color": { "type": "boolean", "default": true }
+          }
+        },
+        "fileSizeLimit": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "maxSizeMib": { "type": "integer", "default": 512 }
+          }
+        },
+        "maxNonFilePasteSizeMib": {
+          "type": "integer",
+          "default": 8
+        },
+        "maxBackupFileSizeMib": {
+          "type": "integer",
+          "default": 32
+        },
+        "largeFileDestinationPath": {
+          "type": "string",
+          "default": ""
+        }
+      }
+    },
+    "storage": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "useDefaultPath": {
+          "type": "boolean",
+          "default": true
+        },
+        "customPath": {
+          "type": "string",
+          "default": ""
+        },
+        "expirationCleanup": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "imageCleanTimeIndex": { "type": "integer", "default": 6 },
+            "fileCleanTimeIndex": { "type": "integer", "default": 6 }
+          }
+        },
+        "thresholdCleanup": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "maxStorageMib": { "type": "integer", "default": 2048 },
+            "cleanupPercentage": { "type": "integer", "default": 20 }
+          }
+        }
+      }
+    },
+    "proxy": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "useManual": {
+          "type": "boolean",
+          "default": false
+        },
+        "type": {
+          "type": "string",
+          "enum": ["HTTP", "SOCKS"],
+          "default": "HTTP"
+        },
+        "host": {
+          "type": "string",
+          "default": "127.0.0.1"
+        },
+        "port": {
+          "type": "string",
+          "default": "7890"
+        }
+      }
+    },
+    "mcp": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535,
+          "default": 0
+        }
+      }
+    },
+    "desktop": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "searchWindowHeight": {
+          "type": "integer",
+          "default": 332
+        },
+        "enableSearchWindowAnimation": {
+          "type": "boolean",
+          "default": true
+        },
+        "showPastePanelButton": {
+          "type": "boolean",
+          "default": false
+        },
+        "pastePanelButtonSize": {
+          "type": "string",
+          "enum": ["normal", "small"],
+          "default": "normal"
+        }
+      }
+    },
+    "platform": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "macos": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "showDockIcon": {
+              "type": "boolean",
+              "default": true
+            }
+          }
+        },
+        "windows": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "legacySoftwareCompatibility": {
+              "type": "boolean",
+              "default": false
+            },
+            "searchWindowCoverTaskbar": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        },
+        "linux": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {}
+        },
+        "android": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {}
+        },
+        "ios": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "enableAutoPullPasteboard": {
+              "type": "boolean",
+              "default": true
+            },
+            "showUsageTipsEntry": {
+              "type": "boolean",
+              "default": true
+            }
+          }
+        }
+      }
+    }
+  }
+}

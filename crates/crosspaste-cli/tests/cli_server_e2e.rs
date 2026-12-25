@@ -1,7 +1,6 @@
 //! End-to-end integration tests for `CliServer` over real local sockets and the `crosspaste`
 //! CLI binary subprocess.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -88,14 +87,12 @@ fn start_isolated_host_with_id(
     let mut app_lock = AppLock::new(dir);
     let state = app_lock.acquire_lock();
     assert!(state.acquired_lock);
-    let config = AppConfig {
-        port: 0,
-        enable_discovery: false,
-        enable_pasteboard_listening: false,
-        enable_auto_start_up: false,
-        enable_url_preview: false,
-        ..AppConfig::default()
-    };
+    let mut config = AppConfig::default();
+    config.sync.port = 0;
+    config.sync.enable_discovery = false;
+    config.pasteboard.listening = false;
+    config.general.enable_auto_start_up = false;
+    config.general.enable_url_preview = false;
     let bootstrap = Bootstrap {
         user_dir: dir.to_path_buf(),
         data_dir: dir.to_path_buf(),
@@ -103,6 +100,7 @@ fn start_isolated_host_with_id(
         secure_key_pair: SecureKeyPair::generate(),
         tls_identity: TlsIdentity::generate(),
         config,
+        state: crosspaste_app::state::AppState::default(),
     };
     let single = SingleInstanceBootstrap::from_parts(bootstrap, app_lock, state.first_launch);
     ServiceHost::start_with_options(
@@ -222,10 +220,10 @@ fn cli_server_full_lifecycle_and_api_endpoints() {
             .unwrap();
         assert!(tag_deleted.message.contains("deleted"));
 
-        // 5. Config read + update + blocked key rejection
-        let cfg: HashMap<String, serde_json::Value> =
-            client.get_json("/cli/config", None).await.unwrap();
-        assert!(cfg.contains_key("enableEncryptSync"));
+        // 5. Config read + update (canonical + legacy alias) + blocked key rejection
+        let cfg: serde_json::Value = client.get_json("/cli/config", None).await.unwrap();
+        assert_eq!(cfg["schemaVersion"], serde_json::json!(2));
+        assert!(cfg["sync"]["enableEncryptSync"].is_boolean());
 
         let set_ok = serde_json::to_string(&CliConfigSetRequest {
             key: "enableEncryptSync".into(),
@@ -233,21 +231,35 @@ fn cli_server_full_lifecycle_and_api_endpoints() {
         })
         .unwrap();
         let set_resp: CliMessageDto = client.put_json("/cli/config", &set_ok, None).await.unwrap();
+        assert!(set_resp.message.contains("sync.enableEncryptSync"));
         assert!(set_resp.message.contains("enableEncryptSync"));
 
-        let blocked = serde_json::to_string(&CliConfigSetRequest {
-            key: "port".into(),
-            value: "12345".into(),
+        let set_canonical = serde_json::to_string(&CliConfigSetRequest {
+            key: "appearance.themeMode".into(),
+            value: "dark".into(),
         })
         .unwrap();
-        let blocked_err = client
-            .put_json::<CliMessageDto>("/cli/config", &blocked, None)
+        let set_canonical_resp: CliMessageDto = client
+            .put_json("/cli/config", &set_canonical, None)
             .await
-            .unwrap_err();
-        assert!(matches!(
-            blocked_err,
-            CliClientError::Http { status: 400, .. }
-        ));
+            .unwrap();
+        assert!(set_canonical_resp.message.contains("appearance.themeMode"));
+
+        for blocked_key in ["port", "sync.port"] {
+            let blocked = serde_json::to_string(&CliConfigSetRequest {
+                key: blocked_key.into(),
+                value: "12345".into(),
+            })
+            .unwrap();
+            let blocked_err = client
+                .put_json::<CliMessageDto>("/cli/config", &blocked, None)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                blocked_err,
+                CliClientError::Http { status: 400, .. }
+            ));
+        }
 
         // 6. Pairing token endpoint + acceptance window arming
         let token_snap: CliPairTokenDto = client
@@ -618,20 +630,22 @@ fn config_set_validates_ranges_and_rejects_headless_autostart() {
     host.block_on(async {
         let invalid_cases = [
             ("maxStorage", "0"),
-            ("maxStorage", "-1"),
+            ("storage.thresholdCleanup.maxStorageMib", "-1"),
             ("maxStorage", "100"),
             ("cleanupPercentage", "5"),
-            ("cleanupPercentage", "80"),
+            ("storage.thresholdCleanup.cleanupPercentage", "80"),
             ("searchWindowHeight", "100"),
-            ("searchWindowHeight", "600"),
+            ("desktop.searchWindowHeight", "600"),
             ("imageCleanTimeIndex", "-1"),
-            ("imageCleanTimeIndex", "99"),
+            ("storage.expirationCleanup.imageCleanTimeIndex", "99"),
             ("fileCleanTimeIndex", "99"),
             ("maxNonFilePasteSize", "0"),
             ("maxBackupFileSize", "-5"),
             ("pastePanelButtonSize", "huge"),
             ("proxyType", "FTP"),
+            ("appearance.themeMode", "neon"),
             ("enableAutoStartUp", "true"),
+            ("general.enableAutoStartUp", "true"),
         ];
 
         for (key, value) in invalid_cases {
@@ -648,22 +662,23 @@ fn config_set_validates_ranges_and_rejects_headless_autostart() {
                 matches!(err, CliClientError::Http { status: 400, .. }),
                 "expected 400 for {key}={value}, got {err:?}"
             );
-            if key == "maxStorage" {
+            if key == "maxStorage" || key == "storage.thresholdCleanup.maxStorageMib" {
                 assert!(
-                    err.to_string().contains("enableThresholdCleanup"),
-                    "maxStorage error should mention enableThresholdCleanup: {err}"
+                    err.to_string().contains("storage.thresholdCleanup.enabled"),
+                    "maxStorage error should mention storage.thresholdCleanup.enabled: {err}"
                 );
             }
         }
 
-        // Valid values within range succeed (including maxBackupFileSize = 0 for reference-only).
+        // Valid values within range succeed (both legacy aliases and canonical dotted paths).
         for (key, value) in [
             ("maxStorage", "512"),
-            ("cleanupPercentage", "25"),
-            ("searchWindowHeight", "360"),
+            ("storage.thresholdCleanup.cleanupPercentage", "25"),
+            ("desktop.searchWindowHeight", "360"),
             ("maxBackupFileSize", "0"),
             ("pastePanelButtonSize", "small"),
             ("proxyType", "socks"),
+            ("appearance.themeMode", "light"),
         ] {
             let body = serde_json::to_string(&CliConfigSetRequest {
                 key: key.into(),
@@ -674,11 +689,18 @@ fn config_set_validates_ranges_and_rejects_headless_autostart() {
             assert!(resp.message.contains(key));
         }
 
-        let cfg: HashMap<String, serde_json::Value> =
-            client.get_json("/cli/config", None).await.unwrap();
-        assert_eq!(cfg["maxStorage"], serde_json::json!(512));
-        assert_eq!(cfg["maxBackupFileSize"], serde_json::json!(0));
-        assert_eq!(cfg["proxyType"], serde_json::json!("SOCKS"));
+        let cfg: serde_json::Value = client.get_json("/cli/config", None).await.unwrap();
+        assert_eq!(
+            cfg["storage"]["thresholdCleanup"]["maxStorageMib"],
+            serde_json::json!(512)
+        );
+        assert_eq!(
+            cfg["storage"]["thresholdCleanup"]["cleanupPercentage"],
+            serde_json::json!(25)
+        );
+        assert_eq!(cfg["sync"]["maxBackupFileSizeMib"], serde_json::json!(0));
+        assert_eq!(cfg["proxy"]["type"], serde_json::json!("SOCKS"));
+        assert_eq!(cfg["appearance"]["themeMode"], serde_json::json!("light"));
     });
 
     host.shutdown();

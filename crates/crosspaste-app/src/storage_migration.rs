@@ -12,13 +12,13 @@ use crosspaste_storage::paste::rewrite_managed_base_paths;
 use crosspaste_storage::path::{AppFileType, UserDataPathProvider, normalize_dir_for_comparison};
 use tracing::{error, info, warn};
 
-use crate::config::{AppConfig, ConfigManager, ConfigValue};
+use crate::config::{AppConfig, ConfigManager, SyncedBackupUpdateError};
 use crate::paths;
 
 /// Human-readable message returned when storage migration is attempted in a debug build.
 ///
-/// Debug builds always pin storage to `.dev-data` (ignoring custom `storagePath` in
-/// `appConfig.json`), so allowing migration in debug builds would move `.dev-data` away and
+/// Debug builds always pin storage to `.dev-data` (ignoring custom `storage.customPath` in
+/// `config.json`), so allowing migration in debug builds would move `.dev-data` away and
 /// relaunch into an empty database.
 pub const DEBUG_MIGRATION_DISABLED_MESSAGE: &str = "Storage migration is disabled in debug builds";
 
@@ -43,7 +43,7 @@ const MIGRATION_FILE_TYPES: [AppFileType; 13] = [
 /// Kotlin `AppConfig.resolveLargeFileDestination`: returns the configured large-file folder, or
 /// the platform Downloads directory when unconfigured.
 pub fn resolve_large_file_destination(config: &AppConfig) -> PathBuf {
-    let trimmed = config.large_file_destination_path.trim();
+    let trimmed = config.sync.large_file_destination_path.trim();
     if !trimmed.is_empty() {
         return PathBuf::from(trimmed);
     }
@@ -118,7 +118,7 @@ pub fn check_migration_path(
 
 /// Kotlin `DesktopMigration.migration`: copies the SQLite database (plus any lingering `-wal`)
 /// and every managed asset directory from `current_storage_root` into `target_path`, durably
-/// points `appConfig.json` at `target_path`, and finally deletes the copied origin directories.
+/// points `config.json` at `target_path`, and finally deletes the copied origin directories.
 ///
 /// Caller MUST stop all services and close SQLite before invoking this, while still holding
 /// `app.lock`.
@@ -169,7 +169,7 @@ pub fn migrate_storage(
         }
 
         // Rebind absolute `basePath` values pointing inside actually-migrated directories in the
-        // copied target database before switching `appConfig.json` and deleting origin directories.
+        // copied target database before switching `config.json` and deleting origin directories.
         if target_db.exists() && !migrated_dirs.is_empty() {
             let rewritten =
                 rewrite_managed_base_paths(&target_db, &migrated_dirs).map_err(io::Error::other)?;
@@ -183,13 +183,6 @@ pub fn migrate_storage(
             }
         }
 
-        config_manager.update_fields(&[
-            (
-                "storagePath",
-                ConfigValue::String(target_path.to_string_lossy().into_owned()),
-            ),
-            ("useDefaultStoragePath", ConfigValue::Bool(false)),
-        ])?;
         Ok(())
     })();
 
@@ -203,7 +196,50 @@ pub fn migrate_storage(
         return Err(err.to_string());
     }
 
-    // Config now points at the target copy; clean up origin data and managed asset directories.
+    // Commit both `config.json.bak` and `config.json` to `target_path` under one lock so
+    // corruption recovery can never roll back to the soon-to-be-deleted origin directory.
+    // On a clean rollback, delete the staged target copy and leave origin + config untouched.
+    // If rolling back `.bak` also fails, preserve both origin and target copies for recovery.
+    let target_str = target_path.to_string_lossy().into_owned();
+    match config_manager.update_with_synced_backup(|cfg| {
+        cfg.storage.custom_path = target_str;
+        cfg.storage.use_default_path = false;
+    }) {
+        Ok(_) => {}
+        Err(SyncedBackupUpdateError::RolledBack(err)) => {
+            error!(
+                %err,
+                "Storage migration config commit failed and rolled back cleanly; removing staged target copy"
+            );
+            for path in created_target_paths.iter().rev() {
+                if path.exists() {
+                    delete_quietly(path);
+                }
+            }
+            return Err(err.to_string());
+        }
+        Err(SyncedBackupUpdateError::PartialCommit {
+            write_error,
+            rollback_error,
+        }) => {
+            error!(
+                %write_error,
+                ?rollback_error,
+                "Storage migration config commit could not be confirmed rolled back; preserving both origin and target data copies for recovery"
+            );
+            return Err(match rollback_error {
+                Some(rb) => format!(
+                    "storage migration could not cleanly roll back config backup (write error: {write_error}; backup rollback error: {rb}); both origin and target data were preserved for recovery"
+                ),
+                None => format!(
+                    "storage migration replaced config.json and config.json.bak but failed to confirm directory durability ({write_error}); both origin and target data were preserved for recovery"
+                ),
+            });
+        }
+    }
+
+    // Both config.json and config.json.bak now point at the target copy; clean up origin data and
+    // managed asset directories.
     if origin_data_dir.exists() {
         delete_quietly(&origin_data_dir);
     }
@@ -355,8 +391,8 @@ mod tests {
         assert!(origin.join(".metadata").exists());
 
         let updated = config_manager.current();
-        assert!(!updated.use_default_storage_path);
-        assert_eq!(updated.storage_path, target.to_string_lossy());
+        assert!(!updated.storage.use_default_path);
+        assert_eq!(updated.storage.custom_path, target.to_string_lossy());
     }
 
     #[test]
@@ -705,5 +741,119 @@ mod tests {
             &target_provider,
         );
         assert_eq!(resolved_c, vec![personal_dir.join("notes.txt")]);
+    }
+
+    #[test]
+    fn migrate_storage_syncs_config_backup_before_deleting_origin_and_preserves_both_on_bak_error()
+    {
+        use crate::config::{CONFIG_FILE_NAME, ConfigStore, JsonConfigStore};
+
+        // Case 1: Successful migration syncs `.bak` to target before deleting origin, so
+        // corrupting `config.json` immediately after migration still recovers `target`.
+        let dir = tempfile::tempdir().unwrap();
+        let user_dir = dir.path().join("user");
+        let origin = dir.path().join("origin");
+        let target = dir.path().join("target");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(origin.join("data")).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(origin.join("data").join(DB_NAME), b"sqlite-bytes").unwrap();
+
+        let store = JsonConfigStore::for_user_dir(&user_dir);
+        store.save(&AppConfig::default()).unwrap();
+        let config_manager = ConfigManager::for_user_dir(&user_dir, AppConfig::default());
+        migrate_storage(&origin, &target, &config_manager).unwrap();
+        assert!(!origin.join("data").exists());
+        assert!(target.join("data").join(DB_NAME).exists());
+
+        fs::write(user_dir.join(CONFIG_FILE_NAME), b"{ corrupted").unwrap();
+        let recovered = store.load().unwrap();
+        assert!(!recovered.storage.use_default_path);
+        assert_eq!(
+            recovered.storage.custom_path,
+            target.to_string_lossy().as_ref()
+        );
+
+        // Case 2: If writing `.bak` fails before primary is modified, migration rolls back staged
+        // target data cleanly and subsequent reload still selects the untouched origin storage.
+        let dir2 = tempfile::tempdir().unwrap();
+        let user_dir2 = dir2.path().join("user");
+        let origin2 = dir2.path().join("origin");
+        let target2 = dir2.path().join("target");
+        fs::create_dir_all(&user_dir2).unwrap();
+        fs::create_dir_all(origin2.join("data")).unwrap();
+        fs::create_dir_all(&target2).unwrap();
+        fs::write(origin2.join("data").join(DB_NAME), b"sqlite-bytes-2").unwrap();
+
+        let store2 = JsonConfigStore::for_user_dir(&user_dir2);
+        store2.save(&AppConfig::default()).unwrap();
+        // Make `config.json.bak` a directory so the pre-commit `.bak` write fails portably.
+        fs::create_dir(user_dir2.join("config.json.bak")).unwrap();
+
+        let config_manager2 = ConfigManager::for_user_dir(&user_dir2, AppConfig::default());
+        assert!(migrate_storage(&origin2, &target2, &config_manager2).is_err());
+        assert!(origin2.join("data").join(DB_NAME).exists());
+        assert!(
+            !target2.join("data").exists(),
+            "cleanly rolled-back migration must remove staged target copy"
+        );
+        // Simulate restart: persisted config and in-memory snapshot still select origin.
+        let reloaded2 = store2.load().unwrap();
+        assert!(reloaded2.storage.use_default_path);
+        assert!(reloaded2.storage.custom_path.is_empty());
+        assert!(config_manager2.current().storage.use_default_path);
+        assert!(config_manager2.current().storage.custom_path.is_empty());
+
+        // Case 3: If rollback itself cannot be confirmed (`PartialCommit`), preserve both origin
+        // and target copies intact and surface an explicit recovery error.
+        struct PartialCommitStore(JsonConfigStore);
+        impl ConfigStore for PartialCommitStore {
+            fn load(&self) -> io::Result<AppConfig> {
+                self.0.load()
+            }
+            fn update(
+                &self,
+                mutator: &mut (dyn FnMut(&mut AppConfig) -> io::Result<()> + Send),
+            ) -> io::Result<AppConfig> {
+                self.0.update(mutator)
+            }
+            fn update_if(
+                &self,
+                missing_baseline: Option<&AppConfig>,
+                mutator: &mut (dyn FnMut(&mut AppConfig) -> io::Result<bool> + Send),
+            ) -> io::Result<(bool, AppConfig)> {
+                self.0.update_if(missing_baseline, mutator)
+            }
+            fn update_with_synced_backup(
+                &self,
+                _missing_baseline: Option<&AppConfig>,
+                _mutator: &mut (dyn FnMut(&mut AppConfig) -> io::Result<()> + Send),
+            ) -> Result<AppConfig, SyncedBackupUpdateError> {
+                Err(SyncedBackupUpdateError::PartialCommit {
+                    write_error: io::Error::other("simulated primary write failure"),
+                    rollback_error: Some(io::Error::other("simulated bak rollback failure")),
+                })
+            }
+        }
+
+        let dir3 = tempfile::tempdir().unwrap();
+        let user_dir3 = dir3.path().join("user");
+        let origin3 = dir3.path().join("origin");
+        let target3 = dir3.path().join("target");
+        fs::create_dir_all(&user_dir3).unwrap();
+        fs::create_dir_all(origin3.join("data")).unwrap();
+        fs::create_dir_all(&target3).unwrap();
+        fs::write(origin3.join("data").join(DB_NAME), b"sqlite-bytes-3").unwrap();
+
+        let inner_store3 = JsonConfigStore::for_user_dir(&user_dir3);
+        inner_store3.save(&AppConfig::default()).unwrap();
+        let config_manager3 = ConfigManager::new(
+            std::sync::Arc::new(PartialCommitStore(inner_store3)),
+            AppConfig::default(),
+        );
+        let err3 = migrate_storage(&origin3, &target3, &config_manager3).unwrap_err();
+        assert!(err3.contains("preserved for recovery"));
+        assert!(origin3.join("data").join(DB_NAME).exists());
+        assert!(target3.join("data").join(DB_NAME).exists());
     }
 }

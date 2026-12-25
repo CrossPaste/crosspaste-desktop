@@ -283,7 +283,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let svc = Arc::new(NetworkInterfaceService::new(DiscoverySelection {
             enable_discovery: true,
-            use_network_interfaces: "[]".into(),
+            network_interfaces: Vec::new(),
         }));
         let ui_svc = NetworkInterfacesService::new(svc.clone(), rt.handle().clone())
             .with_debounce(Duration::from_millis(20));

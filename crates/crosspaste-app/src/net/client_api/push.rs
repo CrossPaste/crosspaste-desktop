@@ -47,7 +47,7 @@ impl PushClientApi {
     fn encrypt_sync(&self) -> bool {
         self.config_manager
             .as_ref()
-            .map_or(self.encrypt_sync, |m| m.current().enable_encrypt_sync)
+            .map_or(self.encrypt_sync, |m| m.current().sync.enable_encrypt_sync)
     }
 
     #[cfg(test)]

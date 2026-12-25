@@ -1013,24 +1013,22 @@ mod tests {
 
     #[tokio::test]
     async fn live_toggles_discovery_when_enable_discovery_config_changes() {
-        use crate::config::{AppConfig, ConfigManager, ConfigValue};
+        use crate::config::{AppConfig, ConfigManager};
         use crate::endpoint_info_factory::EndpointInfoFactory;
         use crate::net::network_interface::DiscoverySelection;
         use crate::platform_utils::platform;
         use crate::sync::test_support::{Device, LOOPBACK};
 
         let dir = tempfile::tempdir().unwrap();
-        let initial = AppConfig {
-            enable_discovery: false,
-            use_network_interfaces: r#"["lo0"]"#.into(),
-            ..AppConfig::default()
-        };
+        let mut initial = AppConfig::default();
+        initial.sync.enable_discovery = false;
+        initial.sync.network_interfaces = vec!["lo0".into()];
         let cm = Arc::new(ConfigManager::for_user_dir(dir.path(), initial.clone()));
         let interfaces = Arc::new(
             NetworkInterfaceService::with_enumerate(
                 DiscoverySelection {
-                    enable_discovery: initial.enable_discovery,
-                    use_network_interfaces: initial.use_network_interfaces,
+                    enable_discovery: initial.sync.enable_discovery,
+                    network_interfaces: initial.sync.network_interfaces,
                 },
                 Box::new(|| {
                     vec![NetworkInterfaceInfo {
@@ -1061,8 +1059,7 @@ mod tests {
         assert!(!discovery.is_active());
 
         // Enabling discovery at runtime starts the mDNS daemon immediately.
-        cm.update_fields(&[("enableDiscovery", ConfigValue::Bool(true))])
-            .unwrap();
+        cm.update(|c| c.sync.enable_discovery = true).unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             while !*active_rx.borrow() {
                 active_rx.changed().await.unwrap();
@@ -1073,8 +1070,7 @@ mod tests {
         assert!(discovery.is_active());
 
         // Disabling discovery at runtime shuts down the mDNS daemon immediately.
-        cm.update_fields(&[("enableDiscovery", ConfigValue::Bool(false))])
-            .unwrap();
+        cm.update(|c| c.sync.enable_discovery = false).unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             while *active_rx.borrow() {
                 active_rx.changed().await.unwrap();
@@ -1099,19 +1095,17 @@ mod tests {
         use crate::sync::test_support::{Device, LOOPBACK};
 
         let dir = tempfile::tempdir().unwrap();
-        let initial = AppConfig {
-            enable_discovery: true,
-            use_network_interfaces: "[]".into(),
-            ..AppConfig::default()
-        };
+        let mut initial = AppConfig::default();
+        initial.sync.enable_discovery = true;
+        initial.sync.network_interfaces = Vec::new();
         let cm = Arc::new(ConfigManager::for_user_dir(dir.path(), initial.clone()));
         let live = Arc::new(StdMutex::new(Vec::<NetworkInterfaceInfo>::new()));
         let live_reader = live.clone();
         let interfaces = Arc::new(
             NetworkInterfaceService::with_enumerate(
                 DiscoverySelection {
-                    enable_discovery: initial.enable_discovery,
-                    use_network_interfaces: initial.use_network_interfaces,
+                    enable_discovery: initial.sync.enable_discovery,
+                    network_interfaces: initial.sync.network_interfaces,
                 },
                 Box::new(move || live_reader.lock().unwrap().clone()),
             )
@@ -1153,7 +1147,7 @@ mod tests {
         .await
         .expect("discovery should activate promptly after network change event");
         assert!(discovery.is_active());
-        assert_eq!(cm.current().use_network_interfaces, r#"["lo0"]"#);
+        assert_eq!(cm.current().sync.network_interfaces, vec!["lo0"]);
         let first_gen = *gen_rx.borrow_and_update();
         assert!(first_gen >= 1);
 

@@ -11,7 +11,15 @@ pub struct DesktopSourceExclusionService {
 }
 
 impl DesktopSourceExclusionService {
-    /// From the config's `sourceExclusions` and `sourceExclusionPatterns`, each a JSON array of
+    /// Creates a service from structured `Vec<String>` lists (v2 `config.json`).
+    pub fn from_lists(exclusions: Vec<String>, patterns: Vec<String>) -> Self {
+        Self {
+            exclusions,
+            patterns,
+        }
+    }
+
+    /// From the legacy config's `sourceExclusions` and `sourceExclusionPatterns`, each a JSON array of
     /// strings inside a string. A value that does not decode excludes nothing (Kotlin throws
     /// there, which drops the capture).
     pub fn new(source_exclusions: &str, source_exclusion_patterns: &str) -> Self {
@@ -19,6 +27,33 @@ impl DesktopSourceExclusionService {
             exclusions: decode("sourceExclusions", source_exclusions),
             patterns: decode("sourceExclusionPatterns", source_exclusion_patterns),
         }
+    }
+
+    pub fn normalize_exclusions(items: Vec<String>) -> Vec<String> {
+        let mut normalized = Vec::with_capacity(items.len());
+        for item in items {
+            if !item.is_empty() && !normalized.contains(&item) {
+                normalized.push(item);
+            }
+        }
+        normalized
+    }
+
+    pub fn normalize_patterns(items: Vec<String>) -> Vec<String> {
+        let mut normalized: Vec<String> = Vec::with_capacity(items.len());
+        for item in items {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !normalized.iter().any(|existing| {
+                existing.eq_ignore_ascii_case(trimmed)
+                    || existing.to_lowercase() == trimmed.to_lowercase()
+            }) {
+                normalized.push(trimmed.to_owned());
+            }
+        }
+        normalized
     }
 
     pub fn is_excluded(&self, source: Option<&str>) -> bool {

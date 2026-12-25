@@ -38,10 +38,8 @@ fn live_routes(
     store: Arc<SqlPasteDao>,
     limit: i64,
 ) -> Router {
-    let config = crate::config::AppConfig {
-        max_non_file_paste_size: limit,
-        ..Default::default()
-    };
+    let mut config = crate::config::AppConfig::default();
+    config.sync.max_non_file_paste_size_mib = limit;
     let paths = Arc::new(UserDataPathProvider::new("unused".into()));
     let sessions = Arc::new(PushSessionManager::new(
         store.clone(),
@@ -202,10 +200,11 @@ async fn live_file_notifications_acknowledge_the_claim_and_retry_without_history
                 secure,
             ),
             manager.clone(),
-            &crate::config::AppConfig {
-                max_backup_file_size: 1,
-                large_file_destination_path: destination.path().to_str().unwrap().into(),
-                ..crate::config::AppConfig::default()
+            &{
+                let mut cfg = crate::config::AppConfig::default();
+                cfg.sync.max_backup_file_size_mib = 1;
+                cfg.sync.large_file_destination_path = destination.path().to_str().unwrap().into();
+                cfg
             },
         ));
         let sessions = Arc::new(PushSessionManager::new(
@@ -1310,11 +1309,9 @@ async fn relays_live_file_and_image_across_three_devices_via_push_and_pull_fallb
         paths_c.clone(),
     ));
 
-    let relay_config = AppConfig {
-        enable_clipboard_relay: true,
-        enable_encrypt_sync: true,
-        ..AppConfig::default()
-    };
+    let mut relay_config = AppConfig::default();
+    relay_config.sync.enable_clipboard_relay = true;
+    relay_config.sync.enable_encrypt_sync = true;
 
     // Start C first so B knows C's port.
     let manager_c = dev_c.sync_manager();

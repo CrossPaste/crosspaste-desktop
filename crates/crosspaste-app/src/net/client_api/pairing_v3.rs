@@ -591,7 +591,7 @@ mod tests {
         let interfaces = Arc::new(NetworkInterfaceService::with_enumerate(
             DiscoverySelection {
                 enable_discovery: true,
-                use_network_interfaces: "[]".into(),
+                network_interfaces: Vec::new(),
             },
             Box::new(|| {
                 vec![NetworkInterfaceInfo {
@@ -640,7 +640,7 @@ mod tests {
         let interfaces = Arc::new(NetworkInterfaceService::with_enumerate(
             DiscoverySelection {
                 enable_discovery: false,
-                use_network_interfaces: "[]".into(),
+                network_interfaces: Vec::new(),
             },
             Box::new(|| {
                 vec![
@@ -713,7 +713,7 @@ mod tests {
         let interfaces = Arc::new(NetworkInterfaceService::with_enumerate(
             DiscoverySelection {
                 enable_discovery: false,
-                use_network_interfaces: "[]".into(),
+                network_interfaces: Vec::new(),
             },
             Box::new(Vec::new),
         ));

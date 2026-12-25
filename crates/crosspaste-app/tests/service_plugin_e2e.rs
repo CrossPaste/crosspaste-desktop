@@ -88,19 +88,19 @@ done
     }"#;
     std::fs::write(plugin_dir.join(MANIFEST_FILE_NAME), manifest).unwrap();
 
+    let mut config = crosspaste_app::config::AppConfig::default();
+    config.sync.port = 0;
+    config.sync.enable_discovery = false;
+    config.pasteboard.listening = false;
+    config.mcp.enabled = false;
     let bootstrap = Bootstrap {
         user_dir: user_dir.clone(),
         data_dir: user_dir.clone(),
         app_instance_id: "e2e-service-plugin-host".to_owned(),
         secure_key_pair: crosspaste_crypto::SecureKeyPair::generate(),
         tls_identity: crosspaste_crypto::TlsIdentity::generate(),
-        config: crosspaste_app::config::AppConfig {
-            port: 0,
-            enable_discovery: false,
-            enable_pasteboard_listening: false,
-            enable_mcp_server: false,
-            ..crosspaste_app::config::AppConfig::default()
-        },
+        config,
+        state: crosspaste_app::state::AppState::default(),
     };
     let mut app = AppModule::new_with_pasteboard(bootstrap, None).unwrap();
     app.start_with_mode(LaunchMode::Headless).await.unwrap();
