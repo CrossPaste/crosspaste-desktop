@@ -20,7 +20,7 @@ use crosspaste_ui_core::{
 
 pub mod bubble_editor_store;
 pub mod devices_store;
-pub mod history_store;
+pub mod history;
 pub mod locale_store;
 pub mod notification_store;
 pub mod paste_panel_store;

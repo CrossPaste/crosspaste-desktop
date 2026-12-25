@@ -18,8 +18,8 @@ jobs:
           # target's dependency graph, and `rusqlite`/`bundled` compiles SQLite from C, which
           # needs a C compiler for the target. mingw runs on Linux, MSVC does not.
           targets: aarch64-apple-darwin, x86_64-pc-windows-gnu
-      - name: Install the mingw-w64 C compiler for the Windows cross lint
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+      - name: Install native build dependencies (mingw-w64 for Windows cross lint, GTK4 for Linux shell)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 libgtk-4-dev pkg-config
       - uses: Swatinem/rust-cache@v2
       - name: Verify shared icon assets and generated catalogs
         run: |
@@ -30,15 +30,24 @@ jobs:
         run: python3 -m unittest discover -s apps/windows/scripts -p "test_*.py"
       - name: Verify macOS packaging scripts, manifests, and Sparkle 2 appcast tooling
         run: python3 -m unittest discover -s apps/macos/scripts -p "test_*.py"
+      - name: Verify Linux shell dependency boundary and packaging scripts
+        run: |
+          python3 apps/linux/scripts/check-deps.py
+          python3 -m unittest discover -s apps/linux/scripts -p "test_*.py"
       - name: Verify unified release staging and OSS publish tooling
         run: python3 -m unittest discover -s tools/release -p "test_*.py"
       - name: Verify GitHub Actions helper scripts
         run: python3 -m unittest discover -s .github/scripts -p "test_*.py"
-      - run: cargo fmt --check
+      - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
       # macOS has no C toolchain that runs here, so the whole graph cannot be linted for it.
       # Lint the crate that carries the `#[cfg(target_os = "macos")]` modules; the macOS code
       # in other crates is verified on a real Mac, not in CI (see CLAUDE.md).
       - run: cargo clippy --all-targets -p crosspaste-platform --target aarch64-apple-darwin -- -D warnings
       - run: cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+      # `apps/linux` is excluded from `default-members` so local macOS/Windows `cargo test` runs
+      # do not require GTK4 headers; check it explicitly on the Linux runner so Dependabot and
+      # `crosspaste-ui-core` changes cannot silently break the Linux shell.
+      - run: cargo clippy -p crosspaste-linux --all-targets -- -D warnings
       - run: cargo test
+      - run: cargo test -p crosspaste-linux

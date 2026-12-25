@@ -44,7 +44,7 @@ use crate::layout_metrics::{MonitorGeometry, WindowBounds};
 use crate::platform::sound::SoundEffect;
 use crate::platform::wayland_layer_shell;
 use crate::platform::x11_window;
-use crate::stores::history_store::{LoadMoreAction, TailFetchRequest, TailFetchResult};
+use crate::stores::history::{LoadMoreAction, TailFetchRequest, TailFetchResult};
 use crate::stores::paste_panel_store::{
     BRAND_GRADIENT_BOTTOM_RGB, BRAND_GRADIENT_MID_RGB, BRAND_GRADIENT_TOP_RGB, BUTTON_DRAG_SLOP_PX,
     BUTTON_GLYPH_FRACTION, BUTTON_IDLE_ALPHA, BUTTON_WINDOW_TITLE, FULLSCREEN_POLL_INTERVAL_MS,

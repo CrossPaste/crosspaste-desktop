@@ -33,9 +33,7 @@ use crate::controllers::paste_action::PasteHost;
 use crate::platform::network_monitor::LinuxNetworkWakeMonitor;
 use crate::platform::wayland_portal::RestoreTokenStore;
 use crate::stores::AppStores;
-use crate::stores::history_store::{
-    HistoryStore, TailFetchRequest, TailFetchResult, execute_tail_fetch,
-};
+use crate::stores::history::{HistoryStore, TailFetchRequest, TailFetchResult, execute_tail_fetch};
 use crate::stores::paste_panel_store::PastePanelStore;
 
 /// Main-thread wakeup callbacks passed by the GTK shell when attaching app-scoped L2 stores.
@@ -849,6 +847,29 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn history_store_submodules_exist_and_monolith_is_removed() {
+        let stores_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("stores");
+        assert!(
+            !stores_dir.join("history_store.rs").exists(),
+            "Monolithic stores/history_store.rs must remain split under stores/history/"
+        );
+
+        for relative in [
+            "history/mod.rs",
+            "history/pagination.rs",
+            "history/selection.rs",
+            "history/tests.rs",
+        ] {
+            assert!(
+                stores_dir.join(relative).exists(),
+                "Expected module stores/{relative} to exist"
+            );
         }
     }
 }
