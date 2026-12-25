@@ -35,6 +35,38 @@ pub struct PairingIntentV3 {
     pub initiator_tls_spki_sha256: Option<Vec<u8>>,
 }
 
+/// First message for QR-driven Pairing v3 (`POST /sync/pairing/v3/qr/intent`).
+/// Signed under `CrossPaste-Pairing-v3-QR-Intent` with `qr_token_id` included so manual PIN
+/// intents and QR intents are strictly domain-separated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingQrIntentV3 {
+    pub protocol_version: i32,
+    #[serde(with = "base64_bytes")]
+    pub request_id: Vec<u8>,
+    pub initiator_app_instance_id: String,
+    pub target_app_instance_id: String,
+    pub initiator_display_name: String,
+    #[serde(with = "base64_bytes")]
+    pub initiator_sign_public_key: Vec<u8>,
+    #[serde(with = "base64_bytes")]
+    pub initiator_crypt_public_key: Vec<u8>,
+    #[serde(with = "base64_bytes")]
+    pub initiator_nonce: Vec<u8>,
+    pub supported_ciphersuites: Vec<String>,
+    #[serde(with = "base64_bytes")]
+    pub qr_token_id: Vec<u8>,
+    #[serde(with = "base64_bytes")]
+    pub signature: Vec<u8>,
+    /// Optional 32-byte SHA-256 fingerprint of the initiator's TLS certificate SPKI.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "base64_bytes_opt"
+    )]
+    pub initiator_tls_spki_sha256: Option<Vec<u8>>,
+}
+
 /// Acceptor reply; the PIN is displayed locally and never sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -13,7 +13,8 @@ use axum::http::{Extensions, HeaderMap};
 use axum::response::Response;
 use axum::routing::post;
 use crosspaste_core::dto::pairing_v3::{
-    PairingCancelV3, PairingCommitV3, PairingIntentV3, PairingProofV3, PairingV3ErrorCode,
+    PairingCancelV3, PairingCommitV3, PairingIntentV3, PairingProofV3, PairingQrIntentV3,
+    PairingV3ErrorCode,
 };
 use crosspaste_core::net::sync_info_header;
 use serde::Serialize;
@@ -58,6 +59,7 @@ pub fn pairing_v3_routing_with_sync(
     };
     Router::new()
         .route("/sync/pairing/v3/intent", post(intent))
+        .route("/sync/pairing/v3/qr/intent", post(qr_intent))
         .route("/sync/pairing/v3/proof", post(proof))
         .route("/sync/pairing/v3/commit", post(commit))
         .route("/sync/pairing/v3/cancel", post(cancel))
@@ -91,6 +93,42 @@ async fn intent(
         state
             .service
             .handle_intent_with_tls(
+                &intent,
+                &caller,
+                Some(&remote_address),
+                observed_client_spki,
+                is_tls,
+            )
+            .await,
+    )
+}
+
+async fn qr_intent(
+    State(state): State<RoutingState>,
+    ConnectInfo(peer): Peer,
+    AppInstanceId(caller): AppInstanceId,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(intent) = receive_json::<PairingQrIntentV3>(&headers, &body) else {
+        return refused(PairingV3ErrorCode::PairingIdentityInvalid);
+    };
+    if state
+        .sync_routing
+        .as_ref()
+        .is_some_and(|sync_routing| sync_routing.is_self_pairing_peer(&caller, None))
+    {
+        tracing::warn!("Rejecting pairing v3 QR intent from same-machine peer {caller}");
+        return refused(PairingV3ErrorCode::PairingIdentityInvalid);
+    }
+    let (is_tls, observed_client_spki) = extract_tls_peer(&extensions);
+    let remote_address = peer.ip().to_string();
+    let _peer_guard = state.version_coordinator.lock_peer(&caller).await;
+    respond(
+        state
+            .service
+            .handle_qr_intent_with_tls(
                 &intent,
                 &caller,
                 Some(&remote_address),

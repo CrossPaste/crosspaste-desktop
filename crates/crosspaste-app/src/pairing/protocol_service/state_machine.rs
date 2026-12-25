@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crosspaste_core::dto::pairing_v3::{
     PairingCommitAckV3, PairingCommitV3, PairingIntentV3, PairingOfferV3, PairingProofResponseV3,
-    PairingProofV3,
+    PairingProofV3, PairingQrIntentV3,
     PairingV3ErrorCode::{self, *},
 };
 use crosspaste_crypto::key_pair::decode_public_key;
@@ -18,17 +18,22 @@ use crosspaste_crypto::pairing::key_schedule::{
     identity_signature_payload, initiator_confirmation, receipt_mac,
 };
 use crosspaste_crypto::pairing::transcript_codec::{
-    encode_intent_signature_payload, intent_hash, offer_hash, transcript_hash,
+    encode_intent_signature_payload, encode_qr_intent_signature_payload, intent_hash, offer_hash,
+    pairing_v3_qr_capability, qr_intent_hash, transcript_hash,
 };
 use crosspaste_crypto::pairing::{
-    PIN_LENGTH, PROTOCOL_VERSION, PairingSessionKeys, PairingTranscript, PakeRole, key_fingerprint,
+    PIN_LENGTH, PROTOCOL_VERSION, PairingSessionKeys, PairingTranscript, PakeRole,
+    QR_TOKEN_ID_SIZE, key_fingerprint,
 };
 use crosspaste_crypto::signature::{sign_data, verify_data};
 use crosspaste_crypto::tls_bootstrap::pairing_v3_tls_capability;
 use crosspaste_crypto::{SecureKeyPair, SpkiSha256};
 
 use super::NEGOTIATED_CAPABILITIES;
-use super::validation::{refusal_code, state_refusal_code, validate_intent_shape, validate_offer};
+use super::validation::{
+    refusal_code, state_refusal_code, validate_intent_shape, validate_offer,
+    validate_qr_intent_shape,
+};
 use crate::device::is_same_app_instance_id;
 use crate::net::client_api::ClientApiError;
 use crate::net::sync_api::MAX_TRANSPORT_VERSION;
@@ -170,6 +175,20 @@ pub(super) fn negotiated_capabilities(tls_pair: Option<(&SpkiSha256, &SpkiSha256
     }
 }
 
+/// Computes the deterministic capability list for a QR-driven Pairing v3 session:
+/// index 0 is `qr_v3:<16-hex>`, followed by `tls_mtls_v4:<init_hex>:<acc_hex>` when TLS-bound.
+pub(super) fn qr_negotiated_capabilities(
+    qr_token_id: &[u8; QR_TOKEN_ID_SIZE],
+    tls_pair: Option<(&SpkiSha256, &SpkiSha256)>,
+) -> Vec<String> {
+    let mut caps = Vec::with_capacity(if tls_pair.is_some() { 2 } else { 1 });
+    caps.push(pairing_v3_qr_capability(qr_token_id));
+    if let Some((initiator_spki, acceptor_spki)) = tls_pair {
+        caps.push(pairing_v3_tls_capability(initiator_spki, acceptor_spki));
+    }
+    caps
+}
+
 /// Verifies that an observed TLS certificate matches a session's bound SPKI when TLS-bound.
 pub(super) fn verify_session_tls_binding(
     bound_spki: Option<SpkiSha256>,
@@ -269,6 +288,85 @@ pub(super) fn verify_acceptor_intent_crypto(
     Ok(VerifiedAcceptorIntent {
         fingerprint: key_fingerprint::of(&intent.initiator_sign_public_key),
         intent_hash: intent_hash(intent),
+    })
+}
+
+/// Runs all acceptor-side QR intent gates prior to reverse SPKI ownership lookup:
+/// feature flag, protocol version, wire shape, ciphersuite, and strict TLS channel binding /
+/// plaintext downgrade protection against the QR slot's `tls_spki_bound` flag.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn validate_acceptor_qr_intent_pre_tls(
+    pairing_v3_enabled: bool,
+    slot_tls_spki_bound: bool,
+    local_app_instance_id: &str,
+    supported_ciphersuite: &str,
+    intent: &PairingQrIntentV3,
+    caller_app_instance_id: &str,
+    observed_client_spki: Option<SpkiSha256>,
+    is_tls: bool,
+) -> Result<Option<SpkiSha256>, PairingV3ErrorCode> {
+    if !pairing_v3_enabled || intent.protocol_version != PROTOCOL_VERSION {
+        return Err(PairingVersionUnsupported);
+    }
+    validate_qr_intent_shape(local_app_instance_id, intent, caller_app_instance_id)?;
+    if !intent
+        .supported_ciphersuites
+        .iter()
+        .any(|suite| suite == supported_ciphersuite)
+    {
+        return Err(PairingCiphersuiteUnsupported);
+    }
+    if !is_tls {
+        // When the QR code advertised `t` (TLS SPKI), plaintext downgrade is strictly forbidden.
+        if slot_tls_spki_bound || intent.initiator_tls_spki_sha256.is_some() {
+            return Err(PairingIdentityInvalid);
+        }
+        return Ok(None);
+    }
+    if slot_tls_spki_bound {
+        let (Some(claimed), Some(observed)) = (
+            intent.initiator_tls_spki_sha256.as_deref(),
+            observed_client_spki,
+        ) else {
+            return Err(PairingIdentityInvalid);
+        };
+        if claimed != observed.as_slice() {
+            return Err(PairingIdentityInvalid);
+        }
+        return Ok(Some(observed));
+    }
+    match intent.initiator_tls_spki_sha256.as_deref() {
+        Some(claimed) => {
+            let Some(observed) = observed_client_spki else {
+                return Err(PairingIdentityInvalid);
+            };
+            if claimed != observed.as_slice() {
+                return Err(PairingIdentityInvalid);
+            }
+            Ok(Some(observed))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Verifies the initiator's public keys and QR intent signature under
+/// `CrossPaste-Pairing-v3-QR-Intent`, returning the canonical fingerprint and intent hash.
+pub(super) fn verify_acceptor_qr_intent_crypto(
+    intent: &PairingQrIntentV3,
+) -> Result<VerifiedAcceptorIntent, PairingV3ErrorCode> {
+    let initiator_sign_key =
+        decode_public_key(&intent.initiator_sign_public_key).map_err(|_| PairingIdentityInvalid)?;
+    decode_public_key(&intent.initiator_crypt_public_key).map_err(|_| PairingIdentityInvalid)?;
+    if !verify_data(
+        &initiator_sign_key,
+        &intent.signature,
+        &encode_qr_intent_signature_payload(intent),
+    ) {
+        return Err(PairingIdentityInvalid);
+    }
+    Ok(VerifiedAcceptorIntent {
+        fingerprint: key_fingerprint::of(&intent.initiator_sign_public_key),
+        intent_hash: qr_intent_hash(intent),
     })
 }
 
@@ -737,6 +835,8 @@ mod tests {
             session_id: "aa".repeat(SESSION_ID_SIZE),
             session_id_bytes: vec![0xAA; SESSION_ID_SIZE],
             role: PakeRole::Acceptor,
+            mode: crate::pairing::session::PairingMode::ManualPin,
+            qr_token_id: None,
             request_id: "req".into(),
             peer_app_instance_id: "initiator".into(),
             peer_display_name: "Phone".into(),

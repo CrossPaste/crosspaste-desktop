@@ -261,6 +261,10 @@ impl DevicesService {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
         self.qr_token_service.stop();
+        let pairing = self.pairing_service.clone();
+        self.runtime.spawn(async move {
+            pairing.cancel_active_qr_sessions().await;
+        });
         if let Some(task) = self
             .watcher_task
             .lock()
@@ -1090,5 +1094,9 @@ impl DevicesService {
     /// Stops QR pairing token rotation and invalidates the active QR token (`AppTokenApi.stopRefresh(hideToken = false)`).
     pub fn pairing_qr_stop(&self) {
         self.qr_token_service.stop();
+        let pairing = self.pairing_service.clone();
+        self.runtime.spawn(async move {
+            pairing.cancel_active_qr_sessions().await;
+        });
     }
 }

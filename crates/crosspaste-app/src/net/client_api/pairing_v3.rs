@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crosspaste_core::dto::pairing_v3::{
     PairingCancelV3, PairingCommitAckV3, PairingCommitV3, PairingIntentV3, PairingOfferV3,
-    PairingProofResponseV3, PairingProofV3,
+    PairingProofResponseV3, PairingProofV3, PairingQrIntentV3,
 };
 use crosspaste_core::net::sync_info_header;
 use crosspaste_crypto::SpkiSha256;
@@ -55,6 +55,29 @@ pub trait PairingV3Transport: Send + Sync {
     ) -> BoxFuture<'a, ClientApiResult<PairingIntentResponse>> {
         Box::pin(async move {
             let offer = self.send_intent(intent, to).await?;
+            Ok(PairingIntentResponse {
+                offer,
+                observed_server_spki: None,
+            })
+        })
+    }
+
+    fn send_qr_intent<'a>(
+        &'a self,
+        _intent: &'a PairingQrIntentV3,
+        _to: &'a HostAndPort,
+    ) -> BoxFuture<'a, ClientApiResult<PairingOfferV3>> {
+        Box::pin(async move { Err(ClientApiError::UnknownError) })
+    }
+
+    fn send_qr_intent_with_tls<'a>(
+        &'a self,
+        intent: &'a PairingQrIntentV3,
+        to: &'a HostAndPort,
+        _pinned_server_spki: Option<SpkiSha256>,
+    ) -> BoxFuture<'a, ClientApiResult<PairingIntentResponse>> {
+        Box::pin(async move {
+            let offer = self.send_qr_intent(intent, to).await?;
             Ok(PairingIntentResponse {
                 offer,
                 observed_server_spki: None,
@@ -279,6 +302,51 @@ impl PairingV3Transport for PairingV3ClientApi {
                     })
                 }
                 Err(TlsProbeError::Terminal(err)) => Err(err),
+            }
+        })
+    }
+
+    fn send_qr_intent<'a>(
+        &'a self,
+        intent: &'a PairingQrIntentV3,
+        to: &'a HostAndPort,
+    ) -> BoxFuture<'a, ClientApiResult<PairingOfferV3>> {
+        Box::pin(async move { request_json(self.post(intent, to, "qr/intent").await) })
+    }
+
+    fn send_qr_intent_with_tls<'a>(
+        &'a self,
+        intent: &'a PairingQrIntentV3,
+        to: &'a HostAndPort,
+        pinned_server_spki: Option<SpkiSha256>,
+    ) -> BoxFuture<'a, ClientApiResult<PairingIntentResponse>> {
+        Box::pin(async move {
+            if let Some(spki) = pinned_server_spki {
+                // QR URI carried `t` (server TLS SPKI): strictly pin TLS 1.3 on the very first
+                // packet with zero plaintext fallback.
+                let https_url = to.https_url("sync/pairing/v3/qr/intent");
+                let offer = request_json(
+                    self.paste_client
+                        .post_session_pinned_mtls(
+                            intent,
+                            spki,
+                            None,
+                            HeaderMap::new(),
+                            &https_url,
+                            DEFAULT_TIMEOUT,
+                        )
+                        .await,
+                )?;
+                Ok(PairingIntentResponse {
+                    offer,
+                    observed_server_spki: Some(spki),
+                })
+            } else {
+                let offer = request_json(self.post(intent, to, "qr/intent").await)?;
+                Ok(PairingIntentResponse {
+                    offer,
+                    observed_server_spki: None,
+                })
             }
         })
     }

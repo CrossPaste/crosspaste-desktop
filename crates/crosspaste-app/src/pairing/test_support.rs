@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crosspaste_core::dto::pairing_v3::{
     PairingCancelV3, PairingCommitAckV3, PairingCommitV3, PairingIntentV3, PairingOfferV3,
-    PairingProofResponseV3, PairingProofV3, PairingV3ErrorCode,
+    PairingProofResponseV3, PairingProofV3, PairingQrIntentV3, PairingV3ErrorCode,
 };
 use crosspaste_core::net::fail::FailResponse;
 
@@ -149,6 +149,24 @@ impl PairingV3Transport for PeerTransport {
             let mut offer = wire(
                 self.peer()?
                     .handle_intent(intent, INITIATOR_ID, Some("10.0.0.2"))
+                    .await,
+            )?;
+            if let Some(tamper) = *lock(&self.tamper_offer) {
+                tamper(&mut offer);
+            }
+            Ok(offer)
+        })
+    }
+
+    fn send_qr_intent<'a>(
+        &'a self,
+        intent: &'a PairingQrIntentV3,
+        _to: &'a HostAndPort,
+    ) -> BoxFuture<'a, ClientApiResult<PairingOfferV3>> {
+        Box::pin(async move {
+            let mut offer = wire(
+                self.peer()?
+                    .handle_qr_intent(intent, INITIATOR_ID, Some("10.0.0.2"))
                     .await,
             )?;
             if let Some(tamper) = *lock(&self.tamper_offer) {

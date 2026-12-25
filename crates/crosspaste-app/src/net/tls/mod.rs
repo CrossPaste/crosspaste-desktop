@@ -61,6 +61,7 @@ fn classify_route(path: &str) -> RoutePolicy {
         | "/sync/showPairingCode"
         | "/sync/trust"
         | "/sync/pairing/v3/intent"
+        | "/sync/pairing/v3/qr/intent"
         | "/sync/pairing/v3/proof"
         | "/sync/pairing/v3/commit"
         | "/sync/pairing/v3/cancel" => RoutePolicy::PublicDualStack,

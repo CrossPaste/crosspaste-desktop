@@ -210,7 +210,7 @@ impl Spake2Session {
 }
 
 /// `w = OS2IP(HKDF-SHA256(SHA-256(pinContext), pin, W_INFO, 48)) mod n`, never zero.
-fn derive_w(pin: &[u8], pin_context: &[u8]) -> Result<Scalar, PakeError> {
+pub(super) fn derive_w(pin: &[u8], pin_context: &[u8]) -> Result<Scalar, PakeError> {
     let mut salt: [u8; 32] = Sha256::digest(pin_context).into();
     let prk = Zeroizing::new(hkdf_extract(&salt, pin));
     salt.zeroize();
