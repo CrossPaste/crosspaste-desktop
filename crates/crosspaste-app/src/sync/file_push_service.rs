@@ -1,8 +1,9 @@
 //! Kotlin `FilePushService`: send existing files through a prepared HTTP push session.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crosspaste_core::dto::push::PushPrepareResponse;
 use crosspaste_core::exception::StandardErrorCode as Code;
@@ -27,6 +28,63 @@ const MAX_COMPLETE_ROUNDS: usize = 2;
 const MAX_IN_FLIGHT_CHUNKS: usize = 4;
 const EXPLICIT_PULL_GRANTS_DIR: &str = "explicit-file-pull-grants";
 const EXPLICIT_PULL_GRANT_TTL_MS: i64 = 30 * 60 * 1000;
+const EXPLICIT_PULL_GRANT_REFRESH_THRESHOLD_MS: i64 = EXPLICIT_PULL_GRANT_TTL_MS / 2;
+
+#[cfg(windows)]
+fn is_transient_windows_fs_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
+        || err.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+fn read_grant_contents(path: &Path) -> std::io::Result<String> {
+    #[cfg(windows)]
+    {
+        for _ in 0..4 {
+            match std::fs::read_to_string(path) {
+                Ok(raw) => return Ok(raw),
+                Err(err) if is_transient_windows_fs_error(&err) => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        std::fs::read_to_string(path)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::read_to_string(path)
+    }
+}
+
+fn write_grant_atomically(dir: &Path, path: &Path, expires_at: i64) -> std::io::Result<()> {
+    static WRITE_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut temp = tempfile::Builder::new()
+        .prefix("grant-")
+        .suffix(".tmp")
+        .tempfile_in(dir)?;
+    temp.write_all(expires_at.to_string().as_bytes())?;
+    temp.flush()?;
+    #[cfg(windows)]
+    {
+        let mut current = temp;
+        for _ in 0..4 {
+            match current.persist(path) {
+                Ok(_) => return Ok(()),
+                Err(err) if is_transient_windows_fs_error(&err.error) => {
+                    current = err.file;
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(err) => return Err(err.error),
+            }
+        }
+        current.persist(path).map(drop).map_err(|e| e.error)
+    }
+    #[cfg(not(windows))]
+    {
+        temp.persist(path).map(drop).map_err(|e| e.error)
+    }
+}
 
 fn explicit_pull_grants_dir(paths: &UserDataPathProvider) -> PathBuf {
     paths
@@ -69,24 +127,26 @@ pub(crate) fn grant_explicit_file_pull(
             if path.extension().and_then(|e| e.to_str()) != Some("grant") {
                 continue;
             }
-            let expired = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|raw| raw.trim().parse::<i64>().ok())
-                .is_none_or(|expires_at| now > expires_at);
-            if expired {
-                let _ = std::fs::remove_file(&path);
+            if let Ok(raw) = read_grant_contents(&path) {
+                let expired = raw
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+                    .is_none_or(|expires_at| now > expires_at);
+                if expired {
+                    let _ = std::fs::remove_file(&path);
+                }
             }
         }
     }
     let expires_at = now.saturating_add(EXPLICIT_PULL_GRANT_TTL_MS);
-    std::fs::write(
-        explicit_pull_grant_path(paths, peer, paste_id),
-        expires_at.to_string(),
-    )
+    let target_path = explicit_pull_grant_path(paths, peer, paste_id);
+    write_grant_atomically(&dir, &target_path, expires_at)
 }
 
 /// Checks whether `peer` holds an active explicit file-pull grant for `paste_id` (refreshing the
-/// TTL while chunk transfer is in progress, and deleting expired markers).
+/// TTL when less than half remains so long chunk transfers stay alive without per-chunk writes,
+/// and deleting expired markers).
 pub(crate) fn is_explicit_file_pull_granted(
     paths: &UserDataPathProvider,
     peer: &str,
@@ -96,7 +156,7 @@ pub(crate) fn is_explicit_file_pull_granted(
         return false;
     }
     let path = explicit_pull_grant_path(paths, peer, paste_id);
-    let Ok(raw) = std::fs::read_to_string(&path) else {
+    let Ok(raw) = read_grant_contents(&path) else {
         return false;
     };
     let now = now_epoch_millis();
@@ -108,8 +168,11 @@ pub(crate) fn is_explicit_file_pull_granted(
         let _ = std::fs::remove_file(&path);
         return false;
     }
-    let refreshed = now.saturating_add(EXPLICIT_PULL_GRANT_TTL_MS);
-    let _ = std::fs::write(&path, refreshed.to_string());
+    if expires_at.saturating_sub(now) < EXPLICIT_PULL_GRANT_REFRESH_THRESHOLD_MS {
+        let refreshed = now.saturating_add(EXPLICIT_PULL_GRANT_TTL_MS);
+        let dir = explicit_pull_grants_dir(paths);
+        let _ = write_grant_atomically(&dir, &path, refreshed);
+    }
     true
 }
 
@@ -1006,5 +1069,92 @@ mod tests {
             "expected at least one in-flight progress update for paste 12, saw {seen:?}"
         );
         assert!(seen.last().is_some_and(Vec::is_empty));
+    }
+
+    #[test]
+    fn explicit_file_pull_grant_survives_concurrent_checks_and_refreshes() {
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let grants_dir = explicit_pull_grants_dir(&paths);
+        fs::create_dir_all(&grants_dir).unwrap();
+        let grant_path = explicit_pull_grant_path(&paths, "receiver", 42);
+
+        // 1. A fresh grant with >= half TTL remaining is not rewritten on check.
+        let fresh_expiry = now_epoch_millis() + EXPLICIT_PULL_GRANT_TTL_MS - 1_000;
+        write_grant_atomically(&grants_dir, &grant_path, fresh_expiry).unwrap();
+        assert!(is_explicit_file_pull_granted(&paths, "receiver", 42));
+        assert_eq!(
+            fs::read_to_string(&grant_path)
+                .unwrap()
+                .trim()
+                .parse::<i64>()
+                .unwrap(),
+            fresh_expiry
+        );
+
+        // 2. A grant with < half TTL remaining refreshes atomically.
+        let near_expiry = now_epoch_millis() + 60_000;
+        write_grant_atomically(&grants_dir, &grant_path, near_expiry).unwrap();
+        assert!(is_explicit_file_pull_granted(&paths, "receiver", 42));
+        let refreshed = fs::read_to_string(&grant_path)
+            .unwrap()
+            .trim()
+            .parse::<i64>()
+            .unwrap();
+        assert!(refreshed >= now_epoch_millis() + EXPLICIT_PULL_GRANT_REFRESH_THRESHOLD_MS);
+
+        // 3. Concurrent chunk checks, TTL refreshes, and explicit re-grants must never observe a
+        //    truncated grant or delete an active marker.
+        let barrier = Arc::new(Barrier::new(6));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let paths = paths.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..100 {
+                    assert!(is_explicit_file_pull_granted(&paths, "receiver", 42));
+                }
+            }));
+        }
+        // Writer 1 repeatedly re-grants (which also runs the pruning loop).
+        {
+            let paths = paths.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..100 {
+                    grant_explicit_file_pull(&paths, "receiver", 42).unwrap();
+                }
+            }));
+        }
+        // Writer 2 repeatedly resets expiry below half-TTL to force concurrent reader refreshes.
+        {
+            let grants_dir = grants_dir.clone();
+            let grant_path = grant_path.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..100 {
+                    let soon = now_epoch_millis() + 60_000;
+                    write_grant_atomically(&grants_dir, &grant_path, soon).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert!(is_explicit_file_pull_granted(&paths, "receiver", 42));
+        let leftover_tmps: Vec<_> = fs::read_dir(&grants_dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "leftover tmp files: {leftover_tmps:?}"
+        );
     }
 }
