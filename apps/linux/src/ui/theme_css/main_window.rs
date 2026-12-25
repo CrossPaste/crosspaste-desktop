@@ -276,33 +276,19 @@ button.cp-sidebar-item.cp-warning {{
     font-weight: 600;
 }}
 
-button.cp-section-info-btn {{
+.cp-section-info-badge {{
     min-width: 20px;
     min-height: 20px;
-    padding: 0;
-    border: none;
-    box-shadow: none;
     border-radius: 999px;
-    background-image: none;
     background-color: transparent;
     color: {section_title};
     opacity: 0.75;
     transition: background-color 110ms ease, opacity 110ms ease;
 }}
 
-button.cp-section-info-btn:hover,
-button.cp-section-info-btn:focus-visible,
-button.cp-section-info-btn:active {{
-    background-image: none;
+.cp-section-info-badge:hover {{
     background-color: {menu_hover_bg};
     opacity: 1.0;
-}}
-
-popover.cp-setting-popover label.cp-section-info-popover-text {{
-    padding: 5px 7px;
-    font-size: 12px;
-    font-weight: 400;
-    color: {on_surface};
 }}
 
 .cp-setting-card {{

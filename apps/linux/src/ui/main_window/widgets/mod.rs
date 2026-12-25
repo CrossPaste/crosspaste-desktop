@@ -73,8 +73,8 @@ pub fn section_header(title: &str, top_margin: i32, trailing: Option<&gtk4::Widg
     row
 }
 
-/// Builds a Kotlin-parity `SectionHeader` row with an inline circular info button
-/// (hover tooltip + click popover) and an optional right-aligned trailing widget.
+/// Builds a Kotlin-parity `SectionHeader` row with an inline circular info icon
+/// (hover tooltip only) and an optional right-aligned trailing widget.
 pub fn section_header_with_info(
     title: &str,
     info_tooltip: &str,
@@ -98,54 +98,32 @@ pub fn section_header_with_info(
     lbl.set_xalign(0.0);
     row.append(&lbl);
 
-    // Keep the popover parented to a sibling anchor box (never a descendant of the Button)
-    // and unparent it on destroy to avoid GTK4 dispose warnings.
-    let info_anchor = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    info_anchor.set_valign(gtk4::Align::Center);
+    let badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    badge.add_css_class("cp-section-info-badge");
+    badge.set_size_request(20, 20);
+    badge.set_halign(gtk4::Align::Center);
+    badge.set_valign(gtk4::Align::Center);
+    badge.set_tooltip_text(Some(&clean_tooltip));
+    badge.update_property(&[gtk4::accessible::Property::Label(&clean_tooltip)]);
 
-    let btn = gtk4::Button::new();
-    btn.add_css_class("cp-section-info-btn");
-    btn.set_size_request(20, 20);
-    btn.set_valign(gtk4::Align::Center);
-    btn.set_tooltip_text(Some(&clean_tooltip));
-    btn.update_property(&[gtk4::accessible::Property::Label(&clean_tooltip)]);
-    btn.set_child(Some(&icon_image(CrossPasteIcon::Info, 14)));
-    info_anchor.append(&btn);
+    let icon = icon_image(CrossPasteIcon::Info, 14);
+    icon.set_hexpand(true);
+    icon.set_halign(gtk4::Align::Center);
+    icon.set_valign(gtk4::Align::Center);
+    badge.append(&icon);
 
-    let popover = gtk4::Popover::new();
-    popover.add_css_class("cp-setting-popover");
-    popover.set_has_arrow(false);
-    popover.set_autohide(true);
-    popover.set_position(gtk4::PositionType::Bottom);
-    popover.set_parent(&info_anchor);
-
-    let tip_lbl = gtk4::Label::new(Some(&clean_tooltip));
-    tip_lbl.add_css_class("cp-section-info-popover-text");
-    tip_lbl.set_wrap(true);
-    tip_lbl.set_wrap_mode(pango::WrapMode::WordChar);
-    tip_lbl.set_max_width_chars(36);
-    tip_lbl.set_xalign(0.0);
-    popover.set_child(Some(&tip_lbl));
-
-    let pop_cleanup = popover.downgrade();
-    info_anchor.connect_destroy(move |_| {
-        if let Some(p) = pop_cleanup.upgrade() {
-            p.unparent();
-        }
+    let tip_text = clean_tooltip.clone();
+    badge.connect_query_tooltip(move |_, _, _, _, tooltip| {
+        let tip_lbl = gtk4::Label::new(Some(&tip_text));
+        tip_lbl.set_wrap(true);
+        tip_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+        tip_lbl.set_max_width_chars(34);
+        tip_lbl.set_xalign(0.0);
+        tooltip.set_custom(Some(&tip_lbl));
+        true
     });
 
-    let pop_toggle = popover.downgrade();
-    btn.connect_clicked(move |_| {
-        if let Some(p) = pop_toggle.upgrade() {
-            if p.is_visible() {
-                p.popdown();
-            } else {
-                p.popup();
-            }
-        }
-    });
-
-    row.append(&info_anchor);
+    row.append(&badge);
 
     let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     spacer.set_hexpand(true);

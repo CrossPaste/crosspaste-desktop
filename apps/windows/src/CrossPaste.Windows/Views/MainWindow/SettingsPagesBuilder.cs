@@ -490,91 +490,58 @@ internal static partial class SettingsPagesBuilder
         };
         row.Children.Add(titleBlock);
 
+        var hoverBackground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface, 0.06);
+        var transparentBackground = new SolidColorBrush(Colors.Transparent);
         var infoIcon = new CrossPasteIconView
         {
             Icon = CrossPasteIcon.Info,
             IconSize = 14,
             Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Ui.SectionTitleColor),
             Opacity = 0.75,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
         };
 
-        var infoBtn = new Button
+        var infoBadge = new Border
         {
             Width = 20,
             Height = 20,
-            MinWidth = 20,
-            MinHeight = 20,
-            Padding = new Thickness(0),
             CornerRadius = new CornerRadius(10),
-            BorderThickness = new Thickness(0),
-            Background = new SolidColorBrush(Colors.Transparent),
-            Content = infoIcon,
+            Background = transparentBackground,
+            Child = infoIcon,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        infoBtn.Resources["ButtonBackgroundPointerOver"] = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface, 0.06);
-        infoBtn.Resources["ButtonBackgroundPressed"] = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface, 0.10);
-        infoBtn.Resources["ButtonBorderBrushPointerOver"] = new SolidColorBrush(Colors.Transparent);
-        infoBtn.Resources["ButtonBorderBrushPressed"] = new SolidColorBrush(Colors.Transparent);
-
-        var isHovered = false;
-        var isFlyoutOpen = false;
-        void SyncIconOpacity() => infoIcon.Opacity = (isHovered || isFlyoutOpen) ? 1.0 : 0.75;
-
-        infoBtn.PointerEntered += (_, _) =>
+        infoBadge.PointerEntered += (_, _) =>
         {
-            isHovered = true;
-            SyncIconOpacity();
+            infoBadge.Background = hoverBackground;
+            infoIcon.Opacity = 1.0;
         };
-        infoBtn.PointerExited += (_, _) =>
+        infoBadge.PointerExited += (_, _) =>
         {
-            isHovered = false;
-            SyncIconOpacity();
+            infoBadge.Background = transparentBackground;
+            infoIcon.Opacity = 0.75;
         };
-        infoBtn.PointerCanceled += (_, _) =>
+        infoBadge.PointerCanceled += (_, _) =>
         {
-            isHovered = false;
-            SyncIconOpacity();
+            infoBadge.Background = transparentBackground;
+            infoIcon.Opacity = 0.75;
         };
 
-        var flyout = new Flyout
+        ToolTipService.SetToolTip(infoBadge, new ToolTip
         {
-            Placement = FlyoutPlacementMode.Bottom,
-            Content = new TextBlock
-            {
-                Text = infoTooltip,
-                FontFamily = fontFamily,
-                FontSize = 12,
-                Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface),
-                TextWrapping = TextWrapping.Wrap,
-                MaxWidth = 280,
-            },
-        };
-        flyout.Opened += (_, _) =>
-        {
-            isFlyoutOpen = true;
-            SyncIconOpacity();
-        };
-        flyout.Closed += (_, _) =>
-        {
-            isFlyoutOpen = false;
-            SyncIconOpacity();
-        };
-        infoBtn.Flyout = flyout;
-
-        ToolTipService.SetToolTip(infoBtn, new ToolTip
-        {
+            Placement = PlacementMode.Bottom,
             Content = new TextBlock
             {
                 Text = infoTooltip,
                 FontFamily = fontFamily,
                 FontSize = 12,
                 TextWrapping = TextWrapping.Wrap,
-                MaxWidth = 280,
+                MaxWidth = 260,
             },
         });
-        AutomationProperties.SetName(infoBtn, infoTooltip);
+        AutomationProperties.SetName(infoBadge, infoTooltip);
 
-        row.Children.Add(infoBtn);
+        row.Children.Add(infoBadge);
         return row;
     }
 

@@ -31,41 +31,396 @@ private struct SectionInfoBadge: View {
     let tooltip: String
 
     @Environment(\.crossPasteTheme) private var theme
+    @Environment(\.layoutDirection) private var layoutDirection
     @State private var isHovered = false
-    @State private var isPopoverPresented = false
 
     var body: some View {
-        let isHighlighted = isHovered || isPopoverPresented
-        Button {
-            isPopoverPresented.toggle()
-        } label: {
-            CrossPasteIconView(.info, size: 14)
-                .foregroundStyle(
-                    isHighlighted
-                        ? theme.sectionTitleColor
-                        : theme.sectionTitleColor.opacity(0.75)
+        CrossPasteIconView(.info, size: 14)
+            .foregroundStyle(
+                isHovered
+                    ? theme.sectionTitleColor
+                    : theme.sectionTitleColor.opacity(0.75)
+            )
+            .frame(width: 20, height: 20)
+            .background(
+                Circle()
+                    .fill(isHovered ? theme.onSurface.opacity(0.06) : Color.clear)
+            )
+            .contentShape(Circle())
+            .onHover { isHovered = $0 }
+            .background(
+                HoverTooltipAnchor(
+                    text: tooltip,
+                    isVisible: isHovered,
+                    theme: theme,
+                    isRightToLeft: layoutDirection == .rightToLeft
                 )
-                .frame(width: 20, height: 20)
-                .background(
-                    Circle()
-                        .fill(isHighlighted ? theme.onSurface.opacity(0.06) : Color.clear)
-                )
-                .contentShape(Circle())
+            )
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(tooltip)
+    }
+}
+
+/// Deterministic text measurement and placement helper for floating `NSPanel` hover tooltips.
+@MainActor
+public enum HoverTooltipLayout {
+    public static let maxTextWidth: CGFloat = 248
+    public static let horizontalPadding: CGFloat = 11
+    public static let verticalPadding: CGFloat = 8
+    public static let anchorGap: CGFloat = 6
+    public static let screenEdgeMargin: CGFloat = 8
+
+    public struct Measurement: Equatable {
+        public let textSize: NSSize
+        public let panelSize: NSSize
+    }
+
+    public static func makeLabel(
+        text: String,
+        theme: CrossPasteTheme,
+        isRightToLeft: Bool
+    ) -> (label: NSTextField, measurement: Measurement) {
+        let font = CrossPasteFontResolver.nsFont(
+            familyName: theme.fontFamily,
+            size: 12,
+            weight: .regular
+        )
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.lineSpacing = 3
+        paragraphStyle.lineBreakMode = .byWordWrapping
+        paragraphStyle.alignment = isRightToLeft ? .right : .left
+        paragraphStyle.baseWritingDirection = isRightToLeft ? .rightToLeft : .leftToRight
+
+        let attributed = NSAttributedString(
+            string: text,
+            attributes: [
+                .font: font,
+                .foregroundColor: NSColor(argb: theme.palette.scheme.onSurface),
+                .paragraphStyle: paragraphStyle,
+            ]
+        )
+
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.attributedStringValue = attributed
+        label.usesSingleLineMode = false
+        label.cell?.wraps = true
+        label.cell?.isScrollable = false
+        label.maximumNumberOfLines = 0
+        label.lineBreakMode = .byWordWrapping
+        label.preferredMaxLayoutWidth = maxTextWidth
+        label.drawsBackground = false
+        label.isBezeled = false
+        label.isEditable = false
+        label.isSelectable = false
+
+        let initialFit = label.sizeThatFits(
+            NSSize(width: maxTextWidth, height: .greatestFiniteMagnitude)
+        )
+        let textWidth = ceil(min(maxTextWidth, initialFit.width)) + 2
+        label.preferredMaxLayoutWidth = textWidth
+        let finalFit = label.sizeThatFits(
+            NSSize(width: textWidth, height: .greatestFiniteMagnitude)
+        )
+        let textHeight = max(1, ceil(finalFit.height))
+
+        let textSize = NSSize(width: textWidth, height: textHeight)
+        let panelSize = NSSize(
+            width: textWidth + horizontalPadding * 2,
+            height: textHeight + verticalPadding * 2
+        )
+        return (label, Measurement(textSize: textSize, panelSize: panelSize))
+    }
+
+    public static func panelFrame(
+        for panelSize: NSSize,
+        anchorOnScreen: NSRect,
+        visibleFrame: NSRect
+    ) -> NSRect {
+        var originX = anchorOnScreen.midX - panelSize.width / 2
+        let minX = visibleFrame.minX + screenEdgeMargin
+        let maxX = visibleFrame.maxX - panelSize.width - screenEdgeMargin
+        if maxX >= minX {
+            originX = min(max(originX, minX), maxX)
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .help(tooltip)
-        .accessibilityLabel(tooltip)
-        .popover(isPresented: $isPopoverPresented, arrowEdge: .bottom) {
-            Text(tooltip)
-                .font(theme.font(size: 12, weight: .regular))
-                .foregroundStyle(theme.onSurface)
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 260, alignment: .leading)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .preferredColorScheme(theme.colorScheme)
+
+        var originY = anchorOnScreen.minY - anchorGap - panelSize.height
+        if originY < visibleFrame.minY + screenEdgeMargin {
+            originY = anchorOnScreen.maxY + anchorGap
+        }
+
+        return NSRect(
+            origin: NSPoint(x: round(originX), y: round(originY)),
+            size: panelSize
+        )
+    }
+}
+
+/// Anchors a non-activating, click-through `NSPanel` hover tooltip to a SwiftUI view so
+/// multi-line explanations size tightly to their content and never clip inside scroll views.
+private struct HoverTooltipAnchor: NSViewRepresentable {
+    let text: String
+    let isVisible: Bool
+    let theme: CrossPasteTheme
+    let isRightToLeft: Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> AnchorView {
+        let view = AnchorView(frame: .zero)
+        let coordinator = context.coordinator
+        view.onDetach = { [weak coordinator] in
+            coordinator?.hideImmediately()
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: AnchorView, context: Context) {
+        context.coordinator.update(
+            anchorView: nsView,
+            text: text,
+            isVisible: isVisible,
+            theme: theme,
+            isRightToLeft: isRightToLeft
+        )
+    }
+
+    static func dismantleNSView(_ nsView: AnchorView, coordinator: Coordinator) {
+        nsView.onDetach = nil
+        coordinator.hideImmediately()
+    }
+
+    final class AnchorView: NSView {
+        var onDetach: (() -> Void)?
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if newWindow == nil {
+                onDetach?()
+            }
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        private static let hoverShowDelaySeconds: TimeInterval = 0.12
+
+        private var panel: NSPanel?
+        private weak var attachedParentWindow: NSWindow?
+        private var showWorkItem: DispatchWorkItem?
+        private var dismissObservers: [NSObjectProtocol] = []
+        private var isCurrentlyVisible = false
+        private var renderedSignature: RenderSignature?
+
+        private struct RenderSignature: Equatable {
+            let text: String
+            let isDark: Bool
+            let fontFamily: String?
+            let isRightToLeft: Bool
+        }
+
+        func update(
+            anchorView: NSView,
+            text: String,
+            isVisible: Bool,
+            theme: CrossPasteTheme,
+            isRightToLeft: Bool
+        ) {
+            let signature = RenderSignature(
+                text: text,
+                isDark: theme.isDark,
+                fontFamily: theme.fontFamily,
+                isRightToLeft: isRightToLeft
+            )
+
+            guard isVisible, !text.isEmpty else {
+                hideImmediately()
+                return
+            }
+
+            if isCurrentlyVisible {
+                if renderedSignature != signature {
+                    showTooltip(
+                        from: anchorView,
+                        text: text,
+                        theme: theme,
+                        isRightToLeft: isRightToLeft,
+                        signature: signature
+                    )
+                }
+                return
+            }
+
+            showWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self, weak anchorView] in
+                guard let self, let anchorView else { return }
+                self.showTooltip(
+                    from: anchorView,
+                    text: text,
+                    theme: theme,
+                    isRightToLeft: isRightToLeft,
+                    signature: signature
+                )
+            }
+            showWorkItem = work
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + Self.hoverShowDelaySeconds,
+                execute: work
+            )
+        }
+
+        func hideImmediately() {
+            showWorkItem?.cancel()
+            showWorkItem = nil
+            removeDismissObservers()
+
+            if let panel {
+                attachedParentWindow?.removeChildWindow(panel)
+                panel.orderOut(nil)
+            }
+            attachedParentWindow = nil
+            isCurrentlyVisible = false
+            renderedSignature = nil
+        }
+
+        private func showTooltip(
+            from anchorView: NSView,
+            text: String,
+            theme: CrossPasteTheme,
+            isRightToLeft: Bool,
+            signature: RenderSignature
+        ) {
+            guard let parentWindow = anchorView.window, parentWindow.isVisible else {
+                hideImmediately()
+                return
+            }
+
+            let (label, measurement) = HoverTooltipLayout.makeLabel(
+                text: text,
+                theme: theme,
+                isRightToLeft: isRightToLeft
+            )
+            let panelSize = measurement.panelSize
+
+            let container = NSView(frame: NSRect(origin: .zero, size: panelSize))
+            container.wantsLayer = true
+            let bgArgb = theme.isDark
+                ? theme.palette.scheme.surfaceContainerHigh
+                : theme.palette.ui.sectionCardBackground
+            container.layer?.backgroundColor = NSColor(argb: bgArgb).cgColor
+            container.layer?.borderColor = NSColor(argb: theme.palette.ui.sectionCardBorder).cgColor
+            container.layer?.borderWidth = 1
+            container.layer?.cornerRadius = CrossPasteUISize.tiny
+            container.layer?.cornerCurve = .continuous
+            container.layer?.masksToBounds = true
+
+            label.frame = NSRect(
+                x: HoverTooltipLayout.horizontalPadding,
+                y: HoverTooltipLayout.verticalPadding,
+                width: measurement.textSize.width,
+                height: measurement.textSize.height
+            )
+            container.addSubview(label)
+
+            let tooltipPanel = panel ?? makePanel()
+            panel = tooltipPanel
+
+            if let previousParent = attachedParentWindow, previousParent !== parentWindow {
+                previousParent.removeChildWindow(tooltipPanel)
+                attachedParentWindow = nil
+            }
+
+            tooltipPanel.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+            tooltipPanel.contentView = container
+            tooltipPanel.level = parentWindow.level
+
+            let anchorInWindow = anchorView.convert(anchorView.bounds, to: nil)
+            let anchorOnScreen = parentWindow.convertToScreen(anchorInWindow)
+            let visibleFrame = (parentWindow.screen ?? NSScreen.main)?.visibleFrame
+                ?? NSRect(x: -10_000, y: -10_000, width: 20_000, height: 20_000)
+
+            tooltipPanel.setFrame(
+                HoverTooltipLayout.panelFrame(
+                    for: panelSize,
+                    anchorOnScreen: anchorOnScreen,
+                    visibleFrame: visibleFrame
+                ),
+                display: true
+            )
+
+            if attachedParentWindow !== parentWindow {
+                parentWindow.addChildWindow(tooltipPanel, ordered: .above)
+                attachedParentWindow = parentWindow
+            }
+            tooltipPanel.orderFront(nil)
+            tooltipPanel.invalidateShadow()
+
+            installDismissObservers(parentWindow: parentWindow, anchorView: anchorView)
+            isCurrentlyVisible = true
+            renderedSignature = signature
+        }
+
+        private func makePanel() -> NSPanel {
+            let panel = NSPanel(
+                contentRect: .zero,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = true
+            panel.ignoresMouseEvents = true
+            panel.hidesOnDeactivate = true
+            panel.isReleasedWhenClosed = false
+            panel.collectionBehavior = [.transient, .ignoresCycle]
+            return panel
+        }
+
+        private func installDismissObservers(parentWindow: NSWindow, anchorView: NSView) {
+            removeDismissObservers()
+            let nc = NotificationCenter.default
+            let dismiss: @Sendable (Notification) -> Void = { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.hideImmediately()
+                }
+            }
+            dismissObservers.append(
+                nc.addObserver(
+                    forName: NSWindow.didResignKeyNotification,
+                    object: parentWindow,
+                    queue: .main,
+                    using: dismiss
+                )
+            )
+            dismissObservers.append(
+                nc.addObserver(
+                    forName: NSWindow.willCloseNotification,
+                    object: parentWindow,
+                    queue: .main,
+                    using: dismiss
+                )
+            )
+            if let clipView = anchorView.enclosingScrollView?.contentView {
+                clipView.postsBoundsChangedNotifications = true
+                dismissObservers.append(
+                    nc.addObserver(
+                        forName: NSView.boundsDidChangeNotification,
+                        object: clipView,
+                        queue: .main,
+                        using: dismiss
+                    )
+                )
+            }
+        }
+
+        private func removeDismissObservers() {
+            let nc = NotificationCenter.default
+            for token in dismissObservers {
+                nc.removeObserver(token)
+            }
+            dismissObservers.removeAll()
         }
     }
 }
