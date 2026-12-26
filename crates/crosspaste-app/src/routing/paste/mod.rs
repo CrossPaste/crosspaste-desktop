@@ -12,11 +12,9 @@ use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::paste::PasteData;
 use crosspaste_storage::paste::SqlPasteDao;
 
-use crate::net::paste_client::HEADER_TARGET_APP_INSTANCE_ID;
 use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
-use crate::net::response::{
-    AppInstanceId, fail_response, fail_response_with, receive_json, success_response,
-};
+use crate::net::response::{fail_response, fail_response_with, receive_json, success_response};
+use crate::routing::auth::{AuthorizedReceive, PairedRoutingState};
 use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::paste_receive::{bind_peer, non_file_limit_bytes, store_live};
 use crate::sync::paste_sync_service::{PasteSyncService, RELAY_SEEN_HEADER};
@@ -29,6 +27,7 @@ pub struct PasteRouting {
     pub(super) push_sessions: Arc<PushSessionManager>,
     pub(super) paste_dao: Arc<SqlPasteDao>,
     max_non_file_bytes: i64,
+    enable_encrypt_sync: bool,
     config_manager: Option<Arc<crate::config::ConfigManager>>,
     paste_sync: Option<Arc<PasteSyncService>>,
     pub(super) file_pull: Option<Arc<PastePullService>>,
@@ -48,10 +47,16 @@ impl PasteRouting {
             paste_dao,
             push_sessions,
             max_non_file_bytes: non_file_limit_bytes(max_non_file_paste_size),
+            enable_encrypt_sync: false,
             config_manager: None,
             paste_sync: None,
             file_pull: None,
         }
+    }
+
+    pub fn with_encrypt_sync(mut self, enabled: bool) -> Self {
+        self.enable_encrypt_sync = enabled;
+        self
     }
 
     pub fn with_config_manager(
@@ -60,6 +65,14 @@ impl PasteRouting {
     ) -> Self {
         self.config_manager = Some(config_manager);
         self
+    }
+
+    pub(super) fn require_encrypt_sync(&self) -> bool {
+        self.config_manager
+            .as_ref()
+            .map_or(self.enable_encrypt_sync, |m| {
+                m.current().sync.enable_encrypt_sync
+            })
     }
 
     fn live_max_non_file_bytes(&self) -> i64 {
@@ -80,6 +93,20 @@ impl PasteRouting {
     }
 }
 
+impl PairedRoutingState for PasteRouting {
+    fn app_instance_id(&self) -> &str {
+        &self.app_instance_id
+    }
+
+    fn require_encrypt_sync(&self) -> bool {
+        self.require_encrypt_sync()
+    }
+
+    fn sync_manager(&self) -> &SyncManager {
+        &self.sync_manager
+    }
+}
+
 pub fn paste_routing(routing: Arc<PasteRouting>) -> Router {
     Router::new()
         .route(
@@ -92,23 +119,9 @@ pub fn paste_routing(routing: Arc<PasteRouting>) -> Router {
 
 async fn sync_paste(
     State(routing): State<Arc<PasteRouting>>,
-    AppInstanceId(peer): AppInstanceId,
+    AuthorizedReceive(peer): AuthorizedReceive,
     request: Request,
 ) -> Response {
-    let target = request
-        .headers()
-        .get(HEADER_TARGET_APP_INSTANCE_ID)
-        .and_then(|value| value.to_str().ok());
-    if target != Some(routing.app_instance_id.as_str()) {
-        return fail_response(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID);
-    }
-    let Some(handler) = routing.sync_manager.get_sync_handler(&peer) else {
-        return fail_response(StandardErrorCode::NOT_FOUND_APP_INSTANCE_ID);
-    };
-    if !handler.current_sync_runtime_info().allow_receive {
-        return fail_response(StandardErrorCode::SYNC_NOT_ALLOW_RECEIVE_BY_USER);
-    }
-
     let headers = request.headers().clone();
     let push_mode = headers
         .get(push_headers::SYNC_MODE)

@@ -8,6 +8,7 @@ use tokio::sync::oneshot;
 
 use crate::concurrency::lock;
 
+pub(crate) mod auth;
 pub mod control_challenge_store;
 pub mod pairing_v3;
 pub mod paste;

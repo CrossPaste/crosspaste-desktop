@@ -47,9 +47,25 @@ pub fn fixture_with_pairing(
     enable_remote_show_pairing_code: bool,
     acceptance_window: Arc<PairingAcceptanceWindow>,
 ) -> Fixture {
-    let dao = Arc::new(SqlSyncRuntimeInfoDao::new(Arc::new(
-        Database::open_in_memory().unwrap(),
-    )));
+    fixture_with_pairing_and_db(
+        app_instance_id,
+        secure_store,
+        Arc::new(Database::open_in_memory().unwrap()),
+        enable_discovery,
+        enable_remote_show_pairing_code,
+        acceptance_window,
+    )
+}
+
+pub fn fixture_with_pairing_and_db(
+    app_instance_id: &str,
+    secure_store: Arc<SecureStore>,
+    database: Arc<Database>,
+    enable_discovery: bool,
+    enable_remote_show_pairing_code: bool,
+    acceptance_window: Arc<PairingAcceptanceWindow>,
+) -> Fixture {
+    let dao = Arc::new(SqlSyncRuntimeInfoDao::new(database));
     let (port, port_receiver) = watch::channel(0);
     let app_info = create_app_info(app_instance_id.into());
     let interfaces = vec![NetworkInterfaceInfo {

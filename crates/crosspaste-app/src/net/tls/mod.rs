@@ -40,7 +40,7 @@ pub use server_config::build_server_config;
 
 /// Classification of LAN sync routes for transport security enforcement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RoutePolicy {
+pub(crate) enum RoutePolicy {
     /// Discovery and pre-pairing routes: allowed over plaintext and anonymous/self-signed TLS.
     PublicDualStack,
     /// TLS certificate bootstrap routes: TLS only (`426 Upgrade Required` on plaintext).
@@ -54,7 +54,29 @@ enum RoutePolicy {
     ProtectedPaired,
 }
 
-fn classify_route(path: &str) -> RoutePolicy {
+/// Exact paths classified as [`RoutePolicy::ProtectedPaired`]. Exposed to security policy tests
+/// so every protected route is verified exhaustively.
+pub(crate) const PROTECTED_PAIRED_EXACT_PATHS: &[&str] = &[
+    "/sync/heartbeat",
+    "/sync/heartbeat/syncInfo",
+    "/sync/control/challenge",
+    "/sync/control/notifyExit",
+    "/sync/control/notifyRemove",
+    PUSH_PREPARE_PATH,
+    FILE_PUSH_PATH,
+    PUSH_COMPLETE_PATH,
+    "/pull/paste",
+    "/pull/pasteBatch",
+    "/pull/pasteBatchById",
+    FILE_PULL_PATH,
+    "/ws/sync",
+];
+
+/// Path prefixes classified as [`RoutePolicy::ProtectedPaired`].
+pub(crate) const PROTECTED_PAIRED_PREFIXES: &[&str] =
+    &[ENDPOINT_PROOF_PREFIX, ICON_PUSH_PREFIX, ICON_PULL_PREFIX];
+
+pub(crate) fn classify_route(path: &str) -> RoutePolicy {
     match path {
         "/sync/telnet"
         | "/sync/syncInfo"
@@ -67,22 +89,10 @@ fn classify_route(path: &str) -> RoutePolicy {
         | "/sync/pairing/v3/cancel" => RoutePolicy::PublicDualStack,
         TLS_BOOTSTRAP_CHALLENGE_PATH | TLS_BOOTSTRAP_CONFIRM_PATH => RoutePolicy::TlsBootstrapOnly,
         "/sync/notifyExit" | "/sync/notifyRemove" => RoutePolicy::LegacyUnauthenticatedNotice,
-        "/sync/heartbeat"
-        | "/sync/heartbeat/syncInfo"
-        | "/sync/control/challenge"
-        | "/sync/control/notifyExit"
-        | "/sync/control/notifyRemove"
-        | PUSH_PREPARE_PATH
-        | FILE_PUSH_PATH
-        | PUSH_COMPLETE_PATH
-        | "/pull/paste"
-        | "/pull/pasteBatch"
-        | "/pull/pasteBatchById"
-        | FILE_PULL_PATH
-        | "/ws/sync" => RoutePolicy::ProtectedPaired,
-        _ if path.starts_with(ENDPOINT_PROOF_PREFIX)
-            || path.starts_with(ICON_PUSH_PREFIX)
-            || path.starts_with(ICON_PULL_PREFIX) =>
+        _ if PROTECTED_PAIRED_EXACT_PATHS.contains(&path)
+            || PROTECTED_PAIRED_PREFIXES
+                .iter()
+                .any(|prefix| path.starts_with(prefix)) =>
         {
             RoutePolicy::ProtectedPaired
         }

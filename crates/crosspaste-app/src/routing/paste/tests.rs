@@ -16,7 +16,8 @@ use crate::config::PasteSyncConfig;
 use crate::net::HostAndPort;
 use crate::net::client_api::pull::PullClientApi;
 use crate::net::paste_client::{
-    DEFAULT_TIMEOUT, HEADER_APP_INSTANCE_ID, HEADER_SECURE, PasteClient, Target,
+    DEFAULT_TIMEOUT, HEADER_APP_INSTANCE_ID, HEADER_SECURE, HEADER_TARGET_APP_INSTANCE_ID,
+    PasteClient, Target,
 };
 use crate::routing::pull::{PullRouting, pull_routing};
 use crate::sync::files_index::CHUNK_SIZE;
@@ -1626,4 +1627,135 @@ async fn relays_live_file_and_image_across_three_devices_via_push_and_pull_fallb
     pull_c.stop_downloads().await;
     manager_b.stop();
     manager_c.stop();
+}
+
+#[tokio::test]
+async fn encrypted_live_paste_enforcement_rejects_plaintext_and_client_retries_and_caches() {
+    use crate::config::AppConfig;
+    use crate::net::ws::WsSessionManager;
+
+    let receiver = Device::new("receiver");
+    let sender = Device::new("sender");
+    receiver.pair(&sender);
+    receiver.know_as(sender.id(), 1, Vec::new(), sync_state::CONNECTED, None);
+
+    let recv_dao = dao(&receiver);
+    let recv_manager = receiver.sync_manager();
+    recv_manager.start();
+    wait_until(|| recv_manager.get_sync_handler(sender.id()).is_some()).await;
+
+    let plaintext_hits = Arc::new(AtomicUsize::new(0));
+    let plaintext_hits_counter = plaintext_hits.clone();
+    let sessions = Arc::new(PushSessionManager::new(
+        recv_dao.clone(),
+        Arc::new(UserDataPathProvider::new("unused".into())),
+        receiver.secure_store.secure_key_pair().clone(),
+        &AppConfig::default(),
+    ));
+    let routes = paste_routing(Arc::new(
+        PasteRouting::new(
+            receiver.id().into(),
+            recv_manager.clone(),
+            recv_dao.clone(),
+            8,
+            sessions,
+        )
+        .with_encrypt_sync(true),
+    ))
+    .layer(middleware::from_fn(
+        move |req: Request, next: axum::middleware::Next| {
+            let hits = plaintext_hits_counter.clone();
+            async move {
+                if req.headers().get(HEADER_SECURE).is_none() {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                }
+                next.run(req).await
+            }
+        },
+    ));
+    let server = receiver.serve_routes(recv_manager.clone(), routes).await;
+
+    // 1. Direct unencrypted POST /sync/paste is rejected with DECRYPT_FAIL and stores nothing.
+    let plain_http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resp = plain_http
+        .post(HostAndPort::new(LOOPBACK, server.port).url("sync/paste"))
+        .header(HEADER_APP_INSTANCE_ID, sender.id())
+        .header(HEADER_TARGET_APP_INSTANCE_ID, receiver.id())
+        .json(&text(1, "unencrypted-attack"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        resp.json::<FailResponse>().await.unwrap().error_code,
+        StandardErrorCode::DECRYPT_FAIL.code()
+    );
+    assert!(recv_dao.get_paste_data_list(10).unwrap().is_empty());
+
+    // 2. PasteSyncService with local enable_encrypt_sync = false retries encrypted once on
+    //    DECRYPT_FAIL, caches the peer on PasteClient, and skips plaintext on subsequent sends.
+    plaintext_hits.store(0, Ordering::SeqCst);
+    sender.know(
+        &receiver,
+        server.port,
+        Vec::new(),
+        sync_state::CONNECTED,
+        Some(LOOPBACK),
+    );
+    let sender_dao = dao(&sender);
+    let mut sender_cfg = AppConfig::default();
+    sender_cfg.sync.enable_encrypt_sync = false;
+    let sender_client = Arc::new(PasteClient::new(
+        sender.id().into(),
+        sender.secure_store.clone(),
+    ));
+    let (sender_sync, _jobs) = PasteSyncService::new(
+        sender.id().into(),
+        sender_dao.clone(),
+        sender.dao.clone(),
+        sender_client,
+        Arc::new(WsSessionManager::default()),
+        &sender_cfg,
+    );
+    let first_id = sender_dao
+        .create_paste_data(
+            &PasteData {
+                app_instance_id: sender.id().into(),
+                ..text(10, "first-secret")
+            },
+            Some(paste_state::LOADED),
+        )
+        .unwrap();
+    let second_id = sender_dao
+        .create_paste_data(
+            &PasteData {
+                app_instance_id: sender.id().into(),
+                ..text(11, "second-secret")
+            },
+            Some(paste_state::LOADED),
+        )
+        .unwrap();
+
+    sender_sync
+        .send_local(first_id, receiver.id())
+        .await
+        .unwrap();
+    assert_eq!(
+        plaintext_hits.load(Ordering::SeqCst),
+        1,
+        "first live paste tries plaintext once then retries encrypted"
+    );
+
+    sender_sync
+        .send_local(second_id, receiver.id())
+        .await
+        .unwrap();
+    assert_eq!(
+        plaintext_hits.load(Ordering::SeqCst),
+        1,
+        "cached encrypted peer must skip plaintext round-trip on subsequent live pastes"
+    );
+    assert_eq!(recv_dao.get_paste_data_list(10).unwrap().len(), 2);
+
+    recv_manager.stop();
 }

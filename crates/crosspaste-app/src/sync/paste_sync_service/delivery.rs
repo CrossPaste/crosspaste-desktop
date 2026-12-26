@@ -264,33 +264,66 @@ impl PasteSyncService {
             headers.insert(RELAY_SEEN_HEADER, value);
         }
         let use_tls = self.client.peer_uses_tls(id);
-        let response = self
-            .client
-            .post_json(
-                paste,
-                Some(Target {
-                    app_instance_id: id,
-                    secure: !use_tls && self.live_encrypt(),
-                }),
-                &address.url_for_tls("sync/paste", use_tls),
-                self.http_send_timeout,
-                headers,
-                Some(16 * 1024),
-            )
-            .await;
-        if response
-            .as_ref()
-            .is_ok_and(|response| response.status == reqwest::StatusCode::UNPROCESSABLE_ENTITY)
-        {
-            self.clear_reverse_channel_endpoint(id);
-            return Ok(()); // Kotlin treats a peer's receive policy refusal as settled.
-        }
-        let http_result = request_unit(response);
-        if http_result.is_ok() {
-            self.clear_reverse_channel_endpoint(id);
-            return Ok(());
-        }
-        let http_error = http_result.unwrap_err();
+        let url = address.url_for_tls("sync/paste", use_tls);
+        let encrypted =
+            !use_tls && (self.live_encrypt() || self.client.peer_requires_encrypt_sync(id));
+        let send_http = |secure: bool| {
+            let headers = headers.clone();
+            let url = url.clone();
+            async move {
+                let response = self
+                    .client
+                    .post_json(
+                        paste,
+                        Some(Target {
+                            app_instance_id: id,
+                            secure,
+                        }),
+                        &url,
+                        self.http_send_timeout,
+                        headers,
+                        Some(16 * 1024),
+                    )
+                    .await;
+                if response.as_ref().is_ok_and(|response| {
+                    response.status == reqwest::StatusCode::UNPROCESSABLE_ENTITY
+                }) {
+                    // Kotlin treats a peer's receive policy refusal as settled.
+                    return Ok(());
+                }
+                request_unit(response)
+            }
+        };
+
+        let http_error = match send_http(encrypted).await {
+            Ok(()) => {
+                self.clear_reverse_channel_endpoint(id);
+                return Ok(());
+            }
+            Err(err)
+                if !use_tls
+                    && !encrypted
+                    && err.error_code() == Some(Code::DECRYPT_FAIL.code()) =>
+            {
+                // Receiver may have `enableEncryptSync` enabled while ours is off (`#5355`):
+                // retry once with application-layer encryption and cache the peer on success.
+                match send_http(true).await {
+                    Ok(()) => {
+                        self.client.remember_peer_requires_encrypt_sync(id);
+                        self.clear_reverse_channel_endpoint(id);
+                        return Ok(());
+                    }
+                    Err(ClientApiError::EncryptFail) => err,
+                    Err(retry_err) => {
+                        if retry_err.error_code() != Some(Code::DECRYPT_FAIL.code()) {
+                            self.client.remember_peer_requires_encrypt_sync(id);
+                        }
+                        retry_err
+                    }
+                }
+            }
+            Err(err) => err,
+        };
         let session_id = match decide_http_send_failure(
             &http_error,
             skip_ws_fallback,

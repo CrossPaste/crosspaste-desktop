@@ -155,6 +155,8 @@ struct DualStackServer {
     server: PasteServer,
     secure_store: Arc<SecureStore>,
     sync_manager: Arc<crate::sync::sync_manager::SyncManager>,
+    paste_dao: Arc<SqlPasteDao>,
+    paths: Arc<UserDataPathProvider>,
     server_spki: SpkiSha256,
     port: u16,
     addr: SocketAddr,
@@ -178,9 +180,10 @@ impl DualStackServer {
             Arc::new(PasteClient::new(SERVER_ID.into(), secure_store.clone())),
         ));
         let (pairing_service, _, _) = service(SERVER_ID, Options::default(), transport);
-        let sync = crate::routing::sync::test_support::fixture_with_pairing(
+        let sync = crate::routing::sync::test_support::fixture_with_pairing_and_db(
             SERVER_ID,
             secure_store.clone(),
+            db.clone(),
             true,
             true,
             pairing_service.acceptance_window().clone(),
@@ -201,18 +204,21 @@ impl DualStackServer {
             )
             .with_encrypt_sync(true),
         );
-        let paste = Arc::new(PasteRouting::new(
-            SERVER_ID.into(),
-            sync.routing.sync_manager.clone(),
-            paste_dao.clone(),
-            8,
-            Arc::new(PushSessionManager::new(
-                paste_dao,
-                paths,
-                secure_store.secure_key_pair().clone(),
-                &AppConfig::default(),
-            )),
-        ));
+        let paste = Arc::new(
+            PasteRouting::new(
+                SERVER_ID.into(),
+                sync.routing.sync_manager.clone(),
+                paste_dao.clone(),
+                8,
+                Arc::new(PushSessionManager::new(
+                    paste_dao.clone(),
+                    paths.clone(),
+                    secure_store.secure_key_pair().clone(),
+                    &AppConfig::default(),
+                )),
+            )
+            .with_encrypt_sync(true),
+        );
         let ws_connector = WsClientConnector::new(
             sync.routing.app_info.clone(),
             secure_store.clone(),
@@ -257,6 +263,8 @@ impl DualStackServer {
             server,
             secure_store,
             sync_manager,
+            paste_dao,
+            paths,
             server_spki,
             port,
             addr: SocketAddr::from(([127, 0, 0, 1], port)),
@@ -1222,4 +1230,1025 @@ async fn upgraded_websocket_holds_connection_permit_until_closed() {
     );
 
     server.stop().await;
+}
+
+/// Exhaustive table-driven security policy test covering every single `ProtectedPaired` route
+/// classified by `net::tls::classify_route` (both exact paths and path prefixes) under
+/// `enable_encrypt_sync = true`:
+/// 1. Completeness: the table covers 100% of `PROTECTED_PAIRED_EXACT_PATHS` and
+///    `PROTECTED_PAIRED_PREFIXES`.
+/// 2. Ratcheted v4 peer over plaintext -> `426 Upgrade Required` (`UNTRUSTED_IDENTITY`).
+/// 3. Anonymous TLS (no client cert) -> `401 Unauthorized` (`UNTRUSTED_IDENTITY`).
+/// 4. Impersonating mTLS (`PEER_A_ID` cert claiming `PEER_B_ID`) -> `400 NOT_MATCH_APP_INSTANCE_ID`.
+/// 5. Legacy v3 peer over plaintext WITHOUT `secure: 1` -> `400 DECRYPT_FAIL` on all data-plane
+///    and authenticated control routes, ignored on `heartbeat/syncInfo`, rejected on unauthenticated
+///    `/ws/sync`, and allowed on liveness/challenge/proof routes.
+/// 6. Legacy v3 peer over plaintext WITH `secure: 1` (valid ECDH ciphertext) -> accepted (`200`).
+/// 7. Authenticated v4 mTLS peer over HTTPS WITHOUT `secure: 1` -> accepted (`200`, no AES header).
+#[tokio::test]
+async fn protected_paired_routes_security_policy_table() {
+    use std::collections::BTreeSet;
+
+    use crosspaste_core::dto::pull::{FILE_PULL_PATH, ICON_PULL_PREFIX, PullFileRequest};
+    use crosspaste_core::dto::push::{
+        FILE_PUSH_PATH, ICON_PUSH_PREFIX, PUSH_COMPLETE_PATH, PUSH_PREPARE_PATH,
+        PushCompleteResponse, PushPrepareResponse, headers as push_headers,
+    };
+    use crosspaste_core::paste::{
+        FileInfoTree, PasteData, PasteItem, PasteType, create, paste_state,
+    };
+    use crosspaste_storage::paste::SourceIcon;
+
+    use crate::net::sync_api::ENDPOINT_PROOF_PREFIX;
+    use crate::net::tls::{
+        PROTECTED_PAIRED_EXACT_PATHS, PROTECTED_PAIRED_PREFIXES, RoutePolicy, classify_route,
+    };
+
+    #[derive(Clone, Copy)]
+    enum Method {
+        Get,
+        Post,
+        Ws,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum V3PlaintextPolicy {
+        /// Must be rejected with `400 DECRYPT_FAIL` when `enable_encrypt_sync = true`.
+        RejectDecryptFail,
+        /// `POST /sync/heartbeat/syncInfo`: acknowledged with version without mutating peer state.
+        IgnoreSyncInfoMutation,
+        /// Non-confidential liveness/proof/challenge routes allowed over legacy v3 plaintext.
+        AllowPlaintext,
+        /// WebSocket without `authVersion=1` is rejected before upgrade.
+        RejectUnauthenticatedWs,
+    }
+
+    struct RouteCase {
+        name: &'static str,
+        /// Exact path or prefix key matching `PROTECTED_PAIRED_*` for completeness verification.
+        policy_key: &'static str,
+        method: Method,
+        /// Concrete request path (without leading `/`) including query/path params.
+        request_path: String,
+        v3_plaintext: V3PlaintextPolicy,
+        /// Extra headers required on the request (e.g. `X-Sync-Mode: push`).
+        extra_headers: Vec<(&'static str, String)>,
+        /// Plaintext request body bytes (for POST routes).
+        body: Vec<u8>,
+        /// Content-Type for unencrypted / mTLS POST requests.
+        content_type: &'static str,
+        /// Whether v3 `secure: 1` sends an empty 0-byte body (Kotlin `completePush` compat).
+        v3_secure_empty_body: bool,
+        /// Whether this route should be tested in the positive pass last (e.g., `notifyRemove`).
+        destructive: bool,
+    }
+
+    let srv = DualStackServer::start(None).await;
+    let peer_a_tls = TlsIdentity::generate();
+    let peer_b_tls = TlsIdentity::generate();
+    srv.pair_peer(PEER_A_ID, Some((&peer_a_tls, MAX_TRANSPORT_VERSION)));
+    srv.pair_peer(PEER_B_ID, Some((&peer_b_tls, MAX_TRANSPORT_VERSION)));
+    let peer_v3_keys = srv.pair_peer(PEER_V3_ID, None);
+
+    // Build peer_v3's client-side SecureMessageProcessor for encrypting v3 `secure: 1` requests.
+    let v3_client_store = SecureStore::new(
+        Arc::new(peer_v3_keys),
+        Arc::new(SqlSecureDao::new(Arc::new(
+            Database::open_in_memory().unwrap(),
+        ))),
+    );
+    v3_client_store
+        .save_crypt_public_key(
+            SERVER_ID,
+            &srv.secure_store.secure_key_pair().crypt_public_key_bytes(),
+        )
+        .unwrap();
+    let v3_processor = v3_client_store.get_message_processor(SERVER_ID).unwrap();
+
+    // Seed local text paste, local file paste, and local source icon for positive pull tests.
+    let text_paste = PasteData {
+        app_instance_id: SERVER_ID.into(),
+        paste_type: PasteType::TEXT.code,
+        paste_appear_item: Some(PasteItem::Text(create::text(
+            Vec::new(),
+            "seeded-local-text".into(),
+            None,
+        ))),
+        ..PasteData::default()
+    };
+    srv.paste_dao
+        .create_paste_data(&text_paste, Some(paste_state::LOADED))
+        .unwrap();
+
+    let file_payload = b"seeded-local-file-chunk".to_vec();
+    let file_dir = srv._temp_dir.path().join("seeded-file");
+    std::fs::create_dir_all(&file_dir).unwrap();
+    std::fs::write(file_dir.join("seed.bin"), &file_payload).unwrap();
+    let file_item = create::files(
+        Vec::new(),
+        Some(file_dir.to_str().unwrap().into()),
+        vec!["seed.bin".into()],
+        [(
+            "seed.bin".into(),
+            FileInfoTree::File {
+                size: file_payload.len() as i64,
+                hash: "seed.bin".into(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        None,
+    );
+    let seeded_file_id = srv
+        .paste_dao
+        .create_paste_data(
+            &PasteData {
+                app_instance_id: SERVER_ID.into(),
+                paste_type: PasteType::FILE.code,
+                size: file_item.size,
+                hash: file_item.hash.clone(),
+                paste_appear_item: Some(PasteItem::Files(file_item)),
+                ..PasteData::default()
+            },
+            Some(paste_state::LOADED),
+        )
+        .unwrap();
+    SourceIcon::new(&srv.paths, SERVER_ID, "SeedApp")
+        .unwrap()
+        .store(b"seeded-icon-bytes")
+        .unwrap();
+
+    let plain = plain_reqwest_client();
+    let anon_tls = https_reqwest_client(srv.server_spki, None);
+    let peer_a_tls_client = https_reqwest_client(srv.server_spki, Some(&peer_a_tls));
+
+    let make_push_file_paste = |remote_id: i64, sender_id: &str| -> PasteData {
+        let item = create::files(
+            Vec::new(),
+            Some("/tmp".into()),
+            vec!["upload.bin".into()],
+            [(
+                "upload.bin".into(),
+                FileInfoTree::File {
+                    size: 5,
+                    hash: format!("upload-{remote_id}"),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            None,
+        );
+        PasteData {
+            id: remote_id,
+            app_instance_id: sender_id.into(),
+            paste_type: PasteType::FILE.code,
+            size: item.size,
+            hash: item.hash.clone(),
+            paste_appear_item: Some(PasteItem::Files(item)),
+            ..PasteData::default()
+        }
+    };
+
+    // Pre-create one real push session for PEER_V3_ID so the negative security pass for
+    // /sync/file/push and /sync/paste/push/complete runs against a real live session token
+    // (proving unencrypted requests are rejected with DECRYPT_FAIL even with valid credentials).
+    let neg_v3_session: PushPrepareResponse = {
+        let body = serde_json::to_vec(&make_push_file_paste(501, PEER_V3_ID)).unwrap();
+        let resp = plain
+            .post(srv.http_url("sync/paste"))
+            .header(HEADER_APP_INSTANCE_ID, PEER_V3_ID)
+            .header(HEADER_TARGET_APP_INSTANCE_ID, SERVER_ID)
+            .header(HEADER_SECURE, "1")
+            .header(push_headers::SYNC_MODE, push_headers::SYNC_MODE_PUSH)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(v3_processor.encrypt(&body))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let decrypted = v3_processor.decrypt(&resp.bytes().await.unwrap()).unwrap();
+        serde_json::from_slice(&decrypted).unwrap()
+    };
+
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let live_paste_json = serde_json::to_vec(&PasteData {
+        id: 601,
+        app_instance_id: PEER_V3_ID.into(),
+        paste_type: PasteType::TEXT.code,
+        paste_appear_item: Some(PasteItem::Text(create::text(
+            Vec::new(),
+            "live-table-paste".into(),
+            None,
+        ))),
+        ..PasteData::default()
+    })
+    .unwrap();
+    let push_prepare_json = serde_json::to_vec(&make_push_file_paste(602, PEER_V3_ID)).unwrap();
+    let file_pull_json = serde_json::to_vec(&PullFileRequest {
+        id: seeded_file_id,
+        chunk_index: 0,
+    })
+    .unwrap();
+    let mut forged_v3_sync_info = sample_peer_sync_info(PEER_V3_ID);
+    forged_v3_sync_info.endpoint_info.port = 55555;
+    let sync_info_json = serde_json::to_vec(&forged_v3_sync_info).unwrap();
+
+    let table: Vec<RouteCase> = vec![
+        RouteCase {
+            name: "GET /sync/heartbeat",
+            policy_key: "/sync/heartbeat",
+            method: Method::Get,
+            request_path: "sync/heartbeat".into(),
+            v3_plaintext: V3PlaintextPolicy::AllowPlaintext,
+            extra_headers: vec![],
+            body: vec![],
+            content_type: "application/json",
+            v3_secure_empty_body: false,
+            destructive: false,
+        },
+        RouteCase {
+            name: "GET /sync/heartbeat/proof/{nonce}",
+            policy_key: ENDPOINT_PROOF_PREFIX,
+            method: Method::Get,
+            request_path: format!("{}{nonce}", ENDPOINT_PROOF_PREFIX.trim_start_matches('/')),
+            v3_plaintext: V3PlaintextPolicy::AllowPlaintext,
+            extra_headers: vec![],
+            body: vec![],
+            content_type: "application/json",
+            v3_secure_empty_body: false,
+            destructive: false,
+        },
+        RouteCase {
+            name: "POST /sync/heartbeat/syncInfo",
+            policy_key: "/sync/heartbeat/syncInfo",
+            method: Method::Post,
+            request_path: "sync/heartbeat/syncInfo".into(),
+            v3_plaintext: V3PlaintextPolicy::IgnoreSyncInfoMutation,
+            extra_headers: vec![],
+            body: sync_info_json,
+            content_type: "application/json",
+            v3_secure_empty_body: false,
+            destructive: false,
+        },
+        RouteCase {
+            name: "GET /sync/control/challenge",
+            policy_key: "/sync/control/challenge",
+            method: Method::Get,
+            request_path: "sync/control/challenge".into(),
+            v3_plaintext: V3PlaintextPolicy::AllowPlaintext,
+            extra_headers: vec![],
+            body: vec![],
+            content_type: "application/json",
+            v3_secure_empty_body: false,
+            destructive: false,
+        },
+        RouteCase {
+            name: "POST /sync/control/notifyExit",
+            policy_key: "/sync/control/notifyExit",
+            method: Method::Post,
+            request_path: "sync/control/notifyExit".into(),
+            v3_plaintext: V3PlaintextPolicy::RejectDecryptFail,
+            extra_headers: vec![],
+            body: b"{}".to_vec(),
+            content_type: "application/json",
+            v3_secure_empty_body: false,
+            destructive: false,
+        },
+        RouteCase {
+            name: "POST /sync/control/notifyRemove",
+            policy_key: "/sync/control/notifyRemove",
+            method: Method::Post,
+            request_path: "sync/control/notifyRemove".into(),
+            v3_plaintext: V3PlaintextPolicy::RejectDecryptFail,
+            extra_headers: vec![],
+            body: b"{}".to_vec(),
+            content_type: "application/json",
+            v3_secure_empty_body: false,
+            destructive: true,
+        },
+        RouteCase {
+            name: "GET /pull/paste",
+            policy_key: "/pull/paste",
+            method: Method::Get,
+            request_path: "pull/paste".into(),
+            v3_plaintext: V3PlaintextPolicy::RejectDecryptFail,
+            extra_headers: vec![],
+            body: vec![],
+            content_type: "application/json",
+            v3_secure_empty_body: false,
+            destructive: false,
+        },
+        RouteCase {
+            name: "GET /pull/pasteBatch",
+            policy_key: "/pull/pasteBatch",
+            method: Method::Get,
+            request_path: "pull/pasteBatch".into(),
+            v3_plaintext: V3PlaintextPolicy::RejectDecryptFail,
+            extra_headers: vec![],
+            body: vec![],
+            content_type: "application/json",
+            v3_secure_empty_body: false,
+            destructive: false,
+        },
+        RouteCase {
+            name: "GET /pull/pasteBatchById",
+            policy_key: "/pull/pasteBatchById",
+            method: Method::Get,
+            request_path: "pull/pasteBatchById?afterId=0&limit=10".into(),
+            v3_plaintext: V3PlaintextPolicy::RejectDecryptFail,
+            extra_headers: vec![],
+            body: vec![],
+            content_type: "application/json",
+            v3_secure_empty_body: false,
+            destructive: false,
+        },
+        RouteCase {
+            name: "POST /pull/file",
+            policy_key: FILE_PULL_PATH,
+            method: Method::Post,
+            request_path: "pull/file".into(),
+            v3_plaintext: V3PlaintextPolicy::RejectDecryptFail,
+            extra_headers: vec![],
+            body: file_pull_json,
+            content_type: "application/json",
+            v3_secure_empty_body: false,
+            destructive: false,
+        },
+        RouteCase {
+            name: "GET /pull/icon/{source}",
+            policy_key: ICON_PULL_PREFIX,
+            method: Method::Get,
+            request_path: "pull/icon/SeedApp".into(),
+            v3_plaintext: V3PlaintextPolicy::RejectDecryptFail,
+            extra_headers: vec![],
+            body: vec![],
+            content_type: "application/json",
+            v3_secure_empty_body: false,
+            destructive: false,
+        },
+        RouteCase {
+            name: "POST /sync/paste (live)",
+            policy_key: PUSH_PREPARE_PATH,
+            method: Method::Post,
+            request_path: "sync/paste".into(),
+            v3_plaintext: V3PlaintextPolicy::RejectDecryptFail,
+            extra_headers: vec![],
+            body: live_paste_json,
+            content_type: "application/json",
+            v3_secure_empty_body: false,
+            destructive: false,
+        },
+        RouteCase {
+            name: "POST /sync/paste (push prepare)",
+            policy_key: PUSH_PREPARE_PATH,
+            method: Method::Post,
+            request_path: "sync/paste".into(),
+            v3_plaintext: V3PlaintextPolicy::RejectDecryptFail,
+            extra_headers: vec![(push_headers::SYNC_MODE, push_headers::SYNC_MODE_PUSH.into())],
+            body: push_prepare_json,
+            content_type: "application/json",
+            v3_secure_empty_body: false,
+            destructive: false,
+        },
+        RouteCase {
+            name: "POST /sync/file/push",
+            policy_key: FILE_PUSH_PATH,
+            method: Method::Post,
+            request_path: "sync/file/push".into(),
+            v3_plaintext: V3PlaintextPolicy::RejectDecryptFail,
+            extra_headers: vec![
+                (push_headers::PASTE_ID, neg_v3_session.paste_id.to_string()),
+                (
+                    push_headers::SESSION_TOKEN,
+                    neg_v3_session.session_token.clone(),
+                ),
+                (push_headers::CHUNK_INDEX, "0".into()),
+            ],
+            body: b"hello".to_vec(),
+            content_type: "application/octet-stream",
+            v3_secure_empty_body: false,
+            destructive: false,
+        },
+        RouteCase {
+            name: "POST /sync/paste/push/complete",
+            policy_key: PUSH_COMPLETE_PATH,
+            method: Method::Post,
+            request_path: "sync/paste/push/complete".into(),
+            v3_plaintext: V3PlaintextPolicy::RejectDecryptFail,
+            extra_headers: vec![
+                (push_headers::PASTE_ID, neg_v3_session.paste_id.to_string()),
+                (
+                    push_headers::SESSION_TOKEN,
+                    neg_v3_session.session_token.clone(),
+                ),
+            ],
+            body: vec![],
+            content_type: "application/json",
+            v3_secure_empty_body: true,
+            destructive: false,
+        },
+        RouteCase {
+            name: "POST /sync/icon/push/{source}",
+            policy_key: ICON_PUSH_PREFIX,
+            method: Method::Post,
+            request_path: "sync/icon/push/TableIcon".into(),
+            v3_plaintext: V3PlaintextPolicy::RejectDecryptFail,
+            extra_headers: vec![],
+            body: b"table-icon-bytes".to_vec(),
+            content_type: "application/octet-stream",
+            v3_secure_empty_body: false,
+            destructive: false,
+        },
+        RouteCase {
+            name: "GET /ws/sync",
+            policy_key: "/ws/sync",
+            method: Method::Ws,
+            request_path: "ws/sync".into(),
+            v3_plaintext: V3PlaintextPolicy::RejectUnauthenticatedWs,
+            extra_headers: vec![],
+            body: vec![],
+            content_type: "application/json",
+            v3_secure_empty_body: false,
+            destructive: false,
+        },
+    ];
+
+    // 1. Completeness: every ProtectedPaired exact path and prefix must be in the table.
+    let expected_keys: BTreeSet<&str> = PROTECTED_PAIRED_EXACT_PATHS
+        .iter()
+        .chain(PROTECTED_PAIRED_PREFIXES.iter())
+        .copied()
+        .collect();
+    let covered_keys: BTreeSet<&str> = table.iter().map(|c| c.policy_key).collect();
+    assert_eq!(
+        covered_keys, expected_keys,
+        "ProtectedPaired policy table drifted from net::tls::classify_route"
+    );
+    for case in &table {
+        let bare_path = format!(
+            "/{}",
+            case.request_path
+                .split('?')
+                .next()
+                .unwrap_or(&case.request_path)
+        );
+        assert_eq!(
+            classify_route(&bare_path),
+            RoutePolicy::ProtectedPaired,
+            "case {} must classify as ProtectedPaired",
+            case.name
+        );
+    }
+
+    let build_http = |client: &reqwest::Client,
+                      url: String,
+                      method: Method,
+                      caller: &str,
+                      extra: &[(&str, String)],
+                      body: Option<(Vec<u8>, &'static str)>| {
+        let mut req = match method {
+            Method::Get | Method::Ws => client.get(url),
+            Method::Post => client.post(url),
+        };
+        req = req
+            .header(HEADER_APP_INSTANCE_ID, caller)
+            .header(HEADER_TARGET_APP_INSTANCE_ID, SERVER_ID);
+        for (k, v) in extra {
+            req = req.header(*k, v.as_str());
+        }
+        if let Some((bytes, ct)) = body {
+            req = req.header(axum::http::header::CONTENT_TYPE, ct).body(bytes);
+        }
+        req
+    };
+
+    // 2-5. Negative security matrix across every ProtectedPaired route.
+    let pastes_before = srv.paste_dao.get_paste_data_list(20).unwrap().len();
+    for case in &table {
+        match case.method {
+            Method::Ws => {
+                // Ratcheted v4 plaintext -> 426 Upgrade Required.
+                let ws_v4 = format!(
+                    "ws://127.0.0.1:{}/ws/sync?appInstanceId={PEER_A_ID}&targetAppInstanceId={SERVER_ID}&authVersion=1",
+                    srv.port
+                );
+                match tokio_tungstenite::connect_async(&ws_v4).await.unwrap_err() {
+                    tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                        assert_eq!(resp.status(), StatusCode::UPGRADE_REQUIRED, "{}", case.name);
+                    }
+                    other => panic!("{}: expected HTTP 426, got {other:?}", case.name),
+                }
+                // Anonymous TLS -> 401 Unauthorized.
+                let resp = anon_tls
+                    .get(srv.https_url(&format!(
+                        "ws/sync?appInstanceId={PEER_A_ID}&targetAppInstanceId={SERVER_ID}&authVersion=1"
+                    )))
+                    .send()
+                    .await
+                    .unwrap();
+                let (status, fail) = decode_fail(resp).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{}", case.name);
+                assert_eq!(
+                    fail.error_code,
+                    StandardErrorCode::UNTRUSTED_IDENTITY.code(),
+                    "{}",
+                    case.name
+                );
+                // Impersonating mTLS -> 400 NOT_MATCH_APP_INSTANCE_ID.
+                let resp = peer_a_tls_client
+                    .get(srv.https_url(&format!(
+                        "ws/sync?appInstanceId={PEER_B_ID}&targetAppInstanceId={SERVER_ID}&authVersion=1"
+                    )))
+                    .send()
+                    .await
+                    .unwrap();
+                let (status, fail) = decode_fail(resp).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{}", case.name);
+                assert_eq!(
+                    fail.error_code,
+                    StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID.code(),
+                    "{}",
+                    case.name
+                );
+                // Legacy v3 plaintext without authVersion=1 -> immediately closed with 1008 POLICY.
+                let ws_unauth = format!(
+                    "ws://127.0.0.1:{}/ws/sync?appInstanceId={PEER_V3_ID}&targetAppInstanceId={SERVER_ID}",
+                    srv.port
+                );
+                let (mut ws, _) = tokio_tungstenite::connect_async(&ws_unauth).await.unwrap();
+                let first = ws.next().await.unwrap().unwrap();
+                match first {
+                    TungsteniteMessage::Close(Some(frame)) => {
+                        assert_eq!(
+                            u16::from(frame.code),
+                            axum::extract::ws::close_code::POLICY,
+                            "{}: unauthenticated WS must close with POLICY (1008)",
+                            case.name
+                        );
+                    }
+                    other => panic!(
+                        "{}: expected WS Close(1008) for unauthenticated WS, got {other:?}",
+                        case.name
+                    ),
+                }
+                continue;
+            }
+            Method::Get | Method::Post => {}
+        }
+
+        let body_opt =
+            matches!(case.method, Method::Post).then(|| (case.body.clone(), case.content_type));
+
+        // 2. Ratcheted v4 peer over plaintext -> 426 Upgrade Required + Upgrade: TLS/1.3.
+        let resp = build_http(
+            &plain,
+            srv.http_url(&case.request_path),
+            case.method,
+            PEER_A_ID,
+            &case.extra_headers,
+            body_opt.clone(),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(
+            resp.headers()[axum::http::header::UPGRADE],
+            "TLS/1.3",
+            "{}",
+            case.name
+        );
+        let (status, fail) = decode_fail(resp).await;
+        assert_eq!(status, StatusCode::UPGRADE_REQUIRED, "{}", case.name);
+        assert_eq!(
+            fail.error_code,
+            StandardErrorCode::UNTRUSTED_IDENTITY.code(),
+            "{}",
+            case.name
+        );
+
+        // 3. Anonymous TLS -> 401 Unauthorized.
+        let resp = build_http(
+            &anon_tls,
+            srv.https_url(&case.request_path),
+            case.method,
+            PEER_A_ID,
+            &case.extra_headers,
+            body_opt.clone(),
+        )
+        .send()
+        .await
+        .unwrap();
+        let (status, fail) = decode_fail(resp).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{}", case.name);
+        assert_eq!(
+            fail.error_code,
+            StandardErrorCode::UNTRUSTED_IDENTITY.code(),
+            "{}",
+            case.name
+        );
+
+        // 4. Impersonating mTLS (PEER_A_ID cert claiming PEER_B_ID) -> 400 NOT_MATCH_APP_INSTANCE_ID.
+        let resp = build_http(
+            &peer_a_tls_client,
+            srv.https_url(&case.request_path),
+            case.method,
+            PEER_B_ID,
+            &case.extra_headers,
+            body_opt.clone(),
+        )
+        .send()
+        .await
+        .unwrap();
+        let (status, fail) = decode_fail(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{}", case.name);
+        assert_eq!(
+            fail.error_code,
+            StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID.code(),
+            "{}",
+            case.name
+        );
+
+        // 5. Legacy v3 peer over plaintext WITHOUT `secure: 1` while enable_encrypt_sync = true.
+        let resp = build_http(
+            &plain,
+            srv.http_url(&case.request_path),
+            case.method,
+            PEER_V3_ID,
+            &case.extra_headers,
+            body_opt,
+        )
+        .send()
+        .await
+        .unwrap();
+        match case.v3_plaintext {
+            V3PlaintextPolicy::RejectDecryptFail => {
+                let (status, fail) = decode_fail(resp).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{}", case.name);
+                assert_eq!(
+                    fail.error_code,
+                    StandardErrorCode::DECRYPT_FAIL.code(),
+                    "{}",
+                    case.name
+                );
+            }
+            V3PlaintextPolicy::IgnoreSyncInfoMutation => {
+                assert_eq!(resp.status(), StatusCode::OK, "{}", case.name);
+                // Forged port 55555 must NOT have been applied to PEER_V3_ID.
+                let info = srv
+                    .sync_manager
+                    .get_sync_handler(PEER_V3_ID)
+                    .unwrap()
+                    .current_sync_runtime_info();
+                assert_ne!(info.port, 55555, "{}", case.name);
+            }
+            V3PlaintextPolicy::AllowPlaintext => {
+                assert_eq!(resp.status(), StatusCode::OK, "{}", case.name);
+            }
+            V3PlaintextPolicy::RejectUnauthenticatedWs => unreachable!(),
+        }
+    }
+
+    // Confirm unencrypted attacks left zero side effects (no live paste, no icon).
+    assert_eq!(
+        srv.paste_dao.get_paste_data_list(20).unwrap().len(),
+        pastes_before
+    );
+    assert!(
+        !SourceIcon::new(&srv.paths, PEER_V3_ID, "TableIcon")
+            .unwrap()
+            .is_cached()
+            .unwrap()
+    );
+
+    // Helper to issue a fresh control challenge for control POST routes.
+    let issue_v3_challenge = || async {
+        let resp = plain
+            .get(srv.http_url("sync/control/challenge"))
+            .header(HEADER_APP_INSTANCE_ID, PEER_V3_ID)
+            .header(HEADER_TARGET_APP_INSTANCE_ID, SERVER_ID)
+            .header(HEADER_SECURE, "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let decrypted = v3_processor.decrypt(&resp.bytes().await.unwrap()).unwrap();
+        serde_json::from_slice::<ControlChallenge>(&decrypted).unwrap()
+    };
+    let issue_v4_challenge = || async {
+        let resp = peer_a_tls_client
+            .get(srv.https_url("sync/control/challenge"))
+            .header(HEADER_APP_INSTANCE_ID, PEER_A_ID)
+            .header(HEADER_TARGET_APP_INSTANCE_ID, SERVER_ID)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.json::<ControlChallenge>().await.unwrap()
+    };
+
+    // Finalize the pre-created negative-test push session so PushSessionManager's active slot is
+    // free for the full positive pass below (and also proves v3 chunk + complete works on it).
+    {
+        let resp = plain
+            .post(srv.http_url("sync/file/push"))
+            .header(HEADER_APP_INSTANCE_ID, PEER_V3_ID)
+            .header(HEADER_TARGET_APP_INSTANCE_ID, SERVER_ID)
+            .header(HEADER_SECURE, "1")
+            .header(push_headers::PASTE_ID, neg_v3_session.paste_id.to_string())
+            .header(push_headers::SESSION_TOKEN, &neg_v3_session.session_token)
+            .header(push_headers::CHUNK_INDEX, "0")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(v3_processor.encrypt(b"hello"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = plain
+            .post(srv.http_url("sync/paste/push/complete"))
+            .header(HEADER_APP_INSTANCE_ID, PEER_V3_ID)
+            .header(HEADER_TARGET_APP_INSTANCE_ID, SERVER_ID)
+            .header(HEADER_SECURE, "1")
+            .header(push_headers::PASTE_ID, neg_v3_session.paste_id.to_string())
+            .header(push_headers::SESSION_TOKEN, &neg_v3_session.session_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // 6. Positive pass for legacy v3 WITH `secure: 1` (non-destructive routes in table order:
+    //    push prepare -> file/push -> complete, then destructive notifyRemove).
+    let mut active_v3_session: Option<PushPrepareResponse> = None;
+    for run_destructive in [false, true] {
+        for case in table.iter().filter(|c| c.destructive == run_destructive) {
+            if matches!(case.method, Method::Ws) {
+                let ws_v3 = format!(
+                    "ws://127.0.0.1:{}/ws/sync?appInstanceId={PEER_V3_ID}&targetAppInstanceId={SERVER_ID}&authVersion=1",
+                    srv.port
+                );
+                let (_ws, resp) = tokio_tungstenite::connect_async(&ws_v3).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+                continue;
+            }
+            let (v3_body, v3_headers): (Option<Vec<u8>>, Vec<(&'static str, String)>) =
+                match case.policy_key {
+                    "/sync/control/notifyExit" => {
+                        let ch3 = issue_v3_challenge().await;
+                        let req3 = serde_json::to_vec(&AuthenticatedControlRequest {
+                            challenge_id: ch3.id,
+                            challenge_nonce: ch3.nonce,
+                            target_app_instance_id: SERVER_ID.into(),
+                            operation: ControlOperation::NotifyExit,
+                        })
+                        .unwrap();
+                        (Some(req3), vec![])
+                    }
+                    "/sync/control/notifyRemove" => {
+                        let ch3 = issue_v3_challenge().await;
+                        let req3 = serde_json::to_vec(&AuthenticatedControlRequest {
+                            challenge_id: ch3.id,
+                            challenge_nonce: ch3.nonce,
+                            target_app_instance_id: SERVER_ID.into(),
+                            operation: ControlOperation::NotifyRemove,
+                        })
+                        .unwrap();
+                        (Some(req3), vec![])
+                    }
+                    PUSH_PREPARE_PATH if !case.extra_headers.is_empty() => (
+                        Some(serde_json::to_vec(&make_push_file_paste(701, PEER_V3_ID)).unwrap()),
+                        case.extra_headers.clone(),
+                    ),
+                    FILE_PUSH_PATH => {
+                        let s = active_v3_session
+                            .as_ref()
+                            .expect("v3 push session prepared");
+                        (
+                            Some(case.body.clone()),
+                            vec![
+                                (push_headers::PASTE_ID, s.paste_id.to_string()),
+                                (push_headers::SESSION_TOKEN, s.session_token.clone()),
+                                (push_headers::CHUNK_INDEX, "0".into()),
+                            ],
+                        )
+                    }
+                    PUSH_COMPLETE_PATH => {
+                        let s = active_v3_session
+                            .as_ref()
+                            .expect("v3 push session prepared");
+                        (
+                            Some(Vec::new()),
+                            vec![
+                                (push_headers::PASTE_ID, s.paste_id.to_string()),
+                                (push_headers::SESSION_TOKEN, s.session_token.clone()),
+                            ],
+                        )
+                    }
+                    "/sync/heartbeat/syncInfo" => (
+                        Some(serde_json::to_vec(&sample_peer_sync_info(PEER_V3_ID)).unwrap()),
+                        vec![],
+                    ),
+                    _ => (
+                        matches!(case.method, Method::Post).then(|| case.body.clone()),
+                        case.extra_headers.clone(),
+                    ),
+                };
+
+            let v3_wire_body = v3_body.map(|bytes| {
+                if case.v3_secure_empty_body {
+                    (Vec::new(), "application/json")
+                } else {
+                    (v3_processor.encrypt(&bytes), "application/json")
+                }
+            });
+            let resp_v3 = build_http(
+                &plain,
+                srv.http_url(&case.request_path),
+                case.method,
+                PEER_V3_ID,
+                &v3_headers,
+                v3_wire_body,
+            )
+            .header(HEADER_SECURE, "1")
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(
+                resp_v3.status(),
+                StatusCode::OK,
+                "v3 secure:1 failed on {}",
+                case.name
+            );
+            assert_eq!(
+                resp_v3
+                    .headers()
+                    .get(HEADER_SECURE)
+                    .map(axum::http::HeaderValue::as_bytes),
+                Some(b"1".as_slice()),
+                "v3 secure:1 response must be encrypted on {}",
+                case.name
+            );
+            if case.policy_key == PUSH_PREPARE_PATH && !case.extra_headers.is_empty() {
+                let decrypted = v3_processor
+                    .decrypt(&resp_v3.bytes().await.unwrap())
+                    .unwrap();
+                active_v3_session = Some(serde_json::from_slice(&decrypted).unwrap());
+            } else if case.policy_key == PUSH_COMPLETE_PATH {
+                let decrypted = v3_processor
+                    .decrypt(&resp_v3.bytes().await.unwrap())
+                    .unwrap();
+                let done: PushCompleteResponse = serde_json::from_slice(&decrypted).unwrap();
+                assert!(done.is_complete(), "{}", case.name);
+                active_v3_session = None;
+            }
+        }
+    }
+
+    // 7. Positive pass for authenticated v4 mTLS WITHOUT `secure: 1` (non-destructive routes in
+    //    table order: push prepare -> file/push -> complete, then destructive notifyRemove).
+    let mut active_v4_session: Option<PushPrepareResponse> = None;
+    for run_destructive in [false, true] {
+        for case in table.iter().filter(|c| c.destructive == run_destructive) {
+            if matches!(case.method, Method::Ws) {
+                let tcp = TcpStream::connect(srv.addr).await.unwrap();
+                let connector = TlsConnector::from(Arc::new(tls_client_config(
+                    srv.server_spki,
+                    Some(&peer_a_tls),
+                    &[&rustls::version::TLS13],
+                )));
+                let tls_stream = connector
+                    .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                    .await
+                    .unwrap();
+                let ws_v4 = format!(
+                    "wss://127.0.0.1:{}/ws/sync?appInstanceId={PEER_A_ID}&targetAppInstanceId={SERVER_ID}&authVersion=1",
+                    srv.port
+                );
+                let (_ws, resp) = tokio_tungstenite::client_async(&ws_v4, tls_stream)
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+                continue;
+            }
+            type HeaderList = Vec<(&'static str, String)>;
+            type RequestBody = (Vec<u8>, &'static str);
+            let (v4_body, v4_headers): (Option<RequestBody>, HeaderList) = match case.policy_key {
+                "/sync/control/notifyExit" => {
+                    let ch4 = issue_v4_challenge().await;
+                    let req4 = serde_json::to_vec(&AuthenticatedControlRequest {
+                        challenge_id: ch4.id,
+                        challenge_nonce: ch4.nonce,
+                        target_app_instance_id: SERVER_ID.into(),
+                        operation: ControlOperation::NotifyExit,
+                    })
+                    .unwrap();
+                    (Some((req4, "application/json")), vec![])
+                }
+                "/sync/control/notifyRemove" => {
+                    let ch4 = issue_v4_challenge().await;
+                    let req4 = serde_json::to_vec(&AuthenticatedControlRequest {
+                        challenge_id: ch4.id,
+                        challenge_nonce: ch4.nonce,
+                        target_app_instance_id: SERVER_ID.into(),
+                        operation: ControlOperation::NotifyRemove,
+                    })
+                    .unwrap();
+                    (Some((req4, "application/json")), vec![])
+                }
+                PUSH_PREPARE_PATH if !case.extra_headers.is_empty() => (
+                    Some((
+                        serde_json::to_vec(&make_push_file_paste(702, PEER_A_ID)).unwrap(),
+                        "application/json",
+                    )),
+                    case.extra_headers.clone(),
+                ),
+                PUSH_PREPARE_PATH => (
+                    Some((
+                        serde_json::to_vec(&PasteData {
+                            id: 703,
+                            app_instance_id: PEER_A_ID.into(),
+                            paste_type: PasteType::TEXT.code,
+                            paste_appear_item: Some(PasteItem::Text(create::text(
+                                Vec::new(),
+                                "mtls-live-table-paste".into(),
+                                None,
+                            ))),
+                            ..PasteData::default()
+                        })
+                        .unwrap(),
+                        "application/json",
+                    )),
+                    vec![],
+                ),
+                FILE_PUSH_PATH => {
+                    let s = active_v4_session
+                        .as_ref()
+                        .expect("v4 push session prepared");
+                    (
+                        Some((case.body.clone(), case.content_type)),
+                        vec![
+                            (push_headers::PASTE_ID, s.paste_id.to_string()),
+                            (push_headers::SESSION_TOKEN, s.session_token.clone()),
+                            (push_headers::CHUNK_INDEX, "0".into()),
+                        ],
+                    )
+                }
+                PUSH_COMPLETE_PATH => {
+                    let s = active_v4_session
+                        .as_ref()
+                        .expect("v4 push session prepared");
+                    (
+                        Some((Vec::new(), "application/json")),
+                        vec![
+                            (push_headers::PASTE_ID, s.paste_id.to_string()),
+                            (push_headers::SESSION_TOKEN, s.session_token.clone()),
+                        ],
+                    )
+                }
+                "/sync/heartbeat/syncInfo" => (
+                    Some((
+                        serde_json::to_vec(&sample_peer_sync_info(PEER_A_ID)).unwrap(),
+                        "application/json",
+                    )),
+                    vec![],
+                ),
+                _ => (
+                    matches!(case.method, Method::Post)
+                        .then(|| (case.body.clone(), case.content_type)),
+                    case.extra_headers.clone(),
+                ),
+            };
+
+            let resp_v4 = build_http(
+                &peer_a_tls_client,
+                srv.https_url(&case.request_path),
+                case.method,
+                PEER_A_ID,
+                &v4_headers,
+                v4_body,
+            )
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(
+                resp_v4.status(),
+                StatusCode::OK,
+                "v4 mTLS failed on {}",
+                case.name
+            );
+            assert!(
+                resp_v4.headers().get(HEADER_SECURE).is_none(),
+                "v4 mTLS response must not set AES secure header on {}",
+                case.name
+            );
+            if case.policy_key == PUSH_PREPARE_PATH && !case.extra_headers.is_empty() {
+                active_v4_session = Some(resp_v4.json().await.unwrap());
+            } else if case.policy_key == PUSH_COMPLETE_PATH {
+                let done: PushCompleteResponse = resp_v4.json().await.unwrap();
+                assert!(done.is_complete(), "{}", case.name);
+                active_v4_session = None;
+            }
+        }
+    }
+
+    srv.stop().await;
 }
