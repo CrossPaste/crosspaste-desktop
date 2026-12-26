@@ -492,6 +492,16 @@ internal sealed class PluginsListenerBridge : CoalescingListenerBridge<PluginLis
     public void OnPluginsChanged(PluginListSnapshot snapshot) => Push(snapshot);
 }
 
+internal sealed class AccountListenerBridge : CoalescingListenerBridge<AccountSnapshot>, AccountListener
+{
+    public AccountListenerBridge(IUiDispatcher dispatcher, Action<AccountSnapshot> onDeliver)
+        : base(dispatcher, onDeliver)
+    {
+    }
+
+    public void OnAccountChanged(AccountSnapshot snapshot) => Push(snapshot);
+}
+
 internal sealed class TransferProgressListenerBridge : CoalescingListenerBridge<double>, TransferProgressListener
 {
     public TransferProgressListenerBridge(IUiDispatcher dispatcher, Action<double> onUpdate)

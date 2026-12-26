@@ -10,6 +10,7 @@ public struct InstallCliModalOverlay: View {
     @ObservedObject public var settingsStore: SettingsStore
     @ObservedObject public var shortcutsStore: ShortcutsStore
     @ObservedObject public var devicesStore: DevicesStore
+    @ObservedObject public var accountStore: AccountStore
     @ObservedObject public var storageStore: StorageStore
     @ObservedObject public var updateStore: UpdateCheckStore
     @ObservedObject public var notificationStore: NotificationStore
@@ -21,6 +22,7 @@ public struct InstallCliModalOverlay: View {
         settingsStore: SettingsStore,
         shortcutsStore: ShortcutsStore,
         devicesStore: DevicesStore,
+        accountStore: AccountStore? = nil,
         storageStore: StorageStore,
         updateStore: UpdateCheckStore,
         notificationStore: NotificationStore
@@ -29,6 +31,7 @@ public struct InstallCliModalOverlay: View {
         self.settingsStore = settingsStore
         self.shortcutsStore = shortcutsStore
         self.devicesStore = devicesStore
+        self.accountStore = accountStore ?? AccountStore(localeStore: localeStore)
         self.storageStore = storageStore
         self.updateStore = updateStore
         self.notificationStore = notificationStore
@@ -38,6 +41,8 @@ public struct InstallCliModalOverlay: View {
         shortcutsStore.activeEditingAction != nil
             || devicesStore.activeDialog != nil
             || devicesStore.snapshot.unverifiedDevice != nil
+            || accountStore.isSignInModalVisible
+            || accountStore.snapshot.removedFromAccount
             || storageStore.isMigrating
             || updateStore.showUpdateDialog
     }

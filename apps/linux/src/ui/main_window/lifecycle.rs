@@ -36,6 +36,15 @@ impl MainWindowController {
             .borrow_mut()
             .navigate_and_clear_stack(route, None);
         self.on_route_changed(prev_route, route, trigger);
+        self.spawn_account_check_session_if_due();
+        let show_removed = {
+            let store = self.stores.account.borrow();
+            let snap = store.snapshot();
+            !snap.signed_in && snap.removed_from_account
+        };
+        if show_removed && self.active_app_modal.borrow().is_none() {
+            self.open_app_modal(ActiveAppModal::AccountRemovedNotice);
+        }
 
         if let Some(token) = activation_token {
             self.window.set_startup_id(&token);
@@ -203,6 +212,15 @@ impl MainWindowController {
             self.reschedule_notification_time_refresh();
         }
 
+        // Entering/leaving Account resets and refreshes page-scoped account & device details.
+        if prev == MainWindowRoute::Account && next != MainWindowRoute::Account {
+            self.spawn_account_reset_page_state();
+        }
+        let is_signed_in = self.stores.account.borrow().snapshot().signed_in;
+        if next == MainWindowRoute::Account && is_signed_in {
+            self.spawn_account_reset_and_refresh_page();
+        }
+
         self.render_all();
     }
 
@@ -210,15 +228,26 @@ impl MainWindowController {
         self.stop_pairing_code_session();
         self.stop_storage_stats_refresh();
         self.stop_notification_time_refresh();
+        self.stop_account_resend_countdown_timer();
+        if self.router.borrow().current_route() == MainWindowRoute::Account {
+            self.spawn_account_reset_page_state();
+        }
         self.stores
             .settings
             .borrow_mut()
             .set_pending_mcp_copy(false);
         self.cancel_pending_share_action();
         self.end_search_height_preview();
-        if self.active_app_modal.borrow_mut().take().is_some() {
+        let taken_modal = self.active_app_modal.borrow_mut().take();
+        if let Some(modal) = taken_modal {
+            if matches!(modal, ActiveAppModal::AccountSignIn)
+                && self.stores.account.borrow_mut().close_sign_in_modal()
+            {
+                self.spawn_account_cancel_pending_sign_in();
+            }
             self.run_app_modal_cleanup();
             self.active_set_shortcut_modal.borrow_mut().take();
+            self.active_account_sign_in_modal.borrow_mut().take();
             self.rendered_app_modal_seq.set(None);
             if self.active_pairing_modal.borrow().is_none()
                 && self.active_devices_dialog.borrow().is_none()
@@ -252,6 +281,7 @@ impl MainWindowController {
         self.active_network_counters.borrow_mut().take();
         self.active_mcp_page.borrow_mut().take();
         self.active_notification_center.borrow_mut().take();
+        self.active_account_sign_in_modal.borrow_mut().take();
         self.active_pairing_code_view.borrow_mut().take();
         self.active_transfer_bottom_bar.borrow_mut().take();
         self.active_export_chips.borrow_mut().take();

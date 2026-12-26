@@ -29,12 +29,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crosspaste_ui_core::{
-    AddDeviceOutcome, ChangelogEntry, CliInstallResult, CliToolStatus, DroppedPastePayload,
-    ExportRequest, ExportResult, ImportResult, LocaleInfo, NotificationCenterSnapshot,
-    NotificationMessageType, PairingSessionState, PairingV3UiError, PairingV3UiResult, PasteKind,
-    PluginEnableApproval, PluginItemViewModel, SettingsPatch, SettingsSnapshot, ShortcutAction,
-    ShortcutKeyViewModel, ShortcutUpdateResult, StorageStatisticsViewModel, TextArg, ThemePalette,
-    UiError, inspect_cli_tool, install_cli_tool,
+    AccountActionOutcome, AddDeviceOutcome, ChangelogEntry, CliInstallResult, CliToolStatus,
+    DroppedPastePayload, EmailCodeStartOutcome, ExportRequest, ExportResult, ImportResult,
+    LocaleInfo, NotificationCenterSnapshot, NotificationMessageType, PairingSessionState,
+    PairingV3UiError, PairingV3UiResult, PasteKind, PluginEnableApproval, PluginItemViewModel,
+    SettingsPatch, SettingsSnapshot, ShortcutAction, ShortcutKeyViewModel, ShortcutUpdateResult,
+    StorageStatisticsViewModel, TextArg, ThemePalette, UiError, inspect_cli_tool, install_cli_tool,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -105,6 +105,8 @@ pub enum ActiveAppModal {
         portal_active: bool,
     },
     ExcludeAppPicker,
+    AccountSignIn,
+    AccountRemovedNotice,
     Confirm(PendingConfirmModal),
 }
 
@@ -168,6 +170,18 @@ pub enum MainEvent {
         kind: NotificationMessageType,
         duration_ms: u64,
     },
+    AccountSendCodeFinished {
+        generation: u64,
+        is_resend: bool,
+        target_email: String,
+        result: Result<EmailCodeStartOutcome, UiError>,
+    },
+    AccountVerifyCodeFinished {
+        generation: u64,
+        result: Result<AccountActionOutcome, UiError>,
+    },
+    AccountRemoveDeviceFinished(Result<AccountActionOutcome, UiError>),
+    AccountDeleteFinished(Result<AccountActionOutcome, UiError>),
 }
 
 struct MainEventBridge {
@@ -266,6 +280,7 @@ pub struct MainWindowController {
     active_mcp_page: RefCell<Option<secondary_pages::ActiveMcpPageHandle>>,
     active_notification_center: RefCell<Option<secondary_pages::ActiveNotificationCenterHandle>>,
     active_set_shortcut_modal: RefCell<Option<secondary_pages::ActiveSetShortcutModal>>,
+    active_account_sign_in_modal: RefCell<Option<Rc<secondary_pages::ActiveAccountSignInModal>>>,
     pub active_pairing_code_view: RefCell<Option<devices_pages::ActivePairingCodeView>>,
     active_transfer_bottom_bar: RefCell<Option<transfer_pages::TransferBottomBarHandle>>,
     active_export_chips: RefCell<Option<transfer_pages::ActiveExportChipsHandle>>,
@@ -299,6 +314,7 @@ pub struct MainWindowController {
     acceptance_renew_source: RefCell<Option<glib::SourceId>>,
     storage_stats_refresh_source: RefCell<Option<glib::SourceId>>,
     notification_time_refresh_source: RefCell<Option<glib::SourceId>>,
+    account_resend_countdown_source: RefCell<Option<glib::SourceId>>,
     share_pending_source: RefCell<Option<glib::SourceId>>,
     height_preview_hide_source: RefCell<Option<glib::SourceId>>,
     height_commit_debounce: RefCell<Option<glib::SourceId>>,

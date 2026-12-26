@@ -6,6 +6,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CrossPasteIcon {
     Accessibility,
+    AccountCircle,
     Add,
     Animation,
     AppLogo,
@@ -36,6 +37,7 @@ pub enum CrossPasteIcon {
     ChevronRight,
     ChromeExtension,
     Close,
+    Cloud,
     Code,
     ContentPaste,
     CustomMail,
@@ -87,6 +89,7 @@ pub enum CrossPasteIcon {
     LightMode,
     Link,
     LinkOff,
+    Logout,
     Mail,
     MoreVert,
     MusicNote,
@@ -94,6 +97,7 @@ pub enum CrossPasteIcon {
     Palette,
     Pause,
     Percent,
+    Person,
     PhotoSizeSelectSmall,
     PlayArrow,
     Power,
@@ -142,6 +146,7 @@ pub enum CrossPasteIcon {
 impl CrossPasteIcon {
     pub const ALL: &'static [CrossPasteIcon] = &[
         Self::Accessibility,
+        Self::AccountCircle,
         Self::Add,
         Self::Animation,
         Self::AppLogo,
@@ -172,6 +177,7 @@ impl CrossPasteIcon {
         Self::ChevronRight,
         Self::ChromeExtension,
         Self::Close,
+        Self::Cloud,
         Self::Code,
         Self::ContentPaste,
         Self::CustomMail,
@@ -223,6 +229,7 @@ impl CrossPasteIcon {
         Self::LightMode,
         Self::Link,
         Self::LinkOff,
+        Self::Logout,
         Self::Mail,
         Self::MoreVert,
         Self::MusicNote,
@@ -230,6 +237,7 @@ impl CrossPasteIcon {
         Self::Palette,
         Self::Pause,
         Self::Percent,
+        Self::Person,
         Self::PhotoSizeSelectSmall,
         Self::PlayArrow,
         Self::Power,
@@ -277,6 +285,7 @@ impl CrossPasteIcon {
     pub const fn id(self) -> &'static str {
         match self {
             Self::Accessibility => "accessibility",
+            Self::AccountCircle => "account_circle",
             Self::Add => "add",
             Self::Animation => "animation",
             Self::AppLogo => "app_logo",
@@ -307,6 +316,7 @@ impl CrossPasteIcon {
             Self::ChevronRight => "chevron_right",
             Self::ChromeExtension => "chrome_extension",
             Self::Close => "close",
+            Self::Cloud => "cloud",
             Self::Code => "code",
             Self::ContentPaste => "content_paste",
             Self::CustomMail => "custom_mail",
@@ -358,6 +368,7 @@ impl CrossPasteIcon {
             Self::LightMode => "light_mode",
             Self::Link => "link",
             Self::LinkOff => "link_off",
+            Self::Logout => "logout",
             Self::Mail => "mail",
             Self::MoreVert => "more_vert",
             Self::MusicNote => "music_note",
@@ -365,6 +376,7 @@ impl CrossPasteIcon {
             Self::Palette => "palette",
             Self::Pause => "pause",
             Self::Percent => "percent",
+            Self::Person => "person",
             Self::PhotoSizeSelectSmall => "photo_size_select_small",
             Self::PlayArrow => "play_arrow",
             Self::Power => "power",
@@ -413,6 +425,7 @@ impl CrossPasteIcon {
     pub const fn icon_name(self) -> &'static str {
         match self {
             Self::Accessibility => "cp-accessibility-symbolic",
+            Self::AccountCircle => "cp-account-circle-symbolic",
             Self::Add => "cp-add-symbolic",
             Self::Animation => "cp-animation-symbolic",
             Self::AppLogo => "cp-app-logo",
@@ -443,6 +456,7 @@ impl CrossPasteIcon {
             Self::ChevronRight => "cp-chevron-right-symbolic",
             Self::ChromeExtension => "cp-chrome-extension-symbolic",
             Self::Close => "cp-close-symbolic",
+            Self::Cloud => "cp-cloud-symbolic",
             Self::Code => "cp-code-symbolic",
             Self::ContentPaste => "cp-content-paste-symbolic",
             Self::CustomMail => "cp-custom-mail-symbolic",
@@ -494,6 +508,7 @@ impl CrossPasteIcon {
             Self::LightMode => "cp-light-mode-symbolic",
             Self::Link => "cp-link-symbolic",
             Self::LinkOff => "cp-link-off-symbolic",
+            Self::Logout => "cp-logout-symbolic",
             Self::Mail => "cp-mail-symbolic",
             Self::MoreVert => "cp-more-vert-symbolic",
             Self::MusicNote => "cp-music-note-symbolic",
@@ -501,6 +516,7 @@ impl CrossPasteIcon {
             Self::Palette => "cp-palette-symbolic",
             Self::Pause => "cp-pause-symbolic",
             Self::Percent => "cp-percent-symbolic",
+            Self::Person => "cp-person-symbolic",
             Self::PhotoSizeSelectSmall => "cp-photo-size-select-small-symbolic",
             Self::PlayArrow => "cp-play-arrow-symbolic",
             Self::Power => "cp-power-symbolic",
@@ -549,6 +565,7 @@ impl CrossPasteIcon {
     pub const fn is_symbolic(self) -> bool {
         match self {
             Self::Accessibility => true,
+            Self::AccountCircle => true,
             Self::Add => true,
             Self::Animation => true,
             Self::AppLogo => false,
@@ -579,6 +596,7 @@ impl CrossPasteIcon {
             Self::ChevronRight => true,
             Self::ChromeExtension => true,
             Self::Close => true,
+            Self::Cloud => true,
             Self::Code => true,
             Self::ContentPaste => true,
             Self::CustomMail => true,
@@ -630,6 +648,7 @@ impl CrossPasteIcon {
             Self::LightMode => true,
             Self::Link => true,
             Self::LinkOff => true,
+            Self::Logout => true,
             Self::Mail => true,
             Self::MoreVert => true,
             Self::MusicNote => true,
@@ -637,6 +656,7 @@ impl CrossPasteIcon {
             Self::Palette => true,
             Self::Pause => true,
             Self::Percent => true,
+            Self::Person => true,
             Self::PhotoSizeSelectSmall => true,
             Self::PlayArrow => true,
             Self::Power => true,
@@ -686,6 +706,9 @@ impl CrossPasteIcon {
         match self {
             Self::Accessibility => include_bytes!(
                 "../data/icons/hicolor/scalable/actions/cp-accessibility-symbolic.svg"
+            ),
+            Self::AccountCircle => include_bytes!(
+                "../data/icons/hicolor/scalable/actions/cp-account-circle-symbolic.svg"
             ),
             Self::Add => {
                 include_bytes!("../data/icons/hicolor/scalable/actions/cp-add-symbolic.svg")
@@ -776,6 +799,9 @@ impl CrossPasteIcon {
             ),
             Self::Close => {
                 include_bytes!("../data/icons/hicolor/scalable/actions/cp-close-symbolic.svg")
+            }
+            Self::Cloud => {
+                include_bytes!("../data/icons/hicolor/scalable/actions/cp-cloud-symbolic.svg")
             }
             Self::Code => {
                 include_bytes!("../data/icons/hicolor/scalable/actions/cp-code-symbolic.svg")
@@ -930,6 +956,9 @@ impl CrossPasteIcon {
             Self::LinkOff => {
                 include_bytes!("../data/icons/hicolor/scalable/actions/cp-link-off-symbolic.svg")
             }
+            Self::Logout => {
+                include_bytes!("../data/icons/hicolor/scalable/actions/cp-logout-symbolic.svg")
+            }
             Self::Mail => {
                 include_bytes!("../data/icons/hicolor/scalable/actions/cp-mail-symbolic.svg")
             }
@@ -950,6 +979,9 @@ impl CrossPasteIcon {
             }
             Self::Percent => {
                 include_bytes!("../data/icons/hicolor/scalable/actions/cp-percent-symbolic.svg")
+            }
+            Self::Person => {
+                include_bytes!("../data/icons/hicolor/scalable/actions/cp-person-symbolic.svg")
             }
             Self::PhotoSizeSelectSmall => include_bytes!(
                 "../data/icons/hicolor/scalable/actions/cp-photo-size-select-small-symbolic.svg"

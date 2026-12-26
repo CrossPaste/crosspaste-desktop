@@ -36,6 +36,7 @@ public sealed partial class CrossPasteMainWindow : Window
     private readonly NotificationStore _notificationStore;
     private readonly UpdateCheckStore _updateStore;
     private readonly PluginsStore _pluginsStore;
+    private readonly AccountStore _accountStore;
     private readonly WindowsSystemThemeMonitor _systemThemeMonitor;
     private readonly MainWindowRouter _router;
     private readonly Action<double> _onPreviewSearchWindowHeight;
@@ -53,6 +54,7 @@ public sealed partial class CrossPasteMainWindow : Window
     private readonly NetworkWarningModalOverlay _networkWarningModalOverlay;
     private readonly UpdateAndNotificationModalOverlay _updateAndNotificationModalOverlay;
     private readonly PluginsModalOverlay _pluginsModalOverlay;
+    private readonly AccountModalOverlay _accountModalOverlay;
     private readonly TokenPopupOverlay _tokenPopupOverlay;
     private readonly List<Action> _activeRouteCleanups = new();
 
@@ -73,6 +75,7 @@ public sealed partial class CrossPasteMainWindow : Window
     private OcrSettingsPageView? _activeOcrSettingsView;
     private CliToolPageView? _activeCliToolView;
     private PluginsPageView? _activePluginsView;
+    private AccountPageView? _activeAccountView;
     private bool _hasShownOnce;
     private PixelRect? _lastPixelRect;
     private bool _alwaysOnTop;
@@ -96,6 +99,7 @@ public sealed partial class CrossPasteMainWindow : Window
         NotificationStore notificationStore,
         UpdateCheckStore updateStore,
         PluginsStore pluginsStore,
+        AccountStore accountStore,
         WindowsSystemThemeMonitor systemThemeMonitor,
         Action<double> onPreviewSearchWindowHeight,
         Action onEndSearchWindowHeightPreview,
@@ -115,6 +119,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _notificationStore = notificationStore;
         _updateStore = updateStore;
         _pluginsStore = pluginsStore;
+        _accountStore = accountStore;
         _systemThemeMonitor = systemThemeMonitor;
         _router = new MainWindowRouter(initialRoute);
         _onPreviewSearchWindowHeight = onPreviewSearchWindowHeight;
@@ -165,7 +170,8 @@ public sealed partial class CrossPasteMainWindow : Window
             _palette,
             initialFontUri,
             isTopmostModal: () =>
-                _pluginsModalOverlay?.IsModalOpen != true
+                _accountModalOverlay?.IsModalOpen != true
+                && _pluginsModalOverlay?.IsModalOpen != true
                 && _updateAndNotificationModalOverlay?.IsModalOpen != true,
             onObscuredFocusRequested: () =>
             {
@@ -195,6 +201,14 @@ public sealed partial class CrossPasteMainWindow : Window
         _pluginsModalOverlay.ModalOpenChanged += OnAnyModalOpenChanged;
         PluginsModalOverlayHost.Children.Add(_pluginsModalOverlay);
 
+        _accountModalOverlay = new AccountModalOverlay(
+            _localeStore,
+            _accountStore,
+            _palette,
+            initialFontUri);
+        _accountModalOverlay.ModalOpenChanged += OnAnyModalOpenChanged;
+        AccountModalOverlayHost.Children.Add(_accountModalOverlay);
+
         SplitGrid.GettingFocus += OnSplitGridGettingFocus;
 
         _toastOverlay = new NotificationToastOverlay(_notificationStore, _palette, topPadding: 68.0);
@@ -215,6 +229,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _shortcutsStore.ActiveEditingActionChanged += OnShortcutEditingActionChanged;
         _localeStore.LocaleChanged += OnLocaleChanged;
         _notificationStore.StateChanged += OnNotificationStateChanged;
+        _accountStore.StateChanged += OnAccountStateChanged;
         _systemThemeMonitor.SystemThemeChanged += OnSystemThemeChanged;
 
         ConfigureWindow();
@@ -241,7 +256,8 @@ public sealed partial class CrossPasteMainWindow : Window
         || _storageModalOverlay.IsModalOpen
         || _networkWarningModalOverlay.IsModalOpen
         || _updateAndNotificationModalOverlay.IsModalOpen
-        || _pluginsModalOverlay.IsModalOpen;
+        || _pluginsModalOverlay.IsModalOpen
+        || _accountModalOverlay.IsModalOpen;
     public MainWindowRoute CurrentRoute => _router.CurrentRoute;
 
     public void ShowRoute(
@@ -288,6 +304,8 @@ public sealed partial class CrossPasteMainWindow : Window
         _networkWarningModalOverlay.Refresh();
         _updateAndNotificationModalOverlay.Refresh();
         _pluginsModalOverlay.Refresh();
+        _accountModalOverlay.Refresh();
+        _accountStore.CheckSessionIfDue();
         _tokenPopupOverlay.Refresh();
         SyncPairingLifecycle();
         SyncAttentionState();
@@ -316,6 +334,7 @@ public sealed partial class CrossPasteMainWindow : Window
         SetDragTargetOverlayVisible(false);
         _shortcutsStore.EndEditing();
         _pluginsModalOverlay.Dismiss();
+        _accountModalOverlay.DismissLocalConfirms();
         SyncPairingLifecycle();
         SyncAttentionState();
         if (RouteContentHost.Content is DependencyObject existingRoot)
@@ -353,6 +372,7 @@ public sealed partial class CrossPasteMainWindow : Window
         SetDragTargetOverlayVisible(false);
         _shortcutsStore.EndEditing();
         _pluginsModalOverlay.Dismiss();
+        _accountModalOverlay.DismissLocalConfirms();
         SyncPairingLifecycle();
         SyncAttentionState();
         RunActiveRouteCleanups();
@@ -362,6 +382,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _networkWarningModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
         _updateAndNotificationModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
         _pluginsModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
+        _accountModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
         SplitGrid.GettingFocus -= OnSplitGridGettingFocus;
         _devicesModalOverlay.Detach();
         _shortcutsModalOverlay.Detach();
@@ -369,6 +390,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _networkWarningModalOverlay.Detach();
         _updateAndNotificationModalOverlay.Detach();
         _pluginsModalOverlay.Detach();
+        _accountModalOverlay.Detach();
         _tokenPopupOverlay.Detach();
         _toastOverlay.Detach();
 
@@ -384,6 +406,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _shortcutsStore.ActiveEditingActionChanged -= OnShortcutEditingActionChanged;
         _localeStore.LocaleChanged -= OnLocaleChanged;
         _notificationStore.StateChanged -= OnNotificationStateChanged;
+        _accountStore.StateChanged -= OnAccountStateChanged;
         _systemThemeMonitor.SystemThemeChanged -= OnSystemThemeChanged;
 
         try
@@ -634,6 +657,11 @@ public sealed partial class CrossPasteMainWindow : Window
 
     private bool TryFocusTopmostActiveModal()
     {
+        if (_accountModalOverlay.IsModalOpen)
+        {
+            _accountModalOverlay.FocusActiveModal();
+            return true;
+        }
         if (_pluginsModalOverlay.IsModalOpen)
         {
             _pluginsModalOverlay.FocusActiveModal();

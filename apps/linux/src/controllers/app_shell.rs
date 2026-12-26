@@ -16,15 +16,15 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crosspaste_ui_core::{
-    AddDeviceOutcome, AppHost, ChangelogEntry, ConnectedDeviceViewModel, DroppedPastePayload,
-    ExportRequest, ExportResult, FullscreenState, ImportResult, LocaleInfo,
-    NotificationCenterSnapshot, PairingV3UiResult, PasteDetailViewModel, PasteEditOutcome,
-    PasteEditSession, PasteTagViewModel, PasteWriteMode, PasteWriteOutcome, PluginEnableApproval,
-    PluginRunResult, RelativeTime, RichTextDocument, SettingsPatch, SettingsSnapshot,
-    ShortcutAction, ShortcutKeyViewModel, ShortcutPasteKind, ShortcutUpdateResult,
-    ShortcutsSnapshot, StorageStatisticsViewModel, TextArg, TransferProgressListener, UiError,
-    current_platform_key_catalog, format_relative_times_now, load_changelog_entries,
-    supported_locales,
+    AccountActionOutcome, AddDeviceOutcome, AppHost, ChangelogEntry, ConnectedDeviceViewModel,
+    DroppedPastePayload, EmailCodeStartOutcome, ExportRequest, ExportResult, FullscreenState,
+    ImportResult, LocaleInfo, NotificationCenterSnapshot, PairingV3UiResult, PasteDetailViewModel,
+    PasteEditOutcome, PasteEditSession, PasteTagViewModel, PasteWriteMode, PasteWriteOutcome,
+    PluginEnableApproval, PluginRunResult, RelativeTime, RichTextDocument, SettingsPatch,
+    SettingsSnapshot, ShortcutAction, ShortcutKeyViewModel, ShortcutPasteKind,
+    ShortcutUpdateResult, ShortcutsSnapshot, StorageStatisticsViewModel, TextArg,
+    TransferProgressListener, UiError, current_platform_key_catalog, format_relative_times_now,
+    load_changelog_entries, supported_locales,
 };
 use tracing::warn;
 
@@ -46,6 +46,7 @@ pub struct AppStoreWakeups {
     pub saved_notifications: Box<dyn Fn() + Send + Sync + 'static>,
     pub shortcuts: Box<dyn Fn() + Send + Sync + 'static>,
     pub plugins: Box<dyn Fn() + Send + Sync + 'static>,
+    pub account: Box<dyn Fn() + Send + Sync + 'static>,
     pub devices: Box<dyn Fn() + Send + Sync + 'static>,
 }
 
@@ -168,6 +169,10 @@ impl AppShellCoordinator {
             .plugins
             .borrow_mut()
             .attach(host.as_ref(), wakeups.plugins);
+        let _ = stores
+            .account
+            .borrow_mut()
+            .attach(host.as_ref(), wakeups.account);
         let _ = stores
             .devices
             .borrow_mut()
@@ -707,6 +712,56 @@ impl AppShellCoordinator {
 
     pub fn clear_saved_notifications(&self) -> Result<NotificationCenterSnapshot, UiError> {
         self.require_host()?.clear_saved_notifications()
+    }
+
+    // ========================================================================
+    // Cloud Account
+    // ========================================================================
+
+    pub fn account_start_email_code(&self, email: &str) -> Result<EmailCodeStartOutcome, UiError> {
+        self.require_host()?.account_start_email_code(email)
+    }
+
+    pub fn account_verify_email_code(
+        &self,
+        email: &str,
+        challenge_id: &str,
+        code: &str,
+    ) -> Result<AccountActionOutcome, UiError> {
+        self.require_host()?
+            .account_verify_email_code(email, challenge_id, code)
+    }
+
+    pub fn account_cancel_pending_sign_in(&self) -> Result<(), UiError> {
+        self.require_host()?.account_cancel_pending_sign_in()
+    }
+
+    pub fn account_refresh_page(&self) -> Result<(), UiError> {
+        self.require_host()?.account_refresh_page()
+    }
+
+    pub fn account_reset_page_state(&self) -> Result<(), UiError> {
+        self.require_host()?.account_reset_page_state()
+    }
+
+    pub fn account_remove_device(&self, device_id: &str) -> Result<AccountActionOutcome, UiError> {
+        self.require_host()?.account_remove_device(device_id)
+    }
+
+    pub fn account_sign_out(&self) -> Result<(), UiError> {
+        self.require_host()?.account_sign_out()
+    }
+
+    pub fn account_delete(&self) -> Result<AccountActionOutcome, UiError> {
+        self.require_host()?.account_delete()
+    }
+
+    pub fn account_dismiss_removed_notice(&self) -> Result<(), UiError> {
+        self.require_host()?.account_dismiss_removed_notice()
+    }
+
+    pub fn account_check_session_if_due(&self) -> Result<(), UiError> {
+        self.require_host()?.account_check_session_if_due()
     }
 }
 

@@ -14,6 +14,7 @@ final class ArchitectureBoundaryTests: XCTestCase {
         "subscribeHistory",
         "subscribeSettings",
         "subscribeDevices",
+        "subscribeAccount",
         "subscribeSyncProgress",
         "subscribeLocale",
         "subscribeShortcuts",

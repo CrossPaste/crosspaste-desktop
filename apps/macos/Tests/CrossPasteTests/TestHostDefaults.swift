@@ -27,4 +27,65 @@ extension AppHostProtocol {
     public func dismissNetworkWarning() throws {}
     public func openNetworkSettings() throws {}
     public func releaseIdleMemory() {}
+
+    // Default test stubs for Account host methods so unrelated test probe hosts do not need to
+    // duplicate unused boilerplate.
+    public func currentAccount() throws -> AccountSnapshot {
+        AccountSnapshot(
+            revision: 0,
+            signedIn: false,
+            accountId: nil,
+            provider: nil,
+            email: nil,
+            avatarInitial: nil,
+            plan: .none,
+            planI18nKey: "account_plan_free",
+            entitlementEndsAtDate: nil,
+            usedBytes: 0,
+            quotaStorageBytes: 0,
+            storageUsageLabel: nil,
+            storageUsageRatio: 0.0,
+            removedFromAccount: false,
+            identities: [],
+            canDeleteAccount: false,
+            devices: [],
+            maxDevices: 5,
+            canManageDevices: true,
+            refreshing: false,
+            refreshFailed: false
+        )
+    }
+
+    public func subscribeAccount(listener: AccountListener) throws -> AccountSubscriptionHandle {
+        throw NSError(domain: "CrossPasteTests", code: 0)
+    }
+
+    public func accountStartEmailCode(email: String) throws -> EmailCodeStartOutcome {
+        EmailCodeStartOutcome(challengeId: nil, retryAfterSeconds: 0, errorMessage: nil)
+    }
+
+    public func accountVerifyEmailCode(
+        email: String,
+        challengeId: String,
+        code: String
+    ) throws -> AccountActionOutcome {
+        AccountActionOutcome(ok: false, stale: false, errorMessage: nil)
+    }
+
+    public func accountCancelPendingSignIn() throws {}
+    public func accountRefreshPage() throws {}
+    public func accountResetPageState() throws {}
+
+    public func accountRemoveDevice(deviceId: String) throws -> AccountActionOutcome {
+        AccountActionOutcome(ok: false, stale: false, errorMessage: nil)
+    }
+
+    public func accountSignOut() throws {}
+
+    public func accountDelete() throws -> AccountActionOutcome {
+        AccountActionOutcome(ok: false, stale: false, errorMessage: nil)
+    }
+
+    public func accountDismissRemovedNotice() throws {}
+    public func accountCheckSessionIfDue() throws {}
 }

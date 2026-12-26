@@ -138,6 +138,19 @@ public interface ICrossPasteHost : IDisposable
     PluginListSnapshot RestartServicePlugin(string directoryPath);
     long? ConsumeDroppedContent(DroppedPastePayload payload);
 
+    AccountSnapshot CurrentAccount();
+    IAccountSubscriptionHandle SubscribeAccount(AccountListener listener);
+    EmailCodeStartOutcome AccountStartEmailCode(string email);
+    AccountActionOutcome AccountVerifyEmailCode(string email, string challengeId, string code);
+    void AccountCancelPendingSignIn();
+    void AccountRefreshPage();
+    void AccountResetPageState();
+    AccountActionOutcome AccountRemoveDevice(string deviceId);
+    void AccountSignOut();
+    AccountActionOutcome AccountDelete();
+    void AccountDismissRemovedNotice();
+    void AccountCheckSessionIfDue();
+
     void ReleaseIdleMemory();
     void Shutdown();
 }
@@ -359,6 +372,23 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
 
     public long? ConsumeDroppedContent(DroppedPastePayload payload)
         => _inner.ConsumeDroppedContent(payload);
+
+    public AccountSnapshot CurrentAccount() => _inner.CurrentAccount();
+    public IAccountSubscriptionHandle SubscribeAccount(AccountListener listener)
+        => _inner.SubscribeAccount(listener);
+    public EmailCodeStartOutcome AccountStartEmailCode(string email)
+        => _inner.AccountStartEmailCode(email);
+    public AccountActionOutcome AccountVerifyEmailCode(string email, string challengeId, string code)
+        => _inner.AccountVerifyEmailCode(email, challengeId, code);
+    public void AccountCancelPendingSignIn() => _inner.AccountCancelPendingSignIn();
+    public void AccountRefreshPage() => _inner.AccountRefreshPage();
+    public void AccountResetPageState() => _inner.AccountResetPageState();
+    public AccountActionOutcome AccountRemoveDevice(string deviceId)
+        => _inner.AccountRemoveDevice(deviceId);
+    public void AccountSignOut() => _inner.AccountSignOut();
+    public AccountActionOutcome AccountDelete() => _inner.AccountDelete();
+    public void AccountDismissRemovedNotice() => _inner.AccountDismissRemovedNotice();
+    public void AccountCheckSessionIfDue() => _inner.AccountCheckSessionIfDue();
 
     public void ReleaseIdleMemory() => _inner.ReleaseIdleMemory();
     public void Shutdown() => _inner.Shutdown();

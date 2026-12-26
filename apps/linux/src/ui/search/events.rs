@@ -81,6 +81,9 @@ impl ShellController {
                 plugins: Box::new(|| {
                     glib::idle_add_once(drain_plugins_mailbox_on_main_thread);
                 }),
+                account: Box::new(|| {
+                    glib::idle_add_once(drain_account_mailbox_on_main_thread);
+                }),
                 devices: Box::new(|| {
                     glib::idle_add_once(drain_devices_mailbox_on_main_thread);
                 }),
@@ -718,6 +721,14 @@ impl ShellController {
             && let Some(mw) = self.main_window.borrow().as_ref().cloned()
         {
             mw.on_plugins_updated();
+        }
+    }
+
+    pub(super) fn drain_account_mailbox(self: &Rc<Self>) {
+        if self.stores.account.borrow_mut().drain_mailbox()
+            && let Some(mw) = self.main_window.borrow().as_ref().cloned()
+        {
+            mw.on_account_updated();
         }
     }
 
