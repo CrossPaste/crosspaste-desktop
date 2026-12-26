@@ -974,6 +974,65 @@ fn app_host_persists_shortcuts_validates_conflicts_and_handles_empty_paste_actio
         vec![Representation::Text("bold".into())]
     );
 
+    // For a primary `PasteItem::Text` carrying Office/WPS `nativeFormats`, normal/PrimaryType
+    // paste keeps the native formats while PlainText strips them and writes ONLY plain text.
+    let native_text_id = {
+        use crosspaste_core::paste::native_formats::{
+            MAX_NATIVE_FORMATS_TOTAL_BYTES, NativeFormatEntry, encode_native_formats, format_ids,
+        };
+        let guard = host.service_host.read().unwrap();
+        let dao = guard.as_ref().unwrap().app().unwrap().paste_dao();
+        let mut text_item = PasteItem::Text(create::text(Vec::new(), "Slide Title".into(), None));
+        let encoded = encode_native_formats(
+            &[NativeFormatEntry {
+                id: format_ids::OFFICE_ART_TEXT.to_owned(),
+                data: b"art-text-payload".to_vec(),
+            }],
+            MAX_NATIVE_FORMATS_TOTAL_BYTES,
+        )
+        .unwrap();
+        text_item.set_native_formats(encoded);
+        let native_text_paste = PasteData {
+            app_instance_id: "ui-core-test".into(),
+            paste_type: PasteType::TEXT.code,
+            create_time: 40_000,
+            paste_appear_item: Some(text_item),
+            ..Default::default()
+        };
+        dao.create_paste_data(&native_text_paste, Some(paste_state::LOADED))
+            .unwrap()
+    };
+    host.copy_paste(native_text_id, PasteWriteMode::Default, false)
+        .unwrap();
+    assert!(
+        !pasteboard
+            .last_written()
+            .unwrap()
+            .native_flavors()
+            .is_empty(),
+        "default paste should preserve nativeFormats"
+    );
+    let plain_native_outcome = host
+        .prepare_shortcut_paste(ShortcutPasteKind::PlainText)
+        .unwrap()
+        .expect("PlainText should write primary PasteItem::Text");
+    assert_eq!(plain_native_outcome.paste_id, native_text_id);
+    assert_eq!(
+        pasteboard.last_written().unwrap().representations,
+        vec![Representation::Text("Slide Title".into())]
+    );
+    host.prepare_shortcut_paste(ShortcutPasteKind::PrimaryType)
+        .unwrap()
+        .expect("PrimaryType should still preserve nativeFormats");
+    assert!(
+        !pasteboard
+            .last_written()
+            .unwrap()
+            .native_flavors()
+            .is_empty(),
+        "PrimaryType paste should keep nativeFormats"
+    );
+
     host.shutdown();
 
     // Reload in the same user_dir and verify `shortcut-keys.properties` persisted the change.

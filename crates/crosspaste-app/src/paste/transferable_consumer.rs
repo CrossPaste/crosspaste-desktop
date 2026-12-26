@@ -10,6 +10,7 @@ use crosspaste_core::html::is_image_only_html_wrapper;
 use crosspaste_core::net::url_validity::is_valid_url;
 use crosspaste_core::paste::color_parser::to_color;
 use crosspaste_core::paste::create;
+use crosspaste_core::paste::native_formats::NativeFormatEntry;
 use crosspaste_platform::pasteboard::{PasteboardContents, Representation};
 use crosspaste_storage::paste::SqlPasteDao;
 
@@ -120,6 +121,7 @@ fn should_collect_representation(
                     || (filter.color && to_color(text).is_some())
             }
         }
+        Representation::NativeFormats(_) => false,
     }
 }
 
@@ -254,7 +256,23 @@ impl TransferableConsumer {
                 Err(error) => collector.collect_error(id, index, &error),
             }
         }
-        Ok(collector.complete_collect_with_filter(id, options.content_types))
+        let native_formats: Vec<NativeFormatEntry> = if contents.has_files() {
+            Vec::new()
+        } else {
+            contents
+                .native_flavors()
+                .iter()
+                .map(|flavor| NativeFormatEntry {
+                    id: flavor.format_id.clone(),
+                    data: flavor.data.clone(),
+                })
+                .collect()
+        };
+        Ok(collector.complete_collect_with_native_formats(
+            id,
+            options.content_types,
+            &native_formats,
+        ))
     }
 }
 
@@ -775,6 +793,182 @@ mod tests {
                 .unwrap()
                 .paste_type(),
             PasteType::URL
+        );
+    }
+
+    #[test]
+    fn office_wps_native_formats_roundtrip_without_file_url_hijack_and_strip_on_edit() {
+        use crosspaste_core::paste::native_formats::{
+            decode_native_formats, format_ids, is_allowed_native_format_id,
+        };
+        use crosspaste_platform::native_formats::CROSS_OS_FORMAT_NAMES;
+        use crosspaste_platform::pasteboard::NativeClipboardFlavor;
+
+        // Cross-crate contract: every platform canonical ID must be accepted by crosspaste-core.
+        for &(canonical_id, _) in CROSS_OS_FORMAT_NAMES {
+            assert!(
+                is_allowed_native_format_id(canonical_id),
+                "core allowlist missing platform canonical id {canonical_id}"
+            );
+        }
+
+        let (dir, dao, consumer, _) = harness();
+        let producer = crate::paste::transferable_producer::TransferableProducer::new(
+            type_plugins(FilePluginDependencies {
+                app_instance_id: "app".into(),
+                max_backup_file_size: 1,
+                user_data_path_provider: Arc::new(UserDataPathProvider::new(
+                    dir.path().join("storage"),
+                )),
+                image_writer: Arc::new(Recorder::default()),
+            }),
+        );
+
+        // 1. WPS PPTX shape copy: `[Image, NativeFormats([office:gvml])]` -> stored on
+        //    ImagesPasteItem.extra_info, survives wire JSON, writes Image + NativeFormats
+        //    WITHOUT Files (`public.file-url`) so WPS pastes editable shapes instead of a PNG.
+        let gvml_bytes = b"PK\x03\x04editable-pptx-shape".to_vec();
+        let id = consumer
+            .consume(
+                &PasteboardContents {
+                    representations: vec![
+                        Representation::Image(b"png-preview".to_vec()),
+                        Representation::NativeFormats(vec![NativeClipboardFlavor {
+                            format_id: format_ids::OFFICE_GVML.to_owned(),
+                            data: gvml_bytes.clone(),
+                        }]),
+                    ],
+                },
+                PasteSourceContext {
+                    source: Some("WPS Office".into()),
+                    ..PasteSourceContext::default()
+                },
+            )
+            .unwrap()
+            .expect("WPS PPTX capture should release");
+
+        let stored = dao.get_loaded_paste_data(id).unwrap().unwrap();
+        assert_eq!(stored.paste_type(), PasteType::IMAGE);
+        let decoded =
+            decode_native_formats(stored.paste_appear_item.as_ref().unwrap().extra_info());
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].id, format_ids::OFFICE_GVML);
+        assert_eq!(decoded[0].data, gvml_bytes);
+
+        // Wire JSON round-trip preserves `extraInfo.nativeFormats` intact.
+        let wire_json = serde_json::to_string(&stored).unwrap();
+        let wire_restored: crosspaste_core::paste::PasteData =
+            serde_json::from_str(&wire_json).unwrap();
+        assert_eq!(
+            decode_native_formats(
+                wire_restored
+                    .paste_appear_item
+                    .as_ref()
+                    .unwrap()
+                    .extra_info()
+            ),
+            decoded
+        );
+
+        for scope in [
+            crate::paste::plugin::type_plugin::PasteWriteScope::PrimaryCategory,
+            crate::paste::plugin::type_plugin::PasteWriteScope::All,
+        ] {
+            let written = producer
+                .produce_paste(&stored, true, scope)
+                .expect("WPS PPTX paste should be writable");
+            assert!(
+                !written.contents.has_files(),
+                "file-url/CF_HDROP must be omitted when native editable formats are attached"
+            );
+            // `Recorder` stores `format!("{format}:{}", data.len())` on disk for PNG writes.
+            assert!(
+                written
+                    .contents
+                    .representations
+                    .iter()
+                    .any(|r| matches!(r, Representation::Image(b) if b == b"png:11"))
+            );
+            assert_eq!(
+                written.contents.native_flavors(),
+                &[NativeClipboardFlavor {
+                    format_id: format_ids::OFFICE_GVML.to_owned(),
+                    data: gvml_bytes.clone(),
+                }]
+            );
+        }
+
+        // 2. HTML spreadsheet copy with companion Image + `office:xml-spreadsheet`: under
+        //    `PasteWriteScope::All`, companion Image must still omit `Files` so native formats are
+        //    not hijacked or dropped; in-place HTML edit strips stale `nativeFormats` while
+        //    preserving `background`.
+        let xml_bytes = b"<Workbook>SUM(B2:B3)</Workbook>".to_vec();
+        let html_id = consumer
+            .consume(
+                &PasteboardContents {
+                    representations: vec![
+                        Representation::Html("<table><tr><td>35</td></tr></table>".into()),
+                        Representation::Text("35".into()),
+                        Representation::Image(b"sheet-preview".to_vec()),
+                        Representation::NativeFormats(vec![NativeClipboardFlavor {
+                            format_id: format_ids::OFFICE_XML_SPREADSHEET.to_owned(),
+                            data: xml_bytes.clone(),
+                        }]),
+                    ],
+                },
+                PasteSourceContext::default(),
+            )
+            .unwrap()
+            .expect("spreadsheet capture should release");
+        let html_row = dao.get_loaded_paste_data(html_id).unwrap().unwrap();
+        assert_eq!(html_row.paste_type(), PasteType::HTML);
+        assert_eq!(
+            decode_native_formats(html_row.paste_appear_item.as_ref().unwrap().extra_info()).len(),
+            1
+        );
+        let written_sheet_all = producer
+            .produce_paste(
+                &html_row,
+                true,
+                crate::paste::plugin::type_plugin::PasteWriteScope::All,
+            )
+            .expect("spreadsheet paste should be writable");
+        assert!(
+            !written_sheet_all.contents.has_files(),
+            "companion image under PasteWriteScope::All must omit Files when primary has writable native formats"
+        );
+        assert!(
+            written_sheet_all
+                .contents
+                .representations
+                .iter()
+                .any(|r| matches!(r, Representation::Image(b) if b == b"png:13"))
+        );
+        assert_eq!(
+            written_sheet_all.contents.native_flavors(),
+            &[NativeClipboardFlavor {
+                format_id: format_ids::OFFICE_XML_SPREADSHEET.to_owned(),
+                data: xml_bytes.clone(),
+            }]
+        );
+
+        let edit_outcome = crate::paste::content_editor::update_paste_html_content(
+            &dao,
+            html_id,
+            "<p>edited</p>".into(),
+            "edited".into(),
+            &html_row.hash,
+        )
+        .unwrap();
+        assert_eq!(
+            edit_outcome,
+            crate::paste::content_editor::PasteEditOutcome::Updated
+        );
+        let edited_row = dao.get_loaded_paste_data(html_id).unwrap().unwrap();
+        assert!(
+            decode_native_formats(edited_row.paste_appear_item.as_ref().unwrap().extra_info())
+                .is_empty(),
+            "editing HTML must strip stale nativeFormats"
         );
     }
 }

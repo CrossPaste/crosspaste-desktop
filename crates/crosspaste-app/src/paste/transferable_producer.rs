@@ -6,8 +6,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crosspaste_core::paste::native_formats::decode_native_formats;
 use crosspaste_core::paste::{PasteData, PasteItem, PasteType, reader};
-use crosspaste_platform::pasteboard::PasteboardContents;
+use crosspaste_platform::pasteboard::{NativeClipboardFlavor, PasteboardContents};
 
 use super::plugin::type_plugin::{PasteTypePlugin, PasteWriteScope, PasteboardWriteBuilder};
 
@@ -45,11 +46,30 @@ impl TransferableProducer {
         Self { plugins }
     }
 
+    fn attach_native_flavors(item: &PasteItem, builder: &mut PasteboardWriteBuilder) {
+        let entries = decode_native_formats(item.extra_info());
+        if !entries.is_empty() {
+            builder.set_native_flavors(
+                entries
+                    .into_iter()
+                    .map(|entry| NativeClipboardFlavor {
+                        format_id: entry.id,
+                        data: entry.data,
+                    })
+                    .collect(),
+            );
+        }
+    }
+
     /// Produces a clipboard write for a single item (always in
     /// [`PasteWriteScope::PrimaryCategory`], as in Kotlin).
     #[allow(dead_code)] // Used by single-item clipboard writes once the UI is wired.
     pub fn produce_item(&self, item: &PasteItem, local_only: bool) -> Option<PasteboardWrite> {
         let mut builder = PasteboardWriteBuilder::default();
+        // Attach native flavors first so `DesktopImageTypePlugin` knows whether this write carries
+        // platform-writable native editable formats and should omit `Files` (`public.file-url` /
+        // `CF_HDROP`).
+        Self::attach_native_flavors(item, &mut builder);
         self.write_item(item, PasteWriteScope::PrimaryCategory, &mut builder);
         if builder.is_empty() {
             None
@@ -98,8 +118,11 @@ impl TransferableProducer {
         };
 
         // Written in reverse so the primary item lands last: when two items put a value under
-        // the same representation, the primary item's is the one that stays.
+        // the same representation, the primary item's is the one that stays. Attach the primary
+        // item's native flavors upfront so companion `ImagesPasteItem`s under
+        // `PasteWriteScope::All` also omit `Files` when native editable formats will be written.
         let mut builder = PasteboardWriteBuilder::default();
+        Self::attach_native_flavors(primary, &mut builder);
         for item in items_to_write.into_iter().rev() {
             self.write_item(item, scope, &mut builder);
         }

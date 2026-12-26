@@ -9,7 +9,7 @@ use crosspaste_core::paste::{
 };
 use crosspaste_storage::paste::files::clear_rendering_files;
 use crosspaste_storage::paste::{
-    RawPasteSnapshot, SqlPasteDao, rebuild_raw_collection_for_edit, strip_guide_index,
+    RawPasteSnapshot, SqlPasteDao, rebuild_raw_collection_for_edit, strip_content_edit_extra_info,
     strip_guide_index_from_item,
 };
 use serde_json::{Map, Value};
@@ -232,7 +232,7 @@ fn edit_with_content(
             PasteItem::Text(create::text(
                 item.identifiers.clone(),
                 new_content.to_owned(),
-                strip_guide_index(item.extra_info.as_ref()),
+                strip_content_edit_extra_info(item.extra_info.as_ref()),
             )),
             false,
         ),
@@ -247,7 +247,7 @@ fn edit_with_content(
                 PasteItem::Html(create::html(
                     item.identifiers.clone(),
                     new_content.to_owned(),
-                    strip_guide_index(item.extra_info.as_ref()),
+                    strip_content_edit_extra_info(item.extra_info.as_ref()),
                 )),
                 false,
             )
@@ -262,7 +262,7 @@ fn edit_with_content(
                 PasteItem::Rtf(create::rtf(
                     item.identifiers.clone(),
                     new_content.to_owned(),
-                    strip_guide_index(item.extra_info.as_ref()),
+                    strip_content_edit_extra_info(item.extra_info.as_ref()),
                 )),
                 false,
             )
@@ -286,7 +286,7 @@ fn edit_with_content(
                 PasteItem::Color(create::color(
                     item.identifiers.clone(),
                     argb,
-                    strip_guide_index(item.extra_info.as_ref()),
+                    strip_content_edit_extra_info(item.extra_info.as_ref()),
                 )),
                 false,
             )
@@ -383,7 +383,7 @@ fn edit_title_only(
 }
 
 fn rebuild_url_item(url_item: &UrlPasteItem, new_url: &str) -> PasteItem {
-    let base_extra = strip_guide_index(url_item.extra_info.as_ref());
+    let base_extra = strip_content_edit_extra_info(url_item.extra_info.as_ref());
     let extra_info = base_extra.and_then(|info| {
         if new_url == url_item.url {
             Some(info)

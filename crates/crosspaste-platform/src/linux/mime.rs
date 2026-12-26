@@ -10,11 +10,13 @@ use std::path::PathBuf;
 use url::Url;
 
 use crate::image::ImageWriter;
+use crate::native_formats::{CROSS_OS_FORMAT_NAMES, NativeFlavorCollector, cross_os_format_name};
 use crate::pasteboard::markers::{
     LINUX_CROSSPASTE_ORIGIN_MIME, LINUX_PASSWORD_MANAGER_HINT as MARKER_PASSWORD_MANAGER_HINT,
 };
 use crate::pasteboard::{
-    PasteboardContents, PasteboardReadOptions, PasteboardSnapshot, Representation,
+    NativeClipboardFlavor, PasteboardContents, PasteboardReadOptions, PasteboardSnapshot,
+    Representation,
 };
 
 use super::html_decoder;
@@ -320,6 +322,29 @@ where
         }
     }
 
+    // 6. Allowlisted Office / WPS native structured formats (only alongside a standard non-file
+    //    preview/content representation so cards and legacy peers remain usable).
+    if !has_files && !representations.is_empty() {
+        let mut collector = NativeFlavorCollector::default();
+        for &(canonical_id, mime_name) in CROSS_OS_FORMAT_NAMES {
+            if !collector.can_accept_more(canonical_id) {
+                continue;
+            }
+            let Some(&exact_mime) = offered.get(&normalize_mime(mime_name)) else {
+                continue;
+            };
+            if let Some(bytes) = read(exact_mime)
+                && bytes.len() <= collector.remaining_bytes()
+            {
+                collector.push(canonical_id.to_owned(), bytes);
+            }
+        }
+        let native_flavors = collector.finish();
+        if !native_flavors.is_empty() {
+            representations.push(Representation::NativeFormats(native_flavors));
+        }
+    }
+
     if representations.is_empty() && !skipped_image {
         None
     } else {
@@ -342,6 +367,7 @@ pub fn build_mime_payloads(
     let mut rtf: Option<&str> = None;
     let mut text: Option<&str> = None;
     let mut url: Option<&str> = None;
+    let mut native_flavors: Option<&[NativeClipboardFlavor]> = None;
 
     for rep in &contents.representations {
         match rep {
@@ -356,6 +382,10 @@ pub fn build_mime_payloads(
             Representation::Text(s) => text = Some(s.as_str()),
             Representation::Url(s) if !s.is_empty() => url = Some(s.as_str()),
             Representation::Url(_) => {}
+            Representation::NativeFormats(flavors) if !flavors.is_empty() => {
+                native_flavors = Some(flavors.as_slice());
+            }
+            Representation::NativeFormats(_) => {}
         }
     }
 
@@ -366,6 +396,16 @@ pub fn build_mime_payloads(
             out.push((mime.to_owned(), bytes));
         }
     };
+
+    if let Some(flavors) = native_flavors {
+        for flavor in flavors {
+            if !flavor.data.is_empty()
+                && let Some(mime) = cross_os_format_name(&flavor.format_id)
+            {
+                push(mime, flavor.data.clone());
+            }
+        }
+    }
 
     if let Some(paths) = files {
         if let Some(uri_list) = format_uri_list(paths) {
@@ -575,5 +615,56 @@ mod tests {
             snapshot.contents.representations,
             vec![Representation::Html("<p>hello</p>".into())]
         );
+    }
+
+    #[test]
+    fn roundtrips_office_wps_native_mimes_and_ignores_macos_only_iwork() {
+        let gvml = b"PK\x03\x04gvml".to_vec();
+        let mimes = vec![
+            "Art::GVML ClipFormat".to_owned(),
+            "text/html".to_owned(),
+            "application/x-unknown-private".to_owned(),
+        ];
+        let snapshot = build_contents_from_reader_with_options(
+            &mimes,
+            PasteboardReadOptions::default(),
+            |mime| match mime {
+                "Art::GVML ClipFormat" => Some(gvml.clone()),
+                "text/html" => Some(b"<p>shape</p>".to_vec()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot.contents.native_flavors(),
+            &[NativeClipboardFlavor {
+                format_id: crate::native_formats::OFFICE_GVML.to_owned(),
+                data: gvml.clone(),
+            }]
+        );
+
+        let write_contents = PasteboardContents {
+            representations: vec![
+                Representation::Html("<p>shape</p>".into()),
+                Representation::NativeFormats(vec![
+                    NativeClipboardFlavor {
+                        format_id: crate::native_formats::OFFICE_GVML.to_owned(),
+                        data: gvml.clone(),
+                    },
+                    NativeClipboardFlavor {
+                        format_id: crate::native_formats::MACOS_IWORK_NATIVE_DATA_CANONICAL
+                            .to_owned(),
+                        data: b"macos-only".to_vec(),
+                    },
+                ]),
+            ],
+        };
+        let payloads = build_mime_payloads(&write_contents, true);
+        assert!(
+            payloads
+                .iter()
+                .any(|(m, d)| m == "Art::GVML ClipFormat" && d == &gvml)
+        );
+        assert!(!payloads.iter().any(|(m, _)| m.contains("iWork")));
     }
 }

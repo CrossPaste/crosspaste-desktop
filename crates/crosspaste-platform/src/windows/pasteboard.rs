@@ -48,13 +48,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCSTR, PCWSTR, w};
 
 use crate::image::ImageWriter;
+use crate::native_formats::{CROSS_OS_FORMAT_NAMES, NativeFlavorCollector};
 use crate::pasteboard::markers::{
     RUSTDESK_OWNER_FORMAT, WINDOWS_CAN_INCLUDE_IN_HISTORY, WINDOWS_CLIPBOARD_VIEWER_IGNORE,
     WINDOWS_CROSSPASTE_FORMAT, WINDOWS_EXCLUDE_FROM_MONITORING,
 };
 use crate::pasteboard::{
-    ActiveApp, Pasteboard, PasteboardChange, PasteboardContents, PasteboardReadOptions,
-    PasteboardSnapshot, RemoteSource, Representation,
+    ActiveApp, NativeClipboardFlavor, Pasteboard, PasteboardChange, PasteboardContents,
+    PasteboardReadOptions, PasteboardSnapshot, RemoteSource, Representation,
 };
 
 use super::app_icon::extract_app_icon_png;
@@ -80,6 +81,7 @@ struct FormatIds {
     exclude_from_monitor: u32,
     clipboard_viewer_ignore: u32,
     can_include_in_history: u32,
+    native_formats: Vec<(u32, &'static str)>,
 }
 
 impl FormatIds {
@@ -88,6 +90,15 @@ impl FormatIds {
         FORMATS.get_or_init(|| {
             // SAFETY: Each argument is a static NUL-terminated UTF-16 string.
             unsafe {
+                let native_formats = CROSS_OS_FORMAT_NAMES
+                    .iter()
+                    .filter_map(|&(canonical_id, win_name)| {
+                        let wide: Vec<u16> =
+                            win_name.encode_utf16().chain(std::iter::once(0)).collect();
+                        let id = RegisterClipboardFormatW(PCWSTR(wide.as_ptr()));
+                        (id != 0).then_some((id, canonical_id))
+                    })
+                    .collect();
                 Self {
                     html: RegisterClipboardFormatW(w!("HTML Format")),
                     rtf: RegisterClipboardFormatW(w!("Rich Text Format")),
@@ -105,9 +116,16 @@ impl FormatIds {
                     can_include_in_history: RegisterClipboardFormatW(w!(
                         "CanIncludeInClipboardHistory"
                     )),
+                    native_formats,
                 }
             }
         })
+    }
+
+    fn native_format_id(&self, canonical_id: &str) -> Option<u32> {
+        self.native_formats
+            .iter()
+            .find_map(|&(id, cid)| (cid == canonical_id).then_some(id))
     }
 }
 
@@ -281,6 +299,27 @@ impl Pasteboard for WindowsPasteboard {
             } else {
                 None
             };
+            let has_attachable_candidate = files.is_empty()
+                && (html_bytes.is_some()
+                    || rtf_bytes.is_some()
+                    || text.is_some()
+                    || first_image.is_some()
+                    || (options.include_image && !image_candidates.is_empty()));
+            let native_flavors = if has_attachable_candidate {
+                let mut collector = NativeFlavorCollector::default();
+                for &(fmt_id, canonical_id) in &formats.native_formats {
+                    if !has(fmt_id) || !collector.can_accept_more(canonical_id) {
+                        continue;
+                    }
+                    let remaining = collector.remaining_bytes();
+                    if let Some(bytes) = read_clipboard_bytes_bounded(fmt_id, remaining) {
+                        collector.push(canonical_id.to_owned(), bytes);
+                    }
+                }
+                collector.finish()
+            } else {
+                Vec::new()
+            };
             // SAFETY: Clipboard is open; record the sequence number after pass 1 so any fallback
             // image read can verify no concurrent writer replaced the clipboard in between.
             let snapshot_seq = unsafe { GetClipboardSequenceNumber() };
@@ -292,6 +331,7 @@ impl Pasteboard for WindowsPasteboard {
                     text,
                     url_raw,
                     files,
+                    native_flavors,
                 },
                 image_candidates,
                 first_image,
@@ -363,6 +403,19 @@ impl Pasteboard for WindowsPasteboard {
             representations.push(Representation::Image(image));
         }
 
+        let has_attachable_content = representations.iter().any(|r| {
+            matches!(
+                r,
+                Representation::Html(_)
+                    | Representation::Rtf(_)
+                    | Representation::Text(_)
+                    | Representation::Image(_)
+            )
+        });
+        if !raw.native_flavors.is_empty() && has_attachable_content {
+            representations.push(Representation::NativeFormats(raw.native_flavors));
+        }
+
         Some(PasteboardSnapshot {
             contents: PasteboardContents { representations },
             skipped_image,
@@ -426,6 +479,7 @@ impl WindowsPasteboard {
         let mut url: Option<&str> = None;
         let mut files: Option<&[PathBuf]> = None;
         let mut image: Option<&[u8]> = None;
+        let mut native_flavors: Option<&[NativeClipboardFlavor]> = None;
 
         for rep in &contents.representations {
             match rep {
@@ -437,8 +491,24 @@ impl WindowsPasteboard {
                 Representation::Files(_) => {}
                 Representation::Image(bytes) if !bytes.is_empty() => image = Some(bytes.as_slice()),
                 Representation::Image(_) => {}
+                Representation::NativeFormats(flavors) if !flavors.is_empty() => {
+                    native_flavors = Some(flavors.as_slice());
+                }
+                Representation::NativeFormats(_) => {}
             }
         }
+
+        let formats = FormatIds::get();
+        let native_payloads: Vec<(u32, &[u8])> = native_flavors
+            .unwrap_or(&[])
+            .iter()
+            .filter(|f| !f.data.is_empty())
+            .filter_map(|f| {
+                formats
+                    .native_format_id(&f.format_id)
+                    .map(|id| (id, f.data.as_slice()))
+            })
+            .collect();
 
         if files.is_none()
             && text.is_none()
@@ -446,6 +516,7 @@ impl WindowsPasteboard {
             && rtf.is_none()
             && url.is_none()
             && image.is_none()
+            && native_payloads.is_empty()
         {
             return None;
         }
@@ -481,11 +552,11 @@ impl WindowsPasteboard {
             && url_w_payload.is_none()
             && png_payload.is_none()
             && dibv5_payload.is_none()
+            && native_payloads.is_empty()
         {
             return None;
         }
 
-        let formats = FormatIds::get();
         let owner_window = TempMessageWindow::new()?;
         let guard = ClipboardGuard::open(Some(owner_window.hwnd))?;
 
@@ -496,6 +567,9 @@ impl WindowsPasteboard {
         }
 
         let mut wrote_any = false;
+        for &(fmt_id, payload) in &native_payloads {
+            wrote_any |= set_clipboard_bytes(fmt_id, payload);
+        }
         if let Some(ref payload) = hdrop_payload {
             wrote_any |= set_clipboard_bytes(u32::from(CF_HDROP.0), payload);
         }
@@ -578,6 +652,7 @@ struct RawClipboardRead {
     text: Option<String>,
     url_raw: Option<String>,
     files: Vec<PathBuf>,
+    native_flavors: Vec<NativeClipboardFlavor>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -670,6 +745,10 @@ fn decode_image_candidate(candidate: ImageCandidate, bytes: &[u8]) -> Option<Vec
 }
 
 fn read_clipboard_bytes(format: u32) -> Option<Vec<u8>> {
+    read_clipboard_bytes_bounded(format, usize::MAX)
+}
+
+fn read_clipboard_bytes_bounded(format: u32, max_bytes: usize) -> Option<Vec<u8>> {
     // SAFETY: Caller holds `ClipboardGuard`.
     let handle = unsafe { GetClipboardData(format) }.ok()?;
     if handle.is_invalid() {
@@ -680,6 +759,9 @@ fn read_clipboard_bytes(format: u32) -> Option<Vec<u8>> {
     let size = unsafe { GlobalSize(hglobal) };
     if size == 0 {
         return Some(Vec::new());
+    }
+    if size > max_bytes {
+        return None;
     }
     let ptr = unsafe { GlobalLock(hglobal) };
     if ptr.is_null() {

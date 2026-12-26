@@ -19,15 +19,19 @@ use objc2_app_kit::{
 use objc2_foundation::{NSArray, NSBundle, NSData, NSDictionary, NSString, NSURL};
 
 use crate::image::ImageWriter;
+use crate::macos::carbon_pasteboard;
 use crate::macos::image::MacosImageWriter;
+use crate::native_formats::{
+    canonical_from_macos_flavor, is_macos_wps_rtf_flavor, macos_flavors_for_canonical,
+};
 use crate::pasteboard::markers::{
     APPLE_UNIVERSAL_CLIPBOARD_TYPE as REMOTE_CLIPBOARD, APPLE_XCODE_SYNC_TYPE as DEVICE_SYNC,
     MACOS_CONCEALED_TYPES as CONCEALED, MACOS_CROSSPASTE_TYPE as CROSSPASTE,
     MACOS_PASTEBOARD_SOURCE_TYPE as PASTEBOARD_SOURCE,
 };
 use crate::pasteboard::{
-    ActiveApp, Pasteboard, PasteboardChange, PasteboardContents, PasteboardReadOptions,
-    PasteboardSnapshot, RemoteSource, Representation,
+    ActiveApp, NativeClipboardFlavor, Pasteboard, PasteboardChange, PasteboardContents,
+    PasteboardReadOptions, PasteboardSnapshot, RemoteSource, Representation,
 };
 
 const UTF8_TEXT: &str = "public.utf8-plain-text";
@@ -38,6 +42,8 @@ const URL: &str = "public.url";
 const FILE_URL: &str = "public.file-url";
 const PNG: &str = "public.png";
 const TIFF: &str = "public.tiff";
+const HEIF: &str = "public.heif";
+const HEIC: &str = "public.heic";
 
 /// The general pasteboard, or a named one (a private pasteboard for tests and harnesses, which
 /// nothing else reads or records).
@@ -172,9 +178,10 @@ fn file_path_and_url(data: &[u8]) -> Option<(PathBuf, Option<String>)> {
     Some((path, normalized))
 }
 
-/// The item's PNG, else its TIFF, when ImageIO decodes it.
+/// The item's PNG, else TIFF, else HEIF/HEIC (used natively by Apple Keynote shapes), when
+/// ImageIO decodes it.
 fn item_image(item: &NSPasteboardItem, types: &[String]) -> Option<Vec<u8>> {
-    [PNG, TIFF]
+    [PNG, TIFF, HEIF, HEIC]
         .into_iter()
         .filter(|t| types.iter().any(|have| have == t))
         .filter_map(|t| item_data(item, t))
@@ -182,7 +189,9 @@ fn item_image(item: &NSPasteboardItem, types: &[String]) -> Option<Vec<u8>> {
 }
 
 fn has_image_type(types: &[String]) -> bool {
-    types.iter().any(|t| t == PNG || t == TIFF)
+    types
+        .iter()
+        .any(|t| matches!(t.as_str(), PNG | TIFF | HEIF | HEIC))
 }
 
 fn has_non_image_readable_type(types: &[String]) -> bool {
@@ -190,7 +199,7 @@ fn has_non_image_readable_type(types: &[String]) -> bool {
         matches!(
             t.as_str(),
             UTF8_TEXT | UTF16_TEXT | HTML | RTF | URL | FILE_URL
-        )
+        ) || is_macos_wps_rtf_flavor(t)
     })
 }
 
@@ -308,12 +317,24 @@ impl Pasteboard for MacosPasteboard {
             let items = self.pasteboard().pasteboardItems()?;
             let mut has_type = false;
             let mut skipped_image = false;
+            let mut has_carbon_native = false;
+            let mut has_wps_rtf = false;
             let mut texts = Vec::new();
             let (mut html, mut rtf, mut url, mut image) = (None, None, None, None);
             let (mut files, mut file_url) = (Vec::new(), None);
             for item in items.iter() {
                 let types = item_types(&item);
                 has_type |= !types.is_empty();
+                if !has_carbon_native
+                    && types
+                        .iter()
+                        .any(|t| canonical_from_macos_flavor(t).is_some())
+                {
+                    has_carbon_native = true;
+                }
+                if !has_wps_rtf && types.iter().any(|t| is_macos_wps_rtf_flavor(t)) {
+                    has_wps_rtf = true;
+                }
                 if let Some(text) = item_text(&item, &types) {
                     texts.push(text);
                 }
@@ -348,6 +369,25 @@ impl Pasteboard for MacosPasteboard {
             if !has_type {
                 return None;
             }
+            let need_rtf_fallback = rtf.is_none() && has_wps_rtf;
+            let has_standard_non_file =
+                html.is_some() || rtf.is_some() || !texts.is_empty() || image.is_some();
+            let read_native = files.is_empty()
+                && has_carbon_native
+                && (has_standard_non_file || need_rtf_fallback);
+            let native_flavors = if read_native || need_rtf_fallback {
+                let carbon = carbon_pasteboard::read_native_flavors(
+                    self.name.as_deref(),
+                    read_native,
+                    need_rtf_fallback,
+                );
+                if rtf.is_none() {
+                    rtf = carbon.rtf_fallback;
+                }
+                carbon.native_flavors
+            } else {
+                Vec::new()
+            };
             let mut representations = Vec::new();
             representations.extend(html.map(Representation::Html));
             representations.extend(rtf.map(Representation::Rtf));
@@ -361,6 +401,18 @@ impl Pasteboard for MacosPasteboard {
                 representations.push(Representation::Files(files));
             }
             representations.extend(image.map(Representation::Image));
+            let has_attachable_content = representations.iter().any(|r| {
+                matches!(
+                    r,
+                    Representation::Html(_)
+                        | Representation::Rtf(_)
+                        | Representation::Text(_)
+                        | Representation::Image(_)
+                )
+            });
+            if !native_flavors.is_empty() && has_attachable_content {
+                representations.push(Representation::NativeFormats(native_flavors));
+            }
             Some(PasteboardSnapshot {
                 contents: PasteboardContents { representations },
                 skipped_image,
@@ -434,6 +486,7 @@ impl Pasteboard for MacosPasteboard {
             let mut url: Option<&str> = None;
             let mut files: Option<&[PathBuf]> = None;
             let mut image: Option<&[u8]> = None;
+            let mut native_flavors: Option<&[NativeClipboardFlavor]> = None;
 
             for rep in &contents.representations {
                 match rep {
@@ -449,6 +502,22 @@ impl Pasteboard for MacosPasteboard {
                         image = Some(bytes.as_slice());
                     }
                     Representation::Image(_) => {}
+                    Representation::NativeFormats(flavors) if !flavors.is_empty() => {
+                        native_flavors = Some(flavors.as_slice());
+                    }
+                    Representation::NativeFormats(_) => {}
+                }
+            }
+
+            let mut expanded_native: Vec<(&str, &[u8])> = Vec::new();
+            if let Some(flavors) = native_flavors {
+                let mut seen_macos_flavors = HashSet::new();
+                for flavor in flavors {
+                    for macos_type in macos_flavors_for_canonical(&flavor.format_id) {
+                        if seen_macos_flavors.insert(macos_type) {
+                            expanded_native.push((macos_type, flavor.data.as_slice()));
+                        }
+                    }
                 }
             }
 
@@ -456,9 +525,39 @@ impl Pasteboard for MacosPasteboard {
                 || html.is_some()
                 || rtf.is_some()
                 || url.is_some()
-                || image.is_some();
+                || image.is_some()
+                || !expanded_native.is_empty();
             if files.is_none() && !has_non_file {
                 return None;
+            }
+
+            if files.is_none() && !expanded_native.is_empty() {
+                // Anchor the pasteboard handle via AppKit first so private named pasteboards stay
+                // alive in `pboardd` across the Carbon `PasteboardRef` open/drop cycle.
+                let pasteboard = self.pasteboard();
+                let mut carbon_flavors: Vec<(&str, &[u8])> = expanded_native;
+                if let Some(html) = html {
+                    carbon_flavors.push((HTML, html.as_bytes()));
+                }
+                if let Some(rtf) = rtf {
+                    carbon_flavors.push((RTF, rtf.as_bytes()));
+                }
+                if let Some(text) = text {
+                    carbon_flavors.push((UTF8_TEXT, text.as_bytes()));
+                }
+                if let Some(url) = url {
+                    carbon_flavors.push((URL, url.as_bytes()));
+                }
+                if let Some(image) = image {
+                    carbon_flavors.push((PNG, image));
+                }
+                if local_only {
+                    carbon_flavors.push((CROSSPASTE, &[]));
+                }
+                if !carbon_pasteboard::write_single_item(self.name.as_deref(), &carbon_flavors) {
+                    return None;
+                }
+                return Some(pasteboard.changeCount() as i64);
             }
 
             let populate_primary = |item: &NSPasteboardItem| {
@@ -965,6 +1064,114 @@ mod tests {
             assert_eq!(
                 mixed.contents.representations,
                 vec![Representation::Html("<p>hi</p>".into())]
+            );
+        });
+    }
+
+    #[test]
+    fn carbon_roundtrips_wps_non_uti_flavors_iwork_bundle_and_wps_rtf_fallback() {
+        let png = super::super::image::tests_support::sample("png");
+        let gvml = b"PK\x03\x04wps-gvml-shape-payload";
+
+        with_pasteboard(|pasteboard| {
+            // Anchor the private named pasteboard in AppKit's cache before simulating an external
+            // Carbon writer, matching the permanent lifetime of the system general pasteboard.
+            let _ = pasteboard.change_count();
+            // 1. Simulate WPS Presentation copying shapes via Carbon Pasteboard (non-UTI flavor).
+            assert!(carbon_pasteboard::write_single_item(
+                pasteboard.name.as_deref(),
+                &[
+                    ("com.trolltech.anymime.Art::GVML ClipFormat", gvml),
+                    (PNG, &png),
+                ],
+            ));
+            let captured = pasteboard.read().expect("WPS clipboard should read");
+            assert!(
+                captured
+                    .representations
+                    .contains(&Representation::Image(png.clone()))
+            );
+            assert_eq!(
+                captured.native_flavors(),
+                &[NativeClipboardFlavor {
+                    format_id: crate::native_formats::OFFICE_GVML.to_owned(),
+                    data: gvml.to_vec(),
+                }]
+            );
+
+            // 2. Write back through MacosPasteboard::write (local_only = true): must mark
+            //    `com.crosspaste`, keep PNG readable, and emit BOTH WPS and Microsoft flavors.
+            let prev = pasteboard.change_count();
+            let written_count = pasteboard
+                .write(&captured, true)
+                .expect("native format write should succeed");
+            assert_ne!(written_count, prev);
+            let change = pasteboard.change(prev);
+            assert_eq!(change.change_count, written_count);
+            assert!(change.from_crosspaste);
+            assert!(
+                change
+                    .types
+                    .iter()
+                    .any(|t| t == "com.trolltech.anymime.Art::GVML ClipFormat")
+            );
+            assert!(
+                change
+                    .types
+                    .iter()
+                    .any(|t| t == "com.microsoft.Art--GVML-ClipFormat")
+            );
+
+            let reread = pasteboard
+                .read()
+                .expect("written native paste should reread");
+            assert!(
+                reread
+                    .representations
+                    .contains(&Representation::Image(png.clone()))
+            );
+            assert_eq!(reread.native_flavors(), captured.native_flavors());
+
+            // 3. Apple iWork bundle (including zero-byte state marker) round-trips intact.
+            let iwork_contents = PasteboardContents {
+                representations: vec![
+                    Representation::Image(png.clone()),
+                    Representation::NativeFormats(vec![
+                        NativeClipboardFlavor {
+                            format_id: crate::native_formats::MACOS_IWORK_NATIVE_DATA_CANONICAL
+                                .to_owned(),
+                            data: b"iwork-proto".to_vec(),
+                        },
+                        NativeClipboardFlavor {
+                            format_id: "macos:com.apple.iWork.pasteboardState.hasNativeTypes"
+                                .to_owned(),
+                            data: Vec::new(),
+                        },
+                    ]),
+                ],
+            };
+            pasteboard
+                .write(&iwork_contents, true)
+                .expect("iWork write should succeed");
+            let iwork_read = pasteboard.read().expect("iWork read should succeed");
+            assert_eq!(iwork_read.native_flavors(), iwork_contents.native_flavors());
+
+            // 4. WPS Qt RTF fallback (`com.trolltech.anymime.Rich Text Format` without `public.rtf`).
+            assert!(carbon_pasteboard::write_single_item(
+                pasteboard.name.as_deref(),
+                &[
+                    (
+                        "com.trolltech.anymime.Rich Text Format",
+                        b"{\\rtf1\\ansi hello}\0",
+                    ),
+                    (UTF8_TEXT, b"hello"),
+                ],
+            ));
+            let rtf_read = pasteboard.read().expect("WPS RTF clipboard should read");
+            assert!(
+                rtf_read
+                    .representations
+                    .contains(&Representation::Rtf("{\\rtf1\\ansi hello}".into()))
             );
         });
     }
