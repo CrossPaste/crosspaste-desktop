@@ -14,7 +14,7 @@ use crosspaste_storage::paste::SqlPasteDao;
 
 use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
 use crate::net::response::{fail_response, fail_response_with, receive_json, success_response};
-use crate::routing::auth::{AuthorizedReceive, PairedRoutingState};
+use crate::routing::auth::{PairedChannelContext, PairedRoutingState, enforce_receive_channel};
 use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::paste_receive::{bind_peer, non_file_limit_bytes, store_live};
 use crate::sync::paste_sync_service::{PasteSyncService, RELAY_SEEN_HEADER};
@@ -119,9 +119,13 @@ pub fn paste_routing(routing: Arc<PasteRouting>) -> Router {
 
 async fn sync_paste(
     State(routing): State<Arc<PasteRouting>>,
-    AuthorizedReceive(peer): AuthorizedReceive,
+    ctx: PairedChannelContext,
     request: Request,
 ) -> Response {
+    let (peer, request) = match enforce_receive_channel(ctx, request).await {
+        Ok(authorized) => authorized,
+        Err(response) => return response,
+    };
     let headers = request.headers().clone();
     let push_mode = headers
         .get(push_headers::SYNC_MODE)

@@ -6,17 +6,25 @@
 //! and push endpoints.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::extract::FromRequestParts;
+use axum::body::Body;
+use axum::extract::{FromRequestParts, Request};
 use axum::http::HeaderValue;
 use axum::http::request::Parts;
 use axum::response::Response;
 use crosspaste_core::exception::StandardErrorCode;
+use futures_util::StreamExt;
 
 use crate::net::paste_client::{HEADER_SECURE, HEADER_TARGET_APP_INSTANCE_ID};
+use crate::net::plugin::encrypted_http_body::request_ciphertext_limit;
 use crate::net::response::{AppInstanceId, fail_response};
 use crate::net::tls::TransportContext;
 use crate::sync::sync_manager::SyncManager;
+
+/// Maximum time spent draining a rejected unencrypted body from an already-authorized peer/session
+/// before returning `400 DECRYPT_FAIL` so HTTP/1.1 does not trigger TCP RST mid-upload.
+const REJECTED_BODY_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// State interface shared by paired route groups (`PullRouting`, `PasteRouting`).
 pub(crate) trait PairedRoutingState: Send + Sync {
@@ -40,8 +48,100 @@ enum PeerPermission {
     PairedOnly,
     /// Peer must exist and have `allow_send == true`.
     AllowSend,
-    /// Peer must exist and have `allow_receive == true`.
-    AllowReceive,
+}
+
+/// Drains a rejected plaintext request body in O(1) memory (bounded by the route's ciphertext
+/// limit and [`REJECTED_BODY_DRAIN_TIMEOUT`]) before returning `400 DECRYPT_FAIL`. This prevents
+/// HTTP/1.1 from closing a socket with unread bytes in the kernel receive buffer (which emits TCP
+/// RST and can hide `DECRYPT_FAIL` from large-body clients retrying under `#5355`).
+pub(crate) async fn drain_rejected_body(body: Body, path: &str) {
+    let max_bytes = request_ciphertext_limit(path).max(0) as u64;
+    let mut stream = body.into_data_stream();
+    let mut drained: u64 = 0;
+    let _ = tokio::time::timeout(REJECTED_BODY_DRAIN_TIMEOUT, async {
+        while let Some(frame) = stream.next().await {
+            let Ok(frame) = frame else {
+                break;
+            };
+            drained = drained.saturating_add(frame.len() as u64);
+            if drained > max_bytes {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+/// Pre-parsed channel authorization context for body-bearing paired POST routes (`POST /sync/paste`,
+/// `POST /sync/file/push`, `POST /sync/icon/push/{source}`). Lets routes drain a rejected
+/// unencrypted body *only* after confirming the caller is an authorized paired peer/session while
+/// still rejecting unauthenticated/invalid requests with zero body reads.
+pub(crate) struct PairedChannelContext {
+    pub peer: String,
+    pub encrypt_satisfied: bool,
+    pub paired: bool,
+    pub allow_receive: bool,
+}
+
+impl<S: PairedRoutingState> FromRequestParts<Arc<S>> for PairedChannelContext {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<S>,
+    ) -> Result<Self, Self::Rejection> {
+        let AppInstanceId(peer) = AppInstanceId::from_request_parts(parts, state).await?;
+        let target_ok = parts
+            .headers
+            .get(HEADER_TARGET_APP_INSTANCE_ID)
+            .and_then(|value| value.to_str().ok())
+            == Some(state.app_instance_id());
+        if !target_ok {
+            return Err(fail_response(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID));
+        }
+        let encrypt_satisfied =
+            is_encrypt_sync_satisfied(parts, &peer, state.require_encrypt_sync());
+        let (paired, allow_receive) = match state.sync_manager().get_sync_handler(&peer) {
+            Some(handler) => (true, handler.current_sync_runtime_info().allow_receive),
+            None => (false, false),
+        };
+        Ok(Self {
+            peer,
+            encrypt_satisfied,
+            paired,
+            allow_receive,
+        })
+    }
+}
+
+/// Enforces `enableEncryptSync` + paired peer + `allow_receive` for body-bearing receive routes
+/// (`POST /sync/paste`, `POST /sync/icon/push/{source}`), draining the body in O(1) memory before
+/// replying `DECRYPT_FAIL` only when the caller is a paired peer permitted to send.
+pub(crate) async fn enforce_receive_channel(
+    ctx: PairedChannelContext,
+    request: Request,
+) -> Result<(String, Request), Response> {
+    if !ctx.encrypt_satisfied {
+        let path = request.uri().path().to_owned();
+        tracing::warn!(
+            caller = %ctx.peer,
+            %path,
+            "Rejected unencrypted paired sync request while enableEncryptSync is enabled"
+        );
+        if ctx.paired && ctx.allow_receive {
+            drain_rejected_body(request.into_body(), &path).await;
+        }
+        return Err(fail_response(StandardErrorCode::DECRYPT_FAIL));
+    }
+    if !ctx.paired {
+        return Err(fail_response(StandardErrorCode::NOT_FOUND_APP_INSTANCE_ID));
+    }
+    if !ctx.allow_receive {
+        return Err(fail_response(
+            StandardErrorCode::SYNC_NOT_ALLOW_RECEIVE_BY_USER,
+        ));
+    }
+    Ok((ctx.peer, request))
 }
 
 /// Returns whether a paired request satisfies the local `enableEncryptSync` policy:
@@ -105,13 +205,6 @@ async fn authorize_paired_channel<S: PairedRoutingState>(
                 ));
             }
         }
-        PeerPermission::AllowReceive => {
-            if !handler.current_sync_runtime_info().allow_receive {
-                return Err(fail_response(
-                    StandardErrorCode::SYNC_NOT_ALLOW_RECEIVE_BY_USER,
-                ));
-            }
-        }
     }
     Ok(caller)
 }
@@ -160,31 +253,9 @@ impl<S: PairedRoutingState> FromRequestParts<Arc<S>> for AuthorizedIconPull {
     }
 }
 
-/// Authorized paired receive request (`POST /sync/paste`, `POST /sync/icon/push/{source}`):
-/// requires target header, encryption channel policy, paired peer, and `allow_receive`.
-pub(crate) struct AuthorizedReceive(pub String);
-
-impl<S: PairedRoutingState> FromRequestParts<Arc<S>> for AuthorizedReceive {
-    type Rejection = Response;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &Arc<S>,
-    ) -> Result<Self, Self::Rejection> {
-        authorize_paired_channel(
-            parts,
-            state,
-            TargetHeaderMode::Required,
-            PeerPermission::AllowReceive,
-        )
-        .await
-        .map(Self)
-    }
-}
-
-/// Authorized paired push-session request (`POST /sync/file/push`,
-/// `POST /sync/paste/push/complete`): requires target header, encryption channel policy, and
-/// paired peer without re-checking `allow_receive` mid-session.
+/// Authorized paired push-session request (`POST /sync/paste/push/complete`): requires target
+/// header, encryption channel policy, and paired peer without re-checking `allow_receive`
+/// mid-session.
 pub(crate) struct AuthorizedPushSession(pub String);
 
 impl<S: PairedRoutingState> FromRequestParts<Arc<S>> for AuthorizedPushSession {

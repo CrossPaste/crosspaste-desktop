@@ -1598,5 +1598,118 @@ async fn encrypted_push_enforcement_rejects_plaintext_and_client_retries_and_cac
         b"mid-icon"
     );
 
+    // 4. Large (1 MiB) mid-session chunk uploads with uncached PushClientApi must reliably
+    //    receive DECRYPT_FAIL (no TCP RST) and retry encrypted 30/30 times, while an invalid
+    //    session token must still be rejected with zero body reads.
+    let large_payload = vec![0x5Au8; 1024 * 1024];
+    let large_file_dir = src_storage.path().join("large-src-files");
+    fs::create_dir_all(&large_file_dir).unwrap();
+    fs::write(large_file_dir.join("large.bin"), &large_payload).unwrap();
+    let large_files_item = create::files(
+        Vec::new(),
+        Some(large_file_dir.to_str().unwrap().into()),
+        vec!["large.bin".into()],
+        [(
+            "large.bin".into(),
+            FileInfoTree::File {
+                size: large_payload.len() as i64,
+                hash: "large.bin".into(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        None,
+    );
+    let large_paste = PasteData {
+        id: 103,
+        app_instance_id: sender.id().into(),
+        paste_type: PasteType::FILE.code,
+        size: large_files_item.size,
+        hash: large_files_item.hash.clone(),
+        paste_appear_item: Some(PasteItem::Files(large_files_item)),
+        ..PasteData::default()
+    };
+    config_manager
+        .update(|c| c.sync.enable_encrypt_sync = false)
+        .unwrap();
+    let large_prep = PushClientApi::new(
+        Arc::new(PasteClient::new(
+            sender.id().into(),
+            sender.secure_store.clone(),
+        )),
+        false,
+    );
+    let large_session = large_prep
+        .prepare_push(&large_paste, receiver.id(), &address)
+        .await
+        .unwrap();
+    config_manager
+        .update(|c| c.sync.enable_encrypt_sync = true)
+        .unwrap();
+
+    // Unencrypted request with a bad session token must NOT read its body before rejecting.
+    let direct_router = paste_routing(Arc::new(
+        PasteRouting::new(
+            receiver.id().into(),
+            manager.clone(),
+            recv_dao.clone(),
+            8,
+            sessions.clone(),
+        )
+        .with_config_manager(config_manager.clone()),
+    ))
+    .layer(axum::middleware::from_fn_with_state(
+        receiver.secure_store.clone(),
+        crate::net::plugin::server_encryption::server_encryption,
+    ));
+    let unread = futures_util::stream::poll_fn(
+        |_| -> std::task::Poll<Option<Result<axum::body::Bytes, std::io::Error>>> {
+            panic!("an unauthorized unencrypted upload must not read its body")
+        },
+    );
+    let bad_tok_req = Request::post(FILE_PUSH_PATH)
+        .header(HEADER_APP_INSTANCE_ID, sender.id())
+        .header(HEADER_TARGET_APP_INSTANCE_ID, receiver.id())
+        .header(headers::PASTE_ID, large_session.paste_id)
+        .header(headers::SESSION_TOKEN, "forged-token")
+        .header(headers::CHUNK_INDEX, 0)
+        .body(axum::body::Body::from_stream(unread))
+        .unwrap();
+    let bad_tok_resp = tower::ServiceExt::oneshot(direct_router, bad_tok_req)
+        .await
+        .unwrap();
+    assert_eq!(bad_tok_resp.status(), StatusCode::BAD_REQUEST);
+    let bad_tok_body = axum::body::to_bytes(bad_tok_resp.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<FailResponse>(&bad_tok_body)
+            .unwrap()
+            .error_code,
+        Code::DECRYPT_FAIL.code()
+    );
+
+    // 30 repeated uncached 1 MiB chunk uploads against the real PasteServer must all reliably
+    // receive DECRYPT_FAIL and retry encrypted without TCP RST / UnknownError.
+    for round in 0..30 {
+        let uncached_chunk_api = PushClientApi::new(
+            Arc::new(PasteClient::new(
+                sender.id().into(),
+                sender.secure_store.clone(),
+            )),
+            false,
+        );
+        uncached_chunk_api
+            .push_chunk(
+                &large_session,
+                0,
+                large_payload.clone(),
+                receiver.id(),
+                &address,
+            )
+            .await
+            .unwrap_or_else(|err| panic!("1 MiB chunk retry failed on round {round}: {err:?}"));
+    }
+
     manager.stop();
 }

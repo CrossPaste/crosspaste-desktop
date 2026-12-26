@@ -215,10 +215,20 @@ impl PasteSyncService {
                     seen.to_vec()
                 };
                 self.sessions
-                    .send_paste(id, paste, seen, self.live_encrypt(), is_extension)
+                    .send_paste(
+                        id,
+                        paste,
+                        seen,
+                        self.should_encrypt_for_peer(id),
+                        is_extension,
+                    )
                     .await
             }
         }
+    }
+
+    fn should_encrypt_for_peer(&self, peer: &str) -> bool {
+        self.live_encrypt() || self.client.peer_requires_encrypt_sync(peer)
     }
 
     async fn send_to_host_with_ws_fallback(
@@ -232,7 +242,13 @@ impl PasteSyncService {
         if self.has_valid_reverse_channel_cache(id, &address) {
             match self
                 .sessions
-                .send_paste(id, paste, seen.to_vec(), self.live_encrypt(), false)
+                .send_paste(
+                    id,
+                    paste,
+                    seen.to_vec(),
+                    self.should_encrypt_for_peer(id),
+                    false,
+                )
                 .await
             {
                 Ok(()) => return Ok(()),
@@ -265,8 +281,7 @@ impl PasteSyncService {
         }
         let use_tls = self.client.peer_uses_tls(id);
         let url = address.url_for_tls("sync/paste", use_tls);
-        let encrypted =
-            !use_tls && (self.live_encrypt() || self.client.peer_requires_encrypt_sync(id));
+        let encrypted = !use_tls && self.should_encrypt_for_peer(id);
         let send_http = |secure: bool| {
             let headers = headers.clone();
             let url = url.clone();
@@ -340,7 +355,13 @@ impl PasteSyncService {
         );
         match self
             .sessions
-            .send_paste(id, paste, seen.to_vec(), self.live_encrypt(), false)
+            .send_paste(
+                id,
+                paste,
+                seen.to_vec(),
+                self.should_encrypt_for_peer(id),
+                false,
+            )
             .await
         {
             Ok(()) => {
