@@ -4,21 +4,26 @@
 //! Pure state-transition decisions live in [`super::state_machine`]; this file drives the
 //! asynchronous network probes, persistence writes, and timers.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
+use crosspaste_core::dto::sync::HostInfo;
 use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
 
 use crate::net::HostAndPort;
 use crate::net::sync_api::{MAX_TRANSPORT_VERSION, VersionRelation};
-use crate::net::telnet_helper::FAST_TIMEOUT;
+use crate::net::telnet_helper::{FAST_TIMEOUT, SLOW_TIMEOUT, TelnetProbeOutcome};
 use crate::sync::sync_event::ResolveCallback;
 
+use super::candidate::CandidateEndpoint;
+use super::discovery::HostDiscoveryOutcome;
 use super::state_machine::{
-    AuthenticateDecision, ConnectedWsVerifyAction, DiscoverOutcome, ResolveEntryAction,
-    ResolveUnverifiedDecision, ToUnverifiedDecision, VerifyHeartbeatDecision,
-    apply_unconfirmed_commit_protection, decide_authenticate_outcome, decide_connected_ws_verify,
-    decide_discover_outcome, decide_extension_resolve, decide_resolve_entry,
-    decide_resolve_unverified_outcome, decide_to_unverified_outcome,
+    AuthenticateDecision, ConnectedWsVerifyAction, DiscoverOutcome, PinMismatchBootstrapOutcome,
+    PinMismatchIdentityVerdict, ResolveEntryAction, ResolveUnverifiedDecision,
+    ToUnverifiedDecision, VerifyHeartbeatDecision, apply_unconfirmed_commit_protection,
+    classify_pin_mismatch_bootstrap, classify_unpinned_v4_identity, decide_authenticate_outcome,
+    decide_connected_ws_verify, decide_discover_outcome, decide_extension_resolve,
+    decide_resolve_entry, decide_resolve_unverified_outcome, decide_to_unverified_outcome,
     decide_verify_heartbeat_outcome, should_check_inbound_ws_reverse_channel,
     should_retry_post_pairing_heartbeat, should_use_inbound_ws_reverse_channel,
 };
@@ -37,6 +42,14 @@ pub(super) enum TlsBootstrapOutcome {
     AlreadyUpgraded,
     Upgraded,
     FailedTransient,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidatePinRecovery {
+    Rotated(VersionRelation),
+    PeerNotPaired(VersionRelation),
+    Rejected { evict_discovered: bool },
+    Failed,
 }
 
 impl SyncResolver {
@@ -202,12 +215,26 @@ impl SyncResolver {
             return Ok(sync_state::DISCONNECTED);
         }
 
-        let discovered = self.discover_reachable_host(info).await;
+        let discovered = match self.discover_reachable_host(info).await {
+            HostDiscoveryOutcome::Reachable {
+                endpoint,
+                version_relation,
+            } => Some((endpoint, version_relation)),
+            HostDiscoveryOutcome::PinMismatch {
+                mismatched_endpoints,
+            } => {
+                return self
+                    .handle_pin_mismatch_discovery(info, &mismatched_endpoints, callback)
+                    .await;
+            }
+            HostDiscoveryOutcome::Unreachable => None,
+        };
         match decide_discover_outcome(discovered.as_ref().map(|(_, rel)| *rel), info.connect_state)
         {
             DiscoverOutcome::Unreachable {
                 persist_disconnected,
             } => {
+                self.clear_provisional_unverified_target(&info.app_instance_id);
                 if persist_disconnected {
                     tracing::info!(
                         "{} no reachable host, hostInfoList: {:?}",
@@ -220,30 +247,409 @@ impl SyncResolver {
                 Ok(sync_state::DISCONNECTED)
             }
             DiscoverOutcome::Incompatible { log_change } => {
-                let (host_info, version_relation) =
-                    discovered.expect("incompatible outcome carries discovered host");
+                let (endpoint, version_relation) =
+                    discovered.expect("incompatible outcome carries discovered endpoint");
                 callback.update_version_relation(version_relation);
-                let host = host_info.host_address;
-                let prefix = Some(host_info.network_prefix_length);
+                self.clear_provisional_unverified_target(&info.app_instance_id);
                 if log_change {
                     tracing::info!(
                         "{} version incompatible: {version_relation:?}",
                         info.app_instance_id
                     );
                 }
-                self.update_connect_state_at_async(info, sync_state::INCOMPATIBLE, &host, prefix)
+                if endpoint.from_discovery {
+                    self.update_connect_state_async(info, sync_state::INCOMPATIBLE)
+                        .await
+                } else {
+                    let host = endpoint.host_info.host_address;
+                    let prefix = Some(endpoint.host_info.network_prefix_length);
+                    self.update_connect_state_at_async(
+                        info,
+                        sync_state::INCOMPATIBLE,
+                        &host,
+                        prefix,
+                    )
                     .await
+                }
             }
             DiscoverOutcome::ProceedToAuthenticate => {
-                let (host_info, version_relation) =
-                    discovered.expect("proceed outcome carries discovered host");
+                let (endpoint, version_relation) =
+                    discovered.expect("proceed outcome carries discovered endpoint");
                 callback.update_version_relation(version_relation);
-                let host = host_info.host_address;
-                let prefix = Some(host_info.network_prefix_length);
-                tracing::info!("{} {host} to connecting", info.app_instance_id);
-                self.update_connect_state_at_async(info, sync_state::CONNECTING, &host, prefix)
+                if endpoint.from_discovery {
+                    tracing::info!(
+                        "{} {} (port {}) to connecting (from discovery)",
+                        info.app_instance_id,
+                        endpoint.host_info.host_address,
+                        endpoint.port
+                    );
+                    self.authenticate_endpoint(info, &endpoint, callback).await
+                } else {
+                    let host = endpoint.host_info.host_address;
+                    let prefix = Some(endpoint.host_info.network_prefix_length);
+                    tracing::info!("{} {host} to connecting", info.app_instance_id);
+                    self.update_connect_state_at_async(info, sync_state::CONNECTING, &host, prefix)
+                        .await?;
+                    self.authenticate(info, &host, prefix, callback).await
+                }
+            }
+        }
+    }
+
+    async fn evaluate_pin_mismatch_candidate(
+        &self,
+        app_instance_id: &str,
+        candidate: &CandidateEndpoint,
+    ) -> CandidatePinRecovery {
+        let host = &candidate.host_info.host_address;
+        let target_port = candidate.port;
+        if self.is_self_endpoint(host, target_port) {
+            return CandidatePinRecovery::Failed;
+        }
+        let Some(probe) = self
+            .telnet_helper
+            .probe_unpinned_tls_identity(host, target_port, SLOW_TIMEOUT)
+            .await
+        else {
+            return CandidatePinRecovery::Failed;
+        };
+        let telnet_result = &probe.telnet_result;
+        match classify_unpinned_v4_identity(
+            app_instance_id,
+            telnet_result.peer_app_instance_id.as_deref(),
+            telnet_result.max_transport_version,
+            telnet_result.version_relation,
+        ) {
+            PinMismatchIdentityVerdict::GhostIp => {
+                tracing::info!(
+                    "{app_instance_id} pin mismatch on {host}:{target_port} belongs to {:?} (ghost IP), skipping",
+                    telnet_result.peer_app_instance_id
+                );
+                return CandidatePinRecovery::Rejected {
+                    evict_discovered: candidate.from_discovery,
+                };
+            }
+            PinMismatchIdentityVerdict::DowngradeRefused => {
+                tracing::warn!(
+                    "{app_instance_id} pin mismatch host {host}:{target_port} does not advertise Protocol v4 ({:?}), refusing downgrade",
+                    telnet_result.max_transport_version
+                );
+                return CandidatePinRecovery::Rejected {
+                    evict_discovered: candidate.from_discovery,
+                };
+            }
+            PinMismatchIdentityVerdict::IncompatibleV4Peer(relation) => {
+                tracing::info!(
+                    "{app_instance_id} pin mismatch host {host}:{target_port} has incompatible version ({relation:?}), skipping"
+                );
+                return CandidatePinRecovery::Failed;
+            }
+            PinMismatchIdentityVerdict::EligibleV4Peer => {}
+        }
+
+        self.note_peer_v4_capable(app_instance_id);
+        let to = candidate.host_and_port();
+        let bootstrap_result = self
+            .sync_client_api
+            .bootstrap_tls_pin_with_override(app_instance_id, &to, Some(probe.observed_server_spki))
+            .await;
+        match classify_pin_mismatch_bootstrap(&bootstrap_result) {
+            PinMismatchBootstrapOutcome::Rotated => {
+                CandidatePinRecovery::Rotated(telnet_result.version_relation)
+            }
+            PinMismatchBootstrapOutcome::PeerNotPaired => {
+                CandidatePinRecovery::PeerNotPaired(telnet_result.version_relation)
+            }
+            PinMismatchBootstrapOutcome::Failed => {
+                tracing::warn!(
+                    peer = %app_instance_id,
+                    endpoint = %to,
+                    "TLS SPKI mismatch recovery did not verify ({:?}); keeping existing credentials",
+                    bootstrap_result.err()
+                );
+                CandidatePinRecovery::Failed
+            }
+        }
+    }
+
+    async fn complete_pin_rotation(
+        &self,
+        info: &SyncRuntimeInfo,
+        candidate: &CandidateEndpoint,
+        version_relation: VersionRelation,
+        callback: &ResolveCallback,
+    ) -> Result<i32> {
+        let app_instance_id = &info.app_instance_id;
+        let to = candidate.host_and_port();
+        tracing::info!(
+            peer = %app_instance_id,
+            endpoint = %to,
+            from_discovery = candidate.from_discovery,
+            "Rotated TLS SPKI pin via ECDH-authenticated bootstrap"
+        );
+        callback.update_version_relation(version_relation);
+        self.telnet_helper
+            .invalidate_endpoint_cache(&candidate.host_info.host_address, candidate.port);
+        self.ws_sessions().close_plaintext_peer(app_instance_id);
+        self.forget_last_advertised(app_instance_id);
+        if candidate.from_discovery {
+            // Refresh the provisional endpoint's TTL and keep it cached until the post-rotation
+            // heartbeat authenticates and persists the new endpoint to SQLite, so a transient
+            // first-heartbeat failure still retries the rotated port without needing a fresh mDNS
+            // broadcast.
+            self.record_discovered_pin_mismatches(app_instance_id, vec![candidate.clone()]);
+        } else {
+            let prefix = Some(candidate.host_info.network_prefix_length);
+            self.update_connect_state_at_async(
+                info,
+                sync_state::CONNECTING,
+                &candidate.host_info.host_address,
+                prefix,
+            )
+            .await?;
+        }
+        self.authenticate_endpoint(info, candidate, callback).await
+    }
+
+    /// Scans `candidates` strictly for an ECDH-authenticated certificate rotation (`Rotated`),
+    /// ignoring `PeerNotPaired` / `Failed` results so an open `UNVERIFIED` dialog is never
+    /// disturbed unless a candidate cryptographically proves shared key possession.
+    async fn try_rotate_pin_on_candidates(
+        &self,
+        info: &SyncRuntimeInfo,
+        candidates: &[CandidateEndpoint],
+        callback: &ResolveCallback,
+    ) -> Result<Option<i32>> {
+        let app_instance_id = &info.app_instance_id;
+        for candidate in candidates {
+            match self
+                .evaluate_pin_mismatch_candidate(app_instance_id, candidate)
+                .await
+            {
+                CandidatePinRecovery::Rotated(relation) => {
+                    return Ok(Some(
+                        self.complete_pin_rotation(info, candidate, relation, callback)
+                            .await?,
+                    ));
+                }
+                CandidatePinRecovery::Rejected { evict_discovered } => {
+                    if evict_discovered {
+                        self.remove_discovered_pin_mismatch(
+                            app_instance_id,
+                            &candidate.host_info.host_address,
+                            candidate.port,
+                        );
+                    }
+                }
+                CandidatePinRecovery::PeerNotPaired(_) | CandidatePinRecovery::Failed => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// Handles the case where all pinned candidate probes failed and at least one candidate
+    /// answered TLS with a mismatched SPKI fingerprint:
+    /// 1. Rejects Ghost IP reuse and protocol downgrades via anonymous TLS 1.3 `/sync/telnet`
+    ///    (zero plaintext fallback, no address-advertisement header).
+    /// 2. Scans **all** mismatched candidates for ECDH-authenticated 2-Step TLS Bootstrap
+    ///    (`Rotated`) before falling back to `PeerNotPaired` (`DECRYPT_FAIL`):
+    ///    - `Rotated`: peer proved shared ECDH key possession (`serverMac` valid) -> invalidates
+    ///      stale caches/pools, persists verified endpoint, and reconnects directly to
+    ///      `CONNECTED` + `wss://`.
+    ///    - `PeerNotPaired` (`DECRYPT_FAIL`): kept as fallback while remaining candidates are
+    ///      checked for rotation; if none authenticates, transitions to `UNVERIFIED` while
+    ///      **preserving** existing `CryptPublicKey`, `PeerTransportSecurity`
+    ///      (`min_transport_version >= 4`), and (for provisional discovery hints) SQLite
+    ///      `port`/`host_info_list` until authenticated re-pairing completes.
+    ///    - `Failed`: keeps existing credentials intact and stays `DISCONNECTED`.
+    async fn handle_pin_mismatch_discovery(
+        &self,
+        info: &SyncRuntimeInfo,
+        mismatched_endpoints: &[CandidateEndpoint],
+        callback: &ResolveCallback,
+    ) -> Result<i32> {
+        let app_instance_id = &info.app_instance_id;
+        let mut first_not_paired: Option<(&CandidateEndpoint, VersionRelation)> = None;
+
+        for candidate in mismatched_endpoints {
+            match self
+                .evaluate_pin_mismatch_candidate(app_instance_id, candidate)
+                .await
+            {
+                CandidatePinRecovery::Rotated(relation) => {
+                    return self
+                        .complete_pin_rotation(info, candidate, relation, callback)
+                        .await;
+                }
+                CandidatePinRecovery::PeerNotPaired(relation) => {
+                    if first_not_paired.is_none() {
+                        first_not_paired = Some((candidate, relation));
+                    }
+                }
+                CandidatePinRecovery::Rejected { evict_discovered } => {
+                    if evict_discovered {
+                        self.remove_discovered_pin_mismatch(
+                            app_instance_id,
+                            &candidate.host_info.host_address,
+                            candidate.port,
+                        );
+                    }
+                }
+                CandidatePinRecovery::Failed => {}
+            }
+        }
+
+        if let Some((fallback, relation)) = first_not_paired {
+            callback.update_version_relation(relation);
+            let to = fallback.host_and_port();
+            tracing::info!(
+                peer = %app_instance_id,
+                endpoint = %to,
+                provisional = fallback.from_discovery,
+                "Peer presented a new TLS certificate and reported not paired (DECRYPT_FAIL); entering UNVERIFIED while preserving existing credentials until re-pairing succeeds"
+            );
+            if fallback.from_discovery {
+                self.set_provisional_unverified_target(app_instance_id, fallback.clone());
+                if info.connect_state == sync_state::UNVERIFIED {
+                    return Ok(sync_state::UNVERIFIED);
+                }
+                return self
+                    .update_connect_state_async(info, sync_state::UNVERIFIED)
+                    .await;
+            }
+            self.clear_provisional_unverified_target(app_instance_id);
+            let prefix = Some(fallback.host_info.network_prefix_length);
+            if info.connect_state == sync_state::UNVERIFIED
+                && info.connect_host_address.as_deref()
+                    == Some(fallback.host_info.host_address.as_str())
+                && info.connect_network_prefix_length == prefix
+            {
+                return Ok(sync_state::UNVERIFIED);
+            }
+            return self
+                .update_connect_state_at_async(
+                    info,
+                    sync_state::UNVERIFIED,
+                    &fallback.host_info.host_address,
+                    prefix,
+                )
+                .await;
+        }
+
+        self.clear_provisional_unverified_target(app_instance_id);
+        if info.connect_state != sync_state::DISCONNECTED {
+            tracing::info!(
+                "{app_instance_id} no reachable host after pin-mismatch check, hostInfoList: {:?}",
+                info.host_info_list
+            );
+            self.update_connect_state_async(info, sync_state::DISCONNECTED)
+                .await?;
+        }
+        Ok(sync_state::DISCONNECTED)
+    }
+
+    async fn persist_authenticated_discovery_endpoint(
+        &self,
+        info: &SyncRuntimeInfo,
+        endpoint: &CandidateEndpoint,
+    ) -> Result<i32> {
+        let dao = self.sync_runtime_info_dao.clone();
+        let expected_create_time = info.create_time;
+        let peer_id = info.app_instance_id.clone();
+        let host_for_update = endpoint.host_info.clone();
+        let endpoint_port = endpoint.port;
+        tokio::task::spawn_blocking(move || {
+            let Some(current) = dao.get_sync_runtime_info(&peer_id)? else {
+                return Ok(sync_state::DISCONNECTED);
+            };
+            if current.create_time != expected_create_time {
+                return Ok(current.connect_state);
+            }
+            let updated =
+                dao.update_discovered_endpoint(&current, &host_for_update, endpoint_port)?;
+            if updated {
+                Ok(sync_state::CONNECTED)
+            } else {
+                Ok(dao
+                    .get_sync_runtime_info(&peer_id)?
+                    .map(|row| row.connect_state)
+                    .unwrap_or(sync_state::DISCONNECTED))
+            }
+        })
+        .await
+        .map_err(|e| super::blocking_join_error("authenticated endpoint update failed", e))?
+    }
+
+    async fn authenticate_endpoint(
+        &self,
+        info: &SyncRuntimeInfo,
+        endpoint: &CandidateEndpoint,
+        callback: &ResolveCallback,
+    ) -> Result<i32> {
+        let host = &endpoint.host_info.host_address;
+        let prefix = Some(endpoint.host_info.network_prefix_length);
+        if !endpoint.from_discovery {
+            return self.authenticate(info, host, prefix, callback).await;
+        }
+        let app_instance_id = &info.app_instance_id;
+        if !self.secure_store.exist_crypt_public_key(app_instance_id)? {
+            tracing::info!("{app_instance_id} no public key");
+            self.clear_provisional_unverified_target(app_instance_id);
+            return self
+                .update_connect_state_async(info, sync_state::DISCONNECTED)
+                .await;
+        }
+        let heartbeat_state = self
+            .heartbeat_with_pairing_grace(host, endpoint.port, app_instance_id, callback)
+            .await;
+        match decide_authenticate_outcome(heartbeat_state) {
+            AuthenticateDecision::MarkConnectedAndUpgradeWs => {
+                tracing::info!(
+                    "heartbeat success {app_instance_id} {host} {} (from discovery)",
+                    endpoint.port
+                );
+                let state = self
+                    .persist_authenticated_discovery_endpoint(info, endpoint)
                     .await?;
-                self.authenticate(info, &host, prefix, callback).await
+                if state == sync_state::CONNECTED {
+                    self.clear_discovered_pin_mismatches(app_instance_id);
+                    self.clear_provisional_unverified_target(app_instance_id);
+                    let connected_info = SyncRuntimeInfo {
+                        port: i32::from(endpoint.port),
+                        connect_host_address: Some(host.clone()),
+                        connect_network_prefix_length: prefix,
+                        connect_state: sync_state::CONNECTED,
+                        ..info.clone()
+                    };
+                    self.attempt_websocket_upgrade(&connected_info, host);
+                }
+                Ok(state)
+            }
+            AuthenticateDecision::RevokeKeyAndToUnverified => {
+                tracing::info!(
+                    "heartbeat key mismatch {app_instance_id} on provisional endpoint {host}:{}, re-authenticating",
+                    endpoint.port
+                );
+                let store = self.secure_store.clone();
+                let peer_id = app_instance_id.to_owned();
+                tokio::task::spawn_blocking(move || store.delete_crypt_public_key(&peer_id))
+                    .await
+                    .map_err(|e| {
+                        super::blocking_join_error("delete_crypt_public_key worker failed", e)
+                    })??;
+                self.clear_provisional_unverified_target(app_instance_id);
+                self.update_connect_state_async(info, sync_state::DISCONNECTED)
+                    .await
+            }
+            AuthenticateDecision::MarkIncompatible => {
+                self.clear_provisional_unverified_target(app_instance_id);
+                self.update_connect_state_async(info, sync_state::INCOMPATIBLE)
+                    .await
+            }
+            AuthenticateDecision::MarkDisconnected => {
+                self.clear_provisional_unverified_target(app_instance_id);
+                self.update_connect_state_async(info, sync_state::DISCONNECTED)
+                    .await
             }
         }
     }
@@ -270,6 +676,8 @@ impl SyncResolver {
                 let state = self
                     .update_connect_state_at_async(info, sync_state::CONNECTED, host, prefix)
                     .await?;
+                self.clear_discovered_pin_mismatches(app_instance_id);
+                self.clear_provisional_unverified_target(app_instance_id);
                 self.attempt_websocket_upgrade(info, host);
                 Ok(state)
             }
@@ -356,29 +764,320 @@ impl SyncResolver {
         info: &SyncRuntimeInfo,
         callback: &ResolveCallback,
     ) -> Result<i32> {
+        let stored_port = port(info);
+        // Pairing v3 saves the peer's key outside the resolver, and SPKI-mismatch recovery
+        // preserves existing credentials while waiting for re-pairing.
+        if self
+            .secure_store
+            .exist_crypt_public_key(&info.app_instance_id)?
+        {
+            let is_ratcheted = self
+                .secure_store
+                .peer_min_transport_version(&info.app_instance_id)?
+                >= MAX_TRANSPORT_VERSION;
+            if is_ratcheted {
+                let current_target = if let Some(provisional) =
+                    self.provisional_unverified_target(&info.app_instance_id)
+                {
+                    provisional
+                } else if let Some(host) = &info.connect_host_address {
+                    CandidateEndpoint::from_stored(
+                        HostInfo {
+                            network_prefix_length: info
+                                .connect_network_prefix_length
+                                .unwrap_or(if host.contains(':') { 128 } else { 32 }),
+                            host_address: host.clone(),
+                            last_seen: 0,
+                        },
+                        stored_port,
+                    )
+                } else {
+                    return self
+                        .update_connect_state_async(info, sync_state::DISCONNECTED)
+                        .await;
+                };
+
+                let current_host = &current_target.host_info.host_address;
+                let current_port = current_target.port;
+                if self.is_self_endpoint(current_host, current_port) {
+                    self.clear_provisional_unverified_target(&info.app_instance_id);
+                    return self
+                        .update_connect_state_async(info, sync_state::DISCONNECTED)
+                        .await;
+                }
+
+                return match self
+                    .telnet_helper
+                    .probe_host(
+                        current_host,
+                        current_port,
+                        Some(&info.app_instance_id),
+                        FAST_TIMEOUT,
+                    )
+                    .await
+                {
+                    TelnetProbeOutcome::Success(result) => {
+                        if self.telnet_identity_accepted(&result, &info.app_instance_id) {
+                            self.note_telnet_v4_capability(&info.app_instance_id, &result);
+                            callback.update_version_relation(result.version_relation);
+                            if result.version_relation == VersionRelation::EqualTo {
+                                self.authenticate_endpoint(info, &current_target, callback)
+                                    .await
+                            } else {
+                                self.clear_provisional_unverified_target(&info.app_instance_id);
+                                if current_target.from_discovery {
+                                    self.update_connect_state_async(info, sync_state::INCOMPATIBLE)
+                                        .await
+                                } else {
+                                    self.update_connect_state_at_async(
+                                        info,
+                                        sync_state::INCOMPATIBLE,
+                                        current_host,
+                                        info.connect_network_prefix_length,
+                                    )
+                                    .await
+                                }
+                            }
+                        } else {
+                            self.clear_provisional_unverified_target(&info.app_instance_id);
+                            self.update_connect_state_async(info, sync_state::DISCONNECTED)
+                                .await
+                        }
+                    }
+                    TelnetProbeOutcome::PinMismatch => {
+                        // Priority 1: strictly probe any remaining known (DB and provisional
+                        // discovery) addresses with our original pinned SPKI so an authentic
+                        // returning/multi-address peer auto-recovers directly to CONNECTED.
+                        let exclude_db_host =
+                            (current_port == stored_port).then_some(current_host.as_str());
+                        let mut other_db_candidates =
+                            self.ranked_candidate_hosts_for(info, exclude_db_host);
+                        if stored_port > 0
+                            && let Some(stored_connect_host) = &info.connect_host_address
+                            && exclude_db_host != Some(stored_connect_host.as_str())
+                            && !self.is_self_endpoint(stored_connect_host, stored_port)
+                            && !other_db_candidates
+                                .iter()
+                                .any(|h| h.host_address == *stored_connect_host)
+                        {
+                            other_db_candidates.push(HostInfo {
+                                network_prefix_length: info
+                                    .connect_network_prefix_length
+                                    .unwrap_or(if stored_connect_host.contains(':') {
+                                        128
+                                    } else {
+                                        32
+                                    }),
+                                host_address: stored_connect_host.clone(),
+                                last_seen: 0,
+                            });
+                        }
+
+                        let mut already_probed: HashSet<(String, u16)> = HashSet::new();
+                        already_probed.insert((current_host.clone(), current_port));
+                        for candidate in &other_db_candidates {
+                            already_probed.insert((candidate.host_address.clone(), stored_port));
+                        }
+
+                        let other_outcome = if !other_db_candidates.is_empty() && stored_port > 0 {
+                            Some(
+                                self.telnet_helper
+                                    .switch_host_detailed(
+                                        &other_db_candidates,
+                                        stored_port,
+                                        Some(&info.app_instance_id),
+                                        SLOW_TIMEOUT,
+                                    )
+                                    .await,
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some((matched_host, matched_result)) =
+                            other_outcome.as_ref().and_then(|o| o.matched.clone())
+                            && self.telnet_identity_accepted(&matched_result, &info.app_instance_id)
+                        {
+                            self.note_telnet_v4_capability(&info.app_instance_id, &matched_result);
+                            callback.update_version_relation(matched_result.version_relation);
+                            let matched_prefix = Some(matched_host.network_prefix_length);
+                            self.clear_provisional_unverified_target(&info.app_instance_id);
+                            return if matched_result.version_relation == VersionRelation::EqualTo {
+                                tracing::info!(
+                                    "{} authentic pinned peer recovered on {}:{stored_port} while old host {current_host}:{current_port} had SPKI mismatch",
+                                    info.app_instance_id,
+                                    matched_host.host_address
+                                );
+                                self.authenticate(
+                                    info,
+                                    &matched_host.host_address,
+                                    matched_prefix,
+                                    callback,
+                                )
+                                .await
+                            } else {
+                                self.update_connect_state_at_async(
+                                    info,
+                                    sync_state::INCOMPATIBLE,
+                                    &matched_host.host_address,
+                                    matched_prefix,
+                                )
+                                .await
+                            };
+                        }
+
+                        let (disc_match, disc_mismatched) = self
+                            .probe_discovered_pin_mismatches(
+                                &info.app_instance_id,
+                                &already_probed,
+                                SLOW_TIMEOUT,
+                            )
+                            .await;
+                        if let Some((matched_ep, matched_result)) = disc_match {
+                            self.note_telnet_v4_capability(&info.app_instance_id, &matched_result);
+                            callback.update_version_relation(matched_result.version_relation);
+                            return if matched_result.version_relation == VersionRelation::EqualTo {
+                                tracing::info!(
+                                    "{} authentic pinned peer recovered on discovered {}:{} while old host {current_host}:{current_port} had SPKI mismatch",
+                                    info.app_instance_id,
+                                    matched_ep.host_info.host_address,
+                                    matched_ep.port
+                                );
+                                self.authenticate_endpoint(info, &matched_ep, callback)
+                                    .await
+                            } else {
+                                self.clear_provisional_unverified_target(&info.app_instance_id);
+                                self.update_connect_state_async(info, sync_state::INCOMPATIBLE)
+                                    .await
+                            };
+                        }
+
+                        // Priority 2: if any alternate candidate presented a new certificate,
+                        // attempt ECDH-authenticated cert rotation so a legitimately rotated peer
+                        // on a second address/port auto-heals even while the old address keeps
+                        // returning DECRYPT_FAIL. Unauthenticated alternates are ignored so any
+                        // open UNVERIFIED dialog stays undisturbed.
+                        let mut other_mismatched: Vec<CandidateEndpoint> = Vec::new();
+                        let mut seen_other: HashSet<(String, u16)> = HashSet::new();
+                        if let Some(outcome) = other_outcome {
+                            for host_info in outcome.pin_mismatched_hosts {
+                                if seen_other.insert((host_info.host_address.clone(), stored_port))
+                                {
+                                    other_mismatched.push(CandidateEndpoint::from_stored(
+                                        host_info,
+                                        stored_port,
+                                    ));
+                                }
+                            }
+                        }
+                        for ep in disc_mismatched {
+                            if seen_other.insert((ep.host_info.host_address.clone(), ep.port)) {
+                                other_mismatched.push(ep);
+                            }
+                        }
+                        if !other_mismatched.is_empty()
+                            && let Some(rotated_state) = self
+                                .try_rotate_pin_on_candidates(info, &other_mismatched, callback)
+                                .await?
+                        {
+                            return Ok(rotated_state);
+                        }
+
+                        // Priority 3: verify the current UNVERIFIED target is still online with an
+                        // eligible Protocol v4 identity before staying UNVERIFIED.
+                        let Some(unpinned) = self
+                            .telnet_helper
+                            .probe_unpinned_tls_identity(current_host, current_port, SLOW_TIMEOUT)
+                            .await
+                        else {
+                            self.clear_provisional_unverified_target(&info.app_instance_id);
+                            return self
+                                .update_connect_state_async(info, sync_state::DISCONNECTED)
+                                .await;
+                        };
+                        match classify_unpinned_v4_identity(
+                            &info.app_instance_id,
+                            unpinned.telnet_result.peer_app_instance_id.as_deref(),
+                            unpinned.telnet_result.max_transport_version,
+                            unpinned.telnet_result.version_relation,
+                        ) {
+                            PinMismatchIdentityVerdict::EligibleV4Peer => {
+                                callback.update_version_relation(
+                                    unpinned.telnet_result.version_relation,
+                                );
+                                // Peer is still online with the new SPKI — stay UNVERIFIED
+                                // without disturbing an open pairing dialog.
+                                Ok(info.connect_state)
+                            }
+                            PinMismatchIdentityVerdict::IncompatibleV4Peer(relation) => {
+                                callback.update_version_relation(relation);
+                                self.clear_provisional_unverified_target(&info.app_instance_id);
+                                if current_target.from_discovery {
+                                    self.update_connect_state_async(info, sync_state::INCOMPATIBLE)
+                                        .await
+                                } else {
+                                    self.update_connect_state_at_async(
+                                        info,
+                                        sync_state::INCOMPATIBLE,
+                                        current_host,
+                                        info.connect_network_prefix_length,
+                                    )
+                                    .await
+                                }
+                            }
+                            PinMismatchIdentityVerdict::GhostIp
+                            | PinMismatchIdentityVerdict::DowngradeRefused => {
+                                if current_target.from_discovery {
+                                    self.remove_discovered_pin_mismatch(
+                                        &info.app_instance_id,
+                                        current_host,
+                                        current_port,
+                                    );
+                                }
+                                self.clear_provisional_unverified_target(&info.app_instance_id);
+                                self.update_connect_state_async(info, sync_state::DISCONNECTED)
+                                    .await
+                            }
+                        }
+                    }
+                    TelnetProbeOutcome::Failed => {
+                        // Current UNVERIFIED host is gone (e.g. moved networks back to the
+                        // authentic pinned peer on a different IP): clear provisional target and
+                        // run normal discovery so preserved credentials can reconnect automatically.
+                        self.clear_provisional_unverified_target(&info.app_instance_id);
+                        self.discover_and_connect(info, callback).await
+                    }
+                };
+            }
+            let Some(host) = &info.connect_host_address else {
+                return self
+                    .update_connect_state_async(info, sync_state::DISCONNECTED)
+                    .await;
+            };
+            if self.is_self_endpoint(host, stored_port) {
+                return self
+                    .update_connect_state_async(info, sync_state::DISCONNECTED)
+                    .await;
+            }
+            return self
+                .authenticate(info, host, info.connect_network_prefix_length, callback)
+                .await;
+        }
+
+        self.clear_provisional_unverified_target(&info.app_instance_id);
         let Some(host) = &info.connect_host_address else {
             return self
                 .update_connect_state_async(info, sync_state::DISCONNECTED)
                 .await;
         };
-        let target_port = port(info);
-        if self.is_self_endpoint(host, target_port) {
+        if self.is_self_endpoint(host, stored_port) {
             return self
                 .update_connect_state_async(info, sync_state::DISCONNECTED)
                 .await;
         }
         let prefix = info.connect_network_prefix_length;
-        // Pairing v3 saves the peer's key outside the resolver; the refresh that follows
-        // finds the device still UNVERIFIED.
-        if self
-            .secure_store
-            .exist_crypt_public_key(&info.app_instance_id)?
-        {
-            return self.authenticate(info, host, prefix, callback).await;
-        }
         let telnet = self
             .telnet_helper
-            .telnet_for_peer(host, target_port, Some(&info.app_instance_id), FAST_TIMEOUT)
+            .telnet_for_peer(host, stored_port, Some(&info.app_instance_id), FAST_TIMEOUT)
             .await;
         let identity_accepted = telnet
             .as_ref()

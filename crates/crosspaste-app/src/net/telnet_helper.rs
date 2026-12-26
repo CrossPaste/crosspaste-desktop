@@ -1,20 +1,22 @@
 //! Port of Kotlin `TelnetHelper` and `TelnetResult`: probing a peer's `/sync/telnet` for its
 //! protocol version and identity, one address or a race over several.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crosspaste_core::dto::sync::HostInfo;
 use crosspaste_core::net::sync_info_header;
+use crosspaste_crypto::SpkiSha256;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::net::HostAndPort;
+use crate::net::client_error::ClientApiError;
 use crate::net::network_interface::NetworkInterfaceService;
-use crate::net::paste_client::{HEADER_APP_INSTANCE_ID, PasteClient, TlsProbeError};
+use crate::net::paste_client::{HEADER_APP_INSTANCE_ID, PasteClient, PasteResponse, TlsProbeError};
 use crate::net::sync_api::{
     HEADER_MAX_TRANSPORT_VERSION, MAX_TRANSPORT_VERSION, VersionRelation, parse_version_relation,
 };
@@ -54,6 +56,31 @@ impl TelnetResult {
     }
 }
 
+/// Detailed outcome of a single `/sync/telnet` probe used internally by
+/// [`crate::sync::sync_resolver::SyncResolver`] to distinguish an unreachable endpoint from a
+/// live TLS server whose certificate SPKI does not match the currently pinned fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TelnetProbeOutcome {
+    Success(TelnetResult),
+    PinMismatch,
+    Failed,
+}
+
+/// Detailed outcome of racing candidate hosts in [`TelnetHelper::switch_host_detailed`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct SwitchHostOutcome {
+    pub(crate) matched: Option<(HostInfo, TelnetResult)>,
+    pub(crate) pin_mismatched_hosts: Vec<HostInfo>,
+}
+
+/// Result of an anonymous unpinned TLS 1.3 `/sync/telnet` diagnostic probe invoked only after
+/// pinned probes failed with [`TelnetProbeOutcome::PinMismatch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnpinnedTlsProbeResult {
+    pub(crate) telnet_result: TelnetResult,
+    pub(crate) observed_server_spki: SpkiSha256,
+}
+
 pub struct TelnetHelper {
     advertiser: SyncInfoAdvertiser,
     paste_client: Arc<PasteClient>,
@@ -90,41 +117,84 @@ impl TelnetHelper {
         expected_app_instance_id: Option<&str>,
         timeout: Duration,
     ) -> Option<(HostInfo, TelnetResult)> {
+        self.switch_host_detailed(host_info_list, port, expected_app_instance_id, timeout)
+            .await
+            .matched
+    }
+
+    /// Probes every address in parallel, returning either the first identity-accepted match or
+    /// the subset of hosts (preserving input priority order) whose pinned TLS handshake failed
+    /// with SPKI pin mismatch.
+    pub(crate) async fn switch_host_detailed(
+        &self,
+        host_info_list: &[HostInfo],
+        port: u16,
+        expected_app_instance_id: Option<&str>,
+        timeout: Duration,
+    ) -> SwitchHostOutcome {
         if host_info_list.is_empty() {
-            return None;
+            return SwitchHostOutcome::default();
         }
+        let mismatched_indices = Mutex::new(BTreeSet::<usize>::new());
         let mut probes: FuturesUnordered<_> = host_info_list
             .iter()
-            .map(|host_info| async move {
-                let result = self
-                    .telnet_for_peer(
+            .enumerate()
+            .map(|(index, host_info)| async move {
+                let outcome = self
+                    .probe_host(
                         &host_info.host_address,
                         port,
                         expected_app_instance_id,
                         timeout,
                     )
                     .await;
-                (host_info, result)
+                (index, host_info, outcome)
             })
             .collect();
         let race = async {
-            while let Some((host_info, result)) = probes.next().await {
-                let Some(result) = result else { continue };
-                // Filtered inside the race: a reachable device with the wrong identity must
-                // not win over the right one.
-                if result.identity_accepted(expected_app_instance_id) {
-                    return Some((host_info.clone(), result));
+            while let Some((index, host_info, outcome)) = probes.next().await {
+                match outcome {
+                    TelnetProbeOutcome::Success(result) => {
+                        // Filtered inside the race: a reachable device with the wrong identity must
+                        // not win over the right one.
+                        if result.identity_accepted(expected_app_instance_id) {
+                            return Some((host_info.clone(), result));
+                        }
+                        tracing::info!(
+                            "switchHost skip {}:{port} identity mismatch ({:?} != {:?})",
+                            host_info.host_address,
+                            result.peer_app_instance_id,
+                            expected_app_instance_id
+                        );
+                    }
+                    TelnetProbeOutcome::PinMismatch => {
+                        mismatched_indices
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(index);
+                    }
+                    TelnetProbeOutcome::Failed => {}
                 }
-                tracing::info!(
-                    "switchHost skip {}:{port} identity mismatch ({:?} != {:?})",
-                    host_info.host_address,
-                    result.peer_app_instance_id,
-                    expected_app_instance_id
-                );
             }
             None
         };
-        tokio::time::timeout(timeout, race).await.ok().flatten()
+        if let Some(matched) = tokio::time::timeout(timeout, race).await.ok().flatten() {
+            return SwitchHostOutcome {
+                matched: Some(matched),
+                pin_mismatched_hosts: Vec::new(),
+            };
+        }
+        let indices = mismatched_indices
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        let pin_mismatched_hosts = indices
+            .into_iter()
+            .filter_map(|index| host_info_list.get(index).cloned())
+            .collect();
+        SwitchHostOutcome {
+            matched: None,
+            pin_mismatched_hosts,
+        }
     }
 
     /// Probes one address without a known expected peer ID. `None` when it does not answer 200
@@ -149,6 +219,24 @@ impl TelnetHelper {
         expected_app_instance_id: Option<&str>,
         timeout: Duration,
     ) -> Option<TelnetResult> {
+        match self
+            .probe_host(host_address, port, expected_app_instance_id, timeout)
+            .await
+        {
+            TelnetProbeOutcome::Success(result) => Some(result),
+            TelnetProbeOutcome::PinMismatch | TelnetProbeOutcome::Failed => None,
+        }
+    }
+
+    /// Internal detailed counterpart to [`Self::telnet_for_peer`] distinguishing TLS SPKI pin
+    /// mismatch from unreachable/failed probes while preserving strict pinned-only behavior.
+    pub(crate) async fn probe_host(
+        &self,
+        host_address: &str,
+        port: u16,
+        expected_app_instance_id: Option<&str>,
+        timeout: Duration,
+    ) -> TelnetProbeOutcome {
         self.probe(host_address, port, expected_app_instance_id, timeout, true)
             .await
     }
@@ -159,12 +247,13 @@ impl TelnetHelper {
         self.probe_endpoint_for_peer(address, None).await
     }
 
-    /// Check the version for `expected_app_instance_id` without sending another discovery hint.
-    pub async fn probe_endpoint_for_peer(
+    /// Internal detailed counterpart to [`Self::probe_endpoint_for_peer`] that distinguishes
+    /// TLS SPKI pin mismatch from unreachable/failed probes without advertising back.
+    pub(crate) async fn probe_endpoint_detailed(
         &self,
         address: &HostAndPort,
         expected_app_instance_id: Option<&str>,
-    ) -> Option<TelnetResult> {
+    ) -> TelnetProbeOutcome {
         self.probe(
             &address.host,
             address.port,
@@ -173,6 +262,65 @@ impl TelnetHelper {
             false,
         )
         .await
+    }
+
+    /// Check the version for `expected_app_instance_id` without sending another discovery hint.
+    pub async fn probe_endpoint_for_peer(
+        &self,
+        address: &HostAndPort,
+        expected_app_instance_id: Option<&str>,
+    ) -> Option<TelnetResult> {
+        match self
+            .probe_endpoint_detailed(address, expected_app_instance_id)
+            .await
+        {
+            TelnetProbeOutcome::Success(result) => Some(result),
+            TelnetProbeOutcome::PinMismatch | TelnetProbeOutcome::Failed => None,
+        }
+    }
+
+    /// Anonymous TLS 1.3 `/sync/telnet` diagnostic probe with **zero plaintext fallback**,
+    /// **no client certificate**, and **no address-advertisement header**. Used strictly after
+    /// pinned probes failed with [`TelnetProbeOutcome::PinMismatch`] to separate Ghost IP reuse
+    /// from a peer that reinstalled or rotated its TLS identity while keeping the same
+    /// `appInstanceId`.
+    pub(crate) async fn probe_unpinned_tls_identity(
+        &self,
+        host_address: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Option<UnpinnedTlsProbeResult> {
+        let host_and_port = HostAndPort::new(host_address, port);
+        let https_url = host_and_port.https_url("sync/telnet");
+        let (response, observed_server_spki) = match self
+            .paste_client
+            .get_unpinned_tls_with_spki(&https_url, HeaderMap::new(), false, timeout)
+            .await
+        {
+            Ok(res) => res,
+            Err(e) => {
+                tracing::debug!(
+                    "Unpinned TLS identity probe failed for {host_address}:{port}: {e:?}"
+                );
+                return None;
+            }
+        };
+        let telnet_result = parse_telnet_response(&response, &host_and_port, true)?;
+        Some(UnpinnedTlsProbeResult {
+            telnet_result,
+            observed_server_spki,
+        })
+    }
+
+    /// Clears cached plaintext-fallback and return-address advertisement state for `host:port`
+    /// (invoked after TLS SPKI pin rotation so subsequent probes start clean).
+    pub(crate) fn invalidate_endpoint_cache(&self, host_address: &str, port: u16) {
+        let endpoint = HostAndPort::new(host_address, port);
+        self.forget_plaintext(&endpoint);
+        self.last_advertised
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&endpoint);
     }
 
     fn is_cached_plaintext(&self, endpoint: &HostAndPort, now: tokio::time::Instant) -> bool {
@@ -227,7 +375,7 @@ impl TelnetHelper {
         expected_app_instance_id: Option<&str>,
         timeout: Duration,
         advertise: bool,
-    ) -> Option<TelnetResult> {
+    ) -> TelnetProbeOutcome {
         let host_and_port = HostAndPort::new(host_address, port);
         // Tell the peer where to reach this device back: only the address(es) on its subnet,
         // and only when they differ from what it was last told. Best-effort: a missing hint
@@ -270,9 +418,15 @@ impl TelnetHelper {
                 .await
             {
                 Ok(response) => (response, true, false),
+                Err(ClientApiError::TlsPinMismatch) => {
+                    tracing::info!(
+                        "telnet {host_address}:{port} rejected due to TLS SPKI pin mismatch"
+                    );
+                    return TelnetProbeOutcome::PinMismatch;
+                }
                 Err(e) => {
                     tracing::debug!("pinned TLS telnet {host_address} fail: {e:?}");
-                    return None;
+                    return TelnetProbeOutcome::Failed;
                 }
             }
         } else {
@@ -286,12 +440,12 @@ impl TelnetHelper {
                 Ok(resolved) => resolved,
                 Err(e) => {
                     tracing::debug!("telnet {host_address} resolve fail: {e:?}");
-                    return None;
+                    return TelnetProbeOutcome::Failed;
                 }
             };
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return None;
+                return TelnetProbeOutcome::Failed;
             }
             let https_url = host_and_port.https_url("sync/telnet");
             let http_url = host_and_port.url("sync/telnet");
@@ -304,19 +458,16 @@ impl TelnetHelper {
                     Ok(response) if response.status != StatusCode::UPGRADE_REQUIRED => {
                         (response, false, false)
                     }
-                    Err(
-                        crate::net::client_api::ClientApiError::ConnectionRefused
-                        | crate::net::client_api::ClientApiError::RequestTimeout,
-                    ) => {
+                    Err(ClientApiError::ConnectionRefused | ClientApiError::RequestTimeout) => {
                         self.forget_plaintext(&host_and_port);
-                        return None;
+                        return TelnetProbeOutcome::Failed;
                     }
                     Ok(_) | Err(_) => {
                         self.forget_plaintext(&host_and_port);
                         let remaining =
                             deadline.saturating_duration_since(tokio::time::Instant::now());
                         if remaining.is_zero() {
-                            return None;
+                            return TelnetProbeOutcome::Failed;
                         }
                         match self
                             .paste_client
@@ -328,7 +479,7 @@ impl TelnetHelper {
                             Ok(response) => (response, true, false),
                             Err(e) => {
                                 tracing::debug!("telnet {host_address} TLS retry fail: {e:?}");
-                                return None;
+                                return TelnetProbeOutcome::Failed;
                             }
                         }
                     }
@@ -355,13 +506,23 @@ impl TelnetHelper {
                 {
                     Ok(response) => (response, true, false),
                     Err(TlsProbeError::FallbackEligible(tls_err)) => {
+                        if expected_app_instance_id
+                            .is_some_and(|peer| self.paste_client.peer_uses_tls(peer))
+                        {
+                            tracing::warn!(
+                                peer = ?expected_app_instance_id,
+                                endpoint = %host_and_port,
+                                "Aborted plaintext telnet fallback: peer ratcheted to TLS v4 mid-probe"
+                            );
+                            return TelnetProbeOutcome::Failed;
+                        }
                         tracing::debug!(
                             "telnet TLS-First {host_address} fell back to plaintext: {tls_err:?}"
                         );
                         let remaining =
                             deadline.saturating_duration_since(tokio::time::Instant::now());
                         if remaining.is_zero() {
-                            return None;
+                            return TelnetProbeOutcome::Failed;
                         }
                         match self
                             .paste_client
@@ -371,61 +532,44 @@ impl TelnetHelper {
                             Ok(response) => (response, false, true),
                             Err(e) => {
                                 tracing::debug!("telnet {host_address} plaintext fail: {e:?}");
-                                return None;
+                                return TelnetProbeOutcome::Failed;
                             }
                         }
                     }
                     Err(TlsProbeError::Terminal(e)) => {
                         tracing::debug!("telnet {host_address} fail: {e:?}");
-                        return None;
+                        return TelnetProbeOutcome::Failed;
                     }
                 }
             }
         };
 
-        // A 200 is the norm on every poll; any other status means the host answered
-        // abnormally, which "no reachable host" alone would hide.
-        if response.status == StatusCode::OK {
-            tracing::debug!(
-                "telnet status {} {host_and_port} (tls={used_tls})",
-                response.status
-            );
-        } else {
-            tracing::info!(
-                "telnet status {} {host_and_port} (tls={used_tls})",
-                response.status
-            );
-            return None;
-        }
-        let version_relation = parse_version_relation(&response.body)?;
-        let peer_app_instance_id = response
-            .headers
-            .get(HEADER_APP_INSTANCE_ID)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let max_transport_version = response
-            .headers
-            .get(HEADER_MAX_TRANSPORT_VERSION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<i32>().ok());
+        let Some(result) = parse_telnet_response(&response, &host_and_port, used_tls) else {
+            return TelnetProbeOutcome::Failed;
+        };
 
         // Defense in depth: even when `expected_app_instance_id` was not provided, never accept
         // a plaintext telnet response from a peer already ratcheted to Protocol v4 TLS.
         if !used_tls
-            && peer_app_instance_id
+            && result
+                .peer_app_instance_id
                 .as_deref()
                 .is_some_and(|peer| self.paste_client.peer_uses_tls(peer))
         {
             tracing::warn!(
-                peer = ?peer_app_instance_id,
+                peer = ?result.peer_app_instance_id,
                 endpoint = %host_and_port,
                 "Rejected plaintext telnet response from TLS-ratcheted peer"
             );
             self.forget_plaintext(&host_and_port);
-            return None;
+            return TelnetProbeOutcome::Failed;
         }
 
-        if used_tls || max_transport_version.is_some_and(|v| v >= MAX_TRANSPORT_VERSION) {
+        if used_tls
+            || result
+                .max_transport_version
+                .is_some_and(|v| v >= MAX_TRANSPORT_VERSION)
+        {
             self.forget_plaintext(&host_and_port);
         } else if from_tls_fallback {
             // Set the TTL only on an actual TLS-First -> HTTP fallback; cache hits must preserve
@@ -440,13 +584,46 @@ impl TelnetHelper {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(host_and_port, advertise_host_info);
         }
-        Some(TelnetResult {
-            version_relation,
-            peer_app_instance_id,
-            max_transport_version,
-            used_tls,
-        })
+        TelnetProbeOutcome::Success(result)
     }
+}
+
+fn parse_telnet_response(
+    response: &PasteResponse,
+    host_and_port: &HostAndPort,
+    used_tls: bool,
+) -> Option<TelnetResult> {
+    // A 200 is the norm on every poll; any other status means the host answered
+    // abnormally, which "no reachable host" alone would hide.
+    if response.status == StatusCode::OK {
+        tracing::debug!(
+            "telnet status {} {host_and_port} (tls={used_tls})",
+            response.status
+        );
+    } else {
+        tracing::info!(
+            "telnet status {} {host_and_port} (tls={used_tls})",
+            response.status
+        );
+        return None;
+    }
+    let version_relation = parse_version_relation(&response.body)?;
+    let peer_app_instance_id = response
+        .headers
+        .get(HEADER_APP_INSTANCE_ID)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let max_transport_version = response
+        .headers
+        .get(HEADER_MAX_TRANSPORT_VERSION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<i32>().ok());
+    Some(TelnetResult {
+        version_relation,
+        peer_app_instance_id,
+        max_transport_version,
+        used_tls,
+    })
 }
 
 #[cfg(test)]
@@ -701,5 +878,117 @@ mod tests {
         assert!(!result(Some("b")).identity_accepted(Some("a")));
         assert!(result(None).identity_accepted(Some("a")));
         assert!(result(Some("b")).identity_accepted(None));
+    }
+
+    #[tokio::test]
+    async fn probe_unpinned_tls_identity_is_anonymous_no_advertise_and_zero_plaintext() {
+        use axum::http::Extensions;
+        use crosspaste_crypto::{SecureKeyPair, TlsIdentity};
+
+        use crate::net::tls::TransportContext;
+        use crate::secure::SecureStore;
+        use crate::server::PasteServer;
+
+        let desktop = Device::new("desktop");
+        let _served_local = desktop.serve().await;
+        let helper = telnet_helper(&desktop);
+
+        // 1. Plaintext-only server must NEVER be contacted by `probe_unpinned_tls_identity`.
+        let plain_hints: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+        let plain_server = serve(peer(
+            AxumStatusCode::OK,
+            version_body(),
+            Some("phone"),
+            plain_hints.clone(),
+        ))
+        .await;
+        assert_eq!(
+            helper
+                .probe_unpinned_tls_identity(LOOPBACK, plain_server.port, FAST_TIMEOUT)
+                .await,
+            None
+        );
+        assert!(
+            plain_hints.lock().unwrap().is_empty(),
+            "probe_unpinned_tls_identity must never fall back to plaintext HTTP"
+        );
+
+        // 2. TLS 1.3 server observes anonymous TLS (no client cert) and NO crosspaste-sync-info header.
+        type ObservedProbe = (bool, bool, Option<String>);
+        let observed: Arc<Mutex<Vec<ObservedProbe>>> = Arc::default();
+        let observed_clone = observed.clone();
+        let server_tls = Arc::new(TlsIdentity::generate());
+        let expected_spki = *server_tls.spki_sha256();
+        let server_db = Arc::new(crosspaste_storage::Database::open_in_memory().unwrap());
+        let server_store = Arc::new(SecureStore::with_tls_identity(
+            Arc::new(SecureKeyPair::generate()),
+            server_tls,
+            Arc::new(crosspaste_storage::secure::SqlSecureDao::new(server_db)),
+        ));
+        let router = Router::new().route(
+            "/sync/telnet",
+            get(move |headers: AxumHeaderMap, extensions: Extensions| {
+                let observed = observed_clone.clone();
+                async move {
+                    let (is_tls, has_client_cert) = match extensions.get::<TransportContext>() {
+                        Some(TransportContext::Tls {
+                            peer_spki_sha256, ..
+                        }) => (true, peer_spki_sha256.is_some()),
+                        _ => (false, false),
+                    };
+                    let hint = headers
+                        .get(sync_info_header::HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    observed
+                        .lock()
+                        .unwrap()
+                        .push((is_tls, has_client_cert, hint));
+                    let mut resp = (AxumStatusCode::OK, version_body()).into_response();
+                    resp.headers_mut()
+                        .insert(HEADER_APP_INSTANCE_ID, HeaderValue::from_static("phone"));
+                    resp.headers_mut()
+                        .insert(HEADER_MAX_TRANSPORT_VERSION, HeaderValue::from_static("4"));
+                    resp
+                }
+            }),
+        );
+        let (port_tx, _port_rx) = tokio::sync::watch::channel(0u16);
+        let tls_server = PasteServer::new(0, router, port_tx)
+            .with_tls(server_store)
+            .unwrap();
+        let tls_port = tls_server.start().await.unwrap();
+
+        let probe = helper
+            .probe_unpinned_tls_identity(LOOPBACK, tls_port, SLOW_TIMEOUT)
+            .await
+            .expect("anonymous TLS 1.3 probe must succeed");
+        assert_eq!(probe.observed_server_spki, expected_spki);
+        assert_eq!(
+            probe.telnet_result.peer_app_instance_id.as_deref(),
+            Some("phone")
+        );
+        assert_eq!(probe.telnet_result.max_transport_version, Some(4));
+        assert!(probe.telnet_result.used_tls);
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![(true, false, None)],
+            "probe must use TLS 1.3 with no client cert and no address-advertisement header"
+        );
+
+        // 3. `switch_host_detailed` distinguishes PinMismatch from Failed and preserves host order.
+        let other_spki = [0xEE; 32];
+        desktop
+            .secure_store
+            .save_peer_tls_pin("phone", &other_spki, MAX_TRANSPORT_VERSION)
+            .unwrap();
+        let hosts = [host(REFUSING, 2), host(LOOPBACK, 1)];
+        let outcome = helper
+            .switch_host_detailed(&hosts, tls_port, Some("phone"), SLOW_TIMEOUT)
+            .await;
+        assert_eq!(outcome.matched, None);
+        assert_eq!(outcome.pin_mismatched_hosts, vec![host(LOOPBACK, 1)]);
+
+        tls_server.stop().await;
     }
 }

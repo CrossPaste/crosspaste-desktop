@@ -19,6 +19,7 @@ use crosspaste_crypto::tls_bootstrap::{
 use crosspaste_crypto::{SecureMessageProcessor, SpkiSha256, random_bytes};
 
 use super::{ClientApiError, ClientApiResult, check_response, request_json, request_unit};
+use crate::device::is_same_app_instance_id;
 use crate::net::HostAndPort;
 use crate::net::paste_client::{DEFAULT_TIMEOUT, PasteClient, Target};
 use crate::net::sync_api::{
@@ -43,27 +44,111 @@ impl SyncClientApi {
     }
 
     /// Fetches `/sync/syncInfo` along with the remote socket address that answered the request.
-    /// Uses TLS-First (`https://`) with automatic fallback to `http://` for legacy v3 peers.
+    /// Uses TLS-First (`https://`) with automatic fallback to `http://` for legacy v3 peers,
+    /// while refusing plaintext responses that claim an already-ratcheted Protocol v4 peer.
     pub async fn sync_info_with_remote_addr(
         &self,
         to: &HostAndPort,
     ) -> ClientApiResult<(SyncInfo, Option<SocketAddr>)> {
-        let sent = self
-            .paste_client
-            .get_tls_first(
-                reqwest::header::HeaderMap::new(),
-                to,
-                "sync/syncInfo",
-                DEFAULT_TIMEOUT,
-            )
-            .await
-            .map(|(response, _)| response);
+        self.sync_info_for_peer(to, None, false).await
+    }
+
+    /// Fetches `/sync/syncInfo` for an optional expected peer. When `target_app_instance_id` is
+    /// already ratcheted to Protocol v4 TLS, probes over pinned mTLS with zero plaintext
+    /// fallback; only when `allow_unpinned_tls_on_pin_mismatch` is `true` (during `UNVERIFIED`
+    /// re-verification) retries over anonymous TLS 1.3 after a [`ClientApiError::TlsPinMismatch`].
+    pub async fn sync_info_for_peer(
+        &self,
+        to: &HostAndPort,
+        target_app_instance_id: Option<&str>,
+        allow_unpinned_tls_on_pin_mismatch: bool,
+    ) -> ClientApiResult<(SyncInfo, Option<SocketAddr>)> {
+        let (sent, used_tls) = if let Some(peer_id) = target_app_instance_id
+            && self.paste_client.peer_uses_tls(peer_id)
+        {
+            let https_url = to.https_url("sync/syncInfo");
+            let target = Target {
+                app_instance_id: peer_id,
+                secure: false,
+            };
+            match self
+                .paste_client
+                .get(Some(target), &https_url, DEFAULT_TIMEOUT)
+                .await
+            {
+                Err(ClientApiError::TlsPinMismatch) if allow_unpinned_tls_on_pin_mismatch => {
+                    tracing::info!(
+                        peer = %peer_id,
+                        endpoint = %to,
+                        "Pinned /sync/syncInfo hit TLS SPKI pin mismatch during re-verification; retrying over unpinned TLS 1.3"
+                    );
+                    (
+                        self.paste_client
+                            .get_unpinned_tls(
+                                &https_url,
+                                reqwest::header::HeaderMap::new(),
+                                false,
+                                DEFAULT_TIMEOUT,
+                            )
+                            .await,
+                        true,
+                    )
+                }
+                other => (other, true),
+            }
+        } else {
+            match self
+                .paste_client
+                .get_tls_first_for_peer(
+                    reqwest::header::HeaderMap::new(),
+                    to,
+                    "sync/syncInfo",
+                    target_app_instance_id,
+                    DEFAULT_TIMEOUT,
+                )
+                .await
+            {
+                Ok((response, used_tls)) => (Ok(response), used_tls),
+                Err(err) => (Err(err), false),
+            }
+        };
         let response = check_response(sent)?;
         let remote_addr = response.remote_addr;
-        let info = serde_json::from_slice(&response.body).map_err(|e| {
+        let info: SyncInfo = serde_json::from_slice(&response.body).map_err(|e| {
             tracing::error!("request error: {}: {e}", response.url);
             ClientApiError::UnknownError
         })?;
+        // Defense in depth: never accept a plaintext `/sync/syncInfo` response claiming an
+        // `appInstanceId` that is already ratcheted to Protocol v4 TLS.
+        if !used_tls
+            && self
+                .paste_client
+                .peer_uses_tls(&info.app_info.app_instance_id)
+        {
+            tracing::warn!(
+                peer = %info.app_info.app_instance_id,
+                endpoint = %to,
+                "Rejected plaintext /sync/syncInfo response for TLS-ratcheted peer"
+            );
+            return Err(ClientApiError::with_code(
+                StandardErrorCode::UNTRUSTED_IDENTITY,
+                "Ratcheted peer requires TLS for syncInfo",
+            ));
+        }
+        if let Some(expected_peer_id) = target_app_instance_id
+            && info.app_info.app_instance_id != expected_peer_id
+        {
+            tracing::warn!(
+                expected = %expected_peer_id,
+                actual = %info.app_info.app_instance_id,
+                endpoint = %to,
+                "Rejected /sync/syncInfo response with mismatched appInstanceId"
+            );
+            return Err(ClientApiError::with_code(
+                StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID,
+                "syncInfo appInstanceId does not match target peer",
+            ));
+        }
         Ok((info, remote_addr))
     }
 
@@ -151,7 +236,54 @@ impl SyncClientApi {
         target_app_instance_id: &str,
         to: &HostAndPort,
     ) -> ClientApiResult<SpkiSha256> {
+        self.bootstrap_tls_pin_with_override(target_app_instance_id, to, None)
+            .await
+    }
+
+    /// Same as [`Self::bootstrap_tls_pin`], with an optional `expected_server_spki_override` used
+    /// strictly during SPKI pin-mismatch recovery to prove whether the live peer still possesses
+    /// our shared ECDH pairing key (certificate rotation) versus wiped/reinstalled (`DECRYPT_FAIL`).
+    ///
+    /// Both `challenge` and `confirm` are pinned strictly to the candidate override SPKI via
+    /// one-shot session-pinned mTLS so unverified SPKIs never enter `PasteClient`'s peer pool.
+    pub async fn bootstrap_tls_pin_with_override(
+        &self,
+        target_app_instance_id: &str,
+        to: &HostAndPort,
+        expected_server_spki_override: Option<SpkiSha256>,
+    ) -> ClientApiResult<SpkiSha256> {
+        if target_app_instance_id.is_empty()
+            || is_same_app_instance_id(self.paste_client.app_instance_id(), target_app_instance_id)
+        {
+            return Err(ClientApiError::with_code(
+                StandardErrorCode::INVALID_PARAMETER,
+                "Invalid targetAppInstanceId for TLS bootstrap",
+            ));
+        }
         let secure_store = self.paste_client.secure_store();
+        if let Some(candidate_spki) = expected_server_spki_override {
+            match secure_store.find_peer_by_spki_sha256(&candidate_spki) {
+                Ok(Some(owner)) if owner != target_app_instance_id => {
+                    tracing::warn!(
+                        peer = %target_app_instance_id,
+                        owner = %owner,
+                        "TLS bootstrap aborted: candidate server SPKI already pinned to another peer"
+                    );
+                    return Err(ClientApiError::with_code(
+                        StandardErrorCode::UNTRUSTED_IDENTITY,
+                        "Candidate server SPKI already pinned to another peer",
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::error!(
+                        peer = %target_app_instance_id,
+                        "Failed checking reverse SPKI index before TLS bootstrap: {e}"
+                    );
+                    return Err(ClientApiError::UnknownError);
+                }
+            }
+        }
         let processor = secure_store
             .get_message_processor(target_app_instance_id)
             .map_err(|e| {
@@ -162,32 +294,89 @@ impl SyncClientApi {
                 ClientApiError::EncryptFail
             })?;
 
-        // Step 1: Unpinned mTLS GET `/sync/tls/bootstrap/challenge` capturing the server SPKI.
-        let existing_pin = secure_store
+        let existing_security = secure_store
             .get_peer_transport_security(target_app_instance_id)
-            .map_err(|_| ClientApiError::UnknownError)?
+            .map_err(|_| ClientApiError::UnknownError)?;
+        let existing_pin = existing_security
+            .as_ref()
             .and_then(|entry| entry.pinned_spki_sha256);
-        let challenge_url = to.https_url(TLS_BOOTSTRAP_CHALLENGE_PATH.trim_start_matches('/'));
-        let (challenge_resp, observed_server_spki) = self
-            .paste_client
-            .get_recording_mtls(target_app_instance_id, &challenge_url, DEFAULT_TIMEOUT)
-            .await?;
-
-        // Anti-overwrite & peer-identity guard BEFORE parsing any server response or error:
-        // if we already pinned a different certificate for this peer, refuse immediately so a
-        // rogue server or stale IP cannot inject spoofed errors (e.g., DECRYPT_FAIL).
-        if let Some(existing) = existing_pin
-            && existing != observed_server_spki
+        if expected_server_spki_override.is_none()
+            && existing_security
+                .as_ref()
+                .is_some_and(|entry| entry.min_transport_version >= MAX_TRANSPORT_VERSION)
+            && existing_pin.is_none()
         {
-            tracing::warn!(
-                peer = %target_app_instance_id,
-                "Refused TLS bootstrap: server certificate does not match existing local pin"
-            );
             return Err(ClientApiError::with_code(
                 StandardErrorCode::UNTRUSTED_IDENTITY,
-                "Server certificate does not match existing peer pin",
+                "Ratcheted peer is missing pinned SPKI",
             ));
         }
+
+        // Step 1: GET `/sync/tls/bootstrap/challenge`.
+        // When rotating/replaying with a candidate or existing pin, pin the TLS handshake itself
+        // so a rogue server cannot even receive the HTTP request or inject spoofed errors.
+        let challenge_url = to.https_url(TLS_BOOTSTRAP_CHALLENGE_PATH.trim_start_matches('/'));
+        let (challenge_resp, observed_server_spki) = if let Some(candidate_spki) =
+            expected_server_spki_override
+        {
+            let resp = self
+                .paste_client
+                .get_session_pinned_mtls(
+                    candidate_spki,
+                    Some(target_app_instance_id),
+                    reqwest::header::HeaderMap::new(),
+                    &challenge_url,
+                    DEFAULT_TIMEOUT,
+                )
+                .await?;
+            (resp, candidate_spki)
+        } else if let Some(existing) = existing_pin {
+            let resp = self
+                    .paste_client
+                    .get_session_pinned_mtls(
+                        existing,
+                        Some(target_app_instance_id),
+                        reqwest::header::HeaderMap::new(),
+                        &challenge_url,
+                        DEFAULT_TIMEOUT,
+                    )
+                    .await
+                    .map_err(|err| match err {
+                        ClientApiError::TlsPinMismatch => {
+                            tracing::warn!(
+                                peer = %target_app_instance_id,
+                                "Refused TLS bootstrap: server certificate does not match existing local pin"
+                            );
+                            ClientApiError::with_code(
+                                StandardErrorCode::UNTRUSTED_IDENTITY,
+                                "Server certificate does not match existing peer pin",
+                            )
+                        }
+                        other => other,
+                    })?;
+            (resp, existing)
+        } else {
+            let (resp, observed) = self
+                .paste_client
+                .get_recording_mtls(target_app_instance_id, &challenge_url, DEFAULT_TIMEOUT)
+                .await?;
+            match secure_store.find_peer_by_spki_sha256(&observed) {
+                Ok(Some(owner)) if owner != target_app_instance_id => {
+                    tracing::warn!(
+                        peer = %target_app_instance_id,
+                        owner = %owner,
+                        "Refused TLS bootstrap: observed server SPKI already pinned to another peer"
+                    );
+                    return Err(ClientApiError::with_code(
+                        StandardErrorCode::UNTRUSTED_IDENTITY,
+                        "Observed server SPKI already pinned to another peer",
+                    ));
+                }
+                Ok(_) => {}
+                Err(_) => return Err(ClientApiError::UnknownError),
+            }
+            (resp, observed)
+        };
 
         let challenge: TlsBootstrapChallengeResponse = request_json(Ok(challenge_resp))?;
         if challenge.challenge_id.len() != TLS_BOOTSTRAP_CHALLENGE_ID_SIZE
@@ -243,6 +432,54 @@ impl SyncClientApi {
             ));
         }
 
+        if !secure_store
+            .exist_crypt_public_key(target_app_instance_id)
+            .map_err(|_| ClientApiError::UnknownError)?
+        {
+            tracing::warn!(
+                peer = %target_app_instance_id,
+                "TLS bootstrap aborted: peer was unpaired before pin persistence"
+            );
+            return Err(ClientApiError::EncryptFail);
+        }
+
+        let latest_pin = secure_store
+            .get_peer_transport_security(target_app_instance_id)
+            .map_err(|_| ClientApiError::UnknownError)?
+            .and_then(|entry| entry.pinned_spki_sha256);
+        let concurrent_pin_conflict = if expected_server_spki_override.is_some() {
+            latest_pin.is_some_and(|latest| {
+                latest != observed_server_spki && existing_pin.is_none_or(|old| latest != old)
+            })
+        } else {
+            latest_pin.is_some_and(|latest| latest != observed_server_spki)
+        };
+        if concurrent_pin_conflict {
+            tracing::warn!(
+                peer = %target_app_instance_id,
+                "TLS bootstrap aborted: concurrent pin differs from confirmed SPKI"
+            );
+            return Err(ClientApiError::with_code(
+                StandardErrorCode::UNTRUSTED_IDENTITY,
+                "Concurrent peer pin conflict during TLS bootstrap",
+            ));
+        }
+        match secure_store.find_peer_by_spki_sha256(&observed_server_spki) {
+            Ok(Some(owner)) if owner != target_app_instance_id => {
+                tracing::warn!(
+                    peer = %target_app_instance_id,
+                    owner = %owner,
+                    "TLS bootstrap aborted: confirmed SPKI was claimed by another peer"
+                );
+                return Err(ClientApiError::with_code(
+                    StandardErrorCode::UNTRUSTED_IDENTITY,
+                    "Server SPKI already pinned to another peer",
+                ));
+            }
+            Ok(_) => {}
+            Err(_) => return Err(ClientApiError::UnknownError),
+        }
+
         secure_store
             .save_peer_tls_pin(
                 target_app_instance_id,
@@ -259,9 +496,12 @@ impl SyncClientApi {
                     "Failed to persist peer TLS pin",
                 )
             })?;
+        self.paste_client
+            .invalidate_peer_tls_pool(target_app_instance_id);
         tracing::info!(
             peer = %target_app_instance_id,
             min_transport_version = MAX_TRANSPORT_VERSION,
+            rotated = expected_server_spki_override.is_some(),
             "Completed client TLS bootstrap and pinned peer certificate"
         );
         Ok(observed_server_spki)
@@ -298,16 +538,61 @@ impl SyncClientApi {
     /// Asks the peer to show its pairing code, which also opens its acceptance window.
     /// Uses TLS-First (`https://`) with automatic fallback to `http://` for legacy v3 peers.
     pub async fn show_pairing_code(&self, to: &HostAndPort) -> ClientApiResult<()> {
-        let sent = self
-            .paste_client
-            .get_tls_first(
-                reqwest::header::HeaderMap::new(),
-                to,
-                "sync/showPairingCode",
-                DEFAULT_TIMEOUT,
-            )
-            .await
-            .map(|(response, _)| response);
+        self.show_pairing_code_for_peer(to, None, false).await
+    }
+
+    /// Asks `target_app_instance_id` to show its pairing code. For ratcheted Protocol v4 peers,
+    /// sends over pinned mTLS with zero plaintext fallback; when
+    /// `allow_unpinned_tls_on_pin_mismatch` is `true` (during `UNVERIFIED` re-verification),
+    /// retries over anonymous TLS 1.3 after a [`ClientApiError::TlsPinMismatch`].
+    pub async fn show_pairing_code_for_peer(
+        &self,
+        to: &HostAndPort,
+        target_app_instance_id: Option<&str>,
+        allow_unpinned_tls_on_pin_mismatch: bool,
+    ) -> ClientApiResult<()> {
+        let sent = if let Some(peer_id) = target_app_instance_id
+            && self.paste_client.peer_uses_tls(peer_id)
+        {
+            let https_url = to.https_url("sync/showPairingCode");
+            let target = Target {
+                app_instance_id: peer_id,
+                secure: false,
+            };
+            match self
+                .paste_client
+                .get(Some(target), &https_url, DEFAULT_TIMEOUT)
+                .await
+            {
+                Err(ClientApiError::TlsPinMismatch) if allow_unpinned_tls_on_pin_mismatch => {
+                    tracing::info!(
+                        peer = %peer_id,
+                        endpoint = %to,
+                        "Pinned /sync/showPairingCode hit TLS SPKI pin mismatch during re-verification; retrying over unpinned TLS 1.3"
+                    );
+                    self.paste_client
+                        .get_unpinned_tls(
+                            &https_url,
+                            reqwest::header::HeaderMap::new(),
+                            false,
+                            DEFAULT_TIMEOUT,
+                        )
+                        .await
+                }
+                other => other,
+            }
+        } else {
+            self.paste_client
+                .get_tls_first_for_peer(
+                    reqwest::header::HeaderMap::new(),
+                    to,
+                    "sync/showPairingCode",
+                    target_app_instance_id,
+                    DEFAULT_TIMEOUT,
+                )
+                .await
+                .map(|(response, _)| response)
+        };
         request_unit(sent)
     }
 

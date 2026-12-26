@@ -330,6 +330,66 @@ pub(super) fn should_trigger_reactive_v4_bootstrap(
     }
 }
 
+/// Pure classification of an anonymous unpinned TLS 1.3 `/sync/telnet` probe during SPKI pin
+/// mismatch recovery (rejecting Ghost IP reuse, missing identities, and Protocol v4 downgrades).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PinMismatchIdentityVerdict {
+    /// Identity matches expected peer, advertises Protocol v4, and protocol version is equal.
+    EligibleV4Peer,
+    /// Identity matches expected peer and advertises Protocol v4, but protocol version differs.
+    IncompatibleV4Peer(VersionRelation),
+    /// Different or missing `appInstanceId` (Ghost IP reuse).
+    GhostIp,
+    /// Advertised `maxTransportVersion` is missing or below Protocol v4 (downgrade attempt).
+    DowngradeRefused,
+}
+
+/// Evaluates an anonymous unpinned TLS `/sync/telnet` probe against the expected ratcheted peer.
+pub(super) fn classify_unpinned_v4_identity(
+    expected_app_instance_id: &str,
+    peer_app_instance_id: Option<&str>,
+    max_transport_version: Option<i32>,
+    version_relation: VersionRelation,
+) -> PinMismatchIdentityVerdict {
+    if peer_app_instance_id != Some(expected_app_instance_id) {
+        return PinMismatchIdentityVerdict::GhostIp;
+    }
+    if max_transport_version.unwrap_or(0) < MAX_TRANSPORT_VERSION {
+        return PinMismatchIdentityVerdict::DowngradeRefused;
+    }
+    if version_relation == VersionRelation::EqualTo {
+        PinMismatchIdentityVerdict::EligibleV4Peer
+    } else {
+        PinMismatchIdentityVerdict::IncompatibleV4Peer(version_relation)
+    }
+}
+
+/// Pure classification of a 2-Step TLS Bootstrap result executed against a candidate rotated SPKI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PinMismatchBootstrapOutcome {
+    /// Peer proved possession of our shared ECDH keypair (`serverMac` verified): pin rotated.
+    Rotated,
+    /// Peer reported `DECRYPT_FAIL` (wiped/reinstalled): enter `UNVERIFIED` preserving local keys.
+    PeerNotPaired,
+    /// Any other failure (invalid MAC, SPKI conflict, network/TLS error): keep checking/disconnect.
+    Failed,
+}
+
+/// Classifies the outcome of `bootstrap_tls_pin_with_override` during SPKI pin mismatch recovery.
+pub(super) fn classify_pin_mismatch_bootstrap(
+    result: &ClientApiResult<crosspaste_crypto::SpkiSha256>,
+) -> PinMismatchBootstrapOutcome {
+    match result {
+        Ok(_) => PinMismatchBootstrapOutcome::Rotated,
+        Err(ClientApiError::Failure(fail))
+            if fail.error_code == StandardErrorCode::DECRYPT_FAIL.code() =>
+        {
+            PinMismatchBootstrapOutcome::PeerNotPaired
+        }
+        Err(_) => PinMismatchBootstrapOutcome::Failed,
+    }
+}
+
 /// Classifies a reactive TLS bootstrap failure into `UNMATCHED` (authenticated key mismatch) or
 /// `DISCONNECTED` (transient / unpinned error preserving keys).
 pub(super) fn classify_reactive_bootstrap_error(
@@ -682,5 +742,78 @@ mod tests {
         assert!(tracker.is_exited_and_prune("peer", Some(2)));
         assert!(!tracker.is_exited_and_prune("peer", Some(3)));
         assert!(!tracker.is_exited_and_prune("peer", Some(2)));
+    }
+
+    #[test]
+    fn pin_mismatch_identity_and_bootstrap_classification_rules() {
+        assert_eq!(
+            classify_unpinned_v4_identity(
+                "peer-b",
+                Some("peer-b"),
+                Some(4),
+                VersionRelation::EqualTo
+            ),
+            PinMismatchIdentityVerdict::EligibleV4Peer
+        );
+        assert_eq!(
+            classify_unpinned_v4_identity(
+                "peer-b",
+                Some("peer-b"),
+                Some(4),
+                VersionRelation::LowerThan
+            ),
+            PinMismatchIdentityVerdict::IncompatibleV4Peer(VersionRelation::LowerThan)
+        );
+        // Different or missing identity -> Ghost IP.
+        assert_eq!(
+            classify_unpinned_v4_identity(
+                "peer-b",
+                Some("peer-c"),
+                Some(4),
+                VersionRelation::EqualTo
+            ),
+            PinMismatchIdentityVerdict::GhostIp
+        );
+        assert_eq!(
+            classify_unpinned_v4_identity("peer-b", None, Some(4), VersionRelation::EqualTo),
+            PinMismatchIdentityVerdict::GhostIp
+        );
+        // Missing or < 4 transport version -> downgrade refused.
+        assert_eq!(
+            classify_unpinned_v4_identity("peer-b", Some("peer-b"), None, VersionRelation::EqualTo),
+            PinMismatchIdentityVerdict::DowngradeRefused
+        );
+        assert_eq!(
+            classify_unpinned_v4_identity(
+                "peer-b",
+                Some("peer-b"),
+                Some(3),
+                VersionRelation::EqualTo
+            ),
+            PinMismatchIdentityVerdict::DowngradeRefused
+        );
+
+        assert_eq!(
+            classify_pin_mismatch_bootstrap(&Ok([0x11; 32])),
+            PinMismatchBootstrapOutcome::Rotated
+        );
+        assert_eq!(
+            classify_pin_mismatch_bootstrap(&Err(ClientApiError::with_code(
+                StandardErrorCode::DECRYPT_FAIL,
+                "not paired"
+            ))),
+            PinMismatchBootstrapOutcome::PeerNotPaired
+        );
+        assert_eq!(
+            classify_pin_mismatch_bootstrap(&Err(ClientApiError::with_code(
+                StandardErrorCode::UNTRUSTED_IDENTITY,
+                "bad mac"
+            ))),
+            PinMismatchBootstrapOutcome::Failed
+        );
+        assert_eq!(
+            classify_pin_mismatch_bootstrap(&Err(ClientApiError::TlsPinMismatch)),
+            PinMismatchBootstrapOutcome::Failed
+        );
     }
 }

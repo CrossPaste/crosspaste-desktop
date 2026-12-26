@@ -1218,4 +1218,84 @@ mod lifecycle {
             "inbound LAN heartbeat must not overwrite outbound VPN observation"
         );
     }
+
+    #[tokio::test]
+    async fn apply_sync_runtime_infos_prunes_connected_and_removed_peers_from_ignore_verify() {
+        let desktop = Device::new("desktop");
+        desktop.know_as("connected-peer", 1, Vec::new(), sync_state::CONNECTED, None);
+        desktop.know_as(
+            "unverified-peer",
+            1,
+            Vec::new(),
+            sync_state::UNVERIFIED,
+            None,
+        );
+        desktop.know_as(
+            "disconnected-peer",
+            1,
+            Vec::new(),
+            sync_state::DISCONNECTED,
+            None,
+        );
+        desktop.know_as(
+            "to-remove-peer",
+            1,
+            Vec::new(),
+            sync_state::UNVERIFIED,
+            None,
+        );
+
+        let manager = desktop.sync_manager();
+        manager.ignore_verify("connected-peer");
+        manager.ignore_verify("unverified-peer");
+        manager.ignore_verify("disconnected-peer");
+        manager.ignore_verify("to-remove-peer");
+
+        manager.start();
+        wait_until(|| {
+            manager.get_sync_handler("to-remove-peer").is_some()
+                && !manager.current_ignore_verify().contains("connected-peer")
+        })
+        .await;
+
+        // CLI pre-registers `ignore_verify` before inserting the new device into SQLite.
+        // An unrelated device-list refresh (including removing another peer) must preserve the
+        // pending CLI suppression while still pruning peers that actually disappeared.
+        manager.ignore_verify("pending-cli-peer");
+        desktop
+            .dao
+            .delete_sync_runtime_info("to-remove-peer")
+            .unwrap();
+        wait_until(|| {
+            manager.get_sync_handler("to-remove-peer").is_none()
+                && !manager.current_ignore_verify().contains("to-remove-peer")
+        })
+        .await;
+
+        let ignored = manager.current_ignore_verify();
+        assert!(!ignored.contains("connected-peer"));
+        assert!(!ignored.contains("to-remove-peer"));
+        assert!(ignored.contains("pending-cli-peer"));
+        assert!(ignored.contains("unverified-peer"));
+        assert!(ignored.contains("disconnected-peer"));
+
+        // Once the CLI peer is inserted as UNVERIFIED it stays suppressed, and once it reaches
+        // CONNECTED the suppression is pruned.
+        desktop.know_as(
+            "pending-cli-peer",
+            1,
+            Vec::new(),
+            sync_state::UNVERIFIED,
+            None,
+        );
+        wait_until(|| manager.get_sync_handler("pending-cli-peer").is_some()).await;
+        assert!(manager.current_ignore_verify().contains("pending-cli-peer"));
+
+        let mut connected_cli = desktop.stored("pending-cli-peer");
+        connected_cli.connect_state = sync_state::CONNECTED;
+        desktop.dao.update_connect_info(&connected_cli).unwrap();
+        wait_until(|| !manager.current_ignore_verify().contains("pending-cli-peer")).await;
+
+        manager.stop();
+    }
 }

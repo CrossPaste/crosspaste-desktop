@@ -92,7 +92,16 @@ impl PairingProtocolV3Service {
                 }
                 Some(observed)
             }
-            Ok(None) => None,
+            Ok(None) => {
+                if self.is_ratcheted_v4_peer(target_app_instance_id) {
+                    tracing::warn!(
+                        peer = %target_app_instance_id,
+                        "pairing v3 offer rejected: ratcheted peer requires TLS channel binding"
+                    );
+                    return PairingV3StartResult::Refused(PairingIdentityInvalid);
+                }
+                None
+            }
             Err(code) => return PairingV3StartResult::Refused(code),
         };
         let local_tls_spki = self.secure_store.tls_identity().spki_sha256();
@@ -233,6 +242,13 @@ impl PairingProtocolV3Service {
         ) {
             return PairingV3PinResult::Refused(code);
         }
+        if uri.tls_spki_sha256.is_none() && self.is_ratcheted_v4_peer(&uri.app_instance_id) {
+            tracing::warn!(
+                peer = %uri.app_instance_id,
+                "pairing v3 QR aborted: ratcheted peer requires TLS SPKI in QR URI"
+            );
+            return PairingV3PinResult::Refused(PairingIdentityInvalid);
+        }
         let intent = self.create_qr_intent(uri);
         let intent_hash = qr_intent_hash(&intent);
         let intent_response = match self
@@ -275,7 +291,8 @@ impl PairingProtocolV3Service {
                 Some(observed)
             }
             Ok(None) => {
-                if uri.tls_spki_sha256.is_some() {
+                if uri.tls_spki_sha256.is_some() || self.is_ratcheted_v4_peer(&uri.app_instance_id)
+                {
                     return PairingV3PinResult::Refused(PairingIdentityInvalid);
                 }
                 None
@@ -536,6 +553,17 @@ impl PairingProtocolV3Service {
             self.session_store.fail(session_id).await;
             self.cleanup_runtime(session_id);
             return PairingV3PinResult::Refused(PairingProofInvalid);
+        }
+        if session.peer_tls_spki_sha256.is_none()
+            && self.is_ratcheted_v4_peer(&session.peer_app_instance_id)
+        {
+            tracing::warn!(
+                peer = %session.peer_app_instance_id,
+                "pairing v3 commit rejected: ratcheted peer requires TLS channel binding"
+            );
+            self.session_store.fail(session_id).await;
+            self.cleanup_runtime(session_id);
+            return PairingV3PinResult::Refused(PairingIdentityInvalid);
         }
         let mut persistence_failed = false;
         let completed = self

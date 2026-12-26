@@ -344,6 +344,15 @@ impl PasteClient {
         to.url_for_tls(path, self.peer_uses_tls(peer_app_instance_id))
     }
 
+    /// Evicts any pooled pinned-TLS HTTP clients for `peer_app_instance_id` immediately so rotated
+    /// pins never reuse connections opened under a previous server SPKI.
+    pub(crate) fn invalidate_peer_tls_pool(&self, peer_app_instance_id: &str) {
+        let mut pool = lock(&self.peer_tls_clients);
+        pool.clients
+            .retain(|(cached_peer, _), _| cached_peer != peer_app_instance_id);
+        pool.revision = self.secure_store.transport_revision();
+    }
+
     fn pinned_tls_client(
         &self,
         peer_app_instance_id: &str,
@@ -681,34 +690,38 @@ impl PasteClient {
         self.send(request, None, None, true, None).await
     }
 
-    /// Sends a one-shot unpinned mTLS GET (presenting this device's client certificate) and
-    /// returns the response together with the server certificate's observed SPKI SHA-256.
-    pub(crate) async fn get_recording_mtls(
+    /// Sends a one-shot unpinned TLS 1.3 GET (strictly `https://`, zero plaintext fallback),
+    /// optionally presenting this device's mTLS client certificate, and returns the response
+    /// together with the server certificate's observed SPKI SHA-256.
+    pub(crate) async fn get_unpinned_tls_with_spki(
         &self,
-        target_app_instance_id: &str,
         url: &str,
+        headers: HeaderMap,
+        present_client_cert: bool,
         timeout: Duration,
     ) -> ClientApiResult<(PasteResponse, SpkiSha256)> {
+        let client_identity =
+            present_client_cert.then(|| self.secure_store.tls_identity().as_ref());
         let (tls_config, recorder) =
-            build_unpinned_client_config(Some(self.secure_store.tls_identity())).map_err(|e| {
-                tracing::error!("Failed to build recording mTLS client config: {e}");
+            build_unpinned_client_config(client_identity).map_err(|e| {
+                tracing::error!("Failed to build unpinned TLS client config: {e}");
                 ClientApiError::UnknownError
             })?;
         let client = base_client_builder(true)
             .tls_backend_preconfigured(tls_config)
             .build()
             .map_err(|e| {
-                tracing::error!("Failed to build recording mTLS HTTP client: {e}");
+                tracing::error!("Failed to build unpinned TLS HTTP client: {e}");
                 ClientApiError::UnknownError
             })?;
         let request = client
             .get(ensure_https_url(url).as_ref())
+            .headers(headers)
             .header(HEADER_APP_INSTANCE_ID, &self.app_instance_id)
-            .header(HEADER_TARGET_APP_INSTANCE_ID, target_app_instance_id)
             .timeout(timeout);
         let response = request.send().await.map_err(classify)?;
         let observed_spki = recorder.observed_spki().ok_or_else(|| {
-            tracing::error!("Recording mTLS GET completed without observing server certificate");
+            tracing::error!("Unpinned TLS GET completed without observing server certificate");
             ClientApiError::UnknownError
         })?;
         let url = response.url().to_string();
@@ -726,6 +739,82 @@ impl PasteClient {
             },
             observed_spki,
         ))
+    }
+
+    /// Sends a one-shot anonymous or mTLS unpinned TLS 1.3 GET (zero plaintext fallback).
+    pub(crate) async fn get_unpinned_tls(
+        &self,
+        url: &str,
+        headers: HeaderMap,
+        present_client_cert: bool,
+        timeout: Duration,
+    ) -> ClientApiResult<PasteResponse> {
+        self.get_unpinned_tls_with_spki(url, headers, present_client_cert, timeout)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    /// Sends a one-shot unpinned mTLS GET (presenting this device's client certificate) and
+    /// returns the response together with the server certificate's observed SPKI SHA-256.
+    pub(crate) async fn get_recording_mtls(
+        &self,
+        target_app_instance_id: &str,
+        url: &str,
+        timeout: Duration,
+    ) -> ClientApiResult<(PasteResponse, SpkiSha256)> {
+        let mut headers = HeaderMap::new();
+        if let Ok(value) = HeaderValue::from_str(target_app_instance_id) {
+            headers.insert(HEADER_TARGET_APP_INSTANCE_ID, value);
+        }
+        self.get_unpinned_tls_with_spki(url, headers, true, timeout)
+            .await
+    }
+
+    /// Sends a GET over a one-shot TLS 1.3 mTLS client strictly pinned to `expected_server_spki`
+    /// without caching the client in `peer_tls_clients` (used for 2-Step bootstrap challenge
+    /// against an existing or candidate rotated server SPKI).
+    pub(crate) async fn get_session_pinned_mtls(
+        &self,
+        expected_server_spki: SpkiSha256,
+        target_app_instance_id: Option<&str>,
+        headers: HeaderMap,
+        url: &str,
+        timeout: Duration,
+    ) -> ClientApiResult<PasteResponse> {
+        let tls_config =
+            build_pinned_client_config(expected_server_spki, self.secure_store.tls_identity())
+                .map_err(|e| {
+                    tracing::error!("Failed to build session-pinned mTLS client config: {e}");
+                    ClientApiError::UnknownError
+                })?;
+        let client = base_client_builder(true)
+            .tls_backend_preconfigured(tls_config)
+            .build()
+            .map_err(|e| {
+                tracing::error!("Failed to build session-pinned mTLS HTTP client: {e}");
+                ClientApiError::UnknownError
+            })?;
+        let mut request = client
+            .get(ensure_https_url(url).as_ref())
+            .headers(headers)
+            .header(HEADER_APP_INSTANCE_ID, &self.app_instance_id)
+            .timeout(timeout);
+        if let Some(target_id) = target_app_instance_id {
+            request = request.header(HEADER_TARGET_APP_INSTANCE_ID, target_id);
+        }
+        let response = request.send().await.map_err(classify)?;
+        let url = response.url().to_string();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let remote_addr = response.remote_addr();
+        let body = response.bytes().await.map_err(classify)?.to_vec();
+        Ok(PasteResponse {
+            url,
+            status,
+            headers,
+            body,
+            remote_addr,
+        })
     }
 
     /// Sends a one-shot unpinned mTLS JSON POST (presenting this device's client certificate)
@@ -853,15 +942,17 @@ impl PasteClient {
     }
 
     /// Performs a TLS-First GET on a public dual-stack route (`https://` first, falling back to
-    /// `http://` only on a TLS handshake/protocol failure within the remaining timeout budget).
+    /// `http://` only on a TLS handshake/protocol failure within the remaining timeout budget,
+    /// and never falling back to plaintext if `target_app_instance_id` ratcheted to Protocol v4).
     /// Hostname DNS resolution runs under the overall `timeout` before the short TLS connect
     /// timer starts so slow DNS never triggers premature plaintext fallback.
     /// Returns `(response, used_tls)`.
-    pub(crate) async fn get_tls_first(
+    pub(crate) async fn get_tls_first_for_peer(
         &self,
         headers: HeaderMap,
         to: &HostAndPort,
         path: &str,
+        target_app_instance_id: Option<&str>,
         timeout: Duration,
     ) -> ClientApiResult<(PasteResponse, bool)> {
         let deadline = tokio::time::Instant::now() + timeout;
@@ -889,7 +980,16 @@ impl PasteClient {
             .await
         {
             Ok(response) => Ok((response, true)),
-            Err(TlsProbeError::FallbackEligible(_)) => {
+            Err(TlsProbeError::FallbackEligible(err)) => {
+                if target_app_instance_id.is_some_and(|peer| self.peer_uses_tls(peer)) {
+                    tracing::warn!(
+                        peer = ?target_app_instance_id,
+                        endpoint = %to,
+                        path,
+                        "Aborted plaintext fallback: peer ratcheted to TLS v4 mid-probe"
+                    );
+                    return Err(err);
+                }
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
                     return Err(ClientApiError::RequestTimeout);

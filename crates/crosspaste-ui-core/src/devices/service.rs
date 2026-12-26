@@ -475,6 +475,10 @@ impl DevicesService {
         if !*active {
             return Err(UiError::HostStopped);
         }
+        // An explicit refresh on an offline device should surface re-verification
+        // immediately if the peer reinstalled or rotated keys, even if a prior
+        // verification dialog was dismissed.
+        self.sync_manager.to_verify(app_instance_id);
         let sync_manager = self.sync_manager.clone();
         let id = app_instance_id.to_owned();
         let mut host_cancel_rx = self.host_cancel_tx.subscribe();
@@ -814,9 +818,7 @@ impl DevicesService {
         peer_app_instance_id: &str,
     ) -> Option<(String, HostAndPort)> {
         let handler = self.sync_manager.get_sync_handler(peer_app_instance_id)?;
-        let host = handler.get_connect_host_address().await?;
         let runtime_info = handler.current_sync_runtime_info();
-        let port = u16::try_from(runtime_info.port).ok().filter(|p| *p > 0)?;
         let display_name = runtime_info
             .note_name
             .as_deref()
@@ -824,6 +826,16 @@ impl DevicesService {
             .filter(|s| !s.is_empty())
             .unwrap_or(&runtime_info.device_name)
             .to_owned();
+        if DeviceConnectState::from_raw(runtime_info.connect_state)
+            == DeviceConnectState::Unverified
+            && let Some(provisional) = self
+                .sync_manager
+                .provisional_unverified_endpoint(peer_app_instance_id)
+        {
+            return Some((display_name, provisional));
+        }
+        let host = handler.get_connect_host_address().await?;
+        let port = u16::try_from(runtime_info.port).ok().filter(|p| *p > 0)?;
         Some((display_name, HostAndPort::new(host, port)))
     }
 
@@ -855,7 +867,11 @@ impl DevicesService {
                         };
                     };
 
-                    if let Err(err) = self.sync_client_api.show_pairing_code(&target).await {
+                    if let Err(err) = self
+                        .sync_client_api
+                        .show_pairing_code_for_peer(&target, Some(&peer_id), true)
+                        .await
+                    {
                         let not_accepting = [
                             StandardErrorCode::REMOTE_SHOW_PAIRING_CODE_DISABLED.code(),
                             StandardErrorCode::REMOTE_SHOW_PAIRING_CODE_LOCKED.code(),

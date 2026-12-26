@@ -196,6 +196,17 @@ impl SyncManager {
         self.sync_resolver
             .observed_outbound_ip(app_instance_id, host, port)
     }
+
+    /// Returns the provisional mDNS-discovered endpoint currently holding an `UNVERIFIED`
+    /// Protocol v4 SPKI pin-mismatch peer for re-verification (kept in memory without
+    /// overwriting SQLite `port` / `host_info_list` until re-verification authenticates).
+    pub fn provisional_unverified_endpoint(
+        &self,
+        app_instance_id: &str,
+    ) -> Option<crate::net::HostAndPort> {
+        self.sync_resolver
+            .provisional_unverified_endpoint(app_instance_id)
+    }
 }
 
 impl DiscoveryTarget for SyncManager {

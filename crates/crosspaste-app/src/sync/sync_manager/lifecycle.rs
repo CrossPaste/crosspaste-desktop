@@ -82,6 +82,7 @@ impl SyncManager {
         let watcher = tokio::spawn(async move { manager.collect_sync_runtime_infos().await });
         let mut hints = lock(&self.discovery_receiver).take().expect("first start");
         let resolver = self.sync_resolver.clone();
+        let manager_for_discovery = self.clone();
         let discovery = tokio::spawn(async move {
             // Discovery is best effort. Bound its work independently of normal resolves.
             let mut probes = JoinSet::new();
@@ -90,7 +91,17 @@ impl SyncManager {
                     hint = hints.recv(), if probes.len() < MAX_DISCOVERY_PROBES => {
                         let Some(hint) = hint else { break };
                         let resolver = resolver.clone();
-                        probes.spawn(async move { resolver.refresh_discovered_peer(hint).await });
+                        let manager = manager_for_discovery.clone();
+                        probes.spawn(async move {
+                            let peer = hint.peer.clone();
+                            if resolver.refresh_discovered_peer(hint).await
+                                && let Some(handler) = manager.get_sync_handler(&peer)
+                                && handler.current_sync_runtime_info().connect_state
+                                    == crosspaste_storage::sync::sync_state::DISCONNECTED
+                            {
+                                handler.fast_reconnect();
+                            }
+                        });
                     }
                     Some(_) = probes.join_next() => {}
                 }
@@ -297,11 +308,29 @@ impl SyncManager {
                 }
             }
         }
+        let connected_ids: HashSet<String> = list
+            .iter()
+            .filter(|info| info.connect_state == crosspaste_storage::sync::sync_state::CONNECTED)
+            .map(|info| info.app_instance_id.clone())
+            .collect();
         drop(handlers);
-        self.real_time_sync_runtime_infos.send_replace(list);
+        let previous = self.real_time_sync_runtime_infos.send_replace(list);
+        let removed_ids: HashSet<String> = previous
+            .into_iter()
+            .map(|info| info.app_instance_id)
+            .filter(|id| !current.contains(id))
+            .collect();
         // Only after publishing the list, which discovery reads to tell whether a device is
         // still paired.
         lock(&self.removing_devices).finish_absent(&current);
+        // Only prune peers that are now connected or actually disappeared from the previous
+        // device snapshot so IDs pre-registered via `ignore_verify` before insertion (e.g. by
+        // `CliPairingService`) survive unrelated list refreshes.
+        self.ignore_verify_set.send_if_modified(|set| {
+            let before = set.len();
+            set.retain(|id| !removed_ids.contains(id) && !connected_ids.contains(id));
+            set.len() != before
+        });
     }
 
     /// Resets polling backoff and triggers immediate reconnect for every disconnected paired peer
