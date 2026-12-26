@@ -744,15 +744,20 @@ impl AppHost {
         Ok(self.inner.account_start_email_code(&email)?.into())
     }
 
+    pub fn account_begin_sign_in_attempt(&self) -> Result<u64, CrossPasteError> {
+        Ok(self.inner.account_begin_sign_in_attempt()?)
+    }
+
     pub fn account_verify_email_code(
         &self,
         email: String,
         challenge_id: String,
         code: String,
+        attempt: u64,
     ) -> Result<AccountActionOutcome, CrossPasteError> {
         Ok(self
             .inner
-            .account_verify_email_code(&email, &challenge_id, &code)?
+            .account_verify_email_code(&email, &challenge_id, &code, attempt)?
             .into())
     }
 

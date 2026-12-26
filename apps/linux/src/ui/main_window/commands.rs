@@ -1109,7 +1109,7 @@ impl MainWindowController {
         self.stop_account_resend_countdown_timer();
         let should_cancel = self.stores.account.borrow_mut().close_sign_in_modal();
         if should_cancel {
-            self.spawn_account_cancel_pending_sign_in();
+            self.account_cancel_pending_sign_in();
         }
         if matches!(
             self.active_app_modal.borrow().as_ref(),
@@ -1131,7 +1131,7 @@ impl MainWindowController {
     pub fn account_back_to_email_input(self: &Rc<Self>) {
         self.stop_account_resend_countdown_timer();
         if self.stores.account.borrow_mut().back_to_email_input() {
-            self.spawn_account_cancel_pending_sign_in();
+            self.account_cancel_pending_sign_in();
         }
         if matches!(
             self.active_app_modal.borrow().as_ref(),
@@ -1222,9 +1222,13 @@ impl MainWindowController {
             self.sync_account_sign_in_modal();
             return;
         }
+        let flow_gen = self.stores.account.borrow().flow_generation_token();
         let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
+            if flow_gen.load(std::sync::atomic::Ordering::Acquire) != generation {
+                return;
+            }
             let result = shell.account_start_email_code(&target_email);
             events.post(MainEvent::AccountSendCodeFinished {
                 generation,
@@ -1250,7 +1254,10 @@ impl MainWindowController {
         challenge_id: String,
         code: String,
     ) {
-        if !self.shell.is_host_running() {
+        // Reserve the Rust sign-in attempt ID synchronously on the UI thread before spawning so
+        // any subsequent `account_cancel_pending_sign_in()` invalidates this attempt even if the
+        // worker thread has not entered Rust yet.
+        let Ok(attempt) = self.shell.account_begin_sign_in_attempt() else {
             let fallback = self.translate("account_sign_in_failed");
             self.stores.account.borrow_mut().finish_verify_email_code(
                 generation,
@@ -1259,57 +1266,53 @@ impl MainWindowController {
             );
             self.sync_account_sign_in_modal();
             return;
-        }
+        };
+        let flow_gen = self.stores.account.borrow().flow_generation_token();
         let shell = self.shell.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let result = shell.account_verify_email_code(&email, &challenge_id, &code);
+            if flow_gen.load(std::sync::atomic::Ordering::Acquire) != generation {
+                return;
+            }
+            let result = shell.account_verify_email_code(&email, &challenge_id, &code, attempt);
             events.post(MainEvent::AccountVerifyCodeFinished { generation, result });
         });
     }
 
-    pub fn spawn_account_cancel_pending_sign_in(&self) {
+    pub fn account_cancel_pending_sign_in(&self) {
         if !self.shell.is_host_running() {
             return;
         }
-        let shell = self.shell.clone();
-        std::thread::spawn(move || {
-            let _ = shell.account_cancel_pending_sign_in();
-        });
+        // Non-blocking atomic bump in `CloudSession`; invoke synchronously on the UI thread
+        // before any subsequent verify worker is spawned so a late cancel cannot drop a newer
+        // sign-in attempt.
+        let _ = self.shell.account_cancel_pending_sign_in();
     }
 
-    pub fn spawn_account_refresh_page(&self) {
+    pub fn account_refresh_page(&self) {
         self.stores.account.borrow_mut().clear_remove_device_error();
         if !self.shell.is_host_running() {
             return;
         }
-        let shell = self.shell.clone();
-        std::thread::spawn(move || {
-            let _ = shell.account_refresh_page();
-        });
+        // Non-blocking (in-memory state + tokio::spawn); run synchronously to preserve UI order.
+        let _ = self.shell.account_refresh_page();
     }
 
-    pub fn spawn_account_reset_and_refresh_page(&self) {
+    pub fn account_reset_and_refresh_page(&self) {
         self.stores.account.borrow_mut().clear_page_errors();
         if !self.shell.is_host_running() {
             return;
         }
-        let shell = self.shell.clone();
-        std::thread::spawn(move || {
-            let _ = shell.account_reset_page_state();
-            let _ = shell.account_refresh_page();
-        });
+        let _ = self.shell.account_reset_page_state();
+        let _ = self.shell.account_refresh_page();
     }
 
-    pub fn spawn_account_reset_page_state(&self) {
+    pub fn account_reset_page_state(&self) {
         self.stores.account.borrow_mut().clear_page_errors();
         if !self.shell.is_host_running() {
             return;
         }
-        let shell = self.shell.clone();
-        std::thread::spawn(move || {
-            let _ = shell.account_reset_page_state();
-        });
+        let _ = self.shell.account_reset_page_state();
     }
 
     pub fn spawn_account_remove_device(self: &Rc<Self>, device_id: String) {
@@ -1343,7 +1346,7 @@ impl MainWindowController {
         });
     }
 
-    pub fn spawn_account_sign_out(&self) {
+    pub fn account_sign_out(&self) {
         if self.stores.account.borrow().is_deleting_account() {
             return;
         }
@@ -1351,10 +1354,7 @@ impl MainWindowController {
         if !self.shell.is_host_running() {
             return;
         }
-        let shell = self.shell.clone();
-        std::thread::spawn(move || {
-            let _ = shell.account_sign_out();
-        });
+        let _ = self.shell.account_sign_out();
     }
 
     pub fn spawn_account_delete(self: &Rc<Self>) {
@@ -1393,20 +1393,14 @@ impl MainWindowController {
         if !self.shell.is_host_running() {
             return;
         }
-        let shell = self.shell.clone();
-        std::thread::spawn(move || {
-            let _ = shell.account_dismiss_removed_notice();
-        });
+        let _ = self.shell.account_dismiss_removed_notice();
     }
 
-    pub fn spawn_account_check_session_if_due(&self) {
+    pub fn account_check_session_if_due(&self) {
         if !self.shell.is_host_running() {
             return;
         }
-        let shell = self.shell.clone();
-        std::thread::spawn(move || {
-            let _ = shell.account_check_session_if_due();
-        });
+        let _ = self.shell.account_check_session_if_due();
     }
 
     pub fn pairing_error_text(&self, err: PairingV3UiError) -> String {

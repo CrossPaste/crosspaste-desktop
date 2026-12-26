@@ -328,6 +328,24 @@ impl CloudSession {
         self.sign_in_generation.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Synchronously reserves a monotonic non-zero sign-in attempt ID on the caller's thread
+    /// before spawning a background `verify_email_code_with_attempt` worker. Any subsequent
+    /// `cancel_pending_sign_in()` or newer `begin_sign_in_attempt()` invalidates this attempt even
+    /// if the worker has not entered Rust yet.
+    pub fn begin_sign_in_attempt(&self) -> u64 {
+        let next = self
+            .sign_in_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        if next == 0 {
+            self.sign_in_generation
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1)
+        } else {
+            next
+        }
+    }
+
     /// Requests a 6-digit login code for `email`.
     pub async fn start_email_code(&self, email: &str) -> CloudResult<EmailCodeStartResponse> {
         let normalized = normalize_email(email);
@@ -349,6 +367,30 @@ impl CloudSession {
         challenge_id: &str,
         code: &str,
     ) -> CloudResult<()> {
+        let sanitized_code = sanitize_email_code(code);
+        if !is_valid_email_code(&sanitized_code) || challenge_id.trim().is_empty() {
+            return CloudResult::Failed(CloudFailure::invalid_request(Some(
+                "invalid verification code".into(),
+            )));
+        }
+        let attempt = self.begin_sign_in_attempt();
+        self.verify_email_code_with_attempt(attempt, email, challenge_id, code)
+            .await
+    }
+
+    /// Verifies a 6-digit email login code for a caller-reserved `attempt` ID obtained from
+    /// [`Self::begin_sign_in_attempt`].
+    pub async fn verify_email_code_with_attempt(
+        self: &Arc<Self>,
+        attempt: u64,
+        email: &str,
+        challenge_id: &str,
+        code: &str,
+    ) -> CloudResult<()> {
+        if attempt == 0 || self.sign_in_generation.load(Ordering::Acquire) != attempt {
+            return CloudResult::Failed(CloudFailure::stale_sign_in());
+        }
+
         let normalized_email = normalize_email(email);
         let sanitized_code = sanitize_email_code(code);
         if !is_valid_email_code(&sanitized_code) || challenge_id.trim().is_empty() {
@@ -357,7 +399,6 @@ impl CloudSession {
             )));
         }
 
-        let attempt = self.sign_in_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let request = EmailCodeVerifyRequest {
             challenge_id: challenge_id.trim().to_owned(),
             code: sanitized_code,
@@ -1852,6 +1893,80 @@ mod tests {
             CloudSessionState::SignedOut
         );
         assert!(store.load().is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_reserved_sign_in_attempt_is_discarded_before_verify_runs() {
+        let client = Arc::new(FakeCloudClient::default());
+        let store = Arc::new(MemorySessionStore::default());
+        let clock = Arc::new(AtomicI64::new(1_760_000_000_000));
+        let session = make_session(client.clone(), store.clone(), clock);
+
+        // Unallocated attempt 0 is always rejected without hitting the network.
+        let zero_result = session
+            .verify_email_code_with_attempt(0, "alice@example.com", "chg-0", "123456")
+            .await;
+        assert!(matches!(
+            zero_result,
+            CloudResult::Failed(ref f) if f.is_stale_sign_in()
+        ));
+
+        // Simulate a UI thread reserving an attempt before spawning the verify worker, then
+        // cancelling synchronously before the worker enters Rust `verify_email_code_with_attempt`.
+        let cancelled_attempt = session.begin_sign_in_attempt();
+        session.cancel_pending_sign_in();
+
+        let late_result = session
+            .verify_email_code_with_attempt(
+                cancelled_attempt,
+                "alice@example.com",
+                "chg-cancelled",
+                "123456",
+            )
+            .await;
+        assert!(matches!(
+            late_result,
+            CloudResult::Failed(ref f) if f.is_stale_sign_in()
+        ));
+        assert!(
+            client.events.lock().unwrap().is_empty(),
+            "cancelled reserved attempt must abort before sending verify HTTP request"
+        );
+        assert_eq!(
+            session.current_snapshot().state,
+            CloudSessionState::SignedOut
+        );
+        assert!(store.load().is_none());
+
+        // A subsequent reserved attempt succeeds normally, and re-running the older cancelled
+        // attempt still fails as stale without disturbing the committed session.
+        let active_attempt = session.begin_sign_in_attempt();
+        let active_result = session
+            .verify_email_code_with_attempt(active_attempt, "alice@example.com", "chg-2", "654321")
+            .await;
+        assert!(matches!(active_result, CloudResult::Ok(())));
+        assert!(matches!(
+            session.current_snapshot().state,
+            CloudSessionState::SignedIn { .. }
+        ));
+        assert!(store.load().is_some());
+
+        let stale_retry = session
+            .verify_email_code_with_attempt(
+                cancelled_attempt,
+                "alice@example.com",
+                "chg-cancelled",
+                "123456",
+            )
+            .await;
+        assert!(matches!(
+            stale_retry,
+            CloudResult::Failed(ref f) if f.is_stale_sign_in()
+        ));
+        assert!(matches!(
+            session.current_snapshot().state,
+            CloudSessionState::SignedIn { .. }
+        ));
     }
 
     #[tokio::test]

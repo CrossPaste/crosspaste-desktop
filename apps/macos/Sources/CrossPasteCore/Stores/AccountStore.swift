@@ -38,6 +38,7 @@ public final class AccountStore: ObservableObject {
     private var host: AppHostProtocol?
     private let subscription = ManagedSubscription<AccountSubscriptionHandle> { $0.cancel() }
     private var appliedRevision: UInt64 = 0
+    private let signInGeneration = AtomicGenerationCounter()
     private var flowGeneration: UInt64 = 0
     private var lastAttemptedCode: String? = nil
     private var resendTargetDate: Date? = nil
@@ -133,7 +134,7 @@ public final class AccountStore: ObservableObject {
     }
 
     public func backToEmailInput() {
-        flowGeneration &+= 1
+        advanceFlowGeneration()
         cancelPendingSignInOnHost()
         stopCountdown()
         signInBusy = false
@@ -179,37 +180,23 @@ public final class AccountStore: ObservableObject {
             return
         }
 
-        flowGeneration &+= 1
-        let generation = flowGeneration
+        let generation = advanceFlowGeneration()
+        let generationCounter = signInGeneration
         signInError = nil
         signInBusy = true
 
         Task { @MainActor [weak self] in
             let outcome: EmailCodeStartOutcome? = await Task.detached(priority: .userInitiated) {
-                try? activeHost.accountStartEmailCode(email: targetEmail)
+                guard generationCounter.current == generation else { return nil }
+                return try? activeHost.accountStartEmailCode(email: targetEmail)
             }.value
 
-            guard let self, self.flowGeneration == generation else { return }
-            self.signInBusy = false
-
-            guard let outcome else {
-                self.signInError = self.translate("account_email_send_failed")
-                return
-            }
-            if let newChallengeId = outcome.challengeId {
-                self.emailInput = targetEmail
-                self.normalizedEmail = targetEmail
-                self.challengeId = newChallengeId
-                self.codeInput = ""
-                self.lastAttemptedCode = nil
-                self.emailStep = .codeInput
-                self.startCountdown(seconds: max(1, Int(outcome.retryAfterSeconds)))
-            } else {
-                if isResend && outcome.retryAfterSeconds > 0 {
-                    self.startCountdown(seconds: Int(outcome.retryAfterSeconds))
-                }
-                self.signInError = outcome.errorMessage ?? self.translate("account_email_send_failed")
-            }
+            self?.applySendEmailCodeOutcome(
+                generation: generation,
+                isResend: isResend,
+                targetEmail: targetEmail,
+                outcome: outcome
+            )
         }
     }
 
@@ -217,40 +204,34 @@ public final class AccountStore: ObservableObject {
         guard !signInBusy, emailStep == .codeInput, let activeChallengeId = challengeId else { return }
         let codeToVerify = CrossPasteFFI.accountSanitizeEmailCode(raw: codeInput)
         guard CrossPasteFFI.accountIsValidEmailCode(code: codeToVerify) else { return }
-        guard let activeHost = host else {
+        // Reserve the Rust sign-in attempt ID synchronously on MainActor before spawning so any
+        // subsequent `accountCancelPendingSignIn()` invalidates this attempt even if the worker
+        // has not entered Rust yet.
+        guard let activeHost = host,
+              let attempt = try? activeHost.accountBeginSignInAttempt() else {
             signInError = translate("account_sign_in_failed")
             return
         }
 
         let targetEmail = CrossPasteFFI.accountNormalizeEmail(raw: normalizedEmail.isEmpty ? emailInput : normalizedEmail)
-        flowGeneration &+= 1
-        let generation = flowGeneration
+        let generation = advanceFlowGeneration()
+        let generationCounter = signInGeneration
         lastAttemptedCode = codeToVerify
         signInError = nil
         signInBusy = true
 
         Task { @MainActor [weak self] in
             let outcome: AccountActionOutcome? = await Task.detached(priority: .userInitiated) {
-                try? activeHost.accountVerifyEmailCode(
+                guard generationCounter.current == generation else { return nil }
+                return try? activeHost.accountVerifyEmailCode(
                     email: targetEmail,
                     challengeId: activeChallengeId,
-                    code: codeToVerify
+                    code: codeToVerify,
+                    attempt: attempt
                 )
             }.value
 
-            guard let self, self.flowGeneration == generation else { return }
-            self.signInBusy = false
-
-            guard let outcome else {
-                self.signInError = self.translate("account_sign_in_failed")
-                return
-            }
-            if outcome.ok {
-                self.resetSignInFlow(cancelPending: false, preserveEmail: false)
-                self.isSignInModalVisible = false
-            } else if !outcome.stale {
-                self.signInError = outcome.errorMessage ?? self.translate("account_sign_in_failed")
-            }
+            self?.applyVerifyEmailCodeOutcome(generation: generation, outcome: outcome)
         }
     }
 
@@ -260,27 +241,23 @@ public final class AccountStore: ObservableObject {
         removeDeviceError = nil
         deleteAccountError = nil
         guard let activeHost = host else { return }
-        Task.detached(priority: .userInitiated) {
-            try? activeHost.accountResetPageState()
-            try? activeHost.accountRefreshPage()
-        }
+        // Non-blocking FFI calls (atomic/in-memory state + tokio::spawn); run synchronously on
+        // MainActor so leave/enter/retry transitions preserve strict UI ordering.
+        try? activeHost.accountResetPageState()
+        try? activeHost.accountRefreshPage()
     }
 
     public func onAccountPageDisappear() {
         removeDeviceError = nil
         deleteAccountError = nil
         guard let activeHost = host else { return }
-        Task.detached(priority: .userInitiated) {
-            try? activeHost.accountResetPageState()
-        }
+        try? activeHost.accountResetPageState()
     }
 
     public func refreshAccountPage() {
         removeDeviceError = nil
         guard let activeHost = host else { return }
-        Task.detached(priority: .userInitiated) {
-            try? activeHost.accountRefreshPage()
-        }
+        try? activeHost.accountRefreshPage()
     }
 
     public func removeDevice(deviceId: String) {
@@ -314,9 +291,9 @@ public final class AccountStore: ObservableObject {
         removeDeviceError = nil
         deleteAccountError = nil
         guard let activeHost = host else { return }
-        Task.detached(priority: .userInitiated) {
-            try? activeHost.accountSignOut()
-        }
+        // `accountSignOut` resets page state synchronously in Rust and spawns the remote revoke
+        // on Tokio; calling it synchronously preserves ordering with subsequent page transitions.
+        try? activeHost.accountSignOut()
     }
 
     public func deleteAccount() {
@@ -347,19 +324,60 @@ public final class AccountStore: ObservableObject {
 
     public func dismissRemovedNotice() {
         guard let activeHost = host else { return }
-        Task.detached(priority: .userInitiated) {
-            try? activeHost.accountDismissRemovedNotice()
-        }
+        try? activeHost.accountDismissRemovedNotice()
     }
 
     public func checkSessionIfDue() {
         guard let activeHost = host else { return }
-        Task.detached(priority: .utility) {
-            try? activeHost.accountCheckSessionIfDue()
-        }
+        try? activeHost.accountCheckSessionIfDue()
     }
 
     // MARK: - Private
+
+    private func applySendEmailCodeOutcome(
+        generation: UInt64,
+        isResend: Bool,
+        targetEmail: String,
+        outcome: EmailCodeStartOutcome?
+    ) {
+        guard flowGeneration == generation else { return }
+        signInBusy = false
+
+        guard let outcome else {
+            signInError = translate("account_email_send_failed")
+            return
+        }
+        if let newChallengeId = outcome.challengeId {
+            emailInput = targetEmail
+            normalizedEmail = targetEmail
+            challengeId = newChallengeId
+            codeInput = ""
+            lastAttemptedCode = nil
+            emailStep = .codeInput
+            startCountdown(seconds: max(1, Int(outcome.retryAfterSeconds)))
+        } else {
+            if isResend && outcome.retryAfterSeconds > 0 {
+                startCountdown(seconds: Int(outcome.retryAfterSeconds))
+            }
+            signInError = outcome.errorMessage ?? translate("account_email_send_failed")
+        }
+    }
+
+    private func applyVerifyEmailCodeOutcome(generation: UInt64, outcome: AccountActionOutcome?) {
+        guard flowGeneration == generation else { return }
+        signInBusy = false
+
+        guard let outcome else {
+            signInError = translate("account_sign_in_failed")
+            return
+        }
+        if outcome.ok {
+            resetSignInFlow(cancelPending: false, preserveEmail: false)
+            isSignInModalVisible = false
+        } else if !outcome.stale {
+            signInError = outcome.errorMessage ?? translate("account_sign_in_failed")
+        }
+    }
 
     private func applySnapshot(_ next: AccountSnapshot) {
         if next.revision < appliedRevision {
@@ -374,7 +392,7 @@ public final class AccountStore: ObservableObject {
     }
 
     private func resetSignInFlow(cancelPending: Bool, preserveEmail: Bool) {
-        flowGeneration &+= 1
+        advanceFlowGeneration()
         if cancelPending {
             cancelPendingSignInOnHost()
         }
@@ -391,11 +409,18 @@ public final class AccountStore: ObservableObject {
         lastAttemptedCode = nil
     }
 
+    @discardableResult
+    private func advanceFlowGeneration() -> UInt64 {
+        let next = signInGeneration.advance()
+        flowGeneration = next
+        return next
+    }
+
     private func cancelPendingSignInOnHost() {
         guard let activeHost = host else { return }
-        Task.detached(priority: .userInitiated) {
-            try? activeHost.accountCancelPendingSignIn()
-        }
+        // Non-blocking atomic bump in Rust; run synchronously on MainActor before any subsequent
+        // verifyEmailCode task can start so a late cancel never invalidates a newer sign-in.
+        try? activeHost.accountCancelPendingSignIn()
     }
 
     private func startCountdown(seconds: Int) {
@@ -430,5 +455,23 @@ public final class AccountStore: ObservableObject {
 
     private func translate(_ key: String) -> String {
         localeStore?.t(key) ?? translateForLocale(locale: "en", key: key, args: [])
+    }
+}
+
+private final class AtomicGenerationCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: UInt64 = 0
+
+    var current: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func advance() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        value &+= 1
+        return value
     }
 }

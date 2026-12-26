@@ -174,7 +174,7 @@ pub fn build_account_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
         );
         {
             let c = ctrl.clone();
-            retry_btn.connect_clicked(move |_| c.spawn_account_refresh_page());
+            retry_btn.connect_clicked(move |_| c.account_refresh_page());
         }
         retry_row.append(&retry_btn);
 
@@ -194,7 +194,7 @@ pub fn build_account_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
         false,
         {
             let c = ctrl.clone();
-            Box::new(move || c.spawn_account_sign_out())
+            Box::new(move || c.account_sign_out())
         },
     );
     action_rows.push(sign_out_btn.upcast());

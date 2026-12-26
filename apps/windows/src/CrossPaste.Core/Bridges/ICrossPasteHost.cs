@@ -139,7 +139,8 @@ public interface ICrossPasteHost : IDisposable
     AccountSnapshot CurrentAccount();
     IAccountSubscriptionHandle SubscribeAccount(AccountListener listener);
     EmailCodeStartOutcome AccountStartEmailCode(string email);
-    AccountActionOutcome AccountVerifyEmailCode(string email, string challengeId, string code);
+    ulong AccountBeginSignInAttempt();
+    AccountActionOutcome AccountVerifyEmailCode(string email, string challengeId, string code, ulong attempt);
     void AccountCancelPendingSignIn();
     void AccountRefreshPage();
     void AccountResetPageState();
@@ -372,8 +373,10 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
         => _inner.SubscribeAccount(listener);
     public EmailCodeStartOutcome AccountStartEmailCode(string email)
         => _inner.AccountStartEmailCode(email);
-    public AccountActionOutcome AccountVerifyEmailCode(string email, string challengeId, string code)
-        => _inner.AccountVerifyEmailCode(email, challengeId, code);
+    public ulong AccountBeginSignInAttempt()
+        => _inner.AccountBeginSignInAttempt();
+    public AccountActionOutcome AccountVerifyEmailCode(string email, string challengeId, string code, ulong attempt)
+        => _inner.AccountVerifyEmailCode(email, challengeId, code, attempt);
     public void AccountCancelPendingSignIn() => _inner.AccountCancelPendingSignIn();
     public void AccountRefreshPage() => _inner.AccountRefreshPage();
     public void AccountResetPageState() => _inner.AccountResetPageState();

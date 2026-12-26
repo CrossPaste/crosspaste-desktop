@@ -35,15 +35,20 @@ impl AppHost {
         Ok(self.account_service()?.start_email_code(email))
     }
 
+    pub fn account_begin_sign_in_attempt(&self) -> Result<u64, UiError> {
+        Ok(self.account_service()?.begin_sign_in_attempt())
+    }
+
     pub fn account_verify_email_code(
         &self,
         email: &str,
         challenge_id: &str,
         code: &str,
+        attempt: u64,
     ) -> Result<AccountActionOutcome, UiError> {
         Ok(self
             .account_service()?
-            .verify_email_code(email, challenge_id, code))
+            .verify_email_code(email, challenge_id, code, attempt))
     }
 
     pub fn account_cancel_pending_sign_in(&self) -> Result<(), UiError> {

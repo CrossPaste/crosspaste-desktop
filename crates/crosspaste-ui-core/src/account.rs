@@ -494,11 +494,16 @@ impl AccountService {
         }
     }
 
+    pub fn begin_sign_in_attempt(&self) -> u64 {
+        self.cloud_session.begin_sign_in_attempt()
+    }
+
     pub fn verify_email_code(
         &self,
         email: &str,
         challenge_id: &str,
         code: &str,
+        attempt: u64,
     ) -> AccountActionOutcome {
         let session = Arc::clone(&self.cloud_session);
         let email = email.to_owned();
@@ -506,7 +511,7 @@ impl AccountService {
         let code = code.to_owned();
         let result = self.runtime.block_on(async move {
             session
-                .verify_email_code(&email, &challenge_id, &code)
+                .verify_email_code_with_attempt(attempt, &email, &challenge_id, &code)
                 .await
         });
         match result {
