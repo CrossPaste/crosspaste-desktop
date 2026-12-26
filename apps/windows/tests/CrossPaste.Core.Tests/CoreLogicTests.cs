@@ -997,6 +997,15 @@ internal sealed class FakeHost : ICrossPasteHost
     public int AccountCheckSessionIfDueCount { get; private set; }
     public List<string> AccountEventLog { get; } = new();
     private readonly object _accountLogLock = new();
+    private ulong _accountSignInGeneration;
+
+    public string[] SnapshotAccountEventLog()
+    {
+        lock (_accountLogLock)
+        {
+            return AccountEventLog.ToArray();
+        }
+    }
     public Func<string, EmailCodeStartOutcome>? OnAccountStartEmailCode { get; set; }
     public Func<string, string, string, AccountActionOutcome>? OnAccountVerifyEmailCode { get; set; }
     public Func<string, AccountActionOutcome>? OnAccountRemoveDevice { get; set; }
@@ -1024,10 +1033,29 @@ internal sealed class FakeHost : ICrossPasteHost
             : new EmailCodeStartOutcome("chg-1", 60, null);
     }
 
-    public AccountActionOutcome AccountVerifyEmailCode(string email, string challengeId, string code)
+    public ulong AccountBeginSignInAttempt()
     {
         lock (_accountLogLock)
         {
+            _accountSignInGeneration++;
+            AccountEventLog.Add($"beginAttempt:{_accountSignInGeneration}");
+            return _accountSignInGeneration;
+        }
+    }
+
+    public AccountActionOutcome AccountVerifyEmailCode(
+        string email,
+        string challengeId,
+        string code,
+        ulong attempt)
+    {
+        lock (_accountLogLock)
+        {
+            if (attempt == 0 || attempt != _accountSignInGeneration)
+            {
+                AccountEventLog.Add($"verifyStale:{code}:{attempt}");
+                return new AccountActionOutcome(false, true, null);
+            }
             AccountVerifyEmailCalls.Add((email, challengeId, code));
             AccountEventLog.Add($"verify:{code}");
         }
@@ -1040,6 +1068,7 @@ internal sealed class FakeHost : ICrossPasteHost
     {
         lock (_accountLogLock)
         {
+            _accountSignInGeneration++;
             AccountCancelSignInCount++;
             AccountEventLog.Add("cancel");
         }
@@ -3923,18 +3952,23 @@ public sealed class CoreLogicTests
             () => store.EmailStep == AccountEmailSignInStep.CodeInput && !store.SignInBusy);
 
         store.BackToEmailInput();
-        Assert.Equal("cancel", host.AccountEventLog[^1]);
+        Assert.Equal("cancel", host.SnapshotAccountEventLog()[^1]);
 
         store.SendEmailCode();
         await WaitUntilAsync(
             dispatcher,
             () => store.EmailStep == AccountEmailSignInStep.CodeInput && !store.SignInBusy);
         store.UpdateCodeInput("654321");
+        // Attempt reservation must already have executed synchronously on the UI thread before
+        // UpdateCodeInput returns, ahead of the background verify worker.
+        Assert.Contains("beginAttempt:2", host.SnapshotAccountEventLog());
         await WaitUntilAsync(dispatcher, () => !store.IsSignInModalVisible && !store.SignInBusy);
 
-        var cancelIdx = host.AccountEventLog.LastIndexOf("cancel");
-        var verifyIdx = host.AccountEventLog.LastIndexOf("verify:654321");
-        Assert.True(cancelIdx >= 0 && verifyIdx > cancelIdx);
+        var events = host.SnapshotAccountEventLog();
+        var cancelIdx = Array.LastIndexOf(events, "cancel");
+        var beginIdx = Array.LastIndexOf(events, "beginAttempt:2");
+        var verifyIdx = Array.LastIndexOf(events, "verify:654321");
+        Assert.True(cancelIdx >= 0 && beginIdx > cancelIdx && verifyIdx > beginIdx);
     }
 
     private sealed class ManualFallbackSparkleDriver : INetSparkleUpdateDriver

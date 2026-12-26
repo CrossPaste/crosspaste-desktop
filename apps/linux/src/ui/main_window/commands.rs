@@ -1278,7 +1278,10 @@ impl MainWindowController {
         challenge_id: String,
         code: String,
     ) {
-        if !self.shell.is_host_running() {
+        // Reserve the Rust sign-in attempt ID synchronously on the UI thread before spawning so
+        // any subsequent `account_cancel_pending_sign_in()` invalidates this attempt even if the
+        // worker thread has not entered Rust yet.
+        let Ok(attempt) = self.shell.account_begin_sign_in_attempt() else {
             let fallback = self.translate("account_sign_in_failed");
             self.stores.account.borrow_mut().finish_verify_email_code(
                 generation,
@@ -1287,7 +1290,7 @@ impl MainWindowController {
             );
             self.sync_account_sign_in_modal();
             return;
-        }
+        };
         let flow_gen = self.stores.account.borrow().flow_generation_token();
         let shell = self.shell.clone();
         let events = self.events.clone();
@@ -1295,7 +1298,7 @@ impl MainWindowController {
             if flow_gen.load(std::sync::atomic::Ordering::Acquire) != generation {
                 return;
             }
-            let result = shell.account_verify_email_code(&email, &challenge_id, &code);
+            let result = shell.account_verify_email_code(&email, &challenge_id, &code, attempt);
             events.post(MainEvent::AccountVerifyCodeFinished { generation, result });
         });
     }

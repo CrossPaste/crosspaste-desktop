@@ -219,14 +219,18 @@ final class AccountStoreTests: XCTestCase {
             ["reset", "refresh", "reset", "reset", "refresh", "refresh", "signOut"]
         )
 
-        // Back/cancel must finish synchronously before any subsequent sign-in verify can run.
+        // Back/cancel must reserve and invalidate synchronously before a delayed verify runs.
         store.openSignInModal()
         store.updateEmailInput("alice@example.com")
         store.sendEmailCode()
         await waitUntil { store.emailStep == .codeInput && !store.signInBusy }
 
+        store.updateCodeInput("111111")
+        XCTAssertEqual(host.accountEventLog.last, "beginAttempt:1")
         store.backToEmailInput()
         XCTAssertEqual(host.accountEventLog.last, "cancel")
+        XCTAssertTrue(store.isSignInModalVisible)
+        XCTAssertEqual(store.emailStep, .emailInput)
 
         store.sendEmailCode()
         await waitUntil { store.emailStep == .codeInput && !store.signInBusy }
@@ -234,11 +238,15 @@ final class AccountStoreTests: XCTestCase {
         await waitUntil { !store.isSignInModalVisible && !store.signInBusy }
 
         let cancelIdx = host.accountEventLog.lastIndex(of: "cancel")
+        let beginIdx = host.accountEventLog.lastIndex(of: "beginAttempt:3")
         let verifyIdx = host.accountEventLog.lastIndex(of: "verify:654321")
         XCTAssertNotNil(cancelIdx)
+        XCTAssertNotNil(beginIdx)
         XCTAssertNotNil(verifyIdx)
-        if let cancelIdx, let verifyIdx {
-            XCTAssertLessThan(cancelIdx, verifyIdx)
+        if let cancelIdx, let beginIdx, let verifyIdx {
+            XCTAssertLessThan(cancelIdx, beginIdx)
+            XCTAssertLessThan(beginIdx, verifyIdx)
         }
+        XCTAssertFalse(host.accountVerifyCalls.contains(where: { $0.code == "111111" }))
     }
 }

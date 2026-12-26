@@ -204,7 +204,11 @@ public final class AccountStore: ObservableObject {
         guard !signInBusy, emailStep == .codeInput, let activeChallengeId = challengeId else { return }
         let codeToVerify = CrossPasteFFI.accountSanitizeEmailCode(raw: codeInput)
         guard CrossPasteFFI.accountIsValidEmailCode(code: codeToVerify) else { return }
-        guard let activeHost = host else {
+        // Reserve the Rust sign-in attempt ID synchronously on MainActor before spawning so any
+        // subsequent `accountCancelPendingSignIn()` invalidates this attempt even if the worker
+        // has not entered Rust yet.
+        guard let activeHost = host,
+              let attempt = try? activeHost.accountBeginSignInAttempt() else {
             signInError = translate("account_sign_in_failed")
             return
         }
@@ -222,7 +226,8 @@ public final class AccountStore: ObservableObject {
                 return try? activeHost.accountVerifyEmailCode(
                     email: targetEmail,
                     challengeId: activeChallengeId,
-                    code: codeToVerify
+                    code: codeToVerify,
+                    attempt: attempt
                 )
             }.value
 

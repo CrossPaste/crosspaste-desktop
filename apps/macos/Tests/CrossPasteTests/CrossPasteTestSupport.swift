@@ -712,6 +712,7 @@ final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     private var _accountDeleteCount = 0
     private var _accountDismissRemovedCount = 0
     private var _accountCheckSessionCount = 0
+    private var _accountSignInGeneration: UInt64 = 0
     private var _accountEventLog: [String] = []
 
     var accountStartHandler: (@Sendable (String) -> EmailCodeStartOutcome)?
@@ -793,12 +794,27 @@ final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
             ?? EmailCodeStartOutcome(challengeId: "chg-1", retryAfterSeconds: 60, errorMessage: nil)
     }
 
+    func accountBeginSignInAttempt() throws -> UInt64 {
+        lock.lock()
+        _accountSignInGeneration &+= 1
+        let attempt = _accountSignInGeneration
+        _accountEventLog.append("beginAttempt:\(attempt)")
+        lock.unlock()
+        return attempt
+    }
+
     func accountVerifyEmailCode(
         email: String,
         challengeId: String,
-        code: String
+        code: String,
+        attempt: UInt64
     ) throws -> AccountActionOutcome {
         lock.lock()
+        if attempt == 0 || _accountSignInGeneration != attempt {
+            _accountEventLog.append("verifyStale:\(code):\(attempt)")
+            lock.unlock()
+            return AccountActionOutcome(ok: false, stale: true, errorMessage: nil)
+        }
         _accountVerifyCalls.append((email: email, challengeId: challengeId, code: code))
         _accountEventLog.append("verify:\(code)")
         let handler = accountVerifyHandler
@@ -809,6 +825,7 @@ final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
 
     func accountCancelPendingSignIn() throws {
         lock.lock()
+        _accountSignInGeneration &+= 1
         _accountCancelSignInCount += 1
         _accountEventLog.append("cancel")
         lock.unlock()

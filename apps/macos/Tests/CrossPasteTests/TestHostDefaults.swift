@@ -64,10 +64,15 @@ extension AppHostProtocol {
         EmailCodeStartOutcome(challengeId: nil, retryAfterSeconds: 0, errorMessage: nil)
     }
 
+    public func accountBeginSignInAttempt() throws -> UInt64 {
+        1
+    }
+
     public func accountVerifyEmailCode(
         email: String,
         challengeId: String,
-        code: String
+        code: String,
+        attempt: UInt64
     ) throws -> AccountActionOutcome {
         AccountActionOutcome(ok: false, stale: false, errorMessage: nil)
     }

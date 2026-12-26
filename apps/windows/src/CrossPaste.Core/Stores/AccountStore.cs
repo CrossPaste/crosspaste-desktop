@@ -335,7 +335,7 @@ public sealed class AccountStore : IDisposable
         }
 
         var activeHost = _host;
-        if (activeHost is null)
+        if (activeHost is null || !TryBeginSignInAttempt(activeHost, out var attempt))
         {
             _signInError = Translate("account_sign_in_failed");
             NotifyChanged();
@@ -362,7 +362,11 @@ public sealed class AccountStore : IDisposable
             AccountActionOutcome? outcome;
             try
             {
-                outcome = activeHost.AccountVerifyEmailCode(targetEmail, activeChallengeId, codeToVerify);
+                outcome = activeHost.AccountVerifyEmailCode(
+                    targetEmail,
+                    activeChallengeId,
+                    codeToVerify,
+                    attempt);
             }
             catch
             {
@@ -624,6 +628,20 @@ public sealed class AccountStore : IDisposable
         _challengeId = null;
         _codeInput = string.Empty;
         _lastAttemptedCode = null;
+    }
+
+    private static bool TryBeginSignInAttempt(ICrossPasteHost host, out ulong attempt)
+    {
+        try
+        {
+            attempt = host.AccountBeginSignInAttempt();
+            return true;
+        }
+        catch
+        {
+            attempt = 0;
+            return false;
+        }
     }
 
     private void CancelPendingSignInOnHost() =>
