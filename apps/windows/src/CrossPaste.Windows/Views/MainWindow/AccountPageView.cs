@@ -59,10 +59,6 @@ internal sealed partial class AccountPageView : Grid
             RebuildLayout();
             _accountStore.OnAccountPageAppear();
         }
-        else
-        {
-            LeaveAccountPageIfSignedOut();
-        }
     }
 
     public void UpdateVisuals(ThemePalette palette)

@@ -659,7 +659,8 @@ impl MainWindowController {
             self.close_devices_dialog();
             return;
         }
-        if let Some(modal) = self.active_app_modal.borrow().clone() {
+        let app_modal = self.active_app_modal.borrow().clone();
+        if let Some(modal) = app_modal {
             match modal {
                 ActiveAppModal::AccountSignIn => self.close_account_sign_in_modal(),
                 ActiveAppModal::AccountRemovedNotice => self.dismiss_account_removed_notice(),
@@ -793,7 +794,8 @@ impl MainWindowController {
         *self.rendered_devices_dialog.borrow_mut() = None;
         *self.active_add_device_modal.borrow_mut() = None;
 
-        if let Some(app_modal) = self.active_app_modal.borrow().clone() {
+        let app_modal = self.active_app_modal.borrow().clone();
+        if let Some(app_modal) = app_modal {
             let seq = self.app_modal_seq.get();
             if self.rendered_app_modal_seq.get() == Some(seq)
                 && self.devices_modal_host.first_child().is_some()

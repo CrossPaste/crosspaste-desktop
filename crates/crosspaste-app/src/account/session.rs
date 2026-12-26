@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::time::now_epoch_millis;
 use tokio::sync::{Mutex as AsyncMutex, watch};
-use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::account::client::CloudAccountClient;
@@ -55,8 +54,8 @@ pub struct CloudSessionSnapshot {
 /// Persistence seam holding at most one [`StoredCloudSession`].
 pub trait CloudSessionStore: Send + Sync {
     fn load(&self) -> Option<StoredCloudSession>;
-    fn save(&self, session: StoredCloudSession);
-    fn clear(&self);
+    fn save(&self, session: StoredCloudSession) -> Result<(), String>;
+    fn clear(&self) -> Result<(), String>;
 }
 
 /// Default desktop store backed by [`StateManager`] (`state.json`).
@@ -75,25 +74,49 @@ impl CloudSessionStore for StateCloudSessionStore {
         self.state_manager.current().cloud_session
     }
 
-    fn save(&self, session: StoredCloudSession) {
-        if let Err(err) = self.state_manager.update(|state| {
-            state.cloud_session = Some(session);
-        }) {
-            error!(error = %err, "Failed to persist cloud session to state.json");
-        }
+    fn save(&self, session: StoredCloudSession) -> Result<(), String> {
+        self.state_manager
+            .update(|state| {
+                state.cloud_session = Some(session);
+            })
+            .map(|_| ())
+            .map_err(|err| {
+                error!(error = %err, "Failed to persist cloud session to state.json");
+                err.to_string()
+            })
     }
 
-    fn clear(&self) {
-        if let Err(err) = self.state_manager.update(|state| {
-            state.cloud_session = None;
-        }) {
-            error!(error = %err, "Failed to clear cloud session from state.json");
-        }
+    fn clear(&self) -> Result<(), String> {
+        self.state_manager
+            .update(|state| {
+                state.cloud_session = None;
+            })
+            .map(|_| ())
+            .map_err(|err| {
+                error!(error = %err, "Failed to clear cloud session from state.json");
+                err.to_string()
+            })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PinnedSession {
+    epoch: u64,
+    account_id: String,
+    device_id: String,
+}
+
+impl PinnedSession {
+    fn matches(&self, epoch: u64, session: &StoredCloudSession) -> bool {
+        self.epoch == epoch
+            && self.account_id == session.account_id
+            && self.device_id == session.device_id
     }
 }
 
 #[derive(Clone)]
 struct CachedAccessToken {
+    session_epoch: u64,
     account_id: String,
     device_id: String,
     token: AccessToken,
@@ -116,6 +139,7 @@ impl CachedAccessToken {
 }
 
 struct InFlightTokenRefresh {
+    session_epoch: u64,
     device_id: String,
     generation: u64,
     rx: watch::Receiver<Option<CloudResult<AccessToken>>>,
@@ -129,9 +153,22 @@ struct TokenState {
 }
 
 struct SessionState {
+    session_epoch: u64,
+    active_session: Option<StoredCloudSession>,
     entitlement_account_id: Option<String>,
     entitlement: CloudEntitlement,
     removed_from_account: bool,
+}
+
+struct PendingSignOutRevoke {
+    id: u64,
+    done_rx: watch::Receiver<bool>,
+}
+
+#[derive(Default)]
+struct SignOutRevokeSlot {
+    next_id: u64,
+    pending: Option<PendingSignOutRevoke>,
 }
 
 pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -151,7 +188,7 @@ pub struct CloudSession {
     clock_ms: ClockFn,
     session_mutex: AsyncMutex<SessionState>,
     token_mutex: AsyncMutex<TokenState>,
-    sign_out_revoke_mutex: AsyncMutex<Option<JoinHandle<()>>>,
+    sign_out_revoke_mutex: AsyncMutex<SignOutRevokeSlot>,
     sign_in_generation: AtomicU64,
     clock_offset_seconds: AtomicI64,
     snapshot_tx: watch::Sender<CloudSessionSnapshot>,
@@ -191,11 +228,17 @@ impl CloudSession {
                 warn!(
                     "Device signing key changed since cloud sign-in; clearing local cloud session"
                 );
-                store.clear();
+                if let Err(err) = store.clear() {
+                    error!(
+                        error = %err,
+                        "Failed to clear stale cloud session after device key rotation"
+                    );
+                }
                 None
             }
             other => other,
         };
+        let initial_epoch = u64::from(initial_stored.is_some());
         let initial_snapshot = CloudSessionSnapshot {
             state: session_state_from_stored(initial_stored.as_ref()),
             entitlement: CloudEntitlement::default(),
@@ -211,6 +254,8 @@ impl CloudSession {
             device_name_fn,
             clock_ms,
             session_mutex: AsyncMutex::new(SessionState {
+                session_epoch: initial_epoch,
+                active_session: initial_stored,
                 entitlement_account_id: None,
                 entitlement: CloudEntitlement::default(),
                 removed_from_account: false,
@@ -220,11 +265,29 @@ impl CloudSession {
                 in_flight: None,
                 generation: 0,
             }),
-            sign_out_revoke_mutex: AsyncMutex::new(None),
+            sign_out_revoke_mutex: AsyncMutex::new(SignOutRevokeSlot::default()),
             sign_in_generation: AtomicU64::new(0),
             clock_offset_seconds: AtomicI64::new(0),
             snapshot_tx,
         })
+    }
+
+    async fn current_active_session(&self) -> Option<(u64, StoredCloudSession)> {
+        let guard = self.session_mutex.lock().await;
+        guard
+            .active_session
+            .clone()
+            .map(|session| (guard.session_epoch, session))
+    }
+
+    async fn current_pinned_session(&self) -> Option<PinnedSession> {
+        self.current_active_session()
+            .await
+            .map(|(epoch, session)| PinnedSession {
+                epoch,
+                account_id: session.account_id,
+                device_id: session.device_id,
+            })
     }
 
     pub fn current_snapshot(&self) -> CloudSessionSnapshot {
@@ -325,10 +388,10 @@ impl CloudSession {
         let now_ms = (self.clock_ms)();
         let now_secs = now_ms / 1000;
 
-        let committed = {
+        let committed_epoch = {
             let mut session_guard = self.session_mutex.lock().await;
             if self.sign_in_generation.load(Ordering::Acquire) != attempt {
-                false
+                None
             } else {
                 let stored = StoredCloudSession {
                     account_id: verified.account_id.clone(),
@@ -338,7 +401,18 @@ impl CloudSession {
                     email: initial_email,
                     last_checked_at: now_ms,
                 };
-                self.store.save(stored);
+                if let Err(err) = self.store.save(stored.clone()) {
+                    error!(error = %err, "Failed to persist cloud session; aborting sign-in");
+                    return CloudResult::Failed(CloudFailure {
+                        status: None,
+                        code: Some("session_persist_failed".to_owned()),
+                        message: Some(err),
+                        retry_after_seconds: None,
+                    });
+                }
+                let next_epoch = session_guard.session_epoch.wrapping_add(1);
+                session_guard.session_epoch = next_epoch;
+                session_guard.active_session = Some(stored);
                 session_guard.removed_from_account = false;
                 session_guard.entitlement_account_id = Some(verified.account_id.clone());
                 session_guard.entitlement = CloudEntitlement {
@@ -352,6 +426,7 @@ impl CloudSession {
                     token_guard.generation = token_guard.generation.wrapping_add(1);
                     token_guard.in_flight = None;
                     token_guard.cached = Some(CachedAccessToken {
+                        session_epoch: next_epoch,
                         account_id: verified.account_id.clone(),
                         device_id: verified.device_id.clone(),
                         token: verified.token.clone(),
@@ -360,17 +435,17 @@ impl CloudSession {
                     });
                 }
                 self.publish_locked(&session_guard);
-                true
+                Some(next_epoch)
             }
         };
 
-        if !committed {
+        let Some(committed_epoch) = committed_epoch else {
             info!(
                 provider = provider.wire_name(),
                 "Discarded stale cloud sign-in response"
             );
             return CloudResult::Failed(CloudFailure::stale_sign_in());
-        }
+        };
 
         // Hydrate full identities and usage/entitlement in the background without blocking login.
         let this = Arc::clone(self);
@@ -378,7 +453,8 @@ impl CloudSession {
         let access_token = verified.token.access_token;
         tokio::spawn(async move {
             if let CloudResult::Ok(account) = this.client.get_account(&access_token).await {
-                this.apply_fetched_account(&account_id, &account).await;
+                this.apply_fetched_account(committed_epoch, &account_id, &account)
+                    .await;
             }
         });
 
@@ -395,16 +471,18 @@ impl CloudSession {
         self: &Arc<Self>,
         revoke_on_server: bool,
         removed_from_account: bool,
-        expected_device_id: Option<&str>,
+        expected: Option<(u64, &str)>,
     ) {
         let mut session_guard = self.session_mutex.lock().await;
-        let stored = self.store.load();
-        if let Some(expected) = expected_device_id
-            && stored.as_ref().map(|s| s.device_id.as_str()) != Some(expected)
+        let stored = session_guard.active_session.clone();
+        if let Some((expected_epoch, expected_device_id)) = expected
+            && (session_guard.session_epoch != expected_epoch
+                || stored.as_ref().map(|s| s.device_id.as_str()) != Some(expected_device_id))
         {
             return;
         }
 
+        let current_epoch = session_guard.session_epoch;
         let now_secs = (self.clock_ms)() / 1000;
         let reusable_token = {
             let mut token_guard = self.token_mutex.lock().await;
@@ -413,7 +491,8 @@ impl CloudSession {
                     .cached
                     .as_ref()
                     .filter(|c| {
-                        c.account_id == session.account_id
+                        c.session_epoch == current_epoch
+                            && c.account_id == session.account_id
                             && c.device_id == session.device_id
                             && c.is_unexpired_at(now_secs)
                     })
@@ -428,21 +507,42 @@ impl CloudSession {
         if let Some(session) = stored {
             if revoke_on_server {
                 let mut revoke_slot = self.sign_out_revoke_mutex.lock().await;
-                let previous = revoke_slot.take();
+                let prev_rx = revoke_slot.pending.as_ref().map(|p| p.done_rx.clone());
+                let revoke_id = revoke_slot.next_id.wrapping_add(1);
+                revoke_slot.next_id = revoke_id;
+                let (done_tx, done_rx) = watch::channel(false);
+                revoke_slot.pending = Some(PendingSignOutRevoke {
+                    id: revoke_id,
+                    done_rx,
+                });
                 let this = Arc::clone(self);
-                *revoke_slot = Some(tokio::spawn(async move {
-                    if let Some(prev) = previous {
-                        let _ = prev.await;
+                tokio::spawn(async move {
+                    if let Some(mut prev) = prev_rx {
+                        let _ = prev.wait_for(|done| *done).await;
                     }
                     this.revoke_on_server_best_effort(&session, reusable_token.as_deref())
                         .await;
-                }));
+                    {
+                        let mut slot = this.sign_out_revoke_mutex.lock().await;
+                        if slot.pending.as_ref().is_some_and(|p| p.id == revoke_id) {
+                            slot.pending = None;
+                        }
+                    }
+                    let _ = done_tx.send(true);
+                });
             }
             self.sign_in_generation.fetch_add(1, Ordering::AcqRel);
-            self.store.clear();
+            session_guard.session_epoch = session_guard.session_epoch.wrapping_add(1);
+            session_guard.active_session = None;
             session_guard.entitlement_account_id = None;
             session_guard.entitlement = CloudEntitlement::default();
             session_guard.removed_from_account = removed_from_account;
+            if let Err(err) = self.store.clear() {
+                error!(
+                    error = %err,
+                    "Failed to clear persisted cloud session; local session cleared in memory"
+                );
+            }
             self.publish_locked(&session_guard);
         }
     }
@@ -450,20 +550,30 @@ impl CloudSession {
     async fn await_pending_sign_out_revoke(&self) {
         loop {
             let pending = {
-                let mut guard = self.sign_out_revoke_mutex.lock().await;
-                guard.take()
+                let slot = self.sign_out_revoke_mutex.lock().await;
+                slot.pending.as_ref().map(|p| (p.id, p.done_rx.clone()))
             };
-            let Some(handle) = pending else {
+            let Some((id, mut done_rx)) = pending else {
                 return;
             };
-            let _ = handle.await;
+            if done_rx.wait_for(|done| *done).await.is_err() {
+                let mut slot = self.sign_out_revoke_mutex.lock().await;
+                if slot.pending.as_ref().is_some_and(|p| p.id == id) {
+                    slot.pending = None;
+                }
+                continue;
+            }
+            let slot = self.sign_out_revoke_mutex.lock().await;
+            if slot.pending.as_ref().is_none_or(|p| p.id == id) {
+                return;
+            }
         }
     }
 
     /// Checks whether the signing key was rotated and runs the 24h session verification if due.
     pub async fn check_if_due(self: &Arc<Self>) {
         self.sign_out_if_key_changed().await;
-        let Some(session) = self.store.load() else {
+        let Some((epoch, session)) = self.current_active_session().await else {
             return;
         };
         let now_ms = (self.clock_ms)();
@@ -472,7 +582,14 @@ impl CloudSession {
         if (0..CHECK_INTERVAL_MS).contains(&since_last_check) {
             return;
         }
-        let _ = self.get_valid_access_token(true, true).await;
+        let pinned = PinnedSession {
+            epoch,
+            account_id: session.account_id,
+            device_id: session.device_id,
+        };
+        let _ = self
+            .get_valid_access_token_for(true, true, Some(&pinned))
+            .await;
     }
 
     /// Forces a fresh `POST /v1/auth/device-token` exchange (e.g., on external plan-change signal).
@@ -482,19 +599,19 @@ impl CloudSession {
 
     /// Re-reads `/v1/account` and updates cached email + cloud entitlement.
     pub async fn refresh_account(self: &Arc<Self>) -> CloudResult<CloudAccount> {
-        let Some(session) = self.store.load() else {
+        let Some(pinned) = self.current_pinned_session().await else {
             return CloudResult::SignedOut {
                 code: "no_session".into(),
             };
         };
         let result = self
-            .with_access_token(true, |token| {
+            .with_access_token(&pinned, true, |token| {
                 let client = Arc::clone(&self.client);
                 async move { client.get_account(&token).await }
             })
             .await;
         if let CloudResult::Ok(ref account) = result {
-            self.apply_fetched_account(&session.account_id, account)
+            self.apply_fetched_account(pinned.epoch, &pinned.account_id, account)
                 .await;
         }
         result
@@ -502,12 +619,12 @@ impl CloudSession {
 
     /// Re-reads `/v1/devices` for the current account.
     pub async fn refresh_devices(self: &Arc<Self>) -> CloudResult<CloudDeviceList> {
-        if self.store.load().is_none() {
+        let Some(pinned) = self.current_pinned_session().await else {
             return CloudResult::SignedOut {
                 code: "no_session".into(),
             };
-        }
-        self.with_access_token(true, |token| {
+        };
+        self.with_access_token(&pinned, true, |token| {
             let client = Arc::clone(&self.client);
             async move { client.get_devices(&token).await }
         })
@@ -516,14 +633,14 @@ impl CloudSession {
 
     /// Removes a device from the account on the server; HTTP 404 counts as already gone.
     pub async fn remove_device(self: &Arc<Self>, device_id: &str) -> CloudResult<()> {
-        let Some(session) = self.store.load() else {
+        let Some(pinned) = self.current_pinned_session().await else {
             return CloudResult::SignedOut {
                 code: "no_session".into(),
             };
         };
         let target_id = device_id.to_owned();
         let removed = self
-            .with_access_token(true, |token| {
+            .with_access_token(&pinned, true, |token| {
                 let client = Arc::clone(&self.client);
                 let target_id = target_id.clone();
                 async move { client.remove_device(&token, &target_id).await }
@@ -540,43 +657,58 @@ impl CloudSession {
         if !gone {
             return removed;
         }
-        if device_id == session.device_id {
-            self.sign_out_internal(false, false, Some(&session.device_id))
+        if device_id == pinned.device_id {
+            self.sign_out_internal(false, false, Some((pinned.epoch, &pinned.device_id)))
                 .await;
         }
         CloudResult::Ok(())
     }
 
-    /// Deletes the account on the server, then signs out locally. Terminal `device-token`
-    /// answers (`SignedOut`) and HTTP 404 count as already deleted.
+    /// Deletes the account on the server, then signs out locally. Only an explicit 2xx or
+    /// HTTP 404 response from `DELETE /v1/account` counts as confirmed deletion; terminal
+    /// `device-token` revocations (`device_revoked`) preserve the removed-from-account notice
+    /// and propagate `SignedOut` so the UI never falsely claims deletion succeeded.
     pub async fn delete_account(self: &Arc<Self>) -> CloudResult<()> {
-        let Some(session) = self.store.load() else {
-            return CloudResult::Ok(());
+        let Some(pinned) = self.current_pinned_session().await else {
+            return CloudResult::SignedOut {
+                code: "no_session".into(),
+            };
         };
         let deleted = self
-            .with_access_token(false, |token| {
+            .with_access_token(&pinned, true, |token| {
                 let client = Arc::clone(&self.client);
                 async move { client.delete_account(&token).await }
             })
             .await;
         match deleted {
-            CloudResult::Ok(()) | CloudResult::SignedOut { .. } => {}
-            CloudResult::Failed(CloudFailure {
+            CloudResult::Ok(())
+            | CloudResult::Failed(CloudFailure {
                 status: Some(404), ..
             }) => {}
             other => return other,
         }
-        self.sign_out_internal(false, false, Some(&session.device_id))
+        self.sign_out_internal(false, false, Some((pinned.epoch, &pinned.device_id)))
             .await;
-        // Clear any notice raised by a concurrent session check while delete was in flight.
-        self.dismiss_removed_from_account().await;
+        // Clear any notice raised by a concurrent session check for this same session while
+        // DELETE /v1/account was in flight.
+        {
+            let mut session_guard = self.session_mutex.lock().await;
+            if session_guard.active_session.is_none()
+                && session_guard.session_epoch == pinned.epoch.wrapping_add(1)
+                && session_guard.removed_from_account
+            {
+                session_guard.removed_from_account = false;
+                self.publish_locked(&session_guard);
+            }
+        }
         CloudResult::Ok(())
     }
 
-    /// Runs an authenticated request with cached JWT, retrying once on HTTP 401 after a forced
-    /// token refresh.
+    /// Runs an authenticated request with cached JWT pinned to `pinned`, retrying once on HTTP
+    /// 401 after a forced token refresh for that same originating session.
     async fn with_access_token<T, F, Fut>(
         self: &Arc<Self>,
+        pinned: &PinnedSession,
         notice_on_removal: bool,
         mut op: F,
     ) -> CloudResult<T>
@@ -584,7 +716,10 @@ impl CloudSession {
         F: FnMut(String) -> Fut,
         Fut: std::future::Future<Output = CloudResult<T>>,
     {
-        let first_token = match self.get_valid_access_token(false, notice_on_removal).await {
+        let first_token = match self
+            .get_valid_access_token_for(false, notice_on_removal, Some(pinned))
+            .await
+        {
             CloudResult::Ok(tok) => tok,
             CloudResult::SignedOut { code } => return CloudResult::SignedOut { code },
             CloudResult::ClockSkew { server_time } => {
@@ -604,7 +739,10 @@ impl CloudSession {
             return first_result;
         }
 
-        let refreshed = match self.get_valid_access_token(true, notice_on_removal).await {
+        let refreshed = match self
+            .get_valid_access_token_for(true, notice_on_removal, Some(pinned))
+            .await
+        {
             CloudResult::Ok(tok) => tok,
             CloudResult::SignedOut { code } => return CloudResult::SignedOut { code },
             CloudResult::ClockSkew { server_time } => {
@@ -612,6 +750,17 @@ impl CloudSession {
             }
             CloudResult::Failed(f) => return CloudResult::Failed(f),
         };
+
+        if !self
+            .current_active_session()
+            .await
+            .is_some_and(|(epoch, session)| pinned.matches(epoch, &session))
+        {
+            return CloudResult::SignedOut {
+                code: "session_changed".into(),
+            };
+        }
+
         op(refreshed.access_token).await
     }
 
@@ -622,19 +771,41 @@ impl CloudSession {
         force_refresh: bool,
         notice_on_removal: bool,
     ) -> CloudResult<AccessToken> {
-        self.sign_out_if_key_changed().await;
-        let Some(session) = self.store.load() else {
-            return CloudResult::SignedOut {
-                code: "no_session".into(),
-            };
-        };
+        self.get_valid_access_token_for(force_refresh, notice_on_removal, None)
+            .await
+    }
 
+    async fn get_valid_access_token_for(
+        self: &Arc<Self>,
+        force_refresh: bool,
+        notice_on_removal: bool,
+        expected: Option<&PinnedSession>,
+    ) -> CloudResult<AccessToken> {
         loop {
+            self.sign_out_if_key_changed().await;
+            let Some((epoch, session)) = self.current_active_session().await else {
+                return CloudResult::SignedOut {
+                    code: if expected.is_some() {
+                        "session_changed".into()
+                    } else {
+                        "no_session".into()
+                    },
+                };
+            };
+            if let Some(exp) = expected
+                && !exp.matches(epoch, &session)
+            {
+                return CloudResult::SignedOut {
+                    code: "session_changed".into(),
+                };
+            }
+
             let now_secs = (self.clock_ms)() / 1000;
             let wait_or_start = {
                 let mut token_guard = self.token_mutex.lock().await;
                 if !force_refresh
                     && let Some(ref cached) = token_guard.cached
+                    && cached.session_epoch == epoch
                     && cached.account_id == session.account_id
                     && cached.device_id == session.device_id
                     && cached.is_fresh_at(now_secs)
@@ -643,6 +814,7 @@ impl CloudSession {
                 }
 
                 if let Some(ref in_flight) = token_guard.in_flight
+                    && in_flight.session_epoch == epoch
                     && in_flight.device_id == session.device_id
                 {
                     if !force_refresh || !in_flight.network_request_started {
@@ -658,6 +830,7 @@ impl CloudSession {
                     token_guard.generation = generation;
                     let (tx, rx) = watch::channel(None);
                     token_guard.in_flight = Some(InFlightTokenRefresh {
+                        session_epoch: epoch,
                         device_id: session.device_id.clone(),
                         generation,
                         rx: rx.clone(),
@@ -672,7 +845,10 @@ impl CloudSession {
                     return wait_for_refresh_result(&mut rx).await;
                 }
                 WaitOrStart::AwaitThenRetry(mut rx) => {
-                    let _ = wait_for_refresh_result(&mut rx).await;
+                    if let CloudResult::SignedOut { code } = wait_for_refresh_result(&mut rx).await
+                    {
+                        return CloudResult::SignedOut { code };
+                    }
                     continue;
                 }
                 WaitOrStart::Start {
@@ -686,6 +862,7 @@ impl CloudSession {
                         let result = this
                             .execute_device_token_refresh(
                                 session_clone,
+                                epoch,
                                 generation,
                                 notice_on_removal,
                             )
@@ -711,6 +888,7 @@ impl CloudSession {
     async fn execute_device_token_refresh(
         self: &Arc<Self>,
         session: StoredCloudSession,
+        session_epoch: u64,
         generation: u64,
         notice_on_removal: bool,
     ) -> CloudResult<AccessToken> {
@@ -735,13 +913,20 @@ impl CloudSession {
                 let now_ms = (self.clock_ms)();
                 let now_secs = now_ms / 1000;
                 let mut session_guard = self.session_mutex.lock().await;
-                let still_active = self
-                    .store
-                    .load()
-                    .filter(|s| s.device_id == session.device_id);
+                let still_active = session_guard.active_session.clone().filter(|s| {
+                    session_guard.session_epoch == session_epoch
+                        && s.account_id == session.account_id
+                        && s.device_id == session.device_id
+                });
                 if let Some(mut active) = still_active {
                     active.last_checked_at = now_ms;
-                    self.store.save(active);
+                    if let Err(err) = self.store.save(active.clone()) {
+                        warn!(
+                            error = %err,
+                            "Failed to persist updated cloud session check timestamp"
+                        );
+                    }
+                    session_guard.active_session = Some(active);
 
                     let previous = if session_guard.entitlement_account_id.as_deref()
                         == Some(session.account_id.as_str())
@@ -770,6 +955,7 @@ impl CloudSession {
                         let mut token_guard = self.token_mutex.lock().await;
                         if token_guard.generation == generation {
                             token_guard.cached = Some(CachedAccessToken {
+                                session_epoch,
                                 account_id: session.account_id.clone(),
                                 device_id: session.device_id.clone(),
                                 token: token.clone(),
@@ -786,8 +972,12 @@ impl CloudSession {
                     code = %code,
                     "Cloud device is no longer on the account; signing out locally"
                 );
-                self.sign_out_internal(false, notice_on_removal, Some(&session.device_id))
-                    .await;
+                self.sign_out_internal(
+                    false,
+                    notice_on_removal,
+                    Some((session_epoch, &session.device_id)),
+                )
+                .await;
             }
             CloudResult::ClockSkew { .. } => {
                 error!("device-token still reported clock_skew after retrying with server time");
@@ -875,9 +1065,16 @@ impl CloudSession {
             .await
     }
 
-    async fn apply_fetched_account(&self, account_id: &str, account: &CloudAccount) {
+    async fn apply_fetched_account(
+        &self,
+        expected_epoch: u64,
+        account_id: &str,
+        account: &CloudAccount,
+    ) {
         let mut session_guard = self.session_mutex.lock().await;
-        let Some(mut session) = self.store.load().filter(|s| s.account_id == account_id) else {
+        let Some(mut session) = session_guard.active_session.clone().filter(|s| {
+            session_guard.session_epoch == expected_epoch && s.account_id == account_id
+        }) else {
             return;
         };
         let updated_email = account
@@ -885,7 +1082,10 @@ impl CloudSession {
             .or(session.email.clone());
         if updated_email != session.email {
             session.email = updated_email;
-            self.store.save(session);
+            if let Err(err) = self.store.save(session.clone()) {
+                warn!(error = %err, "Failed to persist updated cloud account email");
+            }
+            session_guard.active_session = Some(session);
         }
         session_guard.entitlement_account_id = Some(account_id.to_owned());
         session_guard.entitlement = CloudEntitlement {
@@ -897,6 +1097,7 @@ impl CloudSession {
         {
             let mut token_guard = self.token_mutex.lock().await;
             if let Some(ref cached) = token_guard.cached
+                && cached.session_epoch == expected_epoch
                 && cached.account_id == account_id
                 && (cached.token.plan != account.plan || cached.token.quota != account.quota)
             {
@@ -907,36 +1108,37 @@ impl CloudSession {
     }
 
     async fn sign_out_if_key_changed(&self) {
-        let Some(session) = self.store.load() else {
+        let mut session_guard = self.session_mutex.lock().await;
+        let Some(ref session) = session_guard.active_session else {
             return;
         };
         if self.device_key.fingerprint() != session.key_fingerprint {
             warn!("Device signing key changed since cloud sign-in; clearing local cloud session");
-            let mut session_guard = self.session_mutex.lock().await;
-            if self
-                .store
-                .load()
-                .is_some_and(|s| s.device_id == session.device_id)
             {
-                {
-                    let mut token_guard = self.token_mutex.lock().await;
-                    token_guard.generation = token_guard.generation.wrapping_add(1);
-                    token_guard.cached = None;
-                    token_guard.in_flight = None;
-                }
-                self.store.clear();
-                session_guard.entitlement_account_id = None;
-                session_guard.entitlement = CloudEntitlement::default();
-                session_guard.removed_from_account = false;
-                self.publish_locked(&session_guard);
+                let mut token_guard = self.token_mutex.lock().await;
+                token_guard.generation = token_guard.generation.wrapping_add(1);
+                token_guard.cached = None;
+                token_guard.in_flight = None;
             }
+            session_guard.session_epoch = session_guard.session_epoch.wrapping_add(1);
+            session_guard.active_session = None;
+            session_guard.entitlement_account_id = None;
+            session_guard.entitlement = CloudEntitlement::default();
+            session_guard.removed_from_account = false;
+            if let Err(err) = self.store.clear() {
+                error!(
+                    error = %err,
+                    "Failed to clear cloud session after device key rotation; cleared in memory"
+                );
+            }
+            self.publish_locked(&session_guard);
         }
     }
 
     fn publish_locked(&self, session_guard: &SessionState) {
-        let stored = self.store.load();
-        let state = session_state_from_stored(stored.as_ref());
-        let entitlement = match stored.as_ref() {
+        let stored = session_guard.active_session.as_ref();
+        let state = session_state_from_stored(stored);
+        let entitlement = match stored {
             Some(s)
                 if session_guard.entitlement_account_id.as_deref()
                     == Some(s.account_id.as_str()) =>
@@ -1032,8 +1234,10 @@ pub fn current_cloud_platform() -> &'static str {
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
 
     use crosspaste_crypto::SecureKeyPair;
+    use tokio::sync::Notify;
 
     use super::*;
     use crate::account::client::BoxFuture;
@@ -1042,6 +1246,8 @@ mod tests {
     #[derive(Default)]
     struct MemorySessionStore {
         stored: Mutex<Option<StoredCloudSession>>,
+        fail_save: AtomicBool,
+        fail_clear: AtomicBool,
     }
 
     impl CloudSessionStore for MemorySessionStore {
@@ -1049,12 +1255,20 @@ mod tests {
             self.stored.lock().unwrap().clone()
         }
 
-        fn save(&self, session: StoredCloudSession) {
+        fn save(&self, session: StoredCloudSession) -> Result<(), String> {
+            if self.fail_save.load(Ordering::Acquire) {
+                return Err("disk full".into());
+            }
             *self.stored.lock().unwrap() = Some(session);
+            Ok(())
         }
 
-        fn clear(&self) {
+        fn clear(&self) -> Result<(), String> {
+            if self.fail_clear.load(Ordering::Acquire) {
+                return Err("read-only state.json".into());
+            }
             *self.stored.lock().unwrap() = None;
+            Ok(())
         }
     }
 
@@ -1068,8 +1282,14 @@ mod tests {
         delete_account_responses: Mutex<VecDeque<CloudResult<()>>>,
         device_token_calls: Mutex<Vec<DeviceTokenRequest>>,
         remove_device_calls: Mutex<Vec<(String, String)>>,
+        delete_account_calls: Mutex<Vec<String>>,
+        events: Mutex<Vec<&'static str>>,
         verify_delay_ms: AtomicU64,
         device_token_delay_ms: AtomicU64,
+        delete_account_started: Option<Arc<Notify>>,
+        delete_account_release: Option<Arc<Notify>>,
+        remove_device_started: Option<Arc<Notify>>,
+        remove_device_release: Option<Arc<Notify>>,
     }
 
     impl Default for FakeCloudClient {
@@ -1084,8 +1304,14 @@ mod tests {
                 delete_account_responses: Mutex::default(),
                 device_token_calls: Mutex::default(),
                 remove_device_calls: Mutex::default(),
+                delete_account_calls: Mutex::default(),
+                events: Mutex::default(),
                 verify_delay_ms: AtomicU64::new(0),
                 device_token_delay_ms: AtomicU64::new(0),
+                delete_account_started: None,
+                delete_account_release: None,
+                remove_device_started: None,
+                remove_device_release: None,
             }
         }
     }
@@ -1114,6 +1340,7 @@ mod tests {
             &'a self,
             _request: &'a EmailCodeVerifyRequest,
         ) -> BoxFuture<'a, CloudResult<AuthSessionResponse>> {
+            self.events.lock().unwrap().push("verify_email_code_start");
             let delay = self.verify_delay_ms.load(Ordering::Relaxed);
             let resp = self
                 .verify_responses
@@ -1206,14 +1433,28 @@ mod tests {
             Box::pin(async move { resp })
         }
 
-        fn delete_account<'a>(&'a self, _access_token: &'a str) -> BoxFuture<'a, CloudResult<()>> {
+        fn delete_account<'a>(&'a self, access_token: &'a str) -> BoxFuture<'a, CloudResult<()>> {
+            self.delete_account_calls
+                .lock()
+                .unwrap()
+                .push(access_token.to_owned());
+            let started = self.delete_account_started.clone();
+            let release = self.delete_account_release.clone();
             let resp = self
                 .delete_account_responses
                 .lock()
                 .unwrap()
                 .pop_front()
                 .unwrap_or(CloudResult::Ok(()));
-            Box::pin(async move { resp })
+            Box::pin(async move {
+                if let Some(started) = started {
+                    started.notify_waiters();
+                }
+                if let Some(release) = release {
+                    release.notified().await;
+                }
+                resp
+            })
         }
 
         fn get_devices<'a>(
@@ -1256,13 +1497,24 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((access_token.to_owned(), device_id.to_owned()));
+            let started = self.remove_device_started.clone();
+            let release = self.remove_device_release.clone();
             let resp = self
                 .remove_device_responses
                 .lock()
                 .unwrap()
                 .pop_front()
                 .unwrap_or(CloudResult::Ok(()));
-            Box::pin(async move { resp })
+            Box::pin(async move {
+                if let Some(started) = started {
+                    started.notify_waiters();
+                }
+                if let Some(release) = release {
+                    release.notified().await;
+                }
+                self.events.lock().unwrap().push("remove_device_done");
+                resp
+            })
         }
     }
 
@@ -1366,14 +1618,16 @@ mod tests {
         let store = Arc::new(MemorySessionStore::default());
         let clock = Arc::new(AtomicI64::new(1_760_000_000_000));
         let key = CloudDeviceKey::new(Arc::new(SecureKeyPair::generate()));
-        store.save(StoredCloudSession {
-            account_id: "acc-1".into(),
-            device_id: "dev-1".into(),
-            key_fingerprint: key.fingerprint(),
-            provider: SignInProvider::Email,
-            email: Some("alice@example.com".into()),
-            last_checked_at: 1_760_000_000_000,
-        });
+        store
+            .save(StoredCloudSession {
+                account_id: "acc-1".into(),
+                device_id: "dev-1".into(),
+                key_fingerprint: key.fingerprint(),
+                provider: SignInProvider::Email,
+                email: Some("alice@example.com".into()),
+                last_checked_at: 1_760_000_000_000,
+            })
+            .unwrap();
         let session = CloudSession::with_hooks(
             test_app_info(),
             client.clone(),
@@ -1396,14 +1650,16 @@ mod tests {
         let store = Arc::new(MemorySessionStore::default());
         let clock = Arc::new(AtomicI64::new(1_760_000_000_000));
         let key = CloudDeviceKey::new(Arc::new(SecureKeyPair::generate()));
-        store.save(StoredCloudSession {
-            account_id: "acc-1".into(),
-            device_id: "dev-1".into(),
-            key_fingerprint: key.fingerprint(),
-            provider: SignInProvider::Email,
-            email: Some("alice@example.com".into()),
-            last_checked_at: 1_760_000_000_000 - CHECK_INTERVAL_MS - 1_000,
-        });
+        store
+            .save(StoredCloudSession {
+                account_id: "acc-1".into(),
+                device_id: "dev-1".into(),
+                key_fingerprint: key.fingerprint(),
+                provider: SignInProvider::Email,
+                email: Some("alice@example.com".into()),
+                last_checked_at: 1_760_000_000_000 - CHECK_INTERVAL_MS - 1_000,
+            })
+            .unwrap();
         let session = CloudSession::with_hooks(
             test_app_info(),
             client.clone(),
@@ -1485,19 +1741,305 @@ mod tests {
         let client = Arc::new(FakeCloudClient::default());
         let store = Arc::new(MemorySessionStore::default());
         let clock = Arc::new(AtomicI64::new(1_760_000_000_000));
-        store.save(StoredCloudSession {
-            account_id: "acc-1".into(),
-            device_id: "dev-1".into(),
-            key_fingerprint: "old-fingerprint".into(),
-            provider: SignInProvider::Email,
-            email: Some("alice@example.com".into()),
-            last_checked_at: 1_760_000_000_000,
-        });
+        store
+            .save(StoredCloudSession {
+                account_id: "acc-1".into(),
+                device_id: "dev-1".into(),
+                key_fingerprint: "old-fingerprint".into(),
+                provider: SignInProvider::Email,
+                email: Some("alice@example.com".into()),
+                last_checked_at: 1_760_000_000_000,
+            })
+            .unwrap();
         let session = make_session(client, store.clone(), clock);
         assert_eq!(
             session.current_snapshot().state,
             CloudSessionState::SignedOut
         );
         assert!(store.load().is_none());
+    }
+
+    #[tokio::test]
+    async fn cross_account_401_retry_aborts_instead_of_deleting_new_account() {
+        let delete_started = Arc::new(Notify::new());
+        let delete_release = Arc::new(Notify::new());
+        let client = Arc::new(FakeCloudClient {
+            delete_account_started: Some(delete_started.clone()),
+            delete_account_release: Some(delete_release.clone()),
+            ..FakeCloudClient::default()
+        });
+        // Account A sign-in response, then Account B sign-in response.
+        {
+            let mut verifies = client.verify_responses.lock().unwrap();
+            verifies.push_back(CloudResult::Ok(AuthSessionResponse {
+                account_id: "acc-a".into(),
+                device_id: "dev-a".into(),
+                is_new_account: false,
+                token: AccessToken {
+                    access_token: "jwt-a".into(),
+                    expires_in: 3600,
+                    plan: CloudPlan::None,
+                    quota: CloudQuota::default(),
+                },
+            }));
+            verifies.push_back(CloudResult::Ok(AuthSessionResponse {
+                account_id: "acc-b".into(),
+                device_id: "dev-b".into(),
+                is_new_account: false,
+                token: AccessToken {
+                    access_token: "jwt-b".into(),
+                    expires_in: 3600,
+                    plan: CloudPlan::None,
+                    quota: CloudQuota::default(),
+                },
+            }));
+        }
+        {
+            let mut accounts = client.account_responses.lock().unwrap();
+            accounts.push_back(CloudResult::Ok(CloudAccount {
+                account_id: "acc-a".into(),
+                identities: vec![CloudIdentity {
+                    provider: "email".into(),
+                    subject: "a@example.com".into(),
+                }],
+                plan: CloudPlan::None,
+                entitlement_ends_at: None,
+                quota: CloudQuota::default(),
+                used_bytes: 0,
+                created_at: 1_750_000_000,
+                can_delete_account: true,
+            }));
+            accounts.push_back(CloudResult::Ok(CloudAccount {
+                account_id: "acc-b".into(),
+                identities: vec![CloudIdentity {
+                    provider: "email".into(),
+                    subject: "b@example.com".into(),
+                }],
+                plan: CloudPlan::None,
+                entitlement_ends_at: None,
+                quota: CloudQuota::default(),
+                used_bytes: 0,
+                created_at: 1_750_000_000,
+                can_delete_account: true,
+            }));
+        }
+        client
+            .delete_account_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Failed(CloudFailure {
+                status: Some(401),
+                code: Some("unauthorized".into()),
+                message: None,
+                retry_after_seconds: None,
+            }));
+
+        let store = Arc::new(MemorySessionStore::default());
+        let clock = Arc::new(AtomicI64::new(1_760_000_000_000));
+        let session = make_session(client.clone(), store, clock);
+
+        assert_eq!(
+            session
+                .verify_email_code("a@example.com", "chg-a", "111111")
+                .await,
+            CloudResult::Ok(())
+        );
+
+        let started_waiter = delete_started.notified();
+        let delete_task = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.delete_account().await })
+        };
+        started_waiter.await;
+
+        // While Account A's DELETE is awaiting its delayed 401, sign out and sign into Account B.
+        session.sign_out().await;
+        assert_eq!(
+            session
+                .verify_email_code("b@example.com", "chg-b", "222222")
+                .await,
+            CloudResult::Ok(())
+        );
+
+        delete_release.notify_one();
+        let delete_result = delete_task.await.unwrap();
+
+        assert_eq!(
+            delete_result,
+            CloudResult::SignedOut {
+                code: "session_changed".into()
+            }
+        );
+        // DELETE /v1/account must only have been sent once with Account A's token — never Account B's.
+        assert_eq!(
+            *client.delete_account_calls.lock().unwrap(),
+            vec!["jwt-a".to_owned()]
+        );
+        assert!(client.device_token_calls.lock().unwrap().is_empty());
+        assert!(matches!(
+            session.current_snapshot().state,
+            CloudSessionState::SignedIn {
+                ref account_id,
+                ref device_id,
+                ..
+            } if account_id == "acc-b" && device_id == "dev-b"
+        ));
+    }
+
+    #[tokio::test]
+    async fn delete_account_device_revoked_does_not_report_deleted_and_keeps_notice() {
+        let client = Arc::new(FakeCloudClient::default());
+        client
+            .delete_account_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Failed(CloudFailure {
+                status: Some(401),
+                code: Some("unauthorized".into()),
+                message: None,
+                retry_after_seconds: None,
+            }));
+        client
+            .device_token_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::SignedOut {
+                code: "device_revoked".into(),
+            });
+
+        let store = Arc::new(MemorySessionStore::default());
+        let clock = Arc::new(AtomicI64::new(1_760_000_000_000));
+        let session = make_session(client, store.clone(), clock);
+
+        assert_eq!(
+            session
+                .verify_email_code("alice@example.com", "chg-1", "123456")
+                .await,
+            CloudResult::Ok(())
+        );
+
+        let res = session.delete_account().await;
+        assert_eq!(
+            res,
+            CloudResult::SignedOut {
+                code: "device_revoked".into()
+            }
+        );
+        let snap = session.current_snapshot();
+        assert_eq!(snap.state, CloudSessionState::SignedOut);
+        assert!(snap.removed_from_account);
+        assert!(store.load().is_none());
+    }
+
+    #[tokio::test]
+    async fn persistence_failures_abort_sign_in_and_still_clear_memory_on_sign_out() {
+        let client = Arc::new(FakeCloudClient::default());
+        let store = Arc::new(MemorySessionStore::default());
+        store.fail_save.store(true, Ordering::Release);
+        let clock = Arc::new(AtomicI64::new(1_760_000_000_000));
+        let session = make_session(client, store.clone(), clock);
+
+        let failed = session
+            .verify_email_code("alice@example.com", "chg-1", "123456")
+            .await;
+        assert!(matches!(
+            failed,
+            CloudResult::Failed(CloudFailure {
+                code: Some(ref code),
+                ..
+            }) if code == "session_persist_failed"
+        ));
+        assert_eq!(
+            session.current_snapshot().state,
+            CloudSessionState::SignedOut
+        );
+        assert!(store.load().is_none());
+
+        // Allow save, sign in, then fail clear on sign-out -> in-memory session & token still clear.
+        store.fail_save.store(false, Ordering::Release);
+        assert_eq!(
+            session
+                .verify_email_code("alice@example.com", "chg-1", "123456")
+                .await,
+            CloudResult::Ok(())
+        );
+        assert!(matches!(
+            session.current_snapshot().state,
+            CloudSessionState::SignedIn { .. }
+        ));
+
+        store.fail_clear.store(true, Ordering::Release);
+        session.sign_out().await;
+        assert_eq!(
+            session.current_snapshot().state,
+            CloudSessionState::SignedOut
+        );
+        assert_eq!(
+            session.get_valid_access_token(false, false).await,
+            CloudResult::SignedOut {
+                code: "no_session".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_sign_in_does_not_let_next_sign_in_bypass_in_flight_revoke() {
+        let revoke_started = Arc::new(Notify::new());
+        let revoke_release = Arc::new(Notify::new());
+        let client = Arc::new(FakeCloudClient {
+            remove_device_started: Some(revoke_started.clone()),
+            remove_device_release: Some(revoke_release.clone()),
+            ..FakeCloudClient::default()
+        });
+        let store = Arc::new(MemorySessionStore::default());
+        let clock = Arc::new(AtomicI64::new(1_760_000_000_000));
+        let session = make_session(client.clone(), store, clock);
+
+        assert_eq!(
+            session
+                .verify_email_code("alice@example.com", "chg-1", "123456")
+                .await,
+            CloudResult::Ok(())
+        );
+        client.events.lock().unwrap().clear();
+
+        let started_waiter = revoke_started.notified();
+        session.sign_out().await;
+        started_waiter.await;
+
+        // First re-sign-in waits on the pending revoke, then gets cancelled before revoke finishes.
+        let first_attempt = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move {
+                session
+                    .verify_email_code("alice@example.com", "chg-2", "654321")
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        first_attempt.abort();
+        let _ = first_attempt.await;
+
+        // Second re-sign-in must still wait until the in-flight revoke completes.
+        let second_attempt = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move {
+                session
+                    .verify_email_code("alice@example.com", "chg-3", "999999")
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            client.events.lock().unwrap().is_empty(),
+            "verify_email_code must not run before in-flight sign-out revoke finishes"
+        );
+
+        revoke_release.notify_one();
+        assert_eq!(second_attempt.await.unwrap(), CloudResult::Ok(()));
+        assert_eq!(
+            *client.events.lock().unwrap(),
+            vec!["remove_device_done", "verify_email_code_start"]
+        );
     }
 }

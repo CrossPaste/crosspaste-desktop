@@ -67,8 +67,28 @@ public sealed partial class CrossPasteMainWindow
         {
             return;
         }
+        if (!_accountStore.Snapshot.SignedIn && _router.CurrentRoute == MainWindowRoute.Account)
+        {
+            LeaveAccountRouteIfSignedOut();
+        }
         UpdateAccountHeaderVisualState();
         _accountModalOverlay.Refresh();
+    }
+
+    private void LeaveAccountRouteIfSignedOut()
+    {
+        if (_router.CurrentRoute != MainWindowRoute.Account)
+        {
+            return;
+        }
+        if (_router.CanNavigateBack)
+        {
+            _router.NavigateBack();
+        }
+        else
+        {
+            _router.NavigateAndClearStack(MainWindowRoute.Devices);
+        }
     }
 
     private void UpdateAccountHeaderVisualState()
@@ -430,6 +450,11 @@ public sealed partial class CrossPasteMainWindow
             return;
         }
         var currentRoute = _router.CurrentRoute;
+        if (currentRoute == MainWindowRoute.Account && !_accountStore.Snapshot.SignedIn)
+        {
+            LeaveAccountRouteIfSignedOut();
+            return;
+        }
         var currentParameter = _router.CurrentParameter;
         var isSameRoute = _lastRenderedRoute == currentRoute
             && string.Equals(_lastRenderedParameter, currentParameter, StringComparison.Ordinal);

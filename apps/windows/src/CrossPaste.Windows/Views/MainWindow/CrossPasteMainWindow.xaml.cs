@@ -543,6 +543,12 @@ public sealed partial class CrossPasteMainWindow : Window
             _allowLocalPairingAcceptance = true;
         }
 
+        if (_router.CurrentRoute == MainWindowRoute.Account && !_accountStore.Snapshot.SignedIn)
+        {
+            LeaveAccountRouteIfSignedOut();
+            return;
+        }
+
         UpdateTopDecorationBar();
         RebuildSidebar();
         RebuildRouteContent();

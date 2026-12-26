@@ -353,7 +353,8 @@ impl MainWindowController {
                         }
                         return glib::Propagation::Stop;
                     }
-                    if let Some(modal) = ctrl.active_app_modal.borrow().clone() {
+                    let app_modal = ctrl.active_app_modal.borrow().clone();
+                    if let Some(modal) = app_modal {
                         match modal {
                             ActiveAppModal::AccountSignIn => ctrl.close_account_sign_in_modal(),
                             ActiveAppModal::AccountRemovedNotice => {

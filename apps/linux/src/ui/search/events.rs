@@ -725,10 +725,12 @@ impl ShellController {
     }
 
     pub(super) fn drain_account_mailbox(self: &Rc<Self>) {
-        if self.stores.account.borrow_mut().drain_mailbox()
-            && let Some(mw) = self.main_window.borrow().as_ref().cloned()
-        {
-            mw.on_account_updated();
+        let changed = self.stores.account.borrow_mut().drain_mailbox();
+        if changed {
+            let main_window = self.main_window.borrow().as_ref().cloned();
+            if let Some(mw) = main_window {
+                mw.on_account_updated();
+            }
         }
     }
 
