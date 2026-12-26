@@ -16,7 +16,8 @@ use crate::config::PasteSyncConfig;
 use crate::net::HostAndPort;
 use crate::net::client_api::pull::PullClientApi;
 use crate::net::paste_client::{
-    DEFAULT_TIMEOUT, HEADER_APP_INSTANCE_ID, HEADER_SECURE, PasteClient, Target,
+    DEFAULT_TIMEOUT, HEADER_APP_INSTANCE_ID, HEADER_SECURE, HEADER_TARGET_APP_INSTANCE_ID,
+    PasteClient, Target,
 };
 use crate::routing::pull::{PullRouting, pull_routing};
 use crate::sync::files_index::CHUNK_SIZE;
@@ -1626,4 +1627,335 @@ async fn relays_live_file_and_image_across_three_devices_via_push_and_pull_fallb
     pull_c.stop_downloads().await;
     manager_b.stop();
     manager_c.stop();
+}
+
+#[tokio::test]
+async fn encrypted_live_paste_enforcement_rejects_plaintext_and_client_retries_and_caches() {
+    use crate::config::AppConfig;
+    use crate::net::ws::WsSessionManager;
+
+    let receiver = Device::new("receiver");
+    let sender = Device::new("sender");
+    receiver.pair(&sender);
+    receiver.know_as(sender.id(), 1, Vec::new(), sync_state::CONNECTED, None);
+
+    let recv_dao = dao(&receiver);
+    let recv_manager = receiver.sync_manager();
+    recv_manager.start();
+    wait_until(|| recv_manager.get_sync_handler(sender.id()).is_some()).await;
+
+    let plaintext_hits = Arc::new(AtomicUsize::new(0));
+    let plaintext_hits_counter = plaintext_hits.clone();
+    let sessions = Arc::new(PushSessionManager::new(
+        recv_dao.clone(),
+        Arc::new(UserDataPathProvider::new("unused".into())),
+        receiver.secure_store.secure_key_pair().clone(),
+        &AppConfig::default(),
+    ));
+    let routes = paste_routing(Arc::new(
+        PasteRouting::new(
+            receiver.id().into(),
+            recv_manager.clone(),
+            recv_dao.clone(),
+            8,
+            sessions,
+        )
+        .with_encrypt_sync(true),
+    ))
+    .layer(middleware::from_fn(
+        move |req: Request, next: axum::middleware::Next| {
+            let hits = plaintext_hits_counter.clone();
+            async move {
+                if req.headers().get(HEADER_SECURE).is_none() {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                }
+                next.run(req).await
+            }
+        },
+    ));
+    let server = receiver.serve_routes(recv_manager.clone(), routes).await;
+
+    // 1. Direct unencrypted POST /sync/paste is rejected with DECRYPT_FAIL and stores nothing.
+    let plain_http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resp = plain_http
+        .post(HostAndPort::new(LOOPBACK, server.port).url("sync/paste"))
+        .header(HEADER_APP_INSTANCE_ID, sender.id())
+        .header(HEADER_TARGET_APP_INSTANCE_ID, receiver.id())
+        .json(&text(1, "unencrypted-attack"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        resp.json::<FailResponse>().await.unwrap().error_code,
+        StandardErrorCode::DECRYPT_FAIL.code()
+    );
+    assert!(recv_dao.get_paste_data_list(10).unwrap().is_empty());
+
+    // 2. PasteSyncService with local enable_encrypt_sync = false retries encrypted once on
+    //    DECRYPT_FAIL, caches the peer on PasteClient, and skips plaintext on subsequent sends.
+    plaintext_hits.store(0, Ordering::SeqCst);
+    sender.know(
+        &receiver,
+        server.port,
+        Vec::new(),
+        sync_state::CONNECTED,
+        Some(LOOPBACK),
+    );
+    let sender_dao = dao(&sender);
+    let mut sender_cfg = AppConfig::default();
+    sender_cfg.sync.enable_encrypt_sync = false;
+    let sender_client = Arc::new(PasteClient::new(
+        sender.id().into(),
+        sender.secure_store.clone(),
+    ));
+    let (sender_sync, _jobs) = PasteSyncService::new(
+        sender.id().into(),
+        sender_dao.clone(),
+        sender.dao.clone(),
+        sender_client,
+        Arc::new(WsSessionManager::default()),
+        &sender_cfg,
+    );
+    let first_id = sender_dao
+        .create_paste_data(
+            &PasteData {
+                app_instance_id: sender.id().into(),
+                ..text(10, "first-secret")
+            },
+            Some(paste_state::LOADED),
+        )
+        .unwrap();
+    let second_id = sender_dao
+        .create_paste_data(
+            &PasteData {
+                app_instance_id: sender.id().into(),
+                ..text(11, "second-secret")
+            },
+            Some(paste_state::LOADED),
+        )
+        .unwrap();
+
+    sender_sync
+        .send_local(first_id, receiver.id())
+        .await
+        .unwrap();
+    assert_eq!(
+        plaintext_hits.load(Ordering::SeqCst),
+        1,
+        "first live paste tries plaintext once then retries encrypted"
+    );
+
+    sender_sync
+        .send_local(second_id, receiver.id())
+        .await
+        .unwrap();
+    assert_eq!(
+        plaintext_hits.load(Ordering::SeqCst),
+        1,
+        "cached encrypted peer must skip plaintext round-trip on subsequent live pastes"
+    );
+    assert_eq!(recv_dao.get_paste_data_list(10).unwrap().len(), 2);
+
+    // 3. Large (1 MiB) live text paste from an uncached PasteSyncService must also reliably
+    //    receive DECRYPT_FAIL (bounded server drain avoids TCP RST) and retry encrypted.
+    let uncached_sender_client = Arc::new(PasteClient::new(
+        sender.id().into(),
+        sender.secure_store.clone(),
+    ));
+    let (uncached_sender_sync, _jobs2) = PasteSyncService::new(
+        sender.id().into(),
+        sender_dao.clone(),
+        sender.dao.clone(),
+        uncached_sender_client.clone(),
+        Arc::new(WsSessionManager::default()),
+        &sender_cfg,
+    );
+    let large_text_id = sender_dao
+        .create_paste_data(
+            &PasteData {
+                app_instance_id: sender.id().into(),
+                ..text(12, &"L".repeat(1024 * 1024))
+            },
+            Some(paste_state::LOADED),
+        )
+        .unwrap();
+    uncached_sender_sync
+        .send_local(large_text_id, receiver.id())
+        .await
+        .unwrap();
+    assert_eq!(recv_dao.get_paste_data_list(10).unwrap().len(), 3);
+
+    // 4. Once HTTP has cached that `receiver` requires encryption, falling back to an
+    //    authenticated v3 `ws://` session (and reusing the cached reverse channel) must send
+    //    encrypted WebSocket PASTE_PUSH frames (`header.encrypted == true`).
+    use crate::net::ws::{WsClientConnector, ws_routing};
+    use crosspaste_core::net::ws::{
+        WsAuthChallenge, WsAuthProof, WsEnvelopeHeader, capability, message_type,
+    };
+    use crosspaste_crypto::pairing::CanonicalWriter;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as TMsg;
+
+    let sender_ws_sessions = Arc::new(WsSessionManager::default());
+    let sender_ws_connector = WsClientConnector::new(
+        sender.app_info.clone(),
+        sender.secure_store.clone(),
+        sender_ws_sessions.clone(),
+    );
+    let sender_ws_server = crate::sync::test_support::serve(ws_routing(sender_ws_connector)).await;
+
+    let (mut ws_socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{LOOPBACK}:{}/ws/sync?appInstanceId={}&targetAppInstanceId={}&authVersion=1",
+        sender_ws_server.port,
+        receiver.id(),
+        sender.id(),
+    ))
+    .await
+    .unwrap();
+    let recv_processor = receiver
+        .secure_store
+        .get_message_processor(sender.id())
+        .unwrap();
+    let session_id = {
+        let Some(Ok(TMsg::Text(_))) = ws_socket.next().await else {
+            panic!("expected challenge header");
+        };
+        let Some(Ok(TMsg::Binary(body))) = ws_socket.next().await else {
+            panic!("expected challenge body");
+        };
+        let challenge: WsAuthChallenge = serde_json::from_slice(&body).unwrap();
+        let client_input = CanonicalWriter::new("crosspaste-ws-handshake-v1")
+            .string(1, "client-proof")
+            .string(2, receiver.id())
+            .string(3, sender.id())
+            .string(4, &challenge.session_id)
+            .bytes(5, &challenge.nonce)
+            .build();
+        let proof = WsAuthProof {
+            authentication_code: recv_processor.authentication_code(&client_input).to_vec(),
+            pairing_version: Some(3),
+            capabilities: vec![
+                capability::PASTE_PUSH_ACK.into(),
+                capability::HEARTBEAT_ACK.into(),
+            ],
+        };
+        let mut proof_hdr = WsEnvelopeHeader::new(message_type::AUTH_PROOF);
+        proof_hdr.has_payload = true;
+        ws_socket
+            .send(TMsg::Text(
+                serde_json::to_string(&proof_hdr).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        ws_socket
+            .send(TMsg::Binary(serde_json::to_vec(&proof).unwrap().into()))
+            .await
+            .unwrap();
+        // Read AUTH_ACK (2 frames).
+        let _ = ws_socket.next().await.unwrap().unwrap();
+        let _ = ws_socket.next().await.unwrap().unwrap();
+        challenge.session_id
+    };
+    wait_until(|| sender_ws_sessions.is_connected(receiver.id())).await;
+
+    // Stop the receiver's HTTP server and bind an unreachable port so `send_local` falls back
+    // to WS while `uncached_sender_client` already has `receiver` cached as requiring encryption.
+    drop(server);
+    let dead_listener = std::net::TcpListener::bind((LOOPBACK, 0)).unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+    sender.know(
+        &receiver,
+        dead_port,
+        Vec::new(),
+        sync_state::CONNECTED,
+        Some(LOOPBACK),
+    );
+    let (ws_fallback_sync, _jobs3) = PasteSyncService::new(
+        sender.id().into(),
+        sender_dao.clone(),
+        sender.dao.clone(),
+        uncached_sender_client,
+        sender_ws_sessions.clone(),
+        &sender_cfg,
+    );
+    let ws_paste_1 = sender_dao
+        .create_paste_data(
+            &PasteData {
+                app_instance_id: sender.id().into(),
+                ..text(13, "ws-fallback-secret-1")
+            },
+            Some(paste_state::LOADED),
+        )
+        .unwrap();
+    let ws_paste_2 = sender_dao
+        .create_paste_data(
+            &PasteData {
+                app_instance_id: sender.id().into(),
+                ..text(14, "ws-cached-secret-2")
+            },
+            Some(paste_state::LOADED),
+        )
+        .unwrap();
+
+    // Expect two WS PASTE_PUSH deliveries: first via HTTP->WS fallback, second via cached reverse WS.
+    let recv_id = receiver.id().to_owned();
+    let send_id = sender.id().to_owned();
+    let responder_task = tokio::spawn(async move {
+        let mut encrypted_flags = Vec::new();
+        for idx in 0..2i64 {
+            let Some(Ok(TMsg::Text(hdr_json))) = ws_socket.next().await else {
+                panic!("expected PASTE_PUSH header");
+            };
+            let hdr: WsEnvelopeHeader = serde_json::from_str(&hdr_json).unwrap();
+            assert_eq!(hdr.kind, message_type::PASTE_PUSH);
+            encrypted_flags.push(hdr.encrypted);
+            let Some(Ok(TMsg::Binary(payload))) = ws_socket.next().await else {
+                panic!("expected PASTE_PUSH payload");
+            };
+            assert!(
+                recv_processor.decrypt(&payload).is_ok(),
+                "WS payload must decrypt with shared key"
+            );
+            let mut ack = WsEnvelopeHeader::new(message_type::PASTE_PUSH_ACK);
+            ack.request_id = hdr.request_id.clone();
+            ack.auth_session_id = Some(session_id.clone());
+            ack.auth_sequence = Some(idx);
+            let mac_input = CanonicalWriter::new("crosspaste-ws-envelope-v1")
+                .string(1, &session_id)
+                .long(2, idx)
+                .string(3, &recv_id)
+                .string(4, &send_id)
+                .string(5, &ack.kind)
+                .int(6, 0)
+                .string(7, ack.request_id.as_deref().unwrap_or_default())
+                .bytes(8, &[])
+                .build();
+            ack.authentication_code = Some(recv_processor.authentication_code(&mac_input).to_vec());
+            ws_socket
+                .send(TMsg::Text(serde_json::to_string(&ack).unwrap().into()))
+                .await
+                .unwrap();
+        }
+        encrypted_flags
+    });
+
+    ws_fallback_sync
+        .send_local(ws_paste_1, receiver.id())
+        .await
+        .unwrap();
+    ws_fallback_sync
+        .send_local(ws_paste_2, receiver.id())
+        .await
+        .unwrap();
+    let flags = responder_task.await.unwrap();
+    assert_eq!(
+        flags,
+        vec![true, true],
+        "both HTTP->WS fallback and cached reverse-channel WS must encrypt frames for cached encrypted peer"
+    );
+
+    sender_ws_sessions.stop().await;
+    recv_manager.stop();
 }

@@ -16,12 +16,12 @@ use crosspaste_core::paste::PasteData;
 use crosspaste_core::paste::file_transfer_limits::{MAX_ICON_SIZE, MAX_SESSION_TOKEN_LENGTH};
 use crosspaste_storage::paste::SourceIcon;
 
-use super::paste::PasteRouting;
-use crate::net::paste_client::HEADER_TARGET_APP_INSTANCE_ID;
-use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
-use crate::net::response::{
-    AppInstanceId, fail_response, fail_response_with, success_json, success_response,
+use super::auth::{
+    AuthorizedPushSession, PairedChannelContext, drain_rejected_body, enforce_receive_channel,
 };
+use super::paste::PasteRouting;
+use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
+use crate::net::response::{fail_response, fail_response_with, success_json, success_response};
 use crate::sync::push_session_manager::PushSessionManager;
 
 pub(super) fn push_routes() -> Router<Arc<PasteRouting>> {
@@ -48,16 +48,43 @@ pub(super) async fn prepare(
 
 async fn upload_chunk(
     State(routing): State<Arc<PasteRouting>>,
-    AppInstanceId(peer): AppInstanceId,
+    ctx: PairedChannelContext,
     request: Request,
 ) -> Response {
-    if !matches_target(request.headers(), &routing) {
-        return fail_response(Code::NOT_MATCH_APP_INSTANCE_ID);
+    if !ctx.encrypt_satisfied {
+        tracing::warn!(
+            caller = %ctx.peer,
+            path = FILE_PUSH_PATH,
+            "Rejected unencrypted push chunk while enableEncryptSync is enabled"
+        );
+        // Only drain the body when the caller holds a valid active push session token so
+        // unauthenticated or invalid-token uploads still read zero bytes.
+        if ctx.paired
+            && let Ok((id, token)) = session_headers(request.headers())
+            && let Some(index) = request
+                .headers()
+                .get(headers::CHUNK_INDEX)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse().ok())
+        {
+            let sessions = routing.push_sessions.clone();
+            let peer = ctx.peer.clone();
+            let token = token.to_owned();
+            let valid_session =
+                tokio::task::spawn_blocking(move || sessions.check_chunk(id, &peer, &token, index))
+                    .await
+                    .is_ok_and(|res| res.is_ok());
+            if valid_session {
+                drain_rejected_body(request.into_body(), FILE_PUSH_PATH).await;
+            }
+        }
+        return fail_response(Code::DECRYPT_FAIL);
     }
-    // Once prepared, the session token authorizes upload even if receive was disabled.
-    if routing.sync_manager.get_sync_handler(&peer).is_none() {
+    if !ctx.paired {
         return fail_response(Code::NOT_FOUND_APP_INSTANCE_ID);
     }
+    let peer = ctx.peer;
+    // Once prepared, the session token authorizes upload even if receive was disabled.
     let (id, token) = match session_headers(request.headers()) {
         Ok(session) => session,
         Err(code) => return fail_response(code),
@@ -116,12 +143,9 @@ async fn upload_chunk(
 
 async fn complete(
     State(routing): State<Arc<PasteRouting>>,
-    AppInstanceId(peer): AppInstanceId,
+    AuthorizedPushSession(peer): AuthorizedPushSession,
     headers: HeaderMap,
 ) -> Response {
-    if !matches_target(&headers, &routing) {
-        return fail_response(Code::NOT_MATCH_APP_INSTANCE_ID);
-    }
     let (id, token) = match session_headers(&headers) {
         Ok(session) => session,
         Err(code) => return fail_response(code),
@@ -147,21 +171,17 @@ async fn complete(
 
 async fn upload_icon(
     State(routing): State<Arc<PasteRouting>>,
-    AppInstanceId(peer): AppInstanceId,
+    ctx: PairedChannelContext,
     Path(source): Path<String>,
     request: Request,
 ) -> Response {
-    if !matches_target(request.headers(), &routing) {
-        return fail_response(Code::NOT_MATCH_APP_INSTANCE_ID);
-    }
-    let Some(handler) = routing.sync_manager.get_sync_handler(&peer) else {
-        return fail_response(Code::NOT_FOUND_APP_INSTANCE_ID);
-    };
     // Chunks carry a token proving the receiver already allowed the transfer. The Kotlin
-    // icon request carries no such proof, so apply the current receive policy to this POST.
-    if !handler.current_sync_runtime_info().allow_receive {
-        return fail_response(Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER);
-    }
+    // icon request carries no such proof, so `enforce_receive_channel` enforces the current
+    // receive policy on this POST.
+    let (peer, request) = match enforce_receive_channel(ctx, request).await {
+        Ok(authorized) => authorized,
+        Err(response) => return response,
+    };
     let Some(icon) = SourceIcon::new(routing.paste_dao.user_data_path_provider(), &peer, &source)
     else {
         return fail_response(Code::NOT_FOUND_SOURCE);
@@ -193,12 +213,6 @@ async fn upload_icon(
             fail_response(Code::UNKNOWN_ERROR)
         }
     }
-}
-
-fn matches_target(headers: &HeaderMap, routing: &PasteRouting) -> bool {
-    headers
-        .get(HEADER_TARGET_APP_INSTANCE_ID)
-        .is_some_and(|target| target == routing.app_instance_id.as_str())
 }
 
 fn session_headers(headers: &HeaderMap) -> Result<(i64, &str), Code> {
