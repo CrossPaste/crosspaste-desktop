@@ -458,8 +458,13 @@ impl CliPairingService {
             ));
         };
 
-        self.start_v3_session_for_resolved(&peer_id, resolved, advertised_pairing_version)
-            .await
+        self.start_v3_session_for_resolved(
+            &peer_id,
+            resolved,
+            advertised_pairing_version,
+            Some(target),
+        )
+        .await
     }
 
     pub async fn initiate(&self, app_instance_id: &str) -> InitiateOutcome {
@@ -512,8 +517,13 @@ impl CliPairingService {
             ));
         };
 
-        self.start_v3_session_for_resolved(app_instance_id, resolved, advertised_pairing_version)
-            .await
+        self.start_v3_session_for_resolved(
+            app_instance_id,
+            resolved,
+            advertised_pairing_version,
+            None,
+        )
+        .await
     }
 
     async fn cancel_superseded_sessions(&self, app_instance_id: &str) {
@@ -534,6 +544,7 @@ impl CliPairingService {
         app_instance_id: &str,
         resolved: SyncRuntimeInfo,
         advertised_pairing_version: Option<i32>,
+        explicit_target: Option<HostAndPort>,
     ) -> InitiateOutcome {
         if resolved.connect_state == sync_state::CONNECTED {
             return InitiateOutcome::AlreadyPaired("Device is already paired.".into());
@@ -545,9 +556,11 @@ impl CliPairingService {
             ));
         }
 
-        let Some(target) = self
-            .sync_manager
-            .provisional_unverified_endpoint(app_instance_id)
+        let Some(target) = explicit_target
+            .or_else(|| {
+                self.sync_manager
+                    .provisional_unverified_endpoint(app_instance_id)
+            })
             .or_else(|| {
                 let host = resolved
                     .connect_host_address

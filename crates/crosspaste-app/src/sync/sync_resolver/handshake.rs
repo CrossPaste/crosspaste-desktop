@@ -392,9 +392,13 @@ impl SyncResolver {
             .invalidate_endpoint_cache(&candidate.host_info.host_address, candidate.port);
         self.ws_sessions().close_plaintext_peer(app_instance_id);
         self.forget_last_advertised(app_instance_id);
-        self.clear_discovered_pin_mismatches(app_instance_id);
-        self.clear_provisional_unverified_target(app_instance_id);
-        if !candidate.from_discovery {
+        if candidate.from_discovery {
+            // Refresh the provisional endpoint's TTL and keep it cached until the post-rotation
+            // heartbeat authenticates and persists the new endpoint to SQLite, so a transient
+            // first-heartbeat failure still retries the rotated port without needing a fresh mDNS
+            // broadcast.
+            self.record_discovered_pin_mismatches(app_instance_id, vec![candidate.clone()]);
+        } else {
             let prefix = Some(candidate.host_info.network_prefix_length);
             self.update_connect_state_at_async(
                 info,
@@ -604,12 +608,12 @@ impl SyncResolver {
                     "heartbeat success {app_instance_id} {host} {} (from discovery)",
                     endpoint.port
                 );
-                self.clear_discovered_pin_mismatches(app_instance_id);
-                self.clear_provisional_unverified_target(app_instance_id);
                 let state = self
                     .persist_authenticated_discovery_endpoint(info, endpoint)
                     .await?;
                 if state == sync_state::CONNECTED {
+                    self.clear_discovered_pin_mismatches(app_instance_id);
+                    self.clear_provisional_unverified_target(app_instance_id);
                     let connected_info = SyncRuntimeInfo {
                         port: i32::from(endpoint.port),
                         connect_host_address: Some(host.clone()),
@@ -669,11 +673,11 @@ impl SyncResolver {
         match decide_authenticate_outcome(heartbeat_state) {
             AuthenticateDecision::MarkConnectedAndUpgradeWs => {
                 tracing::info!("heartbeat success {app_instance_id} {host} {}", info.port);
-                self.clear_discovered_pin_mismatches(app_instance_id);
-                self.clear_provisional_unverified_target(app_instance_id);
                 let state = self
                     .update_connect_state_at_async(info, sync_state::CONNECTED, host, prefix)
                     .await?;
+                self.clear_discovered_pin_mismatches(app_instance_id);
+                self.clear_provisional_unverified_target(app_instance_id);
                 self.attempt_websocket_upgrade(info, host);
                 Ok(state)
             }

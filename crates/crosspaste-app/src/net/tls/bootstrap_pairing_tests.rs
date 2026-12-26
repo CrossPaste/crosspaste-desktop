@@ -171,6 +171,30 @@ impl Step6Peer {
         existing_db: Option<Arc<Database>>,
         bind_addr: Option<std::net::SocketAddr>,
     ) -> std::io::Result<Self> {
+        Self::start_with_router_options(
+            id,
+            enable_tls,
+            advertise_v4,
+            key_pair,
+            tls_identity,
+            existing_db,
+            bind_addr,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_with_router_options(
+        id: &str,
+        enable_tls: bool,
+        advertise_v4: bool,
+        key_pair: Arc<SecureKeyPair>,
+        tls_identity: Arc<TlsIdentity>,
+        existing_db: Option<Arc<Database>>,
+        bind_addr: Option<std::net::SocketAddr>,
+        fail_first_heartbeat: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> std::io::Result<Self> {
         let temp_dir = tempfile::tempdir().unwrap();
         let db = existing_db.unwrap_or_else(|| Arc::new(Database::open_in_memory().unwrap()));
         let secure_io = Arc::new(SqlSecureDao::new(db.clone()));
@@ -360,6 +384,25 @@ impl Step6Peer {
             paste,
             ws_connector.clone(),
         );
+        let router = if let Some(fail_flag) = fail_first_heartbeat {
+            router.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let fail_flag = fail_flag.clone();
+                    async move {
+                        if req.uri().path().starts_with("/sync/heartbeat")
+                            && fail_flag.swap(false, std::sync::atomic::Ordering::SeqCst)
+                        {
+                            return axum::response::IntoResponse::into_response(
+                                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                            );
+                        }
+                        next.run(req).await
+                    }
+                },
+            ))
+        } else {
+            router
+        };
         let server = PasteServer::new(0, router, port_tx);
         let server = if enable_tls {
             server.with_tls(secure_store.clone()).unwrap()
@@ -3926,4 +3969,297 @@ async fn pin_mismatch_prefers_authenticated_cert_rotation_over_earlier_decrypt_f
     peer_a.stop().await;
     mitm_server.stop().await;
     real_b_rot2.stop().await;
+}
+
+#[tokio::test]
+async fn pin_rotation_on_discovery_port_retains_candidate_across_transient_first_heartbeat_failure()
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::sync::sync_event::DiscoveryHint;
+
+    const PEER_A_ID: &str = "p4-retry-z-client";
+    const PEER_B_ID: &str = "p4-retry-a-server";
+
+    let peer_a = Step6Peer::start(PEER_A_ID, true).await;
+    let keys_b = Arc::new(SecureKeyPair::generate());
+    let tls_b_old = Arc::new(TlsIdentity::generate());
+    let tls_b_rotated = Arc::new(TlsIdentity::generate());
+    let peer_b_old =
+        Step6Peer::start_with_identity(PEER_B_ID, true, keys_b.clone(), tls_b_old.clone(), None)
+            .await;
+    let stale_port = peer_b_old.port;
+
+    peer_a
+        .secure_store
+        .save_crypt_public_key_with_tls_pin(
+            PEER_B_ID,
+            &keys_b.crypt_public_key_bytes(),
+            tls_b_old.spki_sha256(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+    peer_a
+        .sync_runtime_dao
+        .insert_or_update_sync_info(&peer_b_old.sync_info_for_peer(), None)
+        .unwrap();
+    peer_b_old.stop().await;
+
+    // Peer B rotates its TLS cert and binds a new port supplied ONLY via a DiscoveryHint.
+    // Inject a transient 503 failure on the very first post-rotation heartbeat.
+    let fail_first_heartbeat = Arc::new(AtomicBool::new(true));
+    let peer_b_rotated = Step6Peer::start_with_router_options(
+        PEER_B_ID,
+        true,
+        true,
+        keys_b.clone(),
+        tls_b_rotated.clone(),
+        None,
+        None,
+        Some(fail_first_heartbeat.clone()),
+    )
+    .await
+    .unwrap();
+    let rotated_port = peer_b_rotated.port;
+    assert_ne!(rotated_port, stale_port);
+    peer_b_rotated
+        .secure_store
+        .save_crypt_public_key_with_tls_pin(
+            PEER_A_ID,
+            &peer_a
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+            &peer_a.spki(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+
+    assert!(
+        peer_a
+            .sync_resolver
+            .refresh_discovered_peer(DiscoveryHint {
+                peer: PEER_B_ID.to_owned(),
+                port: rotated_port,
+                addresses: vec![LOOPBACK.parse().unwrap()],
+            })
+            .await
+    );
+
+    // First resolve: rotates TLS SPKI pin via ECDH bootstrap, then hits the injected transient
+    // 503 on the initial heartbeat and remains DISCONNECTED (SQLite still points at `stale_port`).
+    assert_eq!(
+        peer_a.resolve_peer(PEER_B_ID, true).await,
+        sync_state::DISCONNECTED
+    );
+    assert!(
+        !fail_first_heartbeat.load(Ordering::SeqCst),
+        "injected first heartbeat failure must have been exercised"
+    );
+    assert_eq!(
+        pinned_spki(&peer_a.secure_store, PEER_B_ID),
+        Some(*tls_b_rotated.spki_sha256())
+    );
+    let after_transient_failure = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_B_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_transient_failure.port, i32::from(stale_port));
+    assert_eq!(
+        after_transient_failure.connect_state,
+        sync_state::DISCONNECTED
+    );
+
+    // Subsequent poll with ZERO new DiscoveryHints must still retain the provisional discovered
+    // endpoint, probe it with the newly rotated pin, persist `rotated_port`, and connect wss://.
+    assert_eq!(
+        peer_a.resolve_peer(PEER_B_ID, false).await,
+        sync_state::CONNECTED
+    );
+    let recovered = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_B_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.connect_state, sync_state::CONNECTED);
+    assert_eq!(recovered.port, i32::from(rotated_port));
+    assert_eq!(recovered.connect_host_address.as_deref(), Some(LOOPBACK));
+    wait_until(|| {
+        peer_a.ws_sessions.is_connected(PEER_B_ID)
+            && peer_a.ws_sessions.is_session_tls(PEER_B_ID) == Some(true)
+    })
+    .await;
+
+    peer_a.stop().await;
+    peer_b_rotated.stop().await;
+}
+
+#[tokio::test]
+async fn cli_initiate_by_address_prefers_explicit_target_over_provisional_unverified_endpoint() {
+    use crate::cli::pairing::{CliPairingService, InitiateOutcome, SubmitOutcome};
+    use crate::config::{ConfigManager, JsonConfigStore};
+    use crate::sync::sync_event::DiscoveryHint;
+
+    const PEER_A_ID: &str = "p4-cli-z-client";
+    const PEER_B_ID: &str = "p4-cli-a-server";
+
+    let peer_a = Step6Peer::start(PEER_A_ID, true).await;
+    let peer_b_old = Step6Peer::start(PEER_B_ID, true).await;
+    let stale_port = peer_b_old.port;
+
+    peer_a
+        .secure_store
+        .save_crypt_public_key_with_tls_pin(
+            PEER_B_ID,
+            &peer_b_old
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+            &peer_b_old.spki(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+    peer_a
+        .sync_runtime_dao
+        .insert_or_update_sync_info(&peer_b_old.sync_info_for_peer(), None)
+        .unwrap();
+    peer_b_old.stop().await;
+
+    // Two distinct reinstalled servers both claim PEER_B_ID and return DECRYPT_FAIL:
+    // - `peer_b_provisional` (port A) arrives via discovery and caches a provisional UNVERIFIED endpoint.
+    // - `peer_b_explicit` (port B) is explicitly targeted by the user via `--address`.
+    let peer_b_provisional = Step6Peer::start(PEER_B_ID, true).await;
+    let peer_b_explicit = Step6Peer::start(PEER_B_ID, true).await;
+    assert_ne!(peer_b_provisional.port, peer_b_explicit.port);
+    let explicit_spki = peer_b_explicit.spki();
+
+    peer_a.sync_manager.start();
+    wait_until(|| peer_a.sync_manager.get_sync_handler(PEER_B_ID).is_some()).await;
+
+    assert!(
+        peer_a
+            .sync_resolver
+            .refresh_discovered_peer(DiscoveryHint {
+                peer: PEER_B_ID.to_owned(),
+                port: peer_b_provisional.port,
+                addresses: vec![LOOPBACK.parse().unwrap()],
+            })
+            .await
+    );
+    assert!(peer_a.sync_manager.refresh_one(PEER_B_ID).await);
+    wait_until(|| {
+        peer_a
+            .sync_runtime_dao
+            .get_sync_runtime_info(PEER_B_ID)
+            .unwrap()
+            .is_some_and(|row| row.connect_state == sync_state::UNVERIFIED)
+            && peer_a
+                .sync_manager
+                .provisional_unverified_endpoint(PEER_B_ID)
+                == Some(HostAndPort::new(LOOPBACK, peer_b_provisional.port))
+    })
+    .await;
+    assert_eq!(
+        peer_a
+            .sync_runtime_dao
+            .get_sync_runtime_info(PEER_B_ID)
+            .unwrap()
+            .unwrap()
+            .port,
+        i32::from(stale_port)
+    );
+
+    let config_manager = Arc::new(ConfigManager::new(
+        Arc::new(JsonConfigStore::for_user_dir(peer_a._temp_dir.path())),
+        AppConfig::default(),
+    ));
+    let cli_pairing = CliPairingService::new(
+        peer_a.id.clone(),
+        config_manager,
+        None,
+        peer_a.pairing_service.clone(),
+        peer_a.sync_client_api.clone(),
+        peer_a.sync_manager.clone(),
+    );
+
+    // Explicit `--address` targeting `peer_b_explicit` MUST dial `peer_b_explicit`, NOT the
+    // cached provisional endpoint (`peer_b_provisional`).
+    let session_dto = match cli_pairing
+        .initiate_by_address(&format!("{LOOPBACK}:{}", peer_b_explicit.port))
+        .await
+    {
+        InitiateOutcome::Started(dto) => dto,
+        InitiateOutcome::InvalidRequest(msg)
+        | InitiateOutcome::DeviceNotFound(msg)
+        | InitiateOutcome::AlreadyPaired(msg)
+        | InitiateOutcome::UnsupportedPeer(msg)
+        | InitiateOutcome::NotDiscoverable(msg)
+        | InitiateOutcome::Unavailable(msg) => {
+            panic!("expected CLI initiate_by_address Started, got error: {msg}");
+        }
+    };
+    assert!(
+        peer_b_provisional
+            .pairing_service
+            .session_store()
+            .subscribe_ui_sessions()
+            .borrow()
+            .is_empty(),
+        "provisional endpoint A must NOT receive pairing intent when --address B was specified"
+    );
+    let explicit_pin = peer_b_explicit
+        .pairing_service
+        .session_store()
+        .subscribe_ui_sessions()
+        .borrow()
+        .first()
+        .and_then(|s| s.pin.as_ref().map(|p| p.to_string()))
+        .expect("explicit target B must display the pairing PIN");
+
+    match cli_pairing
+        .submit(&session_dto.session_id, &explicit_pin)
+        .await
+    {
+        SubmitOutcome::Completed(result) => {
+            assert!(
+                result.paired,
+                "CLI PIN submit against explicit target B must succeed: {}",
+                result.message
+            );
+        }
+        SubmitOutcome::SessionNotFound => {
+            panic!("expected CLI submit Completed, got SessionNotFound")
+        }
+        SubmitOutcome::InvalidCode => panic!("expected CLI submit Completed, got InvalidCode"),
+    }
+
+    wait_until(|| {
+        peer_a
+            .sync_runtime_dao
+            .get_sync_runtime_info(PEER_B_ID)
+            .unwrap()
+            .is_some_and(|row| {
+                row.connect_state == sync_state::CONNECTED
+                    && row.port == i32::from(peer_b_explicit.port)
+            })
+            && peer_a.ws_sessions.is_connected(PEER_B_ID)
+            && peer_a.ws_sessions.is_session_tls(PEER_B_ID) == Some(true)
+    })
+    .await;
+    assert_eq!(
+        pinned_spki(&peer_a.secure_store, PEER_B_ID),
+        Some(explicit_spki)
+    );
+    assert_eq!(
+        peer_a
+            .sync_manager
+            .provisional_unverified_endpoint(PEER_B_ID),
+        None
+    );
+
+    peer_a.sync_manager.stop();
+    peer_a.stop().await;
+    peer_b_provisional.stop().await;
+    peer_b_explicit.stop().await;
 }
