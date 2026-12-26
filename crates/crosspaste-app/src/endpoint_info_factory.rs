@@ -35,6 +35,10 @@ impl EndpointInfoFactory {
         self.device_id.get_or_init(device::device_id).clone()
     }
 
+    pub fn device_name(&self) -> String {
+        self.device_name.get_or_init(device::device_name).clone()
+    }
+
     pub fn current_port(&self) -> u16 {
         *self.server_port.borrow()
     }

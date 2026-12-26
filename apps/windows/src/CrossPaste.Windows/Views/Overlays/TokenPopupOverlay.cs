@@ -195,9 +195,10 @@ internal sealed partial class TokenPopupOverlay : Grid
         var fontFamily = ThemeBrushHelper.ResolveFontFamily(_fontUri);
         var hasVisiblePin = session.State == PairingSessionState.PinAvailable && !string.IsNullOrEmpty(session.Pin);
 
-        var displayName = string.IsNullOrWhiteSpace(session.PeerDisplayName)
-            ? session.PeerAppInstanceId
-            : session.PeerDisplayName.Trim();
+        var displayName = CollapseSingleLine(
+            string.IsNullOrWhiteSpace(session.PeerDisplayName)
+                ? session.PeerAppInstanceId
+                : session.PeerDisplayName);
         var closeHelp = _localeStore.T(session.State.IsTerminal() ? "pairing_v3_dismiss" : "pairing_v3_reject");
         var statusArgb = session.State switch
         {
@@ -272,21 +273,25 @@ internal sealed partial class TokenPopupOverlay : Grid
         headerGrid.Children.Add(closeBtn);
         stack.Children.Add(headerGrid);
 
-        // Device display name
+        // Requesting device label
         if (!string.IsNullOrEmpty(displayName))
         {
+            var isolatedDevice = $"\u2068{displayName}\u2069";
             stack.Children.Add(new TextBlock
             {
-                Text = displayName,
+                Text = _localeStore.T(
+                    "pairing_v3_requesting_device",
+                    ("device", isolatedDevice)),
                 FontFamily = fontFamily,
-                FontSize = 16,
+                FontSize = 14,
                 FontWeight = FontWeights.Medium,
                 Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 TextAlignment = TextAlignment.Center,
+                TextWrapping = TextWrapping.Wrap,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                MaxLines = 1,
-                Margin = new Thickness(12, 2, 12, 0),
+                MaxLines = 2,
+                Margin = new Thickness(12, 4, 12, 0),
             });
         }
 
@@ -428,6 +433,22 @@ internal sealed partial class TokenPopupOverlay : Grid
                 binding.ProgressFill.Width = binding.ProgressTrackWidth * progress;
             }
         }
+    }
+
+    private static string CollapseSingleLine(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return string.Empty;
+        }
+
+        var parts = raw.Split(
+            new[] { '\r', '\n', '\u0085', '\u2028', '\u2029' },
+            StringSplitOptions.RemoveEmptyEntries);
+        var cleaned = parts
+            .Select(static p => p.Trim())
+            .Where(static p => p.Length > 0);
+        return string.Join(' ', cleaned);
     }
 
     private static string BuildSignature(IReadOnlyList<PairingSessionViewModel> sessions)

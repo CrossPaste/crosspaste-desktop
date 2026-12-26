@@ -26,6 +26,10 @@ impl SyncInfoFactory {
         self.endpoint_info_factory.device_id()
     }
 
+    pub fn device_name(&self) -> String {
+        self.endpoint_info_factory.device_name()
+    }
+
     pub fn current_port(&self) -> u16 {
         self.endpoint_info_factory.current_port()
     }

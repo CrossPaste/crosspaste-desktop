@@ -183,6 +183,7 @@ pairing_v3_pin_expired = PIN 已过期。从另一台设备获取当前 PIN。
 pairing_v3_rate_limited = 尝试次数过多，稍后重试。
 pairing_v3_reject = 拒绝
 pairing_v3_rejected = 配对已拒绝
+pairing_v3_requesting_device = 请求设备：{ $device }
 pairing_v3_session_expired = 配对会话已过期
 pairing_v3_trusted = 已信任
 pairing_v3_unsupported = 此设备不支持安全 PIN 配对。

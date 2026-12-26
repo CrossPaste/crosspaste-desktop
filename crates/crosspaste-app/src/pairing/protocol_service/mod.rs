@@ -122,6 +122,7 @@ pub struct PairingProtocolV3Service {
     session_store: Arc<PairingSessionStore>,
     acceptance_window: Arc<PairingAcceptanceWindow>,
     qr_token_service: Option<Arc<QrTokenService>>,
+    local_display_name: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     is_pairing_v3_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
     timings: PairingV3Timings,
     now_epoch_millis: Clock,
@@ -160,6 +161,7 @@ impl PairingProtocolV3Service {
             session_store,
             acceptance_window,
             qr_token_service: None,
+            local_display_name: None,
             is_pairing_v3_enabled,
             timings,
             now_epoch_millis,
@@ -180,6 +182,16 @@ impl PairingProtocolV3Service {
     /// immediately upon a committed QR-v3 pairing.
     pub fn with_qr_token_service(mut self, qr_token_service: Arc<QrTokenService>) -> Self {
         self.qr_token_service = Some(qr_token_service);
+        self
+    }
+
+    /// Overrides the local display name advertised in Pairing v3 intents, falling back to
+    /// `app_info.user_name` when unset, blank, or `"Unknown"`.
+    pub fn with_local_display_name(
+        mut self,
+        local_display_name: Arc<dyn Fn() -> String + Send + Sync>,
+    ) -> Self {
+        self.local_display_name = Some(local_display_name);
         self
     }
 

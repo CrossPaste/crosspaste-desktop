@@ -1192,7 +1192,7 @@ button.cp-share-tile-btn:focus-visible {{
 
 .cp-token-popup-device {{
     color: {on_surface};
-    font-size: 16px;
+    font-size: 14px;
     font-weight: 500;
 }}
 

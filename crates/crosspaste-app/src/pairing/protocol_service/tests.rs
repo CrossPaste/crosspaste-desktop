@@ -973,3 +973,89 @@ async fn qr_grace_slot_completes_after_rotation_and_stays_hidden_from_pin_cards(
 
     qr_service.stop();
 }
+
+#[test]
+fn resolve_initiator_display_name_prefers_device_name_and_falls_back_to_user_name() {
+    assert_eq!(
+        initiator::resolve_initiator_display_name(Some("DESKTOP-ABC123"), "82634"),
+        "DESKTOP-ABC123"
+    );
+    assert_eq!(
+        initiator::resolve_initiator_display_name(Some("  MacBook Pro  "), "geekcat"),
+        "MacBook Pro"
+    );
+    assert_eq!(
+        initiator::resolve_initiator_display_name(None, "alice"),
+        "alice"
+    );
+    assert_eq!(
+        initiator::resolve_initiator_display_name(Some("   "), "alice"),
+        "alice"
+    );
+    assert_eq!(
+        initiator::resolve_initiator_display_name(Some("Unknown"), "alice"),
+        "alice"
+    );
+    assert_eq!(
+        initiator::resolve_initiator_display_name(Some("unknown"), "alice"),
+        "alice"
+    );
+    assert_eq!(
+        initiator::resolve_initiator_display_name(Some("Unknown"), "  "),
+        "Unknown"
+    );
+    let long = "😀".repeat(MAX_DISPLAY_NAME_LENGTH);
+    let truncated = initiator::resolve_initiator_display_name(Some(&long), "alice");
+    assert_eq!(truncated.encode_utf16().count(), MAX_DISPLAY_NAME_LENGTH);
+}
+
+#[tokio::test]
+async fn start_pairing_advertises_configured_local_display_name() {
+    let clock = crate::pairing::system_clock();
+    let acceptor_transport = Arc::new(PeerTransport::default());
+    let (acceptor, _, _) = service(ACCEPTOR_ID, Options::default(), acceptor_transport);
+
+    let initiator_transport = Arc::new(PeerTransport::default());
+    let _ = initiator_transport.peer.set(acceptor.clone());
+    let init_secure_io = Arc::new(crosspaste_storage::secure::SqlSecureDao::new(Arc::new(
+        crosspaste_storage::Database::open_in_memory().expect("in-memory database"),
+    )));
+    let init_keys = Arc::new(SecureKeyPair::generate());
+    let initiator = Arc::new(
+        PairingProtocolV3Service::new(
+            crosspaste_core::app_info::AppInfo {
+                app_instance_id: INITIATOR_ID.into(),
+                app_version: "1.0.0".into(),
+                app_revision: "Unknown".into(),
+                user_name: "82634".into(),
+                pairing_version: Some(3),
+                max_transport_version: None,
+                tls_cert_spki_sha256: None,
+            },
+            initiator_transport,
+            Arc::new(Spake2PakeProvider::new()),
+            Arc::new(PairingReceiptCache::with_defaults(clock.clone())),
+            Arc::new(PairingRateLimiter::with_defaults(clock.clone())),
+            Arc::new(SecureStore::new(init_keys, init_secure_io)),
+            Arc::new(PairingSessionStore::with_defaults(clock.clone())),
+            Arc::new(PairingAcceptanceWindow::with_defaults(clock.clone())),
+            Arc::new(|| true),
+            PairingV3Timings::default(),
+            clock,
+        )
+        .with_local_display_name(Arc::new(|| "DESKTOP-OFFICE".into())),
+    );
+
+    let started = initiator
+        .start_pairing(
+            ACCEPTOR_ID,
+            "Acceptor Mac",
+            &crate::net::HostAndPort::new("10.0.0.1", 13129),
+        )
+        .await;
+    let PairingV3StartResult::Started { session_id, .. } = started else {
+        panic!("expected Started, got {started:?}");
+    };
+    let acceptor_session = acceptor.session_store().get(&session_id).expect("session");
+    assert_eq!(acceptor_session.peer_display_name, "DESKTOP-OFFICE");
+}

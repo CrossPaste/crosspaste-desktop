@@ -181,6 +181,7 @@ impl SyncNetworkCore {
             .with_sign_key_fingerprint(sign_key_fp)
             .with_payload_format(QrPayloadFormat::from_env()),
         );
+        let local_display_name_factory = sync_info_factory.clone();
         let pairing_protocol_v3_service = Arc::new(
             PairingProtocolV3Service::new(
                 app_info.clone(),
@@ -202,7 +203,8 @@ impl SyncNetworkCore {
                 clock.clone(),
             )
             .with_monotonic_clock(mono_clock)
-            .with_qr_token_service(qr_token_service.clone()),
+            .with_qr_token_service(qr_token_service.clone())
+            .with_local_display_name(Arc::new(move || local_display_name_factory.device_name())),
         );
 
         let sync_device_manager = Arc::new(SyncDeviceManager::new(

@@ -183,6 +183,7 @@ pairing_v3_pin_expired = O PIN expirou. Obtenha o PIN atual no outro dispositivo
 pairing_v3_rate_limited = Muitas tentativas. Aguarde antes de tentar novamente.
 pairing_v3_reject = Rejeitar
 pairing_v3_rejected = Pareamento rejeitado
+pairing_v3_requesting_device = Dispositivo solicitante: { $device }
 pairing_v3_session_expired = A sessão de pareamento expirou
 pairing_v3_trusted = Confiável
 pairing_v3_unsupported = O pareamento seguro por PIN não está disponível para este dispositivo.

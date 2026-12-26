@@ -160,6 +160,11 @@ impl PairingProtocolV3Service {
         }
     }
 
+    fn local_initiator_display_name(&self) -> String {
+        let candidate = self.local_display_name.as_ref().map(|provider| provider());
+        resolve_initiator_display_name(candidate.as_deref(), &self.app_info.user_name)
+    }
+
     fn create_intent(&self, target_app_instance_id: &str) -> PairingIntentV3 {
         let key_pair = self.secure_store.secure_key_pair();
         let mut intent = PairingIntentV3 {
@@ -167,8 +172,7 @@ impl PairingProtocolV3Service {
             request_id: random_bytes(REQUEST_ID_SIZE),
             initiator_app_instance_id: self.app_info.app_instance_id.clone(),
             target_app_instance_id: target_app_instance_id.to_owned(),
-            initiator_display_name: take_utf16(&self.app_info.user_name, MAX_DISPLAY_NAME_LENGTH)
-                .to_owned(),
+            initiator_display_name: self.local_initiator_display_name(),
             initiator_sign_public_key: key_pair.sign_public_key_bytes(),
             initiator_crypt_public_key: key_pair.crypt_public_key_bytes(),
             initiator_nonce: random_bytes(NONCE_SIZE),
@@ -192,8 +196,7 @@ impl PairingProtocolV3Service {
             request_id: random_bytes(REQUEST_ID_SIZE),
             initiator_app_instance_id: self.app_info.app_instance_id.clone(),
             target_app_instance_id: uri.app_instance_id.clone(),
-            initiator_display_name: take_utf16(&self.app_info.user_name, MAX_DISPLAY_NAME_LENGTH)
-                .to_owned(),
+            initiator_display_name: self.local_initiator_display_name(),
             initiator_sign_public_key: key_pair.sign_public_key_bytes(),
             initiator_crypt_public_key: key_pair.crypt_public_key_bytes(),
             initiator_nonce: random_bytes(NONCE_SIZE),
@@ -732,4 +735,22 @@ impl PairingProtocolV3Service {
     fn local_pin_expiry(&self, now: i64) -> i64 {
         now.saturating_add(self.timings.pin_lifetime_millis)
     }
+}
+
+/// Resolves the `initiatorDisplayName` advertised in Pairing v3 intents.
+///
+/// Prefers the local device/computer name when available and not the `"Unknown"` fallback so
+/// acceptors see a recognizable machine name instead of an OS home-directory basename (e.g. a
+/// 5-character Windows profile folder). Falls back to `user_name` otherwise, capped to
+/// `MAX_DISPLAY_NAME_LENGTH` UTF-16 code units.
+pub(super) fn resolve_initiator_display_name(device_name: Option<&str>, user_name: &str) -> String {
+    let trimmed_device = device_name.map(str::trim).filter(|s| !s.is_empty());
+    let trimmed_user = user_name.trim();
+    let chosen = match trimmed_device {
+        Some(name) if !name.eq_ignore_ascii_case("Unknown") => name,
+        _ if !trimmed_user.is_empty() => trimmed_user,
+        Some(name) => name,
+        None => "",
+    };
+    take_utf16(chosen, MAX_DISPLAY_NAME_LENGTH).to_owned()
 }

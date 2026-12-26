@@ -183,6 +183,7 @@ pairing_v3_pin_expired = PIN abgelaufen. Rufen Sie die aktuelle PIN vom anderen 
 pairing_v3_rate_limited = Zu viele Versuche. Warten Sie vor dem erneuten Versuch.
 pairing_v3_reject = Ablehnen
 pairing_v3_rejected = Kopplung abgelehnt
+pairing_v3_requesting_device = Anfragendes Gerät: { $device }
 pairing_v3_session_expired = Kopplungssitzung abgelaufen
 pairing_v3_trusted = Vertrauenswürdig
 pairing_v3_unsupported = Sichere PIN-Kopplung ist für dieses Gerät nicht verfügbar.

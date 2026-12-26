@@ -183,6 +183,7 @@ pairing_v3_pin_expired = PIN이 만료되었습니다. 상대 기기에서 현�
 pairing_v3_rate_limited = 시도 횟수가 너무 많습니다. 잠시 기다린 후 다시 시도하세요.
 pairing_v3_reject = 거부
 pairing_v3_rejected = 페어링이 거부되었습니다
+pairing_v3_requesting_device = 요청 기기: { $device }
 pairing_v3_session_expired = 페어링 세션이 만료되었습니다
 pairing_v3_trusted = 신뢰함
 pairing_v3_unsupported = 이 기기에서는 안전한 PIN 페어링을 사용할 수 없습니다.

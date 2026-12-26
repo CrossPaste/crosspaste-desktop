@@ -183,6 +183,7 @@ pairing_v3_pin_expired = پین منقضی شده است. پین فعلی را �
 pairing_v3_rate_limited = تعداد تلاش‌ها بیش از حد است. پیش از تلاش دوباره صبر کنید.
 pairing_v3_reject = رد کردن
 pairing_v3_rejected = جفت‌سازی رد شد
+pairing_v3_requesting_device = دستگاه درخواست‌کننده: { $device }
 pairing_v3_session_expired = نشست جفت‌سازی منقضی شد
 pairing_v3_trusted = مورد اعتماد
 pairing_v3_unsupported = جفت‌سازی امن با پین برای این دستگاه در دسترس نیست.
