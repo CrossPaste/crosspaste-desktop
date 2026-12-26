@@ -738,6 +738,73 @@ impl AppHost {
         Ok(self.inner.consume_dropped_content(payload.into())?)
     }
 
+    pub fn current_account(&self) -> Result<AccountSnapshot, CrossPasteError> {
+        Ok(self.inner.current_account()?.into())
+    }
+
+    pub fn subscribe_account(
+        &self,
+        listener: Arc<dyn AccountListener>,
+    ) -> Result<Arc<AccountSubscriptionHandle>, CrossPasteError> {
+        let bridge = Arc::new(AccountListenerBridge { foreign: listener });
+        let handle = self.inner.subscribe_account(bridge)?;
+        Ok(Arc::new(AccountSubscriptionHandle { inner: handle }))
+    }
+
+    pub fn account_start_email_code(
+        &self,
+        email: String,
+    ) -> Result<EmailCodeStartOutcome, CrossPasteError> {
+        Ok(self.inner.account_start_email_code(&email)?.into())
+    }
+
+    pub fn account_verify_email_code(
+        &self,
+        email: String,
+        challenge_id: String,
+        code: String,
+    ) -> Result<AccountActionOutcome, CrossPasteError> {
+        Ok(self
+            .inner
+            .account_verify_email_code(&email, &challenge_id, &code)?
+            .into())
+    }
+
+    pub fn account_cancel_pending_sign_in(&self) -> Result<(), CrossPasteError> {
+        Ok(self.inner.account_cancel_pending_sign_in()?)
+    }
+
+    pub fn account_refresh_page(&self) -> Result<(), CrossPasteError> {
+        Ok(self.inner.account_refresh_page()?)
+    }
+
+    pub fn account_reset_page_state(&self) -> Result<(), CrossPasteError> {
+        Ok(self.inner.account_reset_page_state()?)
+    }
+
+    pub fn account_remove_device(
+        &self,
+        device_id: String,
+    ) -> Result<AccountActionOutcome, CrossPasteError> {
+        Ok(self.inner.account_remove_device(&device_id)?.into())
+    }
+
+    pub fn account_sign_out(&self) -> Result<(), CrossPasteError> {
+        Ok(self.inner.account_sign_out()?)
+    }
+
+    pub fn account_delete(&self) -> Result<AccountActionOutcome, CrossPasteError> {
+        Ok(self.inner.account_delete()?.into())
+    }
+
+    pub fn account_dismiss_removed_notice(&self) -> Result<(), CrossPasteError> {
+        Ok(self.inner.account_dismiss_removed_notice()?)
+    }
+
+    pub fn account_check_session_if_due(&self) -> Result<(), CrossPasteError> {
+        Ok(self.inner.account_check_session_if_due()?)
+    }
+
     pub fn release_idle_memory(&self) {
         self.inner.release_idle_memory();
     }

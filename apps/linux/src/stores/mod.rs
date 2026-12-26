@@ -12,12 +12,13 @@
 use std::cell::RefCell;
 
 use crosspaste_ui_core::{
-    DevicesSubscriptionHandle, LocaleSubscriptionHandle, NetworkInterfacesSubscriptionHandle,
-    NotificationCenterSubscriptionHandle, NotificationSubscriptionHandle,
-    PluginsSubscriptionHandle, SettingsSubscriptionHandle, ShortcutsSubscriptionHandle,
-    SyncProgressSubscriptionHandle,
+    AccountSubscriptionHandle, DevicesSubscriptionHandle, LocaleSubscriptionHandle,
+    NetworkInterfacesSubscriptionHandle, NotificationCenterSubscriptionHandle,
+    NotificationSubscriptionHandle, PluginsSubscriptionHandle, SettingsSubscriptionHandle,
+    ShortcutsSubscriptionHandle, SyncProgressSubscriptionHandle,
 };
 
+pub mod account_store;
 pub mod bubble_editor_store;
 pub mod devices_store;
 pub mod history;
@@ -38,6 +39,7 @@ pub struct AppStores {
     pub locale: RefCell<locale_store::LocaleStore>,
     pub shortcuts: RefCell<shortcuts_store::ShortcutsStore>,
     pub plugins: RefCell<plugins_store::PluginsStore>,
+    pub account: RefCell<account_store::AccountStore>,
     pub notifications: RefCell<notification_store::NotificationStore>,
     pub devices: RefCell<devices_store::DevicesStore>,
     pub storage: RefCell<storage_store::StorageStore>,
@@ -57,6 +59,7 @@ impl AppStores {
             locale: RefCell::new(locale_store::LocaleStore::new(initial_locale)),
             shortcuts: RefCell::new(shortcuts_store::ShortcutsStore::new()),
             plugins: RefCell::new(plugins_store::PluginsStore::new()),
+            account: RefCell::new(account_store::AccountStore::new()),
             notifications: RefCell::new(notification_store::NotificationStore::new()),
             devices: RefCell::new(devices_store::DevicesStore::new()),
             storage: RefCell::new(storage_store::StorageStore::new()),
@@ -70,6 +73,7 @@ impl AppStores {
         self.locale.borrow_mut().detach();
         self.shortcuts.borrow_mut().detach();
         self.plugins.borrow_mut().detach();
+        self.account.borrow_mut().detach();
         self.notifications.borrow_mut().detach();
         self.devices.borrow_mut().detach();
         self.storage.borrow_mut().detach();
@@ -93,6 +97,7 @@ macro_rules! impl_cancelable_subscription {
 }
 
 impl_cancelable_subscription!(
+    AccountSubscriptionHandle,
     DevicesSubscriptionHandle,
     LocaleSubscriptionHandle,
     NetworkInterfacesSubscriptionHandle,

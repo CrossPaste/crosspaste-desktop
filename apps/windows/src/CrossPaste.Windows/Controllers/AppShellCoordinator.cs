@@ -74,6 +74,7 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
     private readonly NotificationStore _notificationStore;
     private readonly UpdateCheckStore _updateStore;
     private readonly PluginsStore _pluginsStore;
+    private readonly AccountStore _accountStore;
     private readonly PasteActionController _pasteController;
     private readonly BubbleEditorStore _bubbleStore;
 
@@ -132,6 +133,7 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
         };
         _updateStore = new UpdateCheckStore(_dispatcher, Win32Interop.OpenShellTarget);
         _pluginsStore = new PluginsStore(_dispatcher, url => Win32Interop.OpenShellTarget(url));
+        _accountStore = new AccountStore(_dispatcher, localeStore: _localeStore);
         _pasteController = new PasteActionController(_dispatcher, new WindowsPasteKeystrokeDispatcher());
         _bubbleStore = new BubbleEditorStore(_dispatcher);
 
@@ -304,6 +306,7 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
         _devicesStore.Dispose();
         _notificationStore.Dispose();
         _pluginsStore.Dispose();
+        _accountStore.Dispose();
         _settingsStore.Dispose();
         _localeStore.Dispose();
         _historyStore.Dispose();
@@ -494,6 +497,7 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
             notificationStore: _notificationStore,
             updateStore: _updateStore,
             pluginsStore: _pluginsStore,
+            accountStore: _accountStore,
             systemThemeMonitor: _systemThemeMonitor,
             onPreviewSearchWindowHeight: _searchWindow.PreviewSearchWindowHeight,
             onEndSearchWindowHeightPreview: _searchWindow.EndSearchWindowHeightPreview,
@@ -793,6 +797,7 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
             _notificationStore.Attach(host);
             _storageStore.Attach(host);
             _pluginsStore.Attach(host);
+            _accountStore.Attach(host);
             _bubbleStore.Attach(host);
             _networkMonitor.Start(
                 onNetworkChanged: () =>
@@ -845,6 +850,7 @@ internal sealed class AppShellCoordinator : ISearchWindowShell
         _notificationStore.Detach();
         _storageStore.Detach();
         _pluginsStore.Detach();
+        _accountStore.Detach();
         _networkProfileStore.Detach();
         _devicesStore.Detach();
         _shortcutsStore.Detach();

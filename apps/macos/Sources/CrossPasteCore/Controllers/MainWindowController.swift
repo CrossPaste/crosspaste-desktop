@@ -119,8 +119,9 @@ public enum MainWindowRoute: Equatable, Hashable, Sendable {
     case mcpSettings
     case plugins
 
-    // Header overlay route
+    // Header overlay routes
     case notificationCenter
+    case account
 
     /// Localization key for the route title shown in the `64 pt` top decoration bar.
     public var titleKey: String {
@@ -147,6 +148,7 @@ public enum MainWindowRoute: Equatable, Hashable, Sendable {
         case .mcpSettings: return "mcp_settings"
         case .plugins: return "plugins"
         case .notificationCenter: return "notification_center"
+        case .account: return "account"
         }
     }
 
@@ -183,7 +185,7 @@ public final class MainWindowRouter: ObservableObject {
     }
 
     public var sidebarRoot: MainWindowRoute {
-        if currentRoute == .notificationCenter, stack.count >= 2 {
+        if (currentRoute == .notificationCenter || currentRoute == .account), stack.count >= 2 {
             return stack[stack.count - 2].sidebarRoot
         }
         return currentRoute.sidebarRoot
@@ -220,6 +222,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     private let settingsStore: SettingsStore
     private let shortcutsStore: ShortcutsStore
     private let devicesStore: DevicesStore
+    private let accountStore: AccountStore
     private let storageStore: StorageStore
     private let notificationStore: NotificationStore
     private let updateStore: UpdateCheckStore
@@ -253,6 +256,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         settingsStore: SettingsStore,
         shortcutsStore: ShortcutsStore? = nil,
         devicesStore: DevicesStore? = nil,
+        accountStore: AccountStore? = nil,
         storageStore: StorageStore? = nil,
         notificationStore: NotificationStore? = nil,
         updateStore: UpdateCheckStore? = nil,
@@ -266,6 +270,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         self.settingsStore = settingsStore
         self.shortcutsStore = shortcutsStore ?? ShortcutsStore()
         self.devicesStore = devicesStore ?? DevicesStore()
+        self.accountStore = accountStore ?? AccountStore(localeStore: localeStore)
         self.storageStore = storageStore ?? StorageStore()
         self.notificationStore = notificationStore ?? NotificationStore()
         self.updateStore = updateStore ?? UpdateCheckStore()
@@ -338,6 +343,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         devicesStore.setPairingQrActive(
             isWindowVisible && !isWindowMiniaturized && router.currentRoute == .pairingCode
         )
+        accountStore.checkSessionIfDue()
     }
 
     public func hide() {
@@ -429,7 +435,11 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         idleTeardownTask?.cancel()
         idleTeardownTask = nil
         guard !isWindowVisible, !isWindowMiniaturized else { return }
-        guard devicesStore.activeDialog == nil else { return }
+        guard
+            devicesStore.activeDialog == nil,
+            !accountStore.isSignInModalVisible,
+            !accountStore.snapshot.removedFromAccount
+        else { return }
         guard let window, !window.isVisible, !window.isMiniaturized, window.attachedSheet == nil else {
             return
         }
@@ -522,6 +532,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
             settingsStore: settingsStore,
             shortcutsStore: shortcutsStore,
             devicesStore: devicesStore,
+            accountStore: accountStore,
             storageStore: storageStore,
             notificationStore: notificationStore,
             updateStore: updateStore,

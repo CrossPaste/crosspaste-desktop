@@ -61,6 +61,84 @@ public sealed partial class CrossPasteMainWindow
         UpdateNotificationBellVisualState();
     }
 
+    private void OnAccountStateChanged()
+    {
+        if (_allowClose)
+        {
+            return;
+        }
+        if (!_accountStore.Snapshot.SignedIn && _router.CurrentRoute == MainWindowRoute.Account)
+        {
+            LeaveAccountRouteIfSignedOut();
+        }
+        UpdateAccountHeaderVisualState();
+        _accountModalOverlay.Refresh();
+    }
+
+    private void LeaveAccountRouteIfSignedOut()
+    {
+        if (_router.CurrentRoute != MainWindowRoute.Account)
+        {
+            return;
+        }
+        if (_router.CanNavigateBack)
+        {
+            _router.NavigateBack();
+        }
+        else
+        {
+            _router.NavigateAndClearStack(MainWindowRoute.Devices);
+        }
+    }
+
+    private void UpdateAccountHeaderVisualState()
+    {
+        var snapshot = _accountStore.Snapshot;
+        var accountOpen = _router.CurrentRoute == MainWindowRoute.Account;
+        var fontUri = _settingsStore.Snapshot.Font;
+
+        if (snapshot.SignedIn)
+        {
+            AccountHeaderButton.IsEnabled = !accountOpen;
+            AccountHeaderIcon.Visibility = Visibility.Collapsed;
+            AccountAvatarBorder.Visibility = Visibility.Visible;
+            AccountAvatarBorder.Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.PrimaryContainer);
+            AccountAvatarBorder.BorderBrush = accountOpen
+                ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary)
+                : new SolidColorBrush(Colors.Transparent);
+            AccountAvatarBorder.BorderThickness = new Thickness(accountOpen ? 1.5 : 0.0);
+
+            if (!string.IsNullOrEmpty(snapshot.AvatarInitial))
+            {
+                AccountAvatarInitialText.Text = snapshot.AvatarInitial;
+                AccountAvatarInitialText.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnPrimaryContainer);
+                ThemeBrushHelper.ApplyFontFamily(AccountAvatarInitialText, fontUri);
+                AccountAvatarInitialText.Visibility = Visibility.Visible;
+                AccountAvatarFallbackIcon.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                AccountAvatarInitialText.Visibility = Visibility.Collapsed;
+                AccountAvatarFallbackIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnPrimaryContainer);
+                AccountAvatarFallbackIcon.Visibility = Visibility.Visible;
+            }
+
+            ToolTipService.SetToolTip(
+                AccountHeaderButton,
+                string.IsNullOrWhiteSpace(snapshot.Email) ? _localeStore.T("account") : snapshot.Email);
+        }
+        else
+        {
+            AccountHeaderButton.IsEnabled = _accountStore.IsAttached;
+            AccountAvatarBorder.Visibility = Visibility.Collapsed;
+            AccountHeaderIcon.Visibility = Visibility.Visible;
+            AccountHeaderIcon.Foreground = _accountStore.IsAttached
+                ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface)
+                : ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant, 0.45);
+            ToolTipService.SetToolTip(AccountHeaderButton, _localeStore.T("account_sign_in"));
+        }
+    }
+
     private void UpdateNotificationBellVisualState()
     {
         var notificationCenterOpen = _router.CurrentRoute == MainWindowRoute.NotificationCenter;
@@ -104,6 +182,7 @@ public sealed partial class CrossPasteMainWindow
         ColumnDivider.Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OutlineVariant);
         ContentColumn.Background = ThemeBrushHelper.BrushFromArgb(_palette.Ui.ContentBackground);
 
+        UpdateAccountHeaderVisualState();
         UpdateNotificationBellVisualState();
 
         PinTopIcon.Icon = _alwaysOnTop ? CrossPasteIcon.PushPinFilled : CrossPasteIcon.PushPin;
@@ -126,6 +205,7 @@ public sealed partial class CrossPasteMainWindow
         _networkWarningModalOverlay.UpdateAppearance(_palette, fontUri);
         _updateAndNotificationModalOverlay.UpdateAppearance(_palette, fontUri);
         _pluginsModalOverlay.UpdateAppearance(_palette, fontUri);
+        _accountModalOverlay.UpdateAppearance(_palette, fontUri);
         _tokenPopupOverlay.UpdateAppearance(_palette, fontUri);
     }
 
@@ -137,6 +217,7 @@ public sealed partial class CrossPasteMainWindow
         HeaderTitleText.Text = _localeStore.T(MainWindowRouteMetadata.TitleKey(_router.CurrentRoute));
         HeaderTitleText.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface);
         UpdateBackHeaderVisualState();
+        UpdateAccountHeaderVisualState();
         UpdateNotificationBellVisualState();
     }
 
@@ -369,6 +450,11 @@ public sealed partial class CrossPasteMainWindow
             return;
         }
         var currentRoute = _router.CurrentRoute;
+        if (currentRoute == MainWindowRoute.Account && !_accountStore.Snapshot.SignedIn)
+        {
+            LeaveAccountRouteIfSignedOut();
+            return;
+        }
         var currentParameter = _router.CurrentParameter;
         var isSameRoute = _lastRenderedRoute == currentRoute
             && string.Equals(_lastRenderedParameter, currentParameter, StringComparison.Ordinal);
@@ -471,6 +557,15 @@ public sealed partial class CrossPasteMainWindow
             && ReferenceEquals(RouteContentHost.Content, _activePluginsView))
         {
             _activePluginsView.UpdateVisuals(_palette);
+            return;
+        }
+
+        if (currentRoute == MainWindowRoute.Account
+            && isSameRoute
+            && _activeAccountView is not null
+            && ReferenceEquals(RouteContentHost.Content, _activeAccountView))
+        {
+            _activeAccountView.UpdateVisuals(_palette);
             return;
         }
 
@@ -721,6 +816,27 @@ public sealed partial class CrossPasteMainWindow
             });
             nextContent = pluginsView;
         }
+        else if (currentRoute == MainWindowRoute.Account)
+        {
+            var accountView = new AccountPageView(
+                _localeStore,
+                _settingsStore,
+                _accountStore,
+                _router,
+                _accountModalOverlay.ShowRemoveDeviceConfirm,
+                _accountModalOverlay.ShowDeleteAccountConfirm,
+                _palette);
+            _activeAccountView = accountView;
+            _activeRouteCleanups.Add(() =>
+            {
+                accountView.Detach();
+                if (ReferenceEquals(_activeAccountView, accountView))
+                {
+                    _activeAccountView = null;
+                }
+            });
+            nextContent = accountView;
+        }
         else
         {
             var ctx = new SettingsPageContext(
@@ -876,6 +992,7 @@ public sealed partial class CrossPasteMainWindow
         // Ignore clicks that originated inside interactive header buttons.
         if (e.OriginalSource is DependencyObject src
             && (IsDescendantOf(src, HeaderTitleBorder) && _router.CanNavigateBack
+                || IsDescendantOf(src, AccountHeaderButton)
                 || IsDescendantOf(src, NotificationBellButton)
                 || IsDescendantOf(src, PinTopButton)
                 || IsDescendantOf(src, CloseWindowButton)))
@@ -919,6 +1036,24 @@ public sealed partial class CrossPasteMainWindow
         {
             e.Handled = true;
             _router.NavigateBack();
+        }
+    }
+
+    private void AccountHeaderButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_accountStore.Snapshot.SignedIn)
+        {
+            if (_router.CurrentRoute == MainWindowRoute.Account)
+            {
+                return;
+            }
+            _allowLocalPairingAcceptance = true;
+            _router.Navigate(MainWindowRoute.Account);
+            SyncPairingLifecycle();
+        }
+        else
+        {
+            _accountStore.OpenSignInModal();
         }
     }
 

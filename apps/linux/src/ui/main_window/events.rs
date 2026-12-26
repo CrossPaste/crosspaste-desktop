@@ -82,6 +82,52 @@ impl MainWindowController {
         }
     }
 
+    pub fn on_account_updated(self: &Rc<Self>) {
+        let (signed_in, removed_from_account) = {
+            let store = self.stores.account.borrow();
+            let snap = store.snapshot();
+            (snap.signed_in, snap.removed_from_account)
+        };
+
+        if signed_in
+            && matches!(
+                self.active_app_modal.borrow().as_ref(),
+                Some(ActiveAppModal::AccountSignIn)
+            )
+        {
+            self.stop_account_resend_countdown_timer();
+            self.close_app_modal();
+        }
+
+        if !removed_from_account
+            && matches!(
+                self.active_app_modal.borrow().as_ref(),
+                Some(ActiveAppModal::AccountRemovedNotice)
+            )
+        {
+            self.close_app_modal();
+        }
+
+        if self.should_skip_background_render() {
+            return;
+        }
+
+        if !signed_in && removed_from_account && self.active_app_modal.borrow().is_none() {
+            self.open_app_modal(ActiveAppModal::AccountRemovedNotice);
+        }
+
+        self.render_decoration_bar();
+        if self.router.borrow().current_route() == MainWindowRoute::Account {
+            if signed_in {
+                self.render_content();
+            } else if self.router.borrow().can_navigate_back() {
+                self.navigate_back();
+            } else {
+                self.navigate_and_clear_stack(MainWindowRoute::Devices, None);
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn handle_devices_snapshot(
         self: &Rc<Self>,
@@ -960,6 +1006,71 @@ impl MainWindowController {
                     duration_ms,
                 } => {
                     self.show_toast(&title, message.as_deref(), kind, duration_ms);
+                }
+                MainEvent::AccountSendCodeFinished {
+                    generation,
+                    is_resend,
+                    target_email,
+                    result,
+                } => {
+                    let fallback = self.translate("account_email_send_failed");
+                    let applied = self.stores.account.borrow_mut().finish_send_email_code(
+                        generation,
+                        is_resend,
+                        target_email,
+                        result.map_err(|e| e.to_string()),
+                        &fallback,
+                        std::time::Instant::now(),
+                    );
+                    if applied {
+                        self.sync_account_sign_in_modal();
+                        self.ensure_account_resend_countdown_timer();
+                    }
+                }
+                MainEvent::AccountVerifyCodeFinished { generation, result } => {
+                    let fallback = self.translate("account_sign_in_failed");
+                    let (applied, ok) = self.stores.account.borrow_mut().finish_verify_email_code(
+                        generation,
+                        result.map_err(|e| e.to_string()),
+                        &fallback,
+                    );
+                    if applied {
+                        if ok {
+                            self.stop_account_resend_countdown_timer();
+                            if matches!(
+                                self.active_app_modal.borrow().as_ref(),
+                                Some(ActiveAppModal::AccountSignIn)
+                            ) {
+                                self.close_app_modal();
+                            }
+                        } else {
+                            self.sync_account_sign_in_modal();
+                        }
+                    }
+                }
+                MainEvent::AccountRemoveDeviceFinished(result) => {
+                    let fallback = self.translate("account_device_remove_failed");
+                    self.stores
+                        .account
+                        .borrow_mut()
+                        .finish_remove_device(result.map_err(|e| e.to_string()), &fallback);
+                    if !self.should_skip_background_render()
+                        && self.router.borrow().current_route() == MainWindowRoute::Account
+                    {
+                        self.render_content();
+                    }
+                }
+                MainEvent::AccountDeleteFinished(result) => {
+                    let fallback = self.translate("account_delete_failed");
+                    self.stores
+                        .account
+                        .borrow_mut()
+                        .finish_delete_account(result.map_err(|e| e.to_string()), &fallback);
+                    if !self.should_skip_background_render()
+                        && self.router.borrow().current_route() == MainWindowRoute::Account
+                    {
+                        self.render_content();
+                    }
                 }
             }
         }

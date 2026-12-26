@@ -1119,6 +1119,320 @@ impl MainWindowController {
         });
     }
 
+    // ========================================================================
+    // Cloud Account Sign-In & Management Commands
+    // ========================================================================
+
+    pub fn open_account_sign_in_modal(self: &Rc<Self>) {
+        self.stop_account_resend_countdown_timer();
+        self.stores.account.borrow_mut().open_sign_in_modal();
+        self.open_app_modal(ActiveAppModal::AccountSignIn);
+    }
+
+    pub fn close_account_sign_in_modal(self: &Rc<Self>) {
+        self.stop_account_resend_countdown_timer();
+        let should_cancel = self.stores.account.borrow_mut().close_sign_in_modal();
+        if should_cancel {
+            self.spawn_account_cancel_pending_sign_in();
+        }
+        if matches!(
+            self.active_app_modal.borrow().as_ref(),
+            Some(ActiveAppModal::AccountSignIn)
+        ) {
+            self.close_app_modal();
+        }
+        // If removed_from_account notice is still pending, surface it once sign-in closes.
+        let show_removed = {
+            let store = self.stores.account.borrow();
+            let snap = store.snapshot();
+            !snap.signed_in && snap.removed_from_account
+        };
+        if show_removed && self.active_app_modal.borrow().is_none() {
+            self.open_app_modal(ActiveAppModal::AccountRemovedNotice);
+        }
+    }
+
+    pub fn account_back_to_email_input(self: &Rc<Self>) {
+        self.stop_account_resend_countdown_timer();
+        if self.stores.account.borrow_mut().back_to_email_input() {
+            self.spawn_account_cancel_pending_sign_in();
+        }
+        if matches!(
+            self.active_app_modal.borrow().as_ref(),
+            Some(ActiveAppModal::AccountSignIn)
+        ) {
+            self.open_app_modal(ActiveAppModal::AccountSignIn);
+        }
+    }
+
+    pub fn account_update_code_input(self: &Rc<Self>, raw: &str) {
+        let maybe_verify = self.stores.account.borrow_mut().update_code_input(raw);
+        self.sync_account_sign_in_modal();
+        if let Some((generation, email, challenge_id, code)) = maybe_verify {
+            self.spawn_account_verify_with_args(generation, email, challenge_id, code);
+        }
+    }
+
+    pub fn sync_account_sign_in_modal(self: &Rc<Self>) {
+        if !matches!(
+            self.active_app_modal.borrow().as_ref(),
+            Some(ActiveAppModal::AccountSignIn)
+        ) {
+            return;
+        }
+        let synced = self
+            .active_account_sign_in_modal
+            .borrow()
+            .as_ref()
+            .is_some_and(|handle| handle.sync(self));
+        if !synced {
+            self.open_app_modal(ActiveAppModal::AccountSignIn);
+        }
+    }
+
+    pub fn ensure_account_resend_countdown_timer(self: &Rc<Self>) {
+        self.stop_account_resend_countdown_timer();
+        if self.stores.account.borrow().resend_remaining_seconds() == 0 {
+            return;
+        }
+        let ctrl_weak = Rc::downgrade(self);
+        let src = glib::timeout_add_local(Duration::from_millis(500), move || {
+            let Some(ctrl) = ctrl_weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let keep_going = ctrl
+                .stores
+                .account
+                .borrow_mut()
+                .tick_resend_countdown(std::time::Instant::now());
+            ctrl.sync_account_sign_in_modal();
+            if keep_going {
+                glib::ControlFlow::Continue
+            } else {
+                ctrl.account_resend_countdown_source.borrow_mut().take();
+                glib::ControlFlow::Break
+            }
+        });
+        *self.account_resend_countdown_source.borrow_mut() = Some(src);
+    }
+
+    pub fn stop_account_resend_countdown_timer(&self) {
+        if let Some(src) = self.account_resend_countdown_source.borrow_mut().take() {
+            src.remove();
+        }
+    }
+
+    pub fn spawn_account_send_email_code(self: &Rc<Self>, is_resend: bool) {
+        let invalid_msg = self.translate("account_email_invalid");
+        let started = self
+            .stores
+            .account
+            .borrow_mut()
+            .begin_send_email_code(is_resend, &invalid_msg);
+        self.sync_account_sign_in_modal();
+        let Some((generation, target_email)) = started else {
+            return;
+        };
+        if !self.shell.is_host_running() {
+            let fallback = self.translate("account_email_send_failed");
+            self.stores.account.borrow_mut().finish_send_email_code(
+                generation,
+                is_resend,
+                target_email,
+                Err(fallback.clone()),
+                &fallback,
+                std::time::Instant::now(),
+            );
+            self.sync_account_sign_in_modal();
+            return;
+        }
+        let shell = self.shell.clone();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = shell.account_start_email_code(&target_email);
+            events.post(MainEvent::AccountSendCodeFinished {
+                generation,
+                is_resend,
+                target_email,
+                result,
+            });
+        });
+    }
+
+    pub fn spawn_account_verify_email_code(self: &Rc<Self>) {
+        let started = self.stores.account.borrow_mut().begin_verify_email_code();
+        self.sync_account_sign_in_modal();
+        if let Some((generation, email, challenge_id, code)) = started {
+            self.spawn_account_verify_with_args(generation, email, challenge_id, code);
+        }
+    }
+
+    fn spawn_account_verify_with_args(
+        self: &Rc<Self>,
+        generation: u64,
+        email: String,
+        challenge_id: String,
+        code: String,
+    ) {
+        if !self.shell.is_host_running() {
+            let fallback = self.translate("account_sign_in_failed");
+            self.stores.account.borrow_mut().finish_verify_email_code(
+                generation,
+                Err(fallback.clone()),
+                &fallback,
+            );
+            self.sync_account_sign_in_modal();
+            return;
+        }
+        let shell = self.shell.clone();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = shell.account_verify_email_code(&email, &challenge_id, &code);
+            events.post(MainEvent::AccountVerifyCodeFinished { generation, result });
+        });
+    }
+
+    pub fn spawn_account_cancel_pending_sign_in(&self) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            let _ = shell.account_cancel_pending_sign_in();
+        });
+    }
+
+    pub fn spawn_account_refresh_page(&self) {
+        self.stores.account.borrow_mut().clear_remove_device_error();
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            let _ = shell.account_refresh_page();
+        });
+    }
+
+    pub fn spawn_account_reset_and_refresh_page(&self) {
+        self.stores.account.borrow_mut().clear_page_errors();
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            let _ = shell.account_reset_page_state();
+            let _ = shell.account_refresh_page();
+        });
+    }
+
+    pub fn spawn_account_reset_page_state(&self) {
+        self.stores.account.borrow_mut().clear_page_errors();
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            let _ = shell.account_reset_page_state();
+        });
+    }
+
+    pub fn spawn_account_remove_device(self: &Rc<Self>, device_id: String) {
+        if !self
+            .stores
+            .account
+            .borrow_mut()
+            .begin_remove_device(device_id.clone())
+        {
+            return;
+        }
+        if self.router.borrow().current_route() == MainWindowRoute::Account {
+            self.render_content();
+        }
+        if !self.shell.is_host_running() {
+            let fallback = self.translate("account_device_remove_failed");
+            self.stores
+                .account
+                .borrow_mut()
+                .finish_remove_device(Err(fallback.clone()), &fallback);
+            if self.router.borrow().current_route() == MainWindowRoute::Account {
+                self.render_content();
+            }
+            return;
+        }
+        let shell = self.shell.clone();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = shell.account_remove_device(&device_id);
+            events.post(MainEvent::AccountRemoveDeviceFinished(result));
+        });
+    }
+
+    pub fn spawn_account_sign_out(&self) {
+        if self.stores.account.borrow().is_deleting_account() {
+            return;
+        }
+        self.stores.account.borrow_mut().clear_page_errors();
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            let _ = shell.account_sign_out();
+        });
+    }
+
+    pub fn spawn_account_delete(self: &Rc<Self>) {
+        if !self.stores.account.borrow_mut().begin_delete_account() {
+            return;
+        }
+        if self.router.borrow().current_route() == MainWindowRoute::Account {
+            self.render_content();
+        }
+        if !self.shell.is_host_running() {
+            let fallback = self.translate("account_delete_failed");
+            self.stores
+                .account
+                .borrow_mut()
+                .finish_delete_account(Err(fallback.clone()), &fallback);
+            if self.router.borrow().current_route() == MainWindowRoute::Account {
+                self.render_content();
+            }
+            return;
+        }
+        let shell = self.shell.clone();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = shell.account_delete();
+            events.post(MainEvent::AccountDeleteFinished(result));
+        });
+    }
+
+    pub fn dismiss_account_removed_notice(self: &Rc<Self>) {
+        if matches!(
+            self.active_app_modal.borrow().as_ref(),
+            Some(ActiveAppModal::AccountRemovedNotice)
+        ) {
+            self.close_app_modal();
+        }
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            let _ = shell.account_dismiss_removed_notice();
+        });
+    }
+
+    pub fn spawn_account_check_session_if_due(&self) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        std::thread::spawn(move || {
+            let _ = shell.account_check_session_if_due();
+        });
+    }
+
     pub fn pairing_error_text(&self, err: PairingV3UiError) -> String {
         let key = match err {
             PairingV3UiError::PinExpired => "pairing_v3_pin_expired",

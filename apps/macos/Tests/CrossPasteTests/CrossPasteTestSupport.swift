@@ -696,6 +696,176 @@ final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     func resolveSourceIconPath(source: String) throws -> String? { nil }
 
     func syncStatus() -> SyncStatus { syncStatusValue }
+
+    // MARK: - Account Test Hooks
+
+    private var _accountSnapshot: AccountSnapshot = AccountStore.defaultSnapshot()
+    private var _accountListener: AccountListener?
+    private var _accountHandle: RecordingAccountSubscriptionHandle?
+    private var _accountStartCalls: [String] = []
+    private var _accountVerifyCalls: [(email: String, challengeId: String, code: String)] = []
+    private var _accountCancelSignInCount = 0
+    private var _accountRefreshCount = 0
+    private var _accountResetPageCount = 0
+    private var _accountRemoveDeviceIds: [String] = []
+    private var _accountSignOutCount = 0
+    private var _accountDeleteCount = 0
+    private var _accountDismissRemovedCount = 0
+    private var _accountCheckSessionCount = 0
+
+    var accountStartHandler: (@Sendable (String) -> EmailCodeStartOutcome)?
+    var accountVerifyHandler: (@Sendable (String, String, String) -> AccountActionOutcome)?
+    var accountRemoveDeviceHandler: (@Sendable (String) -> AccountActionOutcome)?
+    var accountDeleteHandler: (@Sendable () -> AccountActionOutcome)?
+
+    var accountSnapshot: AccountSnapshot {
+        get { lock.lock(); defer { lock.unlock() }; return _accountSnapshot }
+        set { lock.lock(); _accountSnapshot = newValue; lock.unlock() }
+    }
+
+    var lastAccountHandle: RecordingAccountSubscriptionHandle? {
+        lock.lock(); defer { lock.unlock() }; return _accountHandle
+    }
+
+    var accountStartCalls: [String] {
+        lock.lock(); defer { lock.unlock() }; return _accountStartCalls
+    }
+
+    var accountVerifyCalls: [(email: String, challengeId: String, code: String)] {
+        lock.lock(); defer { lock.unlock() }; return _accountVerifyCalls
+    }
+
+    var accountCancelSignInCount: Int {
+        lock.lock(); defer { lock.unlock() }; return _accountCancelSignInCount
+    }
+
+    var accountRemoveDeviceIds: [String] {
+        lock.lock(); defer { lock.unlock() }; return _accountRemoveDeviceIds
+    }
+
+    var accountSignOutCount: Int {
+        lock.lock(); defer { lock.unlock() }; return _accountSignOutCount
+    }
+
+    var accountDeleteCount: Int {
+        lock.lock(); defer { lock.unlock() }; return _accountDeleteCount
+    }
+
+    var accountDismissRemovedCount: Int {
+        lock.lock(); defer { lock.unlock() }; return _accountDismissRemovedCount
+    }
+
+    var accountCheckSessionCount: Int {
+        lock.lock(); defer { lock.unlock() }; return _accountCheckSessionCount
+    }
+
+    func pushAccountSnapshot(_ next: AccountSnapshot) {
+        lock.lock()
+        _accountSnapshot = next
+        let listener = _accountListener
+        lock.unlock()
+        listener?.onAccountChanged(snapshot: next)
+    }
+
+    func currentAccount() throws -> AccountSnapshot { accountSnapshot }
+
+    func subscribeAccount(listener: AccountListener) throws -> AccountSubscriptionHandle {
+        let handle = RecordingAccountSubscriptionHandle()
+        lock.lock()
+        _accountListener = listener
+        _accountHandle = handle
+        lock.unlock()
+        return handle
+    }
+
+    func accountStartEmailCode(email: String) throws -> EmailCodeStartOutcome {
+        lock.lock()
+        _accountStartCalls.append(email)
+        let handler = accountStartHandler
+        lock.unlock()
+        return handler?(email)
+            ?? EmailCodeStartOutcome(challengeId: "chg-1", retryAfterSeconds: 60, errorMessage: nil)
+    }
+
+    func accountVerifyEmailCode(
+        email: String,
+        challengeId: String,
+        code: String
+    ) throws -> AccountActionOutcome {
+        lock.lock()
+        _accountVerifyCalls.append((email: email, challengeId: challengeId, code: code))
+        let handler = accountVerifyHandler
+        lock.unlock()
+        return handler?(email, challengeId, code)
+            ?? AccountActionOutcome(ok: true, stale: false, errorMessage: nil)
+    }
+
+    func accountCancelPendingSignIn() throws {
+        lock.lock(); _accountCancelSignInCount += 1; lock.unlock()
+    }
+
+    func accountRefreshPage() throws {
+        lock.lock(); _accountRefreshCount += 1; lock.unlock()
+    }
+
+    func accountResetPageState() throws {
+        lock.lock(); _accountResetPageCount += 1; lock.unlock()
+    }
+
+    func accountRemoveDevice(deviceId: String) throws -> AccountActionOutcome {
+        lock.lock()
+        _accountRemoveDeviceIds.append(deviceId)
+        let handler = accountRemoveDeviceHandler
+        lock.unlock()
+        return handler?(deviceId)
+            ?? AccountActionOutcome(ok: true, stale: false, errorMessage: nil)
+    }
+
+    func accountSignOut() throws {
+        lock.lock(); _accountSignOutCount += 1; lock.unlock()
+    }
+
+    func accountDelete() throws -> AccountActionOutcome {
+        lock.lock()
+        _accountDeleteCount += 1
+        let handler = accountDeleteHandler
+        lock.unlock()
+        return handler?()
+            ?? AccountActionOutcome(ok: true, stale: false, errorMessage: nil)
+    }
+
+    func accountDismissRemovedNotice() throws {
+        lock.lock(); _accountDismissRemovedCount += 1; lock.unlock()
+    }
+
+    func accountCheckSessionIfDue() throws {
+        lock.lock(); _accountCheckSessionCount += 1; lock.unlock()
+    }
+}
+
+final class RecordingAccountSubscriptionHandle: AccountSubscriptionHandle, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _cancelCount = 0
+
+    var cancelCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _cancelCount
+    }
+
+    init() {
+        super.init(noHandle: .init())
+    }
+
+    required init(unsafeFromHandle handle: UInt64) {
+        super.init(unsafeFromHandle: handle)
+    }
+
+    override func cancel() {
+        lock.lock()
+        _cancelCount += 1
+        lock.unlock()
+    }
 }
 
 struct FakePermissionChecker: AccessibilityPermissionChecking {

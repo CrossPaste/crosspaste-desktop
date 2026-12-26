@@ -1,5 +1,6 @@
 //! Long-lived GUI application host facade (`AppHost`) organized by presentation domain.
 
+mod account;
 mod devices;
 mod extensions;
 mod history;
@@ -16,6 +17,7 @@ use crosspaste_app::paste::paste_service::PasteService;
 use crosspaste_app::{LaunchMode, ServiceHost, ServiceHostOptions, SingleInstanceBootstrap};
 pub use crosspaste_platform::desktop_entry::parse_linux_desktop_source_name;
 
+use crate::account::AccountService;
 use crate::devices::DevicesService;
 use crate::error::UiError;
 use crate::guide::DesktopGuidePasteDataService;
@@ -62,6 +64,7 @@ pub struct AppHost {
     sync_progress: Mutex<Option<Arc<SyncProgressService>>>,
     shortcuts: Arc<ShortcutsService>,
     devices: Mutex<Option<Arc<DevicesService>>>,
+    account: Mutex<Option<Arc<AccountService>>>,
     plugins: Mutex<Option<Arc<PluginsService>>>,
     storage_transfer: Arc<StorageTransferCoordinator>,
     /// Coordinates long-running storage operations (import, export, clear-untagged) against
@@ -194,6 +197,12 @@ impl AppHost {
             network_profile.clone(),
             runtime.clone(),
         );
+        let account = AccountService::new(
+            app.cloud_session().clone(),
+            localization.clone(),
+            notifications.clone(),
+            runtime.clone(),
+        );
         let plugins = PluginsService::new(
             app.plugin_repository().clone(),
             app.plugin_runner().clone(),
@@ -312,6 +321,7 @@ impl AppHost {
             sync_progress: Mutex::new(Some(sync_progress)),
             shortcuts,
             devices: Mutex::new(Some(devices)),
+            account: Mutex::new(Some(account)),
             plugins: Mutex::new(Some(plugins)),
             storage_transfer,
             storage_lifecycle_lock: RwLock::new(()),
@@ -412,6 +422,14 @@ impl AppHost {
             .take()
         {
             devices.stop();
+        }
+        if let Some(account) = self
+            .account
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            account.shutdown();
         }
         if let Some(network_interfaces) = self
             .network_interfaces

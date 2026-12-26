@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod account;
 mod app_info_factory;
 pub mod app_lock;
 pub mod app_module;

@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
 
+use crate::account::StoredCloudSession;
 use crate::persist::{AtomicJsonFile, LoadOutcome};
 
 pub const STATE_FILE_NAME: &str = "state.json";
@@ -30,6 +31,13 @@ pub struct AppState {
     /// Highest app version whose changelog the user has already dismissed/viewed.
     #[serde(default)]
     pub last_seen_changelog_version: String,
+    /// Persisted CrossPaste Cloud session metadata (no tokens or private keys).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_cloud_session"
+    )]
+    pub cloud_session: Option<StoredCloudSession>,
     #[serde(default)]
     pub platform: PlatformState,
     #[serde(flatten)]
@@ -99,6 +107,7 @@ impl Default for AppState {
             schema_version: STATE_SCHEMA_VERSION,
             last_pasteboard_change_count: default_last_pasteboard_change_count(),
             last_seen_changelog_version: String::new(),
+            cloud_session: None,
             platform: PlatformState::default(),
             extra: IndexMap::new(),
         }
@@ -134,6 +143,27 @@ fn default_last_pasteboard_change_count() -> i64 {
 
 fn default_true() -> bool {
     true
+}
+
+/// Decodes `cloudSession` leniently so a corrupted or incompatible entry falls back to signed-out
+/// rather than quarantining the entire `state.json`.
+fn deserialize_lenient_cloud_session<'de, D>(
+    deserializer: D,
+) -> Result<Option<StoredCloudSession>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    match serde_json::from_value::<StoredCloudSession>(value) {
+        Ok(session) => Ok(Some(session)),
+        Err(error) => {
+            tracing::error!(%error, "Unreadable cloudSession in state.json; treating as signed out");
+            Ok(None)
+        }
+    }
 }
 
 /// Decodes a JSON [`Value`] into [`AppState`], validating it is an object with an explicit
