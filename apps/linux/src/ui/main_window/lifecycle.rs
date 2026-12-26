@@ -36,7 +36,7 @@ impl MainWindowController {
             .borrow_mut()
             .navigate_and_clear_stack(route, None);
         self.on_route_changed(prev_route, route, trigger);
-        self.spawn_account_check_session_if_due();
+        self.account_check_session_if_due();
         let show_removed = {
             let store = self.stores.account.borrow();
             let snap = store.snapshot();
@@ -214,11 +214,11 @@ impl MainWindowController {
 
         // Entering/leaving Account resets and refreshes page-scoped account & device details.
         if prev == MainWindowRoute::Account && next != MainWindowRoute::Account {
-            self.spawn_account_reset_page_state();
+            self.account_reset_page_state();
         }
         let is_signed_in = self.stores.account.borrow().snapshot().signed_in;
         if next == MainWindowRoute::Account && is_signed_in {
-            self.spawn_account_reset_and_refresh_page();
+            self.account_reset_and_refresh_page();
         }
 
         self.render_all();
@@ -230,7 +230,7 @@ impl MainWindowController {
         self.stop_notification_time_refresh();
         self.stop_account_resend_countdown_timer();
         if self.router.borrow().current_route() == MainWindowRoute::Account {
-            self.spawn_account_reset_page_state();
+            self.account_reset_page_state();
         }
         self.stores
             .settings
@@ -243,7 +243,7 @@ impl MainWindowController {
             if matches!(modal, ActiveAppModal::AccountSignIn)
                 && self.stores.account.borrow_mut().close_sign_in_modal()
             {
-                self.spawn_account_cancel_pending_sign_in();
+                self.account_cancel_pending_sign_in();
             }
             self.run_app_modal_cleanup();
             self.active_set_shortcut_modal.borrow_mut().take();

@@ -195,4 +195,58 @@ final class AccountStoreTests: XCTestCase {
         XCTAssertEqual(router.sidebarRoot, .settings)
         XCTAssertTrue(router.canNavigateBack)
     }
+
+    func testNonBlockingAccountActionsExecuteSynchronouslyInStrictUiOrder() async {
+        let host = FakeAppHost()
+        host.accountStartHandler = { _ in
+            EmailCodeStartOutcome(challengeId: "chg-order", retryAfterSeconds: 30, errorMessage: nil)
+        }
+        host.accountVerifyHandler = { _, _, _ in
+            AccountActionOutcome(ok: true, stale: false, errorMessage: nil)
+        }
+
+        let store = AccountStore()
+        store.attach(host: host)
+
+        // Rapid page leave/enter/retry/sign-out must preserve exact UI order synchronously.
+        store.onAccountPageAppear()
+        store.onAccountPageDisappear()
+        store.onAccountPageAppear()
+        store.refreshAccountPage()
+        store.signOut()
+        XCTAssertEqual(
+            host.accountEventLog,
+            ["reset", "refresh", "reset", "reset", "refresh", "refresh", "signOut"]
+        )
+
+        // Back/cancel must reserve and invalidate synchronously before a delayed verify runs.
+        store.openSignInModal()
+        store.updateEmailInput("alice@example.com")
+        store.sendEmailCode()
+        await waitUntil { store.emailStep == .codeInput && !store.signInBusy }
+
+        store.updateCodeInput("111111")
+        XCTAssertEqual(host.accountEventLog.last, "beginAttempt:1")
+        store.backToEmailInput()
+        XCTAssertEqual(host.accountEventLog.last, "cancel")
+        XCTAssertTrue(store.isSignInModalVisible)
+        XCTAssertEqual(store.emailStep, .emailInput)
+
+        store.sendEmailCode()
+        await waitUntil { store.emailStep == .codeInput && !store.signInBusy }
+        store.updateCodeInput("654321")
+        await waitUntil { !store.isSignInModalVisible && !store.signInBusy }
+
+        let cancelIdx = host.accountEventLog.lastIndex(of: "cancel")
+        let beginIdx = host.accountEventLog.lastIndex(of: "beginAttempt:3")
+        let verifyIdx = host.accountEventLog.lastIndex(of: "verify:654321")
+        XCTAssertNotNil(cancelIdx)
+        XCTAssertNotNil(beginIdx)
+        XCTAssertNotNil(verifyIdx)
+        if let cancelIdx, let beginIdx, let verifyIdx {
+            XCTAssertLessThan(cancelIdx, beginIdx)
+            XCTAssertLessThan(beginIdx, verifyIdx)
+        }
+        XCTAssertFalse(host.accountVerifyCalls.contains(where: { $0.code == "111111" }))
+    }
 }

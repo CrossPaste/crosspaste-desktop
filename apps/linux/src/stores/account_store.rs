@@ -3,6 +3,7 @@
 //! Canonical L2 store matching macOS `AccountStore.swift` and Windows `AccountStore.cs`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crosspaste_ui_core::{
@@ -63,7 +64,7 @@ pub struct AccountStore {
     sign_in_error: Option<String>,
     resend_remaining_seconds: u32,
     resend_deadline: Option<Instant>,
-    flow_generation: u64,
+    flow_generation: Arc<AtomicU64>,
     last_attempted_code: Option<String>,
 
     // Account management page mutation state
@@ -96,7 +97,7 @@ impl AccountStore {
             sign_in_error: None,
             resend_remaining_seconds: 0,
             resend_deadline: None,
-            flow_generation: 0,
+            flow_generation: Arc::new(AtomicU64::new(0)),
             last_attempted_code: None,
             removing_device_id: None,
             remove_device_error: None,
@@ -245,9 +246,25 @@ impl AccountStore {
         should_cancel
     }
 
+    /// Shared monotonic generation token checked by background sign-in workers immediately before
+    /// invoking blocking FFI methods so a superseded worker never mutates host sign-in state.
+    pub fn flow_generation_token(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.flow_generation)
+    }
+
+    fn current_flow_generation(&self) -> u64 {
+        self.flow_generation.load(Ordering::Acquire)
+    }
+
+    fn advance_flow_generation(&self) -> u64 {
+        self.flow_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
     /// Navigates back from code input to email input. Returns `true` to cancel any pending sign-in.
     pub fn back_to_email_input(&mut self) -> bool {
-        self.flow_generation = self.flow_generation.wrapping_add(1);
+        self.advance_flow_generation();
         self.sign_in_busy = false;
         self.sign_in_error = None;
         self.challenge_id = None;
@@ -304,10 +321,10 @@ impl AccountStore {
             self.sign_in_error = Some(invalid_email_msg.to_owned());
             return None;
         }
-        self.flow_generation = self.flow_generation.wrapping_add(1);
+        let generation = self.advance_flow_generation();
         self.sign_in_error = None;
         self.sign_in_busy = true;
-        Some((self.flow_generation, target_email))
+        Some((generation, target_email))
     }
 
     /// Applies the outcome of `account_start_email_code`. Returns `true` if the generation matched
@@ -321,7 +338,7 @@ impl AccountStore {
         fallback_error: &str,
         now: Instant,
     ) -> bool {
-        if self.flow_generation != generation {
+        if self.current_flow_generation() != generation {
             return false;
         }
         self.sign_in_busy = false;
@@ -372,11 +389,11 @@ impl AccountStore {
         } else {
             &self.normalized_email
         });
-        self.flow_generation = self.flow_generation.wrapping_add(1);
+        let generation = self.advance_flow_generation();
         self.last_attempted_code = Some(code.clone());
         self.sign_in_error = None;
         self.sign_in_busy = true;
-        Some((self.flow_generation, target_email, challenge_id, code))
+        Some((generation, target_email, challenge_id, code))
     }
 
     /// Applies the outcome of `account_verify_email_code`. Returns `(applied, signed_in_ok)`.
@@ -386,7 +403,7 @@ impl AccountStore {
         outcome: Result<AccountActionOutcome, String>,
         fallback_error: &str,
     ) -> (bool, bool) {
-        if self.flow_generation != generation {
+        if self.current_flow_generation() != generation {
             return (false, false);
         }
         self.sign_in_busy = false;
@@ -512,7 +529,7 @@ impl AccountStore {
     }
 
     fn reset_sign_in_flow(&mut self) {
-        self.flow_generation = self.flow_generation.wrapping_add(1);
+        self.advance_flow_generation();
         self.sign_in_busy = false;
         self.sign_in_error = None;
         self.email_step = AccountEmailSignInStep::EmailInput;
@@ -657,8 +674,11 @@ mod tests {
         // Re-entering same failed code does not re-submit.
         assert!(store.update_code_input("123456").is_none());
 
-        // Closing cancels pending and invalidates stale responses.
+        // Closing cancels pending and invalidates stale responses and the shared generation token.
+        let token = store.flow_generation_token();
+        assert_eq!(token.load(Ordering::Acquire), gen2);
         assert!(store.close_sign_in_modal());
+        assert_ne!(token.load(Ordering::Acquire), gen2);
         assert!(!store.is_sign_in_modal_visible());
         assert!(!store.finish_send_email_code(
             gen1,

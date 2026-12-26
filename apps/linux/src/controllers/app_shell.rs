@@ -722,14 +722,19 @@ impl AppShellCoordinator {
         self.require_host()?.account_start_email_code(email)
     }
 
+    pub fn account_begin_sign_in_attempt(&self) -> Result<u64, UiError> {
+        self.require_host()?.account_begin_sign_in_attempt()
+    }
+
     pub fn account_verify_email_code(
         &self,
         email: &str,
         challenge_id: &str,
         code: &str,
+        attempt: u64,
     ) -> Result<AccountActionOutcome, UiError> {
         self.require_host()?
-            .account_verify_email_code(email, challenge_id, code)
+            .account_verify_email_code(email, challenge_id, code, attempt)
     }
 
     pub fn account_cancel_pending_sign_in(&self) -> Result<(), UiError> {
