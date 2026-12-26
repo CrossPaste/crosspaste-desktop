@@ -995,6 +995,8 @@ internal sealed class FakeHost : ICrossPasteHost
     public int AccountDeleteCount { get; private set; }
     public int AccountDismissRemovedCount { get; private set; }
     public int AccountCheckSessionIfDueCount { get; private set; }
+    public List<string> AccountEventLog { get; } = new();
+    private readonly object _accountLogLock = new();
     public Func<string, EmailCodeStartOutcome>? OnAccountStartEmailCode { get; set; }
     public Func<string, string, string, AccountActionOutcome>? OnAccountVerifyEmailCode { get; set; }
     public Func<string, AccountActionOutcome>? OnAccountRemoveDevice { get; set; }
@@ -1012,7 +1014,11 @@ internal sealed class FakeHost : ICrossPasteHost
 
     public EmailCodeStartOutcome AccountStartEmailCode(string email)
     {
-        AccountStartEmailCalls.Add(email);
+        lock (_accountLogLock)
+        {
+            AccountStartEmailCalls.Add(email);
+            AccountEventLog.Add($"start:{email}");
+        }
         return OnAccountStartEmailCode is not null
             ? OnAccountStartEmailCode(email)
             : new EmailCodeStartOutcome("chg-1", 60, null);
@@ -1020,25 +1026,63 @@ internal sealed class FakeHost : ICrossPasteHost
 
     public AccountActionOutcome AccountVerifyEmailCode(string email, string challengeId, string code)
     {
-        AccountVerifyEmailCalls.Add((email, challengeId, code));
+        lock (_accountLogLock)
+        {
+            AccountVerifyEmailCalls.Add((email, challengeId, code));
+            AccountEventLog.Add($"verify:{code}");
+        }
         return OnAccountVerifyEmailCode is not null
             ? OnAccountVerifyEmailCode(email, challengeId, code)
             : new AccountActionOutcome(true, false, null);
     }
 
-    public void AccountCancelPendingSignIn() => AccountCancelSignInCount++;
-    public void AccountRefreshPage() => AccountRefreshPageCount++;
-    public void AccountResetPageState() => AccountResetPageStateCount++;
+    public void AccountCancelPendingSignIn()
+    {
+        lock (_accountLogLock)
+        {
+            AccountCancelSignInCount++;
+            AccountEventLog.Add("cancel");
+        }
+    }
+
+    public void AccountRefreshPage()
+    {
+        lock (_accountLogLock)
+        {
+            AccountRefreshPageCount++;
+            AccountEventLog.Add("refresh");
+        }
+    }
+
+    public void AccountResetPageState()
+    {
+        lock (_accountLogLock)
+        {
+            AccountResetPageStateCount++;
+            AccountEventLog.Add("reset");
+        }
+    }
 
     public AccountActionOutcome AccountRemoveDevice(string deviceId)
     {
-        AccountRemoveDeviceCalls.Add(deviceId);
+        lock (_accountLogLock)
+        {
+            AccountRemoveDeviceCalls.Add(deviceId);
+            AccountEventLog.Add($"removeDevice:{deviceId}");
+        }
         return OnAccountRemoveDevice is not null
             ? OnAccountRemoveDevice(deviceId)
             : new AccountActionOutcome(true, false, null);
     }
 
-    public void AccountSignOut() => AccountSignOutCount++;
+    public void AccountSignOut()
+    {
+        lock (_accountLogLock)
+        {
+            AccountSignOutCount++;
+            AccountEventLog.Add("signOut");
+        }
+    }
 
     public AccountActionOutcome AccountDelete()
     {
@@ -3847,6 +3891,46 @@ public sealed class CoreLogicTests
 
         store.Detach();
         Assert.True(host.LastAccountSubscription!.Cancelled);
+    }
+
+    [Fact]
+    public async Task AccountStore_NonBlockingActionsRunSynchronouslyInStrictUiOrder()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var host = new FakeHost
+        {
+            OnAccountStartEmailCode = _ => new EmailCodeStartOutcome("chg-order", 30, null),
+            OnAccountVerifyEmailCode = (_, _, _) => new AccountActionOutcome(true, false, null),
+        };
+
+        using var store = new AccountStore(dispatcher);
+        store.Attach(host);
+
+        store.OnAccountPageAppear();
+        store.OnAccountPageDisappear();
+        store.OnAccountPageAppear();
+        store.RefreshAccountPage();
+        store.SignOut();
+        Assert.Equal(
+            ["reset", "refresh", "reset", "reset", "refresh", "refresh", "signOut"],
+            host.AccountEventLog);
+
+        store.OpenSignInModal();
+        store.UpdateEmailInput("alice@example.com");
+        store.SendEmailCode();
+        await WaitUntilAsync(dispatcher, () => store.EmailStep == AccountEmailSignInStep.CodeInput && !store.SignInBusy);
+
+        store.BackToEmailInput();
+        Assert.Equal("cancel", host.AccountEventLog[^1]);
+
+        store.SendEmailCode();
+        await WaitUntilAsync(dispatcher, () => store.EmailStep == AccountEmailSignInStep.CodeInput && !store.SignInBusy);
+        store.UpdateCodeInput("654321");
+        await WaitUntilAsync(dispatcher, () => !store.IsSignInModalVisible && !store.SignInBusy);
+
+        var cancelIdx = host.AccountEventLog.LastIndexOf("cancel");
+        var verifyIdx = host.AccountEventLog.LastIndexOf("verify:654321");
+        Assert.True(cancelIdx >= 0 && verifyIdx > cancelIdx);
     }
 
     private sealed class ManualFallbackSparkleDriver : INetSparkleUpdateDriver

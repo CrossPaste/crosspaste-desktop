@@ -31,7 +31,7 @@ public sealed class AccountStore : IDisposable
     private ICrossPasteHost? _host;
     private int _attachEpoch;
     private ulong _appliedRevision;
-    private ulong _flowGeneration;
+    private long _flowGeneration;
     private string? _lastAttemptedCode;
     private DateTimeOffset? _resendTargetTime;
     private CancellationTokenSource? _countdownCts;
@@ -212,7 +212,7 @@ public sealed class AccountStore : IDisposable
 
     public void BackToEmailInput()
     {
-        unchecked { _flowGeneration++; }
+        Interlocked.Increment(ref _flowGeneration);
         CancelPendingSignInOnHost();
         StopCountdownCore();
         _signInBusy = false;
@@ -292,14 +292,18 @@ public sealed class AccountStore : IDisposable
             return;
         }
 
-        unchecked { _flowGeneration++; }
-        var generation = _flowGeneration;
+        var generation = Interlocked.Increment(ref _flowGeneration);
         _signInError = null;
         _signInBusy = true;
         NotifyChanged();
 
         _ = Task.Run(() =>
         {
+            if (Volatile.Read(ref _flowGeneration) != generation)
+            {
+                return;
+            }
+
             EmailCodeStartOutcome? outcome;
             try
             {
@@ -312,7 +316,7 @@ public sealed class AccountStore : IDisposable
 
             _dispatcher.TryEnqueue(() =>
             {
-                if (_flowGeneration != generation)
+                if (Volatile.Read(ref _flowGeneration) != generation)
                 {
                     return;
                 }
@@ -376,8 +380,7 @@ public sealed class AccountStore : IDisposable
         var targetEmail = CrosspasteFfiMethods.AccountNormalizeEmail(
             string.IsNullOrEmpty(_normalizedEmail) ? _emailInput : _normalizedEmail);
 
-        unchecked { _flowGeneration++; }
-        var generation = _flowGeneration;
+        var generation = Interlocked.Increment(ref _flowGeneration);
         _lastAttemptedCode = codeToVerify;
         _signInError = null;
         _signInBusy = true;
@@ -385,6 +388,11 @@ public sealed class AccountStore : IDisposable
 
         _ = Task.Run(() =>
         {
+            if (Volatile.Read(ref _flowGeneration) != generation)
+            {
+                return;
+            }
+
             AccountActionOutcome? outcome;
             try
             {
@@ -397,7 +405,7 @@ public sealed class AccountStore : IDisposable
 
             _dispatcher.TryEnqueue(() =>
             {
-                if (_flowGeneration != generation)
+                if (Volatile.Read(ref _flowGeneration) != generation)
                 {
                     return;
                 }
@@ -439,18 +447,17 @@ public sealed class AccountStore : IDisposable
         {
             return;
         }
-        _ = Task.Run(() =>
+        // Non-blocking FFI calls (atomic/in-memory state + tokio::spawn); run synchronously on
+        // the UI thread so leave/enter/retry transitions preserve strict UI ordering.
+        try
         {
-            try
-            {
-                activeHost.AccountResetPageState();
-                activeHost.AccountRefreshPage();
-            }
-            catch
-            {
-                // Ignore errors while host is shutting down.
-            }
-        });
+            activeHost.AccountResetPageState();
+            activeHost.AccountRefreshPage();
+        }
+        catch
+        {
+            // Ignore errors while host is shutting down.
+        }
     }
 
     public void OnAccountPageDisappear()
@@ -462,17 +469,14 @@ public sealed class AccountStore : IDisposable
         {
             return;
         }
-        _ = Task.Run(() =>
+        try
         {
-            try
-            {
-                activeHost.AccountResetPageState();
-            }
-            catch
-            {
-                // Ignore errors while host is shutting down.
-            }
-        });
+            activeHost.AccountResetPageState();
+        }
+        catch
+        {
+            // Ignore errors while host is shutting down.
+        }
     }
 
     public void RefreshAccountPage()
@@ -484,17 +488,14 @@ public sealed class AccountStore : IDisposable
         {
             return;
         }
-        _ = Task.Run(() =>
+        try
         {
-            try
-            {
-                activeHost.AccountRefreshPage();
-            }
-            catch
-            {
-                // Ignore errors while host is shutting down.
-            }
-        });
+            activeHost.AccountRefreshPage();
+        }
+        catch
+        {
+            // Ignore errors while host is shutting down.
+        }
     }
 
     public void RemoveDevice(string deviceId)
@@ -561,17 +562,14 @@ public sealed class AccountStore : IDisposable
             return;
         }
 
-        _ = Task.Run(() =>
+        try
         {
-            try
-            {
-                activeHost.AccountSignOut();
-            }
-            catch
-            {
-                // Ignore errors while host is shutting down.
-            }
-        });
+            activeHost.AccountSignOut();
+        }
+        catch
+        {
+            // Ignore errors while host is shutting down.
+        }
     }
 
     public void DeleteAccount()
@@ -629,17 +627,14 @@ public sealed class AccountStore : IDisposable
             return;
         }
 
-        _ = Task.Run(() =>
+        try
         {
-            try
-            {
-                activeHost.AccountDismissRemovedNotice();
-            }
-            catch
-            {
-                // Ignore errors while host is shutting down.
-            }
-        });
+            activeHost.AccountDismissRemovedNotice();
+        }
+        catch
+        {
+            // Ignore errors while host is shutting down.
+        }
     }
 
     public void CheckSessionIfDue()
@@ -650,17 +645,14 @@ public sealed class AccountStore : IDisposable
             return;
         }
 
-        _ = Task.Run(() =>
+        try
         {
-            try
-            {
-                activeHost.AccountCheckSessionIfDue();
-            }
-            catch
-            {
-                // Ignore errors while host is shutting down.
-            }
-        });
+            activeHost.AccountCheckSessionIfDue();
+        }
+        catch
+        {
+            // Ignore errors while host is shutting down.
+        }
     }
 
     // =========================================================================
@@ -685,7 +677,7 @@ public sealed class AccountStore : IDisposable
 
     private void ResetSignInFlowCore(bool cancelPending, bool preserveEmail)
     {
-        unchecked { _flowGeneration++; }
+        Interlocked.Increment(ref _flowGeneration);
         if (cancelPending)
         {
             CancelPendingSignInOnHost();
@@ -712,17 +704,16 @@ public sealed class AccountStore : IDisposable
             return;
         }
 
-        _ = Task.Run(() =>
+        // Non-blocking atomic bump in Rust; run synchronously on the UI thread before any
+        // subsequent verify task starts so a late cancel never invalidates a newer sign-in.
+        try
         {
-            try
-            {
-                activeHost.AccountCancelPendingSignIn();
-            }
-            catch
-            {
-                // Best-effort cancellation.
-            }
-        });
+            activeHost.AccountCancelPendingSignIn();
+        }
+        catch
+        {
+            // Best-effort cancellation.
+        }
     }
 
     private void StartCountdownCore(int seconds)

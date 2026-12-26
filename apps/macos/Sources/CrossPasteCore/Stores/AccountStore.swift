@@ -38,6 +38,7 @@ public final class AccountStore: ObservableObject {
     private var host: AppHostProtocol?
     private let subscription = ManagedSubscription<AccountSubscriptionHandle> { $0.cancel() }
     private var appliedRevision: UInt64 = 0
+    private let signInGeneration = AtomicGenerationCounter()
     private var flowGeneration: UInt64 = 0
     private var lastAttemptedCode: String? = nil
     private var resendTargetDate: Date? = nil
@@ -133,7 +134,7 @@ public final class AccountStore: ObservableObject {
     }
 
     public func backToEmailInput() {
-        flowGeneration &+= 1
+        advanceFlowGeneration()
         cancelPendingSignInOnHost()
         stopCountdown()
         signInBusy = false
@@ -179,14 +180,15 @@ public final class AccountStore: ObservableObject {
             return
         }
 
-        flowGeneration &+= 1
-        let generation = flowGeneration
+        let generation = advanceFlowGeneration()
+        let generationCounter = signInGeneration
         signInError = nil
         signInBusy = true
 
         Task { @MainActor [weak self] in
             let outcome: EmailCodeStartOutcome? = await Task.detached(priority: .userInitiated) {
-                try? activeHost.accountStartEmailCode(email: targetEmail)
+                guard generationCounter.current == generation else { return nil }
+                return try? activeHost.accountStartEmailCode(email: targetEmail)
             }.value
 
             guard let self, self.flowGeneration == generation else { return }
@@ -223,15 +225,16 @@ public final class AccountStore: ObservableObject {
         }
 
         let targetEmail = CrossPasteFFI.accountNormalizeEmail(raw: normalizedEmail.isEmpty ? emailInput : normalizedEmail)
-        flowGeneration &+= 1
-        let generation = flowGeneration
+        let generation = advanceFlowGeneration()
+        let generationCounter = signInGeneration
         lastAttemptedCode = codeToVerify
         signInError = nil
         signInBusy = true
 
         Task { @MainActor [weak self] in
             let outcome: AccountActionOutcome? = await Task.detached(priority: .userInitiated) {
-                try? activeHost.accountVerifyEmailCode(
+                guard generationCounter.current == generation else { return nil }
+                return try? activeHost.accountVerifyEmailCode(
                     email: targetEmail,
                     challengeId: activeChallengeId,
                     code: codeToVerify
@@ -260,27 +263,23 @@ public final class AccountStore: ObservableObject {
         removeDeviceError = nil
         deleteAccountError = nil
         guard let activeHost = host else { return }
-        Task.detached(priority: .userInitiated) {
-            try? activeHost.accountResetPageState()
-            try? activeHost.accountRefreshPage()
-        }
+        // Non-blocking FFI calls (atomic/in-memory state + tokio::spawn); run synchronously on
+        // MainActor so leave/enter/retry transitions preserve strict UI ordering.
+        try? activeHost.accountResetPageState()
+        try? activeHost.accountRefreshPage()
     }
 
     public func onAccountPageDisappear() {
         removeDeviceError = nil
         deleteAccountError = nil
         guard let activeHost = host else { return }
-        Task.detached(priority: .userInitiated) {
-            try? activeHost.accountResetPageState()
-        }
+        try? activeHost.accountResetPageState()
     }
 
     public func refreshAccountPage() {
         removeDeviceError = nil
         guard let activeHost = host else { return }
-        Task.detached(priority: .userInitiated) {
-            try? activeHost.accountRefreshPage()
-        }
+        try? activeHost.accountRefreshPage()
     }
 
     public func removeDevice(deviceId: String) {
@@ -314,9 +313,9 @@ public final class AccountStore: ObservableObject {
         removeDeviceError = nil
         deleteAccountError = nil
         guard let activeHost = host else { return }
-        Task.detached(priority: .userInitiated) {
-            try? activeHost.accountSignOut()
-        }
+        // `accountSignOut` resets page state synchronously in Rust and spawns the remote revoke
+        // on Tokio; calling it synchronously preserves ordering with subsequent page transitions.
+        try? activeHost.accountSignOut()
     }
 
     public func deleteAccount() {
@@ -347,16 +346,12 @@ public final class AccountStore: ObservableObject {
 
     public func dismissRemovedNotice() {
         guard let activeHost = host else { return }
-        Task.detached(priority: .userInitiated) {
-            try? activeHost.accountDismissRemovedNotice()
-        }
+        try? activeHost.accountDismissRemovedNotice()
     }
 
     public func checkSessionIfDue() {
         guard let activeHost = host else { return }
-        Task.detached(priority: .utility) {
-            try? activeHost.accountCheckSessionIfDue()
-        }
+        try? activeHost.accountCheckSessionIfDue()
     }
 
     // MARK: - Private
@@ -374,7 +369,7 @@ public final class AccountStore: ObservableObject {
     }
 
     private func resetSignInFlow(cancelPending: Bool, preserveEmail: Bool) {
-        flowGeneration &+= 1
+        advanceFlowGeneration()
         if cancelPending {
             cancelPendingSignInOnHost()
         }
@@ -391,11 +386,18 @@ public final class AccountStore: ObservableObject {
         lastAttemptedCode = nil
     }
 
+    @discardableResult
+    private func advanceFlowGeneration() -> UInt64 {
+        let next = signInGeneration.advance()
+        flowGeneration = next
+        return next
+    }
+
     private func cancelPendingSignInOnHost() {
         guard let activeHost = host else { return }
-        Task.detached(priority: .userInitiated) {
-            try? activeHost.accountCancelPendingSignIn()
-        }
+        // Non-blocking atomic bump in Rust; run synchronously on MainActor before any subsequent
+        // verifyEmailCode task can start so a late cancel never invalidates a newer sign-in.
+        try? activeHost.accountCancelPendingSignIn()
     }
 
     private func startCountdown(seconds: Int) {
@@ -430,5 +432,23 @@ public final class AccountStore: ObservableObject {
 
     private func translate(_ key: String) -> String {
         localeStore?.t(key) ?? translateForLocale(locale: "en", key: key, args: [])
+    }
+}
+
+private final class AtomicGenerationCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: UInt64 = 0
+
+    var current: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func advance() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        value &+= 1
+        return value
     }
 }

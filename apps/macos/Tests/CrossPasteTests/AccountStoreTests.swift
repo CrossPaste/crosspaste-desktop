@@ -195,4 +195,50 @@ final class AccountStoreTests: XCTestCase {
         XCTAssertEqual(router.sidebarRoot, .settings)
         XCTAssertTrue(router.canNavigateBack)
     }
+
+    func testNonBlockingAccountActionsExecuteSynchronouslyInStrictUiOrder() async {
+        let host = FakeAppHost()
+        host.accountStartHandler = { _ in
+            EmailCodeStartOutcome(challengeId: "chg-order", retryAfterSeconds: 30, errorMessage: nil)
+        }
+        host.accountVerifyHandler = { _, _, _ in
+            AccountActionOutcome(ok: true, stale: false, errorMessage: nil)
+        }
+
+        let store = AccountStore()
+        store.attach(host: host)
+
+        // Rapid page leave/enter/retry/sign-out must preserve exact UI order synchronously.
+        store.onAccountPageAppear()
+        store.onAccountPageDisappear()
+        store.onAccountPageAppear()
+        store.refreshAccountPage()
+        store.signOut()
+        XCTAssertEqual(
+            host.accountEventLog,
+            ["reset", "refresh", "reset", "reset", "refresh", "refresh", "signOut"]
+        )
+
+        // Back/cancel must finish synchronously before any subsequent sign-in verify can run.
+        store.openSignInModal()
+        store.updateEmailInput("alice@example.com")
+        store.sendEmailCode()
+        await waitUntil { store.emailStep == .codeInput && !store.signInBusy }
+
+        store.backToEmailInput()
+        XCTAssertEqual(host.accountEventLog.last, "cancel")
+
+        store.sendEmailCode()
+        await waitUntil { store.emailStep == .codeInput && !store.signInBusy }
+        store.updateCodeInput("654321")
+        await waitUntil { !store.isSignInModalVisible && !store.signInBusy }
+
+        let cancelIdx = host.accountEventLog.lastIndex(of: "cancel")
+        let verifyIdx = host.accountEventLog.lastIndex(of: "verify:654321")
+        XCTAssertNotNil(cancelIdx)
+        XCTAssertNotNil(verifyIdx)
+        if let cancelIdx, let verifyIdx {
+            XCTAssertLessThan(cancelIdx, verifyIdx)
+        }
+    }
 }
