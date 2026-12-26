@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::Duration;
 
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::time::now_epoch_millis;
@@ -30,6 +31,8 @@ pub const MAX_DEVICES: u32 = 5;
 const MAX_APP_INSTANCE_ID_CHARS: usize = 64;
 const MAX_DEVICE_NAME_CHARS: usize = 64;
 const MAX_CLIENT_VERSION_CHARS: usize = 32;
+const DEFAULT_PERSIST_CLEAR_RETRY_DELAY_MS: u64 = 2_000;
+const MAX_PERSIST_CLEAR_RETRY_DELAY_SECS: u64 = 30;
 
 /// Signed-out vs signed-in state exposed to UI services.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +158,9 @@ struct TokenState {
 struct SessionState {
     session_epoch: u64,
     active_session: Option<StoredCloudSession>,
+    /// Epoch of a sign-out whose `store.clear()` failed on disk; retried only while the
+    /// session remains signed out at this exact epoch so a subsequent sign-in is never wiped.
+    pending_clear_epoch: Option<u64>,
     entitlement_account_id: Option<String>,
     entitlement: CloudEntitlement,
     removed_from_account: bool,
@@ -191,6 +197,7 @@ pub struct CloudSession {
     sign_out_revoke_mutex: AsyncMutex<SignOutRevokeSlot>,
     sign_in_generation: AtomicU64,
     clock_offset_seconds: AtomicI64,
+    persist_clear_retry_delay_ms: AtomicU64,
     snapshot_tx: watch::Sender<CloudSessionSnapshot>,
 }
 
@@ -223,6 +230,7 @@ impl CloudSession {
     ) -> Arc<Self> {
         // Check local signing-key regeneration synchronously at startup so an invalid stored
         // session never flashes SignedIn before background tasks run.
+        let mut startup_clear_failed = false;
         let initial_stored = match store.load() {
             Some(stored) if stored.key_fingerprint != device_key.fingerprint() => {
                 warn!(
@@ -233,19 +241,21 @@ impl CloudSession {
                         error = %err,
                         "Failed to clear stale cloud session after device key rotation"
                     );
+                    startup_clear_failed = true;
                 }
                 None
             }
             other => other,
         };
         let initial_epoch = u64::from(initial_stored.is_some());
+        let initial_pending_clear = startup_clear_failed.then_some(initial_epoch);
         let initial_snapshot = CloudSessionSnapshot {
             state: session_state_from_stored(initial_stored.as_ref()),
             entitlement: CloudEntitlement::default(),
             removed_from_account: false,
         };
         let (snapshot_tx, _) = watch::channel(initial_snapshot);
-        Arc::new(Self {
+        let session = Arc::new(Self {
             app_info,
             client,
             device_key,
@@ -256,6 +266,7 @@ impl CloudSession {
             session_mutex: AsyncMutex::new(SessionState {
                 session_epoch: initial_epoch,
                 active_session: initial_stored,
+                pending_clear_epoch: initial_pending_clear,
                 entitlement_account_id: None,
                 entitlement: CloudEntitlement::default(),
                 removed_from_account: false,
@@ -268,8 +279,13 @@ impl CloudSession {
             sign_out_revoke_mutex: AsyncMutex::new(SignOutRevokeSlot::default()),
             sign_in_generation: AtomicU64::new(0),
             clock_offset_seconds: AtomicI64::new(0),
+            persist_clear_retry_delay_ms: AtomicU64::new(DEFAULT_PERSIST_CLEAR_RETRY_DELAY_MS),
             snapshot_tx,
-        })
+        });
+        if let Some(pending_epoch) = initial_pending_clear {
+            session.spawn_pending_clear_retry(pending_epoch);
+        }
+        session
     }
 
     async fn current_active_session(&self) -> Option<(u64, StoredCloudSession)> {
@@ -361,7 +377,7 @@ impl CloudSession {
             CloudResult::SignedOut { .. } | CloudResult::ClockSkew { .. } => {
                 return CloudResult::Failed(CloudFailure {
                     status: None,
-                    code: None,
+                    code: Some("unexpected_response".to_owned()),
                     message: None,
                     retry_after_seconds: None,
                 });
@@ -403,16 +419,12 @@ impl CloudSession {
                 };
                 if let Err(err) = self.store.save(stored.clone()) {
                     error!(error = %err, "Failed to persist cloud session; aborting sign-in");
-                    return CloudResult::Failed(CloudFailure {
-                        status: None,
-                        code: Some("session_persist_failed".to_owned()),
-                        message: Some(err),
-                        retry_after_seconds: None,
-                    });
+                    return CloudResult::Failed(CloudFailure::session_persist_failed(err));
                 }
                 let next_epoch = session_guard.session_epoch.wrapping_add(1);
                 session_guard.session_epoch = next_epoch;
                 session_guard.active_session = Some(stored);
+                session_guard.pending_clear_epoch = None;
                 session_guard.removed_from_account = false;
                 session_guard.entitlement_account_id = Some(verified.account_id.clone());
                 session_guard.entitlement = CloudEntitlement {
@@ -462,9 +474,10 @@ impl CloudSession {
     }
 
     /// Clears the local session immediately and best-effort revokes this device on the server so
-    /// its 5-device slot is freed right away.
-    pub async fn sign_out(self: &Arc<Self>) {
-        self.sign_out_internal(true, false, None).await;
+    /// its 5-device slot is freed right away. Returns `Err` if clearing persisted storage failed
+    /// (in-memory state is still signed out and background persistence retry is scheduled).
+    pub async fn sign_out(self: &Arc<Self>) -> Result<(), String> {
+        self.sign_out_internal(true, false, None).await
     }
 
     async fn sign_out_internal(
@@ -472,14 +485,14 @@ impl CloudSession {
         revoke_on_server: bool,
         removed_from_account: bool,
         expected: Option<(u64, &str)>,
-    ) {
+    ) -> Result<(), String> {
         let mut session_guard = self.session_mutex.lock().await;
         let stored = session_guard.active_session.clone();
         if let Some((expected_epoch, expected_device_id)) = expected
             && (session_guard.session_epoch != expected_epoch
                 || stored.as_ref().map(|s| s.device_id.as_str()) != Some(expected_device_id))
         {
-            return;
+            return Ok(());
         }
 
         let current_epoch = session_guard.session_epoch;
@@ -532,18 +545,114 @@ impl CloudSession {
                 });
             }
             self.sign_in_generation.fetch_add(1, Ordering::AcqRel);
-            session_guard.session_epoch = session_guard.session_epoch.wrapping_add(1);
+            let cleared_epoch = session_guard.session_epoch.wrapping_add(1);
+            session_guard.session_epoch = cleared_epoch;
             session_guard.active_session = None;
             session_guard.entitlement_account_id = None;
             session_guard.entitlement = CloudEntitlement::default();
             session_guard.removed_from_account = removed_from_account;
-            if let Err(err) = self.store.clear() {
-                error!(
-                    error = %err,
-                    "Failed to clear persisted cloud session; local session cleared in memory"
-                );
-            }
+            let clear_result = match self.store.clear() {
+                Ok(()) => {
+                    session_guard.pending_clear_epoch = None;
+                    Ok(())
+                }
+                Err(err) => {
+                    error!(
+                        error = %err,
+                        "Failed to clear persisted cloud session; local session cleared in memory and scheduled retry"
+                    );
+                    session_guard.pending_clear_epoch = Some(cleared_epoch);
+                    self.spawn_pending_clear_retry(cleared_epoch);
+                    Err(err)
+                }
+            };
             self.publish_locked(&session_guard);
+            clear_result
+        } else if let Some(pending_epoch) = session_guard.pending_clear_epoch
+            && session_guard.session_epoch == pending_epoch
+        {
+            match self.store.clear() {
+                Ok(()) => {
+                    session_guard.pending_clear_epoch = None;
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            Ok(())
+        }
+    }
+
+    fn spawn_pending_clear_retry(self: &Arc<Self>, target_epoch: u64) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        let base_delay_ms = self
+            .persist_clear_retry_delay_ms
+            .load(Ordering::Relaxed)
+            .max(1);
+        handle.spawn(async move {
+            let base_delay = Duration::from_millis(base_delay_ms);
+            let max_delay = std::cmp::max(
+                base_delay.saturating_mul(16),
+                Duration::from_secs(MAX_PERSIST_CLEAR_RETRY_DELAY_SECS),
+            );
+            let mut delay = base_delay;
+            loop {
+                tokio::time::sleep(delay).await;
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                if !this.try_flush_pending_clear(Some(target_epoch)).await {
+                    return;
+                }
+                delay = std::cmp::min(delay.saturating_mul(2), max_delay);
+            }
+        });
+    }
+
+    /// Retries a previously failed `store.clear()` while the session is still signed out at the
+    /// matching epoch. Returns `true` if the clear is still pending and should be retried later.
+    async fn try_flush_pending_clear(&self, expected_epoch: Option<u64>) -> bool {
+        let mut session_guard = self.session_mutex.lock().await;
+        let Some(pending_epoch) = session_guard.pending_clear_epoch else {
+            return false;
+        };
+        if expected_epoch.is_some_and(|exp| exp != pending_epoch) {
+            return false;
+        }
+        if session_guard.active_session.is_some() || session_guard.session_epoch != pending_epoch {
+            session_guard.pending_clear_epoch = None;
+            return false;
+        }
+        match self.store.clear() {
+            Ok(()) => {
+                info!("Cleared persisted cloud session after storage recovered");
+                session_guard.pending_clear_epoch = None;
+                false
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "Retry to clear persisted cloud session failed; will retry later"
+                );
+                true
+            }
+        }
+    }
+
+    /// Best-effort synchronous flush called during host shutdown to clear any pending sign-out
+    /// if local storage recovered before the next retry tick.
+    pub fn try_flush_pending_clear_now(&self) {
+        if let Ok(mut session_guard) = self.session_mutex.try_lock()
+            && let Some(pending_epoch) = session_guard.pending_clear_epoch
+            && session_guard.active_session.is_none()
+            && session_guard.session_epoch == pending_epoch
+            && self.store.clear().is_ok()
+        {
+            info!("Cleared persisted cloud session during shutdown flush");
+            session_guard.pending_clear_epoch = None;
         }
     }
 
@@ -572,6 +681,7 @@ impl CloudSession {
 
     /// Checks whether the signing key was rotated and runs the 24h session verification if due.
     pub async fn check_if_due(self: &Arc<Self>) {
+        let _ = self.try_flush_pending_clear(None).await;
         self.sign_out_if_key_changed().await;
         let Some((epoch, session)) = self.current_active_session().await else {
             return;
@@ -658,7 +768,8 @@ impl CloudSession {
             return removed;
         }
         if device_id == pinned.device_id {
-            self.sign_out_internal(false, false, Some((pinned.epoch, &pinned.device_id)))
+            let _ = self
+                .sign_out_internal(false, false, Some((pinned.epoch, &pinned.device_id)))
                 .await;
         }
         CloudResult::Ok(())
@@ -687,7 +798,8 @@ impl CloudSession {
             }) => {}
             other => return other,
         }
-        self.sign_out_internal(false, false, Some((pinned.epoch, &pinned.device_id)))
+        let _ = self
+            .sign_out_internal(false, false, Some((pinned.epoch, &pinned.device_id)))
             .await;
         // Clear any notice raised by a concurrent session check for this same session while
         // DELETE /v1/account was in flight.
@@ -972,12 +1084,13 @@ impl CloudSession {
                     code = %code,
                     "Cloud device is no longer on the account; signing out locally"
                 );
-                self.sign_out_internal(
-                    false,
-                    notice_on_removal,
-                    Some((session_epoch, &session.device_id)),
-                )
-                .await;
+                let _ = self
+                    .sign_out_internal(
+                        false,
+                        notice_on_removal,
+                        Some((session_epoch, &session.device_id)),
+                    )
+                    .await;
             }
             CloudResult::ClockSkew { .. } => {
                 error!("device-token still reported clock_skew after retrying with server time");
@@ -1107,7 +1220,7 @@ impl CloudSession {
         self.publish_locked(&session_guard);
     }
 
-    async fn sign_out_if_key_changed(&self) {
+    async fn sign_out_if_key_changed(self: &Arc<Self>) {
         let mut session_guard = self.session_mutex.lock().await;
         let Some(ref session) = session_guard.active_session else {
             return;
@@ -1120,7 +1233,8 @@ impl CloudSession {
                 token_guard.cached = None;
                 token_guard.in_flight = None;
             }
-            session_guard.session_epoch = session_guard.session_epoch.wrapping_add(1);
+            let cleared_epoch = session_guard.session_epoch.wrapping_add(1);
+            session_guard.session_epoch = cleared_epoch;
             session_guard.active_session = None;
             session_guard.entitlement_account_id = None;
             session_guard.entitlement = CloudEntitlement::default();
@@ -1128,8 +1242,12 @@ impl CloudSession {
             if let Err(err) = self.store.clear() {
                 error!(
                     error = %err,
-                    "Failed to clear cloud session after device key rotation; cleared in memory"
+                    "Failed to clear cloud session after device key rotation; cleared in memory and scheduled retry"
                 );
+                session_guard.pending_clear_epoch = Some(cleared_epoch);
+                self.spawn_pending_clear_retry(cleared_epoch);
+            } else {
+                session_guard.pending_clear_epoch = None;
             }
             self.publish_locked(&session_guard);
         }
@@ -1853,7 +1971,7 @@ mod tests {
         started_waiter.await;
 
         // While Account A's DELETE is awaiting its delayed 401, sign out and sign into Account B.
-        session.sign_out().await;
+        session.sign_out().await.unwrap();
         assert_eq!(
             session
                 .verify_email_code("b@example.com", "chg-b", "222222")
@@ -1932,30 +2050,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persistence_failures_abort_sign_in_and_still_clear_memory_on_sign_out() {
+    async fn persistence_failures_abort_sign_in_and_retry_sign_out_clear_after_recovery() {
         let client = Arc::new(FakeCloudClient::default());
         let store = Arc::new(MemorySessionStore::default());
         store.fail_save.store(true, Ordering::Release);
         let clock = Arc::new(AtomicI64::new(1_760_000_000_000));
-        let session = make_session(client, store.clone(), clock);
+        let key_pair = Arc::new(SecureKeyPair::generate());
+        let session = CloudSession::with_hooks(
+            test_app_info(),
+            client.clone(),
+            CloudDeviceKey::new(key_pair.clone()),
+            "macos".into(),
+            store.clone(),
+            Arc::new(|| "MacBook Pro".into()),
+            Arc::new({
+                let clock = clock.clone();
+                move || clock.load(Ordering::Relaxed)
+            }),
+        );
+        session
+            .persist_clear_retry_delay_ms
+            .store(15, Ordering::Relaxed);
 
         let failed = session
             .verify_email_code("alice@example.com", "chg-1", "123456")
             .await;
-        assert!(matches!(
-            failed,
-            CloudResult::Failed(CloudFailure {
-                code: Some(ref code),
-                ..
-            }) if code == "session_persist_failed"
-        ));
+        match failed {
+            CloudResult::Failed(ref failure) => {
+                assert!(failure.is_session_persist_failed());
+                assert!(!failure.is_network_error());
+            }
+            other => panic!("expected Failed(session_persist_failed), got {other:?}"),
+        }
         assert_eq!(
             session.current_snapshot().state,
             CloudSessionState::SignedOut
         );
         assert!(store.load().is_none());
 
-        // Allow save, sign in, then fail clear on sign-out -> in-memory session & token still clear.
+        // Allow save, sign in, then fail both remote revoke and local clear on sign-out.
         store.fail_save.store(false, Ordering::Release);
         assert_eq!(
             session
@@ -1963,13 +2096,14 @@ mod tests {
                 .await,
             CloudResult::Ok(())
         );
-        assert!(matches!(
-            session.current_snapshot().state,
-            CloudSessionState::SignedIn { .. }
-        ));
-
+        client
+            .remove_device_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Failed(CloudFailure::network("offline")));
         store.fail_clear.store(true, Ordering::Release);
-        session.sign_out().await;
+
+        assert!(session.sign_out().await.is_err());
         assert_eq!(
             session.current_snapshot().state,
             CloudSessionState::SignedOut
@@ -1980,6 +2114,121 @@ mod tests {
                 code: "no_session".into()
             }
         );
+        // Persisted record is still on disk until storage recovers.
+        assert!(store.load().is_some());
+
+        // Once storage becomes writable again, the background retry clears persisted state so
+        // restarting with the same store & device key stays SignedOut.
+        store.fail_clear.store(false, Ordering::Release);
+        for _ in 0..20 {
+            if store.load().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(store.load().is_none());
+
+        let restarted = CloudSession::with_hooks(
+            test_app_info(),
+            client,
+            CloudDeviceKey::new(key_pair),
+            "macos".into(),
+            store,
+            Arc::new(|| "MacBook Pro".into()),
+            Arc::new(move || clock.load(Ordering::Relaxed)),
+        );
+        assert_eq!(
+            restarted.current_snapshot().state,
+            CloudSessionState::SignedOut
+        );
+    }
+
+    #[tokio::test]
+    async fn sign_out_clear_retry_never_clobbers_subsequent_sign_in() {
+        let client = Arc::new(FakeCloudClient::default());
+        {
+            let mut verifies = client.verify_responses.lock().unwrap();
+            verifies.push_back(CloudResult::Ok(AuthSessionResponse {
+                account_id: "acc-a".into(),
+                device_id: "dev-a".into(),
+                is_new_account: false,
+                token: AccessToken {
+                    access_token: "jwt-a".into(),
+                    expires_in: 3600,
+                    plan: CloudPlan::None,
+                    quota: CloudQuota::default(),
+                },
+            }));
+            verifies.push_back(CloudResult::Ok(AuthSessionResponse {
+                account_id: "acc-b".into(),
+                device_id: "dev-b".into(),
+                is_new_account: false,
+                token: AccessToken {
+                    access_token: "jwt-b".into(),
+                    expires_in: 3600,
+                    plan: CloudPlan::None,
+                    quota: CloudQuota::default(),
+                },
+            }));
+        }
+        let store = Arc::new(MemorySessionStore::default());
+        let clock = Arc::new(AtomicI64::new(1_760_000_000_000));
+        let key_pair = Arc::new(SecureKeyPair::generate());
+        let session = CloudSession::with_hooks(
+            test_app_info(),
+            client.clone(),
+            CloudDeviceKey::new(key_pair.clone()),
+            "macos".into(),
+            store.clone(),
+            Arc::new(|| "MacBook Pro".into()),
+            Arc::new({
+                let clock = clock.clone();
+                move || clock.load(Ordering::Relaxed)
+            }),
+        );
+        session
+            .persist_clear_retry_delay_ms
+            .store(25, Ordering::Relaxed);
+
+        assert_eq!(
+            session
+                .verify_email_code("a@example.com", "chg-a", "111111")
+                .await,
+            CloudResult::Ok(())
+        );
+        store.fail_clear.store(true, Ordering::Release);
+        assert!(session.sign_out().await.is_err());
+
+        // Storage recovers and the user signs into Account B before the pending clear retry fires.
+        store.fail_clear.store(false, Ordering::Release);
+        assert_eq!(
+            session
+                .verify_email_code("b@example.com", "chg-b", "222222")
+                .await,
+            CloudResult::Ok(())
+        );
+
+        // Wait well past the scheduled retry delay and verify Account B stays persisted.
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        let persisted = store
+            .load()
+            .expect("new sign-in must not be cleared by stale retry");
+        assert_eq!(persisted.account_id, "acc-b");
+        assert_eq!(persisted.device_id, "dev-b");
+
+        let restarted = CloudSession::with_hooks(
+            test_app_info(),
+            client,
+            CloudDeviceKey::new(key_pair),
+            "macos".into(),
+            store,
+            Arc::new(|| "MacBook Pro".into()),
+            Arc::new(move || clock.load(Ordering::Relaxed)),
+        );
+        assert!(matches!(
+            restarted.current_snapshot().state,
+            CloudSessionState::SignedIn { ref account_id, .. } if account_id == "acc-b"
+        ));
     }
 
     #[tokio::test]
@@ -2004,7 +2253,7 @@ mod tests {
         client.events.lock().unwrap().clear();
 
         let started_waiter = revoke_started.notified();
-        session.sign_out().await;
+        session.sign_out().await.unwrap();
         started_waiter.await;
 
         // First re-sign-in waits on the pending revoke, then gets cancelled before revoke finishes.

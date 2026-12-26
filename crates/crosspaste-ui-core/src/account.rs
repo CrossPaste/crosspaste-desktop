@@ -274,7 +274,9 @@ fn start_failure_i18n_key(failure: &CloudFailure) -> &'static str {
 }
 
 fn verify_failure_i18n_key(failure: &CloudFailure) -> &'static str {
-    if failure.is_network_error() {
+    if failure.is_session_persist_failed() {
+        "account_sign_in_save_failed"
+    } else if failure.is_network_error() {
         "account_network_error"
     } else if failure.is_unauthorized() {
         "account_email_code_invalid"
@@ -719,8 +721,19 @@ impl AccountService {
     pub fn sign_out(&self) {
         self.reset_account_page_state();
         let session = Arc::clone(&self.cloud_session);
+        let localization = Arc::clone(&self.localization);
+        let notifications = Arc::clone(&self.notifications);
         self.runtime.spawn(async move {
-            session.sign_out().await;
+            if session.sign_out().await.is_err() {
+                let title = localization.translate("account_sign_out", &[]);
+                let message = localization.translate("account_sign_out_persist_failed", &[]);
+                notifications.send(
+                    title,
+                    Some(message),
+                    NotificationMessageType::Warning,
+                    Some(DEFAULT_NOTIFICATION_DURATION_MS),
+                );
+            }
         });
     }
 
@@ -789,6 +802,7 @@ impl AccountService {
     }
 
     pub fn shutdown(&self) {
+        self.cloud_session.try_flush_pending_clear_now();
         let _ = self.host_cancel_tx.send_replace(true);
         if let Some(task) = self
             .watcher_task
@@ -1035,5 +1049,16 @@ mod tests {
 
         assert_eq!(account_format_storage_usage(0, 0), None);
         assert!(account_format_storage_usage(1024, 5_368_709_120).is_some());
+
+        let persist_err = CloudFailure::session_persist_failed("disk full");
+        assert!(!persist_err.is_network_error());
+        assert_eq!(
+            verify_failure_i18n_key(&persist_err),
+            "account_sign_in_save_failed"
+        );
+        assert_eq!(
+            verify_failure_i18n_key(&CloudFailure::network("timeout")),
+            "account_network_error"
+        );
     }
 }

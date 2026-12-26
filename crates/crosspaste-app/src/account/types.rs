@@ -337,6 +337,7 @@ impl CloudFailure {
     pub const DEVICE_MANAGE_FORBIDDEN: &'static str = "device_manage_forbidden";
     pub const ACCOUNT_DELETE_FORBIDDEN: &'static str = "account_delete_forbidden";
     pub const STALE_SIGN_IN: &'static str = "stale_sign_in";
+    pub const SESSION_PERSIST_FAILED: &'static str = "session_persist_failed";
 
     pub fn network(message: impl Into<String>) -> Self {
         Self {
@@ -365,8 +366,21 @@ impl CloudFailure {
         }
     }
 
+    pub fn session_persist_failed(message: impl Into<String>) -> Self {
+        Self {
+            status: None,
+            code: Some(Self::SESSION_PERSIST_FAILED.to_owned()),
+            message: Some(message.into()),
+            retry_after_seconds: None,
+        }
+    }
+
     pub fn is_network_error(&self) -> bool {
-        self.status.is_none() && self.code.as_deref() != Some(Self::STALE_SIGN_IN)
+        self.status.is_none() && self.code.is_none()
+    }
+
+    pub fn is_session_persist_failed(&self) -> bool {
+        self.code.as_deref() == Some(Self::SESSION_PERSIST_FAILED)
     }
 
     pub fn is_invalid_request(&self) -> bool {
