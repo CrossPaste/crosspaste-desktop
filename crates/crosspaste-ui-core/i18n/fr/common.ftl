@@ -183,6 +183,7 @@ pairing_v3_pin_expired = Le code PIN a expiré. Obtenez le code PIN actuel sur l
 pairing_v3_rate_limited = Trop de tentatives. Patientez avant de réessayer.
 pairing_v3_reject = Refuser
 pairing_v3_rejected = Jumelage refusé
+pairing_v3_requesting_device = Appareil demandeur : { $device }
 pairing_v3_session_expired = Session de jumelage expirée
 pairing_v3_trusted = Approuvé
 pairing_v3_unsupported = Le jumelage sécurisé par code PIN n'est pas disponible pour cet appareil.

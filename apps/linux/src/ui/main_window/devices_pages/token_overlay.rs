@@ -115,6 +115,14 @@ pub fn build_token_popup_stack(
     (root, active)
 }
 
+fn collapse_single_line(raw: &str) -> String {
+    raw.split(['\r', '\n', '\u{0085}', '\u{2028}', '\u{2029}'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn build_acceptor_token_card(
     ctrl: &Rc<MainWindowController>,
     session: &PairingSessionViewModel,
@@ -123,12 +131,12 @@ fn build_acceptor_token_card(
         && session.pin.as_deref().is_some_and(|p| !p.is_empty());
 
     let display_name = {
-        let trimmed = session.peer_display_name.trim();
-        if trimmed.is_empty() {
+        let raw = if session.peer_display_name.trim().is_empty() {
             session.peer_app_instance_id.as_str()
         } else {
-            trimmed
-        }
+            session.peer_display_name.as_str()
+        };
+        collapse_single_line(&sanitize_for_gtk_label(raw))
     };
     let close_tooltip = ctrl.translate(if session.state.is_terminal() {
         "pairing_v3_dismiss"
@@ -183,16 +191,24 @@ fn build_acceptor_token_card(
     header.add_overlay(&close_btn);
     card.append(&header);
 
-    // Peer display name
+    // Requesting device label
     if !display_name.is_empty() {
-        let name_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(display_name)));
+        let isolated_device = format!("\u{2068}{display_name}\u{2069}");
+        let requesting_text =
+            ctrl.translate_arg("pairing_v3_requesting_device", "device", &isolated_device);
+        let name_lbl = gtk4::Label::new(Some(&requesting_text));
         name_lbl.add_css_class("cp-token-popup-device");
-        name_lbl.set_halign(gtk4::Align::Center);
-        name_lbl.set_margin_top(2);
+        name_lbl.set_halign(gtk4::Align::Fill);
+        name_lbl.set_xalign(0.5);
+        name_lbl.set_justify(gtk4::Justification::Center);
+        name_lbl.set_wrap(true);
+        name_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+        name_lbl.set_lines(2);
+        name_lbl.set_max_width_chars(32);
+        name_lbl.set_ellipsize(pango::EllipsizeMode::End);
+        name_lbl.set_margin_top(4);
         name_lbl.set_margin_start(12);
         name_lbl.set_margin_end(12);
-        name_lbl.set_single_line_mode(true);
-        name_lbl.set_ellipsize(pango::EllipsizeMode::End);
         card.append(&name_lbl);
     }
 

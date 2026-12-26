@@ -147,7 +147,22 @@ struct PairingV3SessionTokenCard: View {
 
     private var displayName: String {
         let trimmed = session.peerDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? session.peerAppInstanceId : trimmed
+        let raw = trimmed.isEmpty ? session.peerAppInstanceId : trimmed
+        return raw
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    private var requestingDeviceText: String? {
+        guard !displayName.isEmpty else { return nil }
+        // Isolate arbitrary LTR/RTL peer names and neutralize unclosed bidi overrides.
+        let isolatedDevice = "\u{2068}\(displayName)\u{2069}"
+        return localeStore.t(
+            "pairing_v3_requesting_device",
+            ["device": isolatedDevice]
+        )
     }
 
     private var fingerprintText: String? {
@@ -189,7 +204,7 @@ struct PairingV3SessionTokenCard: View {
                     title: localeStore.t("pairing_code"),
                     token: digits,
                     progress: progress,
-                    deviceDisplayName: displayName,
+                    deviceDisplayName: requestingDeviceText,
                     statusText: fingerprintText,
                     stateText: localeStore.t("pairing_v3_expires_in", ["seconds": String(secondsRemaining)]),
                     stateColor: statusColor,
@@ -202,7 +217,7 @@ struct PairingV3SessionTokenCard: View {
                 title: localeStore.t("pairing_code"),
                 token: nil,
                 progress: 0,
-                deviceDisplayName: displayName,
+                deviceDisplayName: requestingDeviceText,
                 statusText: fingerprintText,
                 stateText: localeStore.t(session.state.copyKey),
                 stateColor: statusColor,
@@ -290,12 +305,13 @@ public struct TokenPopupCard: View {
 
             if let deviceDisplayName, !deviceDisplayName.isEmpty {
                 Text(deviceDisplayName)
-                    .font(theme.font(size: 16, weight: .medium))
+                    .font(theme.font(size: 14, weight: .medium))
                     .foregroundStyle(theme.onSurface)
-                    .lineLimit(1)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
                     .truncationMode(.tail)
                     .padding(.horizontal, CrossPasteUISize.small2X)
-                    .padding(.top, 2)
+                    .padding(.top, 4)
             }
 
             if let statusText, !statusText.isEmpty {
