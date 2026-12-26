@@ -3918,13 +3918,17 @@ public sealed class CoreLogicTests
         store.OpenSignInModal();
         store.UpdateEmailInput("alice@example.com");
         store.SendEmailCode();
-        await WaitUntilAsync(dispatcher, () => store.EmailStep == AccountEmailSignInStep.CodeInput && !store.SignInBusy);
+        await WaitUntilAsync(
+            dispatcher,
+            () => store.EmailStep == AccountEmailSignInStep.CodeInput && !store.SignInBusy);
 
         store.BackToEmailInput();
         Assert.Equal("cancel", host.AccountEventLog[^1]);
 
         store.SendEmailCode();
-        await WaitUntilAsync(dispatcher, () => store.EmailStep == AccountEmailSignInStep.CodeInput && !store.SignInBusy);
+        await WaitUntilAsync(
+            dispatcher,
+            () => store.EmailStep == AccountEmailSignInStep.CodeInput && !store.SignInBusy);
         store.UpdateCodeInput("654321");
         await WaitUntilAsync(dispatcher, () => !store.IsSignInModalVisible && !store.SignInBusy);
 

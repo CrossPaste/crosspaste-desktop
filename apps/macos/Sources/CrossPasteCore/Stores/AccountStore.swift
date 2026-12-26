@@ -191,27 +191,12 @@ public final class AccountStore: ObservableObject {
                 return try? activeHost.accountStartEmailCode(email: targetEmail)
             }.value
 
-            guard let self, self.flowGeneration == generation else { return }
-            self.signInBusy = false
-
-            guard let outcome else {
-                self.signInError = self.translate("account_email_send_failed")
-                return
-            }
-            if let newChallengeId = outcome.challengeId {
-                self.emailInput = targetEmail
-                self.normalizedEmail = targetEmail
-                self.challengeId = newChallengeId
-                self.codeInput = ""
-                self.lastAttemptedCode = nil
-                self.emailStep = .codeInput
-                self.startCountdown(seconds: max(1, Int(outcome.retryAfterSeconds)))
-            } else {
-                if isResend && outcome.retryAfterSeconds > 0 {
-                    self.startCountdown(seconds: Int(outcome.retryAfterSeconds))
-                }
-                self.signInError = outcome.errorMessage ?? self.translate("account_email_send_failed")
-            }
+            self?.applySendEmailCodeOutcome(
+                generation: generation,
+                isResend: isResend,
+                targetEmail: targetEmail,
+                outcome: outcome
+            )
         }
     }
 
@@ -241,19 +226,7 @@ public final class AccountStore: ObservableObject {
                 )
             }.value
 
-            guard let self, self.flowGeneration == generation else { return }
-            self.signInBusy = false
-
-            guard let outcome else {
-                self.signInError = self.translate("account_sign_in_failed")
-                return
-            }
-            if outcome.ok {
-                self.resetSignInFlow(cancelPending: false, preserveEmail: false)
-                self.isSignInModalVisible = false
-            } else if !outcome.stale {
-                self.signInError = outcome.errorMessage ?? self.translate("account_sign_in_failed")
-            }
+            self?.applyVerifyEmailCodeOutcome(generation: generation, outcome: outcome)
         }
     }
 
@@ -355,6 +328,51 @@ public final class AccountStore: ObservableObject {
     }
 
     // MARK: - Private
+
+    private func applySendEmailCodeOutcome(
+        generation: UInt64,
+        isResend: Bool,
+        targetEmail: String,
+        outcome: EmailCodeStartOutcome?
+    ) {
+        guard flowGeneration == generation else { return }
+        signInBusy = false
+
+        guard let outcome else {
+            signInError = translate("account_email_send_failed")
+            return
+        }
+        if let newChallengeId = outcome.challengeId {
+            emailInput = targetEmail
+            normalizedEmail = targetEmail
+            challengeId = newChallengeId
+            codeInput = ""
+            lastAttemptedCode = nil
+            emailStep = .codeInput
+            startCountdown(seconds: max(1, Int(outcome.retryAfterSeconds)))
+        } else {
+            if isResend && outcome.retryAfterSeconds > 0 {
+                startCountdown(seconds: Int(outcome.retryAfterSeconds))
+            }
+            signInError = outcome.errorMessage ?? translate("account_email_send_failed")
+        }
+    }
+
+    private func applyVerifyEmailCodeOutcome(generation: UInt64, outcome: AccountActionOutcome?) {
+        guard flowGeneration == generation else { return }
+        signInBusy = false
+
+        guard let outcome else {
+            signInError = translate("account_sign_in_failed")
+            return
+        }
+        if outcome.ok {
+            resetSignInFlow(cancelPending: false, preserveEmail: false)
+            isSignInModalVisible = false
+        } else if !outcome.stale {
+            signInError = outcome.errorMessage ?? translate("account_sign_in_failed")
+        }
+    }
 
     private func applySnapshot(_ next: AccountSnapshot) {
         if next.revision < appliedRevision {

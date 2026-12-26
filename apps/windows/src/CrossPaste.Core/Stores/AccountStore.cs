@@ -315,41 +315,7 @@ public sealed class AccountStore : IDisposable
             }
 
             _dispatcher.TryEnqueue(() =>
-            {
-                if (Volatile.Read(ref _flowGeneration) != generation)
-                {
-                    return;
-                }
-
-                _signInBusy = false;
-                if (outcome is null)
-                {
-                    _signInError = Translate("account_email_send_failed");
-                    NotifyChanged();
-                    return;
-                }
-
-                if (!string.IsNullOrEmpty(outcome.ChallengeId))
-                {
-                    _emailInput = targetEmail;
-                    _normalizedEmail = targetEmail;
-                    _challengeId = outcome.ChallengeId;
-                    _codeInput = string.Empty;
-                    _lastAttemptedCode = null;
-                    _emailStep = AccountEmailSignInStep.CodeInput;
-                    StartCountdownCore(Math.Max(1, (int)outcome.RetryAfterSeconds));
-                }
-                else
-                {
-                    if (isResend && outcome.RetryAfterSeconds > 0)
-                    {
-                        StartCountdownCore((int)outcome.RetryAfterSeconds);
-                    }
-                    _signInError = outcome.ErrorMessage ?? Translate("account_email_send_failed");
-                }
-
-                NotifyChanged();
-            });
+                ApplySendEmailCodeOutcome(generation, isResend, targetEmail, outcome));
         });
     }
 
@@ -403,33 +369,7 @@ public sealed class AccountStore : IDisposable
                 outcome = null;
             }
 
-            _dispatcher.TryEnqueue(() =>
-            {
-                if (Volatile.Read(ref _flowGeneration) != generation)
-                {
-                    return;
-                }
-
-                _signInBusy = false;
-                if (outcome is null)
-                {
-                    _signInError = Translate("account_sign_in_failed");
-                    NotifyChanged();
-                    return;
-                }
-
-                if (outcome.Ok)
-                {
-                    ResetSignInFlowCore(cancelPending: false, preserveEmail: false);
-                    _isSignInModalVisible = false;
-                }
-                else if (!outcome.Stale)
-                {
-                    _signInError = outcome.ErrorMessage ?? Translate("account_sign_in_failed");
-                }
-
-                NotifyChanged();
-            });
+            _dispatcher.TryEnqueue(() => ApplyVerifyEmailCodeOutcome(generation, outcome));
         });
     }
 
@@ -442,60 +382,25 @@ public sealed class AccountStore : IDisposable
         _removeDeviceError = null;
         _deleteAccountError = null;
         NotifyChanged();
-        var activeHost = _host;
-        if (activeHost is null)
+        InvokeHostBestEffort(static host =>
         {
-            return;
-        }
-        // Non-blocking FFI calls (atomic/in-memory state + tokio::spawn); run synchronously on
-        // the UI thread so leave/enter/retry transitions preserve strict UI ordering.
-        try
-        {
-            activeHost.AccountResetPageState();
-            activeHost.AccountRefreshPage();
-        }
-        catch
-        {
-            // Ignore errors while host is shutting down.
-        }
+            host.AccountResetPageState();
+            host.AccountRefreshPage();
+        });
     }
 
     public void OnAccountPageDisappear()
     {
         _removeDeviceError = null;
         _deleteAccountError = null;
-        var activeHost = _host;
-        if (activeHost is null)
-        {
-            return;
-        }
-        try
-        {
-            activeHost.AccountResetPageState();
-        }
-        catch
-        {
-            // Ignore errors while host is shutting down.
-        }
+        InvokeHostBestEffort(static host => host.AccountResetPageState());
     }
 
     public void RefreshAccountPage()
     {
         _removeDeviceError = null;
         NotifyChanged();
-        var activeHost = _host;
-        if (activeHost is null)
-        {
-            return;
-        }
-        try
-        {
-            activeHost.AccountRefreshPage();
-        }
-        catch
-        {
-            // Ignore errors while host is shutting down.
-        }
+        InvokeHostBestEffort(static host => host.AccountRefreshPage());
     }
 
     public void RemoveDevice(string deviceId)
@@ -555,21 +460,7 @@ public sealed class AccountStore : IDisposable
         _removeDeviceError = null;
         _deleteAccountError = null;
         NotifyChanged();
-
-        var activeHost = _host;
-        if (activeHost is null)
-        {
-            return;
-        }
-
-        try
-        {
-            activeHost.AccountSignOut();
-        }
-        catch
-        {
-            // Ignore errors while host is shutting down.
-        }
+        InvokeHostBestEffort(static host => host.AccountSignOut());
     }
 
     public void DeleteAccount()
@@ -619,45 +510,84 @@ public sealed class AccountStore : IDisposable
         });
     }
 
-    public void DismissRemovedNotice()
-    {
-        var activeHost = _host;
-        if (activeHost is null)
-        {
-            return;
-        }
+    public void DismissRemovedNotice() =>
+        InvokeHostBestEffort(static host => host.AccountDismissRemovedNotice());
 
-        try
-        {
-            activeHost.AccountDismissRemovedNotice();
-        }
-        catch
-        {
-            // Ignore errors while host is shutting down.
-        }
-    }
-
-    public void CheckSessionIfDue()
-    {
-        var activeHost = _host;
-        if (activeHost is null)
-        {
-            return;
-        }
-
-        try
-        {
-            activeHost.AccountCheckSessionIfDue();
-        }
-        catch
-        {
-            // Ignore errors while host is shutting down.
-        }
-    }
+    public void CheckSessionIfDue() =>
+        InvokeHostBestEffort(static host => host.AccountCheckSessionIfDue());
 
     // =========================================================================
     // Private
     // =========================================================================
+
+    private void ApplySendEmailCodeOutcome(
+        long generation,
+        bool isResend,
+        string targetEmail,
+        EmailCodeStartOutcome? outcome)
+    {
+        if (Volatile.Read(ref _flowGeneration) != generation)
+        {
+            return;
+        }
+
+        _signInBusy = false;
+        if (outcome is null)
+        {
+            _signInError = Translate("account_email_send_failed");
+            NotifyChanged();
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(outcome.ChallengeId))
+        {
+            _emailInput = targetEmail;
+            _normalizedEmail = targetEmail;
+            _challengeId = outcome.ChallengeId;
+            _codeInput = string.Empty;
+            _lastAttemptedCode = null;
+            _emailStep = AccountEmailSignInStep.CodeInput;
+            StartCountdownCore(Math.Max(1, (int)outcome.RetryAfterSeconds));
+        }
+        else
+        {
+            if (isResend && outcome.RetryAfterSeconds > 0)
+            {
+                StartCountdownCore((int)outcome.RetryAfterSeconds);
+            }
+            _signInError = outcome.ErrorMessage ?? Translate("account_email_send_failed");
+        }
+
+        NotifyChanged();
+    }
+
+    private void ApplyVerifyEmailCodeOutcome(long generation, AccountActionOutcome? outcome)
+    {
+        if (Volatile.Read(ref _flowGeneration) != generation)
+        {
+            return;
+        }
+
+        _signInBusy = false;
+        if (outcome is null)
+        {
+            _signInError = Translate("account_sign_in_failed");
+            NotifyChanged();
+            return;
+        }
+
+        if (outcome.Ok)
+        {
+            ResetSignInFlowCore(cancelPending: false, preserveEmail: false);
+            _isSignInModalVisible = false;
+        }
+        else if (!outcome.Stale)
+        {
+            _signInError = outcome.ErrorMessage ?? Translate("account_sign_in_failed");
+        }
+
+        NotifyChanged();
+    }
 
     private void ApplySnapshotCore(AccountSnapshot next)
     {
@@ -696,7 +626,14 @@ public sealed class AccountStore : IDisposable
         _lastAttemptedCode = null;
     }
 
-    private void CancelPendingSignInOnHost()
+    private void CancelPendingSignInOnHost() =>
+        InvokeHostBestEffort(static host => host.AccountCancelPendingSignIn());
+
+    /// <summary>
+    /// Runs a non-blocking host FFI call synchronously on the UI thread (atomic/in-memory state
+    /// + Tokio spawn in Rust) so leave/enter/cancel/sign-out transitions preserve strict UI order.
+    /// </summary>
+    private void InvokeHostBestEffort(Action<ICrossPasteHost> action)
     {
         var activeHost = _host;
         if (activeHost is null)
@@ -704,15 +641,13 @@ public sealed class AccountStore : IDisposable
             return;
         }
 
-        // Non-blocking atomic bump in Rust; run synchronously on the UI thread before any
-        // subsequent verify task starts so a late cancel never invalidates a newer sign-in.
         try
         {
-            activeHost.AccountCancelPendingSignIn();
+            action(activeHost);
         }
         catch
         {
-            // Best-effort cancellation.
+            // Ignore errors while host is shutting down.
         }
     }
 
