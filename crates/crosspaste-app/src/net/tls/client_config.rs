@@ -26,7 +26,7 @@ use crate::concurrency::lock;
 /// Error attached to `CertificateError::Other` when the server's SPKI SHA-256 does not match the
 /// pinned fingerprint for the target peer.
 #[derive(Debug)]
-struct SpkiPinMismatch;
+pub(crate) struct SpkiPinMismatch;
 
 impl fmt::Display for SpkiPinMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -35,6 +35,40 @@ impl fmt::Display for SpkiPinMismatch {
 }
 
 impl std::error::Error for SpkiPinMismatch {}
+
+/// Returns `true` if `error` (or any cause in its error chain, including custom payloads wrapped
+/// in `std::io::Error`) was caused by [`PinnedSpkiServerVerifier`] rejecting a server certificate
+/// whose SPKI SHA-256 did not match the pinned peer fingerprint.
+pub(crate) fn is_tls_pin_mismatch(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = source {
+        if is_pin_mismatch_node(err) {
+            return true;
+        }
+        // `std::io::Error::source()` forwards to its inner error's `source()`, skipping the
+        // inner custom error itself (where `tokio-rustls` stores `rustls::Error`, whose own
+        // `source()` returns `None`). Inspect `get_ref()` explicitly.
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io_err.get_ref()
+            && is_tls_pin_mismatch(inner)
+        {
+            return true;
+        }
+        source = err.source();
+    }
+    false
+}
+
+fn is_pin_mismatch_node(err: &(dyn std::error::Error + 'static)) -> bool {
+    if err.downcast_ref::<SpkiPinMismatch>().is_some() {
+        return true;
+    }
+    matches!(
+        err.downcast_ref::<Error>(),
+        Some(Error::InvalidCertificate(CertificateError::Other(other)))
+            if other.0.downcast_ref::<SpkiPinMismatch>().is_some()
+    )
+}
 
 /// Server certificate verifier enforcing an exact 32-byte SPKI SHA-256 pin over TLS 1.3.
 ///

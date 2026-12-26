@@ -96,6 +96,10 @@ fn format_client_api_error(error: &ClientApiError) -> String {
         ClientApiError::DecryptFail => {
             "Failed to decrypt response from target device (keys may have diverged).".to_owned()
         }
+        ClientApiError::TlsPinMismatch => {
+            "Target device TLS certificate fingerprint does not match the pinned identity."
+                .to_owned()
+        }
         ClientApiError::UnknownError => {
             "Sync failed due to an unexpected transport error.".to_owned()
         }

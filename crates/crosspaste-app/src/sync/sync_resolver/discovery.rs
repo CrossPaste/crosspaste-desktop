@@ -12,11 +12,25 @@ use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
 
 use crate::net::HostAndPort;
 use crate::net::sync_api::VersionRelation;
-use crate::net::telnet_helper::{FAST_TIMEOUT, SLOW_TIMEOUT};
+use crate::net::telnet_helper::{FAST_TIMEOUT, SLOW_TIMEOUT, TelnetProbeOutcome};
 use crate::sync::sync_event::DiscoveryHint;
 
 use super::candidate::{rank_candidate_hosts, should_probe_discovery_hint, verified_host_prefix};
 use super::{Result, SyncResolver, port};
+
+/// Outcome of probing a peer's candidate addresses during discovery, separating a live TLS host
+/// whose SPKI fingerprint mismatched our pin from an unreachable peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum HostDiscoveryOutcome {
+    Reachable {
+        host_info: HostInfo,
+        version_relation: VersionRelation,
+    },
+    PinMismatch {
+        mismatched_hosts: Vec<HostInfo>,
+    },
+    Unreachable,
+}
 
 const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 const DISCOVERY_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -203,49 +217,75 @@ impl SyncResolver {
         )
     }
 
-    /// The most recently advertised address first, alone and quickly (the connect address
-    /// wins a tie), then the whole list raced with a longer timeout. Only an address
-    /// answering with this device's identity (or none, from an older peer) is taken.
-    pub(super) async fn discover_reachable_host(
+    /// Ranks all non-self candidate hosts for `info`, optionally excluding one address (used when
+    /// probing alternate addresses after a pin mismatch on the current `UNVERIFIED` host).
+    pub(super) fn ranked_candidate_hosts_for(
         &self,
         info: &SyncRuntimeInfo,
-    ) -> Option<(HostInfo, VersionRelation)> {
-        let app_instance_id = &info.app_instance_id;
-        let port = port(info);
+        exclude_host: Option<&str>,
+    ) -> Vec<HostInfo> {
+        let target_port = port(info);
         let local_port = self.sync_info_factory.current_port();
-        let local_interfaces = if local_port > 0 && port == local_port {
+        let local_interfaces = if local_port > 0 && target_port == local_port {
             self.network_interface_service
                 .get_all_network_interface_info()
         } else {
             Vec::new()
         };
-        let ordered = rank_candidate_hosts(
+        let mut ordered = rank_candidate_hosts(
             &info.host_info_list,
             info.connect_host_address.as_deref(),
-            port,
+            target_port,
             local_port,
             &local_interfaces,
         );
+        if let Some(excluded) = exclude_host {
+            ordered.retain(|candidate| candidate.host_address != excluded);
+        }
+        ordered
+    }
 
-        if let Some(freshest) = ordered.first() {
-            tracing::debug!(
-                "{app_instance_id} fast probe {}:{port} (lastSeen={})",
-                freshest.host_address,
-                freshest.last_seen
-            );
-            if let Some(result) = self
-                .telnet_helper
-                .telnet_for_peer(
-                    &freshest.host_address,
-                    port,
-                    Some(app_instance_id),
-                    FAST_TIMEOUT,
-                )
-                .await
-            {
+    /// The most recently advertised address first, alone and quickly (the connect address
+    /// wins a tie), then the remaining list raced with a longer timeout. Only an address
+    /// answering with this device's identity (or none, from an older peer) is taken.
+    pub(super) async fn discover_reachable_host(
+        &self,
+        info: &SyncRuntimeInfo,
+    ) -> HostDiscoveryOutcome {
+        let app_instance_id = &info.app_instance_id;
+        let port = port(info);
+        let ordered = self.ranked_candidate_hosts_for(info, None);
+        if ordered.is_empty() {
+            return HostDiscoveryOutcome::Unreachable;
+        }
+
+        let mut fast_mismatched = Vec::new();
+        let mut slow_candidates = ordered.as_slice();
+
+        // Fast path: probe the freshest address first.
+        let freshest = &ordered[0];
+        tracing::debug!(
+            "{app_instance_id} fast probe {}:{port} (lastSeen={})",
+            freshest.host_address,
+            freshest.last_seen
+        );
+        match self
+            .telnet_helper
+            .probe_host(
+                &freshest.host_address,
+                port,
+                Some(app_instance_id),
+                FAST_TIMEOUT,
+            )
+            .await
+        {
+            TelnetProbeOutcome::Success(result) => {
                 if self.telnet_identity_accepted(&result, app_instance_id) {
                     self.note_telnet_v4_capability(app_instance_id, &result);
-                    return Some((freshest.clone(), result.version_relation));
+                    return HostDiscoveryOutcome::Reachable {
+                        host_info: freshest.clone(),
+                        version_relation: result.version_relation,
+                    };
                 }
                 // The only sign that tells "reached the wrong device" from "unreachable"
                 tracing::info!(
@@ -254,16 +294,61 @@ impl SyncResolver {
                     freshest.host_address
                 );
             }
-            tracing::debug!("{app_instance_id} fast probe failed, falling back to full list");
+            TelnetProbeOutcome::PinMismatch => {
+                // Avoid immediately re-probing the exact same pin-mismatched address in the slow
+                // race; still check any remaining candidate addresses in case the authentic peer
+                // moved to another IP.
+                fast_mismatched.push(freshest.clone());
+                slow_candidates = &ordered[1..];
+            }
+            TelnetProbeOutcome::Failed => {
+                tracing::debug!("{app_instance_id} fast probe failed, falling back to full list");
+            }
         }
 
-        self.telnet_helper
-            .switch_host(&ordered, port, Some(app_instance_id), SLOW_TIMEOUT)
-            .await
-            .map(|(host_info, result)| {
-                self.note_telnet_v4_capability(app_instance_id, &result);
-                (host_info, result.version_relation)
-            })
+        // Slow path: race the remaining recency-ordered list in parallel with a longer timeout.
+        let slow_outcome = if !slow_candidates.is_empty() {
+            Some(
+                self.telnet_helper
+                    .switch_host_detailed(
+                        slow_candidates,
+                        port,
+                        Some(app_instance_id),
+                        SLOW_TIMEOUT,
+                    )
+                    .await,
+            )
+        } else {
+            None
+        };
+        if let Some((host_info, result)) = slow_outcome.as_ref().and_then(|s| s.matched.clone())
+            && self.telnet_identity_accepted(&result, app_instance_id)
+        {
+            self.note_telnet_v4_capability(app_instance_id, &result);
+            return HostDiscoveryOutcome::Reachable {
+                host_info,
+                version_relation: result.version_relation,
+            };
+        }
+
+        let mut seen_hosts: HashSet<String> = fast_mismatched
+            .iter()
+            .map(|h| h.host_address.clone())
+            .collect();
+        if let Some(slow) = slow_outcome {
+            for host_info in slow.pin_mismatched_hosts {
+                if seen_hosts.insert(host_info.host_address.clone()) {
+                    fast_mismatched.push(host_info);
+                }
+            }
+        }
+        if !fast_mismatched.is_empty() {
+            HostDiscoveryOutcome::PinMismatch {
+                mismatched_hosts: fast_mismatched,
+            }
+        } else {
+            HostDiscoveryOutcome::Unreachable
+        }
     }
 
     pub(super) fn refresh_sync_info(&self, app_instance_id: &str, host_info_list: &[HostInfo]) {

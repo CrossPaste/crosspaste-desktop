@@ -475,6 +475,10 @@ impl DevicesService {
         if !*active {
             return Err(UiError::HostStopped);
         }
+        // An explicit refresh on an offline device should surface re-verification
+        // immediately if the peer reinstalled or rotated keys, even if a prior
+        // verification dialog was dismissed.
+        self.sync_manager.to_verify(app_instance_id);
         let sync_manager = self.sync_manager.clone();
         let id = app_instance_id.to_owned();
         let mut host_cancel_rx = self.host_cancel_tx.subscribe();
@@ -855,7 +859,11 @@ impl DevicesService {
                         };
                     };
 
-                    if let Err(err) = self.sync_client_api.show_pairing_code(&target).await {
+                    if let Err(err) = self
+                        .sync_client_api
+                        .show_pairing_code_for_peer(&target, Some(&peer_id), true)
+                        .await
+                    {
                         let not_accepting = [
                             StandardErrorCode::REMOTE_SHOW_PAIRING_CODE_DISABLED.code(),
                             StandardErrorCode::REMOTE_SHOW_PAIRING_CODE_LOCKED.code(),

@@ -297,11 +297,21 @@ impl SyncManager {
                 }
             }
         }
+        let connected_ids: HashSet<String> = list
+            .iter()
+            .filter(|info| info.connect_state == crosspaste_storage::sync::sync_state::CONNECTED)
+            .map(|info| info.app_instance_id.clone())
+            .collect();
         drop(handlers);
         self.real_time_sync_runtime_infos.send_replace(list);
         // Only after publishing the list, which discovery reads to tell whether a device is
         // still paired.
         lock(&self.removing_devices).finish_absent(&current);
+        self.ignore_verify_set.send_if_modified(|set| {
+            let before = set.len();
+            set.retain(|id| current.contains(id) && !connected_ids.contains(id));
+            set.len() != before
+        });
     }
 
     /// Resets polling backoff and triggers immediate reconnect for every disconnected paired peer

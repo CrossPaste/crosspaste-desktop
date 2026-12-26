@@ -151,7 +151,28 @@ pub(super) async fn trust(
             }
             Some(observed_spki)
         }
-        Ok(None) => None,
+        Ok(None) => match routing
+            .secure_store
+            .peer_min_transport_version(&app_instance_id)
+        {
+            Ok(min_version) if min_version >= sync_api::MAX_TRANSPORT_VERSION => {
+                tracing::warn!(
+                    "trustRequest rejected for ratcheted peer {app_instance_id}: missing client TLS SPKI binding"
+                );
+                return fail_response_with(
+                    StatusCode::UNAUTHORIZED,
+                    StandardErrorCode::UNTRUSTED_IDENTITY,
+                    "Ratcheted peer requires client TLS SPKI binding",
+                );
+            }
+            Ok(_) => None,
+            Err(e) => {
+                tracing::error!(
+                    "trustRequest failed checking transport ratchet for {app_instance_id}: {e}"
+                );
+                return fail_response(StandardErrorCode::TRUST_FAIL);
+            }
+        },
         Err(rejection) => return qr_rejection_response(rejection),
     };
 

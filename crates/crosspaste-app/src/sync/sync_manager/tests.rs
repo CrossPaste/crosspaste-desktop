@@ -1218,4 +1218,45 @@ mod lifecycle {
             "inbound LAN heartbeat must not overwrite outbound VPN observation"
         );
     }
+
+    #[tokio::test]
+    async fn apply_sync_runtime_infos_prunes_connected_and_removed_peers_from_ignore_verify() {
+        let desktop = Device::new("desktop");
+        desktop.know_as("connected-peer", 1, Vec::new(), sync_state::CONNECTED, None);
+        desktop.know_as(
+            "unverified-peer",
+            1,
+            Vec::new(),
+            sync_state::UNVERIFIED,
+            None,
+        );
+        desktop.know_as(
+            "disconnected-peer",
+            1,
+            Vec::new(),
+            sync_state::DISCONNECTED,
+            None,
+        );
+
+        let manager = desktop.sync_manager();
+        manager.ignore_verify("connected-peer");
+        manager.ignore_verify("unverified-peer");
+        manager.ignore_verify("disconnected-peer");
+        manager.ignore_verify("deleted-peer");
+
+        manager.start();
+        wait_until(|| {
+            let ignored = manager.current_ignore_verify();
+            !ignored.contains("connected-peer") && !ignored.contains("deleted-peer")
+        })
+        .await;
+
+        let ignored = manager.current_ignore_verify();
+        assert!(!ignored.contains("connected-peer"));
+        assert!(!ignored.contains("deleted-peer"));
+        assert!(ignored.contains("unverified-peer"));
+        assert!(ignored.contains("disconnected-peer"));
+
+        manager.stop();
+    }
 }

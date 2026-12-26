@@ -382,6 +382,18 @@ impl PasteServer {
             }
             result => result?,
         };
+        self.start_with_listener(listener)
+    }
+
+    /// Binds a specific socket address (e.g., `127.0.0.1:0` or `[::1]:port` for dual-address
+    /// tests) and serves in the background without falling back to a random port.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn start_on(&self, addr: SocketAddr) -> io::Result<u16> {
+        let listener = TcpListener::bind(addr).await?;
+        self.start_with_listener(listener)
+    }
+
+    fn start_with_listener(&self, listener: TcpListener) -> io::Result<u16> {
         let port = listener.local_addr()?.port();
         self.port.send_replace(port);
         let (shutdown, shutdown_rx) = watch::channel(false);

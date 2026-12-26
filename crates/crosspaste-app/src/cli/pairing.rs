@@ -558,7 +558,10 @@ impl CliPairingService {
 
         let target = HostAndPort::new(host, port);
         // Wake up acceptor UI / open remote acceptance window when permitted (best effort).
-        let _ = self.sync_client_api.show_pairing_code(&target).await;
+        let _ = self
+            .sync_client_api
+            .show_pairing_code_for_peer(&target, Some(app_instance_id), true)
+            .await;
 
         let device_name = resolved
             .note_name
@@ -748,7 +751,11 @@ impl CliPairingService {
                     .await;
                 let _ = self
                     .sync_client_api
-                    .show_pairing_code(&session.target)
+                    .show_pairing_code_for_peer(
+                        &session.target,
+                        Some(&session.app_instance_id),
+                        true,
+                    )
                     .await;
                 match self
                     .pairing_v3
@@ -848,7 +855,11 @@ impl CliPairingService {
                         .await;
                     let _ = self
                         .sync_client_api
-                        .show_pairing_code(&session.target)
+                        .show_pairing_code_for_peer(
+                            &session.target,
+                            Some(&session.app_instance_id),
+                            true,
+                        )
                         .await;
                     self.pairing_v3
                         .start_pairing(

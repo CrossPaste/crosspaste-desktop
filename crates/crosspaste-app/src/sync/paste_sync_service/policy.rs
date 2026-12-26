@@ -357,6 +357,7 @@ pub(super) fn should_fallback_to_websocket(http_error: &ClientApiError) -> bool 
         ClientApiError::ConnectionRefused
         | ClientApiError::RequestTimeout
         | ClientApiError::DecryptFail
+        | ClientApiError::TlsPinMismatch
         | ClientApiError::UnknownError => true,
         ClientApiError::EncryptFail => false,
         ClientApiError::Failure(fail) => {

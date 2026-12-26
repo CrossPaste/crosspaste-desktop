@@ -12,6 +12,7 @@ use crosspaste_core::dto::pairing_v3::{
     PairingCancelV3, PairingCommitAckV3, PairingCommitV3, PairingIntentV3, PairingOfferV3,
     PairingProofResponseV3, PairingProofV3, PairingQrIntentV3,
 };
+use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::net::sync_info_header;
 use crosspaste_crypto::SpkiSha256;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -21,7 +22,6 @@ use crate::net::HostAndPort;
 use crate::net::paste_client::{
     DEFAULT_TIMEOUT, PasteClient, PasteResponse, ResolvedProbeTarget, TlsProbeError,
 };
-use crate::net::sync_api::MAX_TRANSPORT_VERSION;
 use crate::net::sync_info_advertiser::SyncInfoAdvertiser;
 
 /// Port of Kotlin `PairingV3ClientApi.COMMIT_ADVERTISE_TIMEOUT`.
@@ -282,9 +282,7 @@ impl PairingV3Transport for PairingV3ClientApi {
                 Err(TlsProbeError::FallbackEligible(err)) => {
                     if self
                         .paste_client
-                        .secure_store()
-                        .peer_min_transport_version(&intent.target_app_instance_id)
-                        .is_ok_and(|v| v >= MAX_TRANSPORT_VERSION)
+                        .peer_uses_tls(&intent.target_app_instance_id)
                     {
                         return Err(err);
                     }
@@ -342,6 +340,19 @@ impl PairingV3Transport for PairingV3ClientApi {
                     observed_server_spki: Some(spki),
                 })
             } else {
+                if self
+                    .paste_client
+                    .peer_uses_tls(&intent.target_app_instance_id)
+                {
+                    tracing::warn!(
+                        peer = %intent.target_app_instance_id,
+                        "QR v3 intent aborted for ratcheted peer: missing server TLS SPKI"
+                    );
+                    return Err(ClientApiError::with_code(
+                        StandardErrorCode::UNTRUSTED_IDENTITY,
+                        "Ratcheted peer requires TLS SPKI in QR pairing",
+                    ));
+                }
                 let offer = request_json(self.post(intent, to, "qr/intent").await)?;
                 Ok(PairingIntentResponse {
                     offer,

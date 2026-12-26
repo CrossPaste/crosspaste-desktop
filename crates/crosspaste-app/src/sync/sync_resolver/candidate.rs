@@ -43,7 +43,10 @@ pub(super) fn is_self_endpoint(
     if local_port == 0 || port != local_port {
         return false;
     }
-    if let Ok(ip) = host.parse::<IpAddr>()
+    if let Ok(ip) = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
         && ip.is_loopback()
     {
         return true;
@@ -116,7 +119,7 @@ pub(super) fn should_probe_discovery_hint(
         || info.platform.is_extension()
         || !matches!(
             info.connect_state,
-            sync_state::DISCONNECTED | sync_state::CONNECTED
+            sync_state::DISCONNECTED | sync_state::CONNECTED | sync_state::UNVERIFIED
         )
         || !has_crypt_key
     {
