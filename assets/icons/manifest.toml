@@ -12,6 +12,13 @@ material_symbols_ref = "master"
 default_style = "rounded"
 
 # --- Material Symbols Rounded (Outlined) ---
+[icons.account_circle]
+source = "material"
+name = "account_circle"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
 [icons.add]
 source = "material"
 name = "add"
@@ -148,6 +155,13 @@ mode = "monochrome"
 [icons.close]
 source = "material"
 name = "close"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.cloud]
+source = "material"
+name = "cloud"
 style = "rounded"
 fill = false
 mode = "monochrome"
@@ -411,6 +425,13 @@ style = "rounded"
 fill = false
 mode = "monochrome"
 
+[icons.logout]
+source = "material"
+name = "logout"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
 [icons.mail]
 source = "material"
 name = "mail"
@@ -456,6 +477,13 @@ mode = "monochrome"
 [icons.percent]
 source = "material"
 name = "percent"
+style = "rounded"
+fill = false
+mode = "monochrome"
+
+[icons.person]
+source = "material"
+name = "person"
 style = "rounded"
 fill = false
 mode = "monochrome"

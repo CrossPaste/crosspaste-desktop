@@ -135,8 +135,9 @@ public enum MainWindowRoute
     CliTool,
     Plugins,
 
-    // Top bar utility route
+    // Top bar utility routes
     NotificationCenter,
+    Account,
 }
 
 public readonly record struct MainWindowRouteEntry(MainWindowRoute Route, string? Parameter = null);
@@ -167,6 +168,7 @@ public static class MainWindowRouteMetadata
         MainWindowRoute.CliTool => "command_line",
         MainWindowRoute.Plugins => "plugins",
         MainWindowRoute.NotificationCenter => "notification_center",
+        MainWindowRoute.Account => "account",
         _ => "settings",
     };
 
@@ -210,7 +212,20 @@ public sealed class MainWindowRouter
     public MainWindowRoute CurrentRoute => CurrentEntry.Route;
     public string? CurrentParameter => CurrentEntry.Parameter;
     public bool CanNavigateBack => _stack.Count > 1;
-    public MainWindowRoute SidebarRoot => MainWindowRouteMetadata.SidebarRoot(CurrentRoute);
+    public MainWindowRoute SidebarRoot
+    {
+        get
+        {
+            if ((CurrentRoute == MainWindowRoute.NotificationCenter
+                 || CurrentRoute == MainWindowRoute.Account)
+                && _stack.Count >= 2)
+            {
+                return MainWindowRouteMetadata.SidebarRoot(_stack[^2].Route);
+            }
+
+            return MainWindowRouteMetadata.SidebarRoot(CurrentRoute);
+        }
+    }
 
     public void Navigate(MainWindowRoute route, string? parameter = null)
     {

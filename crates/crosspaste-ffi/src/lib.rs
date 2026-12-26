@@ -6,6 +6,7 @@
 
 uniffi::setup_scaffolding!();
 
+mod account;
 mod card_display;
 mod devices;
 mod editor;
@@ -27,6 +28,7 @@ mod storage;
 mod theme;
 mod updates;
 
+pub use account::*;
 pub use card_display::*;
 pub use devices::*;
 pub use editor::*;

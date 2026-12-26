@@ -25,6 +25,9 @@ use crosspaste_storage::paste::{SourceIcon, SqlPasteDao, SqlPasteTagDao};
 use crosspaste_storage::path::UserDataPathProvider;
 use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 
+use crate::account::{
+    CloudDeviceKey, CloudSession, HttpCloudAccountClient, StateCloudSessionStore,
+};
 use crate::app_info_factory::create_app_info;
 use crate::bootstrap::Bootstrap;
 use crate::clean::DelayedDeleteCoordinator;
@@ -121,6 +124,8 @@ pub struct AppModule {
     paste: PasteSubsystem,
     sync: SyncSubsystem,
     control: ControlSubsystem,
+    cloud_session: Arc<CloudSession>,
+    cloud_startup_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl AppModule {
@@ -152,6 +157,16 @@ impl AppModule {
             SyncSubsystem::finalize(sync_core, &app_info, &storage, &paste, &bootstrap.config);
         let control =
             ControlSubsystem::new(&bootstrap, &app_info, &storage, &paste, &sync, image_writer);
+        let cloud_client = Arc::new(HttpCloudAccountClient::new(storage.config_manager.clone()));
+        let cloud_device_key = CloudDeviceKey::new(storage.secure_store.secure_key_pair().clone());
+        let cloud_session_store =
+            Arc::new(StateCloudSessionStore::new(storage.state_manager.clone()));
+        let cloud_session = CloudSession::new(
+            app_info.clone(),
+            cloud_client,
+            cloud_device_key,
+            cloud_session_store,
+        );
 
         Ok(Self {
             app_info,
@@ -159,11 +174,17 @@ impl AppModule {
             paste,
             sync,
             control,
+            cloud_session,
+            cloud_startup_task: None,
         })
     }
 
     pub fn pairing_protocol_v3_service(&self) -> &Arc<PairingProtocolV3Service> {
         &self.sync.pairing_protocol_v3_service
+    }
+
+    pub fn cloud_session(&self) -> &Arc<CloudSession> {
+        &self.cloud_session
     }
 
     pub fn sync_client_api(&self) -> &Arc<SyncClientApi> {
@@ -442,6 +463,12 @@ impl AppModule {
         self.control.spawn_plugin_init();
         self.control.start_mcp_if_enabled(&self.storage).await;
         self.control.start_pid_file()?;
+        if mode == LaunchMode::Gui {
+            let cloud_session = self.cloud_session.clone();
+            self.cloud_startup_task = Some(tokio::spawn(async move {
+                cloud_session.check_if_due().await;
+            }));
+        }
         Ok(sync_state)
     }
 
@@ -451,6 +478,10 @@ impl AppModule {
     /// closes the sessions near the start of shutdown, so the exit notices are sent before
     /// anything else, while the sessions and the server are still up.
     pub async fn shutdown(&mut self) {
+        if let Some(handle) = self.cloud_startup_task.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
         self.control.abort_plugin_init().await;
         self.paste.stop_background_tasks().await;
         self.sync.stop_qr_tokens();

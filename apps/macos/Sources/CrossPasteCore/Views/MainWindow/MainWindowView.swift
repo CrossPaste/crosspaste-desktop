@@ -10,6 +10,7 @@ public struct MainWindowView: View {
     @ObservedObject public var settingsStore: SettingsStore
     @ObservedObject public var shortcutsStore: ShortcutsStore
     @ObservedObject public var devicesStore: DevicesStore
+    @ObservedObject public var accountStore: AccountStore
     @ObservedObject public var storageStore: StorageStore
     @ObservedObject public var notificationStore: NotificationStore
     @ObservedObject public var updateStore: UpdateCheckStore
@@ -48,6 +49,7 @@ public struct MainWindowView: View {
         settingsStore: SettingsStore,
         shortcutsStore: ShortcutsStore? = nil,
         devicesStore: DevicesStore,
+        accountStore: AccountStore? = nil,
         storageStore: StorageStore? = nil,
         notificationStore: NotificationStore,
         updateStore: UpdateCheckStore? = nil,
@@ -72,6 +74,7 @@ public struct MainWindowView: View {
         self.settingsStore = settingsStore
         self.shortcutsStore = shortcutsStore ?? ShortcutsStore()
         self.devicesStore = devicesStore
+        self.accountStore = accountStore ?? AccountStore(localeStore: localeStore)
         self.storageStore = storageStore ?? StorageStore()
         self.notificationStore = notificationStore
         self.updateStore = updateStore ?? UpdateCheckStore()
@@ -117,6 +120,11 @@ public struct MainWindowView: View {
                 devicesStore: devicesStore
             )
 
+            AccountModalOverlay(
+                localeStore: localeStore,
+                accountStore: accountStore
+            )
+
             ShortcutsModalOverlay(
                 localeStore: localeStore,
                 shortcutsStore: shortcutsStore,
@@ -124,6 +132,8 @@ public struct MainWindowView: View {
                 isShowingStartupGrantPrompt: settingsStore.isShowingGrantAccessibilityPrompt(
                     hasBlockingModal: devicesStore.activeDialog != nil
                         || devicesStore.snapshot.unverifiedDevice != nil
+                        || accountStore.isSignInModalVisible
+                        || accountStore.snapshot.removedFromAccount
                         || storageStore.isMigrating
                         || updateStore.showUpdateDialog
                 ),
@@ -151,6 +161,7 @@ public struct MainWindowView: View {
                 settingsStore: settingsStore,
                 shortcutsStore: shortcutsStore,
                 devicesStore: devicesStore,
+                accountStore: accountStore,
                 storageStore: storageStore,
                 updateStore: updateStore,
                 notificationStore: notificationStore
@@ -383,6 +394,21 @@ public struct MainWindowView: View {
 
             Spacer()
 
+            // Account sign-in / avatar entry (left of notification bell)
+            AccountTopBarButton(
+                localeStore: localeStore,
+                accountStore: accountStore,
+                isAccountRouteOpen: router.currentRoute == .account,
+                onOpenSignIn: {
+                    onUserNavigation()
+                    accountStore.openSignInModal()
+                },
+                onOpenAccount: {
+                    onUserNavigation()
+                    router.navigate(to: .account)
+                }
+            )
+
             // Notification center bell button (mirrors Kotlin `MainWindow.kt`)
             let notificationCenterOpen = router.currentRoute == .notificationCenter
             Button {
@@ -552,6 +578,12 @@ public struct MainWindowView: View {
             NotificationCenterView(
                 localeStore: localeStore,
                 notificationStore: notificationStore
+            )
+        case .account:
+            AccountView(
+                localeStore: localeStore,
+                accountStore: accountStore,
+                router: router
             )
         case .importData:
             ImportRouteView(

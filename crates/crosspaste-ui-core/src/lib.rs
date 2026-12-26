@@ -8,6 +8,7 @@
 //!   subscriptions with generation-guarded out-of-order slow-query discarding.
 //! - [`AppHost::copy_paste`] and [`AppHost::paste_selected`]: clipboard write / paste commands.
 
+pub mod account;
 pub mod card_display;
 pub mod changelog;
 pub mod cli_tool;
@@ -43,6 +44,14 @@ pub mod theme;
 pub mod updates;
 pub mod virtual_strip;
 
+pub use account::{
+    ACCOUNT_EMAIL_CODE_LENGTH, ACCOUNT_MAX_DEVICES, AccountActionOutcome, AccountCloudPlan,
+    AccountDeviceViewModel, AccountIdentityViewModel, AccountListener, AccountService,
+    AccountSnapshot, AccountSubscriptionHandle, EmailCodeStartOutcome, account_avatar_initial,
+    account_format_date_utc, account_format_storage_usage, account_is_valid_email,
+    account_is_valid_email_code, account_normalize_email, account_plan_i18n_key,
+    account_platform_display_name, account_platform_icon_kind, account_sanitize_email_code,
+};
 pub use card_display::{
     AnimatedFrameSamplingPlan, BoundedDisplayText, CARD_DRAG_PREVIEW_OPACITY,
     CARD_DRAG_PREVIEW_SCALE, CARD_DRAG_SOURCE_DIM_OPACITY, CARD_DRAG_SOURCE_SCALE,
