@@ -19,12 +19,14 @@
 //! caller do; the largest is a 16 MiB file chunk.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use axum::body::Bytes;
 
 use crosspaste_core::dto::pull::{FILE_PULL_PATH, ICON_PULL_PREFIX};
 use crosspaste_core::dto::push::{
@@ -139,6 +141,10 @@ pub struct PasteClient {
     unpinned_tls_client: reqwest::Client,
     dns_resolver: Arc<DnsResolverFn>,
     peer_tls_clients: Mutex<PeerTlsPool>,
+    /// Legacy v3 peers that rejected an unencrypted request with `DECRYPT_FAIL` because their
+    /// local `enableEncryptSync` requires encrypted transport (Kotlin `#5355`). Shared across
+    /// pull, push, and live paste delivery so all routes skip extra plaintext round-trips.
+    encrypted_peers: Mutex<HashSet<String>>,
 }
 
 impl PasteClient {
@@ -178,6 +184,7 @@ impl PasteClient {
                 revision,
                 clients: HashMap::new(),
             }),
+            encrypted_peers: Mutex::default(),
         }
     }
 
@@ -344,6 +351,18 @@ impl PasteClient {
         to.url_for_tls(path, self.peer_uses_tls(peer_app_instance_id))
     }
 
+    /// Returns whether `peer_app_instance_id` previously required application-layer encryption on
+    /// a non-TLS v3 transport (`#5355`).
+    pub(crate) fn peer_requires_encrypt_sync(&self, peer_app_instance_id: &str) -> bool {
+        lock(&self.encrypted_peers).contains(peer_app_instance_id)
+    }
+
+    /// Remembers that `peer_app_instance_id` requires application-layer encryption on non-TLS
+    /// transports so subsequent pull, push, and live paste calls skip the plaintext round-trip.
+    pub(crate) fn remember_peer_requires_encrypt_sync(&self, peer_app_instance_id: &str) {
+        lock(&self.encrypted_peers).insert(peer_app_instance_id.to_owned());
+    }
+
     /// Evicts any pooled pinned-TLS HTTP clients for `peer_app_instance_id` immediately so rotated
     /// pins never reuse connections opened under a previous server SPKI.
     pub(crate) fn invalidate_peer_tls_pool(&self, peer_app_instance_id: &str) {
@@ -508,7 +527,7 @@ impl PasteClient {
             .timeout(timeout);
         self.send(
             request,
-            Some((json, "application/json")),
+            Some((Bytes::from(json), "application/json")),
             target,
             use_tls,
             response_limit,
@@ -521,6 +540,28 @@ impl PasteClient {
     pub async fn post_binary(
         &self,
         bytes: Vec<u8>,
+        content_type: &'static str,
+        target: Target<'_>,
+        url: &str,
+        timeout: Duration,
+        headers: HeaderMap,
+    ) -> ClientApiResult<PasteResponse> {
+        self.post_binary_bytes(
+            Bytes::from(bytes),
+            content_type,
+            target,
+            url,
+            timeout,
+            headers,
+        )
+        .await
+    }
+
+    /// Reference-counted counterpart to [`Self::post_binary`] so encrypted retry paths can resend
+    /// large file chunks without copying the payload buffer.
+    pub(crate) async fn post_binary_bytes(
+        &self,
+        bytes: Bytes,
         content_type: &'static str,
         target: Target<'_>,
         url: &str,
@@ -558,8 +599,14 @@ impl PasteClient {
         })?;
         let client = self.plaintext_client_for_probe(resolved)?;
         let request = client.post(url).headers(headers).timeout(timeout);
-        self.send(request, Some((json, "application/json")), None, false, None)
-            .await
+        self.send(
+            request,
+            Some((Bytes::from(json), "application/json")),
+            None,
+            false,
+            None,
+        )
+        .await
     }
 
     pub async fn get(
@@ -1007,7 +1054,7 @@ impl PasteClient {
     async fn send(
         &self,
         mut request: RequestBuilder,
-        body: Option<(Vec<u8>, &'static str)>,
+        body: Option<(Bytes, &'static str)>,
         target: Option<Target<'_>>,
         use_tls: bool,
         response_limit: Option<usize>,
@@ -1022,11 +1069,16 @@ impl PasteClient {
             }
         }
         if let Some((bytes, content_type)) = body {
-            let (body, content_type) = match &processor {
-                Some(processor) => (processor.encrypt(&bytes), "application/json"),
-                None => (bytes, content_type),
-            };
-            request = request.header(CONTENT_TYPE, content_type).body(body);
+            match &processor {
+                Some(processor) => {
+                    request = request
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(processor.encrypt(&bytes));
+                }
+                None => {
+                    request = request.header(CONTENT_TYPE, content_type).body(bytes);
+                }
+            }
         }
         let response = request.send().await.map_err(classify)?;
         let url = response.url().to_string();

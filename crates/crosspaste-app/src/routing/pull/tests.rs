@@ -16,7 +16,8 @@ use super::*;
 use crate::net::HostAndPort;
 use crate::net::client_api::pull::PullClientApi;
 use crate::net::paste_client::{
-    DEFAULT_TIMEOUT, HEADER_APP_INSTANCE_ID, HEADER_SECURE, PasteClient, Target,
+    DEFAULT_TIMEOUT, HEADER_APP_INSTANCE_ID, HEADER_SECURE, HEADER_TARGET_APP_INSTANCE_ID,
+    PasteClient, Target,
 };
 use crate::net::plugin::server_encryption::server_encryption;
 use crate::sync::test_support::{Device, LOOPBACK, serve, wait_until};
@@ -955,6 +956,11 @@ async fn encrypted_pull_enforcement_rejects_plaintext_and_client_retries_and_cac
             Some(paste_state::LOADED),
         )
         .unwrap();
+    let icon_bytes = b"encrypted-pull-icon-bytes".to_vec();
+    SourceIcon::new(dao.user_data_path_provider(), LOCAL, "SecretApp")
+        .unwrap()
+        .store(&icon_bytes)
+        .unwrap();
 
     let plaintext_hits = Arc::new(AtomicUsize::new(0));
     let plaintext_hits_counter = plaintext_hits.clone();
@@ -987,27 +993,83 @@ async fn encrypted_pull_enforcement_rejects_plaintext_and_client_retries_and_cac
     let port = server.start().await.unwrap();
     let addr = HostAndPort::new("127.0.0.1", port);
 
-    // Unencrypted direct requests to all 4 routes are rejected with DECRYPT_FAIL.
+    // Unencrypted direct requests to all 5 pull routes (including GET /pull/icon/{source}, both
+    // with and without targetAppInstanceId) are rejected with DECRYPT_FAIL.
     let plain_http = reqwest::Client::builder().no_proxy().build().unwrap();
-    for path in [
-        "pull/pasteBatch?limit=10",
-        "pull/pasteBatchById?afterId=0&limit=10",
-        "pull/paste",
+    for (path, send_target) in [
+        ("pull/pasteBatch?limit=10", true),
+        ("pull/pasteBatchById?afterId=0&limit=10", true),
+        ("pull/paste", true),
+        ("pull/icon/SecretApp", true),
+        ("pull/icon/SecretApp", false),
     ] {
-        let resp = plain_http
+        let mut req = plain_http
             .get(addr.url(path))
-            .header(HEADER_APP_INSTANCE_ID, CALLER)
-            .header(HEADER_TARGET_APP_INSTANCE_ID, LOCAL)
-            .send()
-            .await
-            .unwrap();
+            .header(HEADER_APP_INSTANCE_ID, CALLER);
+        if send_target {
+            req = req.header(HEADER_TARGET_APP_INSTANCE_ID, LOCAL);
+        }
+        let resp = req.send().await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
         let fail: crosspaste_core::net::fail::FailResponse = resp.json().await.unwrap();
         assert_eq!(fail.error_code, StandardErrorCode::DECRYPT_FAIL.code());
     }
+    let plain_file_resp = plain_http
+        .post(addr.url("pull/file"))
+        .header(HEADER_APP_INSTANCE_ID, CALLER)
+        .header(HEADER_TARGET_APP_INSTANCE_ID, LOCAL)
+        .json(&PullFileRequest {
+            id: file_id,
+            chunk_index: 0,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plain_file_resp.status(), StatusCode::BAD_REQUEST);
+    let plain_file_fail: crosspaste_core::net::fail::FailResponse =
+        plain_file_resp.json().await.unwrap();
+    assert_eq!(
+        plain_file_fail.error_code,
+        StandardErrorCode::DECRYPT_FAIL.code()
+    );
+
+    // PullClientApi::pull_icon with local encrypt_sync = false transparently retries with
+    // encryption on DECRYPT_FAIL, caches the peer, and skips plaintext on subsequent icon pulls.
+    plaintext_hits.store(0, Ordering::SeqCst);
+    let icon_first_client = PullClientApi::new(
+        Arc::new(PasteClient::new(
+            CALLER.into(),
+            client_dev.secure_store.clone(),
+        )),
+        false,
+    );
+    assert_eq!(
+        icon_first_client
+            .pull_icon("SecretApp", LOCAL, &addr)
+            .await
+            .unwrap(),
+        icon_bytes
+    );
+    assert_eq!(
+        plaintext_hits.load(Ordering::SeqCst),
+        1,
+        "first pull_icon tries plaintext once then retries encrypted"
+    );
+    assert_eq!(
+        icon_first_client
+            .pull_icon("SecretApp", LOCAL, &addr)
+            .await
+            .unwrap(),
+        icon_bytes
+    );
+    assert_eq!(
+        plaintext_hits.load(Ordering::SeqCst),
+        1,
+        "cached encrypted peer must skip plaintext round-trip on subsequent icon pulls"
+    );
 
     // PullClientApi with local encrypt_sync = false transparently retries with encryption on
-    // DECRYPT_FAIL, caches the peer, and skips plaintext on subsequent pulls/file chunks.
+    // DECRYPT_FAIL, caches the peer, and skips plaintext on subsequent pulls/file chunks/icons.
     plaintext_hits.store(0, Ordering::SeqCst);
     let paste_client = Arc::new(PasteClient::new(
         CALLER.into(),
@@ -1028,7 +1090,7 @@ async fn encrypted_pull_enforcement_rejects_plaintext_and_client_retries_and_cac
         "first pull tries plaintext once then retries encrypted"
     );
 
-    // Subsequent file chunk pull goes straight to encrypted (no extra plaintext round-trip).
+    // Subsequent file chunk and icon pulls go straight to encrypted (no extra plaintext round-trip).
     let chunk = pull_client
         .pull_file_chunk(
             &PullFileRequest {
@@ -1042,6 +1104,13 @@ async fn encrypted_pull_enforcement_rejects_plaintext_and_client_retries_and_cac
         .await
         .unwrap();
     assert_eq!(chunk, file_bytes);
+    assert_eq!(
+        pull_client
+            .pull_icon("SecretApp", LOCAL, &addr)
+            .await
+            .unwrap(),
+        icon_bytes
+    );
     assert_eq!(
         plaintext_hits.load(Ordering::SeqCst),
         1,

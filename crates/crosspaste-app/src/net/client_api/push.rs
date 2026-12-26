@@ -1,8 +1,10 @@
 //! Kotlin `PushClientApi` for preparing, uploading and completing a file push.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Bytes;
 use crosspaste_core::dto::push::{
     FILE_PUSH_PATH, ICON_PUSH_PREFIX, PUSH_COMPLETE_PATH, PUSH_PREPARE_PATH, PushCompleteResponse,
     PushPrepareResponse, headers,
@@ -50,6 +52,49 @@ impl PushClientApi {
             .map_or(self.encrypt_sync, |m| m.current().sync.enable_encrypt_sync)
     }
 
+    fn should_encrypt(&self, peer: &str, use_tls: bool) -> bool {
+        !use_tls && (self.encrypt_sync() || self.paste_client.peer_requires_encrypt_sync(peer))
+    }
+
+    fn is_decrypt_fail(error: &ClientApiError) -> bool {
+        error.error_code() == Some(Code::DECRYPT_FAIL.code())
+    }
+
+    /// Executes a push HTTP call and, if a legacy v3 peer rejects an unencrypted request with
+    /// `DECRYPT_FAIL` because its local `enableEncryptSync` is enabled (`#5355`), retries once
+    /// with encryption and caches the peer on [`PasteClient`].
+    async fn send_with_encrypt_retry<T, F, Fut>(
+        &self,
+        peer: &str,
+        use_tls: bool,
+        mut send: F,
+    ) -> ClientApiResult<T>
+    where
+        F: FnMut(bool) -> Fut,
+        Fut: Future<Output = ClientApiResult<T>>,
+    {
+        let encrypted = self.should_encrypt(peer, use_tls);
+        match send(encrypted).await {
+            Ok(value) => Ok(value),
+            Err(err) if !use_tls && !encrypted && Self::is_decrypt_fail(&err) => {
+                match send(true).await {
+                    Ok(value) => {
+                        self.paste_client.remember_peer_requires_encrypt_sync(peer);
+                        Ok(value)
+                    }
+                    Err(ClientApiError::EncryptFail) => Err(err),
+                    Err(retry_err) => {
+                        if !Self::is_decrypt_fail(&retry_err) {
+                            self.paste_client.remember_peer_requires_encrypt_sync(peer);
+                        }
+                        Err(retry_err)
+                    }
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn with_chunk_timeout(mut self, timeout: Duration) -> Self {
         self.chunk_timeout = timeout;
@@ -82,21 +127,29 @@ impl PushClientApi {
         {
             request_headers.insert(RELAY_SEEN_HEADER, value);
         }
-        request_json(
-            self.paste_client
-                .post_push_json(
-                    paste,
-                    self.target(peer),
-                    &self.paste_client.peer_url(
-                        peer,
-                        address,
-                        PUSH_PREPARE_PATH.trim_start_matches('/'),
-                    ),
-                    DEFAULT_TIMEOUT,
-                    request_headers,
+        let use_tls = self.paste_client.peer_uses_tls(peer);
+        let url = address.url_for_tls(PUSH_PREPARE_PATH.trim_start_matches('/'), use_tls);
+        self.send_with_encrypt_retry(peer, use_tls, |secure| {
+            let headers = request_headers.clone();
+            let url = url.clone();
+            async move {
+                request_json(
+                    self.paste_client
+                        .post_push_json(
+                            paste,
+                            Target {
+                                app_instance_id: peer,
+                                secure,
+                            },
+                            &url,
+                            DEFAULT_TIMEOUT,
+                            headers,
+                        )
+                        .await,
                 )
-                .await,
-        )
+            }
+        })
+        .await
     }
 
     pub async fn push_chunk(
@@ -109,22 +162,32 @@ impl PushClientApi {
     ) -> ClientApiResult<()> {
         let mut request_headers = session_headers(session)?;
         request_headers.insert(headers::CHUNK_INDEX, index.into());
-        request_unit(
-            self.paste_client
-                .post_binary(
-                    bytes,
-                    "application/octet-stream",
-                    self.target(peer),
-                    &self.paste_client.peer_url(
-                        peer,
-                        address,
-                        FILE_PUSH_PATH.trim_start_matches('/'),
-                    ),
-                    self.chunk_timeout,
-                    request_headers,
+        let use_tls = self.paste_client.peer_uses_tls(peer);
+        let url = address.url_for_tls(FILE_PUSH_PATH.trim_start_matches('/'), use_tls);
+        let payload = Bytes::from(bytes);
+        self.send_with_encrypt_retry(peer, use_tls, |secure| {
+            let headers = request_headers.clone();
+            let url = url.clone();
+            let payload = payload.clone();
+            async move {
+                request_unit(
+                    self.paste_client
+                        .post_binary_bytes(
+                            payload,
+                            "application/octet-stream",
+                            Target {
+                                app_instance_id: peer,
+                                secure,
+                            },
+                            &url,
+                            self.chunk_timeout,
+                            headers,
+                        )
+                        .await,
                 )
-                .await,
-        )
+            }
+        })
+        .await
     }
 
     pub async fn notify_file_pull(
@@ -150,21 +213,29 @@ impl PushClientApi {
         {
             request_headers.insert(RELAY_SEEN_HEADER, value);
         }
-        request_unit(
-            self.paste_client
-                .post_push_json(
-                    paste,
-                    self.target(peer),
-                    &self.paste_client.peer_url(
-                        peer,
-                        address,
-                        PUSH_PREPARE_PATH.trim_start_matches('/'),
-                    ),
-                    NOTIFY_TIMEOUT,
-                    request_headers,
+        let use_tls = self.paste_client.peer_uses_tls(peer);
+        let url = address.url_for_tls(PUSH_PREPARE_PATH.trim_start_matches('/'), use_tls);
+        self.send_with_encrypt_retry(peer, use_tls, |secure| {
+            let headers = request_headers.clone();
+            let url = url.clone();
+            async move {
+                request_unit(
+                    self.paste_client
+                        .post_push_json(
+                            paste,
+                            Target {
+                                app_instance_id: peer,
+                                secure,
+                            },
+                            &url,
+                            NOTIFY_TIMEOUT,
+                            headers,
+                        )
+                        .await,
                 )
-                .await,
-        )
+            }
+        })
+        .await
     }
 
     pub async fn complete_push(
@@ -173,22 +244,31 @@ impl PushClientApi {
         peer: &str,
         address: &HostAndPort,
     ) -> ClientApiResult<PushCompleteResponse> {
-        request_json(
-            self.paste_client
-                .post_binary(
-                    Vec::new(),
-                    "application/json",
-                    self.target(peer),
-                    &self.paste_client.peer_url(
-                        peer,
-                        address,
-                        PUSH_COMPLETE_PATH.trim_start_matches('/'),
-                    ),
-                    COMPLETE_TIMEOUT,
-                    session_headers(session)?,
+        let request_headers = session_headers(session)?;
+        let use_tls = self.paste_client.peer_uses_tls(peer);
+        let url = address.url_for_tls(PUSH_COMPLETE_PATH.trim_start_matches('/'), use_tls);
+        self.send_with_encrypt_retry(peer, use_tls, |secure| {
+            let headers = request_headers.clone();
+            let url = url.clone();
+            async move {
+                request_json(
+                    self.paste_client
+                        .post_binary_bytes(
+                            Bytes::new(),
+                            "application/json",
+                            Target {
+                                app_instance_id: peer,
+                                secure,
+                            },
+                            &url,
+                            COMPLETE_TIMEOUT,
+                            headers,
+                        )
+                        .await,
                 )
-                .await,
-        )
+            }
+        })
+        .await
     }
 
     pub async fn push_icon(
@@ -198,38 +278,40 @@ impl PushClientApi {
         peer: &str,
         address: &HostAndPort,
     ) -> ClientApiResult<()> {
-        let mut url = Url::parse(&self.paste_client.peer_url(
-            peer,
-            address,
-            ICON_PUSH_PREFIX.trim_matches('/'),
-        ))
-        .map_err(|error| {
-            ClientApiError::with_code(Code::PUSH_CHUNK_UPLOAD_FAIL, error.to_string())
-        })?;
+        let use_tls = self.paste_client.peer_uses_tls(peer);
+        let mut url = Url::parse(&address.url_for_tls(ICON_PUSH_PREFIX.trim_matches('/'), use_tls))
+            .map_err(|error| {
+                ClientApiError::with_code(Code::PUSH_CHUNK_UPLOAD_FAIL, error.to_string())
+            })?;
         url.path_segments_mut()
             .map_err(|()| {
                 ClientApiError::with_code(Code::PUSH_CHUNK_UPLOAD_FAIL, "Invalid icon URL")
             })?
             .push(source);
-        request_unit(
-            self.paste_client
-                .post_binary(
-                    bytes,
-                    "application/octet-stream",
-                    self.target(peer),
-                    url.as_str(),
-                    ICON_TIMEOUT,
-                    HeaderMap::new(),
+        let url = url.to_string();
+        let payload = Bytes::from(bytes);
+        self.send_with_encrypt_retry(peer, use_tls, |secure| {
+            let url = url.clone();
+            let payload = payload.clone();
+            async move {
+                request_unit(
+                    self.paste_client
+                        .post_binary_bytes(
+                            payload,
+                            "application/octet-stream",
+                            Target {
+                                app_instance_id: peer,
+                                secure,
+                            },
+                            &url,
+                            ICON_TIMEOUT,
+                            HeaderMap::new(),
+                        )
+                        .await,
                 )
-                .await,
-        )
-    }
-
-    fn target<'a>(&self, peer: &'a str) -> Target<'a> {
-        Target {
-            app_instance_id: peer,
-            secure: !self.paste_client.peer_uses_tls(peer) && self.encrypt_sync(),
-        }
+            }
+        })
+        .await
     }
 }
 

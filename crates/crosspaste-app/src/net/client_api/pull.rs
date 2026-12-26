@@ -1,7 +1,6 @@
 //! Paste-record and file chunk requests from Kotlin `PullClientApi`.
 
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crosspaste_core::dto::pull::{FILE_PULL_PATH, ICON_PULL_PREFIX, PullFileRequest};
@@ -24,10 +23,6 @@ pub struct PullClientApi {
     paste_client: Arc<PasteClient>,
     encrypt_sync: bool,
     config_manager: Option<Arc<crate::config::ConfigManager>>,
-    /// Peers that rejected an unencrypted pull with `DECRYPT_FAIL` because their local
-    /// `enableEncryptSync` requires encrypted transport (Kotlin `#5355`). Cached per peer so
-    /// subsequent pulls/file chunks skip the plaintext round-trip.
-    encrypted_peers: Mutex<HashSet<String>>,
 }
 
 impl PullClientApi {
@@ -36,7 +31,6 @@ impl PullClientApi {
             paste_client,
             encrypt_sync,
             config_manager: None,
-            encrypted_peers: Mutex::default(),
         }
     }
 
@@ -51,26 +45,44 @@ impl PullClientApi {
             .map_or(self.encrypt_sync, |m| m.current().sync.enable_encrypt_sync)
     }
 
-    fn should_encrypt(&self, peer: &str) -> bool {
-        if self.paste_client.peer_uses_tls(peer) {
-            return false;
-        }
-        self.encrypt_sync() || crate::concurrency::lock(&self.encrypted_peers).contains(peer)
+    fn should_encrypt(&self, peer: &str, use_tls: bool) -> bool {
+        !use_tls && (self.encrypt_sync() || self.paste_client.peer_requires_encrypt_sync(peer))
     }
 
     fn remember_encrypted_peer(&self, peer: &str) {
-        crate::concurrency::lock(&self.encrypted_peers).insert(peer.to_owned());
+        self.paste_client.remember_peer_requires_encrypt_sync(peer);
     }
 
     fn is_decrypt_fail(error: &ClientApiError) -> bool {
         error.error_code() == Some(Code::DECRYPT_FAIL.code())
     }
 
+    fn resolve_retry_result<T>(
+        &self,
+        peer: &str,
+        first_err: ClientApiError,
+        retry: ClientApiResult<T>,
+    ) -> ClientApiResult<T> {
+        match retry {
+            Ok(value) => {
+                self.remember_encrypted_peer(peer);
+                Ok(value)
+            }
+            Err(ClientApiError::EncryptFail) => Err(first_err),
+            Err(err) => {
+                if !Self::is_decrypt_fail(&err) {
+                    self.remember_encrypted_peer(peer);
+                }
+                Err(err)
+            }
+        }
+    }
+
     async fn send_file_chunk(
         &self,
         request: &PullFileRequest,
         peer: &str,
-        address: &HostAndPort,
+        url: &str,
         secure: bool,
     ) -> ClientApiResult<crate::net::paste_client::PasteResponse> {
         let target = Target {
@@ -82,11 +94,7 @@ impl PullClientApi {
                 .post_json(
                     request,
                     Some(target),
-                    &self.paste_client.peer_url(
-                        peer,
-                        address,
-                        FILE_PULL_PATH.trim_start_matches('/'),
-                    ),
+                    url,
                     CHUNK_TIMEOUT,
                     HeaderMap::new(),
                     Some(if target.secure {
@@ -107,15 +115,13 @@ impl PullClientApi {
         expected_size: usize,
     ) -> ClientApiResult<Vec<u8>> {
         let use_tls = self.paste_client.peer_uses_tls(peer);
-        let encrypted = self.should_encrypt(peer);
-        let response = match self
-            .send_file_chunk(request, peer, address, encrypted)
-            .await
-        {
+        let url = address.url_for_tls(FILE_PULL_PATH.trim_start_matches('/'), use_tls);
+        let encrypted = self.should_encrypt(peer, use_tls);
+        let response = match self.send_file_chunk(request, peer, &url, encrypted).await {
             Ok(response) => response,
             Err(err) if !use_tls && !encrypted && Self::is_decrypt_fail(&err) => {
-                self.remember_encrypted_peer(peer);
-                self.send_file_chunk(request, peer, address, true).await?
+                let retry = self.send_file_chunk(request, peer, &url, true).await;
+                self.resolve_retry_result(peer, err, retry)?
             }
             Err(err) => return Err(err),
         };
@@ -137,33 +143,53 @@ impl PullClientApi {
         Ok(response.body)
     }
 
+    async fn send_icon_pull(
+        &self,
+        url: Url,
+        peer: &str,
+        secure: bool,
+        limit: usize,
+    ) -> ClientApiResult<crate::net::paste_client::PasteResponse> {
+        let target = Target {
+            app_instance_id: peer,
+            secure,
+        };
+        // Allow framing overhead from short Kotlin records, as on the file pull route.
+        let wire_limit = if target.secure { 2 * limit } else { limit };
+        check_response(
+            self.paste_client
+                .get_bounded(target, url, CHUNK_TIMEOUT, wire_limit)
+                .await,
+        )
+    }
+
     pub async fn pull_icon(
         &self,
         source: &str,
         peer: &str,
         address: &HostAndPort,
     ) -> ClientApiResult<Vec<u8>> {
-        let mut url = Url::parse(&self.paste_client.peer_url(
-            peer,
-            address,
-            ICON_PULL_PREFIX.trim_matches('/'),
-        ))
-        .map_err(|error| ClientApiError::with_code(Code::PULL_ICON_TASK_FAIL, error.to_string()))?;
+        let use_tls = self.paste_client.peer_uses_tls(peer);
+        let mut url = Url::parse(&address.url_for_tls(ICON_PULL_PREFIX.trim_matches('/'), use_tls))
+            .map_err(|error| {
+                ClientApiError::with_code(Code::PULL_ICON_TASK_FAIL, error.to_string())
+            })?;
         url.path_segments_mut()
             .map_err(|()| ClientApiError::with_code(Code::PULL_ICON_TASK_FAIL, "Invalid icon URL"))?
             .push(source);
-        let target = Target {
-            app_instance_id: peer,
-            secure: self.should_encrypt(peer),
-        };
         let limit = MAX_ICON_SIZE as usize;
-        // Allow framing overhead from short Kotlin records, as on the file pull route.
-        let wire_limit = if target.secure { 2 * limit } else { limit };
-        let response = check_response(
-            self.paste_client
-                .get_bounded(target, url, CHUNK_TIMEOUT, wire_limit)
-                .await,
-        )?;
+        let encrypted = self.should_encrypt(peer, use_tls);
+        let response = match self
+            .send_icon_pull(url.clone(), peer, encrypted, limit)
+            .await
+        {
+            Ok(response) => response,
+            Err(err) if !use_tls && !encrypted && Self::is_decrypt_fail(&err) => {
+                let retry = self.send_icon_pull(url, peer, true, limit).await;
+                self.resolve_retry_result(peer, err, retry)?
+            }
+            Err(err) => return Err(err),
+        };
         if !has_content_type(&response.headers, "application/octet-stream")
             || !(1..=limit).contains(&response.body.len())
         {
@@ -190,7 +216,7 @@ impl PullClientApi {
         };
         let use_tls = self.paste_client.peer_uses_tls(peer);
         let url = address.url_for_tls(&path, use_tls);
-        let encrypted = self.should_encrypt(peer);
+        let encrypted = self.should_encrypt(peer, use_tls);
         let first = request_json(
             self.paste_client
                 .get(
@@ -205,8 +231,7 @@ impl PullClientApi {
         );
         match first {
             Err(err) if !use_tls && !encrypted && Self::is_decrypt_fail(&err) => {
-                self.remember_encrypted_peer(peer);
-                request_json(
+                let retry = request_json(
                     self.paste_client
                         .get(
                             Some(Target {
@@ -217,7 +242,8 @@ impl PullClientApi {
                             DEFAULT_TIMEOUT,
                         )
                         .await,
-                )
+                );
+                self.resolve_retry_result(peer, err, retry)
             }
             other => other,
         }

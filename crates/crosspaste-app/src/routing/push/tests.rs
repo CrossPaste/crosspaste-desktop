@@ -17,8 +17,9 @@ use crate::config::{AppConfig, PasteSyncConfig};
 use crate::net::HostAndPort;
 use crate::net::client_api::pull::PullClientApi;
 use crate::net::client_api::push::PushClientApi;
-use crate::net::paste_client::PasteClient;
-use crate::net::paste_client::{HEADER_APP_INSTANCE_ID, HEADER_SECURE};
+use crate::net::paste_client::{
+    HEADER_APP_INSTANCE_ID, HEADER_SECURE, HEADER_TARGET_APP_INSTANCE_ID, PasteClient,
+};
 use crate::routing::paste::paste_routing;
 use crate::routing::pull::{PullRouting, pull_routing};
 use crate::sync::file_push_service::{FilePushService, FileSendOutcome};
@@ -1332,4 +1333,383 @@ async fn push_sanitizes_cross_os_names_and_case_collisions_preserving_sender_chu
         .collect();
     cafe_bodies.sort();
     assert_eq!(cafe_bodies, vec![b"NFC".to_vec(), b"NFD".to_vec()]);
+}
+
+#[tokio::test]
+async fn encrypted_push_enforcement_rejects_plaintext_and_client_retries_and_caches() {
+    use crate::config::ConfigManager;
+
+    let receiver = Device::new("receiver");
+    let sender = Device::new("sender");
+    receiver.pair(&sender);
+    receiver.know_as(sender.id(), 1, Vec::new(), sync_state::CONNECTED, None);
+
+    let recv_storage = tempfile::tempdir().unwrap();
+    let recv_paths = Arc::new(UserDataPathProvider::new(recv_storage.path().into()));
+    let recv_dao = Arc::new(SqlPasteDao::new(
+        receiver.app_info.clone(),
+        receiver.database.clone(),
+        recv_paths.clone(),
+    ));
+    let mut cfg = AppConfig::default();
+    cfg.sync.enable_encrypt_sync = true;
+    let config_manager = Arc::new(ConfigManager::for_user_dir(
+        recv_storage.path(),
+        cfg.clone(),
+    ));
+    let sessions = Arc::new(PushSessionManager::new(
+        recv_dao.clone(),
+        recv_paths.clone(),
+        receiver.secure_store.secure_key_pair().clone(),
+        &cfg,
+    ));
+    let manager = receiver.sync_manager();
+    manager.start();
+    wait_until(|| manager.get_sync_handler(sender.id()).is_some()).await;
+
+    let plaintext_hits = Arc::new(AtomicUsize::new(0));
+    let plaintext_hits_counter = plaintext_hits.clone();
+    let routes = paste_routing(Arc::new(
+        PasteRouting::new(
+            receiver.id().into(),
+            manager.clone(),
+            recv_dao.clone(),
+            8,
+            sessions.clone(),
+        )
+        .with_config_manager(config_manager.clone()),
+    ))
+    .layer(axum::middleware::from_fn(
+        move |req: Request, next: axum::middleware::Next| {
+            let hits = plaintext_hits_counter.clone();
+            async move {
+                if req.headers().get(HEADER_SECURE).is_none() {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                }
+                next.run(req).await
+            }
+        },
+    ));
+    let server = receiver.serve_routes(manager.clone(), routes).await;
+    let address = HostAndPort::new(LOOPBACK, server.port);
+
+    // Prepare source file and source icon on the sender side.
+    let src_storage = tempfile::tempdir().unwrap();
+    let src_paths = Arc::new(UserDataPathProvider::new(src_storage.path().into()));
+    let payload = b"encrypted-push-payload-bytes".to_vec();
+    let src_file_dir = src_storage.path().join("src-files");
+    fs::create_dir_all(&src_file_dir).unwrap();
+    fs::write(src_file_dir.join("doc.bin"), &payload).unwrap();
+    let files_item = create::files(
+        Vec::new(),
+        Some(src_file_dir.to_str().unwrap().into()),
+        vec!["doc.bin".into()],
+        [(
+            "doc.bin".into(),
+            FileInfoTree::File {
+                size: payload.len() as i64,
+                hash: "doc.bin".into(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        None,
+    );
+    let mut push_paste = PasteData {
+        id: 101,
+        app_instance_id: sender.id().into(),
+        paste_type: PasteType::FILE.code,
+        size: files_item.size,
+        hash: files_item.hash.clone(),
+        source: Some("Notes".into()),
+        paste_appear_item: Some(PasteItem::Files(files_item)),
+        ..PasteData::default()
+    };
+    let icon_bytes = b"encrypted-push-icon".to_vec();
+    SourceIcon::new(&src_paths, sender.id(), "Notes")
+        .unwrap()
+        .store(&icon_bytes)
+        .unwrap();
+
+    // 1. Direct plaintext requests to all 4 push routes are rejected with DECRYPT_FAIL.
+    let plain_http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let prepare_resp = plain_http
+        .post(address.url("sync/paste"))
+        .header(HEADER_APP_INSTANCE_ID, sender.id())
+        .header(HEADER_TARGET_APP_INSTANCE_ID, receiver.id())
+        .header(headers::SYNC_MODE, headers::SYNC_MODE_PUSH)
+        .json(&push_paste)
+        .send()
+        .await
+        .unwrap();
+    assert_error(prepare_resp, Code::DECRYPT_FAIL).await;
+
+    let chunk_resp = plain_http
+        .post(address.url("sync/file/push"))
+        .header(HEADER_APP_INSTANCE_ID, sender.id())
+        .header(HEADER_TARGET_APP_INSTANCE_ID, receiver.id())
+        .header(headers::PASTE_ID, 1)
+        .header(headers::SESSION_TOKEN, "tok")
+        .header(headers::CHUNK_INDEX, 0)
+        .body(payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_error(chunk_resp, Code::DECRYPT_FAIL).await;
+
+    let complete_resp = plain_http
+        .post(address.url("sync/paste/push/complete"))
+        .header(HEADER_APP_INSTANCE_ID, sender.id())
+        .header(HEADER_TARGET_APP_INSTANCE_ID, receiver.id())
+        .header(headers::PASTE_ID, 1)
+        .header(headers::SESSION_TOKEN, "tok")
+        .send()
+        .await
+        .unwrap();
+    assert_error(complete_resp, Code::DECRYPT_FAIL).await;
+
+    let icon_resp = plain_http
+        .post(address.url("sync/icon/push/Notes"))
+        .header(HEADER_APP_INSTANCE_ID, sender.id())
+        .header(HEADER_TARGET_APP_INSTANCE_ID, receiver.id())
+        .body(icon_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_error(icon_resp, Code::DECRYPT_FAIL).await;
+    assert!(
+        !SourceIcon::new(&recv_paths, sender.id(), "Notes")
+            .unwrap()
+            .is_cached()
+            .unwrap()
+    );
+
+    // 2. FilePushService + PushClientApi with local encrypt_sync = false transparently retries
+    //    encrypted on DECRYPT_FAIL, caches peer on PasteClient, and completes prepare + chunk +
+    //    complete + icon push with only 1 plaintext probe total.
+    plaintext_hits.store(0, Ordering::SeqCst);
+    let sender_client = Arc::new(PasteClient::new(
+        sender.id().into(),
+        sender.secure_store.clone(),
+    ));
+    let push_service = FilePushService::new(PushClientApi::new(sender_client, false), src_paths);
+    let outcome = push_service
+        .push_files(push_paste.clone(), receiver.id(), &address)
+        .await
+        .unwrap();
+    assert_eq!(outcome, FileSendOutcome::Pushed);
+    assert_eq!(
+        plaintext_hits.load(Ordering::SeqCst),
+        1,
+        "only the first prepare request should probe plaintext before caching encrypted peer"
+    );
+    assert_eq!(
+        SourceIcon::new(&recv_paths, sender.id(), "Notes")
+            .unwrap()
+            .read()
+            .unwrap(),
+        icon_bytes
+    );
+
+    // 3. Mid-session enableEncryptSync toggle: start unencrypted prepare, then flip receiver's
+    //    enable_encrypt_sync = true before push_chunk, complete_push, and push_icon; fresh
+    //    PushClientApi (uncached) must recover transparently on each endpoint.
+    config_manager
+        .update(|c| c.sync.enable_encrypt_sync = false)
+        .unwrap();
+    let fresh_api_chunk = PushClientApi::new(
+        Arc::new(PasteClient::new(
+            sender.id().into(),
+            sender.secure_store.clone(),
+        )),
+        false,
+    );
+    push_paste.id = 102;
+    let session = fresh_api_chunk
+        .prepare_push(&push_paste, receiver.id(), &address)
+        .await
+        .unwrap();
+    config_manager
+        .update(|c| c.sync.enable_encrypt_sync = true)
+        .unwrap();
+
+    // Unencrypted direct chunk/complete with the real session token must still be rejected.
+    let raw_chunk_reject = plain_http
+        .post(address.url("sync/file/push"))
+        .header(HEADER_APP_INSTANCE_ID, sender.id())
+        .header(HEADER_TARGET_APP_INSTANCE_ID, receiver.id())
+        .header(headers::PASTE_ID, session.paste_id)
+        .header(headers::SESSION_TOKEN, &session.session_token)
+        .header(headers::CHUNK_INDEX, 0)
+        .body(payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_error(raw_chunk_reject, Code::DECRYPT_FAIL).await;
+    let raw_complete_reject = plain_http
+        .post(address.url("sync/paste/push/complete"))
+        .header(HEADER_APP_INSTANCE_ID, sender.id())
+        .header(HEADER_TARGET_APP_INSTANCE_ID, receiver.id())
+        .header(headers::PASTE_ID, session.paste_id)
+        .header(headers::SESSION_TOKEN, &session.session_token)
+        .send()
+        .await
+        .unwrap();
+    assert_error(raw_complete_reject, Code::DECRYPT_FAIL).await;
+
+    // Each uncached client transparently retries encrypted and succeeds.
+    fresh_api_chunk
+        .push_chunk(&session, 0, payload, receiver.id(), &address)
+        .await
+        .unwrap();
+    let fresh_api_complete = PushClientApi::new(
+        Arc::new(PasteClient::new(
+            sender.id().into(),
+            sender.secure_store.clone(),
+        )),
+        false,
+    );
+    let completed = fresh_api_complete
+        .complete_push(&session, receiver.id(), &address)
+        .await
+        .unwrap();
+    assert!(completed.is_complete());
+    let fresh_api_icon = PushClientApi::new(
+        Arc::new(PasteClient::new(
+            sender.id().into(),
+            sender.secure_store.clone(),
+        )),
+        false,
+    );
+    fresh_api_icon
+        .push_icon(
+            "MidSessionIcon",
+            b"mid-icon".to_vec(),
+            receiver.id(),
+            &address,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        SourceIcon::new(&recv_paths, sender.id(), "MidSessionIcon")
+            .unwrap()
+            .read()
+            .unwrap(),
+        b"mid-icon"
+    );
+
+    // 4. Large (1 MiB) mid-session chunk uploads with uncached PushClientApi must reliably
+    //    receive DECRYPT_FAIL (no TCP RST) and retry encrypted 30/30 times, while an invalid
+    //    session token must still be rejected with zero body reads.
+    let large_payload = vec![0x5Au8; 1024 * 1024];
+    let large_file_dir = src_storage.path().join("large-src-files");
+    fs::create_dir_all(&large_file_dir).unwrap();
+    fs::write(large_file_dir.join("large.bin"), &large_payload).unwrap();
+    let large_files_item = create::files(
+        Vec::new(),
+        Some(large_file_dir.to_str().unwrap().into()),
+        vec!["large.bin".into()],
+        [(
+            "large.bin".into(),
+            FileInfoTree::File {
+                size: large_payload.len() as i64,
+                hash: "large.bin".into(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        None,
+    );
+    let large_paste = PasteData {
+        id: 103,
+        app_instance_id: sender.id().into(),
+        paste_type: PasteType::FILE.code,
+        size: large_files_item.size,
+        hash: large_files_item.hash.clone(),
+        paste_appear_item: Some(PasteItem::Files(large_files_item)),
+        ..PasteData::default()
+    };
+    config_manager
+        .update(|c| c.sync.enable_encrypt_sync = false)
+        .unwrap();
+    let large_prep = PushClientApi::new(
+        Arc::new(PasteClient::new(
+            sender.id().into(),
+            sender.secure_store.clone(),
+        )),
+        false,
+    );
+    let large_session = large_prep
+        .prepare_push(&large_paste, receiver.id(), &address)
+        .await
+        .unwrap();
+    config_manager
+        .update(|c| c.sync.enable_encrypt_sync = true)
+        .unwrap();
+
+    // Unencrypted request with a bad session token must NOT read its body before rejecting.
+    let direct_router = paste_routing(Arc::new(
+        PasteRouting::new(
+            receiver.id().into(),
+            manager.clone(),
+            recv_dao.clone(),
+            8,
+            sessions.clone(),
+        )
+        .with_config_manager(config_manager.clone()),
+    ))
+    .layer(axum::middleware::from_fn_with_state(
+        receiver.secure_store.clone(),
+        crate::net::plugin::server_encryption::server_encryption,
+    ));
+    let unread = futures_util::stream::poll_fn(
+        |_| -> std::task::Poll<Option<Result<axum::body::Bytes, std::io::Error>>> {
+            panic!("an unauthorized unencrypted upload must not read its body")
+        },
+    );
+    let bad_tok_req = Request::post(FILE_PUSH_PATH)
+        .header(HEADER_APP_INSTANCE_ID, sender.id())
+        .header(HEADER_TARGET_APP_INSTANCE_ID, receiver.id())
+        .header(headers::PASTE_ID, large_session.paste_id)
+        .header(headers::SESSION_TOKEN, "forged-token")
+        .header(headers::CHUNK_INDEX, 0)
+        .body(axum::body::Body::from_stream(unread))
+        .unwrap();
+    let bad_tok_resp = tower::ServiceExt::oneshot(direct_router, bad_tok_req)
+        .await
+        .unwrap();
+    assert_eq!(bad_tok_resp.status(), StatusCode::BAD_REQUEST);
+    let bad_tok_body = axum::body::to_bytes(bad_tok_resp.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<FailResponse>(&bad_tok_body)
+            .unwrap()
+            .error_code,
+        Code::DECRYPT_FAIL.code()
+    );
+
+    // 30 repeated uncached 1 MiB chunk uploads against the real PasteServer must all reliably
+    // receive DECRYPT_FAIL and retry encrypted without TCP RST / UnknownError.
+    for round in 0..30 {
+        let uncached_chunk_api = PushClientApi::new(
+            Arc::new(PasteClient::new(
+                sender.id().into(),
+                sender.secure_store.clone(),
+            )),
+            false,
+        );
+        uncached_chunk_api
+            .push_chunk(
+                &large_session,
+                0,
+                large_payload.clone(),
+                receiver.id(),
+                &address,
+            )
+            .await
+            .unwrap_or_else(|err| panic!("1 MiB chunk retry failed on round {round}: {err:?}"));
+    }
+
+    manager.stop();
 }

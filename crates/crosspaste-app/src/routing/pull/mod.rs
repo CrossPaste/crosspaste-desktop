@@ -3,9 +3,8 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{FromRequestParts, Path, Request, State};
-use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::extract::{Path, Request, State};
+use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use crosspaste_core::dto::pull::{FILE_PULL_PATH, ICON_PULL_PATH, PullFileRequest};
@@ -14,13 +13,10 @@ use crosspaste_core::paste::PasteData;
 use crosspaste_storage::paste::{SourceIcon, SqlPasteDao};
 
 use crate::config::PasteSyncConfig;
-use crate::net::paste_client::{HEADER_SECURE, HEADER_TARGET_APP_INSTANCE_ID};
 use crate::net::plugin::encrypted_http_body::MAX_JSON_RESPONSE_PLAINTEXT_SIZE;
 use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
-use crate::net::response::{
-    AppInstanceId, fail_response, fail_response_with, receive_json, success_json,
-};
-use crate::net::tls::TransportContext;
+use crate::net::response::{fail_response, fail_response_with, receive_json, success_json};
+use crate::routing::auth::{AuthorizedIconPull, AuthorizedPull, PairedRoutingState};
 use crate::sync::file_push_service::is_explicit_file_pull_granted;
 use crate::sync::files_index::{CHUNK_SIZE, FilesIndex, validate_file_transfer_metadata};
 use crate::sync::sync_manager::SyncManager;
@@ -48,61 +44,27 @@ pub fn pull_routing(routing: Arc<PullRouting>) -> Router {
         .with_state(routing)
 }
 
-/// Check the caller, target, and send permission before reading any paste data.
-struct AuthorizedPull(String);
+impl PairedRoutingState for PullRouting {
+    fn app_instance_id(&self) -> &str {
+        &self.app_instance_id
+    }
 
-impl FromRequestParts<Arc<PullRouting>> for AuthorizedPull {
-    type Rejection = Response;
+    fn require_encrypt_sync(&self) -> bool {
+        self.require_encrypt_sync()
+    }
 
-    async fn from_request_parts(
-        parts: &mut Parts,
-        routing: &Arc<PullRouting>,
-    ) -> Result<Self, Self::Rejection> {
-        let AppInstanceId(caller) = AppInstanceId::from_request_parts(parts, routing).await?;
-        let target = parts
-            .headers
-            .get(HEADER_TARGET_APP_INSTANCE_ID)
-            .and_then(|value| value.to_str().ok());
-        if target != Some(routing.app_instance_id.as_str()) {
-            return Err(fail_response(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID));
-        }
-        let authenticated_tls = parts
-            .extensions
-            .get::<TransportContext>()
-            .is_some_and(|ctx| ctx.authenticated_peer() == Some(caller.as_str()));
-        if routing.require_encrypt_sync()
-            && !authenticated_tls
-            && parts.headers.get(HEADER_SECURE).map(HeaderValue::as_bytes) != Some(b"1")
-        {
-            tracing::warn!(
-                caller,
-                "Rejected unencrypted pull request while enableEncryptSync is enabled"
-            );
-            return Err(fail_response(StandardErrorCode::DECRYPT_FAIL));
-        }
-        routing.check_sender(&caller).map_err(fail_response)?;
-        Ok(Self(caller))
+    fn sync_manager(&self) -> &SyncManager {
+        &self.sync_manager
     }
 }
 
 async fn pull_icon(
     State(routing): State<Arc<PullRouting>>,
-    AppInstanceId(caller): AppInstanceId,
+    _: AuthorizedIconPull,
     Path(source): Path<String>,
-    headers: HeaderMap,
 ) -> Response {
     use StandardErrorCode as Code;
 
-    // Kotlin PullClientApi sends no target header for an icon GET.
-    if headers
-        .get(HEADER_TARGET_APP_INSTANCE_ID)
-        .is_some_and(|target| target.as_bytes() != routing.app_instance_id.as_bytes())
-    {
-        return fail_response(Code::NOT_MATCH_APP_INSTANCE_ID);
-    }
-    if let Err(code) = routing.check_sender(&caller) {
-        return fail_response(code);
-    }
     let Some(icon) = SourceIcon::new(
         routing.paste_dao.user_data_path_provider(),
         &routing.app_instance_id,
@@ -273,17 +235,6 @@ impl PullRouting {
             || self.config.clone(),
             |m| m.current().sync.paste_sync_policy(),
         )
-    }
-
-    fn check_sender(&self, caller: &str) -> Result<(), StandardErrorCode> {
-        let handler = self
-            .sync_manager
-            .get_sync_handler(caller)
-            .ok_or(StandardErrorCode::NOT_FOUND_APP_INSTANCE_ID)?;
-        if !handler.current_sync_runtime_info().allow_send {
-            return Err(StandardErrorCode::SYNC_NOT_ALLOW_SEND_BY_USER);
-        }
-        Ok(())
     }
 
     fn read_file_chunk(
