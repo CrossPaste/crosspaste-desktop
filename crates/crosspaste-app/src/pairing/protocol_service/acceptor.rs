@@ -70,7 +70,16 @@ impl PairingProtocolV3Service {
                 verify_spki_ownership(caller_app_instance_id, self.spki_ownership(&observed))?;
                 Some(observed)
             }
-            None => None,
+            None => {
+                if self.is_ratcheted_v4_peer(&intent.initiator_app_instance_id) {
+                    tracing::warn!(
+                        peer = %caller_app_instance_id,
+                        "pairing v3 intent rejected: ratcheted peer requires TLS channel binding"
+                    );
+                    return Err(PairingIdentityInvalid);
+                }
+                None
+            }
         };
         let verified = verify_acceptor_intent_crypto(intent)?;
         if let Some(duplicate) = self.session_store.find_active_acceptor_session_for_intent(
@@ -291,7 +300,16 @@ impl PairingProtocolV3Service {
                 verify_spki_ownership(caller_app_instance_id, self.spki_ownership(&observed))?;
                 Some(observed)
             }
-            None => None,
+            None => {
+                if self.is_ratcheted_v4_peer(&intent.initiator_app_instance_id) {
+                    tracing::warn!(
+                        peer = %caller_app_instance_id,
+                        "pairing v3 QR intent rejected: ratcheted peer requires TLS channel binding"
+                    );
+                    return Err(PairingIdentityInvalid);
+                }
+                None
+            }
         };
         let verified = verify_acceptor_qr_intent_crypto(intent)?;
         if let Some(duplicate) = self.session_store.find_active_acceptor_session_for_intent(
@@ -654,6 +672,15 @@ impl PairingProtocolV3Service {
             }
         }
         let peer = session.peer_app_instance_id.as_str();
+        if session.peer_tls_spki_sha256.is_none() && self.is_ratcheted_v4_peer(peer) {
+            tracing::warn!(
+                peer = %peer,
+                "pairing v3 acceptor commit rejected: ratcheted peer requires TLS channel binding"
+            );
+            self.session_store.fail(session_id).await;
+            self.cleanup_runtime(session_id);
+            return Err(PairingIdentityInvalid);
+        }
         let mut canonical_ack = None;
         let mut persistence_failed = false;
         let completed = self

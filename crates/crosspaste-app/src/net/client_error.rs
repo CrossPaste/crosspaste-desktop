@@ -16,6 +16,8 @@ pub enum ClientApiError {
     EncryptFail,
     /// The peer's response does not decrypt: the two devices' keys have diverged.
     DecryptFail,
+    /// The server's TLS certificate SPKI SHA-256 did not match the pinned peer fingerprint.
+    TlsPinMismatch,
     UnknownError,
 }
 
@@ -52,7 +54,9 @@ impl ClientApiError {
 /// expects failures, and the request helpers log the outcome themselves.
 pub(crate) fn classify(error: reqwest::Error) -> ClientApiError {
     tracing::debug!("request failed: {}", error_chain(&error));
-    if error.is_timeout() {
+    if crate::net::tls::client_config::is_tls_pin_mismatch(&error) {
+        ClientApiError::TlsPinMismatch
+    } else if error.is_timeout() {
         ClientApiError::RequestTimeout
     } else if error.is_connect() {
         ClientApiError::ConnectionRefused

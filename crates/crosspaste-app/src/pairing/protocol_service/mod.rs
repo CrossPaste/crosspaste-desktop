@@ -267,6 +267,24 @@ impl PairingProtocolV3Service {
             }
         }
     }
+
+    /// Returns `true` when `peer_app_instance_id` is already ratcheted to Protocol v4 TLS (or if
+    /// reading transport security fails, failing closed so ratcheted peers can never downgrade).
+    pub(super) fn is_ratcheted_v4_peer(&self, peer_app_instance_id: &str) -> bool {
+        match self
+            .secure_store
+            .peer_min_transport_version(peer_app_instance_id)
+        {
+            Ok(min_version) => min_version >= crate::net::sync_api::MAX_TRANSPORT_VERSION,
+            Err(e) => {
+                tracing::error!(
+                    peer = %peer_app_instance_id,
+                    "Failed to read transport ratchet during pairing v3; failing closed: {e}"
+                );
+                true
+            }
+        }
+    }
 }
 
 /// Runs until the session leaves the PIN states, its runtime is cleaned up (which aborts this
