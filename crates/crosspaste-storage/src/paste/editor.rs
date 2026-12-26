@@ -1,7 +1,7 @@
 //! Shared raw-JSON collection rebuild and guide-index helpers used by in-place paste editors
 //! across `crosspaste-app` (UI bubble editor, CLI editor) and `crosspaste-mcp`.
 
-use crosspaste_core::paste::{ExtraInfo, PasteItem, create};
+use crosspaste_core::paste::{ExtraInfo, PasteItem, create, properties};
 use serde_json::Value;
 
 /// `extraInfo` key tagging built-in onboarding guide cards so locale switches can refresh
@@ -13,6 +13,16 @@ pub const GUIDE_INDEX_KEY: &str = "guideIndex";
 pub fn strip_guide_index(extra_info: Option<&ExtraInfo>) -> Option<ExtraInfo> {
     let mut map = extra_info?.clone();
     map.remove(GUIDE_INDEX_KEY);
+    (!map.is_empty()).then_some(map)
+}
+
+/// Returns a cloned `ExtraInfo` with both `guideIndex` and preserved `nativeFormats` stripped
+/// when a paste's content is edited in-place, so edited text/HTML never replays stale pre-edit
+/// Office/WPS/iWork clipboard payloads.
+pub fn strip_content_edit_extra_info(extra_info: Option<&ExtraInfo>) -> Option<ExtraInfo> {
+    let mut map = extra_info?.clone();
+    map.remove(GUIDE_INDEX_KEY);
+    map.remove(properties::NATIVE_FORMATS);
     (!map.is_empty()).then_some(map)
 }
 
@@ -55,7 +65,7 @@ pub fn rebuild_raw_collection_for_edit(
                     let rebuilt = PasteItem::Text(create::text(
                         text_item.identifiers.clone(),
                         derived_text.to_owned(),
-                        text_item.extra_info.clone(),
+                        strip_content_edit_extra_info(text_item.extra_info.as_ref()),
                     ));
                     companions_size_delta += rebuilt.size() - text_item.size;
                     new_raw_entries.push(Value::String(rebuilt.to_stored_json()));

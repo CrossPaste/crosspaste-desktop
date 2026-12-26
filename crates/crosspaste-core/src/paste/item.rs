@@ -175,6 +175,46 @@ impl PasteItem {
         }
     }
 
+    pub fn extra_info_mut(&mut self) -> Option<&mut ExtraInfo> {
+        match self {
+            PasteItem::Color(i) => i.extra_info.as_mut(),
+            PasteItem::Files(i) | PasteItem::Images(i) => i.extra_info.as_mut(),
+            PasteItem::Html(i) => i.extra_info.as_mut(),
+            PasteItem::Rtf(i) => i.extra_info.as_mut(),
+            PasteItem::Text(i) => i.extra_info.as_mut(),
+            PasteItem::Url(i) => i.extra_info.as_mut(),
+        }
+    }
+
+    pub fn clear_empty_extra_info(&mut self) {
+        let slot = match self {
+            PasteItem::Color(i) => &mut i.extra_info,
+            PasteItem::Files(i) | PasteItem::Images(i) => &mut i.extra_info,
+            PasteItem::Html(i) => &mut i.extra_info,
+            PasteItem::Rtf(i) => &mut i.extra_info,
+            PasteItem::Text(i) => &mut i.extra_info,
+            PasteItem::Url(i) => &mut i.extra_info,
+        };
+        if slot.as_ref().is_some_and(ExtraInfo::is_empty) {
+            *slot = None;
+        }
+    }
+
+    /// Attaches encoded native clipboard formats (`extraInfo.nativeFormats`).
+    pub fn set_native_formats(&mut self, value: Value) {
+        let extra = match self {
+            PasteItem::Color(i) => i.extra_info.get_or_insert_with(ExtraInfo::new),
+            PasteItem::Files(i) | PasteItem::Images(i) => {
+                i.extra_info.get_or_insert_with(ExtraInfo::new)
+            }
+            PasteItem::Html(i) => i.extra_info.get_or_insert_with(ExtraInfo::new),
+            PasteItem::Rtf(i) => i.extra_info.get_or_insert_with(ExtraInfo::new),
+            PasteItem::Text(i) => i.extra_info.get_or_insert_with(ExtraInfo::new),
+            PasteItem::Url(i) => i.extra_info.get_or_insert_with(ExtraInfo::new),
+        };
+        extra.insert(properties::NATIVE_FORMATS.to_owned(), value);
+    }
+
     /// Whether the item carries usable content (`PasteItem.isValid()`).
     pub fn is_valid(&self) -> bool {
         match self {

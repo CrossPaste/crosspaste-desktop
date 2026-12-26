@@ -73,8 +73,16 @@ pub struct PasteboardChange {
     pub types: Vec<String>,
 }
 
+/// One allowlisted native structured clipboard flavor (e.g. Office OpenXML `Art::GVML ClipFormat`,
+/// `PowerPoint 14.0 Slides Package`, WPS native package, or macOS Apple iWork bundle entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeClipboardFlavor {
+    pub format_id: String,
+    pub data: Vec<u8>,
+}
+
 /// One representation of the clipboard content: text decoded, files as paths, an image as the
-/// bytes the pasteboard holds.
+/// bytes the pasteboard holds, or allowlisted native Office/WPS/iWork flavors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Representation {
     Text(String),
@@ -87,6 +95,9 @@ pub enum Representation {
     ///
     /// [`ImageWriter`]: crate::image::ImageWriter
     Image(Vec<u8>),
+    /// Preserved allowlisted native Office/WPS/iWork clipboard flavors attached alongside a
+    /// standard preview/content representation.
+    NativeFormats(Vec<NativeClipboardFlavor>),
 }
 
 /// Options controlling which expensive formats a platform reader fetches during
@@ -135,6 +146,16 @@ impl PasteboardContents {
         self.representations
             .iter()
             .any(|r| matches!(r, Representation::Files(_)))
+    }
+
+    pub fn native_flavors(&self) -> &[NativeClipboardFlavor] {
+        self.representations
+            .iter()
+            .find_map(|r| match r {
+                Representation::NativeFormats(flavors) => Some(flavors.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[])
     }
 }
 

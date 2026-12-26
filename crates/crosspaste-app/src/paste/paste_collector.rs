@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 
+use crosspaste_core::paste::native_formats::NativeFormatEntry;
 use crosspaste_core::paste::properties::SYNC_TO_DOWNLOAD;
 use crosspaste_core::paste::{PasteCollection, PasteData, PasteItem, PasteType, paste_state};
 use crosspaste_storage::paste::SqlPasteDao;
@@ -131,6 +132,17 @@ impl<'a> PasteCollector<'a> {
         id: i64,
         content_types: Option<ContentTypeFlags>,
     ) -> Option<i64> {
+        self.complete_collect_with_native_formats(id, content_types, &[])
+    }
+
+    /// Like [`Self::complete_collect_with_filter`], also attaching captured allowlisted native
+    /// Office/WPS/iWork clipboard formats onto the released primary item.
+    pub fn complete_collect_with_native_formats(
+        &self,
+        id: i64,
+        content_types: Option<ContentTypeFlags>,
+        native_formats: &[NativeFormatEntry],
+    ) -> Option<i64> {
         let mut active =
             (0..self.pre_collectors.len()).filter(|&i| !self.pre_collectors[i].is_empty());
         let none_active = active.clone().next().is_none();
@@ -147,11 +159,12 @@ impl<'a> PasteCollector<'a> {
                 }
             }
         }
-        match self.release_service.release_local_paste_data_with_filter(
+        match self.release_service.release_local_paste_data_with_options(
             id,
             items,
             self.source_context.target_app_instance_ids.clone(),
             content_types,
+            native_formats,
         ) {
             Ok(released_id) => released_id,
             Err(e) => {

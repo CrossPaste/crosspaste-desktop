@@ -9,6 +9,9 @@ use std::hash::{BuildHasher, RandomState};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use crosspaste_core::paste::native_formats::{
+    MAX_NATIVE_FORMATS_TOTAL_BYTES, NativeFormatEntry, encode_native_formats,
+};
 use crosspaste_core::paste::search_content::create_search_content;
 use crosspaste_core::paste::{PasteCollection, PasteData, PasteItem, reader};
 use crosspaste_storage::paste::SqlPasteDao;
@@ -123,6 +126,25 @@ impl PasteReleaseService {
         target_app_instance_ids: Option<HashSet<String>>,
         content_types: Option<ContentTypeFlags>,
     ) -> Result<Option<i64>, crosspaste_storage::Error> {
+        self.release_local_paste_data_with_options(
+            id,
+            items,
+            target_app_instance_ids,
+            content_types,
+            &[],
+        )
+    }
+
+    /// Like [`Self::release_local_paste_data_with_filter`], additionally attaching allowlisted
+    /// native Office/WPS/iWork clipboard formats onto the released primary item when applicable.
+    pub fn release_local_paste_data_with_options(
+        &self,
+        id: i64,
+        items: Vec<PasteItem>,
+        target_app_instance_ids: Option<HashSet<String>>,
+        content_types: Option<ContentTypeFlags>,
+        native_formats: &[NativeFormatEntry],
+    ) -> Result<Option<i64>, crosspaste_storage::Error> {
         let Some(paste_data) = self.dao.get_loading_paste_data(id)? else {
             self.discard_collected_items_of_deleted_row(id, &items)?;
             return Ok(None);
@@ -151,7 +173,18 @@ impl PasteReleaseService {
 
         let size = items.iter().map(PasteItem::size).sum();
         // The first item is the appear item, the rest the collection.
-        let first = items.remove(0);
+        let mut first = items.remove(0);
+        let attachable_primary = matches!(
+            &first,
+            PasteItem::Html(_) | PasteItem::Rtf(_) | PasteItem::Text(_)
+        ) || matches!(&first, PasteItem::Images(f) if f.base_path.is_none());
+        if !native_formats.is_empty()
+            && attachable_primary
+            && let Some(encoded) =
+                encode_native_formats(native_formats, MAX_NATIVE_FORMATS_TOTAL_BYTES)
+        {
+            first.set_native_formats(encoded);
+        }
         let collection = PasteCollection { paste_items: items };
         let hash = first.hash().to_owned();
         let paste_type = first.paste_type();

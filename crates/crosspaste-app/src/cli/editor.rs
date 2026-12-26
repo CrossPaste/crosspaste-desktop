@@ -7,7 +7,9 @@ use crosspaste_core::paste::search_content::create_search_content;
 use crosspaste_core::paste::{PasteCollection, PasteData, PasteItem, UrlPasteItem, create, reader};
 use crosspaste_storage::paste::{RawPasteSnapshot, SqlPasteDao};
 
-use crate::paste::content_editor::{rebuild_raw_collection_for_edit, strip_guide_index};
+use crate::paste::content_editor::{
+    rebuild_raw_collection_for_edit, strip_content_edit_extra_info,
+};
 
 /// Outcome of an in-place content update, matching Kotlin `PasteContentEditor.EditOutcome`.
 #[derive(Debug, Clone, PartialEq)]
@@ -86,7 +88,7 @@ fn update_content_inner(
             PasteItem::Text(create::text(
                 item.identifiers.clone(),
                 new_content.to_owned(),
-                strip_guide_index(item.extra_info.as_ref()),
+                strip_content_edit_extra_info(item.extra_info.as_ref()),
             )),
             false,
         ),
@@ -94,7 +96,7 @@ fn update_content_inner(
             PasteItem::Html(create::html(
                 item.identifiers.clone(),
                 new_content.to_owned(),
-                strip_guide_index(item.extra_info.as_ref()),
+                strip_content_edit_extra_info(item.extra_info.as_ref()),
             )),
             false,
         ),
@@ -102,7 +104,7 @@ fn update_content_inner(
             PasteItem::Rtf(create::rtf(
                 item.identifiers.clone(),
                 new_content.to_owned(),
-                strip_guide_index(item.extra_info.as_ref()),
+                strip_content_edit_extra_info(item.extra_info.as_ref()),
             )),
             false,
         ),
@@ -128,7 +130,7 @@ fn update_content_inner(
                 PasteItem::Color(create::color(
                     item.identifiers.clone(),
                     color,
-                    strip_guide_index(item.extra_info.as_ref()),
+                    strip_content_edit_extra_info(item.extra_info.as_ref()),
                 )),
                 false,
             )
@@ -221,7 +223,7 @@ fn update_content_inner(
 }
 
 fn rebuild_url_item(url_item: &UrlPasteItem, new_url: &str) -> PasteItem {
-    let base_extra = strip_guide_index(url_item.extra_info.as_ref());
+    let base_extra = strip_content_edit_extra_info(url_item.extra_info.as_ref());
     let extra_info = base_extra.and_then(|info| {
         if new_url == url_item.url {
             Some(info)
