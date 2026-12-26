@@ -148,6 +148,151 @@ pub(super) fn verified_host_prefix(matched_hosts: &[HostInfo], ip: IpAddr) -> i1
         .unwrap_or(if ip.is_ipv4() { 32 } else { 128 })
 }
 
+/// Candidate endpoint (`HostInfo` + port) carried through discovery and SPKI pin-mismatch
+/// recovery. `from_discovery` marks source-validated mDNS hints kept strictly provisional in
+/// memory until authentication or re-verification succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CandidateEndpoint {
+    pub(super) host_info: HostInfo,
+    pub(super) port: u16,
+    pub(super) from_discovery: bool,
+}
+
+impl CandidateEndpoint {
+    pub(super) fn from_stored(host_info: HostInfo, port: u16) -> Self {
+        Self {
+            host_info,
+            port,
+            from_discovery: false,
+        }
+    }
+
+    pub(super) fn from_discovery(host_info: HostInfo, port: u16) -> Self {
+        Self {
+            host_info,
+            port,
+            from_discovery: true,
+        }
+    }
+
+    pub(super) fn host_and_port(&self) -> HostAndPort {
+        HostAndPort::new(&self.host_info.host_address, self.port)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedPinMismatch {
+    endpoint: CandidateEndpoint,
+    expires_at: Duration,
+}
+
+/// Pure, time-parameterized bounded TTL cache holding provisional mDNS endpoints that failed
+/// pinned TLS probing with `PinMismatch`. Never written to SQLite before cryptographic
+/// verification succeeds.
+#[derive(Debug, Default)]
+pub(super) struct DiscoveredPinMismatchCache {
+    entries: HashMap<String, Vec<CachedPinMismatch>>,
+}
+
+impl DiscoveredPinMismatchCache {
+    pub(super) fn record(
+        &mut self,
+        peer: &str,
+        endpoints: Vec<CandidateEndpoint>,
+        now: Duration,
+        ttl: Duration,
+        max_peers: usize,
+        max_per_peer: usize,
+    ) -> bool {
+        if endpoints.is_empty() || max_peers == 0 || max_per_peer == 0 {
+            return false;
+        }
+        self.prune_expired(now);
+        if !self.entries.contains_key(peer)
+            && self.entries.len() >= max_peers
+            && let Some(evict_peer) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, list)| {
+                    list.iter()
+                        .map(|item| item.expires_at)
+                        .max()
+                        .unwrap_or(Duration::ZERO)
+                })
+                .map(|(id, _)| id.clone())
+        {
+            self.entries.remove(&evict_peer);
+        }
+
+        let expires_at = now + ttl;
+        let existing = self.entries.remove(peer).unwrap_or_default();
+        let mut merged = Vec::with_capacity(max_per_peer);
+        let mut seen: HashSet<(String, u16)> = HashSet::new();
+        for endpoint in endpoints {
+            let key = (endpoint.host_info.host_address.clone(), endpoint.port);
+            if seen.insert(key) {
+                merged.push(CachedPinMismatch {
+                    endpoint,
+                    expires_at,
+                });
+                if merged.len() >= max_per_peer {
+                    break;
+                }
+            }
+        }
+        if merged.len() < max_per_peer {
+            for item in existing {
+                let key = (
+                    item.endpoint.host_info.host_address.clone(),
+                    item.endpoint.port,
+                );
+                if seen.insert(key) {
+                    merged.push(item);
+                    if merged.len() >= max_per_peer {
+                        break;
+                    }
+                }
+            }
+        }
+        self.entries.insert(peer.to_owned(), merged);
+        true
+    }
+
+    pub(super) fn list(&mut self, peer: &str, now: Duration) -> Vec<CandidateEndpoint> {
+        let Some(list) = self.entries.get_mut(peer) else {
+            return Vec::new();
+        };
+        list.retain(|item| item.expires_at > now);
+        if list.is_empty() {
+            self.entries.remove(peer);
+            return Vec::new();
+        }
+        list.iter().map(|item| item.endpoint.clone()).collect()
+    }
+
+    pub(super) fn remove_endpoint(&mut self, peer: &str, host: &str, port: u16) {
+        if let Some(list) = self.entries.get_mut(peer) {
+            list.retain(|item| {
+                !(item.endpoint.host_info.host_address == host && item.endpoint.port == port)
+            });
+            if list.is_empty() {
+                self.entries.remove(peer);
+            }
+        }
+    }
+
+    pub(super) fn clear_peer(&mut self, peer: &str) {
+        self.entries.remove(peer);
+    }
+
+    fn prune_expired(&mut self, now: Duration) {
+        self.entries.retain(|_, list| {
+            list.retain(|item| item.expires_at > now);
+            !list.is_empty()
+        });
+    }
+}
+
 /// Pure, time-parameterized deduplication and rate throttle for discovery endpoint probes.
 #[derive(Debug, Default)]
 pub(super) struct DiscoveryAttemptTracker {
@@ -476,5 +621,72 @@ mod tests {
         assert_eq!(state.observed_ip("peer", "peer.local", 13130), None);
         state.record_observed_ip("peer", &to, Some("127.0.0.1"));
         assert_eq!(state.observed_ip("peer", "peer.local", 13129), None);
+    }
+
+    #[test]
+    fn discovered_pin_mismatch_cache_enforces_ttl_priority_and_bounds() {
+        let mut cache = DiscoveredPinMismatchCache::default();
+        let ttl = Duration::from_secs(120);
+        let ep1 = CandidateEndpoint::from_discovery(host_info("10.0.0.2", 0), 14001);
+        let ep2 = CandidateEndpoint::from_discovery(host_info("10.0.0.3", 0), 14002);
+        let ep3 = CandidateEndpoint::from_discovery(host_info("10.0.0.4", 0), 14003);
+
+        assert!(cache.record(
+            "peer-1",
+            vec![ep1.clone(), ep2.clone()],
+            Duration::from_secs(0),
+            ttl,
+            2,
+            2,
+        ));
+        assert_eq!(
+            cache.list("peer-1", Duration::from_secs(10)),
+            vec![ep1.clone(), ep2.clone()]
+        );
+
+        // Recording a newer endpoint puts it first and caps at `max_per_peer`.
+        assert!(cache.record(
+            "peer-1",
+            vec![ep3.clone()],
+            Duration::from_secs(20),
+            ttl,
+            2,
+            2,
+        ));
+        assert_eq!(
+            cache.list("peer-1", Duration::from_secs(25)),
+            vec![ep3.clone(), ep1.clone()]
+        );
+
+        // Removing a single rejected endpoint leaves remaining candidates intact.
+        cache.remove_endpoint("peer-1", "10.0.0.4", 14003);
+        assert_eq!(
+            cache.list("peer-1", Duration::from_secs(25)),
+            vec![ep1.clone()]
+        );
+
+        // Exceeding `max_peers` evicts the stalest peer.
+        assert!(cache.record(
+            "peer-2",
+            vec![ep2.clone()],
+            Duration::from_secs(30),
+            ttl,
+            2,
+            2,
+        ));
+        assert!(cache.record(
+            "peer-3",
+            vec![ep3.clone()],
+            Duration::from_secs(40),
+            ttl,
+            2,
+            2,
+        ));
+        assert!(cache.list("peer-1", Duration::from_secs(45)).is_empty());
+        assert_eq!(cache.list("peer-2", Duration::from_secs(45)), vec![ep2]);
+        assert_eq!(cache.list("peer-3", Duration::from_secs(45)), vec![ep3]);
+
+        // Entries expire once `now >= expires_at`.
+        assert!(cache.list("peer-3", Duration::from_secs(160)).is_empty());
     }
 }

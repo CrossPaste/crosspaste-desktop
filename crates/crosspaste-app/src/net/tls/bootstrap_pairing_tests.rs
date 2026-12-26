@@ -3443,3 +3443,487 @@ async fn unverified_pin_mismatch_recovers_original_pinned_peer_on_second_address
     mitm_server.stop().await;
     real_b.stop().await;
 }
+
+#[tokio::test]
+async fn discovery_hint_pin_mismatch_recovers_port_changed_peer_without_unauthenticated_db_write() {
+    use crate::sync::sync_event::DiscoveryHint;
+
+    const PEER_A_ID: &str = "p4-disc-z-client";
+    const PEER_B_ID: &str = "p4-disc-a-server";
+
+    let peer_a = Step6Peer::start(PEER_A_ID, true).await;
+    let keys_b = Arc::new(SecureKeyPair::generate());
+    let tls_b_old = Arc::new(TlsIdentity::generate());
+    let tls_b_rotated = Arc::new(TlsIdentity::generate());
+    let peer_b_old =
+        Step6Peer::start_with_identity(PEER_B_ID, true, keys_b.clone(), tls_b_old.clone(), None)
+            .await;
+    let stale_port = peer_b_old.port;
+
+    // Pair & ratchet A <-> B on `stale_port`, then stop B_old so the stored port is dead.
+    peer_a
+        .secure_store
+        .save_crypt_public_key_with_tls_pin(
+            PEER_B_ID,
+            &keys_b.crypt_public_key_bytes(),
+            tls_b_old.spki_sha256(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+    let stored_stale = peer_b_old.sync_info_for_peer();
+    peer_a
+        .sync_runtime_dao
+        .insert_or_update_sync_info(&stored_stale, None)
+        .unwrap();
+    peer_b_old.stop().await;
+
+    // Subcase A: Peer B rotates its TLS cert (keeping its ECDH key) AND moves to a brand new port
+    // delivered ONLY via an mDNS DiscoveryHint (SQLite still points at `stale_port`).
+    let peer_b_rotated = Step6Peer::start_with_identity(
+        PEER_B_ID,
+        true,
+        keys_b.clone(),
+        tls_b_rotated.clone(),
+        None,
+    )
+    .await;
+    let rotated_port = peer_b_rotated.port;
+    assert_ne!(rotated_port, stale_port);
+    peer_b_rotated
+        .secure_store
+        .save_crypt_public_key_with_tls_pin(
+            PEER_A_ID,
+            &peer_a
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+            &peer_a.spki(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+
+    let recorded = peer_a
+        .sync_resolver
+        .refresh_discovered_peer(DiscoveryHint {
+            peer: PEER_B_ID.to_owned(),
+            port: rotated_port,
+            addresses: vec![LOOPBACK.parse().unwrap()],
+        })
+        .await;
+    assert!(
+        recorded,
+        "discovery hint hitting SPKI pin mismatch must be recorded provisionally"
+    );
+    // Unauthenticated discovery hint must NOT overwrite SQLite before verification succeeds.
+    let before_resolve = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_B_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(before_resolve.port, i32::from(stale_port));
+    assert_eq!(before_resolve.connect_state, sync_state::DISCONNECTED);
+
+    // Refresh (ForceResolve) checks stored pinned candidates first, then auto-heals via ECDH
+    // cert rotation on the provisional discovered port and persists the verified port to SQLite.
+    assert_eq!(
+        peer_a.resolve_peer(PEER_B_ID, true).await,
+        sync_state::CONNECTED
+    );
+    let after_rotation = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_B_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_rotation.connect_state, sync_state::CONNECTED);
+    assert_eq!(after_rotation.port, i32::from(rotated_port));
+    assert_eq!(
+        after_rotation.connect_host_address.as_deref(),
+        Some(LOOPBACK)
+    );
+    assert_eq!(
+        pinned_spki(&peer_a.secure_store, PEER_B_ID),
+        Some(*tls_b_rotated.spki_sha256())
+    );
+    wait_until(|| {
+        peer_a.ws_sessions.is_connected(PEER_B_ID)
+            && peer_a.ws_sessions.is_session_tls(PEER_B_ID) == Some(true)
+    })
+    .await;
+
+    // Subcase B: Peer B wipes/reinstalls (new ECDH key + new TLS cert) AND changes port again;
+    // the new port arrives ONLY via a DiscoveryHint. It must stay provisional (SQLite port
+    // untouched) through UNVERIFIED until Pairing v3 completes and authenticates.
+    peer_b_rotated.stop().await;
+    wait_until(|| !peer_a.ws_sessions.is_connected(PEER_B_ID)).await;
+    let mut disconnected_row = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_B_ID)
+        .unwrap()
+        .unwrap();
+    disconnected_row.connect_state = sync_state::DISCONNECTED;
+    peer_a
+        .sync_runtime_dao
+        .update_connect_info(&disconnected_row)
+        .unwrap();
+
+    let peer_b_reinstalled = Step6Peer::start(PEER_B_ID, true).await;
+    let reinstalled_port = peer_b_reinstalled.port;
+    assert_ne!(reinstalled_port, rotated_port);
+    let tls_b_reinstalled = peer_b_reinstalled.spki();
+
+    let recorded_reinstall = peer_a
+        .sync_resolver
+        .refresh_discovered_peer(DiscoveryHint {
+            peer: PEER_B_ID.to_owned(),
+            port: reinstalled_port,
+            addresses: vec![LOOPBACK.parse().unwrap()],
+        })
+        .await;
+    assert!(recorded_reinstall);
+    assert_eq!(
+        peer_a
+            .sync_runtime_dao
+            .get_sync_runtime_info(PEER_B_ID)
+            .unwrap()
+            .unwrap()
+            .port,
+        i32::from(rotated_port),
+        "provisional discovery hint must not overwrite stored port before verification"
+    );
+
+    // ForceResolve enters UNVERIFIED while keeping SQLite `port` and existing v4 credentials
+    // completely intact until re-pairing succeeds.
+    assert_eq!(
+        peer_a.resolve_peer(PEER_B_ID, true).await,
+        sync_state::UNVERIFIED
+    );
+    let unverified_row = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_B_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(unverified_row.connect_state, sync_state::UNVERIFIED);
+    assert_eq!(
+        unverified_row.port,
+        i32::from(rotated_port),
+        "DECRYPT_FAIL on provisional discovery hint must keep SQLite port unchanged"
+    );
+    assert_eq!(
+        pinned_spki(&peer_a.secure_store, PEER_B_ID),
+        Some(*tls_b_rotated.spki_sha256())
+    );
+    assert!(
+        peer_a
+            .secure_store
+            .exist_crypt_public_key(PEER_B_ID)
+            .unwrap()
+    );
+    let provisional_target = peer_a
+        .sync_manager
+        .provisional_unverified_endpoint(PEER_B_ID)
+        .expect("provisional UNVERIFIED endpoint must be exposed for re-verification");
+    assert_eq!(
+        provisional_target,
+        HostAndPort::new(LOOPBACK, reinstalled_port)
+    );
+
+    // Background polling stays UNVERIFIED and keeps SQLite untouched.
+    assert_eq!(
+        peer_a.resolve_peer(PEER_B_ID, false).await,
+        sync_state::UNVERIFIED
+    );
+    assert_eq!(
+        peer_a
+            .sync_runtime_dao
+            .get_sync_runtime_info(PEER_B_ID)
+            .unwrap()
+            .unwrap()
+            .port,
+        i32::from(rotated_port)
+    );
+
+    // User re-verifies via Pairing v3 PIN against the provisional target, then post-pairing
+    // Resolve authenticates, persists `reinstalled_port` to SQLite, and connects over wss://.
+    peer_b_reinstalled
+        .pairing_service
+        .acceptance_window()
+        .open(WindowOpenSource::Local, 60_000);
+    let started = peer_a
+        .pairing_service
+        .start_pairing(PEER_B_ID, "Peer B Reinstalled", &provisional_target)
+        .await;
+    let session_id = match started {
+        PairingV3StartResult::Started { session_id, .. } => session_id,
+        other => panic!("expected Pairing v3 Started against provisional target, got {other:?}"),
+    };
+    let pin = peer_b_reinstalled
+        .pairing_service
+        .session_store()
+        .subscribe_ui_sessions()
+        .borrow()
+        .first()
+        .and_then(|s| s.pin.as_ref().map(|p| p.to_string()))
+        .expect("acceptor must display a 6-digit PIN");
+    assert_eq!(
+        peer_a
+            .pairing_service
+            .submit_pin(&session_id, &pin, &provisional_target)
+            .await,
+        PairingV3PinResult::Paired {
+            peer_app_instance_id: PEER_B_ID.to_owned(),
+        }
+    );
+
+    assert_eq!(
+        peer_a.resolve_peer(PEER_B_ID, false).await,
+        sync_state::CONNECTED
+    );
+    let re_paired_row = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_B_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(re_paired_row.connect_state, sync_state::CONNECTED);
+    assert_eq!(re_paired_row.port, i32::from(reinstalled_port));
+    assert_eq!(
+        pinned_spki(&peer_a.secure_store, PEER_B_ID),
+        Some(tls_b_reinstalled)
+    );
+    assert_eq!(
+        peer_a
+            .sync_manager
+            .provisional_unverified_endpoint(PEER_B_ID),
+        None
+    );
+    wait_until(|| {
+        peer_a.ws_sessions.is_connected(PEER_B_ID)
+            && peer_a.ws_sessions.is_session_tls(PEER_B_ID) == Some(true)
+    })
+    .await;
+
+    peer_a.stop().await;
+    peer_b_reinstalled.stop().await;
+}
+
+#[tokio::test]
+async fn pin_mismatch_prefers_authenticated_cert_rotation_over_earlier_decrypt_fail_in_discovery_and_unverified()
+ {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    const PEER_A_ID: &str = "p4-prio-z-client";
+    const PEER_B_ID: &str = "p4-prio-a-server";
+
+    let peer_a = Step6Peer::start(PEER_A_ID, true).await;
+    let real_b_keys = Arc::new(SecureKeyPair::generate());
+    let tls_b_initial = Arc::new(TlsIdentity::generate());
+    let tls_b_rot1 = Arc::new(TlsIdentity::generate());
+    let tls_b_rot2 = Arc::new(TlsIdentity::generate());
+
+    // Bind mismatched DECRYPT_FAIL server on 127.0.0.1:P and authentic cert-rotated real_b on
+    // [::1]:P on the exact same port.
+    let mut pair_opt = None;
+    let mut last_err = None;
+    for _ in 0..8 {
+        let mitm = match Step6Peer::start_with_options(
+            PEER_B_ID,
+            true,
+            true,
+            Arc::new(SecureKeyPair::generate()),
+            Arc::new(TlsIdentity::generate()),
+            None,
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        )
+        .await
+        {
+            Ok(server) => server,
+            Err(err) => {
+                last_err = Some(err);
+                continue;
+            }
+        };
+        let shared_port = mitm.port;
+        match Step6Peer::start_with_options(
+            PEER_B_ID,
+            true,
+            true,
+            real_b_keys.clone(),
+            tls_b_rot1.clone(),
+            None,
+            Some(SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                shared_port,
+            )),
+        )
+        .await
+        {
+            Ok(real_b) => {
+                pair_opt = Some((mitm, real_b));
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+                mitm.stop().await;
+            }
+        }
+    }
+    let (mitm_server, real_b_rot1) = pair_opt.unwrap_or_else(|| {
+        panic!("failed to bind dual-address test servers on same port: {last_err:?}")
+    });
+    let shared_port = mitm_server.port;
+    assert_eq!(shared_port, real_b_rot1.port);
+
+    // Pair & ratchet A <-> B using `tls_b_initial` (mismatched with BOTH 127.0.0.1 and ::1) and
+    // `real_b_keys`.
+    peer_a
+        .secure_store
+        .save_crypt_public_key_with_tls_pin(
+            PEER_B_ID,
+            &real_b_keys.crypt_public_key_bytes(),
+            tls_b_initial.spki_sha256(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+    real_b_rot1
+        .secure_store
+        .save_crypt_public_key_with_tls_pin(
+            PEER_A_ID,
+            &peer_a
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+            &peer_a.spki(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+
+    // Part 1: From DISCONNECTED discovery, rank 127.0.0.1 (DECRYPT_FAIL) ahead of ::1 (rotated
+    // real peer). Recovery must NOT return early on 127.0.0.1's DECRYPT_FAIL; it must continue
+    // scanning and complete ECDH-authenticated cert rotation on ::1.
+    let mut dual_info = real_b_rot1.sync_info_for_peer();
+    dual_info.endpoint_info.port = i32::from(shared_port);
+    dual_info.endpoint_info.host_info_list = vec![
+        HostInfo {
+            network_prefix_length: 8,
+            host_address: LOOPBACK.to_owned(),
+            last_seen: 200,
+        },
+        HostInfo {
+            network_prefix_length: 128,
+            host_address: "::1".to_owned(),
+            last_seen: 100,
+        },
+    ];
+    peer_a
+        .sync_runtime_dao
+        .insert_or_update_sync_info(&dual_info, None)
+        .unwrap();
+
+    assert_eq!(
+        peer_a.resolve_peer(PEER_B_ID, true).await,
+        sync_state::CONNECTED
+    );
+    let healed_row = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_B_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(healed_row.connect_state, sync_state::CONNECTED);
+    assert_eq!(healed_row.connect_host_address.as_deref(), Some("::1"));
+    assert_eq!(
+        pinned_spki(&peer_a.secure_store, PEER_B_ID),
+        Some(*tls_b_rot1.spki_sha256())
+    );
+    wait_until(|| {
+        peer_a.ws_sessions.is_connected(PEER_B_ID)
+            && peer_a.ws_sessions.is_session_tls(PEER_B_ID) == Some(true)
+    })
+    .await;
+
+    // Part 2: Stop ::1 so only 127.0.0.1 (DECRYPT_FAIL) is online -> peer_a enters UNVERIFIED on
+    // 127.0.0.1 while preserving `tls_b_rot1` and `real_b_keys`.
+    real_b_rot1.stop().await;
+    wait_until(|| !peer_a.ws_sessions.is_connected(PEER_B_ID)).await;
+    let mut disc_row = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_B_ID)
+        .unwrap()
+        .unwrap();
+    disc_row.connect_state = sync_state::DISCONNECTED;
+    peer_a
+        .sync_runtime_dao
+        .update_connect_info(&disc_row)
+        .unwrap();
+    assert_eq!(
+        peer_a.resolve_peer(PEER_B_ID, true).await,
+        sync_state::UNVERIFIED
+    );
+    let unverified_row = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_B_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(unverified_row.connect_state, sync_state::UNVERIFIED);
+    assert_eq!(
+        unverified_row.connect_host_address.as_deref(),
+        Some(LOOPBACK)
+    );
+
+    // Bring real_b back on [::1]:shared_port with a SECOND rotated cert (`tls_b_rot2`, still
+    // holding `real_b_keys`) while 127.0.0.1 stays online returning DECRYPT_FAIL.
+    let real_b_rot2 = Step6Peer::start_with_options(
+        PEER_B_ID,
+        true,
+        true,
+        real_b_keys.clone(),
+        tls_b_rot2.clone(),
+        None,
+        Some(SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            shared_port,
+        )),
+    )
+    .await
+    .expect("re-bind [::1] on shared_port for second rotation");
+    real_b_rot2
+        .secure_store
+        .save_crypt_public_key_with_tls_pin(
+            PEER_A_ID,
+            &peer_a
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+            &peer_a.spki(),
+            MAX_TRANSPORT_VERSION,
+        )
+        .unwrap();
+
+    // Background UNVERIFIED poll must check alternate pin-mismatched candidates for ECDH cert
+    // rotation and auto-heal directly to CONNECTED + wss:// on ::1.
+    assert_eq!(
+        peer_a.resolve_peer(PEER_B_ID, false).await,
+        sync_state::CONNECTED
+    );
+    let healed_from_unverified = peer_a
+        .sync_runtime_dao
+        .get_sync_runtime_info(PEER_B_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(healed_from_unverified.connect_state, sync_state::CONNECTED);
+    assert_eq!(
+        healed_from_unverified.connect_host_address.as_deref(),
+        Some("::1")
+    );
+    assert_eq!(
+        pinned_spki(&peer_a.secure_store, PEER_B_ID),
+        Some(*tls_b_rot2.spki_sha256())
+    );
+    wait_until(|| {
+        peer_a.ws_sessions.is_connected(PEER_B_ID)
+            && peer_a.ws_sessions.is_session_tls(PEER_B_ID) == Some(true)
+    })
+    .await;
+
+    peer_a.stop().await;
+    mitm_server.stop().await;
+    real_b_rot2.stop().await;
+}

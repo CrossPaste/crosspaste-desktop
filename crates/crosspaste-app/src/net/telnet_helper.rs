@@ -247,6 +247,23 @@ impl TelnetHelper {
         self.probe_endpoint_for_peer(address, None).await
     }
 
+    /// Internal detailed counterpart to [`Self::probe_endpoint_for_peer`] that distinguishes
+    /// TLS SPKI pin mismatch from unreachable/failed probes without advertising back.
+    pub(crate) async fn probe_endpoint_detailed(
+        &self,
+        address: &HostAndPort,
+        expected_app_instance_id: Option<&str>,
+    ) -> TelnetProbeOutcome {
+        self.probe(
+            &address.host,
+            address.port,
+            expected_app_instance_id,
+            FAST_TIMEOUT,
+            false,
+        )
+        .await
+    }
+
     /// Check the version for `expected_app_instance_id` without sending another discovery hint.
     pub async fn probe_endpoint_for_peer(
         &self,
@@ -254,13 +271,7 @@ impl TelnetHelper {
         expected_app_instance_id: Option<&str>,
     ) -> Option<TelnetResult> {
         match self
-            .probe(
-                &address.host,
-                address.port,
-                expected_app_instance_id,
-                FAST_TIMEOUT,
-                false,
-            )
+            .probe_endpoint_detailed(address, expected_app_instance_id)
             .await
         {
             TelnetProbeOutcome::Success(result) => Some(result),

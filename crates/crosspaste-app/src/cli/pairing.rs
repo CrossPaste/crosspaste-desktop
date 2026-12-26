@@ -298,9 +298,16 @@ impl CliPairingService {
                         self.sync_manager.refresh_one(&peer_id),
                     )
                     .await;
-                    await_pairable_state_on_rx(rx, &peer_id, None, false, Duration::from_secs(2))
-                        .await
-                        .or_else(|| self.find_runtime_info(&peer_id))
+                    await_pairable_state_on_rx(
+                        rx,
+                        &self.sync_manager,
+                        &peer_id,
+                        None,
+                        false,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .or_else(|| self.find_runtime_info(&peer_id))
                 } else {
                     self.find_runtime_info(&peer_id)
                 }
@@ -538,13 +545,18 @@ impl CliPairingService {
             ));
         }
 
-        let (Some(host), Some(port)) = (
-            resolved
-                .connect_host_address
-                .as_deref()
-                .filter(|h| !h.is_empty()),
-            u16::try_from(resolved.port).ok().filter(|&p| p > 0),
-        ) else {
+        let Some(target) = self
+            .sync_manager
+            .provisional_unverified_endpoint(app_instance_id)
+            .or_else(|| {
+                let host = resolved
+                    .connect_host_address
+                    .as_deref()
+                    .filter(|h| !h.is_empty())?;
+                let port = u16::try_from(resolved.port).ok().filter(|&p| p > 0)?;
+                Some(HostAndPort::new(host, port))
+            })
+        else {
             return InitiateOutcome::Unavailable(
                 "Device did not report a reachable address; retry in a moment.".into(),
             );
@@ -556,7 +568,6 @@ impl CliPairingService {
             );
         }
 
-        let target = HostAndPort::new(host, port);
         // Wake up acceptor UI / open remote acceptance window when permitted (best effort).
         let _ = self
             .sync_client_api
@@ -1032,7 +1043,15 @@ impl CliPairingService {
 
     async fn await_pairable_state(&self, app_instance_id: &str) -> Option<SyncRuntimeInfo> {
         let rx = self.sync_manager.subscribe_real_time_sync_runtime_infos();
-        await_pairable_state_on_rx(rx, app_instance_id, None, false, RESOLVE_TIMEOUT).await
+        await_pairable_state_on_rx(
+            rx,
+            &self.sync_manager,
+            app_instance_id,
+            None,
+            false,
+            RESOLVE_TIMEOUT,
+        )
+        .await
     }
 
     async fn await_pairable_state_after(
@@ -1042,7 +1061,15 @@ impl CliPairingService {
         expected_target: Option<&HostAndPort>,
         timeout: Duration,
     ) -> Option<SyncRuntimeInfo> {
-        await_pairable_state_on_rx(rx, app_instance_id, expected_target, true, timeout).await
+        await_pairable_state_on_rx(
+            rx,
+            &self.sync_manager,
+            app_instance_id,
+            expected_target,
+            true,
+            timeout,
+        )
+        .await
     }
 
     fn visible_nearby_sync_infos(&self) -> Vec<SyncInfo> {
@@ -1106,6 +1133,7 @@ fn is_six_digits(code: &str) -> bool {
 
 async fn await_pairable_state_on_rx(
     mut rx: tokio::sync::watch::Receiver<Vec<SyncRuntimeInfo>>,
+    sync_manager: &SyncManager,
     app_instance_id: &str,
     expected_target: Option<&HostAndPort>,
     require_change_first: bool,
@@ -1138,14 +1166,23 @@ async fn await_pairable_state_on_rx(
                         let has_host = info
                             .connect_host_address
                             .as_deref()
-                            .is_some_and(|addr| !addr.is_empty());
+                            .is_some_and(|addr| !addr.is_empty())
+                            || sync_manager
+                                .provisional_unverified_endpoint(&target)
+                                .is_some();
                         let matches_expected = match &expected {
                             Some(exp) => {
-                                info.port == i32::from(exp.port)
+                                (info.port == i32::from(exp.port)
                                     && info
                                         .host_info_list
                                         .iter()
-                                        .any(|h| h.host_address.eq_ignore_ascii_case(&exp.host))
+                                        .any(|h| h.host_address.eq_ignore_ascii_case(&exp.host)))
+                                    || sync_manager
+                                        .provisional_unverified_endpoint(&target)
+                                        .is_some_and(|ep| {
+                                            ep.port == exp.port
+                                                && ep.host.eq_ignore_ascii_case(&exp.host)
+                                        })
                             }
                             None => true,
                         };

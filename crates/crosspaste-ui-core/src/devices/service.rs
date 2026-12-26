@@ -818,9 +818,7 @@ impl DevicesService {
         peer_app_instance_id: &str,
     ) -> Option<(String, HostAndPort)> {
         let handler = self.sync_manager.get_sync_handler(peer_app_instance_id)?;
-        let host = handler.get_connect_host_address().await?;
         let runtime_info = handler.current_sync_runtime_info();
-        let port = u16::try_from(runtime_info.port).ok().filter(|p| *p > 0)?;
         let display_name = runtime_info
             .note_name
             .as_deref()
@@ -828,6 +826,16 @@ impl DevicesService {
             .filter(|s| !s.is_empty())
             .unwrap_or(&runtime_info.device_name)
             .to_owned();
+        if DeviceConnectState::from_raw(runtime_info.connect_state)
+            == DeviceConnectState::Unverified
+            && let Some(provisional) = self
+                .sync_manager
+                .provisional_unverified_endpoint(peer_app_instance_id)
+        {
+            return Some((display_name, provisional));
+        }
+        let host = handler.get_connect_host_address().await?;
+        let port = u16::try_from(runtime_info.port).ok().filter(|p| *p > 0)?;
         Some((display_name, HostAndPort::new(host, port)))
     }
 
