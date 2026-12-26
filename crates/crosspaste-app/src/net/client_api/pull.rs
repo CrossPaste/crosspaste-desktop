@@ -70,7 +70,7 @@ impl PullClientApi {
             }
             Err(ClientApiError::EncryptFail) => Err(first_err),
             Err(err) => {
-                if !Self::is_decrypt_fail(&err) {
+                if PasteClient::should_remember_encrypted_peer_on_retry_error(&err) {
                     self.remember_encrypted_peer(peer);
                 }
                 Err(err)
@@ -119,7 +119,12 @@ impl PullClientApi {
         let encrypted = self.should_encrypt(peer, use_tls);
         let response = match self.send_file_chunk(request, peer, &url, encrypted).await {
             Ok(response) => response,
-            Err(err) if !use_tls && !encrypted && Self::is_decrypt_fail(&err) => {
+            Err(err)
+                if !use_tls
+                    && !encrypted
+                    && Self::is_decrypt_fail(&err)
+                    && self.paste_client.can_retry_encrypted_plaintext(peer) =>
+            {
                 let retry = self.send_file_chunk(request, peer, &url, true).await;
                 self.resolve_retry_result(peer, err, retry)?
             }
@@ -184,7 +189,12 @@ impl PullClientApi {
             .await
         {
             Ok(response) => response,
-            Err(err) if !use_tls && !encrypted && Self::is_decrypt_fail(&err) => {
+            Err(err)
+                if !use_tls
+                    && !encrypted
+                    && Self::is_decrypt_fail(&err)
+                    && self.paste_client.can_retry_encrypted_plaintext(peer) =>
+            {
                 let retry = self.send_icon_pull(url, peer, true, limit).await;
                 self.resolve_retry_result(peer, err, retry)?
             }
@@ -230,7 +240,12 @@ impl PullClientApi {
                 .await,
         );
         match first {
-            Err(err) if !use_tls && !encrypted && Self::is_decrypt_fail(&err) => {
+            Err(err)
+                if !use_tls
+                    && !encrypted
+                    && Self::is_decrypt_fail(&err)
+                    && self.paste_client.can_retry_encrypted_plaintext(peer) =>
+            {
                 let retry = request_json(
                     self.paste_client
                         .get(

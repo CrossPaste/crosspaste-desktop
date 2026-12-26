@@ -60,6 +60,13 @@ impl Fixture {
         let desktop = Device::new("desktop");
         let phone = Device::new("phone");
         desktop.pair(&phone);
+        desktop
+            .secure_store
+            .save_crypt_public_key(
+                "tablet",
+                &crosspaste_crypto::SecureKeyPair::generate().crypt_public_key_bytes(),
+            )
+            .unwrap();
         for peer in [phone.id(), "tablet"] {
             desktop.know_as(peer, 1, Vec::new(), sync_state::DISCONNECTED, None);
         }
@@ -1647,7 +1654,17 @@ async fn encrypted_push_enforcement_rejects_plaintext_and_client_retries_and_cac
         .update(|c| c.sync.enable_encrypt_sync = true)
         .unwrap();
 
-    // Unencrypted request with a bad session token must NOT read its body before rejecting.
+    // Unencrypted request with a bad session token must NOT read its body before rejecting,
+    // and an UNVERIFIED handler-only peer (no crypt key in SecureStore) must also be rejected
+    // with zero body reads on all body-bearing POST routes.
+    receiver.know_as(
+        "unverified-peer",
+        1,
+        Vec::new(),
+        sync_state::UNVERIFIED,
+        None,
+    );
+    wait_until(|| manager.get_sync_handler("unverified-peer").is_some()).await;
     let direct_router = paste_routing(Arc::new(
         PasteRouting::new(
             receiver.id().into(),
@@ -1662,20 +1679,22 @@ async fn encrypted_push_enforcement_rejects_plaintext_and_client_retries_and_cac
         receiver.secure_store.clone(),
         crate::net::plugin::server_encryption::server_encryption,
     ));
-    let unread = futures_util::stream::poll_fn(
-        |_| -> std::task::Poll<Option<Result<axum::body::Bytes, std::io::Error>>> {
-            panic!("an unauthorized unencrypted upload must not read its body")
-        },
-    );
+    let unread = || {
+        axum::body::Body::from_stream(futures_util::stream::poll_fn(
+            |_| -> std::task::Poll<Option<Result<axum::body::Bytes, std::io::Error>>> {
+                panic!("an unauthorized unencrypted upload must not read its body")
+            },
+        ))
+    };
     let bad_tok_req = Request::post(FILE_PUSH_PATH)
         .header(HEADER_APP_INSTANCE_ID, sender.id())
         .header(HEADER_TARGET_APP_INSTANCE_ID, receiver.id())
         .header(headers::PASTE_ID, large_session.paste_id)
         .header(headers::SESSION_TOKEN, "forged-token")
         .header(headers::CHUNK_INDEX, 0)
-        .body(axum::body::Body::from_stream(unread))
+        .body(unread())
         .unwrap();
-    let bad_tok_resp = tower::ServiceExt::oneshot(direct_router, bad_tok_req)
+    let bad_tok_resp = tower::ServiceExt::oneshot(direct_router.clone(), bad_tok_req)
         .await
         .unwrap();
     assert_eq!(bad_tok_resp.status(), StatusCode::BAD_REQUEST);
@@ -1688,6 +1707,29 @@ async fn encrypted_push_enforcement_rejects_plaintext_and_client_retries_and_cac
             .error_code,
         Code::DECRYPT_FAIL.code()
     );
+    for path in [
+        crosspaste_core::dto::push::PUSH_PREPARE_PATH,
+        FILE_PUSH_PATH,
+        "/sync/icon/push/UnreadIcon",
+    ] {
+        let req = Request::post(path)
+            .header(HEADER_APP_INSTANCE_ID, "unverified-peer")
+            .header(HEADER_TARGET_APP_INSTANCE_ID, receiver.id())
+            .body(unread())
+            .unwrap();
+        let resp = tower::ServiceExt::oneshot(direct_router.clone(), req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<FailResponse>(&body)
+                .unwrap()
+                .error_code,
+            Code::DECRYPT_FAIL.code(),
+            "{path}"
+        );
+    }
 
     // 30 repeated uncached 1 MiB chunk uploads against the real PasteServer must all reliably
     // receive DECRYPT_FAIL and retry encrypted without TCP RST / UnknownError.

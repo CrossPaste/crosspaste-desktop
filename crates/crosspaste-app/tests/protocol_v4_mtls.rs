@@ -518,12 +518,15 @@ impl FullNode {
             Arc::new(svc)
         };
 
-        let pull_routing = Arc::new(PullRouting::new(
-            id.to_owned(),
-            paste_dao.clone(),
-            sync_manager.clone(),
-            PasteSyncConfig::default(),
-        ));
+        let pull_routing = Arc::new(
+            PullRouting::new(
+                id.to_owned(),
+                paste_dao.clone(),
+                sync_manager.clone(),
+                PasteSyncConfig::default(),
+            )
+            .with_secure_store(secure_store.clone()),
+        );
         let push_sessions = Arc::new(
             PushSessionManager::new(
                 paste_dao.clone(),
@@ -542,6 +545,7 @@ impl FullNode {
                 config.sync.max_non_file_paste_size_mib,
                 push_sessions,
             )
+            .with_secure_store(secure_store.clone())
             .with_paste_sync(paste_sync.clone())
             .with_file_pull(paste_pull_service.clone()),
         );

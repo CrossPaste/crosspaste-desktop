@@ -324,6 +324,13 @@ async fn sends_a_loaded_local_file_only_to_a_connected_peer_with_permission() {
     let sender_root = tempfile::tempdir().unwrap();
     let receiver_root = tempfile::tempdir().unwrap();
     let receiver = Device::new("receiver");
+    receiver
+        .secure_store
+        .save_crypt_public_key(
+            "sender",
+            &SecureKeyPair::generate().crypt_public_key_bytes(),
+        )
+        .unwrap();
     receiver.know_as("sender", 1, Vec::new(), sync_state::DISCONNECTED, None);
     let manager = receiver.sync_manager();
     manager.start();
@@ -553,6 +560,13 @@ async fn mcp_sync_paste_to_device_delivers_text_and_file_through_app_bridge() {
     let sender_root = tempfile::tempdir().unwrap();
     let receiver_root = tempfile::tempdir().unwrap();
     let receiver = Device::new("mcp-receiver");
+    receiver
+        .secure_store
+        .save_crypt_public_key(
+            "mcp-sender",
+            &SecureKeyPair::generate().crypt_public_key_bytes(),
+        )
+        .unwrap();
     receiver.know_as("mcp-sender", 1, Vec::new(), sync_state::DISCONNECTED, None);
     let manager = receiver.sync_manager();
     manager.start();

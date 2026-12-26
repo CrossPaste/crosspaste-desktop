@@ -740,6 +740,13 @@ fn live_copy_retires_matching_history_from_another_peer() {
 #[tokio::test]
 async fn legacy_delivery_without_a_remote_id_writes_history_without_advancing_the_cursor() {
     let desktop = Device::new("desktop");
+    desktop
+        .secure_store
+        .save_crypt_public_key(
+            "phone",
+            &crosspaste_crypto::SecureKeyPair::generate().crypt_public_key_bytes(),
+        )
+        .unwrap();
     desktop.know_as("phone", 1, Vec::new(), sync_state::DISCONNECTED, None);
     let manager = desktop.sync_manager();
     manager.start();
@@ -781,6 +788,13 @@ async fn legacy_delivery_without_a_remote_id_writes_history_without_advancing_th
 #[tokio::test]
 async fn a_reused_live_id_with_new_content_lands_and_exact_retries_do_not_rewrite() {
     let desktop = Device::new("desktop");
+    desktop
+        .secure_store
+        .save_crypt_public_key(
+            "phone",
+            &crosspaste_crypto::SecureKeyPair::generate().crypt_public_key_bytes(),
+        )
+        .unwrap();
     desktop.know_as("phone", 1, Vec::new(), sync_state::DISCONNECTED, None);
     let manager = desktop.sync_manager();
     manager.start();
@@ -861,6 +875,13 @@ fn a_live_copy_of_a_completed_history_delivery_replaces_it() {
 #[tokio::test]
 async fn live_receive_rechecks_persisted_permission_with_a_stale_handler() {
     let desktop = Device::new("desktop");
+    desktop
+        .secure_store
+        .save_crypt_public_key(
+            "phone",
+            &crosspaste_crypto::SecureKeyPair::generate().crypt_public_key_bytes(),
+        )
+        .unwrap();
     desktop.know_as("phone", 1, Vec::new(), sync_state::DISCONNECTED, None);
     let manager = desktop.sync_manager();
     manager.start();
@@ -907,6 +928,13 @@ async fn live_receive_rechecks_persisted_permission_with_a_stale_handler() {
 #[tokio::test]
 async fn checks_target_and_permission_before_reading_the_body() {
     let desktop = Device::new("desktop");
+    desktop
+        .secure_store
+        .save_crypt_public_key(
+            "phone",
+            &crosspaste_crypto::SecureKeyPair::generate().crypt_public_key_bytes(),
+        )
+        .unwrap();
     desktop.know_as("phone", 1, Vec::new(), sync_state::DISCONNECTED, None);
     let manager = desktop.sync_manager();
     manager.start();
@@ -1957,5 +1985,289 @@ async fn encrypted_live_paste_enforcement_rejects_plaintext_and_client_retries_a
     );
 
     sender_ws_sessions.stop().await;
+    recv_manager.stop();
+}
+
+/// Regression tests for `#5355` client non-TLS retry guards and per-peer cache hygiene:
+/// 1. When the local client does NOT hold the peer's paired crypt public key
+///    (`can_retry_encrypted_plaintext == false`), receiving `DECRYPT_FAIL` on non-TLS must NOT
+///    issue an encrypted retry and must NOT cache the peer (1 request total across
+///    `PasteSyncService`, `PullClientApi::pull_icon`, and `PushClientApi::prepare_push`).
+/// 2. When the local client holds a key, but the server revoked the peer's credentials (or keys
+///    diverged), each API attempts at most 1 plaintext + 1 encrypted retry, returns the error,
+///    and does NOT poison `PasteClient::encrypted_peers`.
+/// 3. `invalidate_peer_tls_pool` and `SecureStore::delete_crypt_public_key` evict cached
+///    `peer_requires_encrypt_sync` entries.
+#[tokio::test]
+async fn non_tls_retry_requires_local_key_bounds_revoked_peer_and_evicts_cache() {
+    use crate::config::AppConfig;
+    use crate::net::client_api::push::PushClientApi;
+    use crate::net::ws::WsSessionManager;
+
+    let receiver = Device::new("receiver");
+    let sender = Device::new("sender");
+    receiver.pair(&sender);
+    receiver.know_as(sender.id(), 1, Vec::new(), sync_state::CONNECTED, None);
+
+    let recv_storage = tempfile::tempdir().unwrap();
+    let recv_paths = Arc::new(UserDataPathProvider::new(recv_storage.path().into()));
+    let recv_dao = Arc::new(SqlPasteDao::new(
+        receiver.app_info.clone(),
+        receiver.database.clone(),
+        recv_paths.clone(),
+    ));
+    SourceIcon::new(&recv_paths, receiver.id(), "RetryIcon")
+        .unwrap()
+        .store(b"retry-icon-bytes")
+        .unwrap();
+
+    let recv_manager = receiver.sync_manager();
+    recv_manager.start();
+    wait_until(|| recv_manager.get_sync_handler(sender.id()).is_some()).await;
+
+    let total_hits = Arc::new(AtomicUsize::new(0));
+    let secure_hits = Arc::new(AtomicUsize::new(0));
+    let total_hits_mw = total_hits.clone();
+    let secure_hits_mw = secure_hits.clone();
+
+    let sessions = Arc::new(PushSessionManager::new(
+        recv_dao.clone(),
+        recv_paths.clone(),
+        receiver.secure_store.secure_key_pair().clone(),
+        &AppConfig::default(),
+    ));
+    let routes = paste_routing(Arc::new(
+        PasteRouting::new(
+            receiver.id().into(),
+            recv_manager.clone(),
+            recv_dao.clone(),
+            8,
+            sessions,
+        )
+        .with_encrypt_sync(true),
+    ))
+    .merge(pull_routing(Arc::new(
+        PullRouting::new(
+            receiver.id().into(),
+            recv_dao.clone(),
+            recv_manager.clone(),
+            PasteSyncConfig::default(),
+        )
+        .with_encrypt_sync(true),
+    )))
+    .layer(middleware::from_fn(
+        move |req: Request, next: axum::middleware::Next| {
+            let total = total_hits_mw.clone();
+            let secure = secure_hits_mw.clone();
+            async move {
+                total.fetch_add(1, Ordering::SeqCst);
+                if req.headers().get(HEADER_SECURE).is_some() {
+                    secure.fetch_add(1, Ordering::SeqCst);
+                }
+                next.run(req).await
+            }
+        },
+    ));
+    let server = receiver.serve_routes(recv_manager.clone(), routes).await;
+    let addr = HostAndPort::new(LOOPBACK, server.port);
+
+    // 1. Keyless local client: receives DECRYPT_FAIL over non-TLS, must NOT retry encrypted and
+    //    must NOT cache the peer.
+    let keyless_sender = Device::new(sender.id());
+    keyless_sender.know(
+        &receiver,
+        server.port,
+        Vec::new(),
+        sync_state::CONNECTED,
+        Some(LOOPBACK),
+    );
+    let keyless_client = Arc::new(PasteClient::new(
+        sender.id().into(),
+        keyless_sender.secure_store.clone(),
+    ));
+    let keyless_dao = dao(&keyless_sender);
+    let keyless_paste_id = keyless_dao
+        .create_paste_data(
+            &PasteData {
+                app_instance_id: sender.id().into(),
+                ..text(1, "keyless-no-retry")
+            },
+            Some(paste_state::LOADED),
+        )
+        .unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.sync.enable_encrypt_sync = false;
+    let (keyless_sync, _jobs) = PasteSyncService::new(
+        sender.id().into(),
+        keyless_dao,
+        keyless_sender.dao.clone(),
+        keyless_client.clone(),
+        Arc::new(WsSessionManager::default()),
+        &cfg,
+    );
+    let keyless_pull = PullClientApi::new(keyless_client.clone(), false);
+    let keyless_push = PushClientApi::new(keyless_client.clone(), false);
+
+    total_hits.store(0, Ordering::SeqCst);
+    secure_hits.store(0, Ordering::SeqCst);
+    let err = keyless_sync
+        .send_local(keyless_paste_id, receiver.id())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.error_code(),
+        Some(StandardErrorCode::DECRYPT_FAIL.code())
+    );
+    assert_eq!(total_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(secure_hits.load(Ordering::SeqCst), 0);
+    assert!(!keyless_client.peer_requires_encrypt_sync(receiver.id()));
+
+    total_hits.store(0, Ordering::SeqCst);
+    secure_hits.store(0, Ordering::SeqCst);
+    let err = keyless_pull
+        .pull_icon("RetryIcon", receiver.id(), &addr)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.error_code(),
+        Some(StandardErrorCode::DECRYPT_FAIL.code())
+    );
+    assert_eq!(total_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(secure_hits.load(Ordering::SeqCst), 0);
+    assert!(!keyless_client.peer_requires_encrypt_sync(receiver.id()));
+
+    total_hits.store(0, Ordering::SeqCst);
+    secure_hits.store(0, Ordering::SeqCst);
+    let err = keyless_push
+        .prepare_push(&file(), receiver.id(), &addr)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.error_code(),
+        Some(StandardErrorCode::DECRYPT_FAIL.code())
+    );
+    assert_eq!(total_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(secure_hits.load(Ordering::SeqCst), 0);
+    assert!(!keyless_client.peer_requires_encrypt_sync(receiver.id()));
+
+    // 2. Cache eviction via `invalidate_peer_tls_pool` and `delete_crypt_public_key`.
+    let paired_client = Arc::new(PasteClient::new(
+        sender.id().into(),
+        sender.secure_store.clone(),
+    ));
+    let paired_pull = PullClientApi::new(paired_client.clone(), false);
+    assert_eq!(
+        paired_pull
+            .pull_icon("RetryIcon", receiver.id(), &addr)
+            .await
+            .unwrap(),
+        b"retry-icon-bytes"
+    );
+    assert!(paired_client.peer_requires_encrypt_sync(receiver.id()));
+    paired_client.invalidate_peer_tls_pool(receiver.id());
+    assert!(!paired_client.peer_requires_encrypt_sync(receiver.id()));
+
+    // Re-populate cache, then delete local crypt key: transport_revision pruning clears cache.
+    assert_eq!(
+        paired_pull
+            .pull_icon("RetryIcon", receiver.id(), &addr)
+            .await
+            .unwrap(),
+        b"retry-icon-bytes"
+    );
+    assert!(paired_client.peer_requires_encrypt_sync(receiver.id()));
+    sender
+        .secure_store
+        .delete_crypt_public_key(receiver.id())
+        .unwrap();
+    assert!(!paired_client.peer_requires_encrypt_sync(receiver.id()));
+
+    // Restore sender's key for receiver, then revoke sender's key on the SERVER side so every
+    // request deterministically returns DECRYPT_FAIL (both plaintext and encrypted).
+    sender
+        .secure_store
+        .save_crypt_public_key(
+            receiver.id(),
+            &receiver
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+        )
+        .unwrap();
+    receiver
+        .secure_store
+        .delete_crypt_public_key(sender.id())
+        .unwrap();
+
+    // 3. Bounded retry (1 plaintext + 1 encrypted) without poisoning `encrypted_peers`.
+    let paired_push = PushClientApi::new(paired_client.clone(), false);
+    sender.know(
+        &receiver,
+        server.port,
+        Vec::new(),
+        sync_state::CONNECTED,
+        Some(LOOPBACK),
+    );
+    let sender_dao = dao(&sender);
+    let sender_paste_id = sender_dao
+        .create_paste_data(
+            &PasteData {
+                app_instance_id: sender.id().into(),
+                ..text(2, "revoked-on-server")
+            },
+            Some(paste_state::LOADED),
+        )
+        .unwrap();
+    let (paired_sync, _jobs2) = PasteSyncService::new(
+        sender.id().into(),
+        sender_dao,
+        sender.dao.clone(),
+        paired_client.clone(),
+        Arc::new(WsSessionManager::default()),
+        &cfg,
+    );
+
+    total_hits.store(0, Ordering::SeqCst);
+    secure_hits.store(0, Ordering::SeqCst);
+    let err = paired_sync
+        .send_local(sender_paste_id, receiver.id())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.error_code(),
+        Some(StandardErrorCode::DECRYPT_FAIL.code())
+    );
+    assert_eq!(total_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(secure_hits.load(Ordering::SeqCst), 1);
+    assert!(!paired_client.peer_requires_encrypt_sync(receiver.id()));
+
+    total_hits.store(0, Ordering::SeqCst);
+    secure_hits.store(0, Ordering::SeqCst);
+    let err = paired_pull
+        .pull_icon("RetryIcon", receiver.id(), &addr)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.error_code(),
+        Some(StandardErrorCode::DECRYPT_FAIL.code())
+    );
+    assert_eq!(total_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(secure_hits.load(Ordering::SeqCst), 1);
+    assert!(!paired_client.peer_requires_encrypt_sync(receiver.id()));
+
+    total_hits.store(0, Ordering::SeqCst);
+    secure_hits.store(0, Ordering::SeqCst);
+    let err = paired_push
+        .prepare_push(&file(), receiver.id(), &addr)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.error_code(),
+        Some(StandardErrorCode::DECRYPT_FAIL.code())
+    );
+    assert_eq!(total_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(secure_hits.load(Ordering::SeqCst), 1);
+    assert!(!paired_client.peer_requires_encrypt_sync(receiver.id()));
+
     recv_manager.stop();
 }

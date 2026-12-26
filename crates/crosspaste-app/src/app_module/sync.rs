@@ -353,7 +353,8 @@ impl SyncSubsystem {
                 core.sync_manager.clone(),
                 config.sync.paste_sync_policy(),
             )
-            .with_config_manager(storage.config_manager.clone()),
+            .with_config_manager(storage.config_manager.clone())
+            .with_secure_store(storage.secure_store.clone()),
         );
         let mut push_sessions = PushSessionManager::new(
             storage.paste_dao.clone(),
@@ -378,6 +379,7 @@ impl SyncSubsystem {
                 push_sessions.clone(),
             )
             .with_config_manager(storage.config_manager.clone())
+            .with_secure_store(storage.secure_store.clone())
             .with_paste_sync(paste_sync.clone())
             .with_file_pull(paste_pull_service.clone()),
         );

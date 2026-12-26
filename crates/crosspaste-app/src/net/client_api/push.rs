@@ -76,7 +76,12 @@ impl PushClientApi {
         let encrypted = self.should_encrypt(peer, use_tls);
         match send(encrypted).await {
             Ok(value) => Ok(value),
-            Err(err) if !use_tls && !encrypted && Self::is_decrypt_fail(&err) => {
+            Err(err)
+                if !use_tls
+                    && !encrypted
+                    && Self::is_decrypt_fail(&err)
+                    && self.paste_client.can_retry_encrypted_plaintext(peer) =>
+            {
                 match send(true).await {
                     Ok(value) => {
                         self.paste_client.remember_peer_requires_encrypt_sync(peer);
@@ -84,7 +89,7 @@ impl PushClientApi {
                     }
                     Err(ClientApiError::EncryptFail) => Err(err),
                     Err(retry_err) => {
-                        if !Self::is_decrypt_fail(&retry_err) {
+                        if PasteClient::should_remember_encrypted_peer_on_retry_error(&retry_err) {
                             self.paste_client.remember_peer_requires_encrypt_sync(peer);
                         }
                         Err(retry_err)
