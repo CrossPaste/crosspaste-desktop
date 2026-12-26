@@ -8,6 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::paste::PasteData;
+use crosspaste_core::paste::native_formats::{
+    MAX_NATIVE_FORMATS_TOTAL_BYTES, sanitize_native_formats_in_paste,
+};
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
@@ -478,6 +481,7 @@ fn receive_batch(
         paste.app_instance_id = peer.to_owned();
         paste.remote = true;
         paste.create_time = first_time + index as i64;
+        sanitize_native_formats_in_paste(&mut paste, MAX_NATIVE_FORMATS_TOTAL_BYTES);
         let disposition = classify(&paste, max_non_file_bytes);
         if disposition == PasteDisposition::NeedsDownload {
             // HTTP file pull serves only file and image pastes. Leave mixed records pending.

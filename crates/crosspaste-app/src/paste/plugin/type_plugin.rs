@@ -20,13 +20,15 @@ use crosspaste_core::file_utils::{
 use crosspaste_core::html::first_img_src;
 use crosspaste_core::html_color::get_background_color;
 use crosspaste_core::net::uri_path::{file_path_to_url, last_path_segment};
+use crosspaste_core::paste::native_formats::decode_native_formats;
 use crosspaste_core::paste::{
     ExtraInfo, PasteCoordinate, PasteItem, PasteType, create, properties,
 };
 use crosspaste_core::rtf;
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_platform::image::ImageWriter;
-use crosspaste_platform::pasteboard::{PasteboardContents, Representation};
+use crosspaste_platform::native_formats::has_current_os_mapping;
+use crosspaste_platform::pasteboard::{NativeClipboardFlavor, PasteboardContents, Representation};
 use crosspaste_storage::paste::files::{
     get_file_paths, resolve_non_conflict_component_with, sanitize_local_component,
 };
@@ -86,6 +88,7 @@ pub struct PasteboardWriteBuilder {
     url: Option<String>,
     files: Option<Vec<PathBuf>>,
     image: Option<Vec<u8>>,
+    native_flavors: Vec<NativeClipboardFlavor>,
 }
 
 impl PasteboardWriteBuilder {
@@ -96,6 +99,7 @@ impl PasteboardWriteBuilder {
             && self.url.is_none()
             && self.files.is_none()
             && self.image.is_none()
+            && self.native_flavors.is_empty()
     }
 
     pub fn set_html(&mut self, html: String) {
@@ -130,6 +134,20 @@ impl PasteboardWriteBuilder {
         }
     }
 
+    pub fn set_native_flavors(&mut self, flavors: Vec<NativeClipboardFlavor>) {
+        if !flavors.is_empty() {
+            self.native_flavors = flavors;
+        }
+    }
+
+    /// Returns `true` when at least one attached native clipboard flavor has a mapping on the
+    /// current operating system.
+    pub fn has_writable_native_flavors(&self) -> bool {
+        self.native_flavors
+            .iter()
+            .any(|flavor| has_current_os_mapping(&flavor.format_id))
+    }
+
     pub fn build(self) -> PasteboardContents {
         let mut representations = Vec::new();
         representations.extend(self.html.map(Representation::Html));
@@ -138,6 +156,9 @@ impl PasteboardWriteBuilder {
         representations.extend(self.url.map(Representation::Url));
         representations.extend(self.files.map(Representation::Files));
         representations.extend(self.image.map(Representation::Image));
+        if !self.native_flavors.is_empty() {
+            representations.push(Representation::NativeFormats(self.native_flavors));
+        }
         PasteboardContents { representations }
     }
 }
@@ -733,6 +754,19 @@ impl PasteTypePlugin for DesktopImageTypePlugin {
             && let Some(png) = self.image_handler.read_image_png(&paths[0])
         {
             builder.set_image(png);
+        }
+        // When this paste carries platform-writable native Office/WPS/iWork formats (either on the
+        // image item itself for PPTX/Keynote shapes, or on the primary HTML/RTF/Text item alongside
+        // a companion image under `PasteWriteScope::All`), omit `Files` (`public.file-url` /
+        // `CF_HDROP` / `text/uri-list`): WPS Presentation prioritizes a `.png` file URL over
+        // `Art::GVML ClipFormat` and `PowerPoint 14.0 Slides Package`, turning editable objects
+        // back into static pictures, whereas non-Office apps still read the PNG bitmap directly.
+        let suppress_files = builder.has_writable_native_flavors()
+            || decode_native_formats(item.extra_info())
+                .iter()
+                .any(|entry| has_current_os_mapping(&entry.id));
+        if suppress_files {
+            return;
         }
         if scope == PasteWriteScope::All {
             add_file_all_scope_fallbacks(&paths, builder);

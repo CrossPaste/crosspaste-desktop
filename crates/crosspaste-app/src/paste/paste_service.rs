@@ -8,6 +8,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crosspaste_core::paste::native_formats::strip_native_formats;
 use crosspaste_core::paste::search_content::create_search_content;
 use crosspaste_core::paste::{
     PasteCoordinate, PasteData, PasteItem, PasteTag, create, paste_state, reader,
@@ -671,15 +672,19 @@ impl PasteService {
 
         let written = match kind {
             PasteShortcutTarget::PlainText => {
-                let Some(item) = paste
+                let Some(PasteItem::Text(text_item)) = paste
                     .appear_items()
                     .find(|item| matches!(item, PasteItem::Text(_)))
                 else {
                     return Ok(None);
                 };
+                // Plain-text paste must never replay preserved Office/WPS/iWork native formats
+                // attached to a primary `PasteItem::Text`.
+                let mut plain_item = text_item.clone();
+                plain_item.extra_info = strip_native_formats(plain_item.extra_info.as_ref());
                 runtime.block_on(pasteboard.try_write_pasteboard_item_with_id(
                     Some(paste.id),
-                    item,
+                    &PasteItem::Text(plain_item),
                     true,
                 ))
             }

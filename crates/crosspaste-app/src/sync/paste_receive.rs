@@ -3,6 +3,9 @@
 use std::sync::Arc;
 
 use crosspaste_core::exception::StandardErrorCode as Code;
+use crosspaste_core::paste::native_formats::{
+    MAX_NATIVE_FORMATS_TOTAL_BYTES, sanitize_native_formats_in_paste,
+};
 use crosspaste_core::paste::{PasteData, PasteItem};
 use crosspaste_storage::paste::{LivePasteReceipt, SqlPasteDao};
 
@@ -52,6 +55,7 @@ pub fn bind_peer(paste: &mut PasteData, peer: &str) {
     }
     peer.clone_into(&mut paste.app_instance_id);
     paste.remote = true;
+    sanitize_native_formats_in_paste(paste, MAX_NATIVE_FORMATS_TOTAL_BYTES);
 }
 
 pub async fn store_live(

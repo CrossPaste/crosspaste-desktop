@@ -5,6 +5,7 @@ pub mod create;
 pub mod file_info_tree;
 pub mod file_transfer_limits;
 pub mod item;
+pub mod native_formats;
 pub mod paste_data;
 pub mod reader;
 pub mod search_content;
@@ -110,6 +111,8 @@ pub mod properties {
     pub const TITLE: &str = "title";
     /// Forces received files into the remote download directory.
     pub const SYNC_TO_DOWNLOAD: &str = "syncToDownload";
+    /// Preserved allowlisted native Office/WPS/iWork clipboard formats (base64-encoded array).
+    pub const NATIVE_FORMATS: &str = "nativeFormats";
 }
 
 /// Canonical desktop paste representation identifiers shared across clipboard capture,

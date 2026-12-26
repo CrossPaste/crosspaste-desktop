@@ -17,8 +17,8 @@ use crosspaste_core::paste::{
     PasteItem, create, paste_state, reader, search_content::create_search_content,
 };
 pub use crosspaste_storage::paste::{
-    GUIDE_INDEX_KEY, rebuild_raw_collection_for_edit, strip_guide_index,
-    strip_guide_index_from_item,
+    GUIDE_INDEX_KEY, rebuild_raw_collection_for_edit, strip_content_edit_extra_info,
+    strip_guide_index, strip_guide_index_from_item,
 };
 use crosspaste_storage::paste::{RawPasteSnapshot, SqlPasteDao};
 
@@ -118,7 +118,7 @@ pub(crate) fn update_paste_text_content(
     let new_main = PasteItem::Text(create::text(
         text_item.identifiers.clone(),
         new_text,
-        strip_guide_index(text_item.extra_info.as_ref()),
+        strip_content_edit_extra_info(text_item.extra_info.as_ref()),
     ));
     apply_edit(
         paste_dao,
@@ -157,7 +157,7 @@ pub(crate) fn update_paste_html_content(
     let new_main = PasteItem::Html(create::html(
         html_item.identifiers.clone(),
         new_html,
-        strip_guide_index(html_item.extra_info.as_ref()),
+        strip_content_edit_extra_info(html_item.extra_info.as_ref()),
     ));
     apply_edit(
         paste_dao,
@@ -197,7 +197,7 @@ pub(crate) fn update_paste_color(
     let new_main = PasteItem::Color(create::color(
         color_item.identifiers.clone(),
         new_color_argb,
-        strip_guide_index(color_item.extra_info.as_ref()),
+        strip_content_edit_extra_info(color_item.extra_info.as_ref()),
     ));
     let expected_hash = snapshot.paste.hash.clone();
     apply_edit(
