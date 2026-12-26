@@ -73,8 +73,9 @@ pub enum MainWindowRoute {
     CliTool,
     Plugins,
 
-    // Top bar utility route
+    // Top bar utility routes
     NotificationCenter,
+    Account,
 }
 
 impl MainWindowRoute {
@@ -103,6 +104,7 @@ impl MainWindowRoute {
             Self::CliTool => "command_line",
             Self::Plugins => "plugins",
             Self::NotificationCenter => "notification_center",
+            Self::Account => "account",
         }
     }
 
@@ -171,10 +173,14 @@ impl MainWindowRouter {
     }
 
     /// Sidebar destination highlighted for the active stack. Matches Kotlin `MainMenuView.kt`:
-    /// when `NotificationCenter` is on top of the stack, keep highlighting the previous route's
-    /// sidebar root.
+    /// when `NotificationCenter` or `Account` is on top of the stack, keep highlighting the
+    /// previous route's sidebar root.
     pub fn highlighted_sidebar_root(&self) -> MainWindowRoute {
-        if self.current_route() == MainWindowRoute::NotificationCenter && self.stack.len() >= 2 {
+        if matches!(
+            self.current_route(),
+            MainWindowRoute::NotificationCenter | MainWindowRoute::Account
+        ) && self.stack.len() >= 2
+        {
             self.stack[self.stack.len() - 2].route.sidebar_root()
         } else {
             self.current_route().sidebar_root()

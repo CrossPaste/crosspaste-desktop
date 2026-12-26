@@ -286,6 +286,13 @@ final class DevicesListenerBridge: CoalescingListenerBridge<DevicesSnapshot>, De
     }
 }
 
+/// Coalescing bridge for `AccountListener`.
+final class AccountListenerBridge: CoalescingListenerBridge<AccountSnapshot>, AccountListener, @unchecked Sendable {
+    func onAccountChanged(snapshot: AccountSnapshot) {
+        push(snapshot)
+    }
+}
+
 /// Coalescing bridge for `SettingsListener`.
 final class SettingsListenerBridge: CoalescingListenerBridge<SettingsSnapshot>, SettingsListener, @unchecked Sendable {
     func onSnapshot(snapshot: SettingsSnapshot) {

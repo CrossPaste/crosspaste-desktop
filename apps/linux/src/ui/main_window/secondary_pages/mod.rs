@@ -46,12 +46,17 @@ use crosspaste_ui_core::{
     select_changelog_entries,
 };
 
+mod account;
 mod extensions;
 mod info;
 mod notifications;
 mod plugins;
 mod shortcuts;
 
+pub use account::{
+    ActiveAccountSignInModal, build_account_page, build_account_removed_notice_modal,
+    build_account_sign_in_modal,
+};
 pub use extensions::{
     ActiveMcpPageHandle, build_cli_tool_page, build_extension_overview_page,
     build_mcp_settings_page, build_ocr_settings_page,

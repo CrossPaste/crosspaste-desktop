@@ -272,6 +272,73 @@ impl MainWindowController {
         spacer.set_hexpand(true);
         self.decoration_bar.append(&spacer);
 
+        // Account sign-in / profile avatar button immediately left of the notification bell.
+        let (account_attached, account_signed_in, account_email, account_initial) = {
+            let store = self.stores.account.borrow();
+            let snap = store.snapshot();
+            (
+                store.is_attached(),
+                snap.signed_in,
+                snap.email.clone(),
+                snap.avatar_initial.clone(),
+            )
+        };
+        let account_open = route == MainWindowRoute::Account;
+        let account_btn = gtk4::Button::new();
+        account_btn.add_css_class("cp-main-icon-btn");
+        account_btn.set_valign(gtk4::Align::Start);
+        account_btn.set_margin_top(16);
+        account_btn.set_margin_end(4);
+        if account_signed_in {
+            account_btn.set_sensitive(!account_open);
+            let tooltip = account_email
+                .filter(|e| !e.trim().is_empty())
+                .unwrap_or_else(|| self.translate("account"));
+            account_btn.set_tooltip_text(Some(&sanitize_for_gtk_label(&tooltip)));
+
+            let avatar = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+            avatar.add_css_class("cp-account-avatar-circle");
+            if account_open {
+                avatar.add_css_class("cp-active");
+            }
+            avatar.set_size_request(26, 26);
+            avatar.set_halign(gtk4::Align::Center);
+            avatar.set_valign(gtk4::Align::Center);
+            if let Some(initial) = account_initial.filter(|s| !s.is_empty()) {
+                let lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(&initial)));
+                lbl.add_css_class("cp-account-avatar-lbl");
+                lbl.set_hexpand(true);
+                lbl.set_halign(gtk4::Align::Center);
+                lbl.set_valign(gtk4::Align::Center);
+                avatar.append(&lbl);
+            } else {
+                let icon = icon_image(CrossPasteIcon::Person, 15);
+                icon.set_hexpand(true);
+                icon.set_halign(gtk4::Align::Center);
+                icon.set_valign(gtk4::Align::Center);
+                avatar.append(&icon);
+            }
+            account_btn.set_child(Some(&avatar));
+            let ctrl = self.clone();
+            account_btn.connect_clicked(move |_| {
+                if ctrl.router.borrow().current_route() != MainWindowRoute::Account {
+                    ctrl.navigate(MainWindowRoute::Account, None);
+                }
+            });
+        } else {
+            account_btn.set_sensitive(account_attached);
+            account_btn.set_tooltip_text(Some(&self.translate("account_sign_in")));
+            let icon = icon_image(CrossPasteIcon::AccountCircle, 20);
+            icon.set_halign(gtk4::Align::Center);
+            icon.set_valign(gtk4::Align::Center);
+            account_btn.set_child(Some(&icon));
+            let ctrl = self.clone();
+            account_btn.connect_clicked(move |_| {
+                ctrl.open_account_sign_in_modal();
+            });
+        }
+        self.decoration_bar.append(&account_btn);
+
         // Notification Center bell button (matches Kotlin `MainWindow.kt`: disabled & hides dot
         // while Notification Center is open; primary-colored unread indicator dot).
         let has_saved = self
@@ -445,6 +512,7 @@ impl MainWindowController {
                 *self.active_notification_center.borrow_mut() = handle;
                 widget
             }
+            MainWindowRoute::Account => secondary_pages::build_account_page(self),
             MainWindowRoute::ChangeLog => secondary_pages::build_changelog_page(self),
             MainWindowRoute::About => secondary_pages::build_about_page(self),
             MainWindowRoute::Share => secondary_pages::build_share_page(self),
@@ -547,6 +615,7 @@ impl MainWindowController {
     pub fn close_app_modal(self: &Rc<Self>) {
         self.run_app_modal_cleanup();
         self.active_set_shortcut_modal.borrow_mut().take();
+        self.active_account_sign_in_modal.borrow_mut().take();
         *self.active_app_modal.borrow_mut() = None;
         self.rendered_app_modal_seq.set(None);
         self.render_devices_modal();
@@ -590,8 +659,12 @@ impl MainWindowController {
             self.close_devices_dialog();
             return;
         }
-        if self.active_app_modal.borrow().is_some() {
-            self.close_app_modal();
+        if let Some(modal) = self.active_app_modal.borrow().clone() {
+            match modal {
+                ActiveAppModal::AccountSignIn => self.close_account_sign_in_modal(),
+                ActiveAppModal::AccountRemovedNotice => self.dismiss_account_removed_notice(),
+                _ => self.close_app_modal(),
+            }
         }
     }
 
@@ -731,6 +804,7 @@ impl MainWindowController {
 
             self.run_app_modal_cleanup();
             self.active_set_shortcut_modal.borrow_mut().take();
+            self.active_account_sign_in_modal.borrow_mut().take();
             self.rendered_app_modal_seq.set(Some(seq));
             clear_box(&self.devices_modal_host);
 
@@ -758,6 +832,15 @@ impl MainWindowController {
                 ActiveAppModal::ExcludeAppPicker => {
                     (settings_pages::build_exclude_app_picker_modal(self), None)
                 }
+                ActiveAppModal::AccountSignIn => {
+                    let (widget, handle) = secondary_pages::build_account_sign_in_modal(self);
+                    *self.active_account_sign_in_modal.borrow_mut() = Some(handle);
+                    (widget, None)
+                }
+                ActiveAppModal::AccountRemovedNotice => (
+                    secondary_pages::build_account_removed_notice_modal(self),
+                    None,
+                ),
                 ActiveAppModal::Confirm(pending) => {
                     (widgets::build_in_window_confirm_modal(self, pending), None)
                 }
@@ -770,6 +853,7 @@ impl MainWindowController {
 
         self.run_app_modal_cleanup();
         self.active_set_shortcut_modal.borrow_mut().take();
+        self.active_account_sign_in_modal.borrow_mut().take();
         self.rendered_app_modal_seq.set(None);
         clear_box(&self.devices_modal_host);
         self.set_devices_modal_visible(false);

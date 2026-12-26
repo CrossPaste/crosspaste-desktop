@@ -91,6 +91,7 @@
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="48" />
                     </Grid.ColumnDefinitions>
 
@@ -126,10 +127,59 @@
                         </StackPanel>
                     </Border>
 
+                    <!-- Account Sign-In / Profile Avatar Button -->
+                    <Button
+                        x:Name="AccountHeaderButton"
+                        Grid.Column="2"
+                        Width="32"
+                        Height="32"
+                        MinWidth="32"
+                        MinHeight="32"
+                        Padding="0"
+                        Margin="0,16,4,0"
+                        VerticalAlignment="Top"
+                        CornerRadius="6"
+                        BorderThickness="0"
+                        Background="Transparent"
+                        Click="AccountHeaderButton_Click">
+                        <Grid Width="32" Height="32">
+                            <icons:CrossPasteIconView
+                                x:Name="AccountHeaderIcon"
+                                Icon="AccountCircle"
+                                IconSize="20"
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center" />
+                            <Border
+                                x:Name="AccountAvatarBorder"
+                                Width="26"
+                                Height="26"
+                                CornerRadius="13"
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center"
+                                Visibility="Collapsed">
+                                <Grid>
+                                    <TextBlock
+                                        x:Name="AccountAvatarInitialText"
+                                        FontSize="12"
+                                        FontWeight="SemiBold"
+                                        HorizontalAlignment="Center"
+                                        VerticalAlignment="Center" />
+                                    <icons:CrossPasteIconView
+                                        x:Name="AccountAvatarFallbackIcon"
+                                        Icon="Person"
+                                        IconSize="15"
+                                        HorizontalAlignment="Center"
+                                        VerticalAlignment="Center"
+                                        Visibility="Collapsed" />
+                                </Grid>
+                            </Border>
+                        </Grid>
+                    </Button>
+
                     <!-- Notification Center Bell Button -->
                     <Button
                         x:Name="NotificationBellButton"
-                        Grid.Column="2"
+                        Grid.Column="3"
                         Width="32"
                         Height="32"
                         MinWidth="32"
@@ -162,7 +212,7 @@
                     <!-- Always-on-Top Pin Button -->
                     <Button
                         x:Name="PinTopButton"
-                        Grid.Column="3"
+                        Grid.Column="4"
                         Width="32"
                         Height="32"
                         MinWidth="32"
@@ -183,7 +233,7 @@
                     <!-- Windows Undecorated Full-Height Close (Hide) Button (48 x 64) -->
                     <Border
                         x:Name="CloseWindowButton"
-                        Grid.Column="4"
+                        Grid.Column="5"
                         Width="48"
                         Height="64"
                         Background="Transparent"
@@ -275,6 +325,9 @@
 
         <!-- Plugin First-Enable Consent Modal Overlay -->
         <Grid x:Name="PluginsModalOverlayHost" />
+
+        <!-- Account Email Sign-In, Removed Notice, and Destructive Confirmation Modal Overlay -->
+        <Grid x:Name="AccountModalOverlayHost" />
 
         <!-- Notification Toasts Overlay (mounted at top of Main Window below decoration) -->
         <Grid x:Name="NotificationOverlayHost" />

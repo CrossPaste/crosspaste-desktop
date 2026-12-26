@@ -1517,6 +1517,110 @@ button.cp-transfer-action-btn:focus-visible {{
     outline-offset: 2px;
 }}
 
+/* ============================================================================
+ * Cloud Account Avatar, Storage Bar & Management Controls
+ * ============================================================================ */
+
+.cp-account-avatar-circle {{
+    min-width: 26px;
+    min-height: 26px;
+    border-radius: 999px;
+    background-color: {primary_container};
+    color: {on_primary_container};
+}}
+
+.cp-account-avatar-circle.cp-active {{
+    border: 1.5px solid {primary};
+}}
+
+.cp-account-avatar-lbl {{
+    color: {on_primary_container};
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+.cp-account-device-badge {{
+    min-width: 32px;
+    min-height: 32px;
+    border-radius: 8px;
+    background-color: {surface_container};
+    color: {on_surface_variant};
+}}
+
+progressbar.cp-account-storage-bar {{
+    min-height: 6px;
+}}
+
+progressbar.cp-account-storage-bar > trough {{
+    min-height: 6px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: alpha({outline_variant}, 0.45);
+    border: none;
+    box-shadow: none;
+}}
+
+progressbar.cp-account-storage-bar > trough > progress {{
+    min-height: 6px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: {primary};
+    border: none;
+}}
+
+button.cp-account-remove-btn {{
+    min-height: 28px;
+    padding: 0 8px;
+    border-radius: 6px;
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    color: {error};
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+button.cp-account-remove-btn:hover {{
+    background-image: none;
+    background-color: alpha({error}, 0.08);
+}}
+
+button.cp-account-remove-btn:disabled {{
+    color: alpha({on_surface_variant}, 0.45);
+}}
+
+button.cp-account-action-row {{
+    min-height: 44px;
+    padding: 10px 16px;
+    border-radius: 0;
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    color: {on_surface};
+    font-size: 14px;
+    font-weight: 500;
+}}
+
+button.cp-account-action-row:hover {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.05);
+}}
+
+button.cp-account-action-row.cp-destructive {{
+    color: {error};
+}}
+
+button.cp-account-action-row.cp-destructive:hover {{
+    background-image: none;
+    background-color: alpha({error}, 0.06);
+}}
+
+button.cp-account-action-row:disabled {{
+    opacity: 0.45;
+}}
+
 "#
     );
 }

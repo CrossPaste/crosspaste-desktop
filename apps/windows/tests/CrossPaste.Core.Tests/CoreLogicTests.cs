@@ -69,6 +69,13 @@ internal sealed class FakePluginsSubscriptionHandle : IPluginsSubscriptionHandle
     public void Cancel() => Cancelled = true;
 }
 
+internal sealed class FakeAccountSubscriptionHandle : IAccountSubscriptionHandle
+{
+    public bool Cancelled { get; private set; }
+    public void Cancel() => Cancelled = true;
+    public bool IsCancelled() => Cancelled;
+}
+
 internal sealed class FakeDevicesSubscriptionHandle : IDevicesSubscriptionHandle
 {
     public bool Cancelled { get; private set; }
@@ -974,6 +981,75 @@ internal sealed class FakeHost : ICrossPasteHost
         ConsumedDroppedPayloads.Add(payload);
         return OnConsumeDroppedContent is not null ? OnConsumeDroppedContent(payload) : 42L;
     }
+
+    public AccountSnapshot StoredAccountSnapshot { get; set; } = AccountStore.DefaultSnapshot();
+    public AccountListener? LastAccountListener { get; private set; }
+    public FakeAccountSubscriptionHandle? LastAccountSubscription { get; private set; }
+    public List<string> AccountStartEmailCalls { get; } = new();
+    public List<(string Email, string ChallengeId, string Code)> AccountVerifyEmailCalls { get; } = new();
+    public int AccountCancelSignInCount { get; private set; }
+    public int AccountRefreshPageCount { get; private set; }
+    public int AccountResetPageStateCount { get; private set; }
+    public List<string> AccountRemoveDeviceCalls { get; } = new();
+    public int AccountSignOutCount { get; private set; }
+    public int AccountDeleteCount { get; private set; }
+    public int AccountDismissRemovedCount { get; private set; }
+    public int AccountCheckSessionIfDueCount { get; private set; }
+    public Func<string, EmailCodeStartOutcome>? OnAccountStartEmailCode { get; set; }
+    public Func<string, string, string, AccountActionOutcome>? OnAccountVerifyEmailCode { get; set; }
+    public Func<string, AccountActionOutcome>? OnAccountRemoveDevice { get; set; }
+    public Func<AccountActionOutcome>? OnAccountDelete { get; set; }
+
+    public AccountSnapshot CurrentAccount() => StoredAccountSnapshot;
+
+    public IAccountSubscriptionHandle SubscribeAccount(AccountListener listener)
+    {
+        LastAccountListener = listener;
+        var handle = new FakeAccountSubscriptionHandle();
+        LastAccountSubscription = handle;
+        return handle;
+    }
+
+    public EmailCodeStartOutcome AccountStartEmailCode(string email)
+    {
+        AccountStartEmailCalls.Add(email);
+        return OnAccountStartEmailCode is not null
+            ? OnAccountStartEmailCode(email)
+            : new EmailCodeStartOutcome("chg-1", 60, null);
+    }
+
+    public AccountActionOutcome AccountVerifyEmailCode(string email, string challengeId, string code)
+    {
+        AccountVerifyEmailCalls.Add((email, challengeId, code));
+        return OnAccountVerifyEmailCode is not null
+            ? OnAccountVerifyEmailCode(email, challengeId, code)
+            : new AccountActionOutcome(true, false, null);
+    }
+
+    public void AccountCancelPendingSignIn() => AccountCancelSignInCount++;
+    public void AccountRefreshPage() => AccountRefreshPageCount++;
+    public void AccountResetPageState() => AccountResetPageStateCount++;
+
+    public AccountActionOutcome AccountRemoveDevice(string deviceId)
+    {
+        AccountRemoveDeviceCalls.Add(deviceId);
+        return OnAccountRemoveDevice is not null
+            ? OnAccountRemoveDevice(deviceId)
+            : new AccountActionOutcome(true, false, null);
+    }
+
+    public void AccountSignOut() => AccountSignOutCount++;
+
+    public AccountActionOutcome AccountDelete()
+    {
+        AccountDeleteCount++;
+        return OnAccountDelete is not null
+            ? OnAccountDelete()
+            : new AccountActionOutcome(true, false, null);
+    }
+
+    public void AccountDismissRemovedNotice() => AccountDismissRemovedCount++;
+    public void AccountCheckSessionIfDue() => AccountCheckSessionIfDueCount++;
 
     public void ReleaseIdleMemory()
     {
@@ -3698,6 +3774,79 @@ public sealed class CoreLogicTests
         Assert.True(afterReset.IsCompleted);
         Assert.Equal(0.0, afterReset.TransformY);
         Assert.Equal(0, afterReset.RegionTopPx);
+    }
+
+    [Fact]
+    public async Task AccountStore_HandlesSnapshotsTwoStepSignInAndRouterSidebarRoot()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var host = new FakeHost
+        {
+            StoredAccountSnapshot = AccountStore.DefaultSnapshot() with
+            {
+                Revision = 2,
+                SignedIn = false,
+            },
+            OnAccountStartEmailCode = _ => new EmailCodeStartOutcome("chg-win-1", 45, null),
+            OnAccountVerifyEmailCode = (_, _, code) => code == "123456"
+                ? new AccountActionOutcome(false, false, "Invalid code")
+                : new AccountActionOutcome(true, false, null),
+        };
+
+        using var store = new AccountStore(dispatcher);
+        store.Attach(host);
+        Assert.True(store.IsAttached);
+        Assert.Equal(2UL, store.Snapshot.Revision);
+
+        // Stale revision 1 is ignored.
+        host.LastAccountListener!.OnAccountChanged(AccountStore.DefaultSnapshot() with
+        {
+            Revision = 1,
+            SignedIn = true,
+        });
+        dispatcher.DrainAll();
+        Assert.False(store.Snapshot.SignedIn);
+        Assert.Equal(2UL, store.Snapshot.Revision);
+
+        // Two-step email sign-in: invalid rejected locally, valid normalized & auto-submitted.
+        store.OpenSignInModal();
+        store.UpdateEmailInput("bad-email");
+        store.SendEmailCode();
+        Assert.NotNull(store.SignInError);
+        Assert.Empty(host.AccountStartEmailCalls);
+
+        store.UpdateEmailInput("  Alice@Example.COM ");
+        store.SendEmailCode();
+        await WaitUntilAsync(dispatcher, () => store.EmailStep == AccountEmailSignInStep.CodeInput && !store.SignInBusy);
+        Assert.Equal(["alice@example.com"], host.AccountStartEmailCalls);
+        Assert.Equal("chg-win-1", store.ChallengeId);
+        Assert.True(store.ResendRemainingSeconds > 0);
+
+        store.UpdateCodeInput("１２３-４５６");
+        Assert.Equal("123456", store.CodeInput);
+        await WaitUntilAsync(dispatcher, () => !store.SignInBusy && host.AccountVerifyEmailCalls.Count == 1);
+        Assert.Equal("Invalid code", store.SignInError);
+
+        // Re-feeding the same failed code does not re-trigger verify.
+        store.UpdateCodeInput("123456");
+        Assert.Single(host.AccountVerifyEmailCalls);
+
+        store.UpdateCodeInput("65432");
+        store.UpdateCodeInput("654321");
+        await WaitUntilAsync(dispatcher, () => !store.IsSignInModalVisible && !store.SignInBusy);
+        Assert.Equal(2, host.AccountVerifyEmailCalls.Count);
+        Assert.Equal("654321", host.AccountVerifyEmailCalls[1].Code);
+
+        // Router preserves previous sidebar root when navigating to Account.
+        var router = new MainWindowRouter(MainWindowRoute.Settings);
+        router.Navigate(MainWindowRoute.Account);
+        Assert.Equal(MainWindowRoute.Account, router.CurrentRoute);
+        Assert.Equal("account", MainWindowRouteMetadata.TitleKey(MainWindowRoute.Account));
+        Assert.Equal(MainWindowRoute.Settings, router.SidebarRoot);
+        Assert.True(router.CanNavigateBack);
+
+        store.Detach();
+        Assert.True(host.LastAccountSubscription!.Cancelled);
     }
 
     private sealed class ManualFallbackSparkleDriver : INetSparkleUpdateDriver

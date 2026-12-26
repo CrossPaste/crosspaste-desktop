@@ -160,6 +160,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
     private let settingsStore: SettingsStore
     private let shortcutsStore: ShortcutsStore
     private let devicesStore: DevicesStore
+    private let accountStore: AccountStore
     private let storageStore: StorageStore
     private let notificationStore: NotificationStore
     private let updateStore: UpdateCheckStore
@@ -194,6 +195,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         self.settingsStore = SettingsStore(localeStore: localeStore)
         self.shortcutsStore = ShortcutsStore(localeStore: localeStore)
         self.devicesStore = DevicesStore()
+        self.accountStore = AccountStore(localeStore: localeStore)
         self.storageStore = StorageStore()
         self.notificationStore = NotificationStore()
         self.updateStore = UpdateCheckStore()
@@ -210,6 +212,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             settingsStore: settingsStore,
             shortcutsStore: shortcutsStore,
             devicesStore: devicesStore,
+            accountStore: accountStore,
             storageStore: storageStore,
             notificationStore: notificationStore,
             updateStore: updateStore,
@@ -388,6 +391,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         notificationStore.detach()
         pluginsStore.detach()
         storageStore.detach()
+        accountStore.detach()
         devicesStore.detach()
         shortcutsStore.detach()
         settingsStore.detach()
@@ -442,6 +446,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             notificationStore.attach(host: host)
             pluginsStore.attach(host: host)
             devicesStore.attach(host: host)
+            accountStore.attach(host: host)
             storageStore.attach(
                 host: host,
                 defaultMaxSyncFileSizeMib: Int(settingsStore.snapshot.maxSyncFileSizeMib)
@@ -496,6 +501,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         notificationStore.detach()
         pluginsStore.detach()
         storageStore.detach()
+        accountStore.detach()
         devicesStore.detach()
         shortcutsStore.detach()
         settingsStore.detach()
@@ -730,6 +736,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
             if self.mainWindowController.isKeyWindow {
                 let hasHigherPriorityModal = self.devicesStore.activeDialog != nil
                     || self.devicesStore.snapshot.unverifiedDevice != nil
+                    || self.accountStore.isSignInModalVisible
+                    || self.accountStore.snapshot.removedFromAccount
                     || self.shortcutsStore.activeEditingAction != nil
                     || self.storageStore.isMigrating
                     || self.updateStore.showUpdateDialog

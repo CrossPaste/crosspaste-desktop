@@ -242,6 +242,7 @@ impl MainWindowController {
             active_mcp_page: RefCell::new(None),
             active_notification_center: RefCell::new(None),
             active_set_shortcut_modal: RefCell::new(None),
+            active_account_sign_in_modal: RefCell::new(None),
             active_pairing_code_view: RefCell::new(None),
             active_transfer_bottom_bar: RefCell::new(None),
             active_export_chips: RefCell::new(None),
@@ -270,6 +271,7 @@ impl MainWindowController {
             acceptance_renew_source: RefCell::new(None),
             storage_stats_refresh_source: RefCell::new(None),
             notification_time_refresh_source: RefCell::new(None),
+            account_resend_countdown_source: RefCell::new(None),
             share_pending_source: RefCell::new(None),
             height_preview_hide_source: RefCell::new(None),
             height_commit_debounce: RefCell::new(None),
@@ -351,8 +353,14 @@ impl MainWindowController {
                         }
                         return glib::Propagation::Stop;
                     }
-                    if ctrl.active_app_modal.borrow().is_some() {
-                        ctrl.close_app_modal();
+                    if let Some(modal) = ctrl.active_app_modal.borrow().clone() {
+                        match modal {
+                            ActiveAppModal::AccountSignIn => ctrl.close_account_sign_in_modal(),
+                            ActiveAppModal::AccountRemovedNotice => {
+                                ctrl.dismiss_account_removed_notice();
+                            }
+                            _ => ctrl.close_app_modal(),
+                        }
                         return glib::Propagation::Stop;
                     }
                     if ctrl.router.borrow().can_navigate_back() {
