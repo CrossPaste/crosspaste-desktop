@@ -2,6 +2,8 @@
 .github
 .idea
 .vscode
+.claude
+CLAUDE.local.md
 .dev-data
 .DS_Store
 ai

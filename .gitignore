@@ -4,6 +4,8 @@
 .DS_Store
 .idea/
 .vscode/
+.claude/
+CLAUDE.local.md
 /ai/
 /.dev-data/
 __pycache__/
