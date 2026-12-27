@@ -122,6 +122,7 @@ struct FakePasteboard {
 #[derive(Default)]
 struct FakeState {
     change_count: i64,
+    own_write_origin_change_count: Option<i64>,
     remote: Option<RemoteSource>,
     concealed: bool,
     from_crosspaste: bool,
@@ -149,6 +150,18 @@ impl FakePasteboard {
     fn copy(&self, text: &str) {
         let mut state = self.state.lock().unwrap();
         state.change_count += 1;
+        state.own_write_origin_change_count = None;
+        state.contents = Some(PasteboardContents {
+            representations: vec![Representation::Text(text.into())],
+        });
+    }
+
+    fn resync_own_write_echo(&self, origin_change_count: i64, text: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.change_count += 1;
+        state.own_write_origin_change_count = Some(origin_change_count);
+        state.from_crosspaste = true;
+        state.concealed = false;
         state.contents = Some(PasteboardContents {
             representations: vec![Representation::Text(text.into())],
         });
@@ -158,6 +171,15 @@ impl FakePasteboard {
 impl Pasteboard for FakePasteboard {
     fn change_count(&self) -> i64 {
         self.state.lock().unwrap().change_count
+    }
+
+    fn own_write_origin_change_count(&self, live_change_count: i64) -> Option<i64> {
+        let state = self.state.lock().unwrap();
+        if state.change_count == live_change_count {
+            state.own_write_origin_change_count
+        } else {
+            None
+        }
     }
 
     fn change(&self, known: i64) -> PasteboardChange {
@@ -262,6 +284,7 @@ impl Pasteboard for FakePasteboard {
             return None;
         }
         state.change_count += 1;
+        state.own_write_origin_change_count = None;
         state.from_crosspaste = local_only;
         state.concealed = false;
         state.contents = Some(contents.clone());
@@ -1054,6 +1077,59 @@ async fn current_paste_id_tracks_live_clipboard_and_clears_on_external_or_skippe
             .await
     );
     assert_eq!(f.service.current_paste_id().await, Some(first_id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn current_paste_id_rebinds_after_intervening_external_event_and_own_echo_resync() {
+    let f = fixture(RECORD_PRE_LAUNCH, r#"["1Password"]"#);
+
+    // Capture a stored history record.
+    f.pasteboard.copy("history-item");
+    assert!(poll(&f, false).await);
+    let history_id = f.dao.get_latest_loaded_paste_data().unwrap().unwrap().id;
+    let history_paste = f.dao.get_loaded_paste_data(history_id).unwrap().unwrap();
+
+    // Write the stored paste back to the clipboard (records write_change_count + history_id).
+    assert!(
+        f.service
+            .try_write_pasteboard(&history_paste, true, None)
+            .await
+    );
+    let write_count = f.pasteboard.change_count();
+    assert_eq!(f.service.current_paste_id().await, Some(history_id));
+    assert!(f.service.is_owner());
+
+    // An already-queued external selection arrives before our Wayland echo; polling clears
+    // ownership and `current_paste` for the intervening external event.
+    {
+        let mut state = f.pasteboard.state.lock().unwrap();
+        state.from_crosspaste = false;
+        state.app = Some("1Password".into());
+    }
+    f.pasteboard.copy("intervening-external");
+    assert!(!poll(&f, false).await);
+    assert_eq!(f.service.current_paste_id().await, None);
+    assert!(!f.service.is_owner());
+
+    // Our delayed Wayland echo arrives and resyncs snapshot metadata under a new monotonic
+    // change_count while carrying `own_write_origin_change_count = Some(write_count)`.
+    f.pasteboard
+        .resync_own_write_echo(write_count, "history-item");
+
+    // Even before the poll wakes up, `current_paste_id` resolves back to `history_id`.
+    assert_eq!(f.service.current_paste_id().await, Some(history_id));
+
+    // Polling observes the resynced own echo as our own write (no duplicate capture), restores
+    // ownership, and rebinds `current_paste` to the new change_count.
+    assert!(!poll(&f, false).await);
+    assert!(f.service.is_owner());
+    assert_eq!(f.service.current_paste_id().await, Some(history_id));
+
+    // A subsequent genuine external copy clears `own_write_origin_change_count` and invalidates
+    // `current_paste_id` again.
+    f.pasteboard.state.lock().unwrap().from_crosspaste = false;
+    f.pasteboard.copy("later-external");
+    assert_eq!(f.service.current_paste_id().await, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -96,6 +96,10 @@ pub struct PasteboardService {
     /// `CurrentPaste`, additionally bound to the clipboard's `change_count` so external copies,
     /// pre-launch content, or excluded/concealed copies never resolve to a stale history row).
     current_paste: Arc<Mutex<Option<(i64, i64)>>>,
+    /// `(write_change_count, paste_id)` of CrossPaste's most recent successful `write()`, kept
+    /// across transient intervening external events so a delayed Wayland own-write echo resync can
+    /// rebind `owner_change_count` and `current_paste` to the new monotonic `change_count`.
+    last_own_write: Mutex<Option<(i64, Option<i64>)>>,
     /// Conflated one-slot queue for incoming remote pastes (Kotlin `Channel.CONFLATED`).
     remote_write_slot: Mutex<Option<PasteData>>,
     remote_write_notify: Notify,
@@ -201,6 +205,7 @@ impl PasteboardService {
             write_lock: tokio::sync::Mutex::new(()),
             owner_change_count: Mutex::new(None),
             current_paste: Arc::new(Mutex::new(None)),
+            last_own_write: Mutex::new(None),
             remote_write_slot: Mutex::new(None),
             remote_write_notify: Notify::new(),
             peer_catalog: None,
@@ -398,13 +403,25 @@ impl PasteboardService {
             .current_paste
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (recorded_change_count, paste_id) = recorded?;
-        let live_change_count = blocking(&self.pasteboard, |p| p.change_count()).await;
-        if live_change_count == recorded_change_count {
-            Some(paste_id)
-        } else {
-            None
+        let last_own_write = *crate::concurrency::lock(&self.last_own_write);
+        let (live_change_count, resynced_origin) = blocking(&self.pasteboard, |p| {
+            let live = p.change_count();
+            let origin = p.own_write_origin_change_count(live);
+            (live, origin)
+        })
+        .await;
+        if let Some((recorded_change_count, paste_id)) = recorded
+            && live_change_count == recorded_change_count
+        {
+            return Some(paste_id);
         }
+        if let Some(origin_count) = resynced_origin
+            && let Some((write_count, Some(paste_id))) = last_own_write
+            && origin_count == write_count
+        {
+            return Some(paste_id);
+        }
+        None
     }
 
     /// Writes a single [`PasteItem`] to the clipboard (Kotlin `tryWritePasteboard(pasteItem)`).
@@ -485,6 +502,8 @@ impl PasteboardService {
                 *crate::concurrency::lock(&self.owner_change_count) = Some(new_change_count);
                 *crate::concurrency::lock(&self.current_paste) =
                     paste_id.map(|id| (new_change_count, id));
+                *crate::concurrency::lock(&self.last_own_write) =
+                    Some((new_change_count, paste_id));
                 true
             }
             None => {
@@ -632,7 +651,16 @@ impl PasteboardService {
         let (change, first_change, is_own_write) = {
             let _guard = self.write_lock.lock().await;
             let known = self.change_count.load(Ordering::Relaxed);
-            let change = blocking(&self.pasteboard, move |p| p.change(known)).await;
+            let (change, resynced_origin) = blocking(&self.pasteboard, move |p| {
+                let change = p.change(known);
+                let origin = if change.change_count != known {
+                    p.own_write_origin_change_count(change.change_count)
+                } else {
+                    None
+                };
+                (change, origin)
+            })
+            .await;
             if change.change_count == known {
                 return None;
             }
@@ -646,7 +674,16 @@ impl PasteboardService {
 
             let is_own_write = {
                 let mut owner = crate::concurrency::lock(&self.owner_change_count);
+                let last_write = *crate::concurrency::lock(&self.last_own_write);
                 if *owner == Some(change.change_count) {
+                    true
+                } else if let Some(origin) = resynced_origin
+                    && let Some((write_count, paste_id)) = last_write
+                    && origin == write_count
+                {
+                    *owner = Some(change.change_count);
+                    *crate::concurrency::lock(&self.current_paste) =
+                        paste_id.map(|id| (change.change_count, id));
                     true
                 } else {
                     *owner = None;
