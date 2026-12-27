@@ -349,10 +349,12 @@ public sealed class OcrAndPluginsParityTests
 
         var openedUrls = new List<string>();
         using var store = new PluginsStore(new ImmediateDispatcher(), url => openedUrls.Add(url));
+        var promoChangeCount = 0;
         var rev3Tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var rev4Tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         store.CrossMousePromoChanged += () =>
         {
+            Interlocked.Increment(ref promoChangeCount);
             if (store.CrossMousePromo.Revision == 3)
             {
                 rev3Tcs.TrySetResult(true);
@@ -363,6 +365,7 @@ public sealed class OcrAndPluginsParityTests
             }
         };
         store.Attach(host);
+        Assert.Equal(1, Volatile.Read(ref promoChangeCount));
 
         Assert.True(store.CrossMousePromo.ShowContextualModal);
         Assert.Equal(CrossMousePromoKind.TrialDiscovery, store.CrossMousePromo.DevicesBannerKind);
@@ -371,6 +374,11 @@ public sealed class OcrAndPluginsParityTests
         store.OpenCrossMouseInstallUrl();
         Assert.Equal(["https://crosspaste.com/crossmouse"], openedUrls);
 
+        // Redelivering an identical same-revision snapshot (or returning one from MarkCrossMousePromoShown)
+        // must not re-fire CrossMousePromoChanged and trigger a modal refresh loop.
+        host.LastCrossMousePromoListener!.OnCrossmousePromoChanged(initial with { });
+        Assert.Equal(1, Volatile.Read(ref promoChangeCount));
+
         store.MarkCrossMousePromoShown();
         Assert.True(await markShownTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.True(store.CrossMousePromo.ShowContextualModal);
@@ -378,12 +386,14 @@ public sealed class OcrAndPluginsParityTests
         // Stale revision is ignored.
         host.LastCrossMousePromoListener!.OnCrossmousePromoChanged(initial with { Revision = 1, ShowContextualModal = false });
         Assert.True(store.CrossMousePromo.ShowContextualModal);
+        Assert.Equal(1, Volatile.Read(ref promoChangeCount));
 
         store.DismissCrossMousePromo(dontShowAgain: true);
         Assert.True(await dismissArgTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.True(await rev3Tcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.False(store.CrossMousePromo.ShowContextualModal);
         Assert.Equal(CrossMousePromoKind.None, store.CrossMousePromo.DevicesBannerKind);
+        Assert.Equal(2, Volatile.Read(ref promoChangeCount));
 
         store.DismissCrossMouseOwnedPrompt();
         Assert.True(await ownedDismissTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));

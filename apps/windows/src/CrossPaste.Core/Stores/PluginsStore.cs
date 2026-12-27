@@ -704,6 +704,11 @@ public sealed class PluginsStore : IDisposable
             return false;
         }
 
+        if (snapshot.Revision == _appliedPromoRevision && Equals(_crossMousePromo, snapshot))
+        {
+            return false;
+        }
+
         _appliedPromoRevision = snapshot.Revision;
         _crossMousePromo = snapshot;
         return true;

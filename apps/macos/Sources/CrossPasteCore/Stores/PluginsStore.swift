@@ -276,6 +276,9 @@ public final class PluginsStore: ObservableObject {
 
     private func applyPromo(snapshot: CrossMousePromoSnapshot) {
         guard snapshot.revision >= lastPromoRevision else { return }
+        if snapshot.revision == lastPromoRevision && crossMousePromo == snapshot {
+            return
+        }
         lastPromoRevision = snapshot.revision
         crossMousePromo = snapshot
     }

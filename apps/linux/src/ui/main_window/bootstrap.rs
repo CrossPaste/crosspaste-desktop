@@ -295,10 +295,7 @@ impl MainWindowController {
         {
             let ctrl = self.clone();
             self.window.connect_close_request(move |_| {
-                ctrl.on_window_hidden();
-                ctrl.teardown_hidden_ui();
-                ctrl.window.set_visible(false);
-                (ctrl.callbacks.on_hidden)();
+                ctrl.hide_window();
                 glib::Propagation::Stop
             });
         }

@@ -115,6 +115,7 @@ internal sealed partial class PluginsModalOverlay : Grid
         Children.Clear();
         _primaryFocusTarget = null;
 
+        var wasShowingCrossMouseModal = _showingCrossMouseModal;
         var showCrossMouseModal = ShouldShowCrossMouseModal;
         _showingCrossMouseModal = _pendingEnablePlugin is null && showCrossMouseModal;
         var isOpen = _pendingEnablePlugin is not null || showCrossMouseModal;
@@ -148,7 +149,10 @@ internal sealed partial class PluginsModalOverlay : Grid
             Children.Add(scrim);
 
             Children.Add(BuildCrossMousePromoCard());
-            _pluginsStore.MarkCrossMousePromoShown();
+            if (!wasShowingCrossMouseModal)
+            {
+                _pluginsStore.MarkCrossMousePromoShown();
+            }
         }
 
         if (isOpen != _wasOpen)
@@ -171,6 +175,7 @@ internal sealed partial class PluginsModalOverlay : Grid
         }
 
         _detached = true;
+        _showingCrossMouseModal = false;
         _pluginsStore.PluginsChanged -= OnPluginsChanged;
         _pluginsStore.CrossMousePromoChanged -= OnCrossMousePromoChanged;
         PreviewKeyDown -= OnOverlayPreviewKeyDown;
