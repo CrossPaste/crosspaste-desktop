@@ -1118,15 +1118,11 @@ impl WsClientConnector {
         })
         .await
         .map_err(|_| Code::SYNC_PASTE_ERROR)??;
-        let seen: Vec<String> = header
-            .relay_seen
-            .iter()
-            .flatten()
-            .map(|id| id.trim())
-            .filter(|id| !id.is_empty())
-            .take(256)
-            .map(str::to_owned)
-            .collect();
+        let seen: Vec<String> = crate::sync::remote_paste_ingest::sanitize_relay_seen(
+            header.relay_seen.iter().flatten().map(String::as_str),
+        )
+        .into_iter()
+        .collect();
         if paste.is_file_type() {
             // Kotlin `releaseRemotePasteData` claims the receive and schedules the pull, then
             // acknowledges; the files follow over this session.

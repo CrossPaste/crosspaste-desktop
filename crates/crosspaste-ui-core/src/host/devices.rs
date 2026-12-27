@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use crosspaste_app::sync::sync_state;
 use crosspaste_core::paste::PasteType;
 
 use crate::devices::{
@@ -185,28 +184,11 @@ impl AppHost {
         Ok(())
     }
 
-    /// Returns currently `CONNECTED` paired devices for the card context menu's "Sync to" submenu.
+    /// Returns currently online devices available for the card context menu's "Sync to" submenu,
+    /// resolved through [`DevicesService`] ([`crate::devices::DeviceUiModel`]) rather than raw
+    /// LAN-only `SyncRuntimeInfo`.
     pub fn list_connected_devices(&self) -> Result<Vec<ConnectedDeviceViewModel>, UiError> {
-        let sync_manager = {
-            let guard = self
-                .service_host
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let host = guard.as_ref().ok_or(UiError::HostStopped)?;
-            let app = host.app().ok_or(UiError::HostStopped)?;
-            app.sync_manager().clone()
-        };
-        let infos = sync_manager.subscribe_real_time_sync_runtime_infos();
-        let connected = infos
-            .borrow()
-            .iter()
-            .filter(|info| info.connect_state == sync_state::CONNECTED)
-            .map(|info| ConnectedDeviceViewModel {
-                app_instance_id: info.app_instance_id.clone(),
-                display_name: info.display_name().to_owned(),
-            })
-            .collect();
-        Ok(connected)
+        Ok(self.devices_service()?.connected_devices())
     }
 
     /// Sends a single local paste directly to a specific paired peer device ("Sync to"),

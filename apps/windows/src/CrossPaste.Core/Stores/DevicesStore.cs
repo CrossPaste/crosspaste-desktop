@@ -9,8 +9,8 @@ public abstract record DevicesDialog
 {
     public sealed record CurrentDevice : DevicesDialog;
     public sealed record AddDevice : DevicesDialog;
-    public sealed record EditNote(PairedDeviceViewModel Device) : DevicesDialog;
-    public sealed record RemoveDevice(PairedDeviceViewModel Device) : DevicesDialog;
+    public sealed record EditNote(DeviceUiModel Device) : DevicesDialog;
+    public sealed record RemoveDevice(DeviceUiModel Device) : DevicesDialog;
 }
 
 /// <summary>
@@ -314,8 +314,8 @@ public sealed class DevicesStore : IDisposable
             PlatformVersion: Environment.OSVersion.Version.ToString(),
             Arch: System.Runtime.InteropServices.RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant(),
             Port: 0),
-        OnlineDevices: Array.Empty<PairedDeviceViewModel>(),
-        OfflineDevices: Array.Empty<PairedDeviceViewModel>(),
+        OnlineDevices: Array.Empty<DeviceUiModel>(),
+        OfflineDevices: Array.Empty<DeviceUiModel>(),
         NearbyDevices: Array.Empty<NearbyDeviceViewModel>(),
         BlockedDevices: Array.Empty<NearbyDeviceViewModel>(),
         SearchingNearby: false,
@@ -449,7 +449,7 @@ public sealed class DevicesStore : IDisposable
         }
     }
 
-    public PairedDeviceViewModel? PairedDevice(string appInstanceId)
+    public DeviceUiModel? PairedDevice(string appInstanceId)
     {
         foreach (var d in _snapshot.OnlineDevices)
         {

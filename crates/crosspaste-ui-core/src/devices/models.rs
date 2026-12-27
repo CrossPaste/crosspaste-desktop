@@ -1,5 +1,6 @@
 //! View models, state enums, pairing results, and subscription handle types for Devices.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -49,6 +50,111 @@ impl DevicePlatformKind {
         } else {
             Self::Unknown
         }
+    }
+
+    pub fn is_apple(self) -> bool {
+        matches!(
+            self,
+            Self::Macos | Self::Iphone | Self::IphoneDuo | Self::Ipad
+        )
+    }
+}
+
+/// Transport channel backing a peer entry in [`DeviceUiModel`]:
+/// - `Lan`: paired on local network only (`lan.is_some() && cloud.is_none()`).
+/// - `Cloud`: registered on the same cloud account only (`lan.is_none() && cloud.is_some()`).
+/// - `Dual`: both paired on LAN and registered on the same cloud account
+///   (`lan.is_some() && cloud.is_some()`); online state follows `lan_online || cloud_online`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeviceTransportChannel {
+    Lan,
+    Cloud,
+    Dual,
+}
+
+/// Live connection state of the CrossPaste Cloud real-time link (reserved for Phase 2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum CloudLinkState {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+}
+
+/// A device registered under the current CrossPaste Cloud account (Phase 0 contract for
+/// [`DeviceUiModel`] merging before Phase 2 wires live account device persistence).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudAccountDevice {
+    pub app_instance_id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub platform_kind: DevicePlatformKind,
+    pub platform_display_name: String,
+    pub platform_version: String,
+    pub arch: String,
+    pub last_seen_at: i64,
+    pub is_current: bool,
+    pub is_owner: bool,
+    pub allow_receive: bool,
+}
+
+impl CloudAccountDevice {
+    /// Builds a [`CloudAccountDevice`] from a raw wire platform label (`"ios"`, `"macos"`,
+    /// `"windows"`, `"linux"`, `"android"`, `"ipad"`, `"harmonyos"`, etc.).
+    pub fn from_wire_platform(
+        app_instance_id: impl Into<String>,
+        device_id: impl Into<String>,
+        device_name: impl Into<String>,
+        raw_platform: &str,
+        platform_version: impl Into<String>,
+        arch: impl Into<String>,
+    ) -> Self {
+        let mut platform = Platform::from_wire_name(raw_platform);
+        platform.version = platform_version.into();
+        platform.arch = arch.into();
+        Self {
+            app_instance_id: app_instance_id.into(),
+            device_id: device_id.into(),
+            device_name: device_name.into(),
+            platform_kind: DevicePlatformKind::from_platform(&platform),
+            platform_display_name: platform.display_name().to_owned(),
+            platform_version: platform.version,
+            arch: platform.arch,
+            last_seen_at: 0,
+            is_current: false,
+            is_owner: false,
+            allow_receive: true,
+        }
+    }
+}
+
+/// Snapshot of cloud-account devices and live presence consumed by [`super::DevicesService`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CloudDevicesState {
+    pub devices: Vec<CloudAccountDevice>,
+    pub link_state: CloudLinkState,
+    pub presence: HashSet<String>,
+}
+
+/// Read-only source of cloud-account devices and online presence.
+///
+/// Phase 0 binds [`EmptyCloudDeviceSource`]; Phase 2 plugs in live cloud account device
+/// persistence and Durable Object presence without touching UI shells.
+pub trait CloudDeviceSource: Send + Sync {
+    fn current_state(&self) -> CloudDevicesState;
+
+    fn subscribe(&self) -> Option<watch::Receiver<CloudDevicesState>> {
+        None
+    }
+}
+
+/// Phase 0 no-op cloud device source yielding an empty disconnected cloud state.
+#[derive(Debug, Default)]
+pub struct EmptyCloudDeviceSource;
+
+impl CloudDeviceSource for EmptyCloudDeviceSource {
+    fn current_state(&self) -> CloudDevicesState {
+        CloudDevicesState::default()
     }
 }
 
@@ -166,20 +272,12 @@ pub struct LocalDeviceViewModel {
     pub port: u16,
 }
 
-/// A known/paired device row in "My Devices".
+/// LAN-specific pairing and transport state attached to a [`DeviceUiModel`] when the peer
+/// has a local-network pairing (`channel` is `Lan` or `Dual`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PairedDeviceViewModel {
-    pub app_instance_id: String,
-    pub device_id: String,
-    pub device_name: String,
-    pub note_name: Option<String>,
-    pub display_name: String,
+pub struct DeviceLanInfo {
     pub user_name: String,
     pub app_version: String,
-    pub platform_kind: DevicePlatformKind,
-    pub platform_display_name: String,
-    pub platform_version: String,
-    pub arch: String,
     pub connect_host_address: Option<String>,
     pub port: u16,
     pub connect_state: DeviceConnectState,
@@ -189,6 +287,62 @@ pub struct PairedDeviceViewModel {
     /// True when the device is actively connected over the legacy Protocol v3 plaintext transport
     /// (`connect_state == Connected && min_transport_version < MAX_TRANSPORT_VERSION`).
     pub is_legacy_transport: bool,
+}
+
+/// Cloud-account metadata attached to a [`DeviceUiModel`] when the peer is registered under
+/// the signed-in CrossPaste Cloud account (`channel` is `Cloud` or `Dual`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceCloudInfo {
+    pub cloud_device_id: String,
+    pub last_seen_at: i64,
+    pub is_owner: bool,
+    pub allow_receive: bool,
+}
+
+/// Unified transport-agnostic presentation model for a peer device across LAN and Cloud
+/// channels, merged by `app_instance_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceUiModel {
+    pub app_instance_id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub note_name: Option<String>,
+    pub display_name: String,
+    pub platform_kind: DevicePlatformKind,
+    pub platform_display_name: String,
+    pub platform_version: String,
+    pub arch: String,
+    pub channel: DeviceTransportChannel,
+    pub online: bool,
+    pub lan_online: bool,
+    pub cloud_online: bool,
+    /// Effective outbound permission (`lan.allow_send` when LAN-paired; `true` for cloud-only).
+    pub allow_send: bool,
+    /// Effective inbound receive filter (`lan.allow_receive` if LAN-paired, else `cloud.allow_receive`).
+    pub allow_receive: bool,
+    /// Present only for `Lan` and `Dual` devices; `None` for pure `Cloud` devices.
+    pub lan: Option<DeviceLanInfo>,
+    /// Present only for `Cloud` and `Dual` devices; `None` for pure `Lan` devices.
+    pub cloud: Option<DeviceCloudInfo>,
+}
+
+impl DeviceUiModel {
+    pub fn can_send(&self) -> bool {
+        self.online && self.allow_send
+    }
+
+    /// `allowSend` toggle on the detail page is only shown for peers with a LAN pairing.
+    pub fn show_allow_send_control(&self) -> bool {
+        self.lan.is_some()
+    }
+
+    pub fn lan_connect_state(&self) -> Option<DeviceConnectState> {
+        self.lan.as_ref().map(|lan| lan.connect_state)
+    }
+
+    pub fn is_apple(&self) -> bool {
+        self.platform_kind.is_apple()
+    }
 }
 
 /// A discovered, unpaired nearby device shown under "Nearby Devices".
@@ -244,12 +398,12 @@ impl From<&PairingSessionUiState> for PairingSessionViewModel {
 pub struct DevicesSnapshot {
     pub revision: u64,
     pub local_device: LocalDeviceViewModel,
-    pub online_devices: Vec<PairedDeviceViewModel>,
-    pub offline_devices: Vec<PairedDeviceViewModel>,
+    pub online_devices: Vec<DeviceUiModel>,
+    pub offline_devices: Vec<DeviceUiModel>,
     pub nearby_devices: Vec<NearbyDeviceViewModel>,
     pub blocked_devices: Vec<NearbyDeviceViewModel>,
     pub searching_nearby: bool,
-    pub unverified_device: Option<PairedDeviceViewModel>,
+    pub unverified_device: Option<DeviceUiModel>,
     pub pairing_sessions: Vec<PairingSessionViewModel>,
     /// Epoch millis until which the local Pairing v3 acceptance window is open (`0` when closed).
     pub acceptance_open_until: i64,

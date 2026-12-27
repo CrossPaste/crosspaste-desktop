@@ -6,12 +6,13 @@ use crosspaste_platform::pasteboard::{PasteboardContents, Representation};
 use crosspaste_storage::path::UserDataPathProvider;
 use crosspaste_storage::sync::sync_state;
 
-use super::delivery::{is_eligible_local_target, is_non_retriable};
+use super::policy::is_non_retriable;
 use super::relay::resolve_relay_host_info;
 use super::*;
 use crate::config::AppConfig;
 use crate::net::sync_api::VersionRelation;
 use crate::paste::pasteboard_service::recording_pasteboard_service;
+use crate::sync::target_planner::SyncTargetPlanner;
 use crate::sync::test_support::Device;
 use crosspaste_core::dto::sync::HostInfo;
 use crosspaste_storage::sync::SyncRuntimeInfo;
@@ -280,7 +281,7 @@ async fn local_release_auto_syncs_to_eligible_peers_and_honors_targets_and_retri
         None,
     ));
     release
-        .release_local_paste_data(id, vec![item], None)
+        .release_local_paste_data(id, vec![item], TargetSelection::AllEligible)
         .unwrap();
 
     wait_until(|| !a_received.lock().unwrap().is_empty()).await;
@@ -294,7 +295,7 @@ async fn local_release_auto_syncs_to_eligible_peers_and_honors_targets_and_retri
         assert_eq!(received[0].1, "desktop,peer-a,peer-b");
     }
 
-    // Empty target set (e.g. Universal Clipboard with only Apple peers) skips sync.
+    // `TargetSelection::None` (e.g. `LocalOnly` external sync) skips outbound sync.
     let id_skipped = dao.create_paste_data(&loading, None).unwrap();
     let item_skipped = PasteItem::Text(create::text(
         vec!["Unicode String".into()],
@@ -302,7 +303,7 @@ async fn local_release_auto_syncs_to_eligible_peers_and_honors_targets_and_retri
         None,
     ));
     release
-        .release_local_paste_data(id_skipped, vec![item_skipped], Some(HashSet::new()))
+        .release_local_paste_data(id_skipped, vec![item_skipped], TargetSelection::None)
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(a_received.lock().unwrap().len(), 1);
@@ -463,19 +464,17 @@ async fn local_release_honors_sync_policy_delivers_file_metadata_and_skips_exten
     });
     ext_runtime.connect_state = sync_state::CONNECTED;
     ext_runtime.allow_send = true;
-    assert!(is_eligible_local_target(
+    assert!(SyncTargetPlanner::is_lan_peer_eligible(
         desktop.id(),
         &ext_runtime,
         VersionRelation::EqualTo,
         false,
-        None,
     ));
-    assert!(!is_eligible_local_target(
+    assert!(!SyncTargetPlanner::is_lan_peer_eligible(
         desktop.id(),
         &ext_runtime,
         VersionRelation::EqualTo,
         true,
-        None,
     ));
 
     let manager = desktop.sync_manager();
@@ -530,7 +529,7 @@ async fn local_release_honors_sync_policy_delivers_file_metadata_and_skips_exten
         None,
     ));
     release
-        .release_local_paste_data(text_id, vec![text_item], None)
+        .release_local_paste_data(text_id, vec![text_item], TargetSelection::AllEligible)
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(received.lock().unwrap().is_empty());
@@ -554,7 +553,7 @@ async fn local_release_honors_sync_policy_delivers_file_metadata_and_skips_exten
         None,
     ));
     release
-        .release_local_paste_data(file_id, vec![file_item], None)
+        .release_local_paste_data(file_id, vec![file_item], TargetSelection::AllEligible)
         .unwrap();
     wait_until(|| !received.lock().unwrap().is_empty()).await;
     {

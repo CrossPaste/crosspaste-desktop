@@ -24,7 +24,7 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::devices::{DeviceConnectState, DevicePlatformKind, DevicesService, DevicesSnapshot};
+use crate::devices::{DevicePlatformKind, DevicesService, DevicesSnapshot};
 use crate::error::UiError;
 use crate::i18n::{DEFAULT_LOCALE, LocalizationService};
 use crate::layout_metrics::crosspaste_web_url;
@@ -194,10 +194,7 @@ pub fn online_desktop_device_count(devices: &DevicesSnapshot) -> u32 {
         .online_devices
         .iter()
         .chain(devices.offline_devices.iter())
-        .filter(|device| {
-            device.connect_state == DeviceConnectState::Connected
-                && is_desktop_platform_kind(device.platform_kind)
-        })
+        .filter(|device| device.lan_online && is_desktop_platform_kind(device.platform_kind))
         .count();
     local.saturating_add(u32::try_from(connected_peers).unwrap_or(u32::MAX))
 }
@@ -831,7 +828,10 @@ fn build_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::devices::{DeviceVersionRelation, LocalDeviceViewModel, PairedDeviceViewModel};
+    use crate::devices::{
+        DeviceConnectState, DeviceLanInfo, DeviceTransportChannel, DeviceUiModel,
+        DeviceVersionRelation, LocalDeviceViewModel,
+    };
     use crate::plugins::PluginItemViewModel;
 
     const T0: i64 = 1_750_000_000_000;
@@ -1076,27 +1076,38 @@ mod tests {
 
     #[test]
     fn counts_only_connected_desktop_peers_plus_local_desktop() {
-        let make_peer =
-            |id: &str, kind: DevicePlatformKind, state: DeviceConnectState| PairedDeviceViewModel {
+        let make_peer = |id: &str, kind: DevicePlatformKind, state: DeviceConnectState| {
+            let lan_online = state == DeviceConnectState::Connected;
+            DeviceUiModel {
                 app_instance_id: id.to_owned(),
                 device_id: id.to_owned(),
                 device_name: id.to_owned(),
                 note_name: None,
                 display_name: id.to_owned(),
-                user_name: "u".to_owned(),
-                app_version: "3.0.0".to_owned(),
                 platform_kind: kind,
                 platform_display_name: "Desktop".to_owned(),
                 platform_version: "1".to_owned(),
                 arch: "arm64".to_owned(),
-                connect_host_address: None,
-                port: 13129,
-                connect_state: state,
+                channel: DeviceTransportChannel::Lan,
+                online: lan_online,
+                lan_online,
+                cloud_online: false,
                 allow_send: true,
                 allow_receive: true,
-                version_relation: DeviceVersionRelation::EqualTo,
-                is_legacy_transport: false,
-            };
+                lan: Some(DeviceLanInfo {
+                    user_name: "u".to_owned(),
+                    app_version: "3.0.0".to_owned(),
+                    connect_host_address: None,
+                    port: 13129,
+                    connect_state: state,
+                    allow_send: true,
+                    allow_receive: true,
+                    version_relation: DeviceVersionRelation::EqualTo,
+                    is_legacy_transport: false,
+                }),
+                cloud: None,
+            }
+        };
 
         let snapshot = DevicesSnapshot {
             revision: 1,
@@ -1208,25 +1219,37 @@ mod tests {
     {
         use crosspaste_app::account::{CloudEntitlement, CloudSessionSnapshot, SignInProvider};
 
-        let make_peer = |id: &str, state: DeviceConnectState| PairedDeviceViewModel {
-            app_instance_id: id.to_owned(),
-            device_id: id.to_owned(),
-            device_name: id.to_owned(),
-            note_name: None,
-            display_name: id.to_owned(),
-            user_name: "u".to_owned(),
-            app_version: "3.0.0".to_owned(),
-            platform_kind: DevicePlatformKind::Windows,
-            platform_display_name: "Windows".to_owned(),
-            platform_version: "11".to_owned(),
-            arch: "x86_64".to_owned(),
-            connect_host_address: None,
-            port: 13129,
-            connect_state: state,
-            allow_send: true,
-            allow_receive: true,
-            version_relation: DeviceVersionRelation::EqualTo,
-            is_legacy_transport: false,
+        let make_peer = |id: &str, state: DeviceConnectState| {
+            let lan_online = state == DeviceConnectState::Connected;
+            DeviceUiModel {
+                app_instance_id: id.to_owned(),
+                device_id: id.to_owned(),
+                device_name: id.to_owned(),
+                note_name: None,
+                display_name: id.to_owned(),
+                platform_kind: DevicePlatformKind::Windows,
+                platform_display_name: "Windows".to_owned(),
+                platform_version: "11".to_owned(),
+                arch: "x86_64".to_owned(),
+                channel: DeviceTransportChannel::Lan,
+                online: lan_online,
+                lan_online,
+                cloud_online: false,
+                allow_send: true,
+                allow_receive: true,
+                lan: Some(DeviceLanInfo {
+                    user_name: "u".to_owned(),
+                    app_version: "3.0.0".to_owned(),
+                    connect_host_address: None,
+                    port: 13129,
+                    connect_state: state,
+                    allow_send: true,
+                    allow_receive: true,
+                    version_relation: DeviceVersionRelation::EqualTo,
+                    is_legacy_transport: false,
+                }),
+                cloud: None,
+            }
         };
         let two_desktops = DevicesSnapshot {
             revision: 1,

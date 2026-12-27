@@ -170,7 +170,6 @@ impl AppModule {
             &app_info,
             &storage,
             &bootstrap,
-            sync_core.sync_manager.clone(),
             sync_core.paste_sync_queue.clone(),
             image_writer.clone(),
             pasteboard,
