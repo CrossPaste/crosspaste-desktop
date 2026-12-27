@@ -23,11 +23,13 @@ pub use rules::{
 };
 pub use session::{
     CHECK_INTERVAL_MS, CloudSession, CloudSessionSnapshot, CloudSessionState, CloudSessionStore,
-    MAX_DEVICES, StateCloudSessionStore, TOKEN_REFRESH_LEAD_SECONDS,
+    MAX_DEVICES, PLUGIN_ASSERTION_REFRESH_LEAD_SECONDS, StateCloudSessionStore,
+    TOKEN_REFRESH_LEAD_SECONDS,
 };
 pub use types::{
     AccessToken, AuthSessionResponse, CloudAccount, CloudDevice, CloudDeviceList, CloudEntitlement,
     CloudFailure, CloudIdentity, CloudPlan, CloudQuota, CloudResult, DeviceRegistration,
     DeviceTokenRequest, EmailCodeStartRequest, EmailCodeStartResponse, EmailCodeVerifyRequest,
-    SignInProvider, StoredCloudSession,
+    PluginAssertionRequest, PluginAssertionResponse, SignInProvider, StoredCloudSession,
+    normalize_entitlements,
 };

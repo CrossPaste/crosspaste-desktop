@@ -38,10 +38,39 @@ pub struct AppState {
         deserialize_with = "deserialize_lenient_cloud_session"
     )]
     pub cloud_session: Option<StoredCloudSession>,
+    /// Unix epoch milliseconds when this CrossPaste installation was first observed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_optional_i64"
+    )]
+    pub first_seen_at_ms: Option<i64>,
+    /// Dismissal and per-major-release frequency-cap state for CrossMouse prompts.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient_crossmouse_promo"
+    )]
+    pub crossmouse_promo: Option<CrossMousePromoState>,
     #[serde(default)]
     pub platform: PlatformState,
     #[serde(flatten)]
     pub extra: IndexMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CrossMousePromoState {
+    /// User chose "Don't show again" on the contextual CrossMouse discovery prompt.
+    #[serde(default)]
+    pub permanently_dismissed: bool,
+    /// Highest CrossPaste Desktop major version (e.g. `3` for `3.x`) for which the contextual
+    /// CrossMouse modal was already shown/dismissed (`0` if never shown).
+    #[serde(default)]
+    pub last_shown_major_version: u64,
+    /// User dismissed the "You already own CrossMouse" utility banner in the Devices view.
+    #[serde(default)]
+    pub owned_prompt_dismissed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -108,6 +137,8 @@ impl Default for AppState {
             last_pasteboard_change_count: default_last_pasteboard_change_count(),
             last_seen_changelog_version: String::new(),
             cloud_session: None,
+            first_seen_at_ms: None,
+            crossmouse_promo: None,
             platform: PlatformState::default(),
             extra: IndexMap::new(),
         }
@@ -161,6 +192,46 @@ where
         Ok(session) => Ok(Some(session)),
         Err(error) => {
             tracing::error!(%error, "Unreadable cloudSession in state.json; treating as signed out");
+            Ok(None)
+        }
+    }
+}
+
+/// Decodes an optional positive epoch timestamp leniently so corrupted values do not quarantine
+/// the entire `state.json`.
+fn deserialize_lenient_optional_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    match value.as_i64() {
+        Some(ts) if ts > 0 => Ok(Some(ts)),
+        _ => {
+            tracing::warn!("Unreadable firstSeenAtMs in state.json; ignoring");
+            Ok(None)
+        }
+    }
+}
+
+/// Decodes `crossmousePromo` leniently so corrupted or incompatible entries fall back to defaults
+/// rather than quarantining the entire `state.json`.
+fn deserialize_lenient_crossmouse_promo<'de, D>(
+    deserializer: D,
+) -> Result<Option<CrossMousePromoState>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    match serde_json::from_value::<CrossMousePromoState>(value) {
+        Ok(promo) => Ok(Some(promo)),
+        Err(error) => {
+            tracing::warn!(%error, "Unreadable crossmousePromo in state.json; resetting to defaults");
             Ok(None)
         }
     }
@@ -511,5 +582,54 @@ mod tests {
         assert_eq!(store.load_readonly().last_pasteboard_change_count, 10);
         std::fs::write(store.path(), b"{}").unwrap();
         assert_eq!(store.load().unwrap().last_pasteboard_change_count, 10);
+    }
+
+    #[test]
+    fn crossmouse_promo_state_round_trips_and_decodes_corrupt_entries_leniently() {
+        // Default AppState must omit optional CrossMouse promo keys to keep migration goldens exact.
+        let default_json = encode_app_state_value(&AppState::default()).unwrap();
+        assert!(default_json.get("firstSeenAtMs").is_none());
+        assert!(default_json.get("crossmousePromo").is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonStateStore::for_user_dir(dir.path());
+        store
+            .update(&mut |s| {
+                s.first_seen_at_ms = Some(1_700_000_000_000);
+                s.crossmouse_promo = Some(CrossMousePromoState {
+                    permanently_dismissed: true,
+                    last_shown_major_version: 3,
+                    owned_prompt_dismissed: true,
+                });
+                Ok(())
+            })
+            .unwrap();
+
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.first_seen_at_ms, Some(1_700_000_000_000));
+        assert_eq!(
+            loaded.crossmouse_promo,
+            Some(CrossMousePromoState {
+                permanently_dismissed: true,
+                last_shown_major_version: 3,
+                owned_prompt_dismissed: true,
+            })
+        );
+
+        // Corrupt promo / timestamp fields degrade cleanly without quarantining state.json.
+        std::fs::write(
+            store.path(),
+            r#"{
+                "schemaVersion": 1,
+                "lastPasteboardChangeCount": 7,
+                "firstSeenAtMs": "not-a-number",
+                "crossmousePromo": "invalid"
+            }"#,
+        )
+        .unwrap();
+        let lenient = store.load().unwrap();
+        assert_eq!(lenient.last_pasteboard_change_count, 7);
+        assert_eq!(lenient.first_seen_at_ms, None);
+        assert_eq!(lenient.crossmouse_promo, None);
     }
 }

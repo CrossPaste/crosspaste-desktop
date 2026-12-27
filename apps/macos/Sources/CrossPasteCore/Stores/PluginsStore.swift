@@ -27,15 +27,18 @@ public final class PluginsStore: ObservableObject {
     @Published public private(set) var pluginsDirectory: String = ""
     @Published public private(set) var plugins: [PluginItemViewModel] = []
     @Published public private(set) var isReloading: Bool = false
+    @Published public private(set) var crossMousePromo: CrossMousePromoSnapshot = PluginsStore.defaultCrossMousePromoSnapshot()
 
-    /// Hook invoked when an `openUrl` plugin succeeds; defaults to opening in the default browser.
+    /// Hook invoked when an `openUrl` plugin or CrossMouse install CTA succeeds; defaults to opening in the default browser.
     public var urlOpener: @MainActor (URL) -> Void = { url in
         NSWorkspace.shared.open(url)
     }
 
     private var host: AppHostProtocol?
     private let subscription = ManagedSubscription<PluginsSubscriptionHandle> { $0.cancel() }
+    private let promoSubscription = ManagedSubscription<CrossMousePromoSubscriptionHandle> { $0.cancel() }
     private var lastRevision: UInt64 = 0
+    private var lastPromoRevision: UInt64 = 0
 
     private let managementQueue = DispatchQueue(
         label: "com.crosspaste.macos.plugins.management",
@@ -47,9 +50,28 @@ public final class PluginsStore: ObservableObject {
         attributes: .concurrent
     )
 
-    public init(initialSnapshot: PluginListSnapshot? = nil) {
+    public nonisolated static func defaultCrossMousePromoSnapshot() -> CrossMousePromoSnapshot {
+        CrossMousePromoSnapshot(
+            revision: 0,
+            crossmouseInstalled: false,
+            hasCrossmouseEntitlement: false,
+            onlineDesktopCount: 1,
+            showContextualModal: false,
+            devicesBannerKind: .none,
+            pluginsCardKind: .none,
+            installUrl: "https://crosspaste.com/en/crossmouse"
+        )
+    }
+
+    public init(
+        initialSnapshot: PluginListSnapshot? = nil,
+        initialPromoSnapshot: CrossMousePromoSnapshot? = nil
+    ) {
         if let initialSnapshot {
             apply(snapshot: initialSnapshot)
+        }
+        if let initialPromoSnapshot {
+            applyPromo(snapshot: initialPromoSnapshot)
         }
     }
 
@@ -63,6 +85,9 @@ public final class PluginsStore: ObservableObject {
         if let current = try? host.currentPlugins() {
             apply(snapshot: current)
         }
+        if let currentPromo = try? host.currentCrossmousePromo() {
+            applyPromo(snapshot: currentPromo)
+        }
 
         let listener = PluginsListenerBridge { [weak self] snapshot in
             self?.apply(snapshot: snapshot)
@@ -70,12 +95,21 @@ public final class PluginsStore: ObservableObject {
         try? subscription.attach(bridge: listener) {
             try host.subscribePlugins(listener: listener)
         }
+
+        let promoListener = CrossMousePromoListenerBridge { [weak self] snapshot in
+            self?.applyPromo(snapshot: snapshot)
+        }
+        try? promoSubscription.attach(bridge: promoListener) {
+            try host.subscribeCrossmousePromo(listener: promoListener)
+        }
     }
 
     public func detach() {
         subscription.detach()
+        promoSubscription.detach()
         host = nil
         lastRevision = 0
+        lastPromoRevision = 0
         isReloading = false
     }
 
@@ -177,6 +211,37 @@ public final class PluginsStore: ObservableObject {
         }
     }
 
+    /// Dismisses the contextual CrossMouse discovery modal (for the current major release, or
+    /// permanently when `dontShowAgain` is true) off the main thread.
+    public func dismissCrossMousePromo(dontShowAgain: Bool) {
+        guard let host else { return }
+        managementQueue.async { [weak self] in
+            let snapshot = try? host.dismissCrossmousePromo(dontShowAgain: dontShowAgain)
+            Task { @MainActor [weak self] in
+                guard let self, let snapshot else { return }
+                self.applyPromo(snapshot: snapshot)
+            }
+        }
+    }
+
+    /// Dismisses the "You already own CrossMouse" utility banner in Devices view off the main thread.
+    public func dismissCrossMouseOwnedPrompt() {
+        guard let host else { return }
+        managementQueue.async { [weak self] in
+            let snapshot = try? host.dismissCrossmouseOwnedPrompt()
+            Task { @MainActor [weak self] in
+                guard let self, let snapshot else { return }
+                self.applyPromo(snapshot: snapshot)
+            }
+        }
+    }
+
+    /// Opens the locale-aware CrossMouse landing/download page in the default browser.
+    public func openCrossMouseInstallURL() {
+        guard let url = URL(string: crossMousePromo.installUrl) else { return }
+        urlOpener(url)
+    }
+
     private func apply(snapshot: PluginListSnapshot) {
         guard snapshot.revision >= lastRevision else { return }
         lastRevision = snapshot.revision
@@ -184,5 +249,11 @@ public final class PluginsStore: ObservableObject {
             pluginsDirectory = snapshot.pluginsDirectory
         }
         plugins = snapshot.plugins
+    }
+
+    private func applyPromo(snapshot: CrossMousePromoSnapshot) {
+        guard snapshot.revision >= lastPromoRevision else { return }
+        lastPromoRevision = snapshot.revision
+        crossMousePromo = snapshot
     }
 }

@@ -21,6 +21,7 @@ use crosspaste_plugin::{PluginSession, PluginSessionRegistry, capability};
 use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, SyncRuntimeInfo, sync_state};
 use tokio::sync::mpsc;
 
+use crate::account::{CloudResult, CloudSession};
 use crate::config::ConfigManager;
 use crate::net::network_interface::NetworkInterfaceService;
 use crate::platform_utils::platform;
@@ -29,7 +30,7 @@ use crate::sync::sync_manager::SyncManager;
 
 use super::api::CliMessageDto;
 use super::plugin_api::{
-    MAX_PSK_CONTEXT_LEN, PLUGIN_API_VERSION, PLUGIN_AUTH_TOKEN_HEADER,
+    MAX_PSK_CONTEXT_LEN, PLUGIN_API_VERSION, PLUGIN_AUTH_TOKEN_HEADER, PluginAccountDto,
     PluginClipboardSyncHintRequest, PluginClipboardSyncHintResponse, PluginDerivePskRequest,
     PluginDerivePskResponse, PluginDeviceDto, PluginDeviceWatchEvent, PluginSelfDto,
 };
@@ -47,12 +48,14 @@ pub struct PluginRouterState {
     pub sync_manager: Arc<SyncManager>,
     pub sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
     pub session_registry: Arc<PluginSessionRegistry>,
+    pub cloud_session: Arc<CloudSession>,
 }
 
 /// Builds the `/plugin/v1/*` Axum router behind `X-CrossPaste-Plugin-Token` session auth.
 pub fn plugin_router(state: PluginRouterState) -> Router {
     Router::new()
         .route("/plugin/v1/self", get(handle_self))
+        .route("/plugin/v1/account", get(handle_account))
         .route("/plugin/v1/devices", get(handle_devices))
         .route("/plugin/v1/devices/watch", get(handle_devices_watch))
         .route("/plugin/v1/peers/{id}/derive-psk", post(handle_derive_psk))
@@ -149,6 +152,83 @@ async fn handle_self(
         capabilities,
     })
     .into_response()
+}
+
+fn no_store_json<T: serde::Serialize>(payload: T) -> Response {
+    let mut response = Json(payload).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn handle_account(
+    State(state): State<PluginRouterState>,
+    Extension(session): Extension<PluginSession>,
+) -> Response {
+    if let Err(resp) = require_capability(&session, capability::ACCOUNT_READ) {
+        return resp;
+    }
+
+    match state
+        .cloud_session
+        .get_plugin_account_assertion(&session.plugin_id)
+        .await
+    {
+        CloudResult::SignedOut { .. } => no_store_json(PluginAccountDto::signed_out()),
+        CloudResult::Ok(assertion) => {
+            let Some(expires_at) = u64::try_from(assertion.expires_at)
+                .ok()
+                .filter(|&ts| ts > 0)
+            else {
+                return msg(
+                    StatusCode::BAD_GATEWAY,
+                    "Upstream account assertion had an invalid expiration timestamp.",
+                );
+            };
+            no_store_json(PluginAccountDto::signed_in(
+                assertion.email,
+                assertion.account_assertion,
+                expires_at,
+            ))
+        }
+        CloudResult::ClockSkew { .. } => msg(
+            StatusCode::BAD_GATEWAY,
+            "Failed to verify cloud session clock with CrossPaste Cloud.",
+        ),
+        CloudResult::Failed(failure) => {
+            // Never return HTTP 401 from an upstream failure; on `/plugin/v1/*`, 401 exclusively
+            // indicates an invalid or revoked local `X-CrossPaste-Plugin-Token`.
+            if failure.is_invalid_request() {
+                return msg(
+                    StatusCode::FORBIDDEN,
+                    "Plugin is not permitted to obtain a cloud account assertion.",
+                );
+            }
+            if failure.is_conflict() {
+                return msg(
+                    StatusCode::CONFLICT,
+                    "Signed-in CrossPaste account does not have a verified email address.",
+                );
+            }
+            if failure.is_rate_limited() {
+                let mut resp = msg(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Account assertion requests are temporarily rate limited.",
+                );
+                if let Some(retry_after) = failure.retry_after_seconds
+                    && let Ok(val) = HeaderValue::from_str(&retry_after.to_string())
+                {
+                    resp.headers_mut().insert(header::RETRY_AFTER, val);
+                }
+                return resp;
+            }
+            msg(
+                StatusCode::BAD_GATEWAY,
+                "Failed to fetch plugin account assertion from CrossPaste Cloud.",
+            )
+        }
+    }
 }
 
 fn to_paired_device_dto(
@@ -528,6 +608,13 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::account::client::BoxFuture;
+    use crate::account::{
+        AccessToken, AuthSessionResponse, CloudAccount, CloudAccountClient, CloudDeviceKey,
+        CloudDeviceList, CloudFailure, CloudPlan, CloudQuota, CloudSessionStore,
+        DeviceTokenRequest, EmailCodeStartRequest, EmailCodeStartResponse, EmailCodeVerifyRequest,
+        PluginAssertionRequest, PluginAssertionResponse, StoredCloudSession,
+    };
     use crate::config::{AppConfig, ConfigManager};
     use crate::net::client_api::sync::SyncClientApi;
     use crate::net::network_interface::DiscoverySelection;
@@ -538,8 +625,151 @@ mod tests {
     use crate::sync::sync_device_manager::SyncDeviceManager;
     use crate::sync::sync_resolver::SyncResolver;
 
+    struct MemoryCloudStore(std::sync::Mutex<Option<StoredCloudSession>>);
+
+    impl CloudSessionStore for MemoryCloudStore {
+        fn load(&self) -> Option<StoredCloudSession> {
+            self.0.lock().unwrap().clone()
+        }
+        fn save(&self, session: StoredCloudSession) -> Result<(), String> {
+            *self.0.lock().unwrap() = Some(session);
+            Ok(())
+        }
+        fn clear(&self) -> Result<(), String> {
+            *self.0.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct StubPluginCloudClient {
+        assertion_responses:
+            std::sync::Mutex<std::collections::VecDeque<CloudResult<PluginAssertionResponse>>>,
+        assertion_calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl CloudAccountClient for StubPluginCloudClient {
+        fn start_email_code<'a>(
+            &'a self,
+            _request: &'a EmailCodeStartRequest,
+        ) -> BoxFuture<'a, CloudResult<EmailCodeStartResponse>> {
+            Box::pin(async {
+                CloudResult::Ok(EmailCodeStartResponse {
+                    challenge_id: "chg-1".into(),
+                    retry_after_seconds: 60,
+                    expires_in_seconds: 600,
+                })
+            })
+        }
+
+        fn verify_email_code<'a>(
+            &'a self,
+            _request: &'a EmailCodeVerifyRequest,
+        ) -> BoxFuture<'a, CloudResult<AuthSessionResponse>> {
+            Box::pin(async {
+                CloudResult::Ok(AuthSessionResponse {
+                    account_id: "acc-1".into(),
+                    device_id: "dev-1".into(),
+                    is_new_account: false,
+                    token: AccessToken {
+                        access_token: "primary-session-jwt-must-never-leak".into(),
+                        expires_in: 3600,
+                        plan: CloudPlan::None,
+                        quota: CloudQuota::default(),
+                    },
+                })
+            })
+        }
+
+        fn device_token<'a>(
+            &'a self,
+            _request: &'a DeviceTokenRequest,
+        ) -> BoxFuture<'a, CloudResult<AccessToken>> {
+            Box::pin(async {
+                CloudResult::Ok(AccessToken {
+                    access_token: "primary-session-jwt-refreshed".into(),
+                    expires_in: 3600,
+                    plan: CloudPlan::None,
+                    quota: CloudQuota::default(),
+                })
+            })
+        }
+
+        fn get_account<'a>(
+            &'a self,
+            _access_token: &'a str,
+        ) -> BoxFuture<'a, CloudResult<CloudAccount>> {
+            Box::pin(async {
+                CloudResult::Ok(CloudAccount {
+                    account_id: "acc-1".into(),
+                    identities: vec![],
+                    plan: CloudPlan::None,
+                    entitlement_ends_at: None,
+                    entitlements: vec!["com.crosspaste.mouse.v1".into()],
+                    quota: CloudQuota::default(),
+                    used_bytes: 0,
+                    created_at: 1_750_000_000,
+                    can_delete_account: true,
+                })
+            })
+        }
+
+        fn issue_plugin_assertion<'a>(
+            &'a self,
+            _access_token: &'a str,
+            request: &'a PluginAssertionRequest,
+        ) -> BoxFuture<'a, CloudResult<PluginAssertionResponse>> {
+            self.assertion_calls
+                .lock()
+                .unwrap()
+                .push(request.plugin_id.clone());
+            let resp = self
+                .assertion_responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| {
+                    CloudResult::Ok(PluginAssertionResponse {
+                        plugin_id: request.plugin_id.clone(),
+                        email: "alice@example.com".into(),
+                        account_assertion: "short-lived-plugin-assertion-jwt".into(),
+                        expires_in: 300,
+                        expires_at: 1_800_000_300,
+                        scope: "license:read license:activate".into(),
+                    })
+                });
+            Box::pin(async move { resp })
+        }
+
+        fn delete_account<'a>(&'a self, _access_token: &'a str) -> BoxFuture<'a, CloudResult<()>> {
+            Box::pin(async { CloudResult::Ok(()) })
+        }
+
+        fn get_devices<'a>(
+            &'a self,
+            _access_token: &'a str,
+        ) -> BoxFuture<'a, CloudResult<CloudDeviceList>> {
+            Box::pin(async {
+                CloudResult::Ok(CloudDeviceList {
+                    devices: vec![],
+                    max_devices: 5,
+                    can_manage_devices: true,
+                })
+            })
+        }
+
+        fn remove_device<'a>(
+            &'a self,
+            _access_token: &'a str,
+            _device_id: &'a str,
+        ) -> BoxFuture<'a, CloudResult<()>> {
+            Box::pin(async { CloudResult::Ok(()) })
+        }
+    }
+
     struct Fixture {
         state: PluginRouterState,
+        cloud_client: Arc<StubPluginCloudClient>,
         dir: tempfile::TempDir,
         peer_a_keys: SecureKeyPair,
     }
@@ -693,6 +923,19 @@ mod tests {
             sync_state::DISCONNECTED,
         );
 
+        let cloud_client = Arc::new(StubPluginCloudClient::default());
+        let cloud_key = CloudDeviceKey::new(secure_store.secure_key_pair().clone());
+        let cloud_store = Arc::new(MemoryCloudStore(std::sync::Mutex::new(None)));
+        let cloud_session = CloudSession::with_hooks(
+            app_info.clone(),
+            cloud_client.clone(),
+            cloud_key,
+            "macos".into(),
+            cloud_store,
+            Arc::new(|| "MacBook".into()),
+            Arc::new(|| 1_800_000_000_000),
+        );
+
         let state = PluginRouterState {
             app_info,
             config_manager,
@@ -702,9 +945,11 @@ mod tests {
             sync_manager,
             sync_runtime_info_dao,
             session_registry: Arc::new(PluginSessionRegistry::new()),
+            cloud_session,
         };
         Fixture {
             state,
+            cloud_client,
             dir,
             peer_a_keys,
         }
@@ -1060,5 +1305,166 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn account_endpoint_enforces_account_read_returns_scoped_assertion_and_maps_errors() {
+        let f = setup_fixture();
+        let app = plugin_router(f.state.clone());
+
+        // 1. Plugin lacking `account.read` receives 403 Forbidden.
+        let without_cap = issue(&f, "com.crosspaste.mouse", &[capability::DEVICES_READ]);
+        let (status, _) = send_request(
+            &app,
+            Method::GET,
+            "/plugin/v1/account",
+            Some(&without_cap),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // 2. Signed out returns `{"signedIn":false}` with `Cache-Control: no-store`.
+        let with_cap = issue(
+            &f,
+            "com.crosspaste.mouse",
+            &[capability::DEVICES_READ, capability::ACCOUNT_READ],
+        );
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/plugin/v1/account")
+            .header(PLUGIN_AUTH_TOKEN_HEADER, &with_cap)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body_str = std::str::from_utf8(&body_bytes).unwrap();
+        assert_eq!(body_str, r#"{"signedIn":false}"#);
+
+        // 3. Sign in -> returns scoped `accountAssertion` (never primary `accessToken`) and caches it.
+        assert_eq!(
+            f.state
+                .cloud_session
+                .verify_email_code("alice@example.com", "chg-1", "123456")
+                .await,
+            CloudResult::Ok(())
+        );
+        let (status, body) =
+            send_request(&app, Method::GET, "/plugin/v1/account", Some(&with_cap), "").await;
+        assert_eq!(status, StatusCode::OK);
+        let raw_json = std::str::from_utf8(&body).unwrap();
+        assert!(
+            !raw_json.contains("primary-session-jwt"),
+            "primary access token must never cross /plugin/v1/*: {raw_json}"
+        );
+        let dto: PluginAccountDto = serde_json::from_slice(&body).unwrap();
+        assert!(dto.signed_in);
+        assert_eq!(dto.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(
+            dto.account_assertion.as_deref(),
+            Some("short-lived-plugin-assertion-jwt")
+        );
+        assert_eq!(dto.expires_at, Some(1_800_000_300));
+        assert!(!format!("{dto:?}").contains("short-lived-plugin-assertion-jwt"));
+
+        // Second request uses the in-memory assertion cache (only 1 cloud call total).
+        let (status, _) =
+            send_request(&app, Method::GET, "/plugin/v1/account", Some(&with_cap), "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(f.cloud_client.assertion_calls.lock().unwrap().len(), 1);
+
+        // 4. Upstream error mapping for another plugin ID (uncached).
+        let other_plugin = issue(&f, "com.example.other", &[capability::ACCOUNT_READ]);
+        f.cloud_client
+            .assertion_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Failed(CloudFailure::invalid_request(Some(
+                "unsupported pluginId".into(),
+            ))));
+        let (status, _) = send_request(
+            &app,
+            Method::GET,
+            "/plugin/v1/account",
+            Some(&other_plugin),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        f.cloud_client
+            .assertion_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Failed(CloudFailure {
+                status: Some(409),
+                code: Some(CloudFailure::CONFLICT.into()),
+                message: Some("no verified email".into()),
+                retry_after_seconds: None,
+            }));
+        let (status, _) = send_request(
+            &app,
+            Method::GET,
+            "/plugin/v1/account",
+            Some(&other_plugin),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        f.cloud_client
+            .assertion_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Failed(CloudFailure {
+                status: Some(429),
+                code: Some(CloudFailure::RATE_LIMITED.into()),
+                message: None,
+                retry_after_seconds: Some(30),
+            }));
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/plugin/v1/account")
+            .header(PLUGIN_AUTH_TOKEN_HEADER, &other_plugin)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("30")
+        );
+
+        // Upstream 500 or network error -> 502 (never 401).
+        f.cloud_client
+            .assertion_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Failed(CloudFailure::network("timeout")));
+        let (status, _) = send_request(
+            &app,
+            Method::GET,
+            "/plugin/v1/account",
+            Some(&other_plugin),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+        // 5. Sign out -> immediately returns `{"signedIn":false}`.
+        f.state.cloud_session.sign_out().await.unwrap();
+        let (status, body) =
+            send_request(&app, Method::GET, "/plugin/v1/account", Some(&with_cap), "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(std::str::from_utf8(&body).unwrap(), r#"{"signedIn":false}"#);
     }
 }

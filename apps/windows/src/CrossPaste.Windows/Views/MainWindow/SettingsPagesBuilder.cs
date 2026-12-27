@@ -24,6 +24,7 @@ internal sealed record SettingsPageContext(
     ShortcutsStore ShortcutsStore,
     StorageStore StorageStore,
     NotificationStore NotificationStore,
+    PluginsStore PluginsStore,
     MainWindowRouter Router,
     ThemePalette Palette,
     nint OwnerHwnd,

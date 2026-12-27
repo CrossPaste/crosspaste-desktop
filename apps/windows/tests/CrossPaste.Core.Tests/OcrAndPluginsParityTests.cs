@@ -300,6 +300,76 @@ public sealed class OcrAndPluginsParityTests
         Assert.Equal(crashed.DirectoryPath, await settingsPathTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
+    [Fact]
+    public async Task PluginsStore_CrossMousePromoSubscribesDismissesAndOpensInstallUrl()
+    {
+        var host = new FakeHost();
+        var initial = new CrossMousePromoSnapshot(
+            Revision: 2,
+            CrossmouseInstalled: false,
+            HasCrossmouseEntitlement: false,
+            OnlineDesktopCount: 2,
+            ShowContextualModal: true,
+            DevicesBannerKind: CrossMousePromoKind.TrialDiscovery,
+            PluginsCardKind: CrossMousePromoKind.TrialDiscovery,
+            InstallUrl: "https://crosspaste.com/crossmouse");
+        var dismissed = initial with
+        {
+            Revision = 3,
+            ShowContextualModal = false,
+            DevicesBannerKind = CrossMousePromoKind.None,
+        };
+        var ownedDismissed = initial with
+        {
+            Revision = 4,
+            HasCrossmouseEntitlement = true,
+            ShowContextualModal = false,
+            DevicesBannerKind = CrossMousePromoKind.None,
+            PluginsCardKind = CrossMousePromoKind.OwnedInstall,
+        };
+        host.OnCurrentCrossmousePromo = () => initial;
+        var dismissArgTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnDismissCrossmousePromo = dontShow =>
+        {
+            dismissArgTcs.TrySetResult(dontShow);
+            return dismissed;
+        };
+        var ownedDismissTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnDismissCrossmouseOwnedPrompt = () =>
+        {
+            ownedDismissTcs.TrySetResult(true);
+            return ownedDismissed;
+        };
+
+        var openedUrls = new List<string>();
+        using var store = new PluginsStore(new ImmediateDispatcher(), url => openedUrls.Add(url));
+        store.Attach(host);
+
+        Assert.True(store.CrossMousePromo.ShowContextualModal);
+        Assert.Equal(CrossMousePromoKind.TrialDiscovery, store.CrossMousePromo.DevicesBannerKind);
+        Assert.Equal(CrossMousePromoKind.TrialDiscovery, store.CrossMousePromo.PluginsCardKind);
+
+        store.OpenCrossMouseInstallUrl();
+        Assert.Equal(["https://crosspaste.com/crossmouse"], openedUrls);
+
+        // Stale revision is ignored.
+        host.LastCrossMousePromoListener!.OnCrossmousePromoChanged(initial with { Revision = 1, ShowContextualModal = false });
+        Assert.True(store.CrossMousePromo.ShowContextualModal);
+
+        store.DismissCrossMousePromo(dontShowAgain: true);
+        Assert.True(await dismissArgTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(store.CrossMousePromo.ShowContextualModal);
+        Assert.Equal(CrossMousePromoKind.None, store.CrossMousePromo.DevicesBannerKind);
+
+        store.DismissCrossMouseOwnedPrompt();
+        Assert.True(await ownedDismissTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(CrossMousePromoKind.OwnedInstall, store.CrossMousePromo.PluginsCardKind);
+
+        var sub = host.LastCrossMousePromoSubscription;
+        store.Detach();
+        Assert.True(sub!.Cancelled);
+    }
+
     // -------------------------------------------------------------------------
     // Windows OCR Language Catalog, Preferences Store & Text Formatter
     // -------------------------------------------------------------------------

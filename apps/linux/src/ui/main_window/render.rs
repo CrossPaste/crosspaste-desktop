@@ -666,6 +666,10 @@ impl MainWindowController {
                 ActiveAppModal::AccountRemovedNotice => self.dismiss_account_removed_notice(),
                 _ => self.close_app_modal(),
             }
+            return;
+        }
+        if self.rendered_crossmouse_promo_modal.get() {
+            self.spawn_dismiss_crossmouse_promo(false);
         }
     }
 
@@ -703,6 +707,7 @@ impl MainWindowController {
         }
         *self.rendered_devices_dialog.borrow_mut() = None;
         self.rendered_app_modal_seq.set(None);
+        self.rendered_crossmouse_promo_modal.set(false);
         self.render_devices_modal();
     }
 
@@ -719,6 +724,7 @@ impl MainWindowController {
             // completion can still cleanly dismiss itself.
             *self.rendered_devices_dialog.borrow_mut() = None;
             self.rendered_app_modal_seq.set(None);
+            self.rendered_crossmouse_promo_modal.set(false);
             self.run_app_modal_cleanup();
             self.active_set_shortcut_modal.borrow_mut().take();
             *self.active_add_device_modal.borrow_mut() = None;
@@ -746,6 +752,7 @@ impl MainWindowController {
 
         if let Some(dialog) = self.active_devices_dialog.borrow().clone() {
             self.rendered_app_modal_seq.set(None);
+            self.rendered_crossmouse_promo_modal.set(false);
             self.run_app_modal_cleanup();
             self.active_set_shortcut_modal.borrow_mut().take();
             if self.rendered_devices_dialog.borrow().as_ref() == Some(&dialog)
@@ -796,6 +803,7 @@ impl MainWindowController {
 
         let app_modal = self.active_app_modal.borrow().clone();
         if let Some(app_modal) = app_modal {
+            self.rendered_crossmouse_promo_modal.set(false);
             let seq = self.app_modal_seq.get();
             if self.rendered_app_modal_seq.get() == Some(seq)
                 && self.devices_modal_host.first_child().is_some()
@@ -857,6 +865,29 @@ impl MainWindowController {
         self.active_set_shortcut_modal.borrow_mut().take();
         self.active_account_sign_in_modal.borrow_mut().take();
         self.rendered_app_modal_seq.set(None);
+
+        let show_promo_modal = self
+            .stores
+            .plugins
+            .borrow()
+            .crossmouse_promo()
+            .show_contextual_modal;
+        if show_promo_modal {
+            if self.rendered_crossmouse_promo_modal.get()
+                && self.devices_modal_host.first_child().is_some()
+            {
+                self.set_devices_modal_visible(true);
+                return;
+            }
+            clear_box(&self.devices_modal_host);
+            let card_widget = secondary_pages::build_crossmouse_promo_modal(self);
+            self.devices_modal_host.append(&card_widget);
+            self.rendered_crossmouse_promo_modal.set(true);
+            self.set_devices_modal_visible(true);
+            return;
+        }
+
+        self.rendered_crossmouse_promo_modal.set(false);
         clear_box(&self.devices_modal_host);
         self.set_devices_modal_visible(false);
     }

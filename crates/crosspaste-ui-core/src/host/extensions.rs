@@ -3,6 +3,9 @@ use std::sync::Arc;
 use crosspaste_app::plugin::PluginEnableApproval;
 
 use crate::changelog::{ChangelogEntry, load_changelog_entries};
+use crate::crossmouse_promo::{
+    CrossMousePromoListener, CrossMousePromoSnapshot, CrossMousePromoSubscriptionHandle,
+};
 use crate::error::UiError;
 use crate::i18n::{LocaleInfo, LocaleListener, LocaleSnapshot, LocaleSubscriptionHandle, TextArg};
 use crate::notification_center::{
@@ -280,5 +283,57 @@ impl AppHost {
             .clone()
             .ok_or(UiError::HostStopped)?;
         plugins.restart_service_plugin(&directory_path)
+    }
+
+    /// Returns the latest cached CrossMouse discovery / owned-install prompt snapshot.
+    pub fn current_crossmouse_promo(&self) -> Result<CrossMousePromoSnapshot, UiError> {
+        let promo = self
+            .crossmouse_promo
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)?;
+        Ok(promo.current_snapshot())
+    }
+
+    /// Subscribes `listener` to CrossMouse prompt eligibility and localization updates.
+    pub fn subscribe_crossmouse_promo(
+        &self,
+        listener: Arc<dyn CrossMousePromoListener>,
+    ) -> Result<CrossMousePromoSubscriptionHandle, UiError> {
+        let promo = self
+            .crossmouse_promo
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)?;
+        Ok(promo.subscribe(listener))
+    }
+
+    /// Dismisses the contextual CrossMouse discovery modal (for this major release, or permanently
+    /// when `dont_show_again` is true) and returns the refreshed snapshot.
+    pub fn dismiss_crossmouse_promo(
+        &self,
+        dont_show_again: bool,
+    ) -> Result<CrossMousePromoSnapshot, UiError> {
+        let promo = self
+            .crossmouse_promo
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)?;
+        promo.dismiss_promo(dont_show_again)
+    }
+
+    /// Dismisses the "You already own CrossMouse" utility banner in Devices view and returns the
+    /// refreshed snapshot.
+    pub fn dismiss_crossmouse_owned_prompt(&self) -> Result<CrossMousePromoSnapshot, UiError> {
+        let promo = self
+            .crossmouse_promo
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)?;
+        promo.dismiss_owned_prompt()
     }
 }

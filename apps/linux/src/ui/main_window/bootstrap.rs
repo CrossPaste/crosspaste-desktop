@@ -258,6 +258,7 @@ impl MainWindowController {
             active_app_modal: RefCell::new(None),
             app_modal_seq: Cell::new(0),
             rendered_app_modal_seq: Cell::new(None),
+            rendered_crossmouse_promo_modal: Cell::new(false),
             app_modal_cleanup: RefCell::new(None),
             active_add_device_modal: RefCell::new(None),
             add_device_dialog_seq: Cell::new(0),
@@ -362,6 +363,10 @@ impl MainWindowController {
                             }
                             _ => ctrl.close_app_modal(),
                         }
+                        return glib::Propagation::Stop;
+                    }
+                    if ctrl.rendered_crossmouse_promo_modal.get() {
+                        ctrl.spawn_dismiss_crossmouse_promo(false);
                         return glib::Propagation::Stop;
                     }
                     if ctrl.router.borrow().can_navigate_back() {

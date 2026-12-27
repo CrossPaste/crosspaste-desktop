@@ -2611,3 +2611,94 @@ fn shutdown_cancels_presentation_subscriptions_and_stops_callbacks() {
         "NetworkInterfacesService subscription task must exit and release listener on host shutdown"
     );
 }
+
+#[test]
+fn crossmouse_promo_host_tracks_dismissal_locale_url_and_releases_listener_on_shutdown() {
+    struct RecordingPromoListener(Arc<Mutex<Vec<CrossMousePromoSnapshot>>>);
+    impl CrossMousePromoListener for RecordingPromoListener {
+        fn on_crossmouse_promo_changed(&self, snapshot: CrossMousePromoSnapshot) {
+            self.0.lock().unwrap().push(snapshot);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = start_test_host(dir.path(), 0);
+
+    // Without CrossMouse installed and with a single local desktop, Plugins shows TrialDiscovery
+    // while contextual modal and Devices banner remain off.
+    let initial = host.current_crossmouse_promo().unwrap();
+    assert!(!initial.crossmouse_installed);
+    assert!(!initial.has_crossmouse_entitlement);
+    assert_eq!(initial.online_desktop_count, 1);
+    assert!(!initial.show_contextual_modal);
+    assert_eq!(initial.devices_banner_kind, CrossMousePromoKind::None);
+    assert_eq!(
+        initial.plugins_card_kind,
+        CrossMousePromoKind::TrialDiscovery
+    );
+
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let listener: Arc<dyn CrossMousePromoListener> =
+        Arc::new(RecordingPromoListener(received.clone()));
+    let listener_weak = Arc::downgrade(&listener);
+    let _sub = host.subscribe_crossmouse_promo(listener).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while received.lock().unwrap().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!received.lock().unwrap().is_empty());
+
+    // Switching locale updates the CrossMouse landing URL reactively.
+    host.set_locale("zh").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while host.current_crossmouse_promo().unwrap().install_url
+        != "https://crosspaste.com/crossmouse"
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        host.current_crossmouse_promo().unwrap().install_url,
+        "https://crosspaste.com/crossmouse"
+    );
+
+    // Persisted dismissal updates `state.json` cleanly without breaking `CrossMousePromoSnapshot`.
+    let after_dismiss = host.dismiss_crossmouse_promo(true).unwrap();
+    assert!(!after_dismiss.show_contextual_modal);
+    let after_owned_dismiss = host.dismiss_crossmouse_owned_prompt().unwrap();
+    assert_eq!(
+        after_owned_dismiss.devices_banner_kind,
+        CrossMousePromoKind::None
+    );
+
+    let state = {
+        let guard = host.service_host.read().unwrap();
+        guard
+            .as_ref()
+            .unwrap()
+            .app()
+            .unwrap()
+            .state_manager()
+            .current()
+    };
+    let promo_state = state
+        .crossmouse_promo
+        .expect("crossmouse_promo persisted to state.json");
+    assert!(promo_state.permanently_dismissed);
+    assert!(promo_state.owned_prompt_dismissed);
+    assert_eq!(
+        promo_state.last_shown_major_version,
+        parse_app_major_version(env!("CARGO_PKG_VERSION"))
+    );
+
+    host.shutdown();
+    let drop_deadline = Instant::now() + Duration::from_secs(3);
+    while listener_weak.upgrade().is_some() && Instant::now() < drop_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        listener_weak.upgrade().is_none(),
+        "CrossMousePromoService subscription task must exit and release listener on host shutdown"
+    );
+}

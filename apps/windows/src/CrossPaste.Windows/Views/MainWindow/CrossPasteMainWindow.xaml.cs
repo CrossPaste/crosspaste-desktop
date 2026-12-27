@@ -171,7 +171,7 @@ public sealed partial class CrossPasteMainWindow : Window
             initialFontUri,
             isTopmostModal: () =>
                 _accountModalOverlay?.IsModalOpen != true
-                && _pluginsModalOverlay?.IsModalOpen != true
+                && _pluginsModalOverlay?.IsEnableConsentOpen != true
                 && _updateAndNotificationModalOverlay?.IsModalOpen != true,
             onObscuredFocusRequested: () =>
             {
@@ -197,7 +197,15 @@ public sealed partial class CrossPasteMainWindow : Window
             _localeStore,
             _pluginsStore,
             _palette,
-            initialFontUri);
+            initialFontUri,
+            isCrossMouseModalBlocked: () =>
+                _devicesModalOverlay.IsModalOpen
+                || _shortcutsModalOverlay.IsModalOpen
+                || _storageModalOverlay.IsModalOpen
+                || _networkWarningModalOverlay.IsModalOpen
+                || _updateAndNotificationModalOverlay.IsModalOpen
+                || _accountModalOverlay?.IsModalOpen == true,
+            onNavigateToPlugins: () => _router.Navigate(MainWindowRoute.Plugins));
         _pluginsModalOverlay.ModalOpenChanged += OnAnyModalOpenChanged;
         PluginsModalOverlayHost.Children.Add(_pluginsModalOverlay);
 
@@ -229,6 +237,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _shortcutsStore.ActiveEditingActionChanged += OnShortcutEditingActionChanged;
         _localeStore.LocaleChanged += OnLocaleChanged;
         _notificationStore.StateChanged += OnNotificationStateChanged;
+        _pluginsStore.CrossMousePromoChanged += OnCrossMousePromoChanged;
         _accountStore.StateChanged += OnAccountStateChanged;
         _systemThemeMonitor.SystemThemeChanged += OnSystemThemeChanged;
 
@@ -406,6 +415,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _shortcutsStore.ActiveEditingActionChanged -= OnShortcutEditingActionChanged;
         _localeStore.LocaleChanged -= OnLocaleChanged;
         _notificationStore.StateChanged -= OnNotificationStateChanged;
+        _pluginsStore.CrossMousePromoChanged -= OnCrossMousePromoChanged;
         _accountStore.StateChanged -= OnAccountStateChanged;
         _systemThemeMonitor.SystemThemeChanged -= OnSystemThemeChanged;
 
@@ -641,8 +651,37 @@ public sealed partial class CrossPasteMainWindow : Window
         _shortcutsModalOverlay.Refresh();
     }
 
+    private bool _refreshingCrossMouseModalGuard;
+
+    private void OnCrossMousePromoChanged()
+    {
+        if (_allowClose)
+        {
+            return;
+        }
+
+        _pluginsModalOverlay.Refresh();
+        if (_isVisible && _router.CurrentRoute == MainWindowRoute.Devices)
+        {
+            RebuildRouteContent();
+        }
+    }
+
     private void OnAnyModalOpenChanged(bool _)
     {
+        if (!_allowClose && !_refreshingCrossMouseModalGuard && !_pluginsModalOverlay.IsEnableConsentOpen)
+        {
+            _refreshingCrossMouseModalGuard = true;
+            try
+            {
+                _pluginsModalOverlay.Refresh();
+            }
+            finally
+            {
+                _refreshingCrossMouseModalGuard = false;
+            }
+        }
+
         SplitGrid.IsHitTestVisible = !HasActiveModal;
         if (HasActiveModal)
         {

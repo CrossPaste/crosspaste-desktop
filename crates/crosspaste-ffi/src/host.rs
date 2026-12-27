@@ -731,6 +731,34 @@ impl AppHost {
         Ok(self.inner.restart_service_plugin(directory_path)?.into())
     }
 
+    pub fn current_crossmouse_promo(&self) -> Result<CrossMousePromoSnapshot, CrossPasteError> {
+        Ok(self.inner.current_crossmouse_promo()?.into())
+    }
+
+    pub fn subscribe_crossmouse_promo(
+        &self,
+        listener: Arc<dyn CrossMousePromoListener>,
+    ) -> Result<Arc<CrossMousePromoSubscriptionHandle>, CrossPasteError> {
+        let bridge = Arc::new(CrossMousePromoListenerBridge { foreign: listener });
+        let handle = self.inner.subscribe_crossmouse_promo(bridge)?;
+        Ok(Arc::new(CrossMousePromoSubscriptionHandle {
+            inner: handle,
+        }))
+    }
+
+    pub fn dismiss_crossmouse_promo(
+        &self,
+        dont_show_again: bool,
+    ) -> Result<CrossMousePromoSnapshot, CrossPasteError> {
+        Ok(self.inner.dismiss_crossmouse_promo(dont_show_again)?.into())
+    }
+
+    pub fn dismiss_crossmouse_owned_prompt(
+        &self,
+    ) -> Result<CrossMousePromoSnapshot, CrossPasteError> {
+        Ok(self.inner.dismiss_crossmouse_owned_prompt()?.into())
+    }
+
     pub fn consume_dropped_content(
         &self,
         payload: DroppedPastePayload,

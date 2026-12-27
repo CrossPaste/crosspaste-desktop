@@ -134,6 +134,10 @@ pub fn build_devices_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
         }
     }
 
+    if let Some(promo_banner) = super::secondary_pages::build_crossmouse_devices_banner(ctrl) {
+        list.append(&promo_banner);
+    }
+
     // Nearby Devices section header + animated refresh button
     let nearby_refresh = build_nearby_refresh_button(ctrl, snapshot.searching_nearby);
     list.append(&device_section_header(

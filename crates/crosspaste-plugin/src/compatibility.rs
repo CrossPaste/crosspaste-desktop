@@ -683,7 +683,7 @@ mod tests {
           "minAppVersion": "3.0.0",
           "name": { "en": "CrossPaste Mouse" },
           "runtime": "service",
-          "capabilities": ["devices.read", "peer.psk", "clipboard.sync"],
+          "capabilities": ["devices.read", "peer.psk", "clipboard.sync", "account.read"],
           "hosts": ["lan"],
           "service": {
             "startupTimeoutMs": 5000,

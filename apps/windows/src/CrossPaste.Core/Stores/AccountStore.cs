@@ -79,6 +79,7 @@ public sealed class AccountStore : IDisposable
         AvatarInitial: null,
         Plan: AccountCloudPlan.None,
         PlanI18nKey: "account_plan_free",
+        Entitlements: Array.Empty<string>(),
         EntitlementEndsAtDate: null,
         UsedBytes: 0,
         QuotaStorageBytes: 0,

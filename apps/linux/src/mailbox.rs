@@ -15,12 +15,12 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use crosspaste_ui_core::{
-    AccountListener, AccountSnapshot, HistoryListener, HistorySnapshot, LocaleListener,
-    LocaleSnapshot, NetworkInterfacesListener, NetworkInterfacesSnapshot,
-    NotificationCenterListener, NotificationCenterSnapshot, NotificationListener,
-    PluginListSnapshot, PluginsListener, SettingsListener, SettingsSnapshot, ShortcutsListener,
-    ShortcutsSnapshot, SyncProgressListener, SyncProgressSnapshot, TransferProgressListener,
-    UiNotification,
+    AccountListener, AccountSnapshot, CrossMousePromoListener, CrossMousePromoSnapshot,
+    HistoryListener, HistorySnapshot, LocaleListener, LocaleSnapshot, NetworkInterfacesListener,
+    NetworkInterfacesSnapshot, NotificationCenterListener, NotificationCenterSnapshot,
+    NotificationListener, PluginListSnapshot, PluginsListener, SettingsListener, SettingsSnapshot,
+    ShortcutsListener, ShortcutsSnapshot, SyncProgressListener, SyncProgressSnapshot,
+    TransferProgressListener, UiNotification,
 };
 
 /// Abstract cancelable subscription handle implemented by all `crosspaste-ui-core` subscription
@@ -277,6 +277,7 @@ impl_coalescing_listener!(
     LocaleListener, on_locale_changed, LocaleSnapshot;
     ShortcutsListener, on_snapshot, ShortcutsSnapshot;
     PluginsListener, on_plugins_changed, PluginListSnapshot;
+    CrossMousePromoListener, on_crossmouse_promo_changed, CrossMousePromoSnapshot;
     AccountListener, on_account_changed, AccountSnapshot;
     NotificationCenterListener, on_snapshot, NotificationCenterSnapshot;
     TransferProgressListener, on_progress, f32;

@@ -466,7 +466,9 @@ fn cold_start_trigger_plan_defers_host_dependent_actions_without_opening_search(
 fn assert_xvfb_glib_idle_add_once_defers_sync_plugins_attach_drain() {
     use crate::stores::CancelableSubscription;
     use crate::stores::plugins_store::{PluginsHost, PluginsStore};
-    use crosspaste_ui_core::{PluginListSnapshot, PluginsListener};
+    use crosspaste_ui_core::{
+        CrossMousePromoListener, CrossMousePromoSnapshot, PluginListSnapshot, PluginsListener,
+    };
 
     struct NoopSub;
     impl CancelableSubscription for NoopSub {
@@ -484,6 +486,17 @@ fn assert_xvfb_glib_idle_add_once_defers_sync_plugins_attach_drain() {
                 plugins_directory: "/tmp/glib-sync-plugins".to_owned(),
                 plugins: Vec::new(),
             });
+            Ok(Box::new(NoopSub))
+        }
+
+        fn current_crossmouse_promo(&self) -> Result<CrossMousePromoSnapshot, UiError> {
+            Ok(CrossMousePromoSnapshot::default())
+        }
+
+        fn subscribe_crossmouse_promo(
+            &self,
+            _listener: Arc<dyn CrossMousePromoListener>,
+        ) -> Result<Box<dyn CancelableSubscription>, UiError> {
             Ok(Box::new(NoopSub))
         }
     }

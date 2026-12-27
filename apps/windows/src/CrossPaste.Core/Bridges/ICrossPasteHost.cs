@@ -136,6 +136,10 @@ public interface ICrossPasteHost : IDisposable
     PluginRunResult RunPluginOnPaste(string directoryPath, long pasteId, string? actionId);
     void OpenServicePluginSettings(string directoryPath);
     PluginListSnapshot RestartServicePlugin(string directoryPath);
+    CrossMousePromoSnapshot CurrentCrossmousePromo();
+    ICrossMousePromoSubscriptionHandle SubscribeCrossmousePromo(CrossMousePromoListener listener);
+    CrossMousePromoSnapshot DismissCrossmousePromo(bool dontShowAgain);
+    CrossMousePromoSnapshot DismissCrossmouseOwnedPrompt();
     long? ConsumeDroppedContent(DroppedPastePayload payload);
 
     AccountSnapshot CurrentAccount();
@@ -370,6 +374,14 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
         => _inner.OpenServicePluginSettings(directoryPath);
     public PluginListSnapshot RestartServicePlugin(string directoryPath)
         => _inner.RestartServicePlugin(directoryPath);
+    public CrossMousePromoSnapshot CurrentCrossmousePromo()
+        => _inner.CurrentCrossmousePromo();
+    public ICrossMousePromoSubscriptionHandle SubscribeCrossmousePromo(CrossMousePromoListener listener)
+        => _inner.SubscribeCrossmousePromo(listener);
+    public CrossMousePromoSnapshot DismissCrossmousePromo(bool dontShowAgain)
+        => _inner.DismissCrossmousePromo(dontShowAgain);
+    public CrossMousePromoSnapshot DismissCrossmouseOwnedPrompt()
+        => _inner.DismissCrossmouseOwnedPrompt();
 
     public long? ConsumeDroppedContent(DroppedPastePayload payload)
         => _inner.ConsumeDroppedContent(payload);

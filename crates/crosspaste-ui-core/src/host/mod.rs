@@ -18,6 +18,7 @@ use crosspaste_app::{LaunchMode, ServiceHost, ServiceHostOptions, SingleInstance
 pub use crosspaste_platform::desktop_entry::parse_linux_desktop_source_name;
 
 use crate::account::AccountService;
+use crate::crossmouse_promo::CrossMousePromoService;
 use crate::devices::DevicesService;
 use crate::error::UiError;
 use crate::guide::DesktopGuidePasteDataService;
@@ -66,6 +67,7 @@ pub struct AppHost {
     devices: Mutex<Option<Arc<DevicesService>>>,
     account: Mutex<Option<Arc<AccountService>>>,
     plugins: Mutex<Option<Arc<PluginsService>>>,
+    crossmouse_promo: Mutex<Option<Arc<CrossMousePromoService>>>,
     storage_transfer: Arc<StorageTransferCoordinator>,
     /// Coordinates long-running storage operations (import, export, clear-untagged) against
     /// storage directory migration: transfers hold a read guard so migration waits for any
@@ -213,6 +215,17 @@ impl AppHost {
             runtime.clone(),
             pre_subscribed_plugin_notifications,
         );
+        let crossmouse_promo = CrossMousePromoService::new(
+            &user_dir,
+            first_launch,
+            env!("CARGO_PKG_VERSION"),
+            devices.clone(),
+            plugins.clone(),
+            app.cloud_session().clone(),
+            app.state_manager().clone(),
+            localization.clone(),
+            runtime.clone(),
+        );
         let history = Arc::new(HistoryService::new(paste_service, runtime.clone()));
         let storage_transfer = Arc::new(StorageTransferCoordinator::new(
             localization.clone(),
@@ -323,6 +336,7 @@ impl AppHost {
             devices: Mutex::new(Some(devices)),
             account: Mutex::new(Some(account)),
             plugins: Mutex::new(Some(plugins)),
+            crossmouse_promo: Mutex::new(Some(crossmouse_promo)),
             storage_transfer,
             storage_lifecycle_lock: RwLock::new(()),
             mcp_update_lock: Mutex::new(()),
@@ -407,6 +421,14 @@ impl AppHost {
         self.shortcuts.shutdown();
         self.notifications.shutdown();
         self.notification_center.shutdown();
+        if let Some(crossmouse_promo) = self
+            .crossmouse_promo
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            crossmouse_promo.shutdown();
+        }
         if let Some(plugins) = self
             .plugins
             .lock()

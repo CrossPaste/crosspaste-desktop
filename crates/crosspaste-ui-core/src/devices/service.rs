@@ -388,6 +388,10 @@ impl DevicesService {
         self.snapshot_tx.borrow().clone()
     }
 
+    pub(crate) fn subscribe_watch(&self) -> watch::Receiver<DevicesSnapshot> {
+        self.snapshot_tx.subscribe()
+    }
+
     pub fn subscribe(&self, listener: Arc<dyn DevicesListener>) -> DevicesSubscriptionHandle {
         let mut rx = self.snapshot_tx.subscribe();
         let initial = rx.borrow_and_update().clone();

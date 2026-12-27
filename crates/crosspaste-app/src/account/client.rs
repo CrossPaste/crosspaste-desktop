@@ -17,6 +17,7 @@ use tracing::warn;
 use crate::account::types::{
     AccessToken, AuthSessionResponse, CloudAccount, CloudDeviceList, CloudFailure, CloudResult,
     DeviceTokenRequest, EmailCodeStartRequest, EmailCodeStartResponse, EmailCodeVerifyRequest,
+    PluginAssertionRequest, PluginAssertionResponse,
 };
 use crate::config::{ConfigManager, ProxyType};
 
@@ -53,6 +54,12 @@ pub trait CloudAccountClient: Send + Sync {
 
     fn get_account<'a>(&'a self, access_token: &'a str)
     -> BoxFuture<'a, CloudResult<CloudAccount>>;
+
+    fn issue_plugin_assertion<'a>(
+        &'a self,
+        access_token: &'a str,
+        request: &'a PluginAssertionRequest,
+    ) -> BoxFuture<'a, CloudResult<PluginAssertionResponse>>;
 
     fn delete_account<'a>(&'a self, access_token: &'a str) -> BoxFuture<'a, CloudResult<()>>;
 
@@ -286,6 +293,27 @@ impl CloudAccountClient for HttpCloudAccountClient {
                 .get(url)
                 .header(AUTHORIZATION, format!("Bearer {access_token}"));
             self.send_json("GET account", false, builder).await
+        })
+    }
+
+    fn issue_plugin_assertion<'a>(
+        &'a self,
+        access_token: &'a str,
+        request: &'a PluginAssertionRequest,
+    ) -> BoxFuture<'a, CloudResult<PluginAssertionResponse>> {
+        Box::pin(async move {
+            let client = match self.client() {
+                Ok(c) => c,
+                Err(f) => return CloudResult::Failed(f),
+            };
+            let url = format!("{}/v1/account/plugin-assertion", self.base_url);
+            let builder = client
+                .post(url)
+                .header(AUTHORIZATION, format!("Bearer {access_token}"))
+                .header(CONTENT_TYPE, "application/json")
+                .json(request);
+            self.send_json("POST plugin-assertion", false, builder)
+                .await
         })
     }
 
@@ -640,6 +668,157 @@ mod tests {
             client.remove_device("jwt", "dev-1").await,
             CloudResult::Ok(())
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn parses_account_entitlements_and_mints_plugin_assertion() {
+        let app = Router::new()
+            .route(
+                "/v1/account",
+                get(|headers: HeaderMap| async move {
+                    let auth = headers
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    if auth == "Bearer jwt-legacy" {
+                        return Json(json!({
+                            "accountId": "acc-legacy",
+                            "identities": [{ "provider": "email", "subject": "legacy@example.com" }],
+                            "plan": "none",
+                            "entitlementEndsAt": null,
+                            "quota": { "storageBytes": 0, "maxItemBytes": 0, "retentionDays": 0 },
+                            "usedBytes": 0,
+                            "createdAt": 1750000000,
+                            "canDeleteAccount": true
+                        }));
+                    }
+                    Json(json!({
+                        "accountId": "acc-1",
+                        "identities": [{ "provider": "email", "subject": "alice@example.com" }],
+                        "plan": "cloud_yearly",
+                        "entitlementEndsAt": 1800000000,
+                        "entitlements": ["com.crosspaste.mouse.v1"],
+                        "quota": { "storageBytes": 5368709120_i64, "maxItemBytes": 52428800_i64, "retentionDays": 30 },
+                        "usedBytes": 42,
+                        "createdAt": 1750000000,
+                        "canDeleteAccount": true
+                    }))
+                }),
+            )
+            .route(
+                "/v1/account/plugin-assertion",
+                post(|headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                    let auth = headers
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    if auth != "Bearer primary-access-jwt" {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "error": { "code": "device_revoked", "message": "revoked" } })),
+                        );
+                    }
+                    match body["pluginId"].as_str().unwrap_or_default() {
+                        "com.crosspaste.mouse" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "pluginId": "com.crosspaste.mouse",
+                                "email": "alice@example.com",
+                                "accountAssertion": "scoped-plugin-jwt",
+                                "expiresIn": 300,
+                                "expiresAt": 1800000300,
+                                "scope": "license:read license:activate"
+                            })),
+                        ),
+                        "com.example.no-email" => (
+                            StatusCode::CONFLICT,
+                            Json(json!({ "error": { "code": "conflict", "message": "account has no verified email address" } })),
+                        ),
+                        _ => (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": { "code": "invalid_request", "message": "unsupported pluginId" } })),
+                        ),
+                    }
+                }),
+            );
+
+        let (base_url, server) = spawn_mock_cloud(app).await;
+        let client = make_client(base_url);
+
+        let account = match client.get_account("primary-access-jwt").await {
+            CloudResult::Ok(acc) => acc,
+            other => panic!("expected Ok account, got {other:?}"),
+        };
+        assert_eq!(account.entitlements, vec!["com.crosspaste.mouse.v1"]);
+
+        // Backwards compatibility when server omits `entitlements`.
+        let legacy = match client.get_account("jwt-legacy").await {
+            CloudResult::Ok(acc) => acc,
+            other => panic!("expected Ok legacy account, got {other:?}"),
+        };
+        assert!(legacy.entitlements.is_empty());
+
+        let assertion = match client
+            .issue_plugin_assertion(
+                "primary-access-jwt",
+                &PluginAssertionRequest {
+                    plugin_id: "com.crosspaste.mouse".into(),
+                },
+            )
+            .await
+        {
+            CloudResult::Ok(resp) => resp,
+            other => panic!("expected Ok assertion, got {other:?}"),
+        };
+        assert_eq!(assertion.plugin_id, "com.crosspaste.mouse");
+        assert_eq!(assertion.email, "alice@example.com");
+        assert_eq!(assertion.account_assertion, "scoped-plugin-jwt");
+        assert_eq!(assertion.expires_in, 300);
+        assert_eq!(assertion.expires_at, 1_800_000_300);
+        assert_eq!(assertion.scope, "license:read license:activate");
+
+        // 409 conflict & 400 bad request map to Failed (never SignedOut).
+        let conflict = client
+            .issue_plugin_assertion(
+                "primary-access-jwt",
+                &PluginAssertionRequest {
+                    plugin_id: "com.example.no-email".into(),
+                },
+            )
+            .await;
+        assert!(matches!(
+            conflict,
+            CloudResult::Failed(ref f) if f.is_conflict()
+        ));
+
+        let bad_plugin = client
+            .issue_plugin_assertion(
+                "primary-access-jwt",
+                &PluginAssertionRequest {
+                    plugin_id: "com.example.unknown".into(),
+                },
+            )
+            .await;
+        assert!(matches!(
+            bad_plugin,
+            CloudResult::Failed(ref f) if f.is_invalid_request()
+        ));
+
+        // 401 on plugin-assertion stays Failed so CloudSession triggers a single device-token retry.
+        let unauth = client
+            .issue_plugin_assertion(
+                "expired-jwt",
+                &PluginAssertionRequest {
+                    plugin_id: "com.crosspaste.mouse".into(),
+                },
+            )
+            .await;
+        assert!(matches!(
+            unauth,
+            CloudResult::Failed(ref f) if f.status == Some(401)
+        ));
 
         server.abort();
     }

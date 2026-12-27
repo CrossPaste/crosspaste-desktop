@@ -251,3 +251,140 @@ pub fn plugin_consent_still_valid(
         updated_plugins.into_iter().map(Into::into).collect();
     ui::plugin_consent_still_valid(&core_pending, &core_updated)
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CrossMousePromoKind {
+    None,
+    OwnedInstall,
+    TrialDiscovery,
+}
+
+impl From<ui::CrossMousePromoKind> for CrossMousePromoKind {
+    fn from(kind: ui::CrossMousePromoKind) -> Self {
+        match kind {
+            ui::CrossMousePromoKind::None => Self::None,
+            ui::CrossMousePromoKind::OwnedInstall => Self::OwnedInstall,
+            ui::CrossMousePromoKind::TrialDiscovery => Self::TrialDiscovery,
+        }
+    }
+}
+
+impl From<CrossMousePromoKind> for ui::CrossMousePromoKind {
+    fn from(kind: CrossMousePromoKind) -> Self {
+        match kind {
+            CrossMousePromoKind::None => Self::None,
+            CrossMousePromoKind::OwnedInstall => Self::OwnedInstall,
+            CrossMousePromoKind::TrialDiscovery => Self::TrialDiscovery,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CrossMousePromoInput {
+    pub crossmouse_installed: bool,
+    pub has_crossmouse_entitlement: bool,
+    pub online_desktop_count: u32,
+    pub first_seen_at_ms: Option<i64>,
+    pub now_ms: i64,
+    pub current_major_version: u64,
+    pub permanently_dismissed: bool,
+    pub last_shown_major_version: u64,
+    pub owned_prompt_dismissed: bool,
+}
+
+impl From<CrossMousePromoInput> for ui::CrossMousePromoInput {
+    fn from(input: CrossMousePromoInput) -> Self {
+        Self {
+            crossmouse_installed: input.crossmouse_installed,
+            has_crossmouse_entitlement: input.has_crossmouse_entitlement,
+            online_desktop_count: input.online_desktop_count,
+            first_seen_at_ms: input.first_seen_at_ms,
+            now_ms: input.now_ms,
+            current_major_version: input.current_major_version,
+            permanently_dismissed: input.permanently_dismissed,
+            last_shown_major_version: input.last_shown_major_version,
+            owned_prompt_dismissed: input.owned_prompt_dismissed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct CrossMousePromoDecision {
+    pub show_contextual_modal: bool,
+    pub devices_banner_kind: CrossMousePromoKind,
+    pub plugins_card_kind: CrossMousePromoKind,
+}
+
+impl From<ui::CrossMousePromoDecision> for CrossMousePromoDecision {
+    fn from(decision: ui::CrossMousePromoDecision) -> Self {
+        Self {
+            show_contextual_modal: decision.show_contextual_modal,
+            devices_banner_kind: decision.devices_banner_kind.into(),
+            plugins_card_kind: decision.plugins_card_kind.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CrossMousePromoSnapshot {
+    pub revision: u64,
+    pub crossmouse_installed: bool,
+    pub has_crossmouse_entitlement: bool,
+    pub online_desktop_count: u32,
+    pub show_contextual_modal: bool,
+    pub devices_banner_kind: CrossMousePromoKind,
+    pub plugins_card_kind: CrossMousePromoKind,
+    pub install_url: String,
+}
+
+impl From<ui::CrossMousePromoSnapshot> for CrossMousePromoSnapshot {
+    fn from(snapshot: ui::CrossMousePromoSnapshot) -> Self {
+        Self {
+            revision: snapshot.revision,
+            crossmouse_installed: snapshot.crossmouse_installed,
+            has_crossmouse_entitlement: snapshot.has_crossmouse_entitlement,
+            online_desktop_count: snapshot.online_desktop_count,
+            show_contextual_modal: snapshot.show_contextual_modal,
+            devices_banner_kind: snapshot.devices_banner_kind.into(),
+            plugins_card_kind: snapshot.plugins_card_kind.into(),
+            install_url: snapshot.install_url,
+        }
+    }
+}
+
+#[uniffi::export(with_foreign)]
+pub trait CrossMousePromoListener: Send + Sync {
+    fn on_crossmouse_promo_changed(&self, snapshot: CrossMousePromoSnapshot);
+}
+
+pub(crate) struct CrossMousePromoListenerBridge {
+    pub(crate) foreign: Arc<dyn CrossMousePromoListener>,
+}
+
+impl ui::CrossMousePromoListener for CrossMousePromoListenerBridge {
+    fn on_crossmouse_promo_changed(&self, snapshot: ui::CrossMousePromoSnapshot) {
+        self.foreign.on_crossmouse_promo_changed(snapshot.into());
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct CrossMousePromoSubscriptionHandle {
+    pub(crate) inner: ui::CrossMousePromoSubscriptionHandle,
+}
+
+#[uniffi::export]
+impl CrossMousePromoSubscriptionHandle {
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+}
+
+#[uniffi::export]
+pub fn evaluate_crossmouse_promo(input: CrossMousePromoInput) -> CrossMousePromoDecision {
+    let core: ui::CrossMousePromoInput = input.into();
+    ui::evaluate_crossmouse_promo(&core).into()
+}

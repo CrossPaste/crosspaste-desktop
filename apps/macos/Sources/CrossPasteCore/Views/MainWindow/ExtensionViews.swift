@@ -1296,6 +1296,11 @@ public struct PluginsExtensionView: View {
                             }
                         }
                     }
+
+                    CrossMouseOfficialPluginSection(
+                        localeStore: localeStore,
+                        pluginsStore: pluginsStore
+                    )
                 }
                 .padding(.horizontal, CrossPasteUISize.medium)
                 .padding(.bottom, CrossPasteUISize.medium)

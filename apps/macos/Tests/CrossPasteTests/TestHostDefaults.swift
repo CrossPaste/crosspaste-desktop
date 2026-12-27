@@ -40,6 +40,7 @@ extension AppHostProtocol {
             avatarInitial: nil,
             plan: .none,
             planI18nKey: "account_plan_free",
+            entitlements: [],
             entitlementEndsAtDate: nil,
             usedBytes: 0,
             quotaStorageBytes: 0,
@@ -93,4 +94,31 @@ extension AppHostProtocol {
 
     public func accountDismissRemovedNotice() throws {}
     public func accountCheckSessionIfDue() throws {}
+
+    public func currentCrossmousePromo() throws -> CrossMousePromoSnapshot {
+        CrossMousePromoSnapshot(
+            revision: 0,
+            crossmouseInstalled: false,
+            hasCrossmouseEntitlement: false,
+            onlineDesktopCount: 1,
+            showContextualModal: false,
+            devicesBannerKind: .none,
+            pluginsCardKind: .none,
+            installUrl: "https://crosspaste.com/en/crossmouse"
+        )
+    }
+
+    public func subscribeCrossmousePromo(
+        listener: CrossMousePromoListener
+    ) throws -> CrossMousePromoSubscriptionHandle {
+        throw NSError(domain: "CrossPasteTests", code: 0)
+    }
+
+    public func dismissCrossmousePromo(dontShowAgain: Bool) throws -> CrossMousePromoSnapshot {
+        try currentCrossmousePromo()
+    }
+
+    public func dismissCrossmouseOwnedPrompt() throws -> CrossMousePromoSnapshot {
+        try currentCrossmousePromo()
+    }
 }

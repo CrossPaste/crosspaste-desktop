@@ -28,7 +28,8 @@ use crosspaste_storage::path::UserDataPathProvider;
 use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 
 use crate::account::{
-    CloudDeviceKey, CloudSession, HttpCloudAccountClient, StateCloudSessionStore,
+    CloudAccountClient, CloudDeviceKey, CloudSession, CloudSessionState, HttpCloudAccountClient,
+    StateCloudSessionStore,
 };
 use crate::app_info_factory::create_app_info;
 use crate::bootstrap::Bootstrap;
@@ -128,6 +129,7 @@ pub struct AppModule {
     control: ControlSubsystem,
     cloud_session: Arc<CloudSession>,
     cloud_startup_task: Option<tokio::task::JoinHandle<()>>,
+    cloud_plugin_account_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl AppModule {
@@ -141,6 +143,24 @@ impl AppModule {
     pub fn new_with_pasteboard(
         bootstrap: Bootstrap,
         pasteboard: Option<Arc<dyn crosspaste_platform::pasteboard::Pasteboard>>,
+    ) -> Result<Self, crosspaste_storage::Error> {
+        Self::new_with_options(bootstrap, pasteboard, None)
+    }
+
+    /// Like [`Self::new_with_pasteboard`], with an explicit [`CloudAccountClient`] (used by
+    /// integration tests to point account calls at a local mock cloud server).
+    pub fn new_with_cloud_client(
+        bootstrap: Bootstrap,
+        pasteboard: Option<Arc<dyn crosspaste_platform::pasteboard::Pasteboard>>,
+        cloud_client: Arc<dyn CloudAccountClient>,
+    ) -> Result<Self, crosspaste_storage::Error> {
+        Self::new_with_options(bootstrap, pasteboard, Some(cloud_client))
+    }
+
+    fn new_with_options(
+        bootstrap: Bootstrap,
+        pasteboard: Option<Arc<dyn crosspaste_platform::pasteboard::Pasteboard>>,
+        cloud_client: Option<Arc<dyn CloudAccountClient>>,
     ) -> Result<Self, crosspaste_storage::Error> {
         let app_info = create_app_info(bootstrap.app_instance_id.clone());
         let storage = StorageContext::open(&bootstrap, &app_info)?;
@@ -157,9 +177,9 @@ impl AppModule {
         );
         let sync =
             SyncSubsystem::finalize(sync_core, &app_info, &storage, &paste, &bootstrap.config);
-        let control =
-            ControlSubsystem::new(&bootstrap, &app_info, &storage, &paste, &sync, image_writer);
-        let cloud_client = Arc::new(HttpCloudAccountClient::new(storage.config_manager.clone()));
+        let cloud_client: Arc<dyn CloudAccountClient> = cloud_client.unwrap_or_else(|| {
+            Arc::new(HttpCloudAccountClient::new(storage.config_manager.clone()))
+        });
         let cloud_device_key = CloudDeviceKey::new(storage.secure_store.secure_key_pair().clone());
         let cloud_session_store =
             Arc::new(StateCloudSessionStore::new(storage.state_manager.clone()));
@@ -168,6 +188,15 @@ impl AppModule {
             cloud_client,
             cloud_device_key,
             cloud_session_store,
+        );
+        let control = ControlSubsystem::new(
+            &bootstrap,
+            &app_info,
+            &storage,
+            &paste,
+            &sync,
+            cloud_session.clone(),
+            image_writer,
         );
 
         Ok(Self {
@@ -178,6 +207,7 @@ impl AppModule {
             control,
             cloud_session,
             cloud_startup_task: None,
+            cloud_plugin_account_task: None,
         })
     }
 
@@ -480,6 +510,26 @@ impl AppModule {
         if let Some(endpoint) = cli_endpoint {
             self.control.start_service_plugins(endpoint.socket_path);
         }
+        {
+            let mut account_rx = self.cloud_session.subscribe();
+            let supervisor = self.control.plugin_supervisor.clone();
+            let mut last_account_id = match &account_rx.borrow_and_update().state {
+                CloudSessionState::SignedIn { account_id, .. } => Some(account_id.clone()),
+                CloudSessionState::SignedOut => None,
+            };
+            self.cloud_plugin_account_task = Some(tokio::spawn(async move {
+                while account_rx.changed().await.is_ok() {
+                    let next_account_id = match &account_rx.borrow_and_update().state {
+                        CloudSessionState::SignedIn { account_id, .. } => Some(account_id.clone()),
+                        CloudSessionState::SignedOut => None,
+                    };
+                    if next_account_id != last_account_id {
+                        last_account_id = next_account_id.clone();
+                        supervisor.notify_account_changed(next_account_id.is_some());
+                    }
+                }
+            }));
+        }
         self.control.start_mcp_if_enabled(&self.storage).await;
         self.control.start_pid_file()?;
         if mode == LaunchMode::Gui {
@@ -497,6 +547,10 @@ impl AppModule {
     /// closes the sessions near the start of shutdown, so the exit notices are sent before
     /// anything else, while the sessions and the server are still up.
     pub async fn shutdown(&mut self) {
+        if let Some(handle) = self.cloud_plugin_account_task.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
         if let Some(handle) = self.cloud_startup_task.take() {
             handle.abort();
             let _ = handle.await;
