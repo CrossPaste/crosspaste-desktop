@@ -14,9 +14,11 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use crosspaste_core::codec;
 use crosspaste_core::paste::file_transfer_limits::MAX_SINGLE_FILE_SIZE;
 use crosspaste_core::paste::search_content::create_search_content;
 use crosspaste_core::paste::{FileInfoTree, PasteData, PasteItem, paste_state, reader};
+use crosspaste_core::text::cmp_utf16;
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::paste::files::{
@@ -33,15 +35,174 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const EXPORT_BATCH_SIZE: i64 = 100;
 
-/// Maximum uncompressed bytes allowed for a single ZIP entry during import (8 GiB),
+/// Maximum uncompressed bytes allowed for a single ZIP entry during export and import (8 GiB),
 /// matching `file_transfer_limits::MAX_SINGLE_FILE_SIZE` while still allowing 4 GiB+ ZIP64 files.
-const MAX_IMPORT_ENTRY_BYTES: u64 = MAX_SINGLE_FILE_SIZE;
+const MAX_ARCHIVE_ENTRY_BYTES: u64 = MAX_SINGLE_FILE_SIZE;
 
-/// Maximum cumulative uncompressed bytes extracted across a single import archive (32 GiB).
-const MAX_IMPORT_TOTAL_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+/// Maximum cumulative uncompressed bytes allowed across a single archive during export and import
+/// (32 GiB).
+const MAX_ARCHIVE_TOTAL_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
 /// Maximum byte length of a single line in `paste.data` (64 MiB, excluding trailing `\r\n`/`\n`).
-const MAX_IMPORT_PASTE_DATA_LINE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PASTE_DATA_LINE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Shared capacity limits enforced symmetrically by both export and import so archives produced by
+/// this build never fail restoration due to tighter import bounds.
+#[derive(Debug, Clone, Copy)]
+struct ArchiveLimits {
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+    max_paste_data_line_bytes: usize,
+}
+
+impl Default for ArchiveLimits {
+    fn default() -> Self {
+        Self {
+            max_entry_bytes: MAX_ARCHIVE_ENTRY_BYTES,
+            max_total_bytes: MAX_ARCHIVE_TOTAL_BYTES,
+            max_paste_data_line_bytes: MAX_PASTE_DATA_LINE_BYTES,
+        }
+    }
+}
+
+struct ExportQuota {
+    limits: ArchiveLimits,
+    /// Uncompressed bytes already written to the ZIP stream.
+    written_zip_bytes: u64,
+    /// Bytes already staged into the temporary `paste.data` file (archived on finalize).
+    staged_paste_data_bytes: u64,
+}
+
+impl ExportQuota {
+    fn new(limits: ArchiveLimits) -> Self {
+        Self {
+            limits,
+            written_zip_bytes: 0,
+            staged_paste_data_bytes: 0,
+        }
+    }
+
+    fn projected_total_bytes(&self) -> u64 {
+        self.written_zip_bytes
+            .saturating_add(self.staged_paste_data_bytes)
+    }
+
+    fn remaining_total_bytes(&self) -> u64 {
+        self.limits
+            .max_total_bytes
+            .saturating_sub(self.projected_total_bytes())
+    }
+
+    fn check_paste_data_line(&self, encoded_line_len: usize) -> io::Result<u64> {
+        if encoded_line_len > self.limits.max_paste_data_line_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "exported paste.data line exceeds maximum size of {} bytes",
+                    self.limits.max_paste_data_line_bytes
+                ),
+            ));
+        }
+        let line_bytes = (encoded_line_len as u64).saturating_add(1);
+        let next_paste_data_bytes = self
+            .staged_paste_data_bytes
+            .checked_add(line_bytes)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "exported paste.data exceeds maximum uncompressed size of {} bytes",
+                        self.limits.max_entry_bytes
+                    ),
+                )
+            })?;
+        if next_paste_data_bytes > self.limits.max_entry_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "exported paste.data exceeds maximum uncompressed size of {} bytes",
+                    self.limits.max_entry_bytes
+                ),
+            ));
+        }
+        let next_total = self
+            .written_zip_bytes
+            .checked_add(next_paste_data_bytes)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "export archive exceeds maximum total uncompressed size of {} bytes",
+                        self.limits.max_total_bytes
+                    ),
+                )
+            })?;
+        if next_total > self.limits.max_total_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "export archive exceeds maximum total uncompressed size of {} bytes",
+                    self.limits.max_total_bytes
+                ),
+            ));
+        }
+        Ok(line_bytes)
+    }
+
+    fn check_planned_resource_files(&self, file_sizes: &[u64], line_bytes: u64) -> io::Result<()> {
+        let mut paste_resource_bytes = 0u64;
+        for &file_len in file_sizes {
+            if file_len > self.limits.max_entry_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "exported file exceeds maximum uncompressed size of {} bytes",
+                        self.limits.max_entry_bytes
+                    ),
+                ));
+            }
+            paste_resource_bytes = paste_resource_bytes.checked_add(file_len).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "export archive exceeds maximum total uncompressed size of {} bytes",
+                        self.limits.max_total_bytes
+                    ),
+                )
+            })?;
+        }
+        let projected_paste_bytes =
+            paste_resource_bytes
+                .checked_add(line_bytes)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "export archive exceeds maximum total uncompressed size of {} bytes",
+                            self.limits.max_total_bytes
+                        ),
+                    )
+                })?;
+        if projected_paste_bytes > self.remaining_total_bytes() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "export archive exceeds maximum total uncompressed size of {} bytes",
+                    self.limits.max_total_bytes
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn record_paste_data_line(&mut self, line_bytes: u64) {
+        self.staged_paste_data_bytes = self.staged_paste_data_bytes.saturating_add(line_bytes);
+    }
+
+    fn record_zip_bytes(&mut self, bytes: u64) {
+        self.written_zip_bytes = self.written_zip_bytes.saturating_add(bytes);
+    }
+}
 
 /// Parameters for exporting clipboard history into a Kotlin-compatible `.data` archive.
 #[derive(Debug, Clone)]
@@ -91,6 +252,23 @@ pub fn export_pastes<F>(
 where
     F: FnMut(f32),
 {
+    export_pastes_with_limits(
+        paste_dao,
+        request,
+        ArchiveLimits::default(),
+        &mut on_progress,
+    )
+}
+
+fn export_pastes_with_limits<F>(
+    paste_dao: &SqlPasteDao,
+    request: &PasteExportRequest,
+    limits: ArchiveLimits,
+    on_progress: &mut F,
+) -> PasteExportOutcome
+where
+    F: FnMut(f32),
+{
     let provider = paste_dao.user_data_path_provider();
     let epoch_ms = now_epoch_millis();
     let temp_base = provider
@@ -106,13 +284,15 @@ where
         &temp_base,
         &export_file_path,
         &export_file_name,
-        &mut on_progress,
+        limits,
+        on_progress,
     );
 
     let _ = fs::remove_dir_all(&temp_base);
     outcome
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_export<F>(
     paste_dao: &SqlPasteDao,
     provider: &UserDataPathProvider,
@@ -120,6 +300,7 @@ fn run_export<F>(
     temp_base: &Path,
     export_file_path: &Path,
     export_file_name: &str,
+    limits: ArchiveLimits,
     on_progress: &mut F,
 ) -> PasteExportOutcome
 where
@@ -145,6 +326,7 @@ where
     let paste_data_file = temp_base.join("paste.data");
     let mut next_index: u64 = 1;
     let mut export_error = false;
+    let mut quota = ExportQuota::new(limits);
 
     let zip_result: io::Result<()> = (|| {
         let mut zip = ZipWriter::new(BufWriter::new(output_file));
@@ -184,6 +366,7 @@ where
                         next_index,
                         paste_data,
                         &mut paste_data_sink,
+                        &mut quota,
                     )?;
                     next_index += written;
                     let exported_count = next_index - 1;
@@ -200,11 +383,34 @@ where
 
         let exported_count = next_index - 1;
         if exported_count > 0 {
-            add_file_to_zip(&mut zip, "paste.data", &paste_data_file)?;
+            let remaining_for_paste_data = quota
+                .limits
+                .max_total_bytes
+                .saturating_sub(quota.written_zip_bytes);
+            let paste_data_written = add_file_to_zip_bounded(
+                &mut zip,
+                "paste.data",
+                &paste_data_file,
+                quota.limits.max_entry_bytes,
+                remaining_for_paste_data,
+            )?;
+            quota.record_zip_bytes(paste_data_written);
+
             let count_name = format!("{exported_count}.count");
             let count_file = temp_base.join(&count_name);
             File::create(&count_file)?;
-            add_file_to_zip(&mut zip, &count_name, &count_file)?;
+            let remaining_for_count = quota
+                .limits
+                .max_total_bytes
+                .saturating_sub(quota.written_zip_bytes);
+            let count_written = add_file_to_zip_bounded(
+                &mut zip,
+                &count_name,
+                &count_file,
+                quota.limits.max_entry_bytes,
+                remaining_for_count,
+            )?;
+            quota.record_zip_bytes(count_written);
         }
         let mut inner = zip.finish()?;
         inner.flush()?;
@@ -247,12 +453,16 @@ where
 
 enum PlannedZipEntry {
     Dir(String),
-    File { entry_name: String, path: PathBuf },
+    File {
+        entry_name: String,
+        path: PathBuf,
+        size: u64,
+    },
 }
 
 /// Streams one paste's files and appends its Base64 JSON line to `paste.data`.
 /// Returns `Ok(1)` if exported, `Ok(0)` if skipped (oversized/missing/duplicate/stale invalid
-/// names), or `Err` if writing to the ZIP stream fails.
+/// names), or `Err` if writing to the ZIP stream fails or exceeds shared archive limits.
 ///
 /// Any existing file or nested directory component that is not a valid transfer component (for
 /// example, Unix filenames containing literal `\` or ASCII control characters) is sanitized and
@@ -267,6 +477,7 @@ fn export_single_paste<W: Write + io::Seek>(
     index: u64,
     paste_data: &PasteData,
     paste_data_sink: &mut impl Write,
+    quota: &mut ExportQuota,
 ) -> io::Result<u64> {
     let mut item_paths: Vec<Vec<PathBuf>> = Vec::new();
     let mut seen_names = HashSet::new();
@@ -334,8 +545,10 @@ fn export_single_paste<W: Write + io::Seek>(
     if item_paths.is_empty() {
         let stored_json = paste_data.to_stored_json();
         let encoded = STANDARD.encode(stored_json.as_bytes());
+        let line_bytes = quota.check_paste_data_line(encoded.len())?;
         paste_data_sink.write_all(encoded.as_bytes())?;
         paste_data_sink.write_all(b"\n")?;
+        quota.record_paste_data_line(line_bytes);
         return Ok(1);
     }
 
@@ -402,10 +615,14 @@ fn export_single_paste<W: Write + io::Seek>(
         let mut exported_paste = paste_data.clone();
         let mut paths_iter = item_paths.iter();
         let mut pruned_any_tree_entry = false;
-        for item in exported_paste
+        let mut appear_pruned = false;
+        let mut total_removed_size = 0i64;
+        let has_appear_item = exported_paste.paste_appear_item.is_some();
+        for (item_idx, item) in exported_paste
             .paste_appear_item
             .iter_mut()
             .chain(&mut exported_paste.paste_collection.paste_items)
+            .enumerate()
         {
             let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
                 continue;
@@ -444,19 +661,41 @@ fn export_single_paste<W: Write + io::Seek>(
             files.file_info_tree_map = rewritten;
             if pruned_count > 0 {
                 pruned_any_tree_entry = true;
+                if has_appear_item && item_idx == 0 {
+                    appear_pruned = true;
+                }
+                total_removed_size = total_removed_size.saturating_add(removed_size);
                 files.size = files.size.saturating_sub(removed_size).max(0);
                 files.count = files
                     .file_info_tree_map
                     .values()
                     .map(FileInfoTree::count)
                     .fold(0i64, i64::saturating_add);
+                files.hash = compute_files_item_hash(&files.file_info_tree_map);
             }
         }
-        if pruned_any_tree_entry && let Some(appear) = &exported_paste.paste_appear_item {
-            exported_paste.size = appear.size();
+        if appear_pruned && let Some(appear) = &exported_paste.paste_appear_item {
+            exported_paste.hash = appear.hash().to_owned();
+        }
+        if pruned_any_tree_entry {
+            exported_paste.size = exported_paste
+                .size
+                .saturating_sub(total_removed_size)
+                .max(0);
         }
         exported_paste.to_stored_json()
     };
+
+    let encoded = STANDARD.encode(stored_json.as_bytes());
+    let line_bytes = quota.check_paste_data_line(encoded.len())?;
+    let planned_file_sizes: Vec<u64> = planned_entries
+        .iter()
+        .filter_map(|entry| match entry {
+            PlannedZipEntry::File { size, .. } => Some(*size),
+            PlannedZipEntry::Dir(_) => None,
+        })
+        .collect();
+    quota.check_planned_resource_files(&planned_file_sizes, line_bytes)?;
 
     for entry in planned_entries {
         match entry {
@@ -467,15 +706,26 @@ fn export_single_paste<W: Write + io::Seek>(
                 )
                 .map_err(io::Error::other)?;
             }
-            PlannedZipEntry::File { entry_name, path } => {
-                add_file_to_zip(zip, &entry_name, &path)?;
+            PlannedZipEntry::File {
+                entry_name, path, ..
+            } => {
+                let remaining_for_resource =
+                    quota.remaining_total_bytes().saturating_sub(line_bytes);
+                let written = add_file_to_zip_bounded(
+                    zip,
+                    &entry_name,
+                    &path,
+                    quota.limits.max_entry_bytes,
+                    remaining_for_resource,
+                )?;
+                quota.record_zip_bytes(written);
             }
         }
     }
 
-    let encoded = STANDARD.encode(stored_json.as_bytes());
     paste_data_sink.write_all(encoded.as_bytes())?;
     paste_data_sink.write_all(b"\n")?;
+    quota.record_paste_data_line(line_bytes);
     Ok(1)
 }
 
@@ -539,10 +789,33 @@ fn tree_has_skipped_entry(
     false
 }
 
+/// Recomputes a directory `FileInfoTree::Dir` hash using the same rule as
+/// `FileInfoTreeBuilder::build`: hash of child hashes ordered by UTF-8 name bytes, or hash of
+/// `dir_name` when empty.
+fn compute_dir_tree_hash(dir_name: &str, children: &IndexMap<String, FileInfoTree>) -> String {
+    if children.is_empty() {
+        return codec::hash_str(dir_name);
+    }
+    let mut sorted: Vec<(&String, &FileInfoTree)> = children.iter().collect();
+    sorted.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
+    let hashes: Vec<&str> = sorted.iter().map(|(_, tree)| tree.hash()).collect();
+    codec::hash_strings(&hashes)
+}
+
+/// Recomputes a `FilesPasteItem` hash using the same rule as `create::files`: hash of top-level
+/// tree hashes ordered by UTF-16 code units.
+fn compute_files_item_hash(trees: &IndexMap<String, FileInfoTree>) -> String {
+    let mut names: Vec<&String> = trees.keys().collect();
+    names.sort_by(|a, b| cmp_utf16(a, b));
+    let hashes: Vec<&str> = names.iter().map(|n| trees[*n].hash()).collect();
+    codec::hash_strings(&hashes)
+}
+
 /// Rewrites `entries` using only mappings built from actual archived resources, pruning entries
-/// that were intentionally skipped (such as symlinks inside referenced directories). Returns
-/// `None` if an invalid (non-transferable) tree key has no archived counterpart on disk, so stale
-/// referenced directories never fabricate non-existent tree nodes.
+/// that were intentionally skipped (such as symlinks inside referenced directories) and
+/// recomputing hashes for any pruned directories. Returns `None` if an invalid (non-transferable)
+/// tree key has no archived counterpart on disk, so stale referenced directories never fabricate
+/// non-existent tree nodes.
 fn rewrite_export_tree_map(
     entries: IndexMap<String, FileInfoTree>,
     parent_orig: &[String],
@@ -579,10 +852,15 @@ fn rewrite_export_tree_map(
                     rewrite_export_tree_map(children, &child_parent, segment_map, skipped_entries)?;
                 total_removed_size = total_removed_size.saturating_add(child_removed_size);
                 total_pruned += child_pruned;
+                let updated_hash = if child_pruned > 0 {
+                    compute_dir_tree_hash(&export_name, &rewritten_children)
+                } else {
+                    hash
+                };
                 FileInfoTree::Dir {
                     tree: rewritten_children,
                     size: size.saturating_sub(child_removed_size).max(0),
-                    hash,
+                    hash: updated_hash,
                 }
             }
         };
@@ -627,6 +905,7 @@ fn plan_zip_entries(
         planned.push(PlannedZipEntry::File {
             entry_name: entry_name.to_owned(),
             path: path.to_path_buf(),
+            size: meta.len(),
         });
         Ok(())
     }
@@ -643,7 +922,7 @@ fn plan_dir_entries(
     let trimmed_prefix = entry_prefix.trim_end_matches('/');
     planned.push(PlannedZipEntry::Dir(format!("{trimmed_prefix}/")));
 
-    let mut children: Vec<(PathBuf, String, bool)> = Vec::new();
+    let mut children: Vec<(PathBuf, String, bool, u64)> = Vec::new();
     for entry in fs::read_dir(current)? {
         let entry = entry?;
         let child_path = entry.path();
@@ -676,17 +955,17 @@ fn plan_dir_entries(
             skipped_entries.insert((orig_parent.to_vec(), orig_name));
             continue;
         }
-        children.push((child_path, orig_name, meta.is_dir()));
+        children.push((child_path, orig_name, meta.is_dir(), meta.len()));
     }
     children.sort_by(|a, b| a.1.cmp(&b.1));
 
     let mut child_taken: HashSet<String> = children
         .iter()
-        .filter(|(_, name, _)| is_valid_transfer_component(name))
-        .map(|(_, name, _)| name.clone())
+        .filter(|(_, name, _, _)| is_valid_transfer_component(name))
+        .map(|(_, name, _, _)| name.clone())
         .collect();
 
-    for (child_path, orig_name, is_dir) in children {
+    for (child_path, orig_name, is_dir, size) in children {
         let export_name = if is_valid_transfer_component(&orig_name) {
             orig_name.clone()
         } else {
@@ -711,17 +990,36 @@ fn plan_dir_entries(
             planned.push(PlannedZipEntry::File {
                 entry_name: full_entry,
                 path: child_path,
+                size,
             });
         }
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn add_file_to_zip<W: Write + io::Seek>(
     zip: &mut ZipWriter<W>,
     entry_name: &str,
     file_path: &Path,
 ) -> io::Result<()> {
+    add_file_to_zip_bounded(
+        zip,
+        entry_name,
+        file_path,
+        MAX_ARCHIVE_ENTRY_BYTES,
+        MAX_ARCHIVE_TOTAL_BYTES,
+    )?;
+    Ok(())
+}
+
+fn add_file_to_zip_bounded<W: Write + io::Seek>(
+    zip: &mut ZipWriter<W>,
+    entry_name: &str,
+    file_path: &Path,
+    max_entry_bytes: u64,
+    remaining_total_bytes: u64,
+) -> io::Result<u64> {
     let link_meta = fs::symlink_metadata(file_path)?;
     if link_meta.file_type().is_symlink() || !link_meta.is_file() {
         return Err(io::Error::new(
@@ -744,31 +1042,42 @@ fn add_file_to_zip<W: Write + io::Seek>(
         ));
     }
     let file_len = file_meta.len();
+    if file_len > max_entry_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("exported file exceeds maximum uncompressed size of {max_entry_bytes} bytes"),
+        ));
+    }
+    if file_len > remaining_total_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "export archive exceeds maximum total uncompressed size",
+        ));
+    }
+    let effective_limit = max_entry_bytes.min(remaining_total_bytes);
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .large_file(file_len >= ZIP64_LARGE_FILE_THRESHOLD);
     zip.start_file(entry_name, options)
         .map_err(io::Error::other)?;
-    let mut reader = BufReader::new(file);
-    io::copy(&mut reader, zip)?;
-    Ok(())
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ImportLimits {
-    max_entry_bytes: u64,
-    max_total_bytes: u64,
-    max_paste_data_line_bytes: usize,
-}
-
-impl Default for ImportLimits {
-    fn default() -> Self {
-        Self {
-            max_entry_bytes: MAX_IMPORT_ENTRY_BYTES,
-            max_total_bytes: MAX_IMPORT_TOTAL_BYTES,
-            max_paste_data_line_bytes: MAX_IMPORT_PASTE_DATA_LINE_BYTES,
+    let take_cap = effective_limit.saturating_add(1);
+    let mut reader = BufReader::new(file).take(take_cap);
+    let copied = io::copy(&mut reader, zip)?;
+    if copied > effective_limit {
+        if copied > max_entry_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "exported file exceeds maximum uncompressed size of {max_entry_bytes} bytes"
+                ),
+            ));
         }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "export archive exceeds maximum total uncompressed size",
+        ));
     }
+    Ok(copied)
 }
 
 struct ImportQuota {
@@ -778,7 +1087,7 @@ struct ImportQuota {
 }
 
 impl ImportQuota {
-    fn new(limits: ImportLimits) -> Self {
+    fn new(limits: ArchiveLimits) -> Self {
         Self {
             max_entry_bytes: limits.max_entry_bytes,
             max_total_bytes: limits.max_total_bytes,
@@ -852,7 +1161,7 @@ where
     import_pastes_with_limits(
         paste_dao,
         archive_path,
-        ImportLimits::default(),
+        ArchiveLimits::default(),
         &mut on_progress,
     )
 }
@@ -860,7 +1169,7 @@ where
 fn import_pastes_with_limits<F>(
     paste_dao: &SqlPasteDao,
     archive_path: &Path,
-    limits: ImportLimits,
+    limits: ArchiveLimits,
     on_progress: &mut F,
 ) -> PasteImportOutcome
 where
@@ -901,7 +1210,7 @@ fn run_import<F>(
     provider: &UserDataPathProvider,
     archive_path: &Path,
     temp_base: &Path,
-    limits: ImportLimits,
+    limits: ArchiveLimits,
     on_progress: &mut F,
 ) -> PasteImportOutcome
 where
@@ -1486,27 +1795,41 @@ fn copy_bounded_to_file<R: Read>(
     }
     .map_err(ExtractError::Io)?;
 
+    let take_cap = effective_limit.saturating_add(1);
+    let mut limited = reader.take(take_cap);
     let copy_res: io::Result<u64> = (|| {
         let mut out_file = BufWriter::new(file);
-        let mut limited = reader.take(effective_limit.saturating_add(1));
         let copied = io::copy(&mut limited, &mut out_file)?;
         out_file.flush()?;
         Ok(copied)
     })();
 
+    // Always charge every byte consumed from `reader` before inspecting `copy_res` so entries
+    // that fail late (for example, CRC mismatch at EOF) cannot bypass the cumulative byte quota.
+    let consumed = take_cap.saturating_sub(limited.limit());
+    quota.extracted_total_bytes = quota.extracted_total_bytes.saturating_add(consumed);
+
     let copied = match copy_res {
         Ok(copied) => copied,
         Err(err) => {
             let _ = fs::remove_file(out_path);
+            if consumed > effective_limit {
+                if consumed > quota.max_entry_bytes {
+                    return Err(ExtractError::EntryTooLarge {
+                        limit: quota.max_entry_bytes,
+                    });
+                }
+                return Err(ExtractError::TotalLimitExceeded {
+                    limit: quota.max_total_bytes,
+                });
+            }
             return Err(ExtractError::Io(err));
         }
     };
 
-    quota.extracted_total_bytes = quota.extracted_total_bytes.saturating_add(copied);
-
-    if copied > effective_limit {
+    if copied.max(consumed) > effective_limit {
         let _ = fs::remove_file(out_path);
-        if copied > quota.max_entry_bytes {
+        if copied.max(consumed) > quota.max_entry_bytes {
             return Err(ExtractError::EntryTooLarge {
                 limit: quota.max_entry_bytes,
             });
@@ -2607,20 +2930,68 @@ mod tests {
             .create_paste_data(&top_dangling_paste, Some(paste_state::LOADED))
             .unwrap();
 
-        // Paste 4: regular text paste that must still be exported cleanly.
-        let text_item = create::text(Vec::new(), "still exported".into(), None);
-        let text_paste = PasteData {
+        // Paste 4: multi-item paste whose appear item is 10-byte text and whose collection carries
+        // a directory with a pruned symlink, verifying record-level total size preserves all items
+        // while keeping the primary item's hash intact.
+        let multi_appear = create::text(Vec::new(), "0123456789".into(), None);
+        let multi_appear_hash = multi_appear.hash.clone();
+        let multi_collection_tree = FileInfoTree::Dir {
+            tree: IndexMap::from([
+                (
+                    "keep.txt".into(),
+                    FileInfoTree::File {
+                        size: 4,
+                        hash: "h-keep".into(),
+                    },
+                ),
+                (
+                    "file_link".into(),
+                    FileInfoTree::File {
+                        size: 11,
+                        hash: "h-link".into(),
+                    },
+                ),
+                (
+                    "sub".into(),
+                    FileInfoTree::Dir {
+                        tree: IndexMap::from([(
+                            "nested.txt".into(),
+                            FileInfoTree::File {
+                                size: 6,
+                                hash: "h-nested".into(),
+                            },
+                        )]),
+                        size: 6,
+                        hash: "h-sub".into(),
+                    },
+                ),
+            ]),
+            size: 21,
+            hash: "h-project-col".into(),
+        };
+        let multi_col_files = create::files(
+            Vec::new(),
+            Some(ref_root.to_string_lossy().into_owned()),
+            vec!["project".into()],
+            IndexMap::from([("project".into(), multi_collection_tree)]),
+            None,
+        );
+        let multi_col_orig_hash = multi_col_files.hash.clone();
+        let multi_paste = PasteData {
             app_instance_id: "unix-app".into(),
             paste_type: PasteType::TEXT.code,
-            size: text_item.size,
-            hash: text_item.hash.clone(),
-            paste_appear_item: Some(PasteItem::Text(text_item)),
+            size: multi_appear.size + multi_col_files.size,
+            hash: multi_appear_hash.clone(),
+            paste_appear_item: Some(PasteItem::Text(multi_appear)),
+            paste_collection: PasteCollection {
+                paste_items: vec![PasteItem::Files(multi_col_files)],
+            },
             paste_state: paste_state::LOADED,
             create_time: 1_700_000_013_000,
             ..PasteData::default()
         };
         src.dao
-            .create_paste_data(&text_paste, Some(paste_state::LOADED))
+            .create_paste_data(&multi_paste, Some(paste_state::LOADED))
             .unwrap();
 
         let export_dir = src.dir.path().join("exports");
@@ -2709,7 +3080,9 @@ mod tests {
         assert!(!restored_paths[0].join("dangling_link").exists());
         assert!(!restored_paths[0].join("file_link").exists());
 
-        // The pruned symlink tree entry should also be removed from exported metadata.
+        // The pruned symlink tree entry should be removed and hashes/sizes recomputed consistently.
+        let expected_pruned_dir_hash = codec::hash_strings(&["h-keep", "h-sub"]);
+        let expected_pruned_item_hash = codec::hash_strings(&[expected_pruned_dir_hash.as_str()]);
         let PasteItem::Files(restored_files) =
             restored_file_paste.paste_appear_item.as_ref().unwrap()
         else {
@@ -2718,7 +3091,7 @@ mod tests {
         let Some(FileInfoTree::Dir {
             tree: restored_tree,
             size: restored_dir_size,
-            ..
+            hash: restored_dir_hash,
         }) = restored_files.file_info_tree_map.get("project")
         else {
             panic!("expected project dir tree");
@@ -2726,8 +3099,168 @@ mod tests {
         assert!(!restored_tree.contains_key("file_link"));
         assert!(restored_tree.contains_key("keep.txt"));
         assert_eq!(*restored_dir_size, 10);
+        assert_eq!(restored_dir_hash, &expected_pruned_dir_hash);
+        assert_ne!(restored_dir_hash, "h-project");
         assert_eq!(restored_files.size, 10);
         assert_eq!(restored_files.count, 2);
+        assert_eq!(restored_files.hash, expected_pruned_item_hash);
+        assert_eq!(restored_file_paste.size, 10);
+        assert_eq!(restored_file_paste.hash, expected_pruned_item_hash);
+
+        // Multi-item paste preserves total size across both appear and collection items, keeps
+        // the text primary hash, and recomputes the pruned collection item's hash.
+        let restored_multi = rows
+            .iter()
+            .find(|r| r.paste_type == PasteType::TEXT.code)
+            .expect("multi-item paste restored");
+        assert_eq!(restored_multi.size, 20);
+        assert_eq!(restored_multi.hash, multi_appear_hash);
+        let PasteItem::Files(restored_col_files) = &restored_multi.paste_collection.paste_items[0]
+        else {
+            panic!("expected collection Files item");
+        };
+        assert_eq!(restored_col_files.size, 10);
+        assert_eq!(restored_col_files.count, 2);
+        assert_eq!(restored_col_files.hash, expected_pruned_item_hash);
+        assert_ne!(restored_col_files.hash, multi_col_orig_hash);
+    }
+
+    #[test]
+    fn export_enforces_shared_archive_limits_for_round_trip_import() {
+        let src = Fixture::new();
+        let ref_dir = src.dir.path().join("limit_refs");
+        fs::create_dir_all(&ref_dir).unwrap();
+        fs::write(ref_dir.join("big.bin"), vec![b'x'; 2048]).unwrap();
+        let file_item = create::files(
+            Vec::new(),
+            Some(ref_dir.to_string_lossy().into_owned()),
+            vec!["big.bin".into()],
+            IndexMap::from([(
+                "big.bin".into(),
+                FileInfoTree::File {
+                    size: 2048,
+                    hash: "h-big".into(),
+                },
+            )]),
+            None,
+        );
+        let file_paste = PasteData {
+            app_instance_id: "peer-lim".into(),
+            paste_type: PasteType::FILE.code,
+            size: file_item.size,
+            hash: file_item.hash.clone(),
+            paste_appear_item: Some(PasteItem::Files(file_item)),
+            paste_state: paste_state::LOADED,
+            create_time: 1_700_000_020_000,
+            ..PasteData::default()
+        };
+        src.dao
+            .create_paste_data(&file_paste, Some(paste_state::LOADED))
+            .unwrap();
+        let encoded_line_len = STANDARD
+            .encode(file_paste.to_stored_json().as_bytes())
+            .len();
+        let paste_data_len = (encoded_line_len + 1) as u64;
+
+        let req_for = |dir: PathBuf| PasteExportRequest {
+            types: all_types(),
+            only_tagged: false,
+            max_file_size_bytes: None,
+            export_dir: dir,
+        };
+
+        // 1. Entry limit exceeded: export fails and cleans up the partial archive.
+        let out_entry = src.dir.path().join("out_entry");
+        fs::create_dir_all(&out_entry).unwrap();
+        let res = export_pastes_with_limits(
+            &src.dao,
+            &req_for(out_entry.clone()),
+            ArchiveLimits {
+                max_entry_bytes: 2047,
+                max_total_bytes: 1024 * 1024,
+                max_paste_data_line_bytes: 64 * 1024,
+            },
+            &mut |_| {},
+        );
+        assert!(
+            matches!(res, PasteExportOutcome::Failed { ref message } if message.contains("maximum uncompressed size")),
+            "expected Failed for entry limit, got {res:?}"
+        );
+        assert_eq!(fs::read_dir(&out_entry).unwrap().count(), 0);
+
+        // 2. Total limit exceeded: export fails and cleans up the partial archive.
+        let out_total = src.dir.path().join("out_total");
+        fs::create_dir_all(&out_total).unwrap();
+        let res = export_pastes_with_limits(
+            &src.dao,
+            &req_for(out_total.clone()),
+            ArchiveLimits {
+                max_entry_bytes: 4096,
+                max_total_bytes: 2048 + paste_data_len - 1,
+                max_paste_data_line_bytes: 64 * 1024,
+            },
+            &mut |_| {},
+        );
+        assert!(
+            matches!(res, PasteExportOutcome::Failed { ref message } if message.contains("total uncompressed size")),
+            "expected Failed for total limit, got {res:?}"
+        );
+        assert_eq!(fs::read_dir(&out_total).unwrap().count(), 0);
+
+        // 3. `paste.data` line limit exceeded: export fails and cleans up.
+        let out_line = src.dir.path().join("out_line");
+        fs::create_dir_all(&out_line).unwrap();
+        let res = export_pastes_with_limits(
+            &src.dao,
+            &req_for(out_line.clone()),
+            ArchiveLimits {
+                max_entry_bytes: 4096,
+                max_total_bytes: 1024 * 1024,
+                max_paste_data_line_bytes: encoded_line_len - 1,
+            },
+            &mut |_| {},
+        );
+        assert!(
+            matches!(res, PasteExportOutcome::Failed { ref message } if message.contains("paste.data line exceeds maximum size")),
+            "expected Failed for line limit, got {res:?}"
+        );
+        assert_eq!(fs::read_dir(&out_line).unwrap().count(), 0);
+
+        // 4. Exact shared boundary: export succeeds and round-trips cleanly with identical limits.
+        let exact_limits = ArchiveLimits {
+            max_entry_bytes: 2048,
+            max_total_bytes: 2048 + paste_data_len,
+            max_paste_data_line_bytes: encoded_line_len,
+        };
+        let out_ok = src.dir.path().join("out_ok");
+        fs::create_dir_all(&out_ok).unwrap();
+        let PasteExportOutcome::Success {
+            file_name,
+            exported_count,
+        } = export_pastes_with_limits(
+            &src.dao,
+            &req_for(out_ok.clone()),
+            exact_limits,
+            &mut |_| {},
+        )
+        else {
+            panic!("expected Success at exact shared ArchiveLimits boundary");
+        };
+        assert_eq!(exported_count, 1);
+
+        let dst = Fixture::new();
+        assert_eq!(
+            import_pastes_with_limits(
+                &dst.dao,
+                &out_ok.join(&file_name),
+                exact_limits,
+                &mut |_| {}
+            ),
+            PasteImportOutcome::Completed {
+                success_count: 1,
+                total_count: 1,
+            }
+        );
     }
 
     fn make_single_file_paste(app_id: &str, name: &str, size: i64, create_time: i64) -> PasteData {
@@ -2810,7 +3343,7 @@ mod tests {
 
         // Exact boundary: `max_entry_bytes == payload_len` succeeds.
         let dst_ok = Fixture::new();
-        let exact_limits = ImportLimits {
+        let exact_limits = ArchiveLimits {
             max_entry_bytes: payload_len as u64,
             max_total_bytes: (payload_len + paste_data_bytes.len()) as u64,
             max_paste_data_line_bytes: 64 * 1024,
@@ -2827,7 +3360,7 @@ mod tests {
 
         // One byte below payload size: rejected upfront by single-entry limit.
         let dst_reject = Fixture::new();
-        let tight_limits = ImportLimits {
+        let tight_limits = ArchiveLimits {
             max_entry_bytes: (payload_len - 1) as u64,
             max_total_bytes: 1024 * 1024,
             max_paste_data_line_bytes: 64 * 1024,
@@ -2858,7 +3391,7 @@ mod tests {
         fs::write(&spoofed_path, &raw_zip).unwrap();
 
         let dst_spoof = Fixture::new();
-        let spoof_limits = ImportLimits {
+        let spoof_limits = ArchiveLimits {
             max_entry_bytes: 1024,
             max_total_bytes: 1024 * 1024,
             max_paste_data_line_bytes: 64 * 1024,
@@ -2888,7 +3421,7 @@ mod tests {
 
         // `paste.data` itself exceeding `max_entry_bytes` is also rejected.
         let dst_meta = Fixture::new();
-        let meta_limits = ImportLimits {
+        let meta_limits = ArchiveLimits {
             max_entry_bytes: (paste_data_bytes.len() - 1) as u64,
             max_total_bytes: 1024 * 1024,
             max_paste_data_line_bytes: 64 * 1024,
@@ -2917,10 +3450,30 @@ mod tests {
             }
         }
 
+        struct FailAfterStream {
+            remaining: usize,
+            failed: bool,
+        }
+        impl Read for FailAfterStream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.remaining == 0 {
+                    self.failed = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "simulated late CRC mismatch",
+                    ));
+                }
+                let n = buf.len().min(self.remaining);
+                buf[..n].fill(0x55);
+                self.remaining -= n;
+                Ok(n)
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
 
         // Single-entry limit: 1 MiB stream capped at 1024 bytes must stop at exactly 1025 bytes.
-        let mut entry_quota = ImportQuota::new(ImportLimits {
+        let mut entry_quota = ImportQuota::new(ArchiveLimits {
             max_entry_bytes: 1024,
             max_total_bytes: 4096,
             max_paste_data_line_bytes: 64 * 1024,
@@ -2944,7 +3497,7 @@ mod tests {
 
         // Total extraction limit: after 1000 bytes extracted, remaining budget is 500 bytes, so a
         // 1 MiB stream must stop at exactly 501 bytes and report TotalLimitExceeded.
-        let mut total_quota = ImportQuota::new(ImportLimits {
+        let mut total_quota = ImportQuota::new(ArchiveLimits {
             max_entry_bytes: 2048,
             max_total_bytes: 1500,
             max_paste_data_line_bytes: 64 * 1024,
@@ -2974,6 +3527,50 @@ mod tests {
             !second_out.exists(),
             "partial file exceeding total budget must be deleted"
         );
+
+        // Late-failing stream (e.g. CRC mismatch at EOF) must still charge all consumed bytes
+        // against the cumulative quota and clean up its partial output file.
+        let mut crc_quota = ImportQuota::new(ArchiveLimits {
+            max_entry_bytes: 2048,
+            max_total_bytes: 1000,
+            max_paste_data_line_bytes: 64 * 1024,
+        });
+        let crc_out = dir.path().join("late-crc.bin");
+        let mut failing_stream = FailAfterStream {
+            remaining: 600,
+            failed: false,
+        };
+        let err =
+            copy_bounded_to_file(&mut failing_stream, &crc_out, true, &mut crc_quota).unwrap_err();
+        assert!(matches!(err, ExtractError::Io(_)));
+        assert!(failing_stream.failed);
+        assert_eq!(crc_quota.extracted_total_bytes, 600);
+        assert_eq!(crc_quota.remaining_total_bytes(), 400);
+        assert!(!crc_out.exists());
+    }
+
+    /// Corrupts CRC32 consistently in both Local and Central headers for entries whose declared
+    /// uncompressed size equals `target_size`, so `zip` passes header consistency checks and only
+    /// reports a CRC mismatch after decompressing the entire entry up to EOF.
+    fn corrupt_zip_crc_for_size(zip_bytes: &mut [u8], target_size: u32) {
+        let size_le = target_size.to_le_bytes();
+        let mut patched_local = 0usize;
+        let mut patched_central = 0usize;
+        for i in 0..zip_bytes.len().saturating_sub(30) {
+            if &zip_bytes[i..i + 4] == b"PK\x03\x04" && zip_bytes[i + 22..i + 26] == size_le {
+                zip_bytes[i + 14] ^= 0xFF;
+                patched_local += 1;
+            }
+            if i + 28 <= zip_bytes.len()
+                && &zip_bytes[i..i + 4] == b"PK\x01\x02"
+                && zip_bytes[i + 24..i + 28] == size_le
+            {
+                zip_bytes[i + 16] ^= 0xFF;
+                patched_central += 1;
+            }
+        }
+        assert!(patched_local >= 1, "expected local file header match");
+        assert!(patched_central >= 1, "expected central directory match");
     }
 
     #[test]
@@ -3007,7 +3604,7 @@ mod tests {
 
         // Exact cumulative limit for `paste.data` + 3 * 600 bytes succeeds.
         let dst_ok = Fixture::new();
-        let ok_limits = ImportLimits {
+        let ok_limits = ArchiveLimits {
             max_entry_bytes: 2048,
             max_total_bytes: (paste_data.len() + 1800) as u64,
             max_paste_data_line_bytes: 64 * 1024,
@@ -3022,7 +3619,7 @@ mod tests {
 
         // Allow `paste.data` + first two files (1200 bytes), rejecting the 3rd file on total cap.
         let dst_cap = Fixture::new();
-        let cap_limits = ImportLimits {
+        let cap_limits = ArchiveLimits {
             max_entry_bytes: 2048,
             max_total_bytes: (paste_data.len() + 1200) as u64,
             max_paste_data_line_bytes: 64 * 1024,
@@ -3053,6 +3650,33 @@ mod tests {
                 .iter()
                 .all(|p| p.file_name().and_then(|s| s.to_str()) != Some("f3.bin"))
         );
+
+        // Corrupt CRC32 on all three 600-byte entries: entry 1 consumes 600 bytes before failing
+        // CRC at EOF, leaving only 300 bytes of total budget so entry 2 aborts on total cap
+        // instead of silently bypassing the cumulative limit across skipped records.
+        let mut bad_crc_zip = fs::read(&archive_path).unwrap();
+        corrupt_zip_crc_for_size(&mut bad_crc_zip, 600);
+        let bad_crc_path = dir.path().join("bad-crc-total.data");
+        fs::write(&bad_crc_path, &bad_crc_zip).unwrap();
+
+        let dst_crc = Fixture::new();
+        let crc_limits = ArchiveLimits {
+            max_entry_bytes: 2048,
+            max_total_bytes: (paste_data.len() + 900) as u64,
+            max_paste_data_line_bytes: 64 * 1024,
+        };
+        let crc_outcome =
+            import_pastes_with_limits(&dst_crc.dao, &bad_crc_path, crc_limits, &mut |_| {});
+        let PasteImportOutcome::Failed { message } = crc_outcome else {
+            panic!(
+                "expected Failed when CRC-failing entries exhaust total quota, got {crc_outcome:?}"
+            );
+        };
+        assert!(
+            message.contains("total uncompressed size"),
+            "unexpected error message: {message}"
+        );
+        assert!(dst_crc.dao.get_paste_data_list(10).unwrap().is_empty());
     }
 
     #[test]
@@ -3086,7 +3710,7 @@ mod tests {
 
         // Exact line length boundary succeeds.
         let dst_exact = Fixture::new();
-        let exact_limits = ImportLimits {
+        let exact_limits = ArchiveLimits {
             max_entry_bytes: 1024 * 1024,
             max_total_bytes: 1024 * 1024,
             max_paste_data_line_bytes: line_len,
@@ -3101,7 +3725,7 @@ mod tests {
 
         // One byte tighter than the encoded line rejects the archive cleanly.
         let dst_over = Fixture::new();
-        let tight_limits = ImportLimits {
+        let tight_limits = ArchiveLimits {
             max_entry_bytes: 1024 * 1024,
             max_total_bytes: 1024 * 1024,
             max_paste_data_line_bytes: line_len - 1,
