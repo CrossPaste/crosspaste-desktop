@@ -81,6 +81,11 @@ internal static class DevicesPagesBuilder
             }
         }
 
+        if (BuildCrossMouseDevicesBannerCard(ctx) is UIElement promoBanner)
+        {
+            contentStack.Children.Add(promoBanner);
+        }
+
         // Nearby Devices section header + refresh button
         var nearbyRefreshBtn = BuildNearbyRefreshButton(ctx, snapshot.SearchingNearby);
         contentStack.Children.Add(CreateSectionHeader(
@@ -1497,5 +1502,153 @@ internal static class DevicesPagesBuilder
         storyboard.Begin();
         registerCleanup?.Invoke(() => storyboard.Stop());
         return storyboard;
+    }
+
+    private static UIElement? BuildCrossMouseDevicesBannerCard(SettingsPageContext ctx)
+    {
+        var promo = ctx.PluginsStore.CrossMousePromo;
+        var kind = promo.DevicesBannerKind;
+        if (kind == CrossMousePromoKind.None)
+        {
+            return null;
+        }
+
+        var isOwned = kind == CrossMousePromoKind.OwnedInstall;
+        var palette = ctx.Palette;
+        var fontFamily = ThemeBrushHelper.ResolveFontFamily(ctx.SettingsStore.Snapshot.Font);
+        var title = ctx.LocaleStore.T(isOwned ? "crossmouse_owned_banner_title" : "crossmouse_discovery_card_title");
+        var desc = ctx.LocaleStore.T(isOwned ? "crossmouse_owned_banner_desc" : "crossmouse_discovery_card_desc");
+        var cta = ctx.LocaleStore.T(isOwned ? "crossmouse_owned_install_cta" : "crossmouse_discovery_install_cta");
+
+        var rootStack = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Spacing = 10,
+        };
+
+        var topGrid = new Grid { ColumnSpacing = 12 };
+        topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        topGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var badge = new Border
+        {
+            Width = 32,
+            Height = 32,
+            CornerRadius = new CornerRadius(8),
+            Background = ThemeBrushHelper.BrushFromArgb(palette.IconColors.Purple.BgColor),
+            VerticalAlignment = VerticalAlignment.Top,
+            Child = new CrossPasteIconView
+            {
+                Icon = CrossPasteIcon.Extension,
+                IconSize = 18,
+                Foreground = ThemeBrushHelper.BrushFromArgb(palette.IconColors.Purple.Color),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        };
+        Grid.SetColumn(badge, 0);
+        topGrid.Children.Add(badge);
+
+        var textStack = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Spacing = 3,
+        };
+        textStack.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontFamily = fontFamily,
+            FontSize = 14,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = ThemeBrushHelper.BrushFromArgb(
+                isOwned ? palette.Scheme.OnPrimaryContainer : palette.Scheme.OnSurface),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        textStack.Children.Add(new TextBlock
+        {
+            Text = desc,
+            FontFamily = fontFamily,
+            FontSize = 12,
+            Foreground = isOwned
+                ? ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnPrimaryContainer, 0.85)
+                : ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnSurfaceVariant),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        Grid.SetColumn(textStack, 1);
+        topGrid.Children.Add(textStack);
+
+        var closeBtn = new Button
+        {
+            Width = 24,
+            Height = 24,
+            MinWidth = 0,
+            MinHeight = 0,
+            Padding = new Thickness(0),
+            BorderThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(6),
+            Background = new SolidColorBrush(Colors.Transparent),
+            VerticalAlignment = VerticalAlignment.Top,
+            Content = new CrossPasteIconView
+            {
+                Icon = CrossPasteIcon.Close,
+                IconSize = 15,
+                Foreground = isOwned
+                    ? ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnPrimaryContainer, 0.75)
+                    : ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnSurfaceVariant),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        };
+        ToolTipService.SetToolTip(closeBtn, ctx.LocaleStore.T("close"));
+        closeBtn.Click += (_, _) =>
+        {
+            if (isOwned)
+            {
+                ctx.PluginsStore.DismissCrossMouseOwnedPrompt();
+            }
+            else
+            {
+                ctx.PluginsStore.DismissCrossMousePromo(dontShowAgain: true);
+            }
+        };
+        Grid.SetColumn(closeBtn, 2);
+        topGrid.Children.Add(closeBtn);
+        rootStack.Children.Add(topGrid);
+
+        var ctaBtn = new Button
+        {
+            Content = cta,
+            FontFamily = fontFamily,
+            FontSize = 12.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnPrimary),
+            Background = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Primary),
+            BorderThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(14),
+            Padding = new Thickness(14, 6, 14, 6),
+            MinHeight = 28,
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+        ctaBtn.Click += (_, _) =>
+        {
+            ctx.PluginsStore.OpenCrossMouseInstallUrl();
+            ctx.Router.Navigate(MainWindowRoute.Plugins);
+        };
+        rootStack.Children.Add(ctaBtn);
+
+        return new Border
+        {
+            Margin = new Thickness(0, 8, 0, 0),
+            Padding = new Thickness(16),
+            CornerRadius = new CornerRadius(CardCornerRadius),
+            Background = ThemeBrushHelper.BrushFromArgb(
+                isOwned ? palette.Scheme.PrimaryContainer : palette.Ui.SectionCardBackground),
+            BorderBrush = isOwned
+                ? ThemeBrushHelper.BrushFromArgb(palette.Scheme.Primary, 0.28)
+                : ThemeBrushHelper.BrushFromArgb(palette.Scheme.OutlineVariant),
+            BorderThickness = new Thickness(1),
+            Child = rootStack,
+        };
     }
 }

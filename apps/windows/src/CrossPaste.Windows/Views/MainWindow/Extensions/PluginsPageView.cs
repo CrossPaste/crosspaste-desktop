@@ -53,6 +53,7 @@ internal sealed partial class PluginsPageView : Grid
         Children.Add(_scrollViewer);
 
         _pluginsStore.PluginsChanged += OnPluginsChanged;
+        _pluginsStore.CrossMousePromoChanged += OnPluginsChanged;
         RebuildLayout();
 
         // Opening the page picks up plugins copied in since the last scan (Kotlin PluginsContentView.kt).
@@ -79,6 +80,7 @@ internal sealed partial class PluginsPageView : Grid
 
         _detached = true;
         _pluginsStore.PluginsChanged -= OnPluginsChanged;
+        _pluginsStore.CrossMousePromoChanged -= OnPluginsChanged;
     }
 
     private void OnPluginsChanged()
@@ -195,6 +197,19 @@ internal sealed partial class PluginsPageView : Grid
             }
 
             root.Children.Add(ExtensionUiHelpers.CreateSectionCard(_palette, rows));
+        }
+
+        var promoKind = _pluginsStore.CrossMousePromo.PluginsCardKind;
+        if (promoKind != CrossMousePromoKind.None)
+        {
+            root.Children.Add(ExtensionUiHelpers.CreateSectionHeader(
+                _palette,
+                fontUri,
+                _localeStore.T("crossmouse_official_plugins_section"),
+                topPadding: 16));
+            root.Children.Add(ExtensionUiHelpers.CreateSectionCard(
+                _palette,
+                [BuildOfficialCrossMouseRow(promoKind, fontFamily)]));
         }
 
         _scrollViewer.Content = root;
@@ -408,6 +423,90 @@ internal sealed partial class PluginsPageView : Grid
         AutomationProperties.SetName(button, tooltip);
         button.Click += (_, _) => onClick();
         return button;
+    }
+
+    private UIElement BuildOfficialCrossMouseRow(CrossMousePromoKind kind, FontFamily fontFamily)
+    {
+        var isOwned = kind == CrossMousePromoKind.OwnedInstall;
+        var title = _localeStore.T(isOwned ? "crossmouse_owned_banner_title" : "crossmouse_discovery_card_title");
+        var desc = _localeStore.T(isOwned ? "crossmouse_owned_banner_desc" : "crossmouse_discovery_card_desc");
+        var cta = _localeStore.T(isOwned ? "crossmouse_owned_install_cta" : "crossmouse_discovery_install_cta");
+
+        var grid = new Grid
+        {
+            Padding = new Thickness(16, 12, 16, 12),
+            MinHeight = 60,
+            ColumnSpacing = 14,
+            Background = new SolidColorBrush(Colors.Transparent),
+        };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var badge = new Border
+        {
+            Width = 32,
+            Height = 32,
+            CornerRadius = new CornerRadius(8),
+            Background = ThemeBrushHelper.BrushFromArgb(_palette.IconColors.Purple.BgColor),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new CrossPasteIconView
+            {
+                Icon = CrossPasteIcon.Extension,
+                IconSize = 18,
+                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.IconColors.Purple.Color),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        };
+        Grid.SetColumn(badge, 0);
+        grid.Children.Add(badge);
+
+        var textStack = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Spacing = 3,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        textStack.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontFamily = fontFamily,
+            FontSize = 14,
+            FontWeight = FontWeights.Medium,
+            Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        textStack.Children.Add(new TextBlock
+        {
+            Text = desc,
+            FontFamily = fontFamily,
+            FontSize = 12,
+            Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        Grid.SetColumn(textStack, 1);
+        grid.Children.Add(textStack);
+
+        var actionBtn = new Button
+        {
+            Content = cta,
+            FontFamily = fontFamily,
+            FontSize = 12.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnPrimary),
+            Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary),
+            BorderThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(14),
+            Padding = new Thickness(12, 6, 12, 6),
+            MinHeight = 28,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        actionBtn.Click += (_, _) => _pluginsStore.OpenCrossMouseInstallUrl();
+        Grid.SetColumn(actionBtn, 2);
+        grid.Children.Add(actionBtn);
+
+        return grid;
     }
 }
 

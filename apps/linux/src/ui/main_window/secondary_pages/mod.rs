@@ -5,9 +5,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crosspaste_ui_core::{
-    CliSymlinkState, NotificationMessageType, PluginEnableApproval, PluginItemViewModel,
-    SavedNotificationViewModel, SettingsPatch, SettingsSnapshot, ShortcutAction,
-    ShortcutKeyViewModel, normalize_proxy_type,
+    CliSymlinkState, CrossMousePromoKind, NotificationMessageType, PluginEnableApproval,
+    PluginItemViewModel, SavedNotificationViewModel, SettingsPatch, SettingsSnapshot,
+    ShortcutAction, ShortcutKeyViewModel, normalize_proxy_type,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -68,7 +68,10 @@ pub use info::{
 pub use notifications::{
     ActiveNotificationCenterHandle, build_clear_notifications_modal, build_notification_center_page,
 };
-pub use plugins::{build_enable_plugin_consent_modal, build_plugins_page};
+pub use plugins::{
+    build_crossmouse_devices_banner, build_crossmouse_promo_modal,
+    build_enable_plugin_consent_modal, build_plugins_page,
+};
 pub use shortcuts::{
     ActiveSetShortcutModal, build_set_shortcut_modal, build_shortcuts_page,
     build_wayland_cli_shortcut_modal, capture_shortcut_keys, gdk_key_to_catalog_label,

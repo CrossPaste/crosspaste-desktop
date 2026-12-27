@@ -82,6 +82,19 @@ impl MainWindowController {
         }
     }
 
+    pub fn on_crossmouse_promo_updated(self: &Rc<Self>) {
+        if self.should_skip_background_render() {
+            return;
+        }
+        self.render_devices_modal();
+        if matches!(
+            self.router.borrow().current_route(),
+            MainWindowRoute::Devices | MainWindowRoute::Plugins
+        ) {
+            self.render_content();
+        }
+    }
+
     pub fn on_account_updated(self: &Rc<Self>) {
         let (signed_in, removed_from_account) = {
             let store = self.stores.account.borrow();
@@ -567,6 +580,16 @@ impl MainWindowController {
                     }
                     if self.router.borrow().current_route() == MainWindowRoute::Plugins {
                         self.render_content();
+                    }
+                }
+                MainEvent::CrossMousePromoUpdated(snapshot) => {
+                    let changed = self
+                        .stores
+                        .plugins
+                        .borrow_mut()
+                        .apply_promo_snapshot(snapshot);
+                    if changed || self.rendered_crossmouse_promo_modal.get() {
+                        self.on_crossmouse_promo_updated();
                     }
                 }
                 MainEvent::McpSettingsUpdateFinished(res) => {

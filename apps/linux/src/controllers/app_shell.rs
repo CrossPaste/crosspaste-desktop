@@ -17,14 +17,14 @@ use std::sync::Arc;
 
 use crosspaste_ui_core::{
     AccountActionOutcome, AddDeviceOutcome, AppHost, ChangelogEntry, ConnectedDeviceViewModel,
-    DroppedPastePayload, EmailCodeStartOutcome, ExportRequest, ExportResult, FullscreenState,
-    ImportResult, LocaleInfo, NotificationCenterSnapshot, PairingV3UiResult, PasteDetailViewModel,
-    PasteEditOutcome, PasteEditSession, PasteTagViewModel, PasteWriteMode, PasteWriteOutcome,
-    PluginEnableApproval, PluginRunResult, RelativeTime, RichTextDocument, SettingsPatch,
-    SettingsSnapshot, ShortcutAction, ShortcutKeyViewModel, ShortcutPasteKind,
-    ShortcutUpdateResult, ShortcutsSnapshot, StorageStatisticsViewModel, TextArg,
-    TransferProgressListener, UiError, current_platform_key_catalog, format_relative_times_now,
-    load_changelog_entries, supported_locales,
+    CrossMousePromoSnapshot, DroppedPastePayload, EmailCodeStartOutcome, ExportRequest,
+    ExportResult, FullscreenState, ImportResult, LocaleInfo, NotificationCenterSnapshot,
+    PairingV3UiResult, PasteDetailViewModel, PasteEditOutcome, PasteEditSession, PasteTagViewModel,
+    PasteWriteMode, PasteWriteOutcome, PluginEnableApproval, PluginRunResult, RelativeTime,
+    RichTextDocument, SettingsPatch, SettingsSnapshot, ShortcutAction, ShortcutKeyViewModel,
+    ShortcutPasteKind, ShortcutUpdateResult, ShortcutsSnapshot, StorageStatisticsViewModel,
+    TextArg, TransferProgressListener, UiError, current_platform_key_catalog,
+    format_relative_times_now, load_changelog_entries, supported_locales,
 };
 use tracing::warn;
 
@@ -46,6 +46,7 @@ pub struct AppStoreWakeups {
     pub saved_notifications: Box<dyn Fn() + Send + Sync + 'static>,
     pub shortcuts: Box<dyn Fn() + Send + Sync + 'static>,
     pub plugins: Box<dyn Fn() + Send + Sync + 'static>,
+    pub crossmouse_promo: Box<dyn Fn() + Send + Sync + 'static>,
     pub account: Box<dyn Fn() + Send + Sync + 'static>,
     pub devices: Box<dyn Fn() + Send + Sync + 'static>,
 }
@@ -169,6 +170,10 @@ impl AppShellCoordinator {
             .plugins
             .borrow_mut()
             .attach(host.as_ref(), wakeups.plugins);
+        let _ = stores
+            .plugins
+            .borrow_mut()
+            .attach_crossmouse_promo(host.as_ref(), wakeups.crossmouse_promo);
         let _ = stores
             .account
             .borrow_mut()
@@ -700,6 +705,22 @@ impl AppShellCoordinator {
         self.require_host()?
             .restart_service_plugin(directory_path)
             .map(|_| ())
+    }
+
+    pub fn mark_crossmouse_promo_shown(&self) -> Result<CrossMousePromoSnapshot, UiError> {
+        self.require_host()?.mark_crossmouse_promo_shown()
+    }
+
+    pub fn dismiss_crossmouse_promo(
+        &self,
+        dont_show_again: bool,
+    ) -> Result<CrossMousePromoSnapshot, UiError> {
+        self.require_host()?
+            .dismiss_crossmouse_promo(dont_show_again)
+    }
+
+    pub fn dismiss_crossmouse_owned_prompt(&self) -> Result<CrossMousePromoSnapshot, UiError> {
+        self.require_host()?.dismiss_crossmouse_owned_prompt()
     }
 
     pub fn load_saved_notifications(&self) -> Result<NotificationCenterSnapshot, UiError> {

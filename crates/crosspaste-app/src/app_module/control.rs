@@ -12,6 +12,7 @@ use crosspaste_plugin::{
     ProcessPluginExecutor, ProcessPluginRunner, ServicePluginSupervisor, plugin_extra_path_dirs,
 };
 
+use crate::account::CloudSession;
 use crate::bootstrap::Bootstrap;
 use crate::cli::{
     CliEndpoint, CliEndpointFile, CliPairingService, CliRouterState, CliServer, PluginRouterState,
@@ -47,6 +48,7 @@ impl ControlSubsystem {
         storage: &StorageContext,
         paste: &PasteSubsystem,
         sync: &SyncSubsystem,
+        cloud_session: Arc<CloudSession>,
         image_writer: Arc<dyn ImageWriter>,
     ) -> Self {
         let plugin_environment =
@@ -139,6 +141,7 @@ impl ControlSubsystem {
             sync_manager: sync.sync_manager.clone(),
             sync_runtime_info_dao: storage.sync_runtime_info_dao.clone(),
             session_registry: plugin_session_registry.clone(),
+            cloud_session,
         };
         // Always publish `cli-endpoint.json` inside `bootstrap.user_dir` (alongside `app.lock` and
         // `appConfig.json`), decoupling endpoint discovery from custom/migrated `storagePath` and

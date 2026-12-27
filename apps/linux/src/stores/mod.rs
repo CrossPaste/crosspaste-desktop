@@ -12,10 +12,11 @@
 use std::cell::RefCell;
 
 use crosspaste_ui_core::{
-    AccountSubscriptionHandle, DevicesSubscriptionHandle, LocaleSubscriptionHandle,
-    NetworkInterfacesSubscriptionHandle, NotificationCenterSubscriptionHandle,
-    NotificationSubscriptionHandle, PluginsSubscriptionHandle, SettingsSubscriptionHandle,
-    ShortcutsSubscriptionHandle, SyncProgressSubscriptionHandle,
+    AccountSubscriptionHandle, CrossMousePromoSubscriptionHandle, DevicesSubscriptionHandle,
+    LocaleSubscriptionHandle, NetworkInterfacesSubscriptionHandle,
+    NotificationCenterSubscriptionHandle, NotificationSubscriptionHandle,
+    PluginsSubscriptionHandle, SettingsSubscriptionHandle, ShortcutsSubscriptionHandle,
+    SyncProgressSubscriptionHandle,
 };
 
 pub mod account_store;
@@ -98,6 +99,7 @@ macro_rules! impl_cancelable_subscription {
 
 impl_cancelable_subscription!(
     AccountSubscriptionHandle,
+    CrossMousePromoSubscriptionHandle,
     DevicesSubscriptionHandle,
     LocaleSubscriptionHandle,
     NetworkInterfacesSubscriptionHandle,

@@ -30,6 +30,7 @@ final class AccountStoreTests: XCTestCase {
             avatarInitial: email.flatMap { $0.first.map { String($0).uppercased() } },
             plan: .none,
             planI18nKey: "account_plan_free",
+            entitlements: [],
             entitlementEndsAtDate: nil,
             usedBytes: 0,
             quotaStorageBytes: 0,

@@ -51,6 +51,7 @@ impl MainWindowController {
         }
         self.window.set_visible(true);
         self.window.present();
+        self.render_devices_modal();
         if self.always_on_top.get() {
             self.apply_x11_always_on_top();
         }
@@ -77,6 +78,7 @@ impl MainWindowController {
         }
         self.window.set_visible(true);
         self.window.present();
+        self.render_devices_modal();
         if self.always_on_top.get() {
             self.apply_x11_always_on_top();
         }
@@ -259,6 +261,16 @@ impl MainWindowController {
                 self.main_row.set_can_target(true);
             }
         }
+        if self.rendered_crossmouse_promo_modal.replace(false)
+            && self.active_pairing_modal.borrow().is_none()
+            && self.active_devices_dialog.borrow().is_none()
+        {
+            clear_box(&self.devices_modal_host);
+            self.devices_modal_open.set(false);
+            self.devices_modal_host.set_visible(false);
+            self.main_row.set_can_focus(true);
+            self.main_row.set_can_target(true);
+        }
     }
 
     /// Returns true when the Main Window is hidden and has no mounted page UI, so background
@@ -295,7 +307,11 @@ impl MainWindowController {
     }
 
     pub fn hide_window(&self) {
+        let was_showing_promo = self.rendered_crossmouse_promo_modal.get();
         self.on_window_hidden();
+        if was_showing_promo {
+            self.spawn_dismiss_crossmouse_promo(false);
+        }
         self.teardown_hidden_ui();
         self.window.set_visible(false);
         (self.callbacks.on_hidden)();

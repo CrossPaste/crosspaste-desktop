@@ -98,6 +98,11 @@ pub fn build_plugins_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
         root.append(&setting_section_card(rows, DIVIDER_INSET_NORMAL));
     }
 
+    if let Some((header, card)) = build_crossmouse_official_plugin_section(ctrl) {
+        root.append(&header);
+        root.append(&card);
+    }
+
     root.upcast()
 }
 
@@ -402,4 +407,261 @@ pub fn build_enable_plugin_consent_modal(
     });
 
     wrap_centered_modal_card(stack.upcast_ref(), 360).upcast()
+}
+
+/// Lowest-priority contextual discovery modal for CrossMouse (shown at most once per major
+/// release when multi-desktop eligibility holds and user does not already own/install CrossMouse).
+pub fn build_crossmouse_promo_modal(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
+    let palette = ctrl.palette.get();
+    let install_url = ctrl
+        .stores
+        .plugins
+        .borrow()
+        .crossmouse_promo()
+        .install_url
+        .clone();
+
+    let stack = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+
+    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
+    header.set_valign(gtk4::Align::Start);
+    let badge = icon_badge(CrossPasteIcon::Extension, palette.icon_colors.purple);
+    badge.set_valign(gtk4::Align::Start);
+    badge.set_margin_top(2);
+    header.append(&badge);
+
+    let title = gtk4::Label::new(Some(&ctrl.translate("crossmouse_promo_modal_title")));
+    title.add_css_class("cp-dialog-title-sm");
+    title.set_xalign(0.0);
+    title.set_hexpand(true);
+    title.set_wrap(true);
+    header.append(&title);
+    stack.append(&header);
+
+    let desc = gtk4::Label::new(Some(&ctrl.translate("crossmouse_promo_modal_desc")));
+    desc.add_css_class("cp-dialog-desc");
+    desc.set_xalign(0.0);
+    desc.set_wrap(true);
+    desc.set_margin_top(16);
+    desc.set_margin_bottom(20);
+    stack.append(&desc);
+
+    let cta_btn = gtk4::Button::with_label(&ctrl.translate("crossmouse_promo_install_trial_cta"));
+    cta_btn.add_css_class("cp-dialog-filled-btn");
+    cta_btn.set_hexpand(true);
+    {
+        let c = ctrl.clone();
+        let open_ext = ctrl.callbacks.on_open_external.clone();
+        let url = install_url.clone();
+        cta_btn.connect_clicked(move |_| {
+            open_ext(&url);
+            c.spawn_dismiss_crossmouse_promo(false);
+            c.navigate(MainWindowRoute::Plugins, None);
+        });
+    }
+    stack.append(&cta_btn);
+
+    let secondary_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    secondary_row.set_margin_top(10);
+
+    let dont_show_btn =
+        gtk4::Button::with_label(&ctrl.translate("crossmouse_promo_dont_show_again"));
+    dont_show_btn.add_css_class("cp-dialog-text-btn");
+    {
+        let c = ctrl.clone();
+        dont_show_btn.connect_clicked(move |_| c.spawn_dismiss_crossmouse_promo(true));
+    }
+
+    let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+
+    let later_btn = gtk4::Button::with_label(&ctrl.translate("later"));
+    later_btn.add_css_class("cp-dialog-text-btn");
+    {
+        let c = ctrl.clone();
+        later_btn.connect_clicked(move |_| c.spawn_dismiss_crossmouse_promo(false));
+    }
+
+    secondary_row.append(&dont_show_btn);
+    secondary_row.append(&spacer);
+    secondary_row.append(&later_btn);
+    stack.append(&secondary_row);
+
+    let later_weak = later_btn.downgrade();
+    glib::idle_add_local_once(move || {
+        if let Some(b) = later_weak.upgrade() {
+            b.grab_focus();
+        }
+    });
+
+    wrap_centered_modal_card(stack.upcast_ref(), 368).upcast()
+}
+
+/// Compact non-intrusive CrossMouse utility/discovery banner card for the Devices screen.
+pub fn build_crossmouse_devices_banner(ctrl: &Rc<MainWindowController>) -> Option<gtk4::Widget> {
+    let promo = ctrl.stores.plugins.borrow().crossmouse_promo().clone();
+    if promo.devices_banner_kind == CrossMousePromoKind::None {
+        return None;
+    }
+
+    let is_owned = promo.devices_banner_kind == CrossMousePromoKind::OwnedInstall;
+    let palette = ctrl.palette.get();
+
+    let title_text = ctrl.translate(if is_owned {
+        "crossmouse_owned_banner_title"
+    } else {
+        "crossmouse_discovery_card_title"
+    });
+    let desc_text = ctrl.translate(if is_owned {
+        "crossmouse_owned_banner_desc"
+    } else {
+        "crossmouse_discovery_card_desc"
+    });
+    let cta_text = ctrl.translate(if is_owned {
+        "crossmouse_owned_install_cta"
+    } else {
+        "crossmouse_discovery_install_cta"
+    });
+
+    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    card.add_css_class("cp-crossmouse-banner");
+    if is_owned {
+        card.add_css_class("cp-owned");
+    }
+    card.set_margin_top(8);
+
+    let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    top.set_valign(gtk4::Align::Start);
+
+    let badge = icon_badge(CrossPasteIcon::Extension, palette.icon_colors.purple);
+    badge.set_valign(gtk4::Align::Start);
+    top.append(&badge);
+
+    let col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+    col.set_hexpand(true);
+
+    let title = gtk4::Label::new(Some(&title_text));
+    title.add_css_class("cp-crossmouse-banner-title");
+    title.set_xalign(0.0);
+    title.set_wrap(true);
+    col.append(&title);
+
+    let desc = gtk4::Label::new(Some(&desc_text));
+    desc.add_css_class("cp-crossmouse-banner-desc");
+    desc.set_xalign(0.0);
+    desc.set_wrap(true);
+    col.append(&desc);
+    top.append(&col);
+
+    let close_btn = gtk4::Button::new();
+    close_btn.add_css_class("cp-crossmouse-dismiss-btn");
+    close_btn.set_valign(gtk4::Align::Start);
+    let close_tip = ctrl.translate("close");
+    close_btn.set_tooltip_text(Some(&close_tip));
+    close_btn.update_property(&[gtk4::accessible::Property::Label(&close_tip)]);
+    close_btn.set_child(Some(&icon_image(CrossPasteIcon::Close, 15)));
+    {
+        let c = ctrl.clone();
+        close_btn.connect_clicked(move |_| {
+            if is_owned {
+                c.spawn_dismiss_crossmouse_owned_prompt();
+            } else {
+                c.spawn_dismiss_crossmouse_promo(true);
+            }
+        });
+    }
+    top.append(&close_btn);
+    card.append(&top);
+
+    let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    let footer_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    footer_spacer.set_hexpand(true);
+    footer.append(&footer_spacer);
+
+    let cta_btn = gtk4::Button::with_label(&cta_text);
+    cta_btn.add_css_class("cp-primary-btn");
+    {
+        let c = ctrl.clone();
+        let open_ext = ctrl.callbacks.on_open_external.clone();
+        let url = promo.install_url.clone();
+        cta_btn.connect_clicked(move |_| {
+            open_ext(&url);
+            c.navigate(MainWindowRoute::Plugins, None);
+        });
+    }
+    footer.append(&cta_btn);
+    card.append(&footer);
+
+    Some(card.upcast())
+}
+
+fn build_crossmouse_official_plugin_section(
+    ctrl: &Rc<MainWindowController>,
+) -> Option<(gtk4::Widget, gtk4::Widget)> {
+    let promo = ctrl.stores.plugins.borrow().crossmouse_promo().clone();
+    if promo.plugins_card_kind == CrossMousePromoKind::None {
+        return None;
+    }
+
+    let is_owned = promo.plugins_card_kind == CrossMousePromoKind::OwnedInstall;
+    let palette = ctrl.palette.get();
+    let header = section_header(
+        &ctrl.translate("crossmouse_official_plugins_section"),
+        16,
+        None,
+    );
+
+    let title_text = ctrl.translate(if is_owned {
+        "crossmouse_owned_banner_title"
+    } else {
+        "crossmouse_discovery_card_title"
+    });
+    let desc_text = ctrl.translate(if is_owned {
+        "crossmouse_owned_banner_desc"
+    } else {
+        "crossmouse_discovery_card_desc"
+    });
+    let cta_text = ctrl.translate(if is_owned {
+        "crossmouse_owned_install_cta"
+    } else {
+        "crossmouse_discovery_install_cta"
+    });
+
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
+    row.add_css_class("cp-setting-row");
+    row.set_valign(gtk4::Align::Center);
+    row.append(&icon_badge(
+        CrossPasteIcon::Extension,
+        palette.icon_colors.purple,
+    ));
+
+    let col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+    col.set_hexpand(true);
+    col.set_valign(gtk4::Align::Center);
+
+    let title = gtk4::Label::new(Some(&title_text));
+    title.add_css_class("cp-row-title");
+    title.set_xalign(0.0);
+    title.set_wrap(true);
+    col.append(&title);
+
+    let sub = gtk4::Label::new(Some(&desc_text));
+    sub.add_css_class("cp-row-subtitle");
+    sub.set_xalign(0.0);
+    sub.set_wrap(true);
+    col.append(&sub);
+    row.append(&col);
+
+    let cta_btn = gtk4::Button::with_label(&cta_text);
+    cta_btn.add_css_class("cp-primary-btn");
+    cta_btn.set_valign(gtk4::Align::Center);
+    {
+        let open_ext = ctrl.callbacks.on_open_external.clone();
+        let url = promo.install_url.clone();
+        cta_btn.connect_clicked(move |_| open_ext(&url));
+    }
+    row.append(&cta_btn);
+
+    let card = setting_section_card(vec![row.upcast()], DIVIDER_INSET_NORMAL);
+    Some((header.upcast(), card.upcast()))
 }

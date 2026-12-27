@@ -335,6 +335,10 @@ impl PluginsService {
         self.snapshot_tx.borrow().clone()
     }
 
+    pub(crate) fn subscribe_watch(&self) -> watch::Receiver<PluginListSnapshot> {
+        self.snapshot_tx.subscribe()
+    }
+
     pub fn reload(&self) -> Result<PluginListSnapshot, UiError> {
         let active = self
             .lifecycle_gate
@@ -866,6 +870,7 @@ fn localize_plugin_capability(cap: &str, localization: &LocalizationService) -> 
         capability::CLIPBOARD_SYNC => {
             localization.translate("plugin_capability_clipboard_sync", &[])
         }
+        capability::ACCOUNT_READ => localization.translate("plugin_capability_account_read", &[]),
         other => other.to_owned(),
     }
 }

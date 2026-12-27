@@ -7,18 +7,22 @@ import SwiftUI
 public struct DevicesPageView: View {
     @ObservedObject public var localeStore: LocaleStore
     @ObservedObject public var devicesStore: DevicesStore
+    @ObservedObject public var pluginsStore: PluginsStore
     @ObservedObject public var router: MainWindowRouter
 
     @Environment(\.crossPasteTheme) private var theme
     @AppStorage("crosspaste.devices.offlineExpanded") private var offlineExpanded = false
 
+    @MainActor
     public init(
         localeStore: LocaleStore,
         devicesStore: DevicesStore,
+        pluginsStore: PluginsStore? = nil,
         router: MainWindowRouter
     ) {
         self.localeStore = localeStore
         self.devicesStore = devicesStore
+        self.pluginsStore = pluginsStore ?? PluginsStore()
         self.router = router
     }
 
@@ -74,6 +78,12 @@ public struct DevicesPageView: View {
                             }
                         }
                     }
+
+                    CrossMouseDevicesBannerCard(
+                        localeStore: localeStore,
+                        pluginsStore: pluginsStore,
+                        router: router
+                    )
 
                     // Nearby Devices Section (`DevicesContentView.kt`)
                     DeviceSectionHeader(

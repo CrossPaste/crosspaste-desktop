@@ -22,7 +22,8 @@ pub mod capability {
     pub const DEVICES_READ: &str = "devices.read";
     pub const PEER_PSK: &str = "peer.psk";
     pub const CLIPBOARD_SYNC: &str = "clipboard.sync";
-    pub const ALL: &[&str] = &[DEVICES_READ, PEER_PSK, CLIPBOARD_SYNC];
+    pub const ACCOUNT_READ: &str = "account.read";
+    pub const ALL: &[&str] = &[DEVICES_READ, PEER_PSK, CLIPBOARD_SYNC, ACCOUNT_READ];
 }
 
 /// Restart behavior when a running service plugin exits unexpectedly.

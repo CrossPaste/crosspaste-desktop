@@ -167,6 +167,19 @@ public struct MainWindowView: View {
                 notificationStore: notificationStore
             )
 
+            CrossMousePromoModalOverlay(
+                localeStore: localeStore,
+                settingsStore: settingsStore,
+                shortcutsStore: shortcutsStore,
+                devicesStore: devicesStore,
+                accountStore: accountStore,
+                storageStore: storageStore,
+                updateStore: updateStore,
+                pluginsStore: pluginsStore,
+                router: router,
+                isWindowVisible: isWindowVisible && !isWindowMiniaturized
+            )
+
             NotificationToastOverlay(notificationStore: notificationStore)
 
             TokenPopupOverlay(
@@ -520,6 +533,7 @@ public struct MainWindowView: View {
             DevicesPageView(
                 localeStore: localeStore,
                 devicesStore: devicesStore,
+                pluginsStore: pluginsStore,
                 router: router
             )
         case let .deviceDetail(appInstanceId):

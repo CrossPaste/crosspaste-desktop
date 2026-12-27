@@ -30,11 +30,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crosspaste_ui_core::{
     AccountActionOutcome, AddDeviceOutcome, ChangelogEntry, CliInstallResult, CliToolStatus,
-    DroppedPastePayload, EmailCodeStartOutcome, ExportRequest, ExportResult, ImportResult,
-    LocaleInfo, NotificationCenterSnapshot, NotificationMessageType, PairingSessionState,
-    PairingV3UiError, PairingV3UiResult, PasteKind, PluginEnableApproval, PluginItemViewModel,
-    SettingsPatch, SettingsSnapshot, ShortcutAction, ShortcutKeyViewModel, ShortcutUpdateResult,
-    StorageStatisticsViewModel, TextArg, ThemePalette, UiError, inspect_cli_tool, install_cli_tool,
+    CrossMousePromoSnapshot, DroppedPastePayload, EmailCodeStartOutcome, ExportRequest,
+    ExportResult, ImportResult, LocaleInfo, NotificationCenterSnapshot, NotificationMessageType,
+    PairingSessionState, PairingV3UiError, PairingV3UiResult, PasteKind, PluginEnableApproval,
+    PluginItemViewModel, SettingsPatch, SettingsSnapshot, ShortcutAction, ShortcutKeyViewModel,
+    ShortcutUpdateResult, StorageStatisticsViewModel, TextArg, ThemePalette, UiError,
+    inspect_cli_tool, install_cli_tool,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -114,6 +115,7 @@ pub enum MainEvent {
     SavedNotificationsLoadResult(Result<NotificationCenterSnapshot, UiError>),
     SavedNotificationsClearResult(Result<NotificationCenterSnapshot, UiError>),
     PluginsReloadFinished(Result<(), UiError>),
+    CrossMousePromoUpdated(CrossMousePromoSnapshot),
     McpSettingsUpdateFinished(Result<Box<SettingsSnapshot>, String>),
     OcrLanguageSaveFinished(Result<Box<SettingsSnapshot>, String>),
     StorageStats {
@@ -301,6 +303,7 @@ pub struct MainWindowController {
     active_app_modal: RefCell<Option<ActiveAppModal>>,
     app_modal_seq: Cell<u64>,
     rendered_app_modal_seq: Cell<Option<u64>>,
+    rendered_crossmouse_promo_modal: Cell<bool>,
     app_modal_cleanup: RefCell<Option<Rc<dyn Fn()>>>,
     active_add_device_modal: RefCell<Option<devices_pages::ActiveAddDeviceModal>>,
     add_device_dialog_seq: Cell<u64>,

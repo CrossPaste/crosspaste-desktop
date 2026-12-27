@@ -69,6 +69,13 @@ internal sealed class FakePluginsSubscriptionHandle : IPluginsSubscriptionHandle
     public void Cancel() => Cancelled = true;
 }
 
+internal sealed class FakeCrossMousePromoSubscriptionHandle : ICrossMousePromoSubscriptionHandle
+{
+    public bool Cancelled { get; private set; }
+    public void Cancel() => Cancelled = true;
+    public bool IsCancelled() => Cancelled;
+}
+
 internal sealed class FakeAccountSubscriptionHandle : IAccountSubscriptionHandle
 {
     public bool Cancelled { get; private set; }
@@ -933,12 +940,18 @@ internal sealed class FakeHost : ICrossPasteHost
 
     public PluginsListener? LastPluginsListener { get; private set; }
     public FakePluginsSubscriptionHandle? LastPluginsSubscription { get; private set; }
+    public CrossMousePromoListener? LastCrossMousePromoListener { get; private set; }
+    public FakeCrossMousePromoSubscriptionHandle? LastCrossMousePromoSubscription { get; private set; }
     public Func<PluginListSnapshot>? OnCurrentPlugins { get; set; }
     public Func<PluginListSnapshot>? OnReloadPlugins { get; set; }
     public Func<string, bool, PluginEnableApproval?, PluginListSnapshot>? OnSetPluginEnabled { get; set; }
     public Func<string, long, string?, PluginRunResult>? OnRunPluginOnPaste { get; set; }
     public Action<string>? OnOpenServicePluginSettings { get; set; }
     public Func<string, PluginListSnapshot>? OnRestartServicePlugin { get; set; }
+    public Func<CrossMousePromoSnapshot>? OnCurrentCrossmousePromo { get; set; }
+    public Func<CrossMousePromoSnapshot>? OnMarkCrossmousePromoShown { get; set; }
+    public Func<bool, CrossMousePromoSnapshot>? OnDismissCrossmousePromo { get; set; }
+    public Func<CrossMousePromoSnapshot>? OnDismissCrossmouseOwnedPrompt { get; set; }
 
     public PluginListSnapshot CurrentPlugins() =>
         OnCurrentPlugins is not null
@@ -975,6 +988,34 @@ internal sealed class FakeHost : ICrossPasteHost
         OnRestartServicePlugin is not null
             ? OnRestartServicePlugin(directoryPath)
             : CurrentPlugins();
+
+    public CrossMousePromoSnapshot CurrentCrossmousePromo() =>
+        OnCurrentCrossmousePromo is not null
+            ? OnCurrentCrossmousePromo()
+            : PluginsStore.DefaultCrossMousePromoSnapshot();
+
+    public ICrossMousePromoSubscriptionHandle SubscribeCrossmousePromo(CrossMousePromoListener listener)
+    {
+        LastCrossMousePromoListener = listener;
+        var handle = new FakeCrossMousePromoSubscriptionHandle();
+        LastCrossMousePromoSubscription = handle;
+        return handle;
+    }
+
+    public CrossMousePromoSnapshot MarkCrossmousePromoShown() =>
+        OnMarkCrossmousePromoShown is not null
+            ? OnMarkCrossmousePromoShown()
+            : CurrentCrossmousePromo();
+
+    public CrossMousePromoSnapshot DismissCrossmousePromo(bool dontShowAgain) =>
+        OnDismissCrossmousePromo is not null
+            ? OnDismissCrossmousePromo(dontShowAgain)
+            : CurrentCrossmousePromo();
+
+    public CrossMousePromoSnapshot DismissCrossmouseOwnedPrompt() =>
+        OnDismissCrossmouseOwnedPrompt is not null
+            ? OnDismissCrossmouseOwnedPrompt()
+            : CurrentCrossmousePromo();
 
     public long? ConsumeDroppedContent(DroppedPastePayload payload)
     {

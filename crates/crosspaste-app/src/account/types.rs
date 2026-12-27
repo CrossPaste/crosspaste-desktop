@@ -113,10 +113,17 @@ pub struct CloudQuota {
 ///
 /// `entitlement_ends_at` is in Unix epoch seconds (`None` for [`CloudPlan::None`],
 /// [`CloudPlan::CloudLifetime`], or before `/v1/account` has been fetched).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// `entitlements` holds informational active plugin/product entitlement IDs reported by
+/// `GET /v1/account` (e.g. `["com.crosspaste.mouse.v1"]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CloudEntitlement {
     pub plan: CloudPlan,
     pub entitlement_ends_at: Option<i64>,
+    pub entitlements: Vec<String>,
+    /// True once `GET /v1/account` has confirmed the account's `entitlements` list (or a
+    /// non-empty list was hydrated from local storage). False for newly signed-in sessions before
+    /// `/v1/account` finishes and for legacy persisted sessions from older builds.
+    pub entitlements_known: bool,
     pub quota: CloudQuota,
     pub used_bytes: i64,
 }
@@ -125,6 +132,24 @@ impl CloudEntitlement {
     pub fn has_cloud(&self) -> bool {
         self.plan.has_cloud_entitlement()
     }
+
+    pub fn has_entitlement(&self, entitlement: &str) -> bool {
+        self.entitlements.iter().any(|item| item == entitlement)
+    }
+}
+
+/// Normalizes informational entitlement IDs by trimming whitespace, dropping blanks, and
+/// deduplicating while preserving wire order.
+pub fn normalize_entitlements(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() || out.iter().any(|existing: &String| existing == trimmed) {
+            continue;
+        }
+        out.push(trimmed.to_owned());
+    }
+    out
 }
 
 /// Device profile submitted when registering or refreshing this machine during sign-in.
@@ -211,6 +236,39 @@ pub struct CloudIdentity {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PluginAssertionRequest {
+    pub plugin_id: String,
+}
+
+/// Short-lived plugin-scoped account assertion returned by `POST /v1/account/plugin-assertion`.
+///
+/// Kept strictly in memory (never persisted to disk) and redacted in `Debug` output.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginAssertionResponse {
+    pub plugin_id: String,
+    pub email: String,
+    pub account_assertion: String,
+    pub expires_in: i64,
+    pub expires_at: i64,
+    pub scope: String,
+}
+
+impl fmt::Debug for PluginAssertionResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PluginAssertionResponse")
+            .field("plugin_id", &self.plugin_id)
+            .field("email", &self.email)
+            .field("account_assertion", &"[REDACTED]")
+            .field("expires_in", &self.expires_in)
+            .field("expires_at", &self.expires_at)
+            .field("scope", &self.scope)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CloudAccount {
     pub account_id: String,
     #[serde(default)]
@@ -219,6 +277,8 @@ pub struct CloudAccount {
     pub plan: CloudPlan,
     #[serde(default)]
     pub entitlement_ends_at: Option<i64>,
+    #[serde(default)]
+    pub entitlements: Vec<String>,
     #[serde(default)]
     pub quota: CloudQuota,
     #[serde(default)]
@@ -295,6 +355,11 @@ pub struct StoredCloudSession {
     pub provider: SignInProvider,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entitlements: Vec<String>,
+    /// True once `GET /v1/account` has hydrated `entitlements` for this session.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub entitlements_known: bool,
     pub last_checked_at: i64,
 }
 
@@ -333,6 +398,7 @@ pub struct CloudFailure {
 impl CloudFailure {
     pub const INVALID_REQUEST: &'static str = "invalid_request";
     pub const UNAUTHORIZED: &'static str = "unauthorized";
+    pub const CONFLICT: &'static str = "conflict";
     pub const RATE_LIMITED: &'static str = "rate_limited";
     pub const DEVICE_MANAGE_FORBIDDEN: &'static str = "device_manage_forbidden";
     pub const ACCOUNT_DELETE_FORBIDDEN: &'static str = "account_delete_forbidden";
@@ -391,6 +457,10 @@ impl CloudFailure {
         self.status == Some(401) || self.code.as_deref() == Some(Self::UNAUTHORIZED)
     }
 
+    pub fn is_conflict(&self) -> bool {
+        self.status == Some(409) || self.code.as_deref() == Some(Self::CONFLICT)
+    }
+
     pub fn is_rate_limited(&self) -> bool {
         self.status == Some(429) || self.code.as_deref() == Some(Self::RATE_LIMITED)
     }
@@ -414,6 +484,10 @@ impl CloudFailure {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_max_devices() -> u32 {
@@ -451,6 +525,7 @@ mod tests {
             ],
             plan: CloudPlan::None,
             entitlement_ends_at: None,
+            entitlements: Vec::new(),
             quota: CloudQuota::default(),
             used_bytes: 0,
             created_at: 0,
@@ -463,6 +538,34 @@ mod tests {
         assert_eq!(
             account.display_email(SignInProvider::Apple).as_deref(),
             Some("google@example.com")
+        );
+    }
+
+    #[test]
+    fn plugin_assertion_response_redacts_jwt_in_debug_and_normalizes_entitlements() {
+        let resp = PluginAssertionResponse {
+            plugin_id: "com.crosspaste.mouse".into(),
+            email: "alice@example.com".into(),
+            account_assertion: "eyJhbGciOiJFUzI1NiJ9.secret-payload.sig".into(),
+            expires_in: 300,
+            expires_at: 1_800_000_000,
+            scope: "license:read license:activate".into(),
+        };
+        let debug = format!("{resp:?}");
+        assert!(!debug.contains("secret-payload"), "{debug}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+
+        assert_eq!(
+            normalize_entitlements(&[
+                " com.crosspaste.mouse.v1 ".into(),
+                "".into(),
+                "com.crosspaste.mouse.v1".into(),
+                "com.crosspaste.other.v1".into(),
+            ]),
+            vec![
+                "com.crosspaste.mouse.v1".to_owned(),
+                "com.crosspaste.other.v1".to_owned(),
+            ]
         );
     }
 }
