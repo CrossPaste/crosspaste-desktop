@@ -33,7 +33,8 @@ use crate::pasteboard::{
 
 use super::active_app::{ActiveAppResolver, LinuxActiveApp};
 use super::mime::{
-    build_contents_from_reader_with_options, build_mime_payloads, is_concealed, is_from_crosspaste,
+    MimeReadResult, build_contents_from_reader_with_options, build_mime_payloads, is_concealed,
+    is_from_crosspaste,
 };
 use super::wayland::{create_nonblocking_pipe, drain_pipe, wake_pipe};
 
@@ -141,6 +142,7 @@ impl Drop for X11SubscriptionGuard {
 }
 
 type MimePayloads = Vec<(String, Vec<u8>)>;
+type SharedMimePayloads = Vec<(String, Arc<Vec<u8>>)>;
 
 enum Command {
     WriteSelection {
@@ -149,7 +151,7 @@ enum Command {
         reply: mpsc::SyncSender<Option<i64>>,
     },
     ReadOwnPayloads {
-        reply: mpsc::SyncSender<Option<MimePayloads>>,
+        reply: mpsc::SyncSender<Option<SharedMimePayloads>>,
     },
     Shutdown,
 }
@@ -405,14 +407,22 @@ impl X11Backend {
         if let Some(own_payloads) = self.read_own_payloads() {
             let max_bytes = options.max_read_bytes;
             let mimes: Vec<String> = own_payloads.iter().map(|(m, _)| m.clone()).collect();
-            let map: HashMap<&str, &[u8]> = own_payloads
-                .iter()
-                .map(|(m, b)| (m.as_str(), b.as_slice()))
-                .collect();
+            let map: HashMap<&str, &Arc<Vec<u8>>> =
+                own_payloads.iter().map(|(m, b)| (m.as_str(), b)).collect();
             return build_contents_from_reader_with_options(&mimes, options, |mime| {
-                map.get(mime)
-                    .filter(|b| b.len() <= max_bytes)
-                    .map(|b| b.to_vec())
+                match map.get(mime) {
+                    Some(bytes) if bytes.len() > max_bytes => {
+                        warn!(
+                            mime,
+                            len = bytes.len(),
+                            max_bytes,
+                            "X11 own clipboard payload exceeded read limit; skipping"
+                        );
+                        MimeReadResult::Oversized
+                    }
+                    Some(bytes) => MimeReadResult::Data(bytes.as_ref().clone()),
+                    None => MimeReadResult::Unavailable,
+                }
             });
         }
 
@@ -452,7 +462,7 @@ impl X11Backend {
         }
     }
 
-    fn read_own_payloads(&self) -> Option<Vec<(String, Vec<u8>)>> {
+    fn read_own_payloads(&self) -> Option<SharedMimePayloads> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.send_command(Command::ReadOwnPayloads { reply: reply_tx })?;
         reply_rx.recv_timeout(CMD_TIMEOUT).ok().flatten()
@@ -546,7 +556,7 @@ fn run_x11_loop(
                         Some(
                             owned_order
                                 .iter()
-                                .map(|(mime, _, bytes)| (mime.clone(), bytes.as_ref().clone()))
+                                .map(|(mime, _, bytes)| (mime.clone(), Arc::clone(bytes)))
                                 .collect(),
                         )
                     };
@@ -1452,36 +1462,51 @@ fn convert_and_read_target(
     property: Atom,
     incr_atom: Atom,
     max_bytes: usize,
-) -> Option<Vec<u8>> {
-    let target = intern_atom(conn, target_name)?;
+) -> MimeReadResult {
+    let Some(target) = intern_atom(conn, target_name) else {
+        return MimeReadResult::Unavailable;
+    };
     let _ = conn.delete_property(window, property);
-    conn.convert_selection(window, clipboard, target, property, x11rb::CURRENT_TIME)
-        .ok()?;
-    conn.flush().ok()?;
+    if conn
+        .convert_selection(window, clipboard, target, property, x11rb::CURRENT_TIME)
+        .is_err()
+        || conn.flush().is_err()
+    {
+        return MimeReadResult::Unavailable;
+    }
 
-    let ev = wait_for_selection_notify(
+    let Some(ev) = wait_for_selection_notify(
         conn,
         window,
         clipboard,
         target,
         property,
         SELECTION_NOTIFY_TIMEOUT,
-    )?;
+    ) else {
+        return MimeReadResult::Unavailable;
+    };
     if ev.property == x11rb::NONE {
-        return None;
+        return MimeReadResult::Unavailable;
     }
 
-    let first = conn
-        .get_property(false, window, ev.property, AtomEnum::ANY, 0, 0)
-        .ok()?
-        .reply()
-        .ok()?;
+    let Ok(cookie) = conn.get_property(false, window, ev.property, AtomEnum::ANY, 0, 0) else {
+        return MimeReadResult::Unavailable;
+    };
+    let Ok(first) = cookie.reply() else {
+        return MimeReadResult::Unavailable;
+    };
     if first.type_ == incr_atom {
         return read_incr_property(conn, window, ev.property, max_bytes);
     }
     if (first.bytes_after as usize) > max_bytes {
+        warn!(
+            target = target_name,
+            len = first.bytes_after,
+            max_bytes,
+            "X11 clipboard payload exceeded read limit; skipping"
+        );
         let _ = conn.delete_property(window, ev.property);
-        return None;
+        return MimeReadResult::Oversized;
     }
 
     read_full_property(conn, window, ev.property, max_bytes)
@@ -1492,42 +1517,54 @@ fn read_full_property(
     window: Window,
     property: Atom,
     max_bytes: usize,
-) -> Option<Vec<u8>> {
+) -> MimeReadResult {
     let mut out = Vec::new();
     let mut offset_longs = 0u32;
     let chunk_longs: u32 = (4 * 1024 * 1024) / 4;
 
     loop {
-        let reply = conn
-            .get_property(
-                false,
-                window,
-                property,
-                AtomEnum::ANY,
-                offset_longs,
-                chunk_longs,
-            )
-            .ok()?
-            .reply()
-            .ok()?;
+        let Ok(cookie) = conn.get_property(
+            false,
+            window,
+            property,
+            AtomEnum::ANY,
+            offset_longs,
+            chunk_longs,
+        ) else {
+            return MimeReadResult::Unavailable;
+        };
+        let Ok(reply) = cookie.reply() else {
+            return MimeReadResult::Unavailable;
+        };
 
         if reply.format != 8 || reply.value.is_empty() {
             break;
         }
         if out.len().saturating_add(reply.value.len()) > max_bytes {
+            warn!(
+                len = out.len().saturating_add(reply.value.len()),
+                max_bytes, "X11 clipboard payload exceeded read limit; aborting read"
+            );
             let _ = conn.delete_property(window, property);
-            return None;
+            return MimeReadResult::Oversized;
         }
         let chunk_len = reply.value.len();
         out.extend_from_slice(&reply.value);
-        offset_longs = offset_longs.saturating_add(u32::try_from(chunk_len.div_ceil(4)).ok()?);
+        let Ok(advance) = u32::try_from(chunk_len.div_ceil(4)) else {
+            return MimeReadResult::Unavailable;
+        };
+        offset_longs = offset_longs.saturating_add(advance);
         if reply.bytes_after == 0 {
             break;
         }
     }
 
     let _ = conn.delete_property(window, property);
-    if out.is_empty() { None } else { Some(out) }
+    if out.is_empty() {
+        MimeReadResult::Unavailable
+    } else {
+        MimeReadResult::Data(out)
+    }
 }
 
 fn read_incr_property(
@@ -1535,10 +1572,11 @@ fn read_incr_property(
     window: Window,
     property: Atom,
     max_bytes: usize,
-) -> Option<Vec<u8>> {
+) -> MimeReadResult {
     // Deleting the INCR property signals the owner to send the first chunk.
-    conn.delete_property(window, property).ok()?;
-    conn.flush().ok()?;
+    if conn.delete_property(window, property).is_err() || conn.flush().is_err() {
+        return MimeReadResult::Unavailable;
+    }
 
     let mut out = Vec::new();
     loop {
@@ -1546,15 +1584,23 @@ fn read_incr_property(
         let arrived = wait_for_property_new_value(conn, window, property, deadline);
         if !arrived {
             let _ = conn.delete_property(window, property);
-            return None;
+            return MimeReadResult::Unavailable;
         }
         let remaining = max_bytes.saturating_sub(out.len());
-        let chunk = read_full_property_allow_empty(conn, window, property, remaining)?;
+        let chunk = match read_full_property_allow_empty(conn, window, property, remaining) {
+            MimeReadResult::Data(chunk) => chunk,
+            MimeReadResult::Oversized => return MimeReadResult::Oversized,
+            MimeReadResult::Unavailable => return MimeReadResult::Unavailable,
+        };
         if chunk.is_empty() {
-            return if out.is_empty() { None } else { Some(out) };
+            return if out.is_empty() {
+                MimeReadResult::Unavailable
+            } else {
+                MimeReadResult::Data(out)
+            };
         }
         if out.len().saturating_add(chunk.len()) > max_bytes {
-            return None;
+            return MimeReadResult::Oversized;
         }
         out.extend_from_slice(&chunk);
     }
@@ -1565,40 +1611,49 @@ fn read_full_property_allow_empty(
     window: Window,
     property: Atom,
     max_bytes: usize,
-) -> Option<Vec<u8>> {
+) -> MimeReadResult {
     let mut out = Vec::new();
     let mut offset_longs = 0u32;
     let chunk_longs: u32 = (4 * 1024 * 1024) / 4;
     loop {
-        let reply = conn
-            .get_property(
-                false,
-                window,
-                property,
-                AtomEnum::ANY,
-                offset_longs,
-                chunk_longs,
-            )
-            .ok()?
-            .reply()
-            .ok()?;
+        let Ok(cookie) = conn.get_property(
+            false,
+            window,
+            property,
+            AtomEnum::ANY,
+            offset_longs,
+            chunk_longs,
+        ) else {
+            return MimeReadResult::Unavailable;
+        };
+        let Ok(reply) = cookie.reply() else {
+            return MimeReadResult::Unavailable;
+        };
         if reply.format != 8 || reply.value.is_empty() {
             break;
         }
         if out.len().saturating_add(reply.value.len()) > max_bytes {
+            warn!(
+                len = out.len().saturating_add(reply.value.len()),
+                max_bytes, "X11 INCR clipboard payload exceeded read limit; aborting read"
+            );
             let _ = conn.delete_property(window, property);
-            return None;
+            let _ = conn.flush();
+            return MimeReadResult::Oversized;
         }
         let chunk_len = reply.value.len();
         out.extend_from_slice(&reply.value);
-        offset_longs = offset_longs.saturating_add(u32::try_from(chunk_len.div_ceil(4)).ok()?);
+        let Ok(advance) = u32::try_from(chunk_len.div_ceil(4)) else {
+            return MimeReadResult::Unavailable;
+        };
+        offset_longs = offset_longs.saturating_add(advance);
         if reply.bytes_after == 0 {
             break;
         }
     }
     let _ = conn.delete_property(window, property);
     let _ = conn.flush();
-    Some(out)
+    MimeReadResult::Data(out)
 }
 
 fn matches_selection_notify(

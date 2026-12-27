@@ -35,8 +35,8 @@ use crate::pasteboard::{
 
 use super::active_app::{ActiveAppResolver, LinuxActiveApp};
 use super::mime::{
-    build_contents_from_reader_with_options, build_mime_payloads, is_concealed, is_from_crosspaste,
-    normalize_mime,
+    MimeReadResult, build_contents_from_reader_with_options, build_mime_payloads, is_concealed,
+    is_from_crosspaste, normalize_mime,
 };
 
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -132,7 +132,7 @@ enum Command {
 }
 
 enum ReadMimeReply {
-    Inline(Vec<u8>),
+    Inline(Arc<Vec<u8>>),
     Pipe(OwnedFd),
     Unavailable,
 }
@@ -331,14 +331,22 @@ impl WaylandBackend {
         expected_change_count: i64,
         mime_type: &str,
         max_bytes: usize,
-    ) -> Option<Vec<u8>> {
+    ) -> MimeReadResult {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.send_command(Command::ReadMime {
-            expected_change_count,
-            mime_type: mime_type.to_owned(),
-            reply: reply_tx,
-        })?;
-        match reply_rx.recv_timeout(CMD_TIMEOUT).ok()? {
+        if self
+            .send_command(Command::ReadMime {
+                expected_change_count,
+                mime_type: mime_type.to_owned(),
+                reply: reply_tx,
+            })
+            .is_none()
+        {
+            return MimeReadResult::Unavailable;
+        }
+        let Ok(reply) = reply_rx.recv_timeout(CMD_TIMEOUT) else {
+            return MimeReadResult::Unavailable;
+        };
+        match reply {
             ReadMimeReply::Inline(bytes) => {
                 if bytes.len() > max_bytes {
                     warn!(
@@ -347,13 +355,13 @@ impl WaylandBackend {
                         max_bytes,
                         "Wayland inline clipboard payload exceeded read limit; skipping"
                     );
-                    None
+                    MimeReadResult::Oversized
                 } else {
-                    Some(bytes)
+                    MimeReadResult::Data(bytes.as_ref().clone())
                 }
             }
             ReadMimeReply::Pipe(fd) => read_fd_with_timeout(fd, READ_TIMEOUT, max_bytes),
-            ReadMimeReply::Unavailable => None,
+            ReadMimeReply::Unavailable => MimeReadResult::Unavailable,
         }
     }
 
@@ -947,7 +955,7 @@ impl WaylandState {
                 .get(source_id)
                 .and_then(|src| src.payloads.get(mime_type))
                 .map_or(ReadMimeReply::Unavailable, |data| {
-                    ReadMimeReply::Inline(data.as_ref().clone())
+                    ReadMimeReply::Inline(Arc::clone(data))
                 }),
             ReadMimeTarget::ExternalOffer(expected_offer_id) => {
                 let Some(offer) = self
@@ -1413,7 +1421,7 @@ pub(crate) fn drain_pipe(fd: &OwnedFd) {
     }
 }
 
-fn read_fd_with_timeout(fd: OwnedFd, timeout: Duration, max_bytes: usize) -> Option<Vec<u8>> {
+fn read_fd_with_timeout(fd: OwnedFd, timeout: Duration, max_bytes: usize) -> MimeReadResult {
     let deadline = Instant::now() + timeout;
     let raw_fd = fd.as_raw_fd();
     let mut file = std::fs::File::from(fd);
@@ -1421,7 +1429,9 @@ fn read_fd_with_timeout(fd: OwnedFd, timeout: Duration, max_bytes: usize) -> Opt
     let mut buf = [0u8; 16 * 1024];
 
     loop {
-        let remaining = deadline.checked_duration_since(Instant::now())?;
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return MimeReadResult::Unavailable;
+        };
         let timeout_ms = i32::try_from(remaining.as_millis().min(i32::MAX as u128)).unwrap_or(1000);
         let mut pfd = libc::pollfd {
             fd: raw_fd,
@@ -1434,24 +1444,24 @@ fn read_fd_with_timeout(fd: OwnedFd, timeout: Duration, max_bytes: usize) -> Opt
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return None;
+            return MimeReadResult::Unavailable;
         }
         if rc == 0 {
-            return None;
+            return MimeReadResult::Unavailable;
         }
 
         match file.read(&mut buf) {
-            Ok(0) => return Some(out),
+            Ok(0) => return MimeReadResult::Data(out),
             Ok(n) => {
                 if out.len().saturating_add(n) > max_bytes {
                     warn!("Wayland clipboard payload exceeded {max_bytes} bytes; aborting read");
-                    return None;
+                    return MimeReadResult::Oversized;
                 }
                 out.extend_from_slice(&buf[..n]);
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+            Err(_) => return MimeReadResult::Unavailable,
         }
     }
 }
@@ -1974,11 +1984,39 @@ mod tests {
             write_fd_with_timeout(write_fd, &payload, Duration::from_secs(5))
         });
 
-        let received = read_fd_with_timeout(read_fd, Duration::from_secs(5), 4 * 1024 * 1024)
-            .expect("reader should receive complete payload");
+        let received = match read_fd_with_timeout(read_fd, Duration::from_secs(5), 4 * 1024 * 1024)
+        {
+            MimeReadResult::Data(bytes) => bytes,
+            other => panic!("reader should receive complete payload, got {other:?}"),
+        };
         assert!(writer.join().unwrap());
         assert_eq!(received.len(), expected.len());
         assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn read_fd_with_timeout_reports_oversized_distinctly_from_unavailable() {
+        let (read_fd, write_fd) = create_nonblocking_pipe().unwrap();
+        let payload = vec![0xABu8; 64];
+        let writer = thread::spawn(move || {
+            let _ = write_fd_with_timeout(write_fd, &payload, Duration::from_secs(2));
+        });
+        assert_eq!(
+            read_fd_with_timeout(read_fd, Duration::from_secs(2), 32),
+            MimeReadResult::Oversized
+        );
+        let _ = writer.join();
+
+        let (read_fd, write_fd) = create_nonblocking_pipe().unwrap();
+        let exact = vec![0xCDu8; 32];
+        let expected = exact.clone();
+        let writer =
+            thread::spawn(move || write_fd_with_timeout(write_fd, &exact, Duration::from_secs(2)));
+        assert_eq!(
+            read_fd_with_timeout(read_fd, Duration::from_secs(2), 32),
+            MimeReadResult::Data(expected)
+        );
+        assert!(writer.join().unwrap());
     }
 
     #[test]
