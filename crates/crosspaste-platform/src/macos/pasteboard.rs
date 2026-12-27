@@ -17,6 +17,7 @@ use objc2_app_kit::{
     NSPasteboard, NSPasteboardItem, NSPasteboardWriting, NSRunningApplication, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSBundle, NSData, NSDictionary, NSString, NSURL};
+use tracing::warn;
 
 use crate::image::ImageWriter;
 use crate::macos::carbon_pasteboard;
@@ -91,9 +92,41 @@ fn item_types(item: &NSPasteboardItem) -> Vec<String> {
     item.types().iter().map(|t| t.to_string()).collect()
 }
 
-fn item_data(item: &NSPasteboardItem, data_type: &str) -> Option<Vec<u8>> {
-    item.dataForType(&NSString::from_str(data_type))
-        .map(|data| data.to_vec())
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedRead {
+    Missing,
+    Oversized,
+    Data(Vec<u8>),
+}
+
+fn copy_nsdata_bounded(data: &NSData, data_type: &str, max_bytes: usize) -> BoundedRead {
+    let len = data.len();
+    if len > max_bytes {
+        warn!(
+            data_type,
+            len, max_bytes, "macOS pasteboard payload exceeded read limit; skipping"
+        );
+        return BoundedRead::Oversized;
+    }
+    let mut out = Vec::new();
+    if out.try_reserve_exact(len).is_err() {
+        warn!(
+            data_type,
+            len, "macOS pasteboard payload allocation failed; skipping"
+        );
+        return BoundedRead::Oversized;
+    }
+    // SAFETY: `out` is pre-allocated for `len` bytes so no allocation runs while the `NSData`
+    // slice is alive, and `NSPasteboardItem::dataForType` returns an immutable `NSData`.
+    out.extend_from_slice(unsafe { data.as_bytes_unchecked() });
+    BoundedRead::Data(out)
+}
+
+fn item_data_bounded(item: &NSPasteboardItem, data_type: &str, max_bytes: usize) -> BoundedRead {
+    let Some(data) = item.dataForType(&NSString::from_str(data_type)) else {
+        return BoundedRead::Missing;
+    };
+    copy_nsdata_bounded(&data, data_type, max_bytes)
 }
 
 /// UTF-16 plain text in the byte order a byte-order mark gives, native order without one.
@@ -103,29 +136,52 @@ fn decode_utf16(bytes: &[u8]) -> String {
         [0xFF, 0xFE, rest @ ..] => (rest, false),
         _ => (bytes, cfg!(target_endian = "big")),
     };
-    let units: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&pair| {
-            if big_endian {
-                u16::from_be_bytes(pair)
-            } else {
-                u16::from_le_bytes(pair)
-            }
-        })
-        .collect();
-    String::from_utf16_lossy(&units)
+    char::decode_utf16(bytes.as_chunks::<2>().0.iter().map(|&pair| {
+        if big_endian {
+            u16::from_be_bytes(pair)
+        } else {
+            u16::from_le_bytes(pair)
+        }
+    }))
+    .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+    .collect()
 }
 
-fn item_text(item: &NSPasteboardItem, types: &[String]) -> Option<String> {
+enum BoundedText {
+    Missing,
+    Oversized,
+    Text(String),
+}
+
+fn item_text(
+    item: &NSPasteboardItem,
+    types: &[String],
+    remaining_utf8_bytes: usize,
+    max_raw_bytes: usize,
+) -> BoundedText {
     if types.iter().any(|t| t == UTF8_TEXT) {
-        return item_data(item, UTF8_TEXT).map(|data| String::from_utf8_lossy(&data).into_owned());
+        return match item_data_bounded(item, UTF8_TEXT, remaining_utf8_bytes.min(max_raw_bytes)) {
+            BoundedRead::Data(data) => {
+                BoundedText::Text(String::from_utf8_lossy(&data).into_owned())
+            }
+            BoundedRead::Oversized => BoundedText::Oversized,
+            BoundedRead::Missing => BoundedText::Missing,
+        };
     }
     if types.iter().any(|t| t == UTF16_TEXT) {
-        return item_data(item, UTF16_TEXT).map(|data| decode_utf16(&data));
+        // Each UTF-16 code unit encodes at least one UTF-8 byte (plus an optional 2-byte BOM),
+        // while raw payload copies remain hard-capped by `max_raw_bytes`.
+        let utf16_raw_limit = remaining_utf8_bytes
+            .saturating_mul(2)
+            .saturating_add(2)
+            .min(max_raw_bytes);
+        return match item_data_bounded(item, UTF16_TEXT, utf16_raw_limit) {
+            BoundedRead::Data(data) => BoundedText::Text(decode_utf16(&data)),
+            BoundedRead::Oversized => BoundedText::Oversized,
+            BoundedRead::Missing => BoundedText::Missing,
+        };
     }
-    None
+    BoundedText::Missing
 }
 
 /// The URL as `NSURL` reads it: AppKit percent-encodes what a URL cannot hold (a space). Text
@@ -179,12 +235,15 @@ fn file_path_and_url(data: &[u8]) -> Option<(PathBuf, Option<String>)> {
 }
 
 /// The item's PNG, else TIFF, else HEIF/HEIC (used natively by Apple Keynote shapes), when
-/// ImageIO decodes it.
-fn item_image(item: &NSPasteboardItem, types: &[String]) -> Option<Vec<u8>> {
+/// within `max_bytes` and ImageIO decodes it.
+fn item_image(item: &NSPasteboardItem, types: &[String], max_bytes: usize) -> Option<Vec<u8>> {
     [PNG, TIFF, HEIF, HEIC]
         .into_iter()
         .filter(|t| types.iter().any(|have| have == t))
-        .filter_map(|t| item_data(item, t))
+        .filter_map(|t| match item_data_bounded(item, t, max_bytes) {
+            BoundedRead::Data(data) => Some(data),
+            BoundedRead::Missing | BoundedRead::Oversized => None,
+        })
         .find(|data| super::image::decode(data).is_some())
 }
 
@@ -314,13 +373,17 @@ impl Pasteboard for MacosPasteboard {
 
     fn read_with_options(&self, options: PasteboardReadOptions) -> Option<PasteboardSnapshot> {
         autoreleasepool(|_| {
+            let max_bytes = options.max_read_bytes;
             let items = self.pasteboard().pasteboardItems()?;
             let mut has_type = false;
             let mut skipped_image = false;
             let mut has_carbon_native = false;
             let mut has_wps_rtf = false;
             let mut texts = Vec::new();
+            let mut total_text_bytes: usize = 0;
+            let mut text_overflowed = false;
             let (mut html, mut rtf, mut url, mut image) = (None, None, None, None);
+            let (mut html_oversized, mut rtf_oversized, mut url_oversized) = (false, false, false);
             let (mut files, mut file_url) = (Vec::new(), None);
             for item in items.iter() {
                 let types = item_types(&item);
@@ -335,22 +398,73 @@ impl Pasteboard for MacosPasteboard {
                 if !has_wps_rtf && types.iter().any(|t| is_macos_wps_rtf_flavor(t)) {
                     has_wps_rtf = true;
                 }
-                if let Some(text) = item_text(&item, &types) {
-                    texts.push(text);
+                if !text_overflowed && types.iter().any(|t| t == UTF8_TEXT || t == UTF16_TEXT) {
+                    let sep = usize::from(!texts.is_empty());
+                    match max_bytes.checked_sub(total_text_bytes.saturating_add(sep)) {
+                        Some(remaining) => match item_text(&item, &types, remaining, max_bytes) {
+                            BoundedText::Text(text) => {
+                                let new_total = total_text_bytes
+                                    .saturating_add(sep)
+                                    .saturating_add(text.len());
+                                if new_total > max_bytes {
+                                    warn!(
+                                        len = new_total,
+                                        max_bytes,
+                                        "macOS pasteboard combined text exceeded read limit; skipping"
+                                    );
+                                    texts.clear();
+                                    text_overflowed = true;
+                                } else {
+                                    total_text_bytes = new_total;
+                                    texts.push(text);
+                                }
+                            }
+                            BoundedText::Oversized => {
+                                texts.clear();
+                                text_overflowed = true;
+                            }
+                            BoundedText::Missing => {}
+                        },
+                        None => {
+                            warn!(
+                                max_bytes,
+                                "macOS pasteboard combined text exceeded read limit; skipping"
+                            );
+                            texts.clear();
+                            text_overflowed = true;
+                        }
+                    }
                 }
                 let has = |data_type: &str| types.iter().any(|t| t == data_type);
-                if html.is_none() && has(HTML) {
-                    html = item_data(&item, HTML).map(|d| String::from_utf8_lossy(&d).into_owned());
+                if html.is_none() && !html_oversized && has(HTML) {
+                    match item_data_bounded(&item, HTML, max_bytes) {
+                        BoundedRead::Data(d) => {
+                            html = Some(String::from_utf8_lossy(&d).into_owned());
+                        }
+                        BoundedRead::Oversized => html_oversized = true,
+                        BoundedRead::Missing => {}
+                    }
                 }
-                if rtf.is_none() && has(RTF) {
-                    rtf = item_data(&item, RTF).map(|d| String::from_utf8_lossy(&d).into_owned());
+                if rtf.is_none() && !rtf_oversized && has(RTF) {
+                    match item_data_bounded(&item, RTF, max_bytes) {
+                        BoundedRead::Data(d) => {
+                            rtf = Some(String::from_utf8_lossy(&d).into_owned());
+                        }
+                        BoundedRead::Oversized => rtf_oversized = true,
+                        BoundedRead::Missing => {}
+                    }
                 }
-                if url.is_none() && has(URL) {
-                    url = item_data(&item, URL)
-                        .and_then(|d| normalize_url(&String::from_utf8_lossy(&d)));
+                if url.is_none() && !url_oversized && has(URL) {
+                    match item_data_bounded(&item, URL, max_bytes) {
+                        BoundedRead::Data(d) => {
+                            url = normalize_url(&String::from_utf8_lossy(&d));
+                        }
+                        BoundedRead::Oversized => url_oversized = true,
+                        BoundedRead::Missing => {}
+                    }
                 }
                 if has(FILE_URL)
-                    && let Some(data) = item_data(&item, FILE_URL)
+                    && let BoundedRead::Data(data) = item_data_bounded(&item, FILE_URL, max_bytes)
                     && let Some((path, path_url)) = file_path_and_url(&data)
                 {
                     if file_url.is_none() {
@@ -360,7 +474,7 @@ impl Pasteboard for MacosPasteboard {
                 }
                 if options.include_image {
                     if image.is_none() {
-                        image = item_image(&item, &types);
+                        image = item_image(&item, &types, max_bytes);
                     }
                 } else if has_image_type(&types) {
                     skipped_image = true;
@@ -369,7 +483,7 @@ impl Pasteboard for MacosPasteboard {
             if !has_type {
                 return None;
             }
-            let need_rtf_fallback = rtf.is_none() && has_wps_rtf;
+            let need_rtf_fallback = rtf.is_none() && !rtf_oversized && has_wps_rtf;
             let has_standard_non_file =
                 html.is_some() || rtf.is_some() || !texts.is_empty() || image.is_some();
             let read_native = files.is_empty()
@@ -380,6 +494,7 @@ impl Pasteboard for MacosPasteboard {
                     self.name.as_deref(),
                     read_native,
                     need_rtf_fallback,
+                    max_bytes,
                 );
                 if rtf.is_none() {
                     rtf = carbon.rtf_fallback;
@@ -643,7 +758,13 @@ impl Pasteboard for MacosPasteboard {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    /// Serializes tests calling Carbon HIServices `Pasteboard*` APIs, which share process-global
+    /// state with AppKit's pasteboard cache.
+    static CARBON_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     impl MacosPasteboard {
         /// Replaces the content with these items, each a list of (type, data), and returns the new
@@ -1024,6 +1145,7 @@ mod tests {
         let png = super::super::image::tests_support::sample("png");
         let skip_image = PasteboardReadOptions {
             include_image: false,
+            ..PasteboardReadOptions::default()
         };
 
         with_pasteboard(|pasteboard| {
@@ -1070,6 +1192,7 @@ mod tests {
 
     #[test]
     fn carbon_roundtrips_wps_non_uti_flavors_iwork_bundle_and_wps_rtf_fallback() {
+        let _carbon_lock = CARBON_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let png = super::super::image::tests_support::sample("png");
         let gvml = b"PK\x03\x04wps-gvml-shape-payload";
 
@@ -1172,6 +1295,176 @@ mod tests {
                 rtf_read
                     .representations
                     .contains(&Representation::Rtf("{\\rtf1\\ansi hello}".into()))
+            );
+        });
+    }
+
+    #[test]
+    fn read_options_rejects_oversized_payloads_before_copying() {
+        let png = super::super::image::tests_support::sample("png");
+        assert!(png.len() > 32, "sample PNG should exceed 32-byte test cap");
+
+        with_pasteboard(|pasteboard| {
+            // 1. All representations over the limit return an empty snapshot (not None, so capture
+            //    does not enter the empty-clipboard retry loop).
+            pasteboard
+                .set_items(&[vec![
+                    entry(UTF8_TEXT, &[b'a'; 128]),
+                    entry(HTML, &[b'b'; 128]),
+                    entry(RTF, &[b'c'; 128]),
+                    entry(
+                        URL,
+                        format!("https://example.com/{}", "x".repeat(128)).as_bytes(),
+                    ),
+                    entry(PNG, &png),
+                ]])
+                .unwrap();
+            let tight = PasteboardReadOptions {
+                include_image: true,
+                max_read_bytes: 32,
+            };
+            let snapshot = pasteboard
+                .read_with_options(tight)
+                .expect("oversized pasteboard should return empty snapshot, not None");
+            assert!(snapshot.contents.representations.is_empty());
+
+            // 2. Exact boundary: len == max_read_bytes is accepted; len == max_read_bytes + 1 is rejected.
+            pasteboard
+                .set_items(&[vec![
+                    entry(UTF8_TEXT, &[b'x'; 32]),
+                    entry(HTML, &[b'y'; 33]),
+                    entry(RTF, b"{\\rtf1 ok}"),
+                ]])
+                .unwrap();
+            let boundary = pasteboard.read_with_options(tight).unwrap();
+            assert_eq!(
+                boundary.contents.representations,
+                vec![
+                    Representation::Rtf("{\\rtf1 ok}".into()),
+                    Representation::Text("x".repeat(32)),
+                ]
+            );
+
+            // 3. UTF-16 text over raw byte limit is rejected (test both on a standalone
+            //    NSPasteboardItem without AppKit's auto-synthesized UTF-8 conversion and on the
+            //    pasteboard with a string whose UTF-8 representation also exceeds the cap).
+            let utf16_17_chars: Vec<u8> = "abcdefghijklmnopq"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            assert_eq!(utf16_17_chars.len(), 34);
+            autoreleasepool(|_| {
+                let item = NSPasteboardItem::new();
+                item.setData_forType(
+                    &NSData::with_bytes(&utf16_17_chars),
+                    &NSString::from_str(UTF16_TEXT),
+                );
+                let types = item_types(&item);
+                assert!(matches!(
+                    item_text(&item, &types, 32, 32),
+                    BoundedText::Oversized
+                ));
+                assert!(matches!(
+                    item_text(&item, &types, 34, 34),
+                    BoundedText::Text(ref t) if t == "abcdefghijklmnopq"
+                ));
+            });
+            let utf16_33_chars: Vec<u8> = "a"
+                .repeat(33)
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            pasteboard
+                .set_items(&[vec![entry(UTF16_TEXT, &utf16_33_chars)]])
+                .unwrap();
+            assert!(
+                pasteboard
+                    .read_with_options(tight)
+                    .unwrap()
+                    .contents
+                    .representations
+                    .is_empty()
+            );
+
+            // 4. Multi-item cumulative text overflow drops the whole Text representation rather
+            //    than silently returning truncated partial text.
+            pasteboard
+                .set_items(&[
+                    vec![entry(UTF8_TEXT, b"12345")],
+                    vec![entry(UTF8_TEXT, b"67890")],
+                ])
+                .unwrap();
+            let limit_10 = PasteboardReadOptions {
+                include_image: true,
+                max_read_bytes: 10,
+            };
+            assert!(
+                pasteboard
+                    .read_with_options(limit_10)
+                    .unwrap()
+                    .contents
+                    .representations
+                    .is_empty(),
+                "5 + 1 ('\\n') + 5 = 11 bytes must reject combined text at limit 10"
+            );
+            let limit_11 = PasteboardReadOptions {
+                include_image: true,
+                max_read_bytes: 11,
+            };
+            assert_eq!(
+                pasteboard
+                    .read_with_options(limit_11)
+                    .unwrap()
+                    .contents
+                    .representations,
+                vec![Representation::Text("12345\n67890".into())]
+            );
+
+            // 5. Carbon WPS RTF fallback respects max_read_bytes, and oversized `public.rtf` does
+            //    not silently fall back to Carbon WPS RTF.
+            let _carbon_lock = CARBON_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = pasteboard.change_count();
+            let big_rtf = format!("{{\\rtf1 {}}}", "z".repeat(64));
+            assert!(carbon_pasteboard::write_single_item(
+                pasteboard.name.as_deref(),
+                &[
+                    ("com.trolltech.anymime.Rich Text Format", big_rtf.as_bytes()),
+                    (UTF8_TEXT, b"small"),
+                ],
+            ));
+            let wps_over = pasteboard.read_with_options(tight).unwrap();
+            assert_eq!(
+                wps_over.contents.representations,
+                vec![Representation::Text("small".into())]
+            );
+
+            assert!(carbon_pasteboard::write_single_item(
+                pasteboard.name.as_deref(),
+                &[
+                    (RTF, big_rtf.as_bytes()),
+                    ("com.trolltech.anymime.Rich Text Format", b"{\\rtf1 tiny}"),
+                    (UTF8_TEXT, b"small"),
+                ],
+            ));
+            let rtf_no_fallback = pasteboard.read_with_options(tight).unwrap();
+            assert_eq!(
+                rtf_no_fallback.contents.representations,
+                vec![Representation::Text("small".into())]
+            );
+        });
+    }
+
+    #[test]
+    fn pasteboard_rejects_image_pixel_bomb_while_keeping_companion_text() {
+        let bomb_png = super::super::image::tests_support::valid_zero_png(16_385, 16_384);
+        with_pasteboard(|pasteboard| {
+            pasteboard
+                .set_items(&[vec![entry(PNG, &bomb_png), entry(UTF8_TEXT, b"caption")]])
+                .unwrap();
+            let contents = pasteboard.read().expect("companion text should still read");
+            assert_eq!(
+                contents.representations,
+                vec![Representation::Text("caption".into())]
             );
         });
     }

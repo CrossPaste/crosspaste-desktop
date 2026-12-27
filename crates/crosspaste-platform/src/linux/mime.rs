@@ -597,6 +597,7 @@ mod tests {
             &mixed,
             PasteboardReadOptions {
                 include_image: false,
+                ..PasteboardReadOptions::default()
             },
             |mime| match mime {
                 "image/png" => {

@@ -42,7 +42,6 @@ use super::mime::{
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 const SEND_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 const CMD_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CONCURRENT_SENDS: usize = 32;
 const MAX_PENDING_OWN_ECHOES: usize = 32;
 const WAYLAND_ECHO_TOKEN_MIME_PREFIX: &str = "application/x-crosspaste-wayland-echo-";
@@ -287,8 +286,9 @@ impl WaylandBackend {
             return None;
         }
 
+        let max_bytes = options.max_read_bytes;
         let snapshot = build_contents_from_reader_with_options(&mime_types, options, |mime| {
-            self.read_mime(expected_change_count, mime)
+            self.read_mime(expected_change_count, mime, max_bytes)
         })?;
 
         // Discard if a newer selection replaced this one mid-read.
@@ -326,7 +326,12 @@ impl WaylandBackend {
         }
     }
 
-    fn read_mime(&self, expected_change_count: i64, mime_type: &str) -> Option<Vec<u8>> {
+    fn read_mime(
+        &self,
+        expected_change_count: i64,
+        mime_type: &str,
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.send_command(Command::ReadMime {
             expected_change_count,
@@ -334,8 +339,20 @@ impl WaylandBackend {
             reply: reply_tx,
         })?;
         match reply_rx.recv_timeout(CMD_TIMEOUT).ok()? {
-            ReadMimeReply::Inline(bytes) => Some(bytes),
-            ReadMimeReply::Pipe(fd) => read_fd_with_timeout(fd, READ_TIMEOUT, MAX_READ_BYTES),
+            ReadMimeReply::Inline(bytes) => {
+                if bytes.len() > max_bytes {
+                    warn!(
+                        mime_type,
+                        len = bytes.len(),
+                        max_bytes,
+                        "Wayland inline clipboard payload exceeded read limit; skipping"
+                    );
+                    None
+                } else {
+                    Some(bytes)
+                }
+            }
+            ReadMimeReply::Pipe(fd) => read_fd_with_timeout(fd, READ_TIMEOUT, max_bytes),
             ReadMimeReply::Unavailable => None,
         }
     }

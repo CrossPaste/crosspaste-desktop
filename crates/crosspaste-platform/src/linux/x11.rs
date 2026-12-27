@@ -44,7 +44,6 @@ const PROBE_NOTIFY_TIMEOUT: Duration = Duration::from_millis(200);
 const PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 const SELECTION_NOTIFY_TIMEOUT: Duration = Duration::from_millis(1000);
 const INCR_CHUNK_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
 /// Fallback chunk size for outgoing `INCR` transfers (256 KiB).
 const OUTGOING_INCR_CHUNK_BYTES: usize = 256 * 1024;
 /// Fallback polling interval when the XFixes extension is unavailable.
@@ -404,13 +403,16 @@ impl X11Backend {
         // If we are the current CLIPBOARD owner, read directly from our in-memory payloads to
         // avoid unnecessary X11 round trips.
         if let Some(own_payloads) = self.read_own_payloads() {
+            let max_bytes = options.max_read_bytes;
             let mimes: Vec<String> = own_payloads.iter().map(|(m, _)| m.clone()).collect();
             let map: HashMap<&str, &[u8]> = own_payloads
                 .iter()
                 .map(|(m, b)| (m.as_str(), b.as_slice()))
                 .collect();
             return build_contents_from_reader_with_options(&mimes, options, |mime| {
-                map.get(mime).map(|b| b.to_vec())
+                map.get(mime)
+                    .filter(|b| b.len() <= max_bytes)
+                    .map(|b| b.to_vec())
             });
         }
 
@@ -1237,6 +1239,7 @@ fn read_external_clipboard(
                 timestamp: timestamp_before,
             };
 
+            let max_bytes = options.max_read_bytes;
             let read_result =
                 build_contents_from_reader_with_options(&targets, options, |target_name| {
                     convert_and_read_target(
@@ -1246,6 +1249,7 @@ fn read_external_clipboard(
                         target_name,
                         data_prop,
                         incr_atom,
+                        max_bytes,
                     )
                 });
 
@@ -1447,6 +1451,7 @@ fn convert_and_read_target(
     target_name: &str,
     property: Atom,
     incr_atom: Atom,
+    max_bytes: usize,
 ) -> Option<Vec<u8>> {
     let target = intern_atom(conn, target_name)?;
     let _ = conn.delete_property(window, property);
@@ -1472,13 +1477,22 @@ fn convert_and_read_target(
         .reply()
         .ok()?;
     if first.type_ == incr_atom {
-        return read_incr_property(conn, window, ev.property);
+        return read_incr_property(conn, window, ev.property, max_bytes);
+    }
+    if (first.bytes_after as usize) > max_bytes {
+        let _ = conn.delete_property(window, ev.property);
+        return None;
     }
 
-    read_full_property(conn, window, ev.property)
+    read_full_property(conn, window, ev.property, max_bytes)
 }
 
-fn read_full_property(conn: &RustConnection, window: Window, property: Atom) -> Option<Vec<u8>> {
+fn read_full_property(
+    conn: &RustConnection,
+    window: Window,
+    property: Atom,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut offset_longs = 0u32;
     let chunk_longs: u32 = (4 * 1024 * 1024) / 4;
@@ -1500,7 +1514,7 @@ fn read_full_property(conn: &RustConnection, window: Window, property: Atom) -> 
         if reply.format != 8 || reply.value.is_empty() {
             break;
         }
-        if out.len().saturating_add(reply.value.len()) > MAX_READ_BYTES {
+        if out.len().saturating_add(reply.value.len()) > max_bytes {
             let _ = conn.delete_property(window, property);
             return None;
         }
@@ -1516,7 +1530,12 @@ fn read_full_property(conn: &RustConnection, window: Window, property: Atom) -> 
     if out.is_empty() { None } else { Some(out) }
 }
 
-fn read_incr_property(conn: &RustConnection, window: Window, property: Atom) -> Option<Vec<u8>> {
+fn read_incr_property(
+    conn: &RustConnection,
+    window: Window,
+    property: Atom,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
     // Deleting the INCR property signals the owner to send the first chunk.
     conn.delete_property(window, property).ok()?;
     conn.flush().ok()?;
@@ -1529,11 +1548,12 @@ fn read_incr_property(conn: &RustConnection, window: Window, property: Atom) -> 
             let _ = conn.delete_property(window, property);
             return None;
         }
-        let chunk = read_full_property_allow_empty(conn, window, property)?;
+        let remaining = max_bytes.saturating_sub(out.len());
+        let chunk = read_full_property_allow_empty(conn, window, property, remaining)?;
         if chunk.is_empty() {
             return if out.is_empty() { None } else { Some(out) };
         }
-        if out.len().saturating_add(chunk.len()) > MAX_READ_BYTES {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
             return None;
         }
         out.extend_from_slice(&chunk);
@@ -1544,6 +1564,7 @@ fn read_full_property_allow_empty(
     conn: &RustConnection,
     window: Window,
     property: Atom,
+    max_bytes: usize,
 ) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut offset_longs = 0u32;
@@ -1564,7 +1585,7 @@ fn read_full_property_allow_empty(
         if reply.format != 8 || reply.value.is_empty() {
             break;
         }
-        if out.len().saturating_add(reply.value.len()) > MAX_READ_BYTES {
+        if out.len().saturating_add(reply.value.len()) > max_bytes {
             let _ = conn.delete_property(window, property);
             return None;
         }
