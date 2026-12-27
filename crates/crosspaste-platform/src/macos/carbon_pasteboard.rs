@@ -15,6 +15,7 @@ use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{CFIndex, CFRelease, CFTypeRef, OSStatus, TCFType};
 use core_foundation::data::{CFData, CFDataRef};
 use core_foundation::string::{CFString, CFStringRef};
+use tracing::warn;
 
 use crate::native_formats::{
     MAX_NATIVE_FORMATS_TOTAL_BYTES, NativeFlavorCollector, canonical_from_macos_flavor,
@@ -105,11 +106,13 @@ pub(crate) struct CarbonReadResult {
 }
 
 /// Reads allowlisted Office / WPS / iWork native flavors (and optionally WPS Qt RTF fallback)
-/// from item 1 of the target macOS pasteboard, skipping OS-synthesized translations.
+/// from item 1 of the target macOS pasteboard, skipping OS-synthesized translations and payloads
+/// exceeding `max_read_bytes`.
 pub(crate) fn read_native_flavors(
     pasteboard_name: Option<&str>,
     read_native: bool,
     read_rtf_fallback: bool,
+    max_read_bytes: usize,
 ) -> CarbonReadResult {
     let mut result = CarbonReadResult {
         native_flavors: Vec::new(),
@@ -196,16 +199,25 @@ pub(crate) fn read_native_flavors(
         let bytes = data.bytes();
 
         if is_rtf {
-            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-            let decoded = String::from_utf8_lossy(&bytes[..end]).into_owned();
-            if !decoded.is_empty() {
-                result.rtf_fallback = Some(decoded);
+            if bytes.len() > max_read_bytes {
+                warn!(
+                    len = bytes.len(),
+                    max_bytes = max_read_bytes,
+                    "macOS Carbon RTF fallback payload exceeded read limit; skipping"
+                );
+            } else {
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                let decoded = String::from_utf8_lossy(&bytes[..end]).into_owned();
+                if !decoded.is_empty() {
+                    result.rtf_fallback = Some(decoded);
+                }
             }
         }
         if let Some(cid) = canonical {
-            if bytes.len() > MAX_NATIVE_FORMATS_TOTAL_BYTES
-                || bytes.len() > collector.remaining_bytes()
-            {
+            let limit = MAX_NATIVE_FORMATS_TOTAL_BYTES
+                .min(collector.remaining_bytes())
+                .min(max_read_bytes);
+            if bytes.len() > limit {
                 collector.mark_overflow(&cid);
                 continue;
             }

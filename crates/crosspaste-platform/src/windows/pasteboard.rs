@@ -249,6 +249,7 @@ impl Pasteboard for WindowsPasteboard {
 
     fn read_with_options(&self, options: PasteboardReadOptions) -> Option<PasteboardSnapshot> {
         let formats = FormatIds::get();
+        let max_bytes = options.max_read_bytes;
 
         // Read non-image buffers and (when `options.include_image` is true) at most the
         // highest-priority image candidate in one brief OpenClipboard/CloseClipboard critical
@@ -265,27 +266,27 @@ impl Pasteboard for WindowsPasteboard {
             let has = |fmt: u32| fmt != 0 && available.contains(&fmt);
 
             let html_bytes = has(formats.html)
-                .then(|| read_clipboard_bytes(formats.html))
+                .then(|| read_clipboard_bytes_bounded(formats.html, max_bytes))
                 .flatten();
             let rtf_bytes = has(formats.rtf)
-                .then(|| read_clipboard_bytes(formats.rtf))
+                .then(|| read_clipboard_bytes_bounded(formats.rtf, max_bytes))
                 .flatten();
             let text = if has(u32::from(CF_UNICODETEXT.0)) {
-                read_clipboard_utf16(u32::from(CF_UNICODETEXT.0))
+                read_clipboard_utf16(u32::from(CF_UNICODETEXT.0), max_bytes)
             } else if has(u32::from(CF_TEXT.0)) {
-                read_clipboard_ansi(u32::from(CF_TEXT.0))
+                read_clipboard_ansi(u32::from(CF_TEXT.0), max_bytes)
             } else {
                 None
             };
             let url_raw = if has(formats.url_w) {
-                read_clipboard_utf16(formats.url_w)
+                read_clipboard_utf16(formats.url_w, max_bytes)
             } else if has(formats.url_a) {
-                read_clipboard_bytes(formats.url_a).map(|b| decode_nul_utf8(&b))
+                read_clipboard_bytes_bounded(formats.url_a, max_bytes).map(|b| decode_nul_utf8(&b))
             } else {
                 None
             };
             let files = if has(u32::from(CF_HDROP.0)) {
-                read_clipboard_hdrop()
+                read_clipboard_hdrop(max_bytes)
             } else {
                 Vec::new()
             };
@@ -294,7 +295,8 @@ impl Pasteboard for WindowsPasteboard {
             let skipped_image = !options.include_image && !image_candidates.is_empty();
             let first_image = if options.include_image {
                 image_candidates.first().copied().and_then(|candidate| {
-                    read_clipboard_bytes(candidate.format_id()).map(|bytes| (candidate, bytes))
+                    read_clipboard_bytes_bounded(candidate.format_id(), max_bytes)
+                        .map(|bytes| (candidate, bytes))
                 })
             } else {
                 None
@@ -304,14 +306,14 @@ impl Pasteboard for WindowsPasteboard {
                     || rtf_bytes.is_some()
                     || text.is_some()
                     || first_image.is_some()
-                    || (options.include_image && !image_candidates.is_empty()));
+                    || (options.include_image && image_candidates.len() > 1));
             let native_flavors = if has_attachable_candidate {
                 let mut collector = NativeFlavorCollector::default();
                 for &(fmt_id, canonical_id) in &formats.native_formats {
                     if !has(fmt_id) || !collector.can_accept_more(canonical_id) {
                         continue;
                     }
-                    let remaining = collector.remaining_bytes();
+                    let remaining = collector.remaining_bytes().min(max_bytes);
                     if let Some(bytes) = read_clipboard_bytes_bounded(fmt_id, remaining) {
                         collector.push(canonical_id.to_owned(), bytes);
                     }
@@ -386,7 +388,7 @@ impl Pasteboard for WindowsPasteboard {
                     if unsafe { GetClipboardSequenceNumber() } != snapshot_seq {
                         break;
                     }
-                    let bytes = read_clipboard_bytes(candidate.format_id());
+                    let bytes = read_clipboard_bytes_bounded(candidate.format_id(), max_bytes);
                     snapshot_seq = unsafe { GetClipboardSequenceNumber() };
                     bytes
                 };
@@ -722,8 +724,9 @@ fn is_format_available(format: u32) -> bool {
 }
 
 fn read_clipboard_dword_standalone(format: u32) -> Option<u32> {
+    const MAX_DWORD_BYTES: usize = 4096;
     let _guard = OwnedReadClipboardGuard::open()?;
-    let bytes = read_clipboard_bytes(format)?;
+    let bytes = read_clipboard_bytes_bounded(format, MAX_DWORD_BYTES)?;
     if bytes.len() < 4 {
         return None;
     }
@@ -744,10 +747,6 @@ fn decode_image_candidate(candidate: ImageCandidate, bytes: &[u8]) -> Option<Vec
     }
 }
 
-fn read_clipboard_bytes(format: u32) -> Option<Vec<u8>> {
-    read_clipboard_bytes_bounded(format, usize::MAX)
-}
-
 fn read_clipboard_bytes_bounded(format: u32, max_bytes: usize) -> Option<Vec<u8>> {
     // SAFETY: Caller holds `ClipboardGuard`.
     let handle = unsafe { GetClipboardData(format) }.ok()?;
@@ -761,6 +760,10 @@ fn read_clipboard_bytes_bounded(format: u32, max_bytes: usize) -> Option<Vec<u8>
         return Some(Vec::new());
     }
     if size > max_bytes {
+        warn!(
+            format,
+            size, max_bytes, "Windows clipboard payload exceeded read limit; skipping"
+        );
         return None;
     }
     let ptr = unsafe { GlobalLock(hglobal) };
@@ -780,20 +783,26 @@ fn read_clipboard_bytes_bounded(format: u32, max_bytes: usize) -> Option<Vec<u8>
     result
 }
 
-fn read_clipboard_utf16(format: u32) -> Option<String> {
-    let bytes = read_clipboard_bytes(format)?;
-    let units: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&pair| u16::from_le_bytes(pair))
-        .take_while(|&u| u != 0)
-        .collect();
-    Some(String::from_utf16_lossy(&units))
+fn decode_utf16le_nul(bytes: &[u8]) -> String {
+    char::decode_utf16(
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
+            .take_while(|&u| u != 0),
+    )
+    .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+    .collect()
 }
 
-fn read_clipboard_ansi(format: u32) -> Option<String> {
-    let bytes = read_clipboard_bytes(format)?;
+fn read_clipboard_utf16(format: u32, max_bytes: usize) -> Option<String> {
+    let bytes = read_clipboard_bytes_bounded(format, max_bytes)?;
+    Some(decode_utf16le_nul(&bytes))
+}
+
+fn read_clipboard_ansi(format: u32, max_bytes: usize) -> Option<String> {
+    let bytes = read_clipboard_bytes_bounded(format, max_bytes)?;
     let nul_pos = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     let ansi = &bytes[..nul_pos];
     if ansi.is_empty() {
@@ -804,7 +813,9 @@ fn read_clipboard_ansi(format: u32) -> Option<String> {
     if needed <= 0 {
         return Some(String::from_utf8_lossy(ansi).into_owned());
     }
-    let mut wide = vec![0u16; needed as usize];
+    let mut wide = Vec::new();
+    wide.try_reserve_exact(needed as usize).ok()?;
+    wide.resize(needed as usize, 0u16);
     let written = unsafe { MultiByteToWideChar(CP_ACP, Default::default(), ansi, Some(&mut wide)) };
     if written <= 0 {
         return Some(String::from_utf8_lossy(ansi).into_owned());
@@ -812,12 +823,21 @@ fn read_clipboard_ansi(format: u32) -> Option<String> {
     Some(String::from_utf16_lossy(&wide[..written as usize]))
 }
 
-fn read_clipboard_hdrop() -> Vec<PathBuf> {
+fn read_clipboard_hdrop(max_bytes: usize) -> Vec<PathBuf> {
     // SAFETY: Caller holds `ClipboardGuard`.
     let Ok(handle) = (unsafe { GetClipboardData(u32::from(CF_HDROP.0)) }) else {
         return Vec::new();
     };
     if handle.is_invalid() {
+        return Vec::new();
+    }
+    // SAFETY: Clipboard data handles for `CF_HDROP` are `HGLOBAL` blocks containing `DROPFILES`.
+    let size = unsafe { GlobalSize(HGLOBAL(handle.0)) };
+    if size > max_bytes {
+        warn!(
+            size,
+            max_bytes, "Windows CF_HDROP clipboard payload exceeded read limit; skipping"
+        );
         return Vec::new();
     }
     let hdrop = HDROP(handle.0);
@@ -1589,7 +1609,10 @@ mod tests {
 
         let ansi_roundtrip = {
             let _guard = ClipboardGuard::open(None).expect("open clipboard");
-            read_clipboard_ansi(u32::from(CF_TEXT.0))
+            read_clipboard_ansi(
+                u32::from(CF_TEXT.0),
+                crate::pasteboard::DEFAULT_MAX_READ_BYTES,
+            )
         };
         assert_eq!(ansi_roundtrip.as_deref(), Some("Hello Legacy App"));
         assert_eq!(to_ansi_nul_bytes(""), Some(vec![0u8]));
@@ -1815,5 +1838,82 @@ mod tests {
             })
             .expect("corrupt PNG should fall back to CF_DIBV5");
         assert_eq!(WindowsImageWriter.decode_rgba(img).unwrap(), rgba);
+    }
+
+    #[test]
+    fn decode_utf16le_nul_handles_unicode_surrogates_and_nul_termination() {
+        let mut bytes = to_utf16le_nul_bytes("hello 你好 🎉");
+        bytes.extend_from_slice(&to_utf16le_nul_bytes("ignored after nul"));
+        assert_eq!(decode_utf16le_nul(&bytes), "hello 你好 🎉");
+
+        // Unpaired high surrogate maps to U+FFFD, matching String::from_utf16_lossy.
+        let unpaired: Vec<u8> = [0xD800u16, b'A' as u16, 0u16]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decode_utf16le_nul(&unpaired), "\u{FFFD}A");
+    }
+
+    #[test]
+    fn read_options_rejects_oversized_text_html_rtf_url_and_image_payloads() {
+        let _lock = CLIPBOARD_TEST_LOCK.lock().unwrap();
+        let pb = WindowsPasteboard::system();
+        let formats = FormatIds::get();
+        let png = super::super::image::tests_support::sample("png");
+        assert!(png.len() > 64, "sample PNG should exceed 64-byte test cap");
+
+        let big_text = "a".repeat(256);
+        let big_html = encode_cf_html(&format!("<p>{}</p>", "b".repeat(256)));
+        let big_rtf = format!("{{\\rtf1 {}}}", "c".repeat(256));
+        let big_url = format!("https://example.com/{}", "d".repeat(256));
+
+        // 1. All payloads exceed 64-byte cap -> empty snapshot (not None) and zero oversized copies.
+        {
+            let win = TempMessageWindow::new().unwrap();
+            let _guard = ClipboardGuard::open(Some(win.hwnd)).unwrap();
+            unsafe { EmptyClipboard() }.unwrap();
+            assert!(set_clipboard_bytes(
+                u32::from(CF_UNICODETEXT.0),
+                &to_utf16le_nul_bytes(&big_text)
+            ));
+            assert!(set_clipboard_bytes(formats.html, &big_html));
+            assert!(set_clipboard_bytes(formats.rtf, &to_nul_bytes(&big_rtf)));
+            assert!(set_clipboard_bytes(
+                formats.url_w,
+                &to_utf16le_nul_bytes(&big_url)
+            ));
+            assert!(set_clipboard_bytes(formats.png, &png));
+            assert_eq!(read_clipboard_bytes_bounded(formats.rtf, 64), None);
+        }
+
+        let tight = PasteboardReadOptions {
+            include_image: true,
+            max_read_bytes: 64,
+        };
+        let snapshot = pb
+            .read_with_options(tight)
+            .expect("oversized clipboard should return empty snapshot, not None");
+        assert!(snapshot.contents.representations.is_empty());
+
+        // 2. Mixed clipboard: oversized HTML/RTF/image are rejected while small text stays readable.
+        {
+            let win = TempMessageWindow::new().unwrap();
+            let _guard = ClipboardGuard::open(Some(win.hwnd)).unwrap();
+            unsafe { EmptyClipboard() }.unwrap();
+            assert!(set_clipboard_bytes(
+                u32::from(CF_UNICODETEXT.0),
+                &to_utf16le_nul_bytes("ok")
+            ));
+            assert!(set_clipboard_bytes(formats.html, &big_html));
+            assert!(set_clipboard_bytes(formats.rtf, &to_nul_bytes(&big_rtf)));
+            assert!(set_clipboard_bytes(formats.png, &png));
+            assert!(read_clipboard_bytes_bounded(u32::from(CF_UNICODETEXT.0), 64).is_some());
+        }
+
+        let mixed = pb.read_with_options(tight).unwrap();
+        assert_eq!(
+            mixed.contents.representations,
+            vec![Representation::Text("ok".into())]
+        );
     }
 }
