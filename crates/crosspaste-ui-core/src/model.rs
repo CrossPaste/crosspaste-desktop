@@ -719,6 +719,7 @@ mod tests {
             source: Some("Finder".into()),
             favorite: false,
             paste_search_content: None,
+            paste_uuid: PasteData::generate_paste_uuid(),
         };
 
         let card = PasteCardViewModel::from_paste_data(&paste, &paths);
@@ -764,6 +765,7 @@ mod tests {
             source: Some("Safari".into()),
             favorite: false,
             paste_search_content: None,
+            paste_uuid: PasteData::generate_paste_uuid(),
         };
 
         let card = PasteCardViewModel::from_paste_data(&paste, &paths);
@@ -825,6 +827,7 @@ mod tests {
             source: Some("Explorer".into()),
             favorite: false,
             paste_search_content: None,
+            paste_uuid: PasteData::generate_paste_uuid(),
         };
 
         let card = PasteCardViewModel::from_paste_data(&paste, &paths);
@@ -867,6 +870,7 @@ mod tests {
             source: Some("Finder".into()),
             favorite: false,
             paste_search_content: None,
+            paste_uuid: PasteData::generate_paste_uuid(),
         };
 
         let card = PasteCardViewModel::from_paste_data(&paste, &paths);
@@ -912,6 +916,7 @@ mod tests {
             source: Some("Google Chrome".into()),
             favorite: false,
             paste_search_content: None,
+            paste_uuid: PasteData::generate_paste_uuid(),
         };
 
         let card = PasteCardViewModel::from_paste_data(&paste, &paths);

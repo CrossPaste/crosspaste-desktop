@@ -9,6 +9,7 @@
 //! - Account info, active device list, device removal, sign-out, and account deletion
 
 pub mod client;
+pub mod content_key;
 pub mod device_key;
 pub mod rules;
 pub mod session;
@@ -16,6 +17,9 @@ pub mod types;
 
 pub use client::{
     CLOUD_API_BASE_URL, CLOUD_API_BASE_URL_ENV, CloudAccountClient, HttpCloudAccountClient,
+};
+pub use content_key::{
+    CloudContentKey, CloudContentKeyStore, FileCloudContentKeyStore, InMemoryCloudContentKeyStore,
 };
 pub use device_key::CloudDeviceKey;
 pub use rules::{
@@ -27,7 +31,7 @@ pub use session::{
 };
 pub use types::{
     AccessToken, AuthSessionResponse, CloudAccount, CloudDevice, CloudDeviceList, CloudEntitlement,
-    CloudFailure, CloudIdentity, CloudPlan, CloudQuota, CloudResult, DeviceRegistration,
-    DeviceTokenRequest, EmailCodeStartRequest, EmailCodeStartResponse, EmailCodeVerifyRequest,
-    SignInProvider, StoredCloudSession,
+    CloudFailure, CloudIdentity, CloudPlan, CloudQuota, CloudResult, ContentKeyResponse,
+    DeviceRegistration, DeviceTokenRequest, EmailCodeStartRequest, EmailCodeStartResponse,
+    EmailCodeVerifyRequest, SignInProvider, StoredCloudSession,
 };

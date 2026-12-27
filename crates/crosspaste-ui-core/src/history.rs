@@ -1436,8 +1436,8 @@ mod tests {
         db.connection()
             .execute(
                 "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteCollection, pasteType, \
-                 size, hash, createTime, pasteSearchContent, pasteState, remote) \
-                 VALUES ('local-app', 0, '', 99, 10, 'unk', 2000, 'future row', 1, 0)",
+                 size, hash, createTime, pasteSearchContent, pasteState, remote, pasteUuid) \
+                 VALUES ('local-app', 0, '', 99, 10, 'unk', 2000, 'future row', 1, 0, 'uuid-unknown-kind')",
                 [],
             )
             .unwrap();

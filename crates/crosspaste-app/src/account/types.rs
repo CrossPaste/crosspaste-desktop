@@ -209,6 +209,30 @@ pub struct CloudIdentity {
     pub subject: String,
 }
 
+/// Per-account symmetric content key response returned by `GET /v1/account/content-key`
+/// (`openapi.yaml` -> `components.schemas.ContentKey`).
+///
+/// Redacts `key` in [`fmt::Debug`] so key material never leaks into logs or crash dumps.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentKeyResponse {
+    pub key_id: String,
+    pub algorithm: String,
+    pub key: String,
+    pub created_at: i64,
+}
+
+impl fmt::Debug for ContentKeyResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContentKeyResponse")
+            .field("key_id", &self.key_id)
+            .field("algorithm", &self.algorithm)
+            .field("key", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudAccount {
@@ -338,6 +362,7 @@ impl CloudFailure {
     pub const ACCOUNT_DELETE_FORBIDDEN: &'static str = "account_delete_forbidden";
     pub const STALE_SIGN_IN: &'static str = "stale_sign_in";
     pub const SESSION_PERSIST_FAILED: &'static str = "session_persist_failed";
+    pub const CONTENT_KEY_ID_MISMATCH: &'static str = "content_key_id_mismatch";
 
     pub fn network(message: impl Into<String>) -> Self {
         Self {
@@ -375,12 +400,27 @@ impl CloudFailure {
         }
     }
 
+    pub fn content_key_id_mismatch(expected_key_id: &str, actual_key_id: &str) -> Self {
+        Self {
+            status: Some(200),
+            code: Some(Self::CONTENT_KEY_ID_MISMATCH.to_owned()),
+            message: Some(format!(
+                "expected content key '{expected_key_id}', server returned '{actual_key_id}'"
+            )),
+            retry_after_seconds: None,
+        }
+    }
+
     pub fn is_network_error(&self) -> bool {
         self.status.is_none() && self.code.is_none()
     }
 
     pub fn is_session_persist_failed(&self) -> bool {
         self.code.as_deref() == Some(Self::SESSION_PERSIST_FAILED)
+    }
+
+    pub fn is_content_key_id_mismatch(&self) -> bool {
+        self.code.as_deref() == Some(Self::CONTENT_KEY_ID_MISMATCH)
     }
 
     pub fn is_invalid_request(&self) -> bool {
@@ -464,5 +504,17 @@ mod tests {
             account.display_email(SignInProvider::Apple).as_deref(),
             Some("google@example.com")
         );
+    }
+    #[test]
+    fn content_key_response_redacts_key_in_debug() {
+        let content_key_resp = ContentKeyResponse {
+            key_id: "ck_01".into(),
+            algorithm: "AES-256-GCM".into(),
+            key: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=".into(),
+            created_at: 1_760_000_000,
+        };
+        let ck_debug = format!("{content_key_resp:?}");
+        assert!(!ck_debug.contains("AAECAwQFBgc"), "{ck_debug}");
+        assert!(ck_debug.contains("[REDACTED]"), "{ck_debug}");
     }
 }

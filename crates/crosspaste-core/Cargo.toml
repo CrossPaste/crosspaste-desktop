@@ -26,6 +26,7 @@ scraper.workspace = true
 encoding_rs.workspace = true
 # URL validity for the URL-item heuristic (Kotlin uses `java.net.URI`/`URL`).
 url = "2"
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile = { workspace = true }

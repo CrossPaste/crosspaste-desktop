@@ -370,6 +370,120 @@ WHERE id = :id",
         self.get_paste_data(id, &[paste_state::DELETED])
     }
 
+    /// Looks up a non-deleted (`LOADING` or `LOADED`) paste by its stable `pasteUuid`.
+    pub fn get_no_delete_paste_data_by_uuid(&self, paste_uuid: &str) -> Result<Option<PasteData>> {
+        self.get_paste_data_by_uuid(paste_uuid, &[paste_state::LOADING, paste_state::LOADED])
+    }
+
+    /// Looks up a `LOADED` paste by its stable `pasteUuid`.
+    pub fn get_loaded_paste_data_by_uuid(&self, paste_uuid: &str) -> Result<Option<PasteData>> {
+        self.get_paste_data_by_uuid(paste_uuid, &[paste_state::LOADED])
+    }
+
+    /// Looks up a non-deleted paste by `pasteUuid` restricted to `states`.
+    pub fn get_paste_data_by_uuid(
+        &self,
+        paste_uuid: &str,
+        states: &[i32],
+    ) -> Result<Option<PasteData>> {
+        if paste_uuid.trim().is_empty() || states.is_empty() {
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT * FROM PasteDataEntity
+WHERE pasteUuid = ?1 AND pasteState != -1 AND pasteState IN {}
+LIMIT 1",
+            in_list(2, states.len())
+        );
+        let params: Vec<Value> = std::iter::once(Value::Text(paste_uuid.to_owned()))
+            .chain(states.iter().map(|s| Value::Integer(i64::from(*s))))
+            .collect();
+        self.database
+            .read_connection()?
+            .query_row(&sql, params_from_iter(params), paste_data_from_row)
+            .optional()
+    }
+
+    /// Looks up the most active/recent paste row matching `pasteUuid` across all states (including
+    /// soft-deleted rows).
+    pub fn get_paste_data_by_uuid_any_state(&self, paste_uuid: &str) -> Result<Option<PasteData>> {
+        if paste_uuid.trim().is_empty() {
+            return Ok(None);
+        }
+        self.database
+            .read_connection()?
+            .query_row(
+                "SELECT * FROM PasteDataEntity
+WHERE pasteUuid = ?1
+ORDER BY pasteState DESC, id DESC
+LIMIT 1",
+                [paste_uuid],
+                paste_data_from_row,
+            )
+            .optional()
+    }
+
+    /// Returns the local `id` of the active (`pasteState != -1`) row carrying `pasteUuid`.
+    pub fn get_active_paste_id_by_uuid(&self, paste_uuid: &str) -> Result<Option<i64>> {
+        if paste_uuid.trim().is_empty() {
+            return Ok(None);
+        }
+        self.database
+            .read_connection()?
+            .query_row(
+                "SELECT id FROM PasteDataEntity
+WHERE pasteUuid = ?1 AND pasteState != -1
+LIMIT 1",
+                [paste_uuid],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
+    /// L3 legacy LAN peer deduplication probe: finds the newest active row from `app_instance_id`
+    /// with matching `(hash, paste_type)` created at or after `min_create_time` whose `pasteUuid`
+    /// was locally synthesized (`legacy:%`), making it eligible for canonical UUID backfill.
+    pub fn find_recent_legacy_paste_by_origin_hash_type(
+        &self,
+        app_instance_id: &str,
+        hash: &str,
+        paste_type: i32,
+        min_create_time: i64,
+    ) -> Result<Option<PasteData>> {
+        if app_instance_id.trim().is_empty() || hash.trim().is_empty() {
+            return Ok(None);
+        }
+        self.database
+            .read_connection()?
+            .query_row(
+                "SELECT * FROM PasteDataEntity
+WHERE hash = ?1
+  AND pasteType = ?2
+  AND appInstanceId = ?3
+  AND pasteState != -1
+  AND pasteUuid LIKE 'legacy:%'
+  AND createTime >= ?4
+ORDER BY pasteState DESC, createTime DESC, id DESC
+LIMIT 1",
+                params![hash, paste_type, app_instance_id, min_create_time],
+                paste_data_from_row,
+            )
+            .optional()
+    }
+
+    /// Backfills `pasteUuid` on an existing row by local `id`.
+    pub fn update_paste_uuid(&self, id: i64, paste_uuid: &str) -> Result<bool> {
+        let trimmed = paste_uuid.trim();
+        if trimmed.is_empty() || trimmed.len() > PasteData::MAX_PASTE_UUID_LENGTH {
+            return Ok(false);
+        }
+        let changed = self.database.write_connection().execute(
+            "UPDATE PasteDataEntity SET pasteUuid = ?1 WHERE id = ?2",
+            params![trimmed, id],
+        )?;
+        Ok(changed > 0)
+    }
+
     fn get_paste_data(&self, id: i64, states: &[i32]) -> Result<Option<PasteData>> {
         let sql = format!(
             "SELECT * FROM PasteDataEntity WHERE id = ?1 AND pasteState IN {}",
@@ -593,5 +707,38 @@ pub(super) fn retire_same_hash(conn: &Connection, paste: &PasteData, local_id: i
             mark_deleted_and_queue_delete_tasks(conn, &matches)?;
         }
     }
+    reclaim_original_paste_uuid_if_freed(conn, paste, local_id)?;
+    Ok(())
+}
+
+/// Transfers the sender's original non-legacy `pasteUuid` onto the surviving replacement row
+/// inside the same transaction once older same-hash rows have been soft-deleted (freeing the
+/// partial unique index `IdxPasteDataUuid WHERE pasteState != -1`). When another active row
+/// (e.g. a tagged or >24h entry) still holds the UUID, the replacement keeps its freshly
+/// generated UUID without violating uniqueness.
+fn reclaim_original_paste_uuid_if_freed(
+    conn: &Connection,
+    paste: &PasteData,
+    local_id: i64,
+) -> Result<()> {
+    let desired = paste.paste_uuid.trim();
+    if desired.is_empty()
+        || desired.len() > PasteData::MAX_PASTE_UUID_LENGTH
+        || PasteData::is_legacy_synthesized_paste_uuid(desired)
+    {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE PasteDataEntity
+SET pasteUuid = ?1
+WHERE id = ?2
+  AND pasteState != -1
+  AND pasteUuid != ?1
+  AND NOT EXISTS (
+      SELECT 1 FROM PasteDataEntity
+      WHERE pasteUuid = ?1 AND pasteState != -1 AND id != ?2
+  )",
+        params![desired, local_id],
+    )?;
     Ok(())
 }
