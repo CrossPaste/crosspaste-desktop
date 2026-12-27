@@ -516,3 +516,202 @@ fn cloud_sync_store_transactional_flows_and_paste_uuid_queries() {
         canonical_uuid
     );
 }
+
+#[test]
+fn duplicate_delivery_preserves_original_paste_uuid_for_tombstone_and_dedup() {
+    use crosspaste_core::time::now_epoch_millis;
+
+    use crate::paste::{LivePasteReceipt, SqlPasteTagDao};
+
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let store = SqlCloudSyncStore::new(db.clone());
+    let paste_dao = make_paste_dao(db.clone());
+    let tag_dao = SqlPasteTagDao::new(db.clone());
+
+    for peer in ["phone", "tablet"] {
+        db.write_connection()
+            .execute(
+                "INSERT INTO SyncRuntimeInfoEntity(
+                     appInstanceId, appVersion, userName, deviceId, deviceName,
+                     platformName, platformArch, platformBitMode, platformVersion,
+                     hostInfo, port, connectState, allowSend, allowReceive, createTime, modifyTime
+                 ) VALUES (
+                     ?1, '3.0.0', 'user', ?1, ?1,
+                     'Android', 'aarch64', 64, '15',
+                     '[]', 13129, 1, 1, 1, 1, 1
+                 )",
+                [peer],
+            )
+            .unwrap();
+    }
+
+    let now = now_epoch_millis();
+    let original_uuid = PasteData::generate_paste_uuid();
+    let mut delivery = PasteData {
+        id: 10,
+        app_instance_id: "phone".into(),
+        paste_type: PasteType::TEXT.code,
+        size: 12,
+        hash: "h-shared-direct-relay".into(),
+        create_time: now,
+        paste_state: paste_state::LOADED,
+        remote: true,
+        paste_uuid: original_uuid.clone(),
+        ..PasteData::default()
+    };
+
+    // 1. Dual-peer duplicate live delivery (direct + relay): surviving row retains original UUID
+    //    so a cloud tombstone for `original_uuid` deletes it cleanly.
+    let first_id = match paste_dao.receive_live_paste(&delivery, true).unwrap() {
+        LivePasteReceipt::Accepted { local_id: Some(id) } => id,
+        other => panic!("expected first delivery accepted, got {other:?}"),
+    };
+    assert_eq!(
+        paste_dao
+            .get_active_paste_id_by_uuid(&original_uuid)
+            .unwrap(),
+        Some(first_id)
+    );
+
+    delivery.app_instance_id = "tablet".into();
+    delivery.id = 20;
+    let second_id = match paste_dao.receive_live_paste(&delivery, true).unwrap() {
+        LivePasteReceipt::Accepted { local_id: Some(id) } => id,
+        other => panic!("expected duplicate delivery accepted, got {other:?}"),
+    };
+    assert_ne!(second_id, first_id);
+    assert!(paste_dao.get_delete_paste_data(first_id).unwrap().is_some());
+    assert_eq!(
+        paste_dao
+            .get_active_paste_id_by_uuid(&original_uuid)
+            .unwrap(),
+        Some(second_id)
+    );
+    assert_eq!(
+        paste_dao
+            .get_loaded_paste_data(second_id)
+            .unwrap()
+            .unwrap()
+            .paste_uuid,
+        original_uuid
+    );
+
+    let outcome = store
+        .apply_remote_tombstone_and_advance_seq("acc-1", &original_uuid, 1, now + 100)
+        .unwrap();
+    assert_eq!(outcome.deleted_local_paste_id, Some(second_id));
+    assert_eq!(paste_dao.get_paste_data_list(10).unwrap().len(), 0);
+    assert_eq!(
+        paste_dao
+            .get_active_paste_id_by_uuid(&original_uuid)
+            .unwrap(),
+        None
+    );
+
+    // 2. Pull followed by live duplicate preserves original UUID on the replacement row.
+    let pull_uuid = PasteData::generate_paste_uuid();
+    let pulled = PasteData {
+        id: 30,
+        app_instance_id: "phone".into(),
+        paste_type: PasteType::TEXT.code,
+        size: 16,
+        hash: "h-pull-plus-live".into(),
+        create_time: now,
+        paste_state: paste_state::LOADED,
+        remote: true,
+        paste_uuid: pull_uuid.clone(),
+        ..PasteData::default()
+    };
+    assert_eq!(
+        paste_dao.reserve_pull_receipts("phone", &[30]).unwrap(),
+        vec![30]
+    );
+    let pulled_id = paste_dao
+        .complete_pull_receipt(&pulled, true)
+        .unwrap()
+        .unwrap();
+    let live_id = match paste_dao.receive_live_paste(&pulled, true).unwrap() {
+        LivePasteReceipt::Accepted { local_id: Some(id) } => id,
+        other => panic!("expected live replacement accepted, got {other:?}"),
+    };
+    assert_ne!(live_id, pulled_id);
+    assert_eq!(
+        paste_dao.get_active_paste_id_by_uuid(&pull_uuid).unwrap(),
+        Some(live_id)
+    );
+
+    // 3. Duplicate file push (`prepare_file_push` -> `complete_file_push`) transfers original UUID
+    //    when the older same-hash row is retired on completion.
+    let file_uuid = PasteData::generate_paste_uuid();
+    let mut file_paste = PasteData {
+        id: 40,
+        app_instance_id: "phone".into(),
+        paste_type: PasteType::FILE.code,
+        size: 128,
+        hash: "h-dup-file".into(),
+        create_time: now,
+        paste_state: paste_state::LOADED,
+        remote: true,
+        paste_uuid: file_uuid.clone(),
+        ..PasteData::default()
+    };
+    let existing_file_id = paste_dao.create_paste_data(&file_paste, None).unwrap();
+    file_paste.app_instance_id = "tablet".into();
+    file_paste.id = 41;
+    let prepared = paste_dao.prepare_file_push(&mut file_paste).unwrap();
+    assert!(matches!(
+        prepared,
+        crate::paste::FileReceivePrepare::Prepared { .. }
+    ));
+    assert!(paste_dao.complete_file_push(&file_paste, Some(41)).unwrap());
+    assert!(
+        paste_dao
+            .get_delete_paste_data(existing_file_id)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        paste_dao.get_active_paste_id_by_uuid(&file_uuid).unwrap(),
+        Some(file_paste.id)
+    );
+
+    // 4. When an existing active row is tagged (not retired by same-hash dedup), it retains the
+    //    original UUID while the new row gets a distinct UUID without failing uniqueness.
+    let tagged_uuid = PasteData::generate_paste_uuid();
+    let mut tagged_paste = PasteData {
+        id: 50,
+        app_instance_id: "phone".into(),
+        paste_type: PasteType::TEXT.code,
+        size: 8,
+        hash: "h-tagged".into(),
+        create_time: now,
+        paste_state: paste_state::LOADED,
+        remote: true,
+        paste_uuid: tagged_uuid.clone(),
+        ..PasteData::default()
+    };
+    let tagged_id = match paste_dao.receive_live_paste(&tagged_paste, true).unwrap() {
+        LivePasteReceipt::Accepted { local_id: Some(id) } => id,
+        other => panic!("expected tagged delivery accepted, got {other:?}"),
+    };
+    let tag_id = tag_dao.create_paste_tag("pinned", 0).unwrap();
+    tag_dao.switch_pin_paste_tag(tagged_id, tag_id).unwrap();
+
+    tagged_paste.id = 51;
+    let second_tagged_id = match paste_dao.receive_live_paste(&tagged_paste, true).unwrap() {
+        LivePasteReceipt::Accepted { local_id: Some(id) } => id,
+        other => panic!("expected second delivery accepted, got {other:?}"),
+    };
+    assert_eq!(
+        paste_dao.get_active_paste_id_by_uuid(&tagged_uuid).unwrap(),
+        Some(tagged_id)
+    );
+    assert_ne!(
+        paste_dao
+            .get_loaded_paste_data(second_tagged_id)
+            .unwrap()
+            .unwrap()
+            .paste_uuid,
+        tagged_uuid
+    );
+}

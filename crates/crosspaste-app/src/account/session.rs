@@ -2,7 +2,7 @@
 //! with single-flight proactive refresh, clock-skew recovery, HTTP 401 retry, email-code sign-in
 //! generation guarding, best-effort device revocation on sign-out, and reactive state publishing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
@@ -219,6 +219,13 @@ struct SessionState {
     /// Epoch of a sign-out whose `store.clear()` failed on disk; retried only while the
     /// session remains signed out at this exact epoch so a subsequent sign-in is never wiped.
     pending_clear_epoch: Option<u64>,
+    /// Account IDs whose persisted cloud content key failed to delete on sign-out, account
+    /// deletion, device signing-key rotation, or account switch. Retried in the background and on
+    /// flush/shutdown, and removed immediately if that account signs back in.
+    pending_content_key_deletes: HashSet<String>,
+    /// Monotonic generation for the active background pending-clear retry loop so newly failed
+    /// cleanups can reset exponential backoff while superseding any older sleeping retry task.
+    pending_clear_retry_generation: u64,
     entitlement_account_id: Option<String>,
     entitlement: CloudEntitlement,
     removed_from_account: bool,
@@ -317,12 +324,19 @@ impl CloudSession {
         // Check local signing-key regeneration synchronously at startup so an invalid stored
         // session never flashes SignedIn before background tasks run.
         let mut startup_clear_failed = false;
+        let mut initial_pending_content_key_deletes = HashSet::new();
         let initial_stored = match store.load() {
             Some(stored) if stored.key_fingerprint != device_key.fingerprint() => {
                 warn!(
                     "Device signing key changed since cloud sign-in; clearing local cloud session"
                 );
-                let _ = content_key_store.delete(&stored.account_id);
+                let stale_account = stored.account_id.trim();
+                if !stale_account.is_empty() && !content_key_store.delete(stale_account) {
+                    error!(
+                        "Failed to delete stale cloud content key after device key rotation; scheduled retry"
+                    );
+                    initial_pending_content_key_deletes.insert(stale_account.to_owned());
+                }
                 if let Err(err) = store.clear() {
                     error!(
                         error = %err,
@@ -336,6 +350,8 @@ impl CloudSession {
         };
         let initial_epoch = u64::from(initial_stored.is_some());
         let initial_pending_clear = startup_clear_failed.then_some(initial_epoch);
+        let has_initial_pending_clear =
+            initial_pending_clear.is_some() || !initial_pending_content_key_deletes.is_empty();
         let (initial_entitlement_account_id, initial_entitlement) = match initial_stored.as_ref() {
             Some(stored) => {
                 let normalized = normalize_entitlements(&stored.entitlements);
@@ -370,6 +386,8 @@ impl CloudSession {
                 session_epoch: initial_epoch,
                 active_session: initial_stored,
                 pending_clear_epoch: initial_pending_clear,
+                pending_content_key_deletes: initial_pending_content_key_deletes,
+                pending_clear_retry_generation: 0,
                 entitlement_account_id: initial_entitlement_account_id,
                 entitlement: initial_entitlement,
                 removed_from_account: false,
@@ -386,8 +404,9 @@ impl CloudSession {
             persist_clear_retry_delay_ms: AtomicU64::new(DEFAULT_PERSIST_CLEAR_RETRY_DELAY_MS),
             snapshot_tx,
         });
-        if let Some(pending_epoch) = initial_pending_clear {
-            session.spawn_pending_clear_retry(pending_epoch);
+        if has_initial_pending_clear && let Ok(mut session_guard) = session.session_mutex.try_lock()
+        {
+            session.spawn_pending_clear_retry_locked(&mut session_guard);
         }
         session
     }
@@ -581,10 +600,16 @@ impl CloudSession {
                 session_guard.active_session = Some(stored);
                 session_guard.pending_clear_epoch = None;
                 session_guard.removed_from_account = false;
+                // Cancel any pending content-key deletion for the account now signing in so a
+                // delayed retry from an earlier sign-out can never clobber its newly saved key.
+                session_guard
+                    .pending_content_key_deletes
+                    .remove(verified.account_id.trim());
                 if let Some(prev_id) = previous_account_id
-                    && prev_id != verified.account_id
+                    && prev_id.trim() != verified.account_id.trim()
+                    && !self.try_delete_content_key_locked(&mut session_guard, &prev_id)
                 {
-                    let _ = self.content_key_store.delete(&prev_id);
+                    self.spawn_pending_clear_retry_locked(&mut session_guard);
                 }
                 session_guard.entitlement_account_id = Some(verified.account_id.clone());
                 session_guard.entitlement = CloudEntitlement {
@@ -722,11 +747,12 @@ impl CloudSession {
             session_guard.entitlement_account_id = None;
             session_guard.entitlement = CloudEntitlement::default();
             session_guard.removed_from_account = removed_from_account;
-            let _ = self.content_key_store.delete(&signed_out_account_id);
-            let clear_result = match self.store.clear() {
+            let key_deleted =
+                self.try_delete_content_key_locked(&mut session_guard, &signed_out_account_id);
+            let session_clear_err = match self.store.clear() {
                 Ok(()) => {
                     session_guard.pending_clear_epoch = None;
-                    Ok(())
+                    None
                 }
                 Err(err) => {
                     error!(
@@ -734,31 +760,59 @@ impl CloudSession {
                         "Failed to clear persisted cloud session; local session cleared in memory and scheduled retry"
                     );
                     session_guard.pending_clear_epoch = Some(cleared_epoch);
-                    self.spawn_pending_clear_retry(cleared_epoch);
-                    Err(err)
+                    Some(err)
                 }
             };
+            let clear_result = match (session_clear_err, key_deleted) {
+                (Some(err), _) => Err(err),
+                (None, false) => Err("failed to delete persisted cloud content key".to_owned()),
+                (None, true) => Ok(()),
+            };
+            if clear_result.is_err() {
+                self.spawn_pending_clear_retry_locked(&mut session_guard);
+            }
             self.publish_locked(&session_guard);
             clear_result
-        } else if let Some(pending_epoch) = session_guard.pending_clear_epoch
-            && session_guard.session_epoch == pending_epoch
+        } else if session_guard.pending_clear_epoch.is_some()
+            || !session_guard.pending_content_key_deletes.is_empty()
         {
-            match self.store.clear() {
-                Ok(()) => {
-                    session_guard.pending_clear_epoch = None;
-                    Ok(())
-                }
-                Err(err) => Err(err),
+            let result = self.flush_pending_clears_locked(&mut session_guard);
+            if result.is_err() {
+                self.spawn_pending_clear_retry_locked(&mut session_guard);
             }
+            result
         } else {
             Ok(())
         }
     }
 
-    fn spawn_pending_clear_retry(self: &Arc<Self>, target_epoch: u64) {
+    fn try_delete_content_key_locked(
+        &self,
+        session_guard: &mut SessionState,
+        account_id: &str,
+    ) -> bool {
+        let normalized = account_id.trim();
+        if normalized.is_empty() {
+            return true;
+        }
+        if self.content_key_store.delete(normalized) {
+            session_guard.pending_content_key_deletes.remove(normalized);
+            true
+        } else {
+            error!("Failed to delete persisted cloud content key; scheduled retry");
+            session_guard
+                .pending_content_key_deletes
+                .insert(normalized.to_owned());
+            false
+        }
+    }
+
+    fn spawn_pending_clear_retry_locked(self: &Arc<Self>, session_guard: &mut SessionState) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        let generation = session_guard.pending_clear_retry_generation.wrapping_add(1);
+        session_guard.pending_clear_retry_generation = generation;
         let weak = Arc::downgrade(self);
         let base_delay_ms = self
             .persist_clear_retry_delay_ms
@@ -776,7 +830,10 @@ impl CloudSession {
                 let Some(this) = weak.upgrade() else {
                     return;
                 };
-                if !this.try_flush_pending_clear(Some(target_epoch)).await {
+                if !this
+                    .try_flush_pending_clear_for_generation(generation)
+                    .await
+                {
                     return;
                 }
                 delay = std::cmp::min(delay.saturating_mul(2), max_delay);
@@ -784,47 +841,106 @@ impl CloudSession {
         });
     }
 
-    /// Retries a previously failed `store.clear()` while the session is still signed out at the
-    /// matching epoch. Returns `true` if the clear is still pending and should be retried later.
-    async fn try_flush_pending_clear(&self, expected_epoch: Option<u64>) -> bool {
-        let mut session_guard = self.session_mutex.lock().await;
-        let Some(pending_epoch) = session_guard.pending_clear_epoch else {
-            return false;
-        };
-        if expected_epoch.is_some_and(|exp| exp != pending_epoch) {
-            return false;
-        }
-        if session_guard.active_session.is_some() || session_guard.session_epoch != pending_epoch {
-            session_guard.pending_clear_epoch = None;
-            return false;
-        }
-        match self.store.clear() {
-            Ok(()) => {
-                info!("Cleared persisted cloud session after storage recovered");
+    /// Retries any pending `store.clear()` and failed content-key deletions while holding
+    /// `session_mutex`. Returns `Ok(())` once nothing remains pending.
+    fn flush_pending_clears_locked(&self, session_guard: &mut SessionState) -> Result<(), String> {
+        let mut first_error: Option<String> = None;
+
+        if let Some(pending_epoch) = session_guard.pending_clear_epoch {
+            if session_guard.active_session.is_some()
+                || session_guard.session_epoch != pending_epoch
+            {
                 session_guard.pending_clear_epoch = None;
-                false
+            } else {
+                match self.store.clear() {
+                    Ok(()) => {
+                        info!("Cleared persisted cloud session after storage recovered");
+                        session_guard.pending_clear_epoch = None;
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "Retry to clear persisted cloud session failed; will retry later"
+                        );
+                        first_error = Some(err);
+                    }
+                }
             }
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    "Retry to clear persisted cloud session failed; will retry later"
-                );
-                true
+        }
+
+        if !session_guard.pending_content_key_deletes.is_empty() {
+            let active_account = session_guard
+                .active_session
+                .as_ref()
+                .map(|s| s.account_id.trim().to_owned());
+            let candidates: Vec<String> = session_guard
+                .pending_content_key_deletes
+                .iter()
+                .cloned()
+                .collect();
+            for account_id in candidates {
+                // Never delete the currently signed-in account's content key (e.g. after
+                // re-signing into the same account before the retry fires).
+                if active_account.as_deref() == Some(account_id.as_str()) {
+                    session_guard
+                        .pending_content_key_deletes
+                        .remove(&account_id);
+                    continue;
+                }
+                if self.content_key_store.delete(&account_id) {
+                    info!("Deleted persisted cloud content key after storage recovered");
+                    session_guard
+                        .pending_content_key_deletes
+                        .remove(&account_id);
+                } else {
+                    warn!("Retry to delete persisted cloud content key failed; will retry later");
+                    if first_error.is_none() {
+                        first_error =
+                            Some("failed to delete persisted cloud content key".to_owned());
+                    }
+                }
             }
+        }
+
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 
+    async fn try_flush_pending_clear_for_generation(&self, generation: u64) -> bool {
+        let mut session_guard = self.session_mutex.lock().await;
+        if session_guard.pending_clear_retry_generation != generation {
+            return false;
+        }
+        self.flush_pending_clears_locked(&mut session_guard)
+            .is_err()
+    }
+
+    async fn try_flush_pending_clear(self: &Arc<Self>) -> bool {
+        let mut session_guard = self.session_mutex.lock().await;
+        if session_guard.pending_clear_epoch.is_none()
+            && session_guard.pending_content_key_deletes.is_empty()
+        {
+            return false;
+        }
+        let still_pending = self
+            .flush_pending_clears_locked(&mut session_guard)
+            .is_err();
+        if still_pending {
+            self.spawn_pending_clear_retry_locked(&mut session_guard);
+        }
+        still_pending
+    }
+
     /// Best-effort synchronous flush called during host shutdown to clear any pending sign-out
-    /// if local storage recovered before the next retry tick.
+    /// or content-key deletions if local storage recovered before the next retry tick.
     pub fn try_flush_pending_clear_now(&self) {
         if let Ok(mut session_guard) = self.session_mutex.try_lock()
-            && let Some(pending_epoch) = session_guard.pending_clear_epoch
-            && session_guard.active_session.is_none()
-            && session_guard.session_epoch == pending_epoch
-            && self.store.clear().is_ok()
+            && (session_guard.pending_clear_epoch.is_some()
+                || !session_guard.pending_content_key_deletes.is_empty())
         {
-            info!("Cleared persisted cloud session during shutdown flush");
-            session_guard.pending_clear_epoch = None;
+            let _ = self.flush_pending_clears_locked(&mut session_guard);
         }
     }
 
@@ -853,7 +969,7 @@ impl CloudSession {
 
     /// Checks whether the signing key was rotated and runs the 24h session verification if due.
     pub async fn check_if_due(self: &Arc<Self>) {
-        let _ = self.try_flush_pending_clear(None).await;
+        let _ = self.try_flush_pending_clear().await;
         self.sign_out_if_key_changed().await;
         let Some((epoch, session)) = self.current_active_session().await else {
             return;
@@ -1141,26 +1257,47 @@ impl CloudSession {
 
         // Re-check pinned session epoch under `session_mutex` so a racing sign-out / account
         // deletion never has its erased key written back to disk by an in-flight fetch.
-        let session_guard = self.session_mutex.lock().await;
-        let still_same_session = session_guard
-            .active_session
-            .as_ref()
-            .is_some_and(|s| pinned.matches(session_guard.session_epoch, s));
-        if !still_same_session {
-            return CloudResult::SignedOut {
-                code: "no_session".into(),
-            };
-        }
-        if !self
-            .content_key_store
-            .save(&pinned.account_id, &content_key)
         {
-            error!(
-                key_id = %content_key.key_id,
-                "Failed to persist cloud content key; continuing with in-memory key"
-            );
+            let mut session_guard = self.session_mutex.lock().await;
+            let still_same_session = session_guard
+                .active_session
+                .as_ref()
+                .is_some_and(|s| pinned.matches(session_guard.session_epoch, s));
+            if !still_same_session {
+                return CloudResult::SignedOut {
+                    code: "no_session".into(),
+                };
+            }
+            session_guard
+                .pending_content_key_deletes
+                .remove(pinned.account_id.trim());
+            if !self
+                .content_key_store
+                .save(&pinned.account_id, &content_key)
+            {
+                error!(
+                    key_id = %content_key.key_id,
+                    "Failed to persist cloud content key; continuing with in-memory key"
+                );
+            }
         }
-        drop(session_guard);
+
+        // Still persist the valid active key returned by the server for subsequent operations,
+        // but reject the caller's request explicitly when the server's key ID does not match the
+        // requested `expected_key_id` (e.g. decrypting an older item after key rotation).
+        if let Some(want) = expected_key_id
+            && content_key.key_id != want
+        {
+            warn!(
+                expected_key_id = %want,
+                actual_key_id = %content_key.key_id,
+                "Server returned a different cloud content key ID than requested"
+            );
+            return CloudResult::Failed(CloudFailure::content_key_id_mismatch(
+                want,
+                &content_key.key_id,
+            ));
+        }
 
         CloudResult::Ok(content_key)
     }
@@ -1692,16 +1829,20 @@ impl CloudSession {
             session_guard.entitlement_account_id = None;
             session_guard.entitlement = CloudEntitlement::default();
             session_guard.removed_from_account = false;
-            let _ = self.content_key_store.delete(&rotated_account_id);
+            let key_deleted =
+                self.try_delete_content_key_locked(&mut session_guard, &rotated_account_id);
             if let Err(err) = self.store.clear() {
                 error!(
                     error = %err,
                     "Failed to clear cloud session after device key rotation; cleared in memory and scheduled retry"
                 );
                 session_guard.pending_clear_epoch = Some(cleared_epoch);
-                self.spawn_pending_clear_retry(cleared_epoch);
+                self.spawn_pending_clear_retry_locked(&mut session_guard);
             } else {
                 session_guard.pending_clear_epoch = None;
+                if !key_deleted {
+                    self.spawn_pending_clear_retry_locked(&mut session_guard);
+                }
             }
             self.publish_locked(&session_guard);
         }
@@ -3302,6 +3443,34 @@ mod tests {
         assert_eq!(client.content_key_calls.lock().unwrap().len(), 3);
         assert_eq!(key_store.load("acc-1").unwrap().key_id, "ck_02");
 
+        // Requesting a retired expected_key_id ("ck_01") while server returns active "ck_02"
+        // must fail with content_key_id_mismatch rather than returning the wrong key as Ok,
+        // while keeping the server's valid active key ("ck_02") cached for other callers.
+        client
+            .content_key_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Ok(ContentKeyResponse {
+                key_id: "ck_02".into(),
+                algorithm: "AES-256-GCM".into(),
+                key: "8OHSw7Sllod4aVpLPC0eDwESIzRFVmd4iZqrvM3e7/A=".into(),
+                created_at: 1_766_800_000,
+            }));
+        match session.get_content_key(Some("ck_01")).await {
+            CloudResult::Failed(failure) => {
+                assert!(failure.is_content_key_id_mismatch(), "{failure:?}");
+            }
+            other => panic!("expected content_key_id_mismatch failure, got {other:?}"),
+        }
+        assert_eq!(client.content_key_calls.lock().unwrap().len(), 4);
+        assert_eq!(key_store.load("acc-1").unwrap().key_id, "ck_02");
+        // Subsequent call without expected_key_id reuses cached "ck_02" with no extra fetch.
+        match session.get_content_key(None).await {
+            CloudResult::Ok(k) => assert_eq!(k.key_id, "ck_02"),
+            other => panic!("expected cached ck_02, got {other:?}"),
+        }
+        assert_eq!(client.content_key_calls.lock().unwrap().len(), 4);
+
         // Sign out actively erases persisted content key.
         session.sign_out().await.unwrap();
         assert!(!key_store.file_path_for("acc-1").exists());
@@ -3350,5 +3519,193 @@ mod tests {
             CloudSessionState::SignedOut
         );
         assert!(!key_store.file_path_for("acc-stale").exists());
+    }
+
+    #[tokio::test]
+    async fn failed_content_key_delete_retries_without_clobbering_resigned_in_account() {
+        use std::sync::atomic::AtomicBool;
+
+        struct FlakyDeleteContentKeyStore {
+            inner: InMemoryCloudContentKeyStore,
+            fail_delete: AtomicBool,
+        }
+
+        impl FlakyDeleteContentKeyStore {
+            fn new() -> Self {
+                Self {
+                    inner: InMemoryCloudContentKeyStore::default(),
+                    fail_delete: AtomicBool::new(false),
+                }
+            }
+        }
+
+        impl CloudContentKeyStore for FlakyDeleteContentKeyStore {
+            fn load(&self, account_id: &str) -> Option<CloudContentKey> {
+                self.inner.load(account_id)
+            }
+
+            fn save(&self, account_id: &str, content_key: &CloudContentKey) -> bool {
+                self.inner.save(account_id, content_key)
+            }
+
+            fn delete(&self, account_id: &str) -> bool {
+                if self.fail_delete.load(Ordering::Acquire) {
+                    return false;
+                }
+                self.inner.delete(account_id)
+            }
+        }
+
+        let client = Arc::new(FakeCloudClient::default());
+        let session_store = Arc::new(MemorySessionStore::default());
+        let key_store = Arc::new(FlakyDeleteContentKeyStore::new());
+        let clock = Arc::new(AtomicI64::new(1_760_000_000_000));
+        let device_key = CloudDeviceKey::new(Arc::new(SecureKeyPair::generate()));
+
+        let session = CloudSession::with_hooks_and_content_key_store(
+            test_app_info(),
+            client.clone(),
+            device_key.clone(),
+            "macos".into(),
+            session_store.clone(),
+            key_store.clone(),
+            Arc::new(|| "Mac".into()),
+            Arc::new({
+                let clock = clock.clone();
+                move || clock.load(Ordering::Relaxed)
+            }),
+        );
+        session
+            .persist_clear_retry_delay_ms
+            .store(15, Ordering::Relaxed);
+
+        // 1. Sign in as acc-1, cache key, then fail content-key delete during sign-out while
+        //    session store clear succeeds.
+        assert!(
+            session
+                .verify_email_code("a@example.com", "chg-1", "111111")
+                .await
+                .is_ok()
+        );
+        assert!(session.get_content_key(None).await.is_ok());
+        assert!(key_store.load("acc-1").is_some());
+
+        key_store.fail_delete.store(true, Ordering::Release);
+        assert!(session.sign_out().await.is_err());
+        assert_eq!(
+            session.current_snapshot().state,
+            CloudSessionState::SignedOut
+        );
+        assert!(session_store.load().is_none());
+        assert!(key_store.load("acc-1").is_some());
+
+        // Recover delete capability -> background retry erases acc-1's lingering key.
+        key_store.fail_delete.store(false, Ordering::Release);
+        for _ in 0..20 {
+            if key_store.load("acc-1").is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(key_store.load("acc-1"), None);
+        // Subsequent sign_out while signed out now succeeds cleanly.
+        assert!(session.sign_out().await.is_ok());
+
+        // 2. Re-signing into the SAME account before the retry fires cancels pending deletion so
+        //    the newly signed-in session's content key is never clobbered.
+        session
+            .persist_clear_retry_delay_ms
+            .store(30, Ordering::Relaxed);
+        assert!(
+            session
+                .verify_email_code("a@example.com", "chg-2", "111111")
+                .await
+                .is_ok()
+        );
+        assert!(session.get_content_key(None).await.is_ok());
+        key_store.fail_delete.store(true, Ordering::Release);
+        assert!(session.sign_out().await.is_err());
+
+        key_store.fail_delete.store(false, Ordering::Release);
+        assert!(
+            session
+                .verify_email_code("a@example.com", "chg-3", "111111")
+                .await
+                .is_ok()
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            key_store.load("acc-1").is_some(),
+            "retry must not delete key of re-signed-in account"
+        );
+
+        // 3. Signing into a DIFFERENT account (`acc-2`) after `acc-1` sign-out delete failed still
+        //    allows the retry to purge `acc-1` while keeping `acc-2`'s key intact.
+        client
+            .verify_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Ok(AuthSessionResponse {
+                account_id: "acc-2".into(),
+                device_id: "dev-2".into(),
+                is_new_account: false,
+                token: AccessToken {
+                    access_token: "jwt-2".into(),
+                    expires_in: 3600,
+                    plan: CloudPlan::None,
+                    quota: CloudQuota::default(),
+                },
+            }));
+        key_store.fail_delete.store(true, Ordering::Release);
+        assert!(session.sign_out().await.is_err());
+        key_store.fail_delete.store(false, Ordering::Release);
+        assert!(
+            session
+                .verify_email_code("b@example.com", "chg-4", "222222")
+                .await
+                .is_ok()
+        );
+        assert!(session.get_content_key(None).await.is_ok());
+
+        for _ in 0..20 {
+            if key_store.load("acc-1").is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(key_store.load("acc-1"), None);
+        assert!(key_store.load("acc-2").is_some());
+
+        // 4. Startup signing-key rotation failure queues retry and `try_flush_pending_clear_now`
+        //    purges the stale key once storage recovers.
+        let stale_key = key_store.load("acc-2").unwrap();
+        assert!(key_store.save("acc-rot", &stale_key));
+        session_store
+            .save(StoredCloudSession {
+                account_id: "acc-rot".into(),
+                device_id: "dev-rot".into(),
+                key_fingerprint: "old-fingerprint".into(),
+                provider: SignInProvider::Email,
+                email: Some("rot@example.com".into()),
+                entitlements: Vec::new(),
+                entitlements_known: false,
+                last_checked_at: 0,
+            })
+            .unwrap();
+        key_store.fail_delete.store(true, Ordering::Release);
+        let rotated = CloudSession::with_hooks_and_content_key_store(
+            test_app_info(),
+            client,
+            device_key,
+            "macos".into(),
+            session_store,
+            key_store.clone(),
+            Arc::new(|| "Mac".into()),
+            Arc::new(move || clock.load(Ordering::Relaxed)),
+        );
+        assert!(key_store.load("acc-rot").is_some());
+        key_store.fail_delete.store(false, Ordering::Release);
+        rotated.try_flush_pending_clear_now();
+        assert_eq!(key_store.load("acc-rot"), None);
     }
 }

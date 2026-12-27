@@ -707,5 +707,38 @@ pub(super) fn retire_same_hash(conn: &Connection, paste: &PasteData, local_id: i
             mark_deleted_and_queue_delete_tasks(conn, &matches)?;
         }
     }
+    reclaim_original_paste_uuid_if_freed(conn, paste, local_id)?;
+    Ok(())
+}
+
+/// Transfers the sender's original non-legacy `pasteUuid` onto the surviving replacement row
+/// inside the same transaction once older same-hash rows have been soft-deleted (freeing the
+/// partial unique index `IdxPasteDataUuid WHERE pasteState != -1`). When another active row
+/// (e.g. a tagged or >24h entry) still holds the UUID, the replacement keeps its freshly
+/// generated UUID without violating uniqueness.
+fn reclaim_original_paste_uuid_if_freed(
+    conn: &Connection,
+    paste: &PasteData,
+    local_id: i64,
+) -> Result<()> {
+    let desired = paste.paste_uuid.trim();
+    if desired.is_empty()
+        || desired.len() > PasteData::MAX_PASTE_UUID_LENGTH
+        || PasteData::is_legacy_synthesized_paste_uuid(desired)
+    {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE PasteDataEntity
+SET pasteUuid = ?1
+WHERE id = ?2
+  AND pasteState != -1
+  AND pasteUuid != ?1
+  AND NOT EXISTS (
+      SELECT 1 FROM PasteDataEntity
+      WHERE pasteUuid = ?1 AND pasteState != -1 AND id != ?2
+  )",
+        params![desired, local_id],
+    )?;
     Ok(())
 }
