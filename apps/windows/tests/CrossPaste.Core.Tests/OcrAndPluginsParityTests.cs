@@ -328,6 +328,12 @@ public sealed class OcrAndPluginsParityTests
             PluginsCardKind = CrossMousePromoKind.OwnedInstall,
         };
         host.OnCurrentCrossmousePromo = () => initial;
+        var markShownTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnMarkCrossmousePromoShown = () =>
+        {
+            markShownTcs.TrySetResult(true);
+            return initial;
+        };
         var dismissArgTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         host.OnDismissCrossmousePromo = dontShow =>
         {
@@ -364,6 +370,10 @@ public sealed class OcrAndPluginsParityTests
 
         store.OpenCrossMouseInstallUrl();
         Assert.Equal(["https://crosspaste.com/crossmouse"], openedUrls);
+
+        store.MarkCrossMousePromoShown();
+        Assert.True(await markShownTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(store.CrossMousePromo.ShowContextualModal);
 
         // Stale revision is ignored.
         host.LastCrossMousePromoListener!.OnCrossmousePromoChanged(initial with { Revision = 1, ShowContextualModal = false });

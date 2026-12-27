@@ -866,12 +866,13 @@ impl MainWindowController {
         self.active_account_sign_in_modal.borrow_mut().take();
         self.rendered_app_modal_seq.set(None);
 
-        let show_promo_modal = self
-            .stores
-            .plugins
-            .borrow()
-            .crossmouse_promo()
-            .show_contextual_modal;
+        let show_promo_modal = self.window.is_visible()
+            && self
+                .stores
+                .plugins
+                .borrow()
+                .crossmouse_promo()
+                .show_contextual_modal;
         if show_promo_modal {
             if self.rendered_crossmouse_promo_modal.get()
                 && self.devices_modal_host.first_child().is_some()
@@ -884,6 +885,7 @@ impl MainWindowController {
             self.devices_modal_host.append(&card_widget);
             self.rendered_crossmouse_promo_modal.set(true);
             self.set_devices_modal_visible(true);
+            self.spawn_mark_crossmouse_promo_shown();
             return;
         }
 

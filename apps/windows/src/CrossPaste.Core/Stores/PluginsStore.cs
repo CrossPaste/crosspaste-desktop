@@ -510,6 +510,60 @@ public sealed class PluginsStore : IDisposable
         });
     }
 
+    public void MarkCrossMousePromoShown()
+    {
+        var host = _host;
+        if (host is null)
+        {
+            return;
+        }
+
+        var epoch = Volatile.Read(ref _attachEpoch);
+        _ = Task.Run(async () =>
+        {
+            CrossMousePromoSnapshot? snapshot = null;
+            await _managementGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (epoch != Volatile.Read(ref _attachEpoch))
+                {
+                    return;
+                }
+
+                try
+                {
+                    snapshot = host.MarkCrossmousePromoShown();
+                }
+                catch
+                {
+                    // Non-fatal.
+                }
+            }
+            finally
+            {
+                _managementGate.Release();
+            }
+
+            if (snapshot is null)
+            {
+                return;
+            }
+
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (epoch != Volatile.Read(ref _attachEpoch))
+                {
+                    return;
+                }
+
+                if (ApplyPromoSnapshotCore(snapshot))
+                {
+                    CrossMousePromoChanged?.Invoke();
+                }
+            });
+        });
+    }
+
     public void DismissCrossMousePromo(bool dontShowAgain)
     {
         var host = _host;

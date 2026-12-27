@@ -307,13 +307,18 @@ impl CloudSession {
         let initial_epoch = u64::from(initial_stored.is_some());
         let initial_pending_clear = startup_clear_failed.then_some(initial_epoch);
         let (initial_entitlement_account_id, initial_entitlement) = match initial_stored.as_ref() {
-            Some(stored) => (
-                Some(stored.account_id.clone()),
-                CloudEntitlement {
-                    entitlements: normalize_entitlements(&stored.entitlements),
-                    ..CloudEntitlement::default()
-                },
-            ),
+            Some(stored) => {
+                let normalized = normalize_entitlements(&stored.entitlements);
+                let entitlements_known = stored.entitlements_known || !normalized.is_empty();
+                (
+                    Some(stored.account_id.clone()),
+                    CloudEntitlement {
+                        entitlements: normalized,
+                        entitlements_known,
+                        ..CloudEntitlement::default()
+                    },
+                )
+            }
             None => (None, CloudEntitlement::default()),
         };
         let initial_snapshot = CloudSessionSnapshot {
@@ -525,6 +530,7 @@ impl CloudSession {
                     provider,
                     email: initial_email,
                     entitlements: Vec::new(),
+                    entitlements_known: false,
                     last_checked_at: now_ms,
                 };
                 if let Err(err) = self.store.save(stored.clone()) {
@@ -541,6 +547,7 @@ impl CloudSession {
                     plan: verified.token.plan,
                     entitlement_ends_at: None,
                     entitlements: Vec::new(),
+                    entitlements_known: false,
                     quota: verified.token.quota,
                     used_bytes: 0,
                 };
@@ -805,10 +812,16 @@ impl CloudSession {
         let Some((epoch, session)) = self.current_active_session().await else {
             return;
         };
+        let entitlements_known = {
+            let guard = self.session_mutex.lock().await;
+            guard.entitlement_account_id.as_deref() == Some(session.account_id.as_str())
+                && guard.entitlement.entitlements_known
+        };
         let now_ms = (self.clock_ms)();
         let since_last_check = now_ms - session.last_checked_at;
         // Negative delta means wall clock moved backward: verify instead of deferring indefinitely.
-        if (0..CHECK_INTERVAL_MS).contains(&since_last_check) {
+        let check_due = !(0..CHECK_INTERVAL_MS).contains(&since_last_check);
+        if !check_due && entitlements_known {
             return;
         }
         let pinned = PinnedSession {
@@ -816,13 +829,19 @@ impl CloudSession {
             account_id: session.account_id,
             device_id: session.device_id,
         };
-        if let CloudResult::Ok(token) = self
-            .get_valid_access_token_for(true, true, Some(&pinned))
-            .await
-            && let CloudResult::Ok(account) = self.client.get_account(&token.access_token).await
-        {
-            self.apply_fetched_account(pinned.epoch, &pinned.account_id, &account)
-                .await;
+        if check_due {
+            if let CloudResult::Ok(token) = self
+                .get_valid_access_token_for(true, true, Some(&pinned))
+                .await
+                && let CloudResult::Ok(account) = self.client.get_account(&token.access_token).await
+            {
+                self.apply_fetched_account(pinned.epoch, &pinned.account_id, &account)
+                    .await;
+            }
+        } else {
+            // Legacy session (or failed post-login fetch) within the 24h window: hydrate
+            // `/v1/account` right away so product entitlements are known without waiting 24h.
+            let _ = self.refresh_account().await;
         }
     }
 
@@ -1356,6 +1375,7 @@ impl CloudSession {
                         plan: token.plan,
                         entitlement_ends_at: preserved_ends_at,
                         entitlements: previous.entitlements,
+                        entitlements_known: previous.entitlements_known,
                         quota: token.quota,
                         used_bytes: previous.used_bytes,
                     };
@@ -1491,9 +1511,13 @@ impl CloudSession {
             .display_email(session.provider)
             .or(session.email.clone());
         let normalized_entitlements = normalize_entitlements(&account.entitlements);
-        if updated_email != session.email || normalized_entitlements != session.entitlements {
+        if updated_email != session.email
+            || normalized_entitlements != session.entitlements
+            || !session.entitlements_known
+        {
             session.email = updated_email;
             session.entitlements = normalized_entitlements.clone();
+            session.entitlements_known = true;
             if let Err(err) = self.store.save(session.clone()) {
                 warn!(error = %err, "Failed to persist updated cloud account metadata");
             }
@@ -1504,6 +1528,7 @@ impl CloudSession {
             plan: account.plan,
             entitlement_ends_at: account.entitlement_ends_at,
             entitlements: normalized_entitlements,
+            entitlements_known: true,
             quota: account.quota,
             used_bytes: account.used_bytes,
         };
@@ -2112,6 +2137,7 @@ mod tests {
                 provider: SignInProvider::Email,
                 email: Some("alice@example.com".into()),
                 entitlements: Vec::new(),
+                entitlements_known: true,
                 last_checked_at: 1_760_000_000_000,
             })
             .unwrap();
@@ -2145,6 +2171,7 @@ mod tests {
                 provider: SignInProvider::Email,
                 email: Some("alice@example.com".into()),
                 entitlements: Vec::new(),
+                entitlements_known: true,
                 last_checked_at: 1_760_000_000_000 - CHECK_INTERVAL_MS - 1_000,
             })
             .unwrap();
@@ -2311,6 +2338,7 @@ mod tests {
                 provider: SignInProvider::Email,
                 email: Some("alice@example.com".into()),
                 entitlements: Vec::new(),
+                entitlements_known: true,
                 last_checked_at: 1_760_000_000_000,
             })
             .unwrap();
@@ -2950,6 +2978,83 @@ mod tests {
             CloudResult::SignedOut {
                 code: "no_session".into()
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_session_with_unknown_entitlements_hydrates_immediately_in_check_if_due() {
+        let client = Arc::new(FakeCloudClient::default());
+        client
+            .account_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Ok(CloudAccount {
+                account_id: "acc-1".into(),
+                identities: vec![CloudIdentity {
+                    provider: "email".into(),
+                    subject: "buyer@example.com".into(),
+                }],
+                plan: CloudPlan::None,
+                entitlement_ends_at: None,
+                entitlements: vec!["com.crosspaste.mouse.v1".into()],
+                quota: CloudQuota::default(),
+                used_bytes: 0,
+                created_at: 1_760_000_000,
+                can_delete_account: true,
+            }));
+
+        let store = Arc::new(MemorySessionStore::default());
+        let clock = Arc::new(AtomicI64::new(1_760_000_000_000));
+        let key = CloudDeviceKey::new(Arc::new(SecureKeyPair::generate()));
+        // Simulates a pre-Stage-4 persisted session checked only 1 hour ago with no `entitlements`.
+        let legacy_json = serde_json::json!({
+            "accountId": "acc-1",
+            "deviceId": "dev-1",
+            "keyFingerprint": key.fingerprint(),
+            "provider": "email",
+            "email": "buyer@example.com",
+            "lastCheckedAt": 1_760_000_000_000_i64 - 3_600_000,
+        });
+        let legacy_session: StoredCloudSession = serde_json::from_value(legacy_json).unwrap();
+        assert!(!legacy_session.entitlements_known);
+        store.save(legacy_session).unwrap();
+
+        let session = CloudSession::with_hooks(
+            test_app_info(),
+            client.clone(),
+            key,
+            "macos".into(),
+            store.clone(),
+            Arc::new(|| "Mac".into()),
+            Arc::new(move || clock.load(Ordering::Relaxed)),
+        );
+
+        // Before hydration completes, entitlements are marked unknown (not falsely confirmed empty).
+        let before = session.current_snapshot();
+        assert!(!before.entitlement.entitlements_known);
+        assert!(before.entitlement.entitlements.is_empty());
+
+        // `check_if_due()` bypasses the 24h throttle to hydrate missing entitlements immediately.
+        session.check_if_due().await;
+        let after = session.current_snapshot();
+        assert!(after.entitlement.entitlements_known);
+        assert_eq!(
+            after.entitlement.entitlements,
+            vec!["com.crosspaste.mouse.v1".to_owned()]
+        );
+        let persisted = store.load().unwrap();
+        assert!(persisted.entitlements_known);
+        assert_eq!(
+            persisted.entitlements,
+            vec!["com.crosspaste.mouse.v1".to_owned()]
+        );
+
+        // A second `check_if_due()` within 24h is now a no-op (no redundant account fetch).
+        let calls_after_first = client.device_token_calls.lock().unwrap().len();
+        session.check_if_due().await;
+        assert_eq!(
+            client.device_token_calls.lock().unwrap().len(),
+            calls_after_first
         );
     }
 }

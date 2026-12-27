@@ -28,6 +28,7 @@ public final class PluginsStore: ObservableObject {
     @Published public private(set) var plugins: [PluginItemViewModel] = []
     @Published public private(set) var isReloading: Bool = false
     @Published public private(set) var crossMousePromo: CrossMousePromoSnapshot = PluginsStore.defaultCrossMousePromoSnapshot()
+    @Published public var pendingEnablePlugin: PluginItemViewModel? = nil
 
     /// Hook invoked when an `openUrl` plugin or CrossMouse install CTA succeeds; defaults to opening in the default browser.
     public var urlOpener: @MainActor (URL) -> Void = { url in
@@ -111,6 +112,7 @@ public final class PluginsStore: ObservableObject {
         lastRevision = 0
         lastPromoRevision = 0
         isReloading = false
+        pendingEnablePlugin = nil
     }
 
     /// Rescans the plugins directory and rechecks executable dependencies on a background queue.
@@ -211,6 +213,19 @@ public final class PluginsStore: ObservableObject {
         }
     }
 
+    /// Records that the contextual CrossMouse discovery modal actually became visible on screen
+    /// for the current major release.
+    public func markCrossMousePromoShown() {
+        guard let host else { return }
+        managementQueue.async { [weak self] in
+            let snapshot = try? host.markCrossmousePromoShown()
+            Task { @MainActor [weak self] in
+                guard let self, let snapshot else { return }
+                self.applyPromo(snapshot: snapshot)
+            }
+        }
+    }
+
     /// Dismisses the contextual CrossMouse discovery modal (for the current major release, or
     /// permanently when `dontShowAgain` is true) off the main thread.
     public func dismissCrossMousePromo(dontShowAgain: Bool) {
@@ -249,6 +264,14 @@ public final class PluginsStore: ObservableObject {
             pluginsDirectory = snapshot.pluginsDirectory
         }
         plugins = snapshot.plugins
+        if let pending = pendingEnablePlugin,
+           !CrossPasteFFI.pluginConsentStillValid(
+               pending: pending,
+               updatedPlugins: snapshot.plugins
+           )
+        {
+            pendingEnablePlugin = nil
+        }
     }
 
     private func applyPromo(snapshot: CrossMousePromoSnapshot) {

@@ -138,6 +138,7 @@ public interface ICrossPasteHost : IDisposable
     PluginListSnapshot RestartServicePlugin(string directoryPath);
     CrossMousePromoSnapshot CurrentCrossmousePromo();
     ICrossMousePromoSubscriptionHandle SubscribeCrossmousePromo(CrossMousePromoListener listener);
+    CrossMousePromoSnapshot MarkCrossmousePromoShown();
     CrossMousePromoSnapshot DismissCrossmousePromo(bool dontShowAgain);
     CrossMousePromoSnapshot DismissCrossmouseOwnedPrompt();
     long? ConsumeDroppedContent(DroppedPastePayload payload);
@@ -378,6 +379,8 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
         => _inner.CurrentCrossmousePromo();
     public ICrossMousePromoSubscriptionHandle SubscribeCrossmousePromo(CrossMousePromoListener listener)
         => _inner.SubscribeCrossmousePromo(listener);
+    public CrossMousePromoSnapshot MarkCrossmousePromoShown()
+        => _inner.MarkCrossmousePromoShown();
     public CrossMousePromoSnapshot DismissCrossmousePromo(bool dontShowAgain)
         => _inner.DismissCrossmousePromo(dontShowAgain);
     public CrossMousePromoSnapshot DismissCrossmouseOwnedPrompt()

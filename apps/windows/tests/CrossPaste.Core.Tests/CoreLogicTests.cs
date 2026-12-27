@@ -949,6 +949,7 @@ internal sealed class FakeHost : ICrossPasteHost
     public Action<string>? OnOpenServicePluginSettings { get; set; }
     public Func<string, PluginListSnapshot>? OnRestartServicePlugin { get; set; }
     public Func<CrossMousePromoSnapshot>? OnCurrentCrossmousePromo { get; set; }
+    public Func<CrossMousePromoSnapshot>? OnMarkCrossmousePromoShown { get; set; }
     public Func<bool, CrossMousePromoSnapshot>? OnDismissCrossmousePromo { get; set; }
     public Func<CrossMousePromoSnapshot>? OnDismissCrossmouseOwnedPrompt { get; set; }
 
@@ -1000,6 +1001,11 @@ internal sealed class FakeHost : ICrossPasteHost
         LastCrossMousePromoSubscription = handle;
         return handle;
     }
+
+    public CrossMousePromoSnapshot MarkCrossmousePromoShown() =>
+        OnMarkCrossmousePromoShown is not null
+            ? OnMarkCrossmousePromoShown()
+            : CurrentCrossmousePromo();
 
     public CrossMousePromoSnapshot DismissCrossmousePromo(bool dontShowAgain) =>
         OnDismissCrossmousePromo is not null

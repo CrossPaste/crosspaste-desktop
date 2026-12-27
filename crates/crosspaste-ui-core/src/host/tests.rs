@@ -2702,3 +2702,30 @@ fn crossmouse_promo_host_tracks_dismissal_locale_url_and_releases_listener_on_sh
         "CrossMousePromoService subscription task must exit and release listener on host shutdown"
     );
 }
+
+#[test]
+fn crossmouse_promo_dismissal_and_mark_shown_succeed_even_when_state_persistence_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = start_test_host(dir.path(), 0);
+
+    // Replace `state.json` with a directory so subsequent `StateManager::update` writes fail.
+    let state_path = dir.path().join("state.json");
+    let _ = std::fs::remove_file(&state_path);
+    std::fs::create_dir_all(&state_path).unwrap();
+
+    // All three commands must fall back cleanly to in-memory state instead of returning Err.
+    let marked = host.mark_crossmouse_promo_shown().unwrap();
+    assert!(!marked.show_contextual_modal);
+
+    let dismissed = host.dismiss_crossmouse_promo(true).unwrap();
+    assert!(!dismissed.show_contextual_modal);
+    assert_eq!(dismissed.devices_banner_kind, CrossMousePromoKind::None);
+
+    let owned_dismissed = host.dismiss_crossmouse_owned_prompt().unwrap();
+    assert_eq!(
+        owned_dismissed.devices_banner_kind,
+        CrossMousePromoKind::None
+    );
+
+    host.shutdown();
+}

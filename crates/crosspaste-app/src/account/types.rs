@@ -120,6 +120,10 @@ pub struct CloudEntitlement {
     pub plan: CloudPlan,
     pub entitlement_ends_at: Option<i64>,
     pub entitlements: Vec<String>,
+    /// True once `GET /v1/account` has confirmed the account's `entitlements` list (or a
+    /// non-empty list was hydrated from local storage). False for newly signed-in sessions before
+    /// `/v1/account` finishes and for legacy persisted sessions from older builds.
+    pub entitlements_known: bool,
     pub quota: CloudQuota,
     pub used_bytes: i64,
 }
@@ -353,6 +357,9 @@ pub struct StoredCloudSession {
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entitlements: Vec<String>,
+    /// True once `GET /v1/account` has hydrated `entitlements` for this session.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub entitlements_known: bool,
     pub last_checked_at: i64,
 }
 
@@ -477,6 +484,10 @@ impl CloudFailure {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_max_devices() -> u32 {

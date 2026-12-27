@@ -199,7 +199,9 @@ public sealed partial class CrossPasteMainWindow : Window
             _palette,
             initialFontUri,
             isCrossMouseModalBlocked: () =>
-                _devicesModalOverlay.IsModalOpen
+                !_isVisible
+                || _isMinimized
+                || _devicesModalOverlay.IsModalOpen
                 || _shortcutsModalOverlay.IsModalOpen
                 || _storageModalOverlay.IsModalOpen
                 || _networkWarningModalOverlay.IsModalOpen
@@ -312,8 +314,8 @@ public sealed partial class CrossPasteMainWindow : Window
         _storageModalOverlay.Refresh();
         _networkWarningModalOverlay.Refresh();
         _updateAndNotificationModalOverlay.Refresh();
-        _pluginsModalOverlay.Refresh();
         _accountModalOverlay.Refresh();
+        _pluginsModalOverlay.Refresh();
         _accountStore.CheckSessionIfDue();
         _tokenPopupOverlay.Refresh();
         SyncPairingLifecycle();
@@ -337,12 +339,18 @@ public sealed partial class CrossPasteMainWindow : Window
             _lastPixelRect = rect;
         }
 
+        var wasShowingCrossMouseModal = _pluginsModalOverlay.IsShowingCrossMouseModal;
         _isVisible = false;
         _isMinimized = false;
         _allowLocalPairingAcceptance = false;
         SetDragTargetOverlayVisible(false);
         _shortcutsStore.EndEditing();
         _pluginsModalOverlay.Dismiss();
+        _pluginsModalOverlay.Refresh();
+        if (wasShowingCrossMouseModal)
+        {
+            _pluginsStore.DismissCrossMousePromo(dontShowAgain: false);
+        }
         _accountModalOverlay.DismissLocalConfirms();
         SyncPairingLifecycle();
         SyncAttentionState();
@@ -381,6 +389,7 @@ public sealed partial class CrossPasteMainWindow : Window
         SetDragTargetOverlayVisible(false);
         _shortcutsStore.EndEditing();
         _pluginsModalOverlay.Dismiss();
+        _pluginsModalOverlay.Refresh();
         _accountModalOverlay.DismissLocalConfirms();
         SyncPairingLifecycle();
         SyncAttentionState();
@@ -468,6 +477,7 @@ public sealed partial class CrossPasteMainWindow : Window
                 if (nextMinimized != _isMinimized)
                 {
                     _isMinimized = nextMinimized;
+                    _pluginsModalOverlay.Refresh();
                     SyncPairingLifecycle();
                     SyncAttentionState();
                 }

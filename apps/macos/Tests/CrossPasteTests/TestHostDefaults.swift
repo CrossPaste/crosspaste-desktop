@@ -114,6 +114,10 @@ extension AppHostProtocol {
         throw NSError(domain: "CrossPasteTests", code: 0)
     }
 
+    public func markCrossmousePromoShown() throws -> CrossMousePromoSnapshot {
+        try currentCrossmousePromo()
+    }
+
     public func dismissCrossmousePromo(dontShowAgain: Bool) throws -> CrossMousePromoSnapshot {
         try currentCrossmousePromo()
     }

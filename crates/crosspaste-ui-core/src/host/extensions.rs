@@ -310,6 +310,18 @@ impl AppHost {
         Ok(promo.subscribe(listener))
     }
 
+    /// Records that the contextual CrossMouse discovery modal actually became visible on screen
+    /// for the current major release.
+    pub fn mark_crossmouse_promo_shown(&self) -> Result<CrossMousePromoSnapshot, UiError> {
+        let promo = self
+            .crossmouse_promo
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)?;
+        promo.mark_promo_shown()
+    }
+
     /// Dismisses the contextual CrossMouse discovery modal (for this major release, or permanently
     /// when `dont_show_again` is true) and returns the refreshed snapshot.
     pub fn dismiss_crossmouse_promo(

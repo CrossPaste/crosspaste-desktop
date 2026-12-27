@@ -326,6 +326,14 @@ final class PluginsRuntimeTests: XCTestCase {
         store.openCrossMouseInstallURL()
         XCTAssertEqual(openedURLs.map(\.absoluteString), ["https://crosspaste.com/crossmouse"])
 
+        store.markCrossMousePromoShown()
+        let shownDeadline = Date().addingTimeInterval(2.0)
+        while host.markPromoShownCallCount == 0 && Date() < shownDeadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(host.markPromoShownCallCount, 1)
+        XCTAssertTrue(store.crossMousePromo.showContextualModal)
+
         store.dismissCrossMousePromo(dontShowAgain: true)
         let dismissDeadline = Date().addingTimeInterval(2.0)
         while store.crossMousePromo.revision != 3 && Date() < dismissDeadline {
@@ -367,6 +375,7 @@ private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
     var lastRunActionId: String?
     var lastRestartedPath: String?
     var lastDismissPromoDontShowAgain: Bool?
+    var markPromoShownCallCount: Int = 0
     var dismissOwnedPromptCallCount: Int = 0
     var onOpenServicePluginSettings: (@Sendable (String) -> Void)?
 
@@ -419,6 +428,12 @@ private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
     func currentCrossmousePromo() throws -> CrossMousePromoSnapshot {
         lock.lock()
         defer { lock.unlock() }
+        return currentPromoSnapshot
+    }
+    func markCrossmousePromoShown() throws -> CrossMousePromoSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        markPromoShownCallCount += 1
         return currentPromoSnapshot
     }
     func dismissCrossmousePromo(dontShowAgain: Bool) throws -> CrossMousePromoSnapshot {

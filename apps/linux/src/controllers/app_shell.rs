@@ -707,6 +707,10 @@ impl AppShellCoordinator {
             .map(|_| ())
     }
 
+    pub fn mark_crossmouse_promo_shown(&self) -> Result<CrossMousePromoSnapshot, UiError> {
+        self.require_host()?.mark_crossmouse_promo_shown()
+    }
+
     pub fn dismiss_crossmouse_promo(
         &self,
         dont_show_again: bool,

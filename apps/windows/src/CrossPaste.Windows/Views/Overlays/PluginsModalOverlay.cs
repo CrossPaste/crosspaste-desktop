@@ -26,6 +26,7 @@ internal sealed partial class PluginsModalOverlay : Grid
     private ThemePalette _palette;
     private string? _fontUri;
     private PluginItemViewModel? _pendingEnablePlugin;
+    private bool _showingCrossMouseModal;
     private bool _wasOpen;
     private bool _detached;
     private Control? _primaryFocusTarget;
@@ -57,6 +58,7 @@ internal sealed partial class PluginsModalOverlay : Grid
     public event Action<bool>? ModalOpenChanged;
 
     public bool IsEnableConsentOpen => _pendingEnablePlugin is not null;
+    public bool IsShowingCrossMouseModal => _showingCrossMouseModal;
 
     private bool ShouldShowCrossMouseModal =>
         _pendingEnablePlugin is null
@@ -114,6 +116,7 @@ internal sealed partial class PluginsModalOverlay : Grid
         _primaryFocusTarget = null;
 
         var showCrossMouseModal = ShouldShowCrossMouseModal;
+        _showingCrossMouseModal = _pendingEnablePlugin is null && showCrossMouseModal;
         var isOpen = _pendingEnablePlugin is not null || showCrossMouseModal;
         Visibility = isOpen ? Visibility.Visible : Visibility.Collapsed;
         IsHitTestVisible = isOpen;
@@ -145,6 +148,7 @@ internal sealed partial class PluginsModalOverlay : Grid
             Children.Add(scrim);
 
             Children.Add(BuildCrossMousePromoCard());
+            _pluginsStore.MarkCrossMousePromoShown();
         }
 
         if (isOpen != _wasOpen)

@@ -283,12 +283,14 @@ impl From<CrossMousePromoKind> for ui::CrossMousePromoKind {
 pub struct CrossMousePromoInput {
     pub crossmouse_installed: bool,
     pub has_crossmouse_entitlement: bool,
+    pub entitlements_known: bool,
     pub online_desktop_count: u32,
     pub first_seen_at_ms: Option<i64>,
     pub now_ms: i64,
     pub current_major_version: u64,
     pub permanently_dismissed: bool,
     pub last_shown_major_version: u64,
+    pub modal_actively_showing: bool,
     pub owned_prompt_dismissed: bool,
 }
 
@@ -297,12 +299,14 @@ impl From<CrossMousePromoInput> for ui::CrossMousePromoInput {
         Self {
             crossmouse_installed: input.crossmouse_installed,
             has_crossmouse_entitlement: input.has_crossmouse_entitlement,
+            entitlements_known: input.entitlements_known,
             online_desktop_count: input.online_desktop_count,
             first_seen_at_ms: input.first_seen_at_ms,
             now_ms: input.now_ms,
             current_major_version: input.current_major_version,
             permanently_dismissed: input.permanently_dismissed,
             last_shown_major_version: input.last_shown_major_version,
+            modal_actively_showing: input.modal_actively_showing,
             owned_prompt_dismissed: input.owned_prompt_dismissed,
         }
     }

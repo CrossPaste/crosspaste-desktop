@@ -746,6 +746,10 @@ impl AppHost {
         }))
     }
 
+    pub fn mark_crossmouse_promo_shown(&self) -> Result<CrossMousePromoSnapshot, CrossPasteError> {
+        Ok(self.inner.mark_crossmouse_promo_shown()?.into())
+    }
+
     pub fn dismiss_crossmouse_promo(
         &self,
         dont_show_again: bool,

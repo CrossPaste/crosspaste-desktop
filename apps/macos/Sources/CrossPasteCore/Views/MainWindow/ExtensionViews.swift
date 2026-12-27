@@ -1191,7 +1191,6 @@ public struct PluginsExtensionView: View {
     @ObservedObject public var pluginsStore: PluginsStore
 
     @Environment(\.crossPasteTheme) private var theme
-    @State private var pendingEnablePlugin: PluginItemViewModel?
 
     public init(
         localeStore: LocaleStore,
@@ -1306,7 +1305,7 @@ public struct PluginsExtensionView: View {
                 .padding(.bottom, CrossPasteUISize.medium)
             }
 
-            if let plugin = pendingEnablePlugin {
+            if let plugin = pluginsStore.pendingEnablePlugin {
                 enablePluginDialog(for: plugin)
             }
         }
@@ -1314,14 +1313,8 @@ public struct PluginsExtensionView: View {
             // Opening the page picks up plugins copied in since the last scan (Kotlin PluginsContentView.kt).
             pluginsStore.reload()
         }
-        .onChange(of: pluginsStore.plugins) { _, updatedPlugins in
-            guard let pending = pendingEnablePlugin else { return }
-            if !CrossPasteFFI.pluginConsentStillValid(
-                pending: pending,
-                updatedPlugins: updatedPlugins
-            ) {
-                pendingEnablePlugin = nil
-            }
+        .onDisappear {
+            pluginsStore.pendingEnablePlugin = nil
         }
     }
 
@@ -1416,7 +1409,7 @@ public struct PluginsExtensionView: View {
     private func handleToggle(plugin: PluginItemViewModel, enabled: Bool) {
         guard plugin.toggleable else { return }
         if enabled {
-            pendingEnablePlugin = plugin
+            pluginsStore.pendingEnablePlugin = plugin
         } else {
             pluginsStore.setEnabled(directoryPath: plugin.directoryPath, enabled: false)
         }
@@ -1438,7 +1431,7 @@ public struct PluginsExtensionView: View {
             Color.black.opacity(theme.isDark ? 0.45 : 0.25)
                 .ignoresSafeArea()
                 .onTapGesture {
-                    pendingEnablePlugin = nil
+                    pluginsStore.pendingEnablePlugin = nil
                 }
 
             VStack(alignment: .leading, spacing: CrossPasteUISize.medium) {
@@ -1505,7 +1498,7 @@ public struct PluginsExtensionView: View {
                         title: localeStore.t("cancel"),
                         type: .text
                     ) {
-                        pendingEnablePlugin = nil
+                        pluginsStore.pendingEnablePlugin = nil
                     }
                     CrossPasteDialogButton(
                         title: localeStore.t("enable"),
@@ -1525,7 +1518,7 @@ public struct PluginsExtensionView: View {
                                 capabilities: plugin.capabilities
                             )
                         }()
-                        pendingEnablePlugin = nil
+                        pluginsStore.pendingEnablePlugin = nil
                         pluginsStore.setEnabled(
                             directoryPath: dir,
                             enabled: true,

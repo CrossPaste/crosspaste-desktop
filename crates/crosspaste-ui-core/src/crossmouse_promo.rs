@@ -59,12 +59,19 @@ pub enum CrossMousePromoKind {
 pub struct CrossMousePromoInput {
     pub crossmouse_installed: bool,
     pub has_crossmouse_entitlement: bool,
+    /// True when entitlements are confirmed (always true when signed out; when signed in, true
+    /// once `GET /v1/account` has hydrated or a non-empty entitlement list was loaded from disk).
+    /// While false, trial/purchase promotions are suppressed so buyers never see trial prompts.
+    pub entitlements_known: bool,
     pub online_desktop_count: u32,
     pub first_seen_at_ms: Option<i64>,
     pub now_ms: i64,
     pub current_major_version: u64,
     pub permanently_dismissed: bool,
     pub last_shown_major_version: u64,
+    /// True while the currently visible modal was already recorded shown in this session, keeping
+    /// it mounted until dismissed or another eligibility condition stops holding.
+    pub modal_actively_showing: bool,
     pub owned_prompt_dismissed: bool,
 }
 
@@ -226,6 +233,14 @@ pub fn evaluate_crossmouse_promo(input: &CrossMousePromoInput) -> CrossMouseProm
         };
     }
 
+    if !input.entitlements_known {
+        return CrossMousePromoDecision {
+            show_contextual_modal: false,
+            devices_banner_kind: CrossMousePromoKind::None,
+            plugins_card_kind: CrossMousePromoKind::None,
+        };
+    }
+
     let install_age_satisfied = input.first_seen_at_ms.is_some_and(|first_seen| {
         first_seen > 0
             && input.now_ms >= first_seen
@@ -233,7 +248,8 @@ pub fn evaluate_crossmouse_promo(input: &CrossMousePromoInput) -> CrossMouseProm
     });
     let multi_desktop_online = input.online_desktop_count >= CROSSMOUSE_PROMO_MIN_ONLINE_DESKTOPS;
     let major_release_eligible = input.current_major_version > 0
-        && input.last_shown_major_version < input.current_major_version;
+        && (input.last_shown_major_version < input.current_major_version
+            || input.modal_actively_showing);
 
     let show_contextual_modal = multi_desktop_online
         && install_age_satisfied
@@ -316,6 +332,15 @@ fn ensure_first_seen_at_ms(
 
 // MARK: - Reactive CrossMousePromoService
 
+#[derive(Default, Clone, Copy)]
+struct PromoRuntimeState {
+    dismissed_major_version: u64,
+    permanently_dismissed: bool,
+    owned_prompt_dismissed: bool,
+    shown_major_version: u64,
+    modal_actively_showing: bool,
+}
+
 /// Presentation coordinator aggregating devices, plugins, cloud account entitlements, runtime
 /// state, locale, and install-age readiness into [`CrossMousePromoSnapshot`].
 pub struct CrossMousePromoService {
@@ -328,6 +353,7 @@ pub struct CrossMousePromoService {
     fallback_first_seen_at_ms: i64,
     runtime: Handle,
     revision: AtomicU64,
+    runtime_state: Mutex<PromoRuntimeState>,
     snapshot_tx: watch::Sender<CrossMousePromoSnapshot>,
     host_cancel_tx: watch::Sender<bool>,
     lifecycle_gate: RwLock<bool>,
@@ -363,6 +389,7 @@ impl CrossMousePromoService {
             &initial_plugins,
             &initial_session,
             &initial_state,
+            PromoRuntimeState::default(),
             fallback_first_seen_at_ms,
             app_major_version,
             &initial_locale,
@@ -382,6 +409,7 @@ impl CrossMousePromoService {
             fallback_first_seen_at_ms,
             runtime: runtime.clone(),
             revision: AtomicU64::new(1),
+            runtime_state: Mutex::new(PromoRuntimeState::default()),
             snapshot_tx,
             host_cancel_tx,
             lifecycle_gate: RwLock::new(true),
@@ -548,8 +576,62 @@ impl CrossMousePromoService {
         }
     }
 
+    /// Records that the contextual CrossMouse discovery modal actually became visible on screen
+    /// (with no higher-priority modal obscuring it) for the current major release.
+    ///
+    /// Persists `lastShownMajorVersion` immediately so quitting/restarting or transient peer
+    /// disconnects cannot re-show the modal in the same major release, while keeping the currently
+    /// open modal mounted until dismissed or another eligibility criterion stops holding.
+    pub fn mark_promo_shown(&self) -> Result<CrossMousePromoSnapshot, UiError> {
+        let active = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*active {
+            return Err(UiError::HostStopped);
+        }
+        let major = self.app_major_version;
+        if major == 0 || !self.snapshot_tx.borrow().show_contextual_modal {
+            return Ok(self.current_snapshot());
+        }
+        let should_persist = {
+            let mut rt = self
+                .runtime_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if rt.dismissed_major_version >= major || rt.permanently_dismissed {
+                return Ok(self.current_snapshot());
+            }
+            if rt.modal_actively_showing && rt.shown_major_version >= major {
+                false
+            } else {
+                rt.shown_major_version = rt.shown_major_version.max(major);
+                rt.modal_actively_showing = true;
+                true
+            }
+        };
+        if !should_persist {
+            return Ok(self.current_snapshot());
+        }
+        if let Err(err) = self.state_manager.update(|state| {
+            let promo = state.crossmouse_promo.get_or_insert_with(Default::default);
+            if major > promo.last_shown_major_version {
+                promo.last_shown_major_version = major;
+            }
+        }) {
+            tracing::warn!(
+                %err,
+                "Failed to persist CrossMouse promo shown version; enforcing cap in memory for this session"
+            );
+        }
+        Ok(self.recompute_and_publish(now_epoch_millis()))
+    }
+
     /// Dismisses the contextual CrossMouse discovery modal for the current major release (and
     /// permanently across future releases + Devices banner when `dont_show_again` is true).
+    ///
+    /// Always applies the dismissal in memory first so storage write failures can never trap the
+    /// modal open over the Main Window, then persists to `state.json` on a best-effort basis.
     pub fn dismiss_promo(&self, dont_show_again: bool) -> Result<CrossMousePromoSnapshot, UiError> {
         let active = self
             .lifecycle_gate
@@ -559,24 +641,40 @@ impl CrossMousePromoService {
             return Err(UiError::HostStopped);
         }
         let major = self.app_major_version;
-        self.state_manager
-            .update(|state| {
-                let promo = state.crossmouse_promo.get_or_insert_with(Default::default);
-                if major > promo.last_shown_major_version {
-                    promo.last_shown_major_version = major;
-                }
-                if dont_show_again {
-                    promo.permanently_dismissed = true;
-                }
-            })
-            .map_err(|err| {
-                UiError::InvalidInput(format!("failed to persist promo state: {err}"))
-            })?;
+        {
+            let mut rt = self
+                .runtime_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            rt.modal_actively_showing = false;
+            rt.dismissed_major_version = rt.dismissed_major_version.max(major);
+            rt.shown_major_version = rt.shown_major_version.max(major);
+            if dont_show_again {
+                rt.permanently_dismissed = true;
+            }
+        }
+        if let Err(err) = self.state_manager.update(|state| {
+            let promo = state.crossmouse_promo.get_or_insert_with(Default::default);
+            if major > promo.last_shown_major_version {
+                promo.last_shown_major_version = major;
+            }
+            if dont_show_again {
+                promo.permanently_dismissed = true;
+            }
+        }) {
+            tracing::warn!(
+                %err,
+                "Failed to persist CrossMouse promo dismissal; suppressing in memory for this session"
+            );
+        }
         Ok(self.recompute_and_publish(now_epoch_millis()))
     }
 
     /// Dismisses the lightweight "You already own CrossMouse" utility banner in the Devices view
     /// while preserving the Official Plugins entry in the Plugins view.
+    ///
+    /// Always applies the dismissal in memory first so storage write failures never prevent
+    /// closing the banner.
     pub fn dismiss_owned_prompt(&self) -> Result<CrossMousePromoSnapshot, UiError> {
         let active = self
             .lifecycle_gate
@@ -585,14 +683,22 @@ impl CrossMousePromoService {
         if !*active {
             return Err(UiError::HostStopped);
         }
-        self.state_manager
-            .update(|state| {
-                let promo = state.crossmouse_promo.get_or_insert_with(Default::default);
-                promo.owned_prompt_dismissed = true;
-            })
-            .map_err(|err| {
-                UiError::InvalidInput(format!("failed to persist owned prompt state: {err}"))
-            })?;
+        {
+            let mut rt = self
+                .runtime_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            rt.owned_prompt_dismissed = true;
+        }
+        if let Err(err) = self.state_manager.update(|state| {
+            let promo = state.crossmouse_promo.get_or_insert_with(Default::default);
+            promo.owned_prompt_dismissed = true;
+        }) {
+            tracing::warn!(
+                %err,
+                "Failed to persist CrossMouse owned prompt dismissal; suppressing in memory for this session"
+            );
+        }
         Ok(self.recompute_and_publish(now_epoch_millis()))
     }
 
@@ -611,6 +717,10 @@ impl CrossMousePromoService {
         let session = self.cloud_session.current_snapshot();
         let state = self.state_manager.current();
         let locale = self.localization.current_locale().locale;
+        let runtime_state = *self
+            .runtime_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let candidate = build_snapshot(
             0,
@@ -618,11 +728,20 @@ impl CrossMousePromoService {
             &plugins,
             &session,
             &state,
+            runtime_state,
             self.fallback_first_seen_at_ms,
             self.app_major_version,
             &locale,
             now_ms,
         );
+
+        if !candidate.show_contextual_modal && runtime_state.modal_actively_showing {
+            let mut rt = self
+                .runtime_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            rt.modal_actively_showing = false;
+        }
 
         self.snapshot_tx.send_if_modified(|current| {
             let changed = current.crossmouse_installed != candidate.crossmouse_installed
@@ -654,31 +773,47 @@ fn build_snapshot(
     plugins: &PluginListSnapshot,
     session: &CloudSessionSnapshot,
     state: &AppState,
+    runtime_state: PromoRuntimeState,
     fallback_first_seen_at_ms: i64,
     current_major_version: u64,
     locale: &str,
     now_ms: i64,
 ) -> CrossMousePromoSnapshot {
     let crossmouse_installed = is_crossmouse_installed(plugins);
-    let has_entitlement = matches!(session.state, CloudSessionState::SignedIn { .. })
-        && has_crossmouse_entitlement(&session.entitlement.entitlements);
+    let signed_in = matches!(session.state, CloudSessionState::SignedIn { .. });
+    let has_entitlement =
+        signed_in && has_crossmouse_entitlement(&session.entitlement.entitlements);
+    let entitlements_known =
+        !signed_in || session.entitlement.entitlements_known || has_entitlement;
     let online_desktop_count = online_desktop_device_count(devices);
     let promo_state = state.crossmouse_promo.as_ref();
     let first_seen_at_ms = state
         .first_seen_at_ms
         .filter(|&ts| ts > 0)
         .or(Some(fallback_first_seen_at_ms));
+    let effective_permanently_dismissed =
+        promo_state.is_some_and(|p| p.permanently_dismissed) || runtime_state.permanently_dismissed;
+    let effective_last_shown_major = promo_state
+        .map_or(0, |p| p.last_shown_major_version)
+        .max(runtime_state.shown_major_version)
+        .max(runtime_state.dismissed_major_version);
+    let effective_owned_dismissed = promo_state.is_some_and(|p| p.owned_prompt_dismissed)
+        || runtime_state.owned_prompt_dismissed;
+    let modal_actively_showing = runtime_state.modal_actively_showing
+        && runtime_state.dismissed_major_version < current_major_version;
 
     let decision = evaluate_crossmouse_promo(&CrossMousePromoInput {
         crossmouse_installed,
         has_crossmouse_entitlement: has_entitlement,
+        entitlements_known,
         online_desktop_count,
         first_seen_at_ms,
         now_ms,
         current_major_version,
-        permanently_dismissed: promo_state.is_some_and(|p| p.permanently_dismissed),
-        last_shown_major_version: promo_state.map_or(0, |p| p.last_shown_major_version),
-        owned_prompt_dismissed: promo_state.is_some_and(|p| p.owned_prompt_dismissed),
+        permanently_dismissed: effective_permanently_dismissed,
+        last_shown_major_version: effective_last_shown_major,
+        modal_actively_showing,
+        owned_prompt_dismissed: effective_owned_dismissed,
     });
 
     CrossMousePromoSnapshot {
@@ -706,12 +841,14 @@ mod tests {
         CrossMousePromoInput {
             crossmouse_installed: false,
             has_crossmouse_entitlement: false,
+            entitlements_known: true,
             online_desktop_count: 2,
             first_seen_at_ms: Some(T0),
             now_ms: T_24H,
             current_major_version: 3,
             permanently_dismissed: false,
             last_shown_major_version: 0,
+            modal_actively_showing: false,
             owned_prompt_dismissed: false,
         }
     }
@@ -818,12 +955,14 @@ mod tests {
         let owned_new_machine = evaluate_crossmouse_promo(&CrossMousePromoInput {
             crossmouse_installed: false,
             has_crossmouse_entitlement: true,
+            entitlements_known: true,
             online_desktop_count: 1,
             first_seen_at_ms: Some(T0),
             now_ms: T0 + 1_000,
             current_major_version: 3,
             permanently_dismissed: true,
             last_shown_major_version: 3,
+            modal_actively_showing: false,
             owned_prompt_dismissed: false,
         });
         assert_eq!(
@@ -867,6 +1006,37 @@ mod tests {
                 plugins_card_kind: CrossMousePromoKind::None,
             }
         );
+
+        // Signed-in user whose entitlements have not been hydrated yet must NEVER see trial promos.
+        let pending_entitlements = evaluate_crossmouse_promo(&CrossMousePromoInput {
+            entitlements_known: false,
+            ..base_eligible_input()
+        });
+        assert_eq!(
+            pending_entitlements,
+            CrossMousePromoDecision {
+                show_contextual_modal: false,
+                devices_banner_kind: CrossMousePromoKind::None,
+                plugins_card_kind: CrossMousePromoKind::None,
+            }
+        );
+
+        // Once recorded shown in v3, the currently mounted modal remains open while
+        // `modal_actively_showing` is true, and never reappears once cleared (e.g. peer offline
+        // or app restart).
+        let actively_showing = evaluate_crossmouse_promo(&CrossMousePromoInput {
+            last_shown_major_version: 3,
+            modal_actively_showing: true,
+            ..base_eligible_input()
+        });
+        assert!(actively_showing.show_contextual_modal);
+
+        let after_offline_and_reconnect = evaluate_crossmouse_promo(&CrossMousePromoInput {
+            last_shown_major_version: 3,
+            modal_actively_showing: false,
+            ..base_eligible_input()
+        });
+        assert!(!after_offline_and_reconnect.show_contextual_modal);
     }
 
     #[test]
@@ -1031,5 +1201,182 @@ mod tests {
         let preserved =
             ensure_first_seen_at_ms(&state_manager, dir.path(), false, T_24H + 5_000_000);
         assert_eq!(preserved, T_24H);
+    }
+
+    #[test]
+    fn build_snapshot_suppresses_unknown_signed_in_entitlements_and_honors_in_memory_runtime_state()
+    {
+        use crosspaste_app::account::{CloudEntitlement, CloudSessionSnapshot, SignInProvider};
+
+        let make_peer = |id: &str, state: DeviceConnectState| PairedDeviceViewModel {
+            app_instance_id: id.to_owned(),
+            device_id: id.to_owned(),
+            device_name: id.to_owned(),
+            note_name: None,
+            display_name: id.to_owned(),
+            user_name: "u".to_owned(),
+            app_version: "3.0.0".to_owned(),
+            platform_kind: DevicePlatformKind::Windows,
+            platform_display_name: "Windows".to_owned(),
+            platform_version: "11".to_owned(),
+            arch: "x86_64".to_owned(),
+            connect_host_address: None,
+            port: 13129,
+            connect_state: state,
+            allow_send: true,
+            allow_receive: true,
+            version_relation: DeviceVersionRelation::EqualTo,
+            is_legacy_transport: false,
+        };
+        let two_desktops = DevicesSnapshot {
+            revision: 1,
+            local_device: LocalDeviceViewModel {
+                app_instance_id: "local".to_owned(),
+                device_name: "Mac".to_owned(),
+                user_name: "u".to_owned(),
+                app_version: "3.0.0".to_owned(),
+                device_id: "local".to_owned(),
+                platform_kind: DevicePlatformKind::Macos,
+                platform_display_name: "macOS".to_owned(),
+                platform_version: "15".to_owned(),
+                arch: "arm64".to_owned(),
+                port: 13129,
+            },
+            online_devices: vec![make_peer("win", DeviceConnectState::Connected)],
+            offline_devices: Vec::new(),
+            nearby_devices: Vec::new(),
+            blocked_devices: Vec::new(),
+            searching_nearby: false,
+            unverified_device: None,
+            pairing_sessions: Vec::new(),
+            acceptance_open_until: 0,
+            acceptance_locked: false,
+            show_pairing_code_seq: 0,
+            qr_code_payload: None,
+            qr_code_expires_at: 0,
+        };
+        let no_plugins = PluginListSnapshot {
+            revision: 1,
+            plugins_directory: "/tmp/plugins".to_owned(),
+            plugins: Vec::new(),
+        };
+
+        // Signed-in session before `/v1/account` hydrates (`entitlements_known == false`)
+        // must suppress all trial discovery surfaces.
+        let unhydrated_signed_in = CloudSessionSnapshot {
+            state: CloudSessionState::SignedIn {
+                account_id: "acct-1".to_owned(),
+                device_id: "dev-1".to_owned(),
+                provider: SignInProvider::Email,
+                email: Some("buyer@example.com".to_owned()),
+            },
+            entitlement: CloudEntitlement {
+                entitlements: Vec::new(),
+                entitlements_known: false,
+                ..Default::default()
+            },
+            removed_from_account: false,
+        };
+        let suppressed = build_snapshot(
+            1,
+            &two_desktops,
+            &no_plugins,
+            &unhydrated_signed_in,
+            &AppState::default(),
+            PromoRuntimeState::default(),
+            T0,
+            3,
+            "en",
+            T_24H,
+        );
+        assert!(!suppressed.show_contextual_modal);
+        assert_eq!(suppressed.devices_banner_kind, CrossMousePromoKind::None);
+        assert_eq!(suppressed.plugins_card_kind, CrossMousePromoKind::None);
+
+        // Once hydrated as confirmed non-buyer, contextual modal becomes eligible.
+        let hydrated_non_buyer = CloudSessionSnapshot {
+            entitlement: CloudEntitlement {
+                entitlements: Vec::new(),
+                entitlements_known: true,
+                ..Default::default()
+            },
+            ..unhydrated_signed_in.clone()
+        };
+        let eligible = build_snapshot(
+            2,
+            &two_desktops,
+            &no_plugins,
+            &hydrated_non_buyer,
+            &AppState::default(),
+            PromoRuntimeState::default(),
+            T0,
+            3,
+            "en",
+            T_24H,
+        );
+        assert!(eligible.show_contextual_modal);
+        assert_eq!(
+            eligible.devices_banner_kind,
+            CrossMousePromoKind::TrialDiscovery
+        );
+
+        // In-memory runtime dismissal suppresses modal/banner even if disk `AppState` failed to save.
+        let dismissed_in_memory = build_snapshot(
+            3,
+            &two_desktops,
+            &no_plugins,
+            &hydrated_non_buyer,
+            &AppState::default(),
+            PromoRuntimeState {
+                dismissed_major_version: 3,
+                permanently_dismissed: true,
+                owned_prompt_dismissed: false,
+                shown_major_version: 3,
+                modal_actively_showing: false,
+            },
+            T0,
+            3,
+            "en",
+            T_24H,
+        );
+        assert!(!dismissed_in_memory.show_contextual_modal);
+        assert_eq!(
+            dismissed_in_memory.devices_banner_kind,
+            CrossMousePromoKind::None
+        );
+
+        // In-memory owned prompt dismissal also works when disk `AppState` was not persisted.
+        let hydrated_buyer = CloudSessionSnapshot {
+            entitlement: CloudEntitlement {
+                entitlements: vec![CROSSMOUSE_ENTITLEMENT_V1.to_owned()],
+                entitlements_known: true,
+                ..Default::default()
+            },
+            ..unhydrated_signed_in
+        };
+        let owned_dismissed_in_memory = build_snapshot(
+            4,
+            &two_desktops,
+            &no_plugins,
+            &hydrated_buyer,
+            &AppState::default(),
+            PromoRuntimeState {
+                owned_prompt_dismissed: true,
+                ..Default::default()
+            },
+            T0,
+            3,
+            "en",
+            T_24H,
+        );
+        assert!(!owned_dismissed_in_memory.show_contextual_modal);
+        assert_eq!(
+            owned_dismissed_in_memory.devices_banner_kind,
+            CrossMousePromoKind::None
+        );
+        assert_eq!(
+            owned_dismissed_in_memory.plugins_card_kind,
+            CrossMousePromoKind::OwnedInstall
+        );
     }
 }

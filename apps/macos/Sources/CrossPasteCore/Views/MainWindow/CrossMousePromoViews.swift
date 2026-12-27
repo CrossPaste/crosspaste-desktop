@@ -16,8 +16,10 @@ public struct CrossMousePromoModalOverlay: View {
     @ObservedObject public var updateStore: UpdateCheckStore
     @ObservedObject public var pluginsStore: PluginsStore
     @ObservedObject public var router: MainWindowRouter
+    public let isWindowVisible: Bool
 
     @Environment(\.crossPasteTheme) private var theme
+    @State private var didPresentModal = false
 
     public init(
         localeStore: LocaleStore,
@@ -28,7 +30,8 @@ public struct CrossMousePromoModalOverlay: View {
         storageStore: StorageStore,
         updateStore: UpdateCheckStore,
         pluginsStore: PluginsStore,
-        router: MainWindowRouter
+        router: MainWindowRouter,
+        isWindowVisible: Bool = true
     ) {
         self.localeStore = localeStore
         self.settingsStore = settingsStore
@@ -39,6 +42,7 @@ public struct CrossMousePromoModalOverlay: View {
         self.updateStore = updateStore
         self.pluginsStore = pluginsStore
         self.router = router
+        self.isWindowVisible = isWindowVisible
     }
 
     private var hasHigherPriorityModal: Bool {
@@ -49,9 +53,13 @@ public struct CrossMousePromoModalOverlay: View {
             || accountStore.snapshot.removedFromAccount
             || storageStore.isMigrating
             || updateStore.showUpdateDialog
+            || pluginsStore.pendingEnablePlugin != nil
     }
 
     private var hasBlockingModal: Bool {
+        if !isWindowVisible {
+            return true
+        }
         let accessibilityBlocked = shortcutsStore.showGrantAccessibilityDialog
             || hasHigherPriorityModal
             || settingsStore.isAccessibilityStartupPromptPendingOrShowing(
@@ -62,87 +70,108 @@ public struct CrossMousePromoModalOverlay: View {
     }
 
     public var body: some View {
-        if pluginsStore.crossMousePromo.showContextualModal && !hasBlockingModal {
-            ZStack {
-                Color.black.opacity(theme.isDark ? 0.56 : 0.34)
-                    .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        pluginsStore.dismissCrossMousePromo(dontShowAgain: false)
-                    }
-
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(alignment: .top, spacing: CrossPasteUISize.medium) {
-                        SettingIconBadge(icon: .`extension`, iconColor: theme.iconColors.purple)
-                            .padding(.top, 2)
-                        Text(localeStore.t("crossmouse_promo_modal_title"))
-                            .font(theme.font(size: 18, weight: .semibold))
-                            .foregroundStyle(theme.onSurface)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
-                    }
-
-                    Text(localeStore.t("crossmouse_promo_modal_desc"))
-                        .font(theme.font(size: 13, weight: .regular))
-                        .foregroundStyle(theme.onSurfaceVariant)
-                        .lineSpacing(3)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, CrossPasteUISize.medium)
-                        .padding(.bottom, CrossPasteUISize.large)
-
-                    Button {
-                        pluginsStore.openCrossMouseInstallURL()
-                        pluginsStore.dismissCrossMousePromo(dontShowAgain: false)
-                        router.navigate(to: .plugins)
-                    } label: {
-                        Text(localeStore.t("crossmouse_promo_install_trial_cta"))
-                            .font(theme.font(size: 13.5, weight: .semibold))
-                            .foregroundStyle(theme.onPrimary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .background(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(theme.primary)
-                            )
-                    }
-                    .buttonStyle(.plain)
-
-                    HStack(spacing: CrossPasteUISize.tiny) {
-                        CrossPasteDialogButton(
-                            title: localeStore.t("crossmouse_promo_dont_show_again"),
-                            type: .text
-                        ) {
-                            pluginsStore.dismissCrossMousePromo(dontShowAgain: true)
-                        }
-                        Spacer(minLength: 0)
-                        CrossPasteDialogButton(
-                            title: localeStore.t("later"),
-                            type: .text
-                        ) {
+        Group {
+            if pluginsStore.crossMousePromo.showContextualModal && !hasBlockingModal {
+                ZStack {
+                    Color.black.opacity(theme.isDark ? 0.56 : 0.34)
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            didPresentModal = false
                             pluginsStore.dismissCrossMousePromo(dontShowAgain: false)
                         }
+
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(alignment: .top, spacing: CrossPasteUISize.medium) {
+                            SettingIconBadge(icon: .`extension`, iconColor: theme.iconColors.purple)
+                                .padding(.top, 2)
+                            Text(localeStore.t("crossmouse_promo_modal_title"))
+                                .font(theme.font(size: 18, weight: .semibold))
+                                .foregroundStyle(theme.onSurface)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+
+                        Text(localeStore.t("crossmouse_promo_modal_desc"))
+                            .font(theme.font(size: 13, weight: .regular))
+                            .foregroundStyle(theme.onSurfaceVariant)
+                            .lineSpacing(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, CrossPasteUISize.medium)
+                            .padding(.bottom, CrossPasteUISize.large)
+
+                        Button {
+                            didPresentModal = false
+                            pluginsStore.openCrossMouseInstallURL()
+                            pluginsStore.dismissCrossMousePromo(dontShowAgain: false)
+                            router.navigate(to: .plugins)
+                        } label: {
+                            Text(localeStore.t("crossmouse_promo_install_trial_cta"))
+                                .font(theme.font(size: 13.5, weight: .semibold))
+                                .foregroundStyle(theme.onPrimary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(theme.primary)
+                                )
+                        }
+                        .buttonStyle(.plain)
+
+                        HStack(spacing: CrossPasteUISize.tiny) {
+                            CrossPasteDialogButton(
+                                title: localeStore.t("crossmouse_promo_dont_show_again"),
+                                type: .text
+                            ) {
+                                didPresentModal = false
+                                pluginsStore.dismissCrossMousePromo(dontShowAgain: true)
+                            }
+                            Spacer(minLength: 0)
+                            CrossPasteDialogButton(
+                                title: localeStore.t("later"),
+                                type: .text
+                            ) {
+                                didPresentModal = false
+                                pluginsStore.dismissCrossMousePromo(dontShowAgain: false)
+                            }
+                        }
+                        .padding(.top, CrossPasteUISize.small2X)
                     }
-                    .padding(.top, CrossPasteUISize.small2X)
+                    .padding(CrossPasteUISize.xLarge)
+                    .frame(width: 368)
+                    .background(
+                        RoundedRectangle(cornerRadius: 24, style: .continuous)
+                            .fill(theme.surfaceContainerHigh)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 24, style: .continuous)
+                            .stroke(theme.outlineVariant, lineWidth: 1)
+                    )
+                    .shadow(
+                        color: Color.black.opacity(theme.isDark ? 0.45 : 0.18),
+                        radius: 24,
+                        x: 0,
+                        y: 10
+                    )
+                    .padding(24)
                 }
-                .padding(CrossPasteUISize.xLarge)
-                .frame(width: 368)
-                .background(
-                    RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .fill(theme.surfaceContainerHigh)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .stroke(theme.outlineVariant, lineWidth: 1)
-                )
-                .shadow(
-                    color: Color.black.opacity(theme.isDark ? 0.45 : 0.18),
-                    radius: 24,
-                    x: 0,
-                    y: 10
-                )
-                .padding(24)
+                .transition(.opacity)
+                .onAppear {
+                    didPresentModal = true
+                    pluginsStore.markCrossMousePromoShown()
+                }
             }
-            .transition(.opacity)
+        }
+        .onChange(of: pluginsStore.crossMousePromo.showContextualModal) { _, shouldShow in
+            if !shouldShow {
+                didPresentModal = false
+            }
+        }
+        .onChange(of: isWindowVisible) { _, visible in
+            if !visible && didPresentModal {
+                didPresentModal = false
+                pluginsStore.dismissCrossMousePromo(dontShowAgain: false)
+            }
         }
     }
 }

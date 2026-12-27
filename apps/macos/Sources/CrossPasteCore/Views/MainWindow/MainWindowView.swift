@@ -176,7 +176,8 @@ public struct MainWindowView: View {
                 storageStore: storageStore,
                 updateStore: updateStore,
                 pluginsStore: pluginsStore,
-                router: router
+                router: router,
+                isWindowVisible: isWindowVisible && !isWindowMiniaturized
             )
 
             NotificationToastOverlay(notificationStore: notificationStore)
