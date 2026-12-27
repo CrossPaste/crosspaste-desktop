@@ -133,6 +133,11 @@ struct PeerTlsPool {
     clients: HashMap<(String, SpkiSha256), reqwest::Client>,
 }
 
+struct EncryptedPeersCache {
+    revision: u64,
+    peers: HashSet<String>,
+}
+
 pub struct PasteClient {
     app_instance_id: String,
     secure_store: Arc<SecureStore>,
@@ -144,7 +149,7 @@ pub struct PasteClient {
     /// Legacy v3 peers that rejected an unencrypted request with `DECRYPT_FAIL` because their
     /// local `enableEncryptSync` requires encrypted transport (Kotlin `#5355`). Shared across
     /// pull, push, and live paste delivery so all routes skip extra plaintext round-trips.
-    encrypted_peers: Mutex<HashSet<String>>,
+    encrypted_peers: Mutex<EncryptedPeersCache>,
 }
 
 impl PasteClient {
@@ -184,7 +189,10 @@ impl PasteClient {
                 revision,
                 clients: HashMap::new(),
             }),
-            encrypted_peers: Mutex::default(),
+            encrypted_peers: Mutex::new(EncryptedPeersCache {
+                revision,
+                peers: HashSet::new(),
+            }),
         }
     }
 
@@ -351,21 +359,68 @@ impl PasteClient {
         to.url_for_tls(path, self.peer_uses_tls(peer_app_instance_id))
     }
 
+    /// Returns whether `peer_app_instance_id` is eligible for a one-shot encrypted retry after
+    /// receiving `DECRYPT_FAIL` over non-TLS plaintext (`#5355`): the peer is not using TLS and
+    /// we hold its paired crypt public key locally.
+    pub(crate) fn can_retry_encrypted_plaintext(&self, peer_app_instance_id: &str) -> bool {
+        !self.peer_uses_tls(peer_app_instance_id)
+            && self
+                .secure_store
+                .exist_crypt_public_key(peer_app_instance_id)
+                .unwrap_or(false)
+    }
+
+    /// Returns whether a failed encrypted retry still proves the peer accepted the encrypted
+    /// channel (an application-level `Failure` other than `DECRYPT_FAIL` / `ENCRYPT_FAIL`),
+    /// rather than failing decryption or hitting a transport/network error.
+    pub(crate) fn should_remember_encrypted_peer_on_retry_error(error: &ClientApiError) -> bool {
+        matches!(
+            error,
+            ClientApiError::Failure(fail)
+                if fail.error_code != StandardErrorCode::DECRYPT_FAIL.code()
+                    && fail.error_code != StandardErrorCode::ENCRYPT_FAIL.code()
+        )
+    }
+
     /// Returns whether `peer_app_instance_id` previously required application-layer encryption on
-    /// a non-TLS v3 transport (`#5355`).
+    /// a non-TLS v3 transport (`#5355`). Automatically prunes entries whose credentials were
+    /// revoked or upgraded to TLS whenever `SecureStore::transport_revision` advances.
     pub(crate) fn peer_requires_encrypt_sync(&self, peer_app_instance_id: &str) -> bool {
-        lock(&self.encrypted_peers).contains(peer_app_instance_id)
+        let current_rev = self.secure_store.transport_revision();
+        let mut cache = lock(&self.encrypted_peers);
+        if cache.revision != current_rev {
+            cache
+                .peers
+                .retain(|peer| self.can_retry_encrypted_plaintext(peer));
+            cache.revision = current_rev;
+        }
+        cache.peers.contains(peer_app_instance_id)
     }
 
     /// Remembers that `peer_app_instance_id` requires application-layer encryption on non-TLS
     /// transports so subsequent pull, push, and live paste calls skip the plaintext round-trip.
     pub(crate) fn remember_peer_requires_encrypt_sync(&self, peer_app_instance_id: &str) {
-        lock(&self.encrypted_peers).insert(peer_app_instance_id.to_owned());
+        if !self.can_retry_encrypted_plaintext(peer_app_instance_id) {
+            return;
+        }
+        let current_rev = self.secure_store.transport_revision();
+        let mut cache = lock(&self.encrypted_peers);
+        if cache.revision != current_rev {
+            cache
+                .peers
+                .retain(|peer| self.can_retry_encrypted_plaintext(peer));
+            cache.revision = current_rev;
+        }
+        cache.peers.insert(peer_app_instance_id.to_owned());
     }
 
-    /// Evicts any pooled pinned-TLS HTTP clients for `peer_app_instance_id` immediately so rotated
-    /// pins never reuse connections opened under a previous server SPKI.
+    /// Evicts any pooled pinned-TLS HTTP clients and cached `#5355` encryption hints for
+    /// `peer_app_instance_id` immediately so rotated pins or re-paired peers never reuse stale
+    /// connection or encryption state.
     pub(crate) fn invalidate_peer_tls_pool(&self, peer_app_instance_id: &str) {
+        lock(&self.encrypted_peers)
+            .peers
+            .remove(peer_app_instance_id);
         let mut pool = lock(&self.peer_tls_clients);
         pool.clients
             .retain(|(cached_peer, _), _| cached_peer != peer_app_instance_id);

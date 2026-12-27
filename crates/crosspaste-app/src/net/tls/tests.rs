@@ -154,6 +154,7 @@ fn plain_reqwest_client() -> reqwest::Client {
 struct DualStackServer {
     server: PasteServer,
     secure_store: Arc<SecureStore>,
+    config_manager: Arc<crate::config::ConfigManager>,
     sync_manager: Arc<crate::sync::sync_manager::SyncManager>,
     paste_dao: Arc<SqlPasteDao>,
     paths: Arc<UserDataPathProvider>,
@@ -195,6 +196,12 @@ impl DualStackServer {
             db,
             paths.clone(),
         ));
+        let mut app_config = AppConfig::default();
+        app_config.sync.enable_encrypt_sync = true;
+        let config_manager = Arc::new(crate::config::ConfigManager::for_user_dir(
+            temp_dir.path(),
+            app_config.clone(),
+        ));
         let pull = Arc::new(
             PullRouting::new(
                 SERVER_ID.into(),
@@ -202,7 +209,7 @@ impl DualStackServer {
                 sync.routing.sync_manager.clone(),
                 PasteSyncConfig::default(),
             )
-            .with_encrypt_sync(true),
+            .with_config_manager(config_manager.clone()),
         );
         let paste = Arc::new(
             PasteRouting::new(
@@ -214,10 +221,10 @@ impl DualStackServer {
                     paste_dao.clone(),
                     paths.clone(),
                     secure_store.secure_key_pair().clone(),
-                    &AppConfig::default(),
+                    &app_config,
                 )),
             )
-            .with_encrypt_sync(true),
+            .with_config_manager(config_manager.clone()),
         );
         let ws_connector = WsClientConnector::new(
             sync.routing.app_info.clone(),
@@ -262,6 +269,7 @@ impl DualStackServer {
         Self {
             server,
             secure_store,
+            config_manager,
             sync_manager,
             paste_dao,
             paths,
@@ -2248,6 +2256,512 @@ async fn protected_paired_routes_security_policy_table() {
                 active_v4_session = None;
             }
         }
+    }
+
+    srv.stop().await;
+}
+
+/// Aligns desktop with `crosspaste-mobile` PR #2848 across all 10 protected data routes:
+/// 1. Unpaired LAN hosts (missing or unknown `appInstanceId`) receive `NOT_FOUND_APP_INSTANCE_ID`
+///    under BOTH `enableEncryptSync = false` and `enableEncryptSync = true` (never leaking config).
+/// 2. An `UNVERIFIED` peer with a live `SyncHandler` (default `allow_send`/`allow_receive = true`)
+///    but NO pairing credentials in `SecureStore` is rejected with `DECRYPT_FAIL` under BOTH
+///    `enableEncryptSync = false` and `enableEncryptSync = true` (with or without `secure: 1`).
+/// 3. Deleting a paired peer's crypt public key while its `SyncHandler` still exists immediately
+///    blocks access with `DECRYPT_FAIL` even when `enableEncryptSync = false`.
+/// 4. Under `enableEncryptSync = true`, `secure: 0` on all 10 routes and forged `secure: 1`
+///    corrupt ciphertext on body-bearing POST routes fail with `400 DECRYPT_FAIL` and zero side
+///    effects; anonymous TLS with spoofed `secure: 1` fails with `401 UNTRUSTED_IDENTITY`.
+#[tokio::test]
+async fn paired_credentials_unverified_handler_and_corrupt_ciphertext_matrix() {
+    use crosspaste_core::dto::pull::{FILE_PULL_PATH, PullFileRequest};
+    use crosspaste_core::dto::push::{
+        FILE_PUSH_PATH, PUSH_COMPLETE_PATH, PUSH_PREPARE_PATH, PushPrepareResponse,
+        headers as push_headers,
+    };
+    use crosspaste_core::paste::{
+        FileInfoTree, PasteData, PasteItem, PasteType, create, paste_state,
+    };
+    use crosspaste_storage::paste::SourceIcon;
+
+    const PEER_UNVERIFIED_ID: &str = "peer-unverified-handler-only";
+    const PEER_REVOKED_ID: &str = "peer-revoked-credentials";
+
+    let srv = DualStackServer::start(None).await;
+    let peer_v3_keys = srv.pair_peer(PEER_V3_ID, None);
+
+    // Register an UNVERIFIED nearby/pending peer that has a live SyncHandler (default
+    // allow_send=true, allow_receive=true) but NO crypt public key in SecureStore.
+    srv.sync_manager
+        .upsert_unpaired_sync_info(&sample_peer_sync_info(PEER_UNVERIFIED_ID))
+        .await;
+    // Register a previously-paired peer, then revoke its crypt key while its handler stays live.
+    srv.pair_peer(PEER_REVOKED_ID, None);
+    srv.sync_manager
+        .trust_sync_info(&sample_peer_sync_info(PEER_REVOKED_ID), None, None);
+    for peer_id in [PEER_UNVERIFIED_ID, PEER_REVOKED_ID] {
+        for _ in 0..50 {
+            if srv.sync_manager.get_sync_handler(peer_id).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            srv.sync_manager.get_sync_handler(peer_id).is_some(),
+            "SyncHandler for {peer_id} did not register"
+        );
+    }
+    srv.secure_store
+        .delete_crypt_public_key(PEER_REVOKED_ID)
+        .unwrap();
+
+    // Seed local text paste, local file paste, and source icon.
+    let seeded_text = PasteData {
+        app_instance_id: SERVER_ID.into(),
+        paste_type: PasteType::TEXT.code,
+        paste_appear_item: Some(PasteItem::Text(create::text(
+            Vec::new(),
+            "paired-only-secret".into(),
+            None,
+        ))),
+        ..PasteData::default()
+    };
+    srv.paste_dao
+        .create_paste_data(&seeded_text, Some(paste_state::LOADED))
+        .unwrap();
+    let file_dir = srv._temp_dir.path().join("matrix-seed-file");
+    std::fs::create_dir_all(&file_dir).unwrap();
+    std::fs::write(file_dir.join("seed.bin"), b"secret-file-chunk").unwrap();
+    let file_item = create::files(
+        Vec::new(),
+        Some(file_dir.to_str().unwrap().into()),
+        vec!["seed.bin".into()],
+        [(
+            "seed.bin".into(),
+            FileInfoTree::File {
+                size: 17,
+                hash: "matrix-seed.bin".into(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        None,
+    );
+    let seeded_file_id = srv
+        .paste_dao
+        .create_paste_data(
+            &PasteData {
+                app_instance_id: SERVER_ID.into(),
+                paste_type: PasteType::FILE.code,
+                size: file_item.size,
+                hash: file_item.hash.clone(),
+                paste_appear_item: Some(PasteItem::Files(file_item)),
+                ..PasteData::default()
+            },
+            Some(paste_state::LOADED),
+        )
+        .unwrap();
+    SourceIcon::new(&srv.paths, SERVER_ID, "SecretApp")
+        .unwrap()
+        .store(b"secret-icon-bytes")
+        .unwrap();
+
+    // Establish a real PushSession for PEER_V3_ID so even valid session headers cannot bypass
+    // enableEncryptSync with `secure: 0` or forged ciphertext.
+    let v3_client_store = SecureStore::new(
+        Arc::new(peer_v3_keys),
+        Arc::new(SqlSecureDao::new(Arc::new(
+            Database::open_in_memory().unwrap(),
+        ))),
+    );
+    v3_client_store
+        .save_crypt_public_key(
+            SERVER_ID,
+            &srv.secure_store.secure_key_pair().crypt_public_key_bytes(),
+        )
+        .unwrap();
+    let v3_processor = v3_client_store.get_message_processor(SERVER_ID).unwrap();
+    let plain = plain_reqwest_client();
+    let anon_tls = https_reqwest_client(srv.server_spki, None);
+
+    let push_file_item = create::files(
+        Vec::new(),
+        Some("/tmp".into()),
+        vec!["push.bin".into()],
+        [(
+            "push.bin".into(),
+            FileInfoTree::File {
+                size: 5,
+                hash: "matrix-push-1".into(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        None,
+    );
+    let push_file_paste = PasteData {
+        id: 801,
+        app_instance_id: PEER_V3_ID.into(),
+        paste_type: PasteType::FILE.code,
+        size: push_file_item.size,
+        hash: push_file_item.hash.clone(),
+        paste_appear_item: Some(PasteItem::Files(push_file_item)),
+        ..PasteData::default()
+    };
+    let active_session: PushPrepareResponse = {
+        let body = serde_json::to_vec(&push_file_paste).unwrap();
+        let resp = plain
+            .post(srv.http_url(PUSH_PREPARE_PATH.trim_start_matches('/')))
+            .header(HEADER_APP_INSTANCE_ID, PEER_V3_ID)
+            .header(HEADER_TARGET_APP_INSTANCE_ID, SERVER_ID)
+            .header(HEADER_SECURE, "1")
+            .header(push_headers::SYNC_MODE, push_headers::SYNC_MODE_PUSH)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(v3_processor.encrypt(&body))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let decrypted = v3_processor.decrypt(&resp.bytes().await.unwrap()).unwrap();
+        serde_json::from_slice(&decrypted).unwrap()
+    };
+
+    let live_paste_body = serde_json::to_vec(&PasteData {
+        id: 802,
+        app_instance_id: PEER_UNVERIFIED_ID.into(),
+        paste_type: PasteType::TEXT.code,
+        paste_appear_item: Some(PasteItem::Text(create::text(
+            Vec::new(),
+            "spoofed-unverified-paste".into(),
+            None,
+        ))),
+        ..PasteData::default()
+    })
+    .unwrap();
+    let pull_file_body = serde_json::to_vec(&PullFileRequest {
+        id: seeded_file_id,
+        chunk_index: 0,
+    })
+    .unwrap();
+
+    struct DataRouteCase {
+        label: &'static str,
+        is_post: bool,
+        path: &'static str,
+        extra_headers: Vec<(&'static str, String)>,
+        body: Vec<u8>,
+        content_type: &'static str,
+    }
+
+    let data_routes = vec![
+        DataRouteCase {
+            label: "GET /pull/icon/{source}",
+            is_post: false,
+            path: "pull/icon/SecretApp",
+            extra_headers: vec![],
+            body: vec![],
+            content_type: "application/json",
+        },
+        DataRouteCase {
+            label: "GET /pull/paste",
+            is_post: false,
+            path: "pull/paste",
+            extra_headers: vec![],
+            body: vec![],
+            content_type: "application/json",
+        },
+        DataRouteCase {
+            label: "GET /pull/pasteBatch",
+            is_post: false,
+            path: "pull/pasteBatch",
+            extra_headers: vec![],
+            body: vec![],
+            content_type: "application/json",
+        },
+        DataRouteCase {
+            label: "GET /pull/pasteBatchById",
+            is_post: false,
+            path: "pull/pasteBatchById?afterId=0",
+            extra_headers: vec![],
+            body: vec![],
+            content_type: "application/json",
+        },
+        DataRouteCase {
+            label: "POST /pull/file",
+            is_post: true,
+            path: FILE_PULL_PATH.trim_start_matches('/'),
+            extra_headers: vec![],
+            body: pull_file_body,
+            content_type: "application/json",
+        },
+        DataRouteCase {
+            label: "POST /sync/paste (live)",
+            is_post: true,
+            path: PUSH_PREPARE_PATH.trim_start_matches('/'),
+            extra_headers: vec![],
+            body: live_paste_body.clone(),
+            content_type: "application/json",
+        },
+        DataRouteCase {
+            label: "POST /sync/paste (push prepare)",
+            is_post: true,
+            path: PUSH_PREPARE_PATH.trim_start_matches('/'),
+            extra_headers: vec![(push_headers::SYNC_MODE, push_headers::SYNC_MODE_PUSH.into())],
+            body: serde_json::to_vec(&push_file_paste).unwrap(),
+            content_type: "application/json",
+        },
+        DataRouteCase {
+            label: "POST /sync/file/push",
+            is_post: true,
+            path: FILE_PUSH_PATH.trim_start_matches('/'),
+            extra_headers: vec![
+                (push_headers::PASTE_ID, active_session.paste_id.to_string()),
+                (
+                    push_headers::SESSION_TOKEN,
+                    active_session.session_token.clone(),
+                ),
+                (push_headers::CHUNK_INDEX, "0".into()),
+            ],
+            body: b"hello".to_vec(),
+            content_type: "application/octet-stream",
+        },
+        DataRouteCase {
+            label: "POST /sync/paste/push/complete",
+            is_post: true,
+            path: PUSH_COMPLETE_PATH.trim_start_matches('/'),
+            extra_headers: vec![
+                (push_headers::PASTE_ID, active_session.paste_id.to_string()),
+                (
+                    push_headers::SESSION_TOKEN,
+                    active_session.session_token.clone(),
+                ),
+            ],
+            body: vec![],
+            content_type: "application/json",
+        },
+        DataRouteCase {
+            label: "POST /sync/icon/push/{source}",
+            is_post: true,
+            path: "sync/icon/push/EvilIcon",
+            extra_headers: vec![],
+            body: b"evil-icon".to_vec(),
+            content_type: "application/octet-stream",
+        },
+    ];
+
+    let send_case = |client: &reqwest::Client,
+                     url: String,
+                     case: &DataRouteCase,
+                     caller: Option<&str>,
+                     secure: Option<&str>,
+                     body_override: Option<Vec<u8>>| {
+        let mut req = if case.is_post {
+            client.post(url)
+        } else {
+            client.get(url)
+        };
+        if let Some(caller) = caller {
+            req = req.header(HEADER_APP_INSTANCE_ID, caller);
+        }
+        req = req.header(HEADER_TARGET_APP_INSTANCE_ID, SERVER_ID);
+        if let Some(secure) = secure {
+            req = req.header(HEADER_SECURE, secure);
+        }
+        for (k, v) in &case.extra_headers {
+            req = req.header(*k, v.as_str());
+        }
+        if case.is_post {
+            let payload = body_override.unwrap_or_else(|| case.body.clone());
+            req = req
+                .header(axum::http::header::CONTENT_TYPE, case.content_type)
+                .body(payload);
+        }
+        req
+    };
+
+    let pastes_before = srv.paste_dao.get_paste_data_list(20).unwrap().len();
+
+    // 1 & 2. Under BOTH enableEncryptSync=false and enableEncryptSync=true:
+    // - Unpaired LAN strangers (missing or unknown appInstanceId) -> 400 NOT_FOUND_APP_INSTANCE_ID.
+    // - UNVERIFIED handler-only peer (with or without `secure: 1`) -> 400 DECRYPT_FAIL.
+    for encrypt_enabled in [false, true] {
+        srv.config_manager
+            .update(|cfg| cfg.sync.enable_encrypt_sync = encrypt_enabled)
+            .unwrap();
+        for case in &data_routes {
+            for stranger in [None, Some("unpaired-lan-host")] {
+                let resp = send_case(&plain, srv.http_url(case.path), case, stranger, None, None)
+                    .send()
+                    .await
+                    .unwrap();
+                let (status, fail) = decode_fail(resp).await;
+                assert_eq!(
+                    status,
+                    StatusCode::BAD_REQUEST,
+                    "{} (encrypt={encrypt_enabled}, stranger={stranger:?})",
+                    case.label
+                );
+                assert_eq!(
+                    fail.error_code,
+                    StandardErrorCode::NOT_FOUND_APP_INSTANCE_ID.code(),
+                    "{} (encrypt={encrypt_enabled}, stranger={stranger:?}) must return NOT_FOUND_APP_INSTANCE_ID without leaking enableEncryptSync",
+                    case.label
+                );
+            }
+            for secure_opt in [None, Some("1")] {
+                let resp = send_case(
+                    &plain,
+                    srv.http_url(case.path),
+                    case,
+                    Some(PEER_UNVERIFIED_ID),
+                    secure_opt,
+                    None,
+                )
+                .send()
+                .await
+                .unwrap();
+                let (status, fail) = decode_fail(resp).await;
+                assert_eq!(
+                    status,
+                    StatusCode::BAD_REQUEST,
+                    "{} (encrypt={encrypt_enabled}, unverified secure={secure_opt:?})",
+                    case.label
+                );
+                assert_eq!(
+                    fail.error_code,
+                    StandardErrorCode::DECRYPT_FAIL.code(),
+                    "{} (encrypt={encrypt_enabled}, unverified secure={secure_opt:?}) must reject handler-only peer with DECRYPT_FAIL",
+                    case.label
+                );
+            }
+        }
+    }
+
+    // 3. Revoked-key peer (still has SyncHandler) is immediately blocked even when
+    //    enableEncryptSync = false.
+    srv.config_manager
+        .update(|cfg| cfg.sync.enable_encrypt_sync = false)
+        .unwrap();
+    for case in &data_routes {
+        let resp = send_case(
+            &plain,
+            srv.http_url(case.path),
+            case,
+            Some(PEER_REVOKED_ID),
+            None,
+            None,
+        )
+        .send()
+        .await
+        .unwrap();
+        let (status, fail) = decode_fail(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "revoked {}", case.label);
+        assert_eq!(
+            fail.error_code,
+            StandardErrorCode::DECRYPT_FAIL.code(),
+            "revoked peer on {} must fail with DECRYPT_FAIL even when enableEncryptSync=false",
+            case.label
+        );
+    }
+
+    // 4. With enableEncryptSync = true:
+    //    - `secure: 0` fails with 400 DECRYPT_FAIL across all 10 routes.
+    //    - Forged `secure: 1` with malformed 23-byte ciphertext (non-AES-block length) fails
+    //      deterministically with 400 DECRYPT_FAIL across body-bearing POST routes.
+    //    - Anonymous TLS with spoofed `secure: 1` fails with 401 UNTRUSTED_IDENTITY.
+    srv.config_manager
+        .update(|cfg| cfg.sync.enable_encrypt_sync = true)
+        .unwrap();
+    for case in &data_routes {
+        let resp = send_case(
+            &plain,
+            srv.http_url(case.path),
+            case,
+            Some(PEER_V3_ID),
+            Some("0"),
+            None,
+        )
+        .send()
+        .await
+        .unwrap();
+        let (status, fail) = decode_fail(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "secure=0 {}", case.label);
+        assert_eq!(
+            fail.error_code,
+            StandardErrorCode::DECRYPT_FAIL.code(),
+            "secure=0 on {} must return DECRYPT_FAIL",
+            case.label
+        );
+    }
+
+    let forged_body: Vec<u8> = (0..23u8)
+        .map(|i| i.wrapping_mul(7).wrapping_add(3))
+        .collect();
+    for case in data_routes
+        .iter()
+        .filter(|c| c.is_post && c.path != PUSH_COMPLETE_PATH.trim_start_matches('/'))
+    {
+        let resp = send_case(
+            &plain,
+            srv.http_url(case.path),
+            case,
+            Some(PEER_V3_ID),
+            Some("1"),
+            Some(forged_body.clone()),
+        )
+        .send()
+        .await
+        .unwrap();
+        let (status, fail) = decode_fail(resp).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "forged secure=1 {}",
+            case.label
+        );
+        assert_eq!(
+            fail.error_code,
+            StandardErrorCode::DECRYPT_FAIL.code(),
+            "forged secure=1 on {} must return DECRYPT_FAIL",
+            case.label
+        );
+    }
+
+    let anon_spoofed_resp = anon_tls
+        .post(srv.https_url(PUSH_PREPARE_PATH.trim_start_matches('/')))
+        .header(HEADER_APP_INSTANCE_ID, PEER_V3_ID)
+        .header(HEADER_TARGET_APP_INSTANCE_ID, SERVER_ID)
+        .header(HEADER_SECURE, "1")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(live_paste_body)
+        .send()
+        .await
+        .unwrap();
+    let (anon_status, anon_fail) = decode_fail(anon_spoofed_resp).await;
+    assert_eq!(anon_status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        anon_fail.error_code,
+        StandardErrorCode::UNTRUSTED_IDENTITY.code()
+    );
+
+    // Zero side effects from all blocked attempts.
+    assert_eq!(
+        srv.paste_dao.get_paste_data_list(20).unwrap().len(),
+        pastes_before
+    );
+    for peer_id in [
+        "unpaired-lan-host",
+        PEER_UNVERIFIED_ID,
+        PEER_REVOKED_ID,
+        PEER_V3_ID,
+    ] {
+        assert!(
+            !SourceIcon::new(&srv.paths, peer_id, "EvilIcon")
+                .unwrap()
+                .is_cached()
+                .unwrap(),
+            "blocked icon push for {peer_id} must not write icon"
+        );
     }
 
     srv.stop().await;
