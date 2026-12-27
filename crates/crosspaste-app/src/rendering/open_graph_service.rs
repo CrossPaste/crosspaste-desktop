@@ -832,6 +832,7 @@ mod tests {
             source: Some("Safari".into()),
             favorite: false,
             paste_search_content: None,
+            paste_uuid: PasteData::generate_paste_uuid(),
         };
         let id = dao
             .create_paste_data(&paste, Some(paste_state::LOADED))

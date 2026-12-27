@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app_info;
+pub mod cloud;
 pub mod codec;
 pub mod dto;
 pub mod exception;

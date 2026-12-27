@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod aes_cbc;
+pub mod cloud_envelope;
 #[cfg(test)]
 mod golden;
 pub mod key_pair;

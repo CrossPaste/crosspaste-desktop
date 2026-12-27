@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::paste::search_content::create_search_content;
-use crosspaste_core::paste::{PasteCollection, PasteData, PasteItem, reader};
-use rusqlite::{Connection, Result, Row, params};
+use crosspaste_core::paste::{PasteCollection, PasteData, PasteItem, paste_state, reader};
+use rusqlite::{Connection, OptionalExtension, Result, Row, params};
 
 use crate::Database;
 use crate::paste::in_list;
@@ -116,10 +116,43 @@ impl SqlPasteDao {
     }
 }
 
+/// Resolves the `pasteUuid` to insert into `PasteDataEntity` inside an active SQLite
+/// transaction so pre-Phase-2 LAN resends, back-sends, and concurrent duplicate deliveries never
+/// fail with `UNIQUE constraint failed` on `IdxPasteDataUuid` (`WHERE pasteState != -1`), while
+/// retries after soft-deletion (`pasteState = -1`) retain their original `pasteUuid`.
+pub(super) fn resolve_active_insert_paste_uuid(
+    conn: &Connection,
+    candidate: &str,
+    target_state: i32,
+) -> Result<String> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || trimmed.len() > PasteData::MAX_PASTE_UUID_LENGTH {
+        return Ok(PasteData::generate_paste_uuid());
+    }
+    if target_state == paste_state::DELETED {
+        return Ok(trimmed.to_owned());
+    }
+    let existing_active_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM PasteDataEntity WHERE pasteUuid = ?1 AND pasteState != -1 LIMIT 1",
+            [trimmed],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if existing_active_id.is_none() {
+        Ok(trimmed.to_owned())
+    } else if PasteData::is_legacy_synthesized_paste_uuid(trimmed) {
+        Ok(PasteData::generate_legacy_lan_paste_uuid())
+    } else {
+        Ok(PasteData::generate_paste_uuid())
+    }
+}
+
 pub(super) fn insert_paste_data(conn: &Connection, paste: &PasteData, state: i32) -> Result<i64> {
+    let paste_uuid = resolve_active_insert_paste_uuid(conn, &paste.paste_uuid, state)?;
     conn.execute(
-        "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteAppearItem, pasteCollection, pasteType, source, size, hash, createTime, pasteSearchContent, pasteState, remote)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteAppearItem, pasteCollection, pasteType, source, size, hash, createTime, pasteSearchContent, pasteState, remote, pasteUuid)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![
             paste.app_instance_id,
             paste.favorite,
@@ -133,6 +166,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             search_content(paste),
             state,
             paste.remote,
+            paste_uuid,
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -193,6 +227,7 @@ pub(super) fn paste_data_from_row(row: &Row) -> Result<PasteData> {
         paste_search_content: row.get(10)?,
         paste_state: row.get(11)?,
         remote: row.get(12)?,
+        paste_uuid: row.get(13)?,
     })
 }
 
@@ -224,6 +259,13 @@ pub(super) fn mark_deleted_and_queue_delete_tasks(
     let mut builder = TaskBuilder::new(conn);
     builder.add_delete_paste_tasks(ids)?;
     Ok(builder.into_tasks())
+}
+
+/// Marks a single paste deleted, settles any pending LAN receive receipts pointing to it, and
+/// queues its file-reclaim delete task within an existing SQLite write transaction.
+pub(crate) fn mark_deleted_and_settle_paste_in_tx(conn: &Connection, id: i64) -> Result<Vec<i64>> {
+    sync_repo::settle_deleted_receipts(conn, &[id])?;
+    mark_deleted_and_queue_delete_tasks(conn, &[id])
 }
 
 #[cfg(test)]

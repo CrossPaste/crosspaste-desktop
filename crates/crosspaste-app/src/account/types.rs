@@ -234,6 +234,30 @@ pub struct CloudIdentity {
     pub subject: String,
 }
 
+/// Per-account symmetric content key response returned by `GET /v1/account/content-key`
+/// (`openapi.yaml` -> `components.schemas.ContentKey`).
+///
+/// Redacts `key` in [`fmt::Debug`] so key material never leaks into logs or crash dumps.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentKeyResponse {
+    pub key_id: String,
+    pub algorithm: String,
+    pub key: String,
+    pub created_at: i64,
+}
+
+impl fmt::Debug for ContentKeyResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContentKeyResponse")
+            .field("key_id", &self.key_id)
+            .field("algorithm", &self.algorithm)
+            .field("key", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginAssertionRequest {
@@ -554,6 +578,16 @@ mod tests {
         let debug = format!("{resp:?}");
         assert!(!debug.contains("secret-payload"), "{debug}");
         assert!(debug.contains("[REDACTED]"), "{debug}");
+
+        let content_key_resp = ContentKeyResponse {
+            key_id: "ck_01".into(),
+            algorithm: "AES-256-GCM".into(),
+            key: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=".into(),
+            created_at: 1_760_000_000,
+        };
+        let ck_debug = format!("{content_key_resp:?}");
+        assert!(!ck_debug.contains("AAECAwQFBgc"), "{ck_debug}");
+        assert!(ck_debug.contains("[REDACTED]"), "{ck_debug}");
 
         assert_eq!(
             normalize_entitlements(&[

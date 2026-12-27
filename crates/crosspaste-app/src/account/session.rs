@@ -13,6 +13,9 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use tracing::{error, info, warn};
 
 use crate::account::client::CloudAccountClient;
+use crate::account::content_key::{
+    CloudContentKey, CloudContentKeyStore, InMemoryCloudContentKeyStore,
+};
 use crate::account::device_key::CloudDeviceKey;
 use crate::account::rules::{
     is_valid_email, is_valid_email_code, normalize_email, sanitize_email_code,
@@ -246,6 +249,7 @@ pub struct CloudSession {
     device_key: CloudDeviceKey,
     platform: String,
     store: Arc<dyn CloudSessionStore>,
+    content_key_store: Arc<dyn CloudContentKeyStore>,
     device_name_fn: DeviceNameFn,
     clock_ms: ClockFn,
     session_mutex: AsyncMutex<SessionState>,
@@ -264,13 +268,15 @@ impl CloudSession {
         client: Arc<dyn CloudAccountClient>,
         device_key: CloudDeviceKey,
         store: Arc<dyn CloudSessionStore>,
+        content_key_store: Arc<dyn CloudContentKeyStore>,
     ) -> Arc<Self> {
-        Self::with_hooks(
+        Self::with_hooks_and_content_key_store(
             app_info,
             client,
             device_key,
             current_cloud_platform().to_owned(),
             store,
+            content_key_store,
             Arc::new(crate::device::device_name),
             Arc::new(now_epoch_millis),
         )
@@ -285,6 +291,29 @@ impl CloudSession {
         device_name_fn: DeviceNameFn,
         clock_ms: ClockFn,
     ) -> Arc<Self> {
+        Self::with_hooks_and_content_key_store(
+            app_info,
+            client,
+            device_key,
+            platform,
+            store,
+            Arc::new(InMemoryCloudContentKeyStore::default()),
+            device_name_fn,
+            clock_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_hooks_and_content_key_store(
+        app_info: AppInfo,
+        client: Arc<dyn CloudAccountClient>,
+        device_key: CloudDeviceKey,
+        platform: String,
+        store: Arc<dyn CloudSessionStore>,
+        content_key_store: Arc<dyn CloudContentKeyStore>,
+        device_name_fn: DeviceNameFn,
+        clock_ms: ClockFn,
+    ) -> Arc<Self> {
         // Check local signing-key regeneration synchronously at startup so an invalid stored
         // session never flashes SignedIn before background tasks run.
         let mut startup_clear_failed = false;
@@ -293,6 +322,7 @@ impl CloudSession {
                 warn!(
                     "Device signing key changed since cloud sign-in; clearing local cloud session"
                 );
+                let _ = content_key_store.delete(&stored.account_id);
                 if let Err(err) = store.clear() {
                     error!(
                         error = %err,
@@ -333,6 +363,7 @@ impl CloudSession {
             device_key,
             platform,
             store,
+            content_key_store,
             device_name_fn,
             clock_ms,
             session_mutex: AsyncMutex::new(SessionState {
@@ -381,6 +412,10 @@ impl CloudSession {
 
     pub fn current_snapshot(&self) -> CloudSessionSnapshot {
         self.snapshot_tx.borrow().clone()
+    }
+
+    pub fn content_key_store(&self) -> &Arc<dyn CloudContentKeyStore> {
+        &self.content_key_store
     }
 
     pub fn subscribe(&self) -> watch::Receiver<CloudSessionSnapshot> {
@@ -538,10 +573,19 @@ impl CloudSession {
                     return CloudResult::Failed(CloudFailure::session_persist_failed(err));
                 }
                 let next_epoch = session_guard.session_epoch.wrapping_add(1);
+                let previous_account_id = session_guard
+                    .active_session
+                    .as_ref()
+                    .map(|s| s.account_id.clone());
                 session_guard.session_epoch = next_epoch;
                 session_guard.active_session = Some(stored);
                 session_guard.pending_clear_epoch = None;
                 session_guard.removed_from_account = false;
+                if let Some(prev_id) = previous_account_id
+                    && prev_id != verified.account_id
+                {
+                    let _ = self.content_key_store.delete(&prev_id);
+                }
                 session_guard.entitlement_account_id = Some(verified.account_id.clone());
                 session_guard.entitlement = CloudEntitlement {
                     plan: verified.token.plan,
@@ -644,6 +688,7 @@ impl CloudSession {
         }
 
         if let Some(session) = stored {
+            let signed_out_account_id = session.account_id.clone();
             if revoke_on_server {
                 let mut revoke_slot = self.sign_out_revoke_mutex.lock().await;
                 let prev_rx = revoke_slot.pending.as_ref().map(|p| p.done_rx.clone());
@@ -677,6 +722,7 @@ impl CloudSession {
             session_guard.entitlement_account_id = None;
             session_guard.entitlement = CloudEntitlement::default();
             session_guard.removed_from_account = removed_from_account;
+            let _ = self.content_key_store.delete(&signed_out_account_id);
             let clear_result = match self.store.clear() {
                 Ok(()) => {
                     session_guard.pending_clear_epoch = None;
@@ -1040,6 +1086,83 @@ impl CloudSession {
                 .await;
         }
         result
+    }
+
+    /// Loads the active account's AES-256-GCM content key from [`CloudContentKeyStore`]; if
+    /// missing, corrupt, unreadable, or mismatched with `expected_key_id`, fetches a fresh copy
+    /// from `GET /v1/account/content-key` and persists it best-effort without blocking on storage
+    /// errors.
+    pub async fn get_content_key(
+        self: &Arc<Self>,
+        expected_key_id: Option<&str>,
+    ) -> CloudResult<CloudContentKey> {
+        self.sign_out_if_key_changed().await;
+        let Some(pinned) = self.current_pinned_session().await else {
+            return CloudResult::SignedOut {
+                code: "no_session".into(),
+            };
+        };
+
+        if let Some(cached) = self.content_key_store.load(&pinned.account_id)
+            && cached.is_valid()
+            && expected_key_id.is_none_or(|want| cached.key_id == want)
+        {
+            return CloudResult::Ok(cached);
+        }
+
+        let fetched = self
+            .with_access_token(&pinned, true, |token| {
+                let client = Arc::clone(&self.client);
+                async move { client.get_content_key(&token).await }
+            })
+            .await;
+        let response = match fetched {
+            CloudResult::Ok(resp) => resp,
+            CloudResult::SignedOut { code } => return CloudResult::SignedOut { code },
+            CloudResult::ClockSkew { server_time } => {
+                return CloudResult::ClockSkew { server_time };
+            }
+            CloudResult::Failed(failure) => return CloudResult::Failed(failure),
+        };
+
+        let Some(content_key) = CloudContentKey::from_response(&response) else {
+            error!(
+                key_id = %response.key_id,
+                algorithm = %response.algorithm,
+                "Server returned invalid cloud content key payload"
+            );
+            return CloudResult::Failed(CloudFailure {
+                status: Some(200),
+                code: Some("bad_response".to_owned()),
+                message: Some("invalid cloud content key payload".to_owned()),
+                retry_after_seconds: None,
+            });
+        };
+
+        // Re-check pinned session epoch under `session_mutex` so a racing sign-out / account
+        // deletion never has its erased key written back to disk by an in-flight fetch.
+        let session_guard = self.session_mutex.lock().await;
+        let still_same_session = session_guard
+            .active_session
+            .as_ref()
+            .is_some_and(|s| pinned.matches(session_guard.session_epoch, s));
+        if !still_same_session {
+            return CloudResult::SignedOut {
+                code: "no_session".into(),
+            };
+        }
+        if !self
+            .content_key_store
+            .save(&pinned.account_id, &content_key)
+        {
+            error!(
+                key_id = %content_key.key_id,
+                "Failed to persist cloud content key; continuing with in-memory key"
+            );
+        }
+        drop(session_guard);
+
+        CloudResult::Ok(content_key)
     }
 
     /// Re-reads `/v1/devices` for the current account.
@@ -1551,6 +1674,7 @@ impl CloudSession {
             return;
         };
         if self.device_key.fingerprint() != session.key_fingerprint {
+            let rotated_account_id = session.account_id.clone();
             warn!("Device signing key changed since cloud sign-in; clearing local cloud session");
             {
                 let mut token_guard = self.token_mutex.lock().await;
@@ -1568,6 +1692,7 @@ impl CloudSession {
             session_guard.entitlement_account_id = None;
             session_guard.entitlement = CloudEntitlement::default();
             session_guard.removed_from_account = false;
+            let _ = self.content_key_store.delete(&rotated_account_id);
             if let Err(err) = self.store.clear() {
                 error!(
                     error = %err,
@@ -1711,7 +1836,7 @@ mod tests {
 
     use super::*;
     use crate::account::client::BoxFuture;
-    use crate::account::types::{CloudDevice, CloudIdentity, CloudQuota};
+    use crate::account::types::{CloudDevice, CloudIdentity, CloudQuota, ContentKeyResponse};
 
     #[derive(Default)]
     struct MemorySessionStore {
@@ -1747,11 +1872,13 @@ mod tests {
         verify_responses: Mutex<VecDeque<CloudResult<AuthSessionResponse>>>,
         device_token_responses: Mutex<VecDeque<CloudResult<AccessToken>>>,
         account_responses: Mutex<VecDeque<CloudResult<CloudAccount>>>,
+        content_key_responses: Mutex<VecDeque<CloudResult<ContentKeyResponse>>>,
         plugin_assertion_responses: Mutex<VecDeque<CloudResult<PluginAssertionResponse>>>,
         devices_responses: Mutex<VecDeque<CloudResult<CloudDeviceList>>>,
         remove_device_responses: Mutex<VecDeque<CloudResult<()>>>,
         delete_account_responses: Mutex<VecDeque<CloudResult<()>>>,
         device_token_calls: Mutex<Vec<DeviceTokenRequest>>,
+        content_key_calls: Mutex<Vec<String>>,
         plugin_assertion_calls: Mutex<Vec<(String, String)>>,
         remove_device_calls: Mutex<Vec<(String, String)>>,
         delete_account_calls: Mutex<Vec<String>>,
@@ -1772,11 +1899,13 @@ mod tests {
                 verify_responses: Mutex::default(),
                 device_token_responses: Mutex::default(),
                 account_responses: Mutex::default(),
+                content_key_responses: Mutex::default(),
                 plugin_assertion_responses: Mutex::default(),
                 devices_responses: Mutex::default(),
                 remove_device_responses: Mutex::default(),
                 delete_account_responses: Mutex::default(),
                 device_token_calls: Mutex::default(),
+                content_key_calls: Mutex::default(),
                 plugin_assertion_calls: Mutex::default(),
                 remove_device_calls: Mutex::default(),
                 delete_account_calls: Mutex::default(),
@@ -1905,6 +2034,30 @@ mod tests {
                         used_bytes: 1024,
                         created_at: 1_750_000_000,
                         can_delete_account: true,
+                    })
+                });
+            Box::pin(async move { resp })
+        }
+
+        fn get_content_key<'a>(
+            &'a self,
+            access_token: &'a str,
+        ) -> BoxFuture<'a, CloudResult<ContentKeyResponse>> {
+            self.content_key_calls
+                .lock()
+                .unwrap()
+                .push(access_token.to_owned());
+            let resp = self
+                .content_key_responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| {
+                    CloudResult::Ok(ContentKeyResponse {
+                        key_id: "ck_01".into(),
+                        algorithm: "AES-256-GCM".into(),
+                        key: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=".into(),
+                        created_at: 1_766_716_800,
                     })
                 });
             Box::pin(async move { resp })
@@ -3056,5 +3209,146 @@ mod tests {
             client.device_token_calls.lock().unwrap().len(),
             calls_after_first
         );
+    }
+
+    #[tokio::test]
+    async fn content_key_caches_recovers_from_corruption_rotates_and_erases_on_sign_out_and_delete()
+    {
+        use crate::account::content_key::FileCloudContentKeyStore;
+        use crate::secure_store::PlainProtector;
+
+        let dir = tempfile::tempdir().unwrap();
+        let encrypt_dir = dir.path().join("encrypt");
+        let key_store = Arc::new(FileCloudContentKeyStore::with_protector(
+            encrypt_dir.clone(),
+            Arc::new(PlainProtector),
+        ));
+        let client = Arc::new(FakeCloudClient::default());
+        let session_store = Arc::new(MemorySessionStore::default());
+        let clock = Arc::new(AtomicI64::new(1_760_000_000_000));
+        let device_key = CloudDeviceKey::new(Arc::new(SecureKeyPair::generate()));
+
+        let session = CloudSession::with_hooks_and_content_key_store(
+            test_app_info(),
+            client.clone(),
+            device_key.clone(),
+            "macos".into(),
+            session_store.clone(),
+            key_store.clone(),
+            Arc::new(|| "Mac".into()),
+            Arc::new({
+                let clock = clock.clone();
+                move || clock.load(Ordering::Relaxed)
+            }),
+        );
+
+        // Signed out -> SignedOut("no_session").
+        assert_eq!(
+            session.get_content_key(None).await,
+            CloudResult::SignedOut {
+                code: "no_session".into()
+            }
+        );
+
+        // Sign in and fetch content key -> hits server once and persists locally.
+        assert!(
+            session
+                .verify_email_code("alice@example.com", "chg-1", "123456")
+                .await
+                .is_ok()
+        );
+        let first = match session.get_content_key(None).await {
+            CloudResult::Ok(k) => k,
+            other => panic!("expected Ok content key, got {other:?}"),
+        };
+        assert_eq!(first.key_id, "ck_01");
+        assert_eq!(client.content_key_calls.lock().unwrap().len(), 1);
+        assert!(key_store.file_path_for("acc-1").exists());
+
+        // Second call hits local store without another network fetch.
+        let cached = match session.get_content_key(Some("ck_01")).await {
+            CloudResult::Ok(k) => k,
+            other => panic!("expected cached content key, got {other:?}"),
+        };
+        assert_eq!(cached, first);
+        assert_eq!(client.content_key_calls.lock().unwrap().len(), 1);
+
+        // Corrupt the on-disk file -> does not fail, transparently re-fetches and heals cache.
+        std::fs::write(key_store.file_path_for("acc-1"), b"corrupt-bytes").unwrap();
+        let healed = match session.get_content_key(None).await {
+            CloudResult::Ok(k) => k,
+            other => panic!("expected healed content key, got {other:?}"),
+        };
+        assert_eq!(healed, first);
+        assert_eq!(client.content_key_calls.lock().unwrap().len(), 2);
+        assert_eq!(key_store.load("acc-1"), Some(first.clone()));
+
+        // Key rotation: requesting expected_key_id "ck_02" bypasses stale "ck_01" and fetches new key.
+        client
+            .content_key_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Ok(ContentKeyResponse {
+                key_id: "ck_02".into(),
+                algorithm: "AES-256-GCM".into(),
+                key: "8OHSw7Sllod4aVpLPC0eDwESIzRFVmd4iZqrvM3e7/A=".into(),
+                created_at: 1_766_800_000,
+            }));
+        let rotated = match session.get_content_key(Some("ck_02")).await {
+            CloudResult::Ok(k) => k,
+            other => panic!("expected rotated content key, got {other:?}"),
+        };
+        assert_eq!(rotated.key_id, "ck_02");
+        assert_eq!(client.content_key_calls.lock().unwrap().len(), 3);
+        assert_eq!(key_store.load("acc-1").unwrap().key_id, "ck_02");
+
+        // Sign out actively erases persisted content key.
+        session.sign_out().await.unwrap();
+        assert!(!key_store.file_path_for("acc-1").exists());
+        assert_eq!(key_store.load("acc-1"), None);
+
+        // Sign in again, populate key, then delete_account() actively erases persisted key.
+        assert!(
+            session
+                .verify_email_code("alice@example.com", "chg-2", "123456")
+                .await
+                .is_ok()
+        );
+        assert!(session.get_content_key(None).await.is_ok());
+        assert!(key_store.file_path_for("acc-1").exists());
+        assert_eq!(session.delete_account().await, CloudResult::Ok(()));
+        assert!(!key_store.file_path_for("acc-1").exists());
+        assert_eq!(key_store.load("acc-1"), None);
+
+        // Startup signing-key rotation actively erases the stale account's persisted content key.
+        session_store
+            .save(StoredCloudSession {
+                account_id: "acc-stale".into(),
+                device_id: "dev-stale".into(),
+                key_fingerprint: "old-fingerprint".into(),
+                provider: SignInProvider::Email,
+                email: Some("stale@example.com".into()),
+                entitlements: Vec::new(),
+                entitlements_known: false,
+                last_checked_at: 0,
+            })
+            .unwrap();
+        assert!(key_store.save("acc-stale", &first));
+        assert!(key_store.file_path_for("acc-stale").exists());
+        let restarted = CloudSession::with_hooks_and_content_key_store(
+            test_app_info(),
+            client,
+            device_key,
+            "macos".into(),
+            session_store,
+            key_store.clone(),
+            Arc::new(|| "Mac".into()),
+            Arc::new(move || clock.load(Ordering::Relaxed)),
+        );
+        assert_eq!(
+            restarted.current_snapshot().state,
+            CloudSessionState::SignedOut
+        );
+        assert!(!key_store.file_path_for("acc-stale").exists());
     }
 }

@@ -412,6 +412,7 @@ mod tests {
                     remote: false,
                     favorite: false,
                     paste_state: paste_state::LOADED,
+                    paste_uuid: PasteData::generate_paste_uuid(),
                 },
                 Some(paste_state::LOADED),
             )

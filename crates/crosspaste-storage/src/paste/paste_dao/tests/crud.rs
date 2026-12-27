@@ -306,9 +306,9 @@ fn same_hash_lookup_ignores_rows_that_are_still_loading() {
     let loaded = f.insert(paste.clone());
     f.insert(PasteData {
         paste_state: paste_state::LOADING,
-        ..paste.clone()
+        ..text_paste("same")
     });
-    let new = f.insert(paste.clone());
+    let new = f.insert(text_paste("same"));
 
     assert_eq!(
         f.dao
@@ -325,7 +325,7 @@ fn same_hash_lookup_ignores_rows_older_than_a_day() {
     let paste = text_paste("same");
     f.insert(PasteData {
         create_time: now_epoch_millis() - 2 * DAY_MILLIS,
-        ..paste.clone()
+        ..text_paste("same")
     });
     let new = f.insert(paste.clone());
 
@@ -345,7 +345,7 @@ fn same_hash_lookup_ignores_tagged_rows() {
     let tagged = f.insert(paste.clone());
     let tag = f.tags.create_paste_tag("keep", 0).unwrap();
     f.tags.switch_pin_paste_tag(tagged, tag).unwrap();
-    let new = f.insert(paste.clone());
+    let new = f.insert(text_paste("same"));
 
     assert!(
         f.dao
@@ -361,7 +361,7 @@ fn same_hash_lookup_from_a_row_already_retired_finds_nothing() {
     let paste = text_paste("same");
     // Two concurrent releases of the same content: both rows land first
     let first = f.insert(paste.clone());
-    let second = f.insert(paste.clone());
+    let second = f.insert(text_paste("same"));
 
     // The first release retires the second row ...
     assert_eq!(
@@ -394,7 +394,7 @@ fn recent_same_hash_local_lookup_is_bounded_on_both_sides() {
     f.insert(PasteData {
         create_time: 1_100,
         remote: true,
-        ..paste.clone()
+        ..text_paste("shot")
     });
     let probe = |min, max, exclude| {
         f.dao
@@ -447,11 +447,10 @@ fn latest_loaded_skips_loading_rows() {
 #[test]
 fn create_returns_new_ids_and_applies_the_state_override() {
     let f = fixture();
-    let paste = text_paste("first");
-    let first = f.dao.create_paste_data(&paste, None).unwrap();
+    let first = f.dao.create_paste_data(&text_paste("first"), None).unwrap();
     let second = f
         .dao
-        .create_paste_data(&paste, Some(paste_state::LOADING))
+        .create_paste_data(&text_paste("first"), Some(paste_state::LOADING))
         .unwrap();
     assert!(first > 0 && second > first);
     assert!(f.dao.get_loaded_paste_data(first).unwrap().is_some());
@@ -672,9 +671,9 @@ fn raw_appear_item_cas_handles_normalized_null_and_blank_base_path_and_rejects_s
         f.database
             .connection()
             .execute(
-                "INSERT INTO PasteDataEntity (appInstanceId, favorite, pasteAppearItem, pasteCollection, pasteType, source, size, hash, createTime, pasteSearchContent, pasteState, remote)
-                 VALUES ('app', 0, ?1, '[]', 4, NULL, 100, 'img-hash', 1000, 'photo.png', 1, 0)",
-                rusqlite::params![raw_appear],
+                "INSERT INTO PasteDataEntity (appInstanceId, favorite, pasteAppearItem, pasteCollection, pasteType, source, size, hash, createTime, pasteSearchContent, pasteState, remote, pasteUuid)
+                 VALUES ('app', 0, ?1, '[]', 4, NULL, 100, 'img-hash', 1000, 'photo.png', 1, 0, ?2)",
+                rusqlite::params![raw_appear, PasteData::generate_paste_uuid()],
             )
             .unwrap();
         let id = f.database.connection().last_insert_rowid();

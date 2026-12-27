@@ -391,6 +391,7 @@ pub(super) fn build_paste_data(
         paste_search_content: None,
         paste_state: paste_state::LOADED,
         remote: false,
+        paste_uuid: PasteData::generate_paste_uuid(),
     };
     if !paste_data.is_valid() {
         return Err(format!(

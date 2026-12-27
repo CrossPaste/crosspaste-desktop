@@ -612,8 +612,9 @@ mod tests {
     use crate::account::{
         AccessToken, AuthSessionResponse, CloudAccount, CloudAccountClient, CloudDeviceKey,
         CloudDeviceList, CloudFailure, CloudPlan, CloudQuota, CloudSessionStore,
-        DeviceTokenRequest, EmailCodeStartRequest, EmailCodeStartResponse, EmailCodeVerifyRequest,
-        PluginAssertionRequest, PluginAssertionResponse, StoredCloudSession,
+        ContentKeyResponse, DeviceTokenRequest, EmailCodeStartRequest, EmailCodeStartResponse,
+        EmailCodeVerifyRequest, PluginAssertionRequest, PluginAssertionResponse,
+        StoredCloudSession,
     };
     use crate::config::{AppConfig, ConfigManager};
     use crate::net::client_api::sync::SyncClientApi;
@@ -710,6 +711,20 @@ mod tests {
                     used_bytes: 0,
                     created_at: 1_750_000_000,
                     can_delete_account: true,
+                })
+            })
+        }
+
+        fn get_content_key<'a>(
+            &'a self,
+            _access_token: &'a str,
+        ) -> BoxFuture<'a, CloudResult<ContentKeyResponse>> {
+            Box::pin(async {
+                CloudResult::Ok(ContentKeyResponse {
+                    key_id: "ck_01".into(),
+                    algorithm: "AES-256-GCM".into(),
+                    key: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=".into(),
+                    created_at: 1_766_716_800,
                 })
             })
         }

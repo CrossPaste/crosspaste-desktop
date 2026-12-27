@@ -1,4 +1,5 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use uuid::{Uuid, Version};
 
 use super::{PasteItem, PasteType, paste_state};
 use crate::time::now_epoch_millis;
@@ -37,6 +38,17 @@ pub struct PasteData {
     pub paste_state: i32,
     #[serde(skip)]
     pub remote: bool,
+    /// Stable cross-channel item identity (UUID v7). Appended as the 10th optional wire field
+    /// after `hash` so legacy 2.x peers safely ignore it. Missing or invalid wire values are
+    /// assigned a `legacy:<uuidv7>` placeholder by the receiver (for L3 deduplication backfill)
+    /// and omitted when re-serialized on the wire.
+    #[serde(
+        default = "PasteData::generate_legacy_lan_paste_uuid",
+        skip_serializing_if = "PasteData::should_omit_paste_uuid_on_wire",
+        serialize_with = "serialize_paste_uuid",
+        deserialize_with = "deserialize_paste_uuid"
+    )]
+    pub paste_uuid: String,
 }
 
 impl Default for PasteData {
@@ -55,6 +67,7 @@ impl Default for PasteData {
             paste_search_content: None,
             paste_state: paste_state::LOADING,
             remote: false,
+            paste_uuid: Self::generate_paste_uuid(),
         }
     }
 }
@@ -69,6 +82,51 @@ pub struct PasteCoordinate {
 }
 
 impl PasteData {
+    /// Maximum allowed length of a cloud/wire `pasteUuid` (`openapi.yaml` `itemId <= 64 chars`).
+    pub const MAX_PASTE_UUID_LENGTH: usize = 64;
+
+    /// Prefix tagging locally synthesized `pasteUuid` values assigned when a legacy LAN peer omits
+    /// `pasteUuid` on the wire. Only rows with this prefix are eligible for L3 cloud UUID backfill
+    /// (`origin + hash + pasteType`), preventing repeated copies of identical content (`X -> Y -> X`)
+    /// from overwriting canonical UUIDs.
+    pub const LEGACY_LAN_UUID_PREFIX: &'static str = "legacy:";
+
+    /// Generates a fresh canonical UUID v7 string (lowercase RFC 9562).
+    pub fn generate_paste_uuid() -> String {
+        Uuid::now_v7().to_string()
+    }
+
+    /// Generates a locally synthesized placeholder UUID for pastes received from legacy LAN peers
+    /// that did not send `pasteUuid`.
+    pub fn generate_legacy_lan_paste_uuid() -> String {
+        format!(
+            "{}{}",
+            Self::LEGACY_LAN_UUID_PREFIX,
+            Self::generate_paste_uuid()
+        )
+    }
+
+    pub fn is_legacy_synthesized_paste_uuid(paste_uuid: &str) -> bool {
+        paste_uuid.starts_with(Self::LEGACY_LAN_UUID_PREFIX)
+    }
+
+    /// Returns `true` when `paste_uuid` is valid to transmit on the wire as a canonical identity.
+    pub fn is_valid_wire_paste_uuid(paste_uuid: &str) -> bool {
+        let trimmed = paste_uuid.trim();
+        !trimmed.is_empty()
+            && trimmed.len() <= Self::MAX_PASTE_UUID_LENGTH
+            && !Self::is_legacy_synthesized_paste_uuid(trimmed)
+    }
+
+    /// Returns `true` when `raw` is a syntactically valid RFC 9562 UUID v7 string.
+    pub fn is_valid_uuid_v7(raw: &str) -> bool {
+        Uuid::parse_str(raw).is_ok_and(|uuid| uuid.get_version() == Some(Version::SortRand))
+    }
+
+    fn should_omit_paste_uuid_on_wire(paste_uuid: &str) -> bool {
+        !Self::is_valid_wire_paste_uuid(paste_uuid)
+    }
+
     /// Kotlin `getPasteCoordinate()`.
     pub fn paste_coordinate(&self) -> PasteCoordinate {
         PasteCoordinate {
@@ -116,6 +174,20 @@ impl PasteData {
     }
 }
 
+fn serialize_paste_uuid<S: Serializer>(paste_uuid: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(paste_uuid.trim())
+}
+
+fn deserialize_paste_uuid<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| PasteData::is_valid_wire_paste_uuid(value))
+        .map(str::to_owned)
+        .unwrap_or_else(PasteData::generate_legacy_lan_paste_uuid))
+}
+
 #[cfg(test)]
 mod tests {
     use indexmap::IndexMap;
@@ -155,5 +227,124 @@ mod tests {
         assert!(data.is_valid(), "capture still in progress");
         data.paste_state = paste_state::DELETED;
         assert!(!data.is_valid());
+    }
+
+    #[test]
+    fn wire_round_trip_appends_optional_paste_uuid_and_preserves_legacy_compat() {
+        let uuid = PasteData::generate_paste_uuid();
+        assert!(PasteData::is_valid_uuid_v7(&uuid));
+
+        let text = PasteItem::Text(create::text(
+            vec!["text/plain".into()],
+            "hello".into(),
+            None,
+        ));
+        let paste = PasteData {
+            id: 10,
+            app_instance_id: "mac-1".into(),
+            favorite: true,
+            paste_appear_item: Some(text),
+            paste_collection: PasteCollection::default(),
+            paste_type: PasteType::TEXT.code,
+            source: Some("Notes".into()),
+            size: 5,
+            hash: "hash-1".into(),
+            paste_uuid: uuid.clone(),
+            ..PasteData::default()
+        };
+
+        let encoded = serde_json::to_string(&paste).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        let keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                "id",
+                "appInstanceId",
+                "favorite",
+                "pasteAppearItem",
+                "pasteCollection",
+                "pasteType",
+                "source",
+                "size",
+                "hash",
+                "pasteUuid",
+            ]
+        );
+        assert_eq!(value["pasteUuid"].as_str(), Some(uuid.as_str()));
+
+        let decoded: PasteData = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.paste_uuid, uuid);
+        assert_eq!(decoded.id, 10);
+        assert_eq!(decoded.source.as_deref(), Some("Notes"));
+
+        // Legacy 9-field payload without pasteUuid gets a legacy-prefixed UUID v7 that is omitted
+        // when re-encoded on the wire.
+        let legacy_json = r#"{"id":42,"appInstanceId":"legacy-mac","favorite":false,"pasteCollection":{"pasteItems":[]},"pasteType":0,"source":null,"size":0,"hash":"h"}"#;
+        let legacy_decoded: PasteData = serde_json::from_str(legacy_json).unwrap();
+        assert!(PasteData::is_legacy_synthesized_paste_uuid(
+            &legacy_decoded.paste_uuid
+        ));
+        let suffix = legacy_decoded
+            .paste_uuid
+            .strip_prefix(PasteData::LEGACY_LAN_UUID_PREFIX)
+            .unwrap();
+        assert!(PasteData::is_valid_uuid_v7(suffix));
+        assert_eq!(serde_json::to_string(&legacy_decoded).unwrap(), legacy_json);
+
+        // Malformed, null, blank, oversized, or spoofed legacy-prefixed wire values fall back to
+        // a freshly generated legacy-prefixed UUID v7.
+        let oversized = "a".repeat(PasteData::MAX_PASTE_UUID_LENGTH + 1);
+        for invalid in [
+            "null".to_owned(),
+            r#""""#.to_owned(),
+            r#""   ""#.to_owned(),
+            format!(r#""{oversized}""#),
+            format!(r#""legacy:{uuid}""#),
+        ] {
+            let raw = format!(
+                r#"{{"id":7,"appInstanceId":"peer-1","favorite":false,"pasteCollection":{{"pasteItems":[]}},"pasteType":0,"source":null,"size":0,"hash":"h","pasteUuid":{invalid}}}"#
+            );
+            let parsed: PasteData = serde_json::from_str(&raw).unwrap();
+            assert!(
+                PasteData::is_legacy_synthesized_paste_uuid(&parsed.paste_uuid),
+                "expected legacy fallback for {invalid}, got {}",
+                parsed.paste_uuid
+            );
+            assert_ne!(parsed.paste_uuid, format!("legacy:{uuid}"));
+        }
+
+        // Reordered keys (pasteUuid first) still decode cleanly.
+        let reordered = format!(
+            r#"{{"pasteUuid":"  {uuid}  ","id":7,"appInstanceId":"peer-1","favorite":false,"pasteCollection":{{"pasteItems":[]}},"pasteType":0,"source":null,"size":0,"hash":"h"}}"#
+        );
+        let decoded_reordered: PasteData = serde_json::from_str(&reordered).unwrap();
+        assert_eq!(decoded_reordered.paste_uuid, uuid);
+    }
+
+    #[test]
+    fn stored_json_omits_paste_uuid_and_assigns_fresh_uuid_v7_on_import() {
+        let original = PasteData {
+            app_instance_id: "mac-backup".into(),
+            paste_type: PasteType::TEXT.code,
+            size: 4,
+            hash: "h".into(),
+            ..PasteData::default()
+        };
+        let stored = original.to_stored_json();
+        let parsed_obj: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        assert!(parsed_obj.get("pasteUuid").is_none());
+
+        let imported_a = PasteData::from_stored_json(&stored).unwrap();
+        let imported_b = PasteData::from_stored_json(&stored).unwrap();
+        assert!(PasteData::is_valid_uuid_v7(&imported_a.paste_uuid));
+        assert!(PasteData::is_valid_uuid_v7(&imported_b.paste_uuid));
+        assert_ne!(original.paste_uuid, imported_a.paste_uuid);
+        assert_ne!(imported_a.paste_uuid, imported_b.paste_uuid);
     }
 }

@@ -159,6 +159,7 @@ impl DesktopGuidePasteDataService {
                 paste_search_content: None,
                 paste_state: paste_state::LOADED,
                 remote: false,
+                paste_uuid: PasteData::generate_paste_uuid(),
             }
         } else {
             let key = format!("{DESKTOP_GUIDE_KEY_PREFIX}{index}");
@@ -177,6 +178,7 @@ impl DesktopGuidePasteDataService {
                 paste_search_content: None,
                 paste_state: paste_state::LOADED,
                 remote: false,
+                paste_uuid: PasteData::generate_paste_uuid(),
             }
         }
     }

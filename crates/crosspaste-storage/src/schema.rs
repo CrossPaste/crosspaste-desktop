@@ -7,7 +7,7 @@
 use rusqlite::{Connection, Result};
 
 /// `Database.Schema.version`: one more than the last migration file.
-pub const VERSION: i64 = 10;
+pub const VERSION: i64 = 11;
 
 /// The statements of `Schema.create`, in the generated order. The FTS table comes last, after
 /// the triggers that write to it: SQLite resolves trigger bodies only when they fire.
@@ -164,6 +164,88 @@ const PLUGIN_APPROVAL_TABLE: &str = "CREATE TABLE IF NOT EXISTS PluginApprovalEn
     capabilities TEXT NOT NULL
 )";
 
+const PASTE_DATA_UUID_INDEX: &str = "CREATE UNIQUE INDEX IF NOT EXISTS IdxPasteDataUuid ON PasteDataEntity(pasteUuid) WHERE pasteState != -1";
+
+const CLOUD_ACCOUNT_DEVICE_TABLE: &str = "CREATE TABLE IF NOT EXISTS CloudAccountDeviceEntity (
+    accountId TEXT NOT NULL,
+    appInstanceId TEXT NOT NULL,
+    deviceId TEXT NOT NULL,
+    deviceName TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    lastSeenAt INTEGER NOT NULL DEFAULT 0,
+    isCurrent INTEGER NOT NULL DEFAULT 0,
+    isOwner INTEGER NOT NULL DEFAULT 0,
+    allowReceive INTEGER NOT NULL DEFAULT 1,
+    updatedAt INTEGER NOT NULL,
+    PRIMARY KEY (accountId, appInstanceId)
+)";
+
+const CLOUD_ACCOUNT_DEVICE_APP_INSTANCE_INDEX: &str = "CREATE INDEX IF NOT EXISTS IdxCloudAccountDeviceAppInstance ON CloudAccountDeviceEntity(appInstanceId)";
+
+const CLOUD_ACCOUNT_DEVICE_DEVICE_ID_INDEX: &str = "CREATE INDEX IF NOT EXISTS IdxCloudAccountDeviceDeviceId ON CloudAccountDeviceEntity(accountId, deviceId)";
+
+const CLOUD_OUTBOX_TABLE: &str = "CREATE TABLE IF NOT EXISTS CloudOutboxEntity (
+    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+    accountId TEXT NOT NULL,
+    pasteUuid TEXT NOT NULL,
+    localPasteId INTEGER,
+    operation TEXT NOT NULL,
+    targetScope TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    attemptCount INTEGER NOT NULL DEFAULT 0,
+    nextAttemptAt INTEGER NOT NULL DEFAULT 0,
+    lastError TEXT,
+    version INTEGER NOT NULL DEFAULT 0,
+    createdAt INTEGER NOT NULL,
+    updatedAt INTEGER NOT NULL
+)";
+
+const CLOUD_OUTBOX_ACCOUNT_PASTE_UUID_INDEX: &str = "CREATE UNIQUE INDEX IF NOT EXISTS IdxCloudOutboxAccountPasteUuid ON CloudOutboxEntity(accountId, pasteUuid)";
+
+const CLOUD_OUTBOX_DUE_INDEX: &str = "CREATE INDEX IF NOT EXISTS IdxCloudOutboxDue ON CloudOutboxEntity(accountId, status, nextAttemptAt, id)";
+
+const CLOUD_OUTBOX_LOCAL_PASTE_ID_INDEX: &str = "CREATE INDEX IF NOT EXISTS IdxCloudOutboxLocalPasteId ON CloudOutboxEntity(localPasteId) WHERE localPasteId IS NOT NULL";
+
+const CLOUD_PENDING_FALLBACK_TABLE: &str = "CREATE TABLE IF NOT EXISTS CloudPendingFallbackEntity (
+    accountId TEXT NOT NULL,
+    pasteUuid TEXT NOT NULL,
+    localPasteId INTEGER,
+    cloudItemId TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    keyId TEXT NOT NULL,
+    originAppInstanceId TEXT NOT NULL,
+    manifestJson TEXT NOT NULL,
+    blobsJson TEXT NOT NULL,
+    createdAt INTEGER NOT NULL,
+    updatedAt INTEGER NOT NULL,
+    PRIMARY KEY (accountId, pasteUuid)
+)";
+
+const CLOUD_PENDING_FALLBACK_LOCAL_PASTE_ID_INDEX: &str = "CREATE INDEX IF NOT EXISTS IdxCloudPendingFallbackLocalPasteId ON CloudPendingFallbackEntity(localPasteId) WHERE localPasteId IS NOT NULL";
+
+const CLOUD_PENDING_FALLBACK_ACCOUNT_CREATED_INDEX: &str = "CREATE INDEX IF NOT EXISTS IdxCloudPendingFallbackAccountCreated ON CloudPendingFallbackEntity(accountId, createdAt)";
+
+const CLOUD_TOMBSTONE_TABLE: &str = "CREATE TABLE IF NOT EXISTS CloudTombstoneEntity (
+    accountId TEXT NOT NULL,
+    pasteUuid TEXT NOT NULL,
+    deletedAt INTEGER NOT NULL,
+    PRIMARY KEY (accountId, pasteUuid)
+)";
+
+const CLOUD_TOMBSTONE_ACCOUNT_DELETED_AT_INDEX: &str = "CREATE INDEX IF NOT EXISTS IdxCloudTombstoneAccountDeletedAt ON CloudTombstoneEntity(accountId, deletedAt)";
+
+const CLOUD_SYNC_STATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS CloudSyncStateEntity (
+    accountId TEXT PRIMARY KEY NOT NULL,
+    lastSeq INTEGER NOT NULL DEFAULT 0,
+    lastSyncAt INTEGER NOT NULL DEFAULT 0,
+    activeKeyId TEXT,
+    usedBytes INTEGER NOT NULL DEFAULT 0,
+    quotaBytes INTEGER NOT NULL DEFAULT 0,
+    plan TEXT NOT NULL DEFAULT 'none',
+    entitlementEndsAt INTEGER,
+    updatedAt INTEGER NOT NULL DEFAULT 0
+)";
+
 /// Migration `n.sqm` upgrades version `n` to `n + 1`.
 const MIGRATIONS: &[&[&str]] = &[
     // 1.sqm
@@ -215,6 +297,33 @@ WHERE tagId NOT IN (SELECT id FROM TagEntity)
     ],
     // 9.sqm: Persist approved runtime and capabilities for enabled plugins across reloads.
     &[PLUGIN_APPROVAL_TABLE],
+    // 10.sqm: Stable PasteDataEntity.pasteUuid identity + CrossPaste Cloud sync tables.
+    &[
+        "ALTER TABLE PasteDataEntity ADD COLUMN pasteUuid TEXT NOT NULL DEFAULT ''",
+        "UPDATE PasteDataEntity
+SET pasteUuid = lower(
+    hex(randomblob(4)) || '-' ||
+    hex(randomblob(2)) || '-' ||
+    '4' || substr(hex(randomblob(2)), 2) || '-' ||
+    substr('89ab', (random() & 3) + 1, 1) || substr(hex(randomblob(2)), 2) || '-' ||
+    hex(randomblob(6))
+)
+WHERE pasteUuid = ''",
+        PASTE_DATA_UUID_INDEX,
+        CLOUD_ACCOUNT_DEVICE_TABLE,
+        CLOUD_ACCOUNT_DEVICE_APP_INSTANCE_INDEX,
+        CLOUD_ACCOUNT_DEVICE_DEVICE_ID_INDEX,
+        CLOUD_OUTBOX_TABLE,
+        CLOUD_OUTBOX_ACCOUNT_PASTE_UUID_INDEX,
+        CLOUD_OUTBOX_DUE_INDEX,
+        CLOUD_OUTBOX_LOCAL_PASTE_ID_INDEX,
+        CLOUD_PENDING_FALLBACK_TABLE,
+        CLOUD_PENDING_FALLBACK_LOCAL_PASTE_ID_INDEX,
+        CLOUD_PENDING_FALLBACK_ACCOUNT_CREATED_INDEX,
+        CLOUD_TOMBSTONE_TABLE,
+        CLOUD_TOMBSTONE_ACCOUNT_DELETED_AT_INDEX,
+        CLOUD_SYNC_STATE_TABLE,
+    ],
 ];
 
 /// `Schema.create`.
@@ -246,9 +355,9 @@ mod tests {
     fn insert_paste(conn: &Connection, id: i64, favorite: bool, paste_state: i64) {
         conn.execute(
             "INSERT INTO PasteDataEntity(id, appInstanceId, favorite, pasteCollection, size, hash, \
-             createTime, pasteSearchContent, pasteState, remote) \
-             VALUES (?, 'a', ?, '', 0, 'h', 0, 'kept words', ?, 0)",
-            params![id, favorite, paste_state],
+             createTime, pasteSearchContent, pasteState, remote, pasteUuid) \
+             VALUES (?, 'a', ?, '', 0, 'h', 0, 'kept words', ?, 0, ?)",
+            params![id, favorite, paste_state, format!("test-paste-uuid-{id}")],
         )
         .unwrap();
     }
@@ -469,5 +578,152 @@ mod tests {
             [],
         )
         .unwrap();
+    }
+
+    fn is_rfc4122_uuid_v4(value: &str) -> bool {
+        let bytes = value.as_bytes();
+        if bytes.len() != 36 {
+            return false;
+        }
+        if bytes[8] != b'-' || bytes[13] != b'-' || bytes[18] != b'-' || bytes[23] != b'-' {
+            return false;
+        }
+        if bytes[14] != b'4' || !matches!(bytes[19], b'8' | b'9' | b'a' | b'b') {
+            return false;
+        }
+        bytes.iter().enumerate().all(|(idx, b)| {
+            matches!(idx, 8 | 13 | 18 | 23) || matches!(b, b'0'..=b'9' | b'a'..=b'f')
+        })
+    }
+
+    fn sqlite_master_rows(conn: &Connection) -> Vec<(String, String, String, Option<String>)> {
+        let mut stmt = conn
+            .prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid")
+            .unwrap();
+        stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn upgrades_from_v8_v9_and_v10_to_v11_backfill_uuids_and_preserve_existing_rows() {
+        for from_version in [8_i64, 9_i64, 10_i64] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(crate::DB_NAME);
+            {
+                let conn = Connection::open(&path).unwrap();
+                create(&conn).unwrap();
+                migrate(&conn, 0, from_version).unwrap();
+                conn.pragma_update(None, "user_version", from_version)
+                    .unwrap();
+
+                // Seed pre-v11 PasteDataEntity rows (active + soft-deleted) without pasteUuid.
+                for (id, hash, state) in [(1_i64, "h1", 1_i64), (2, "h2", 0), (3, "h3", -1)] {
+                    conn.execute(
+                        "INSERT INTO PasteDataEntity(id, appInstanceId, favorite, pasteCollection, size, hash, \
+                         createTime, pasteSearchContent, pasteState, remote) \
+                         VALUES (?1, 'inst-1', 0, '[]', 10, ?2, ?3, 'word', ?4, 0)",
+                        params![id, hash, id * 1000, state],
+                    )
+                    .unwrap();
+                }
+                if from_version >= 9 {
+                    let spki = [0x33u8; 32];
+                    conn.execute(
+                        "INSERT INTO PeerTransportSecurity(appInstanceId, pinnedSpkiSha256, minTransportVersion, updatedAt) \
+                         VALUES ('peer-1', ?1, 4, 100)",
+                        params![&spki[..]],
+                    )
+                    .unwrap();
+                }
+                if from_version >= 10 {
+                    conn.execute(
+                        "INSERT INTO PluginApprovalEntity(id, version, runtime, capabilities) \
+                         VALUES ('com.crosspaste.mouse', '1.0.0', 'service', '[\"devices.read\"]')",
+                        [],
+                    )
+                    .unwrap();
+                }
+            }
+
+            let db = Database::open(&path).unwrap();
+            let conn = db.connection();
+            let version: i64 = conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, VERSION, "upgrade from v{from_version}");
+
+            let mut stmt = conn
+                .prepare("SELECT id, hash, pasteState, pasteUuid FROM PasteDataEntity ORDER BY id")
+                .unwrap();
+            let rows: Vec<(i64, String, i64, String)> = stmt
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .unwrap()
+                .collect::<Result<_>>()
+                .unwrap();
+            assert_eq!(rows.len(), 3, "upgrade from v{from_version}");
+
+            let mut uuids = std::collections::HashSet::new();
+            for (id, _hash, _state, uuid) in &rows {
+                assert!(
+                    is_rfc4122_uuid_v4(uuid),
+                    "from v{from_version} row {id} backfilled invalid uuid: {uuid}"
+                );
+                assert!(
+                    uuids.insert(uuid.clone()),
+                    "from v{from_version} duplicate backfilled uuid: {uuid}"
+                );
+            }
+
+            // Active rows enforce uniqueness on IdxPasteDataUuid; soft-deleted rows may collide.
+            let active_uuid = rows[0].3.clone();
+            assert!(
+                conn.execute(
+                    "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteCollection, size, hash, \
+                     createTime, pasteSearchContent, pasteState, remote, pasteUuid) \
+                     VALUES ('inst-1', 0, '[]', 1, 'dup', 5000, '', 1, 0, ?1)",
+                    [&active_uuid],
+                )
+                .is_err(),
+                "duplicate active pasteUuid must violate IdxPasteDataUuid"
+            );
+            conn.execute(
+                "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteCollection, size, hash, \
+                 createTime, pasteSearchContent, pasteState, remote, pasteUuid) \
+                 VALUES ('inst-1', 0, '[]', 1, 'deleted-dup', 5001, '', -1, 0, ?1)",
+                [&active_uuid],
+            )
+            .unwrap();
+
+            if from_version >= 9 {
+                let peer_count: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM PeerTransportSecurity", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(peer_count, 1);
+            }
+            if from_version >= 10 {
+                let plugin_count: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM PluginApprovalEntity", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(plugin_count, 1);
+            }
+
+            // Upgraded sqlite_master matches a freshly created v11 database identically.
+            let fresh = Database::open_in_memory().unwrap();
+            assert_eq!(
+                sqlite_master_rows(&conn),
+                sqlite_master_rows(&fresh.connection()),
+                "upgraded v{from_version} sqlite_master must match fresh v11 schema"
+            );
+        }
     }
 }

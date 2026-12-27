@@ -37,8 +37,8 @@ fn new_database_matches_kotlin_schema() {
     assert_eq!(user_version, schema::VERSION);
     assert_eq!(
         user_version,
-        fixture["userVersion"].as_i64().unwrap() + 2,
-        "schema v9 adds PeerTransportSecurity and v10 adds PluginApprovalEntity on top of Kotlin v8"
+        fixture["userVersion"].as_i64().unwrap() + 3,
+        "schema v9 adds PeerTransportSecurity, v10 adds PluginApprovalEntity, and v11 adds pasteUuid + Cloud sync tables on top of Kotlin v8"
     );
 
     let expected = fixture["sqliteMaster"].as_array().unwrap();
@@ -47,9 +47,28 @@ fn new_database_matches_kotlin_schema() {
         actual.len() >= expected.len(),
         "actual schema has fewer rows than Kotlin v8 fixture"
     );
-    // All Kotlin v8 objects remain identical in text and order.
+    // All Kotlin v8 objects remain identical in order and text, with PasteDataEntity carrying the
+    // single ALTER TABLE ADD COLUMN pasteUuid appended by migration 10.
     for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
-        assert_eq!(actual, expected, "sqlite_master row {index}");
+        if index == 0 {
+            assert_eq!(actual["type"], expected["type"]);
+            assert_eq!(actual["name"], expected["name"]);
+            assert_eq!(actual["tblName"], expected["tblName"]);
+            let expected_v8_sql = expected["sql"].as_str().unwrap();
+            let expected_v11_sql = format!(
+                "{}, pasteUuid TEXT NOT NULL DEFAULT '')",
+                expected_v8_sql
+                    .strip_suffix(')')
+                    .expect("CREATE TABLE ends with closing paren")
+            );
+            assert_eq!(
+                actual["sql"].as_str(),
+                Some(expected_v11_sql.as_str()),
+                "sqlite_master row 0 (PasteDataEntity)"
+            );
+        } else {
+            assert_eq!(actual, expected, "sqlite_master row {index}");
+        }
     }
     // Native v9+ additions append strictly after the Kotlin v8 prefix.
     let native_additions: Vec<(&str, &str)> = actual[expected.len()..]
@@ -64,6 +83,24 @@ fn new_database_matches_kotlin_schema() {
             ("index", "IdxPeerTransportSpki"),
             ("table", "PluginApprovalEntity"),
             ("index", "sqlite_autoindex_PluginApprovalEntity_1"),
+            ("index", "IdxPasteDataUuid"),
+            ("table", "CloudAccountDeviceEntity"),
+            ("index", "sqlite_autoindex_CloudAccountDeviceEntity_1"),
+            ("index", "IdxCloudAccountDeviceAppInstance"),
+            ("index", "IdxCloudAccountDeviceDeviceId"),
+            ("table", "CloudOutboxEntity"),
+            ("index", "IdxCloudOutboxAccountPasteUuid"),
+            ("index", "IdxCloudOutboxDue"),
+            ("index", "IdxCloudOutboxLocalPasteId"),
+            ("table", "CloudPendingFallbackEntity"),
+            ("index", "sqlite_autoindex_CloudPendingFallbackEntity_1"),
+            ("index", "IdxCloudPendingFallbackLocalPasteId"),
+            ("index", "IdxCloudPendingFallbackAccountCreated"),
+            ("table", "CloudTombstoneEntity"),
+            ("index", "sqlite_autoindex_CloudTombstoneEntity_1"),
+            ("index", "IdxCloudTombstoneAccountDeletedAt"),
+            ("table", "CloudSyncStateEntity"),
+            ("index", "sqlite_autoindex_CloudSyncStateEntity_1"),
         ]
     );
 }

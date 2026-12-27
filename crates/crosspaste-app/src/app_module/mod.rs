@@ -23,13 +23,14 @@ use crosspaste_plugin::{
     PluginRepository, PluginSessionRegistry, ProcessPluginRunner, ServicePluginSupervisor,
 };
 use crosspaste_storage::Database;
+use crosspaste_storage::cloud::SqlCloudSyncStore;
 use crosspaste_storage::paste::{SourceIcon, SqlPasteDao, SqlPasteTagDao};
 use crosspaste_storage::path::UserDataPathProvider;
 use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 
 use crate::account::{
-    CloudAccountClient, CloudDeviceKey, CloudSession, CloudSessionState, HttpCloudAccountClient,
-    StateCloudSessionStore,
+    CloudAccountClient, CloudContentKeyStore, CloudDeviceKey, CloudSession, CloudSessionState,
+    FileCloudContentKeyStore, HttpCloudAccountClient, StateCloudSessionStore,
 };
 use crate::app_info_factory::create_app_info;
 use crate::bootstrap::Bootstrap;
@@ -182,11 +183,15 @@ impl AppModule {
         let cloud_device_key = CloudDeviceKey::new(storage.secure_store.secure_key_pair().clone());
         let cloud_session_store =
             Arc::new(StateCloudSessionStore::new(storage.state_manager.clone()));
+        let cloud_content_key_store: Arc<dyn CloudContentKeyStore> = Arc::new(
+            FileCloudContentKeyStore::for_user_dir(&bootstrap.user_dir, &bootstrap.app_instance_id),
+        );
         let cloud_session = CloudSession::new(
             app_info.clone(),
             cloud_client,
             cloud_device_key,
             cloud_session_store,
+            cloud_content_key_store,
         );
         let control = ControlSubsystem::new(
             &bootstrap,
@@ -216,6 +221,14 @@ impl AppModule {
 
     pub fn cloud_session(&self) -> &Arc<CloudSession> {
         &self.cloud_session
+    }
+
+    pub fn cloud_content_key_store(&self) -> &Arc<dyn CloudContentKeyStore> {
+        self.cloud_session.content_key_store()
+    }
+
+    pub fn cloud_sync_store(&self) -> &Arc<SqlCloudSyncStore> {
+        &self.storage.cloud_sync_store
     }
 
     pub fn sync_client_api(&self) -> &Arc<SyncClientApi> {

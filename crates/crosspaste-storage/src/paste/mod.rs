@@ -12,6 +12,7 @@ pub use editor::{
     strip_guide_index, strip_guide_index_from_item,
 };
 pub use icon::SourceIcon;
+pub(crate) use paste_dao::mark_deleted_and_settle_paste_in_tx;
 pub use paste_dao::{
     DeleteReclaimCache, FileReceivePrepare, LivePasteReceipt, PasteCursor, PastePage,
     PasteResourceInfo, PasteSearch, RawPasteSnapshot, SqlPasteDao, rewrite_managed_base_paths,
@@ -32,7 +33,7 @@ pub fn paste_search_fts_query(search_terms: &[String]) -> String {
 
 /// SQLDelight expands a collection parameter `IN ?` into one placeholder per element.
 /// Placeholders are numbered from `first`, so they can follow numbered parameters.
-fn in_list(first: usize, len: usize) -> String {
+pub(crate) fn in_list(first: usize, len: usize) -> String {
     // `IN ()` is a syntax error; callers return early on an empty list.
     debug_assert!(len > 0, "empty IN list");
     let placeholders: Vec<String> = (first..first + len).map(|i| format!("?{i}")).collect();
