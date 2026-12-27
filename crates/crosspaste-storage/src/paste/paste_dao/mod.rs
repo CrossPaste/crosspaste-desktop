@@ -65,6 +65,10 @@ impl SqlPasteDao {
         &self.user_data_path_provider
     }
 
+    pub fn database(&self) -> &Arc<Database> {
+        &self.database
+    }
+
     /// Releases unused SQLite page-cache memory after bulk maintenance scans.
     pub fn shrink_memory(&self) {
         self.database.shrink_memory();

@@ -16,7 +16,8 @@ const MAX_ICON_PULLS: usize = 16;
 const PUSH_ICON_GRACE: Duration = Duration::from_secs(1);
 type IconPulls = HashMap<(String, String), JoinHandle<()>>;
 
-pub(super) enum IconEndpoint {
+#[derive(Clone)]
+pub enum IconEndpoint {
     Resolved(HostAndPort),
     Live(Arc<SyncHandler>),
     AfterPush(Arc<SyncHandler>),

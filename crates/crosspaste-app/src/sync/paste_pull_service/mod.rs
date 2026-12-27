@@ -4,16 +4,12 @@
 mod tests;
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::paste::PasteData;
-use crosspaste_core::paste::native_formats::{
-    MAX_NATIVE_FORMATS_TOTAL_BYTES, sanitize_native_formats_in_paste,
-};
-use crosspaste_core::time::now_epoch_millis;
 use crosspaste_storage::paste::SqlPasteDao;
-use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
+use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, SyncRuntimeInfo, sync_state};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -27,9 +23,12 @@ use crate::ports::{OpenGraphSink, RemotePasteSink};
 use crate::striped_mutex::StripedMutex;
 use crate::sync::file_pull_service::{FilePullService, FileSource, whole_files};
 use crate::sync::file_receive_destination::FileReceiveDestination;
-use crate::sync::files_index::validate_file_transfer_metadata;
-use crate::sync::paste_receive::{PasteDisposition, classify, non_file_limit_bytes};
+use crate::sync::paste_receive::non_file_limit_bytes;
 use crate::sync::paste_sync_queue::PasteSyncQueue;
+use crate::sync::remote_paste_ingest::{
+    LiveFileAdmission, PulledFileLandingOptions, RemoteOrigin, RemotePasteIngest,
+    sanitize_relay_seen,
+};
 use crate::sync::source_icon_pull::{IconEndpoint, SourceIconPull};
 use crate::sync::sync_manager::SyncManager;
 
@@ -56,6 +55,8 @@ pub struct PastePullService {
     legacy_peers: Mutex<HashMap<String, (String, HostAndPort)>>,
     open_graph: Option<Arc<dyn OpenGraphSink>>,
     sync_queue: Option<Arc<PasteSyncQueue>>,
+    remote_ingest: Option<Arc<RemotePasteIngest>>,
+    default_remote_ingest: OnceLock<Arc<RemotePasteIngest>>,
 }
 
 impl PastePullService {
@@ -86,6 +87,8 @@ impl PastePullService {
             legacy_peers: Mutex::default(),
             open_graph: None,
             sync_queue: None,
+            remote_ingest: None,
+            default_remote_ingest: OnceLock::new(),
         }
     }
 
@@ -128,20 +131,43 @@ impl PastePullService {
         self
     }
 
-    fn live_max_non_file_paste_bytes(&self) -> i64 {
-        self.config_manager
-            .as_ref()
-            .map_or(self.max_non_file_paste_bytes, |m| {
-                non_file_limit_bytes(m.current().sync.max_non_file_paste_size_mib)
-            })
+    pub fn with_remote_ingest(mut self, remote_ingest: Arc<RemotePasteIngest>) -> Self {
+        self.remote_ingest = Some(remote_ingest);
+        self
     }
 
-    fn live_auto_pull_write_clipboard(&self) -> bool {
-        self.config_manager
-            .as_ref()
-            .map_or(self.enable_auto_pull_write_clipboard, |m| {
-                m.current().sync.enable_auto_pull_write_clipboard
-            })
+    fn remote_ingest(&self) -> &Arc<RemotePasteIngest> {
+        if let Some(ingest) = &self.remote_ingest {
+            return ingest;
+        }
+        self.default_remote_ingest.get_or_init(|| {
+            let mut cfg = AppConfig::default();
+            cfg.sync.enable_auto_pull_write_clipboard = self.enable_auto_pull_write_clipboard;
+            cfg.sync.enable_clipboard_relay = self
+                .sync_queue
+                .as_ref()
+                .is_some_and(|queue| queue.live_enable_relay());
+            let peers = Arc::new(SqlSyncRuntimeInfoDao::new(
+                self.paste_dao.database().clone(),
+            ));
+            let mut ingest = RemotePasteIngest::new(self.paste_dao.clone(), peers, &cfg)
+                .with_max_non_file_bytes(self.max_non_file_paste_bytes)
+                .with_sync_manager(self.sync_manager.clone())
+                .with_icon_pull(self.icon_pull.clone());
+            if let Some(manager) = &self.config_manager {
+                ingest = ingest.with_config_manager(manager.clone());
+            }
+            if let Some(open_graph) = &self.open_graph {
+                ingest = ingest.with_open_graph_dyn(open_graph.clone());
+            }
+            if let Some(pasteboard) = &self.pasteboard {
+                ingest = ingest.with_pasteboard_dyn(pasteboard.clone());
+            }
+            if let Some(sync_queue) = &self.sync_queue {
+                ingest = ingest.with_sync_queue(sync_queue.clone());
+            }
+            Arc::new(ingest)
+        })
     }
 
     pub async fn receive_live_file(&self, paste: PasteData) -> Result<(), StandardErrorCode> {
@@ -154,24 +180,31 @@ impl PastePullService {
         paste: PasteData,
         seen: BTreeSet<String>,
     ) -> Result<(), StandardErrorCode> {
+        let origin = RemoteOrigin::from_peer_and_sync_manager(
+            &paste.app_instance_id,
+            Some(&self.sync_manager),
+        );
+        self.receive_live_file_with_origin(paste, origin, seen)
+            .await
+    }
+
+    pub async fn receive_live_file_with_origin(
+        &self,
+        mut paste: PasteData,
+        origin: RemoteOrigin,
+        seen: BTreeSet<String>,
+    ) -> Result<(), StandardErrorCode> {
         use StandardErrorCode as Code;
-        let peer = paste.app_instance_id.clone();
+        let ingest = self.remote_ingest().clone();
+        if ingest
+            .admit_live_file_notification(&mut paste, &origin)
+            .await?
+            == LiveFileAdmission::Settled
+        {
+            return Ok(());
+        }
+        let peer = origin.app_instance_id().to_owned();
         let remote_id = paste.id;
-        if remote_id <= 0 {
-            // Return HTTP 400 so Kotlin reports the failure. Kotlin treats 422 as success.
-            tracing::warn!(%peer, remote_id, "Live file pull requires a positive sender paste ID");
-            return Err(Code::SYNC_PASTE_ERROR);
-        }
-        if classify(&paste, self.live_max_non_file_paste_bytes()) == PasteDisposition::Discard {
-            // Invalid content is an intentional discard, as for other live pastes.
-            return crate::sync::paste_receive::store_live_discard(self.paste_dao.clone(), paste)
-                .await;
-        }
-        if let Err(error) = validate_file_transfer_metadata(&paste) {
-            tracing::debug!(%peer, remote_id, %error, "Discarding invalid live file metadata");
-            return crate::sync::paste_receive::store_live_discard(self.paste_dao.clone(), paste)
-                .await;
-        }
         let handler = self
             .sync_manager
             .get_sync_handler(&peer)
@@ -229,26 +262,27 @@ impl PastePullService {
             }
         }
         let service = self.file_pull.clone();
-        let icons = self.icon_pull.clone();
-        let pasteboard = self.pasteboard.clone();
-        let sync_queue = self.sync_queue.clone();
         tasks.spawn(async move {
             let _slot = slot;
-            match service.download_claimed(&source, claimed).await {
+            match service
+                .download_claimed_with_ingest(&source, claimed, &origin, Some(&ingest))
+                .await
+            {
                 Ok(Some(paste)) => {
-                    let landed_id = paste.id;
                     // An extension serves no icons.
-                    if let Some(icon) = paste.source.clone()
-                        && let FileSource::Http { address, .. } = source
-                    {
-                        icons.schedule(&peer, icon, IconEndpoint::Resolved(address));
-                    }
-                    if let Some(pasteboard) = pasteboard {
-                        pasteboard.enqueue_remote_paste(paste);
-                    }
-                    if let Some(sync_queue) = sync_queue {
-                        sync_queue.enqueue_relay(landed_id, peer.clone(), seen);
-                    }
+                    let icon_endpoint = match source {
+                        FileSource::Http { address, .. } => Some(IconEndpoint::Resolved(address)),
+                        FileSource::WebSocket { .. } => None,
+                    };
+                    ingest.on_pulled_file_landed(
+                        paste,
+                        origin,
+                        PulledFileLandingOptions {
+                            icon_endpoint,
+                            write_to_pasteboard: true,
+                            relay_seen: Some(seen),
+                        },
+                    );
                 }
                 Ok(None) => {}
                 Err(error) => tracing::warn!(%peer, remote_id, %error, "Live file pull failed"),
@@ -296,6 +330,7 @@ impl PastePullService {
         if !can_pull_from(&info) || handler.current_version_relation() != VersionRelation::EqualTo {
             return;
         }
+        let origin = RemoteOrigin::from_runtime_info(&info);
         let (Some(host), Ok(port)) = (info.connect_host_address, u16::try_from(info.port)) else {
             return;
         };
@@ -369,66 +404,45 @@ impl PastePullService {
         if pastes.is_empty() {
             return;
         }
-        let dao = self.paste_dao.clone();
-        let peer_id = peer.to_owned();
-        let max_bytes = self.live_max_non_file_paste_bytes();
-        let batch_guard = guard.clone();
-        let received = match tokio::task::spawn_blocking(move || {
-            // A blocking SQLite operation can finish after its async worker is cancelled.
-            let _guard = batch_guard;
-            receive_batch(&dao, &peer_id, pastes, max_bytes)
-        })
-        .await
+        let ingest = self.remote_ingest();
+        let icon_endpoint = IconEndpoint::Resolved(endpoint.1.clone());
+        let downloads = match ingest
+            .ingest_pull_batch(
+                pastes,
+                origin.clone(),
+                Some(icon_endpoint.clone()),
+                guard.clone(),
+            )
+            .await
         {
-            Ok(Ok(received)) => received,
-            Ok(Err(error)) => {
-                tracing::warn!("Failed to store the pull batch from {peer}: {error}");
-                return;
-            }
+            Ok(downloads) => downloads,
             Err(error) => {
-                tracing::warn!("Pull receive worker for {peer} failed: {error}");
+                tracing::warn!("{error} (peer={peer})");
                 return;
             }
         };
-        if let Some(open_graph) = &self.open_graph {
-            for paste_id in received.url_paste_ids {
-                open_graph.enqueue_open_graph(paste_id);
-            }
-        }
-        for icon_source in received.icon_sources {
-            self.icon_pull.schedule(
-                peer,
-                icon_source,
-                IconEndpoint::Resolved(endpoint.1.clone()),
-            );
-        }
-        if self.live_auto_pull_write_clipboard()
-            && let Some(paste) = received.clipboard_paste
-            && let Some(pasteboard) = &self.pasteboard
-        {
-            pasteboard.enqueue_remote_paste(paste);
-        }
         let source = FileSource::Http {
             client: self.pull_client.clone(),
             address: endpoint.1.clone(),
         };
-        for (paste, write_clipboard) in received.downloads {
+        for (paste, write_clipboard) in downloads {
             let id = paste.id;
-            match self.file_pull.download(&source, paste, guard.clone()).await {
+            match self
+                .file_pull
+                .download_with_ingest(&source, paste, guard.clone(), &origin, Some(ingest))
+                .await
+            {
                 Ok(Some(loaded)) => {
-                    if let Some(icon_source) = loaded.source.clone() {
-                        self.icon_pull.schedule(
-                            peer,
-                            icon_source,
-                            IconEndpoint::Resolved(endpoint.1.clone()),
-                        );
-                    }
-                    if write_clipboard
-                        && self.live_auto_pull_write_clipboard()
-                        && let Some(pasteboard) = &self.pasteboard
-                    {
-                        pasteboard.enqueue_remote_paste(loaded);
-                    }
+                    ingest.on_pulled_file_landed(
+                        loaded,
+                        origin.clone(),
+                        PulledFileLandingOptions {
+                            icon_endpoint: Some(icon_endpoint.clone()),
+                            write_to_pasteboard: write_clipboard
+                                && ingest.live_auto_pull_write_clipboard(),
+                            relay_seen: None,
+                        },
+                    );
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -443,95 +457,34 @@ pub(super) fn can_pull_from(info: &SyncRuntimeInfo) -> bool {
     info.connect_state == sync_state::CONNECTED && info.allow_receive
 }
 
-struct ReceivedBatch {
-    /// File/image pastes to download, paired with whether this item is the newest in the batch
-    /// (so it may be written to the clipboard on completion when `enable_auto_pull_write_clipboard`
-    /// is enabled).
-    downloads: Vec<(PasteData, bool)>,
-    /// Source app names of stored non-file pastes whose icons should be pulled if missing.
-    icon_sources: Vec<String>,
-    /// Local IDs of stored URL pastes whose OpenGraph previews should be fetched in the background.
-    url_paste_ids: Vec<i64>,
-    /// The newest item when it is a stored non-file paste (candidate for clipboard writeback).
-    clipboard_paste: Option<PasteData>,
-}
-
+#[cfg(test)]
 fn receive_batch(
     dao: &SqlPasteDao,
     peer: &str,
-    mut pastes: Vec<PasteData>,
+    pastes: Vec<PasteData>,
     max_non_file_bytes: i64,
-) -> Result<ReceivedBatch, crosspaste_storage::Error> {
-    // Written in remote-ID order: of two same-hash copies, the later one retires the
-    // earlier, so the newest survives.
-    pastes.sort_by_key(|paste| paste.id);
-    pastes.dedup_by_key(|paste| paste.id);
-    let ids: Vec<_> = pastes.iter().map(|paste| paste.id).collect();
-    let selected = dao.reserve_pull_receipts(peer, &ids)?;
-    pastes.retain(|paste| selected.contains(&paste.id));
-    // Keep the order of the remote IDs in local history, independent of the peer's clock.
-    let len = pastes.len();
-    let first_time = now_epoch_millis() - len as i64 + 1;
-    let mut downloads = Vec::new();
-    let mut icon_sources = Vec::new();
-    let mut url_paste_ids = Vec::new();
-    let mut clipboard_paste = None;
-    for (index, mut paste) in pastes.into_iter().enumerate() {
-        let is_newest = index + 1 == len;
-        paste.app_instance_id = peer.to_owned();
-        paste.remote = true;
-        paste.create_time = first_time + index as i64;
-        sanitize_native_formats_in_paste(&mut paste, MAX_NATIVE_FORMATS_TOTAL_BYTES);
-        let disposition = classify(&paste, max_non_file_bytes);
-        if disposition == PasteDisposition::NeedsDownload {
-            // HTTP file pull serves only file and image pastes. Leave mixed records pending.
-            if !paste.is_file_type() {
-                continue;
-            }
-            match validate_file_transfer_metadata(&paste) {
-                Ok(_) => downloads.push((paste, is_newest)),
-                Err(error) => {
-                    tracing::debug!(peer, id = paste.id, %error, "Discarding invalid file pull metadata");
-                    dao.complete_pull_receipt(&paste, false)?;
-                }
-            }
-            continue;
-        }
-        let local_id = dao.complete_pull_receipt(&paste, disposition == PasteDisposition::Store)?;
-        if let Some(local_id) = local_id {
-            if paste
-                .appear_items()
-                .any(|item| matches!(item, crosspaste_core::paste::PasteItem::Url(_)))
-            {
-                url_paste_ids.push(local_id);
-            }
-            if let Some(source) = &paste.source {
-                icon_sources.push(source.clone());
-            }
-            if is_newest {
-                paste.id = local_id;
-                clipboard_paste = Some(paste);
-            }
-        }
-    }
-    Ok(ReceivedBatch {
-        downloads,
-        icon_sources,
-        url_paste_ids,
-        clipboard_paste,
-    })
+) -> Result<crate::sync::remote_paste_ingest::ReceivedBatch, crosspaste_storage::Error> {
+    let origin = RemoteOrigin::lan(peer.to_owned(), None);
+    crate::sync::remote_paste_ingest::receive_pull_batch_blocking(
+        dao,
+        &origin,
+        pastes,
+        max_non_file_bytes,
+        &crate::sync::remote_paste_ingest::NoOpRemoteIngestGuard,
+    )
 }
 
 impl WsLiveFilePasteHandler for PastePullService {
     fn receive_live_file_paste<'a>(
         &'a self,
         peer: String,
-        mut paste: PasteData,
+        paste: PasteData,
         relay_seen: Vec<String>,
     ) -> WsReceiveFuture<'a> {
         Box::pin(async move {
-            crate::sync::paste_receive::bind_peer(&mut paste, &peer);
-            self.receive_live_file_with_seen(paste, relay_seen.into_iter().collect())
+            let origin = RemoteOrigin::from_peer_and_sync_manager(&peer, Some(&self.sync_manager));
+            let seen = sanitize_relay_seen(relay_seen.iter().map(String::as_str));
+            self.receive_live_file_with_origin(paste, origin, seen)
                 .await
         })
     }

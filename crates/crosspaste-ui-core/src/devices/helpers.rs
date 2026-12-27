@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::Ipv4Addr;
 
-use crosspaste_app::device::is_self_sync_info;
+use crosspaste_app::device::{is_self_runtime_info, is_self_sync_info};
 use crosspaste_app::net::sync_api::{MAX_TRANSPORT_VERSION, VersionRelation};
 use crosspaste_app::net::{
     MAX_HOSTNAME_LENGTH, is_valid_host as app_is_valid_host,
@@ -18,15 +18,18 @@ use crosspaste_core::dto::pairing_v3::PairingV3ErrorCode;
 use crosspaste_core::dto::sync::SyncInfo;
 
 use super::models::{
-    DeviceConnectState, DevicePlatformKind, NearbyDeviceViewModel, PairedDeviceViewModel,
-    PairingRole, PairingSessionState, PairingSessionViewModel, PairingV3Recovery, PairingV3UiError,
-    PairingV3UiResult,
+    CloudAccountDevice, CloudDevicesState, CloudLinkState, DeviceCloudInfo, DeviceConnectState,
+    DeviceLanInfo, DevicePlatformKind, DeviceTransportChannel, DeviceUiModel, LocalDeviceViewModel,
+    NearbyDeviceViewModel, PairingRole, PairingSessionState, PairingSessionViewModel,
+    PairingV3Recovery, PairingV3UiError, PairingV3UiResult,
 };
 
-/// Sticky online / offline grouping state, 1:1 port of Kotlin `DeviceGroups`.
+/// Sticky online / offline grouping state, 1:1 port of Kotlin `DeviceGroups`, extended for
+/// transport-agnostic [`DeviceUiModel`] entries.
 ///
-/// A `CONNECTING` transition inherits the device's previous bucket so periodic re-probes
-/// against an offline peer do not make it jump between online and offline lists.
+/// A LAN `CONNECTING` transition inherits the device's previous bucket so periodic re-probes
+/// against an offline peer do not make it jump between online and offline lists. A device with
+/// live cloud presence (`cloud_online == true`) is always grouped online.
 #[derive(Debug, Default, Clone)]
 pub struct StickyDeviceGroups {
     last_online: HashMap<String, bool>,
@@ -35,21 +38,27 @@ pub struct StickyDeviceGroups {
 impl StickyDeviceGroups {
     pub fn partition(
         &mut self,
-        devices: Vec<PairedDeviceViewModel>,
-    ) -> (Vec<PairedDeviceViewModel>, Vec<PairedDeviceViewModel>) {
+        devices: Vec<DeviceUiModel>,
+    ) -> (Vec<DeviceUiModel>, Vec<DeviceUiModel>) {
         let mut next_last_online = HashMap::with_capacity(devices.len());
         let mut online = Vec::new();
         let mut offline = Vec::new();
 
         for device in devices {
-            let is_online = match device.connect_state {
-                DeviceConnectState::Disconnected => false,
-                DeviceConnectState::Connecting => self
-                    .last_online
-                    .get(&device.app_instance_id)
-                    .copied()
-                    .unwrap_or(false),
-                _ => true,
+            let is_online = if device.cloud_online {
+                true
+            } else if let Some(lan) = &device.lan {
+                match lan.connect_state {
+                    DeviceConnectState::Disconnected => false,
+                    DeviceConnectState::Connecting => self
+                        .last_online
+                        .get(&device.app_instance_id)
+                        .copied()
+                        .unwrap_or(false),
+                    _ => true,
+                }
+            } else {
+                device.online
             };
             next_last_online.insert(device.app_instance_id.clone(), is_online);
             if is_online {
@@ -398,11 +407,11 @@ pub fn is_legacy_transport_state(
     connect_state == DeviceConnectState::Connected && min_transport_version < MAX_TRANSPORT_VERSION
 }
 
-pub(super) fn runtime_info_to_paired_vm(
+pub fn runtime_info_to_device_ui_model(
     info: &SyncRuntimeInfo,
     version_relation: VersionRelation,
     min_transport_version: Option<i32>,
-) -> PairedDeviceViewModel {
+) -> DeviceUiModel {
     let platform = &info.platform;
     let display_name = info
         .note_name
@@ -412,28 +421,160 @@ pub(super) fn runtime_info_to_paired_vm(
         .unwrap_or(&info.device_name)
         .to_owned();
     let connect_state = DeviceConnectState::from_raw(info.connect_state);
+    let lan_online = connect_state == DeviceConnectState::Connected;
     let is_legacy_transport = min_transport_version
         .is_some_and(|version| is_legacy_transport_state(connect_state, version));
-    PairedDeviceViewModel {
+    DeviceUiModel {
         app_instance_id: info.app_instance_id.clone(),
         device_id: info.device_id.clone(),
         device_name: info.device_name.clone(),
         note_name: info.note_name.clone(),
         display_name,
-        user_name: info.user_name.clone(),
-        app_version: info.app_version.clone(),
         platform_kind: DevicePlatformKind::from_platform(platform),
         platform_display_name: platform.display_name().to_owned(),
         platform_version: platform.version.clone(),
         arch: platform.arch.clone(),
-        connect_host_address: info.connect_host_address.clone(),
-        port: u16::try_from(info.port).unwrap_or(0),
-        connect_state,
+        channel: DeviceTransportChannel::Lan,
+        online: lan_online,
+        lan_online,
+        cloud_online: false,
         allow_send: info.allow_send,
         allow_receive: info.allow_receive,
-        version_relation: version_relation.into(),
-        is_legacy_transport,
+        lan: Some(DeviceLanInfo {
+            user_name: info.user_name.clone(),
+            app_version: info.app_version.clone(),
+            connect_host_address: info.connect_host_address.clone(),
+            port: u16::try_from(info.port).unwrap_or(0),
+            connect_state,
+            allow_send: info.allow_send,
+            allow_receive: info.allow_receive,
+            version_relation: version_relation.into(),
+            is_legacy_transport,
+        }),
+        cloud: None,
     }
+}
+
+/// Merges paired LAN peers with same-account cloud devices by `app_instance_id`.
+///
+/// Rules:
+/// - Devices present in both LAN and cloud produce a single [`DeviceTransportChannel::Dual`]
+///   entry, preserving LAN ordering, user-edited LAN display names (`note_name`), and richer
+///   LAN platform metadata (falling back to cloud platform only if LAN platform is `Unknown`).
+/// - Self LAN entries and cloud entries marked `is_current` or matching `local_app_instance_id`
+///   are excluded.
+/// - Cloud presence only counts as `cloud_online` while `cloud_state.link_state` is
+///   [`CloudLinkState::Connected`].
+pub fn merge_device_ui_models(
+    lan_devices: &[(SyncRuntimeInfo, VersionRelation, Option<i32>)],
+    cloud_state: &CloudDevicesState,
+    local_app_instance_id: &str,
+    local_device_id: &str,
+) -> Vec<DeviceUiModel> {
+    let cloud_link_connected = cloud_state.link_state == CloudLinkState::Connected;
+    let mut remaining_cloud_order: Vec<String> = Vec::with_capacity(cloud_state.devices.len());
+    let mut remaining_cloud_by_id: HashMap<String, &CloudAccountDevice> =
+        HashMap::with_capacity(cloud_state.devices.len());
+    for cloud in &cloud_state.devices {
+        if cloud.is_current || cloud.app_instance_id == local_app_instance_id {
+            continue;
+        }
+        if !remaining_cloud_by_id.contains_key(&cloud.app_instance_id) {
+            remaining_cloud_order.push(cloud.app_instance_id.clone());
+        }
+        remaining_cloud_by_id.insert(cloud.app_instance_id.clone(), cloud);
+    }
+
+    let mut merged = Vec::with_capacity(lan_devices.len() + remaining_cloud_by_id.len());
+    let mut seen_lan_ids = HashSet::with_capacity(lan_devices.len());
+
+    for (info, version_relation, min_transport_version) in lan_devices {
+        if is_self_runtime_info(local_app_instance_id, local_device_id, info) {
+            continue;
+        }
+        if !seen_lan_ids.insert(info.app_instance_id.clone()) {
+            continue;
+        }
+        let mut model =
+            runtime_info_to_device_ui_model(info, *version_relation, *min_transport_version);
+        if let Some(cloud) = remaining_cloud_by_id.remove(&info.app_instance_id) {
+            let cloud_online =
+                cloud_link_connected && cloud_state.presence.contains(&info.app_instance_id);
+            if model.platform_kind == DevicePlatformKind::Unknown
+                && cloud.platform_kind != DevicePlatformKind::Unknown
+            {
+                model.platform_kind = cloud.platform_kind;
+                model.platform_display_name = cloud.platform_display_name.clone();
+                if model.platform_version.is_empty() {
+                    model.platform_version = cloud.platform_version.clone();
+                }
+                if model.arch.is_empty() {
+                    model.arch = cloud.arch.clone();
+                }
+            }
+            model.channel = DeviceTransportChannel::Dual;
+            model.cloud_online = cloud_online;
+            model.online = model.lan_online || cloud_online;
+            model.cloud = Some(DeviceCloudInfo {
+                cloud_device_id: cloud.device_id.clone(),
+                last_seen_at: cloud.last_seen_at,
+                is_owner: cloud.is_owner,
+                allow_receive: cloud.allow_receive,
+            });
+        }
+        merged.push(model);
+    }
+
+    for id in remaining_cloud_order {
+        let Some(cloud) = remaining_cloud_by_id.remove(&id) else {
+            continue;
+        };
+        let cloud_online =
+            cloud_link_connected && cloud_state.presence.contains(&cloud.app_instance_id);
+        merged.push(DeviceUiModel {
+            app_instance_id: cloud.app_instance_id.clone(),
+            device_id: cloud.device_id.clone(),
+            device_name: cloud.device_name.clone(),
+            note_name: None,
+            display_name: cloud.device_name.clone(),
+            platform_kind: cloud.platform_kind,
+            platform_display_name: cloud.platform_display_name.clone(),
+            platform_version: cloud.platform_version.clone(),
+            arch: cloud.arch.clone(),
+            channel: DeviceTransportChannel::Cloud,
+            online: cloud_online,
+            lan_online: false,
+            cloud_online,
+            allow_send: true,
+            allow_receive: cloud.allow_receive,
+            lan: None,
+            cloud: Some(DeviceCloudInfo {
+                cloud_device_id: cloud.device_id.clone(),
+                last_seen_at: cloud.last_seen_at,
+                is_owner: cloud.is_owner,
+                allow_receive: cloud.allow_receive,
+            }),
+        });
+    }
+
+    merged
+}
+
+/// Resolves a human-readable origin device display name for `app_instance_id` across the local
+/// device and unified [`DeviceUiModel`] peers (LAN, Cloud, or Dual) without querying
+/// LAN-only `SyncRuntimeInfo` directly.
+pub fn resolve_origin_device_display_name(
+    app_instance_id: &str,
+    local_device: &LocalDeviceViewModel,
+    devices: &[DeviceUiModel],
+) -> Option<String> {
+    if app_instance_id == local_device.app_instance_id {
+        return Some(local_device.device_name.clone());
+    }
+    devices
+        .iter()
+        .find(|device| device.app_instance_id == app_instance_id)
+        .map(|device| device.display_name.clone())
 }
 
 pub(super) fn map_start_result(result: PairingV3StartResult) -> PairingV3UiResult {

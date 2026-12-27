@@ -655,7 +655,8 @@ mod tests {
             .unwrap();
         // Releasing a local paste in degraded mode silently skips enqueueing instead of
         // growing an unbounded queue or warning on every capture.
-        app.paste_sync().enqueue_local_sync(id, None);
+        app.paste_sync()
+            .enqueue_local_sync(id, crate::sync::TargetSelection::AllEligible);
         let rows = paste_dao.get_paste_data_list(10).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, id);

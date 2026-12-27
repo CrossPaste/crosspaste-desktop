@@ -21,9 +21,9 @@ use crate::paste::transferable_consumer::TransferableConsumer;
 use crate::paste::transferable_producer::TransferableProducer;
 use crate::paste::{DroppedPastePayload, PasteSourceContext};
 use crate::rendering::{OpenGraphScheduler, OpenGraphService};
+use crate::sync::TargetSelection;
 use crate::sync::paste_receive::non_file_limit_bytes;
 use crate::sync::paste_sync_queue::PasteSyncQueue;
-use crate::sync::sync_manager::SyncManager;
 
 use super::storage::StorageContext;
 
@@ -45,7 +45,6 @@ impl PasteSubsystem {
         app_info: &AppInfo,
         storage: &StorageContext,
         bootstrap: &Bootstrap,
-        sync_manager: Arc<SyncManager>,
         paste_sync_queue: Arc<PasteSyncQueue>,
         image_writer: Arc<dyn ImageWriter>,
         pasteboard: Option<Arc<dyn crosspaste_platform::pasteboard::Pasteboard>>,
@@ -110,7 +109,6 @@ impl PasteSubsystem {
                         content_types: config.pasteboard.content_type_flags(),
                     },
                 )
-                .with_sync_manager(sync_manager)
                 .with_local_icon_cache(
                     app_info.app_instance_id.clone(),
                     storage.user_data_path_provider.clone(),
@@ -165,7 +163,7 @@ impl PasteSubsystem {
             PasteSourceContext {
                 source,
                 remote: false,
-                target_app_instance_ids: None,
+                target_selection: TargetSelection::AllEligible,
                 drag_and_drop: true,
             },
         )
