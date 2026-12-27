@@ -217,6 +217,18 @@ pub fn is_image_only_mimes(mime_types: &[String]) -> bool {
     has_image_mime(mime_types) && !has_non_image_mime(mime_types)
 }
 
+/// Outcome of reading a single clipboard MIME payload on Linux, distinguishing a deterministic
+/// size-limit rejection from a transient read failure or absent target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MimeReadResult {
+    /// Payload bytes successfully read within `max_read_bytes`.
+    Data(Vec<u8>),
+    /// Payload deterministically rejected because it exceeded `max_read_bytes`.
+    Oversized,
+    /// Target was absent, timed out, or could not be read transiently.
+    Unavailable,
+}
+
 /// Reads the best offered MIME types into [`PasteboardSnapshot`] honoring `options`.
 ///
 /// Follows Kotlin `WaylandClipboardSnapshot.create`:
@@ -231,7 +243,7 @@ pub fn build_contents_from_reader_with_options<F>(
     mut read: F,
 ) -> Option<PasteboardSnapshot>
 where
-    F: FnMut(&str) -> Option<Vec<u8>>,
+    F: FnMut(&str) -> MimeReadResult,
 {
     // Map normalized MIME -> exact offered spelling (first occurrence wins).
     let mut offered: HashMap<String, &str> = HashMap::new();
@@ -249,37 +261,58 @@ where
 
     let mut representations = Vec::new();
     let mut skipped_image = false;
+    let mut had_oversized = false;
+    let mut had_unavailable = false;
 
-    // 1. Files first
-    let files = first_offered(&[URI_LIST_MIME])
-        .and_then(&mut read)
-        .map(|bytes| parse_file_uris(&String::from_utf8_lossy(&bytes)))
-        .filter(|list| !list.is_empty())
-        .or_else(|| {
-            first_offered(&[GNOME_COPIED_FILES_MIME])
-                .and_then(&mut read)
-                .map(|bytes| parse_file_uris(&String::from_utf8_lossy(&bytes)))
-                .filter(|list| !list.is_empty())
-        });
+    // 1. Files first (`x-special/gnome-copied-files` uses `\n` instead of `\r\n`, so keep it as
+    //    a fallback even when `text/uri-list` exceeds `max_read_bytes`).
+    let mut files = None;
+    let mut files_saw_unavailable = false;
+    for candidate in [URI_LIST_MIME, GNOME_COPIED_FILES_MIME] {
+        let Some(exact_mime) = first_offered(&[candidate]) else {
+            continue;
+        };
+        match read(exact_mime) {
+            MimeReadResult::Data(bytes) => {
+                let parsed = parse_file_uris(&String::from_utf8_lossy(&bytes));
+                if !parsed.is_empty() {
+                    files = Some(parsed);
+                    break;
+                }
+            }
+            MimeReadResult::Oversized => had_oversized = true,
+            MimeReadResult::Unavailable => files_saw_unavailable = true,
+        }
+    }
     let has_files = files.is_some();
     if let Some(paths) = files {
         representations.push(Representation::Files(paths));
+    } else if files_saw_unavailable {
+        had_unavailable = true;
     }
 
     // 2. Image (only when no files are on the clipboard)
     if !has_files {
         if options.include_image {
+            let mut image_found = false;
+            let mut image_saw_unavailable = false;
             for candidate in IMAGE_CANDIDATES {
                 let Some(&exact_mime) = offered.get(&normalize_mime(candidate)) else {
                     continue;
                 };
-                if let Some(bytes) = read(exact_mime)
-                    && !bytes.is_empty()
-                    && can_decode(&bytes)
-                {
-                    representations.push(Representation::Image(bytes));
-                    break;
+                match read(exact_mime) {
+                    MimeReadResult::Data(bytes) if !bytes.is_empty() && can_decode(&bytes) => {
+                        representations.push(Representation::Image(bytes));
+                        image_found = true;
+                        break;
+                    }
+                    MimeReadResult::Oversized => had_oversized = true,
+                    MimeReadResult::Unavailable => image_saw_unavailable = true,
+                    MimeReadResult::Data(_) => {}
                 }
+            }
+            if !image_found && image_saw_unavailable {
+                had_unavailable = true;
             }
         } else if has_image_mime(mime_types) {
             skipped_image = true;
@@ -287,39 +320,81 @@ where
     }
 
     // 3. HTML
-    if let Some((exact_target, charset)) = choose_html_target(mime_types)
-        && let Some(bytes) = read(&exact_target)
-    {
-        let html = html_decoder::decode(&bytes, charset.as_deref());
-        if !html.is_empty() {
-            representations.push(Representation::Html(html));
+    if let Some((exact_target, charset)) = choose_html_target(mime_types) {
+        match read(&exact_target) {
+            MimeReadResult::Data(bytes) => {
+                let html = html_decoder::decode(&bytes, charset.as_deref());
+                if !html.is_empty() {
+                    representations.push(Representation::Html(html));
+                }
+            }
+            MimeReadResult::Oversized => had_oversized = true,
+            MimeReadResult::Unavailable => had_unavailable = true,
         }
     }
 
     // 4. RTF
-    if let Some(exact_mime) = first_offered(RTF_CANDIDATES)
-        && let Some(bytes) = read(exact_mime)
-    {
-        let rtf = decode_nul_trimmed_utf8(&bytes);
-        if !rtf.is_empty() {
-            representations.push(Representation::Rtf(rtf));
+    if let Some(exact_mime) = first_offered(RTF_CANDIDATES) {
+        match read(exact_mime) {
+            MimeReadResult::Data(bytes) => {
+                let rtf = decode_nul_trimmed_utf8(&bytes);
+                if !rtf.is_empty() {
+                    representations.push(Representation::Rtf(rtf));
+                }
+            }
+            MimeReadResult::Oversized => had_oversized = true,
+            MimeReadResult::Unavailable => had_unavailable = true,
         }
     }
 
-    // 5. Text
+    // 5. Text: short-circuit equivalent aliases within the same encoding group (UTF-8 vs Latin-1)
+    //    once that encoding exceeds `max_read_bytes`, while still allowing cross-encoding fallback
+    //    when a smaller Latin-1 payload fits within the limit.
+    let mut text_found = false;
+    let mut utf8_oversized = false;
+    let mut latin1_oversized = false;
+    let mut utf8_saw_unavailable = false;
+    let mut latin1_saw_unavailable = false;
     for &(candidate, is_latin1) in TEXT_CANDIDATES {
+        if (!is_latin1 && utf8_oversized) || (is_latin1 && latin1_oversized) {
+            continue;
+        }
         let Some(&exact_mime) = offered.get(&normalize_mime(candidate)) else {
             continue;
         };
-        if let Some(bytes) = read(exact_mime) {
-            let text = if is_latin1 {
-                decode_latin1(&bytes)
-            } else {
-                String::from_utf8_lossy(&bytes).into_owned()
-            };
-            representations.push(Representation::Text(text));
-            break;
+        match read(exact_mime) {
+            MimeReadResult::Data(bytes) => {
+                let text = if is_latin1 {
+                    decode_latin1(&bytes)
+                } else {
+                    String::from_utf8_lossy(&bytes).into_owned()
+                };
+                representations.push(Representation::Text(text));
+                text_found = true;
+                break;
+            }
+            MimeReadResult::Oversized => {
+                had_oversized = true;
+                if is_latin1 {
+                    latin1_oversized = true;
+                } else {
+                    utf8_oversized = true;
+                }
+            }
+            MimeReadResult::Unavailable => {
+                if is_latin1 {
+                    latin1_saw_unavailable = true;
+                } else {
+                    utf8_saw_unavailable = true;
+                }
+            }
         }
+    }
+    if !text_found
+        && ((utf8_saw_unavailable && !utf8_oversized)
+            || (latin1_saw_unavailable && !latin1_oversized))
+    {
+        had_unavailable = true;
     }
 
     // 6. Allowlisted Office / WPS native structured formats (only alongside a standard non-file
@@ -333,7 +408,7 @@ where
             let Some(&exact_mime) = offered.get(&normalize_mime(mime_name)) else {
                 continue;
             };
-            if let Some(bytes) = read(exact_mime)
+            if let MimeReadResult::Data(bytes) = read(exact_mime)
                 && bytes.len() <= collector.remaining_bytes()
             {
                 collector.push(canonical_id.to_owned(), bytes);
@@ -345,7 +420,7 @@ where
         }
     }
 
-    if representations.is_empty() && !skipped_image {
+    if representations.is_empty() && !skipped_image && (!had_oversized || had_unavailable) {
         None
     } else {
         Some(PasteboardSnapshot {
@@ -547,13 +622,13 @@ mod tests {
             &mimes,
             PasteboardReadOptions::default(),
             |mime| match mime {
-                "text/uri-list" => Some(b"file:///tmp/photo.png\r\n".to_vec()),
+                "text/uri-list" => MimeReadResult::Data(b"file:///tmp/photo.png\r\n".to_vec()),
                 "image/png" => {
                     image_read = true;
-                    Some(vec![1, 2, 3])
+                    MimeReadResult::Data(vec![1, 2, 3])
                 }
-                "UTF8_STRING" => Some(b"/tmp/photo.png".to_vec()),
-                _ => None,
+                "UTF8_STRING" => MimeReadResult::Data(b"/tmp/photo.png".to_vec()),
+                _ => MimeReadResult::Unavailable,
             },
         )
         .unwrap()
@@ -597,14 +672,15 @@ mod tests {
             &mixed,
             PasteboardReadOptions {
                 include_image: false,
+                ..PasteboardReadOptions::default()
             },
             |mime| match mime {
                 "image/png" => {
                     image_read = true;
-                    Some(vec![1, 2, 3])
+                    MimeReadResult::Data(vec![1, 2, 3])
                 }
-                "text/html" => Some(b"<p>hello</p>".to_vec()),
-                _ => None,
+                "text/html" => MimeReadResult::Data(b"<p>hello</p>".to_vec()),
+                _ => MimeReadResult::Unavailable,
             },
         )
         .unwrap();
@@ -629,9 +705,9 @@ mod tests {
             &mimes,
             PasteboardReadOptions::default(),
             |mime| match mime {
-                "Art::GVML ClipFormat" => Some(gvml.clone()),
-                "text/html" => Some(b"<p>shape</p>".to_vec()),
-                _ => None,
+                "Art::GVML ClipFormat" => MimeReadResult::Data(gvml.clone()),
+                "text/html" => MimeReadResult::Data(b"<p>shape</p>".to_vec()),
+                _ => MimeReadResult::Unavailable,
             },
         )
         .unwrap();
@@ -666,5 +742,120 @@ mod tests {
                 .any(|(m, d)| m == "Art::GVML ClipFormat" && d == &gvml)
         );
         assert!(!payloads.iter().any(|(m, _)| m.contains("iWork")));
+    }
+
+    #[test]
+    fn oversized_mimes_return_empty_snapshot_without_retry_while_unavailable_returns_none() {
+        let text_aliases = vec![
+            "text/plain;charset=utf-8".to_owned(),
+            "UTF8_STRING".to_owned(),
+            "text/plain".to_owned(),
+        ];
+
+        // 1. Oversized text short-circuits remaining text aliases and returns an empty snapshot
+        //    (not `None`), so `PasteboardService` does not spin in its 1s retry backoff.
+        let mut probed = Vec::new();
+        let oversized = build_contents_from_reader_with_options(
+            &text_aliases,
+            PasteboardReadOptions::default(),
+            |mime| {
+                probed.push(mime.to_owned());
+                MimeReadResult::Oversized
+            },
+        )
+        .expect("oversized clipboard must return empty snapshot instead of None");
+        assert!(oversized.contents.representations.is_empty());
+        assert!(!oversized.skipped_image);
+        assert_eq!(probed, vec!["text/plain;charset=utf-8"]);
+
+        // 2. Transient `Unavailable` across all offered formats still returns `None` so callers
+        //    keep retrying transitional/not-ready clipboards.
+        let unavailable = build_contents_from_reader_with_options(
+            &text_aliases,
+            PasteboardReadOptions::default(),
+            |_| MimeReadResult::Unavailable,
+        );
+        assert_eq!(unavailable, None);
+
+        // 3. Mixed oversized HTML + transiently unavailable text must still return `None` so
+        //    `PasteboardService` retries until the text target becomes readable.
+        let mixed = vec![
+            "text/html".to_owned(),
+            "text/plain;charset=utf-8".to_owned(),
+        ];
+        let mixed_transient = build_contents_from_reader_with_options(
+            &mixed,
+            PasteboardReadOptions::default(),
+            |mime| match mime {
+                "text/html" => MimeReadResult::Oversized,
+                "text/plain;charset=utf-8" => MimeReadResult::Unavailable,
+                _ => MimeReadResult::Unavailable,
+            },
+        );
+        assert_eq!(mixed_transient, None);
+
+        // 4. Mixed oversized HTML + readable text skips HTML and preserves text.
+        let mixed_snapshot = build_contents_from_reader_with_options(
+            &mixed,
+            PasteboardReadOptions::default(),
+            |mime| match mime {
+                "text/html" => MimeReadResult::Oversized,
+                "text/plain;charset=utf-8" => MimeReadResult::Data(b"ok".to_vec()),
+                _ => MimeReadResult::Unavailable,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            mixed_snapshot.contents.representations,
+            vec![Representation::Text("ok".into())]
+        );
+
+        // 5. Cross-encoding fallback: oversized UTF-8 skips equivalent UTF-8 aliases (`UTF8_STRING`,
+        //    `text/plain`) but still falls back to Latin-1 (`STRING`) when it fits within the cap.
+        let utf8_and_latin1 = vec![
+            "text/plain;charset=utf-8".to_owned(),
+            "UTF8_STRING".to_owned(),
+            "text/plain".to_owned(),
+            "STRING".to_owned(),
+        ];
+        let mut text_probed = Vec::new();
+        let latin1_fallback = build_contents_from_reader_with_options(
+            &utf8_and_latin1,
+            PasteboardReadOptions::default(),
+            |mime| {
+                text_probed.push(mime.to_owned());
+                match mime {
+                    "text/plain;charset=utf-8" => MimeReadResult::Oversized,
+                    "STRING" => MimeReadResult::Data(vec![0xE9; 3]), // "ééé" in ISO-8859-1
+                    _ => MimeReadResult::Unavailable,
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(text_probed, vec!["text/plain;charset=utf-8", "STRING"]);
+        assert_eq!(
+            latin1_fallback.contents.representations,
+            vec![Representation::Text("ééé".into())]
+        );
+
+        // 6. File-list fallback: oversized `text/uri-list` still falls back to fitting
+        //    `x-special/gnome-copied-files`.
+        let file_mimes = vec![URI_LIST_MIME.to_owned(), GNOME_COPIED_FILES_MIME.to_owned()];
+        let file_fallback = build_contents_from_reader_with_options(
+            &file_mimes,
+            PasteboardReadOptions::default(),
+            |mime| match mime {
+                URI_LIST_MIME => MimeReadResult::Oversized,
+                GNOME_COPIED_FILES_MIME => {
+                    MimeReadResult::Data(b"copy\nfile:///tmp/a.txt".to_vec())
+                }
+                _ => MimeReadResult::Unavailable,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            file_fallback.contents.representations,
+            vec![Representation::Files(vec!["/tmp/a.txt".into()])]
+        );
     }
 }

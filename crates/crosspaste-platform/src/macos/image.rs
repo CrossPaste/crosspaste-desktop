@@ -238,7 +238,31 @@ fn needs_srgb_normalization(image: &CGImage) -> bool {
         .is_some_and(|space| color_space_needs_srgb_normalization(&space))
 }
 
+/// Validates `kCGImagePropertyPixelWidth * kCGImagePropertyPixelHeight` from an ImageIO
+/// properties dictionary before decoding pixels (decompression-bomb guard).
+fn header_dimensions_within_limit(props: &CFDictionary, max_pixels: u64) -> Option<(u64, u64)> {
+    // SAFETY: `kCGImagePropertyPixelWidth` / `Height` are static ImageIO CFStrings.
+    let (width, height) = unsafe {
+        (
+            cf_number_u64(props, kCGImagePropertyPixelWidth)?,
+            cf_number_u64(props, kCGImagePropertyPixelHeight)?,
+        )
+    };
+    if width == 0 || height == 0 || width.saturating_mul(height) > max_pixels {
+        warn!(
+            width,
+            height, max_pixels, "macOS ImageIO rejected image exceeding pixel limit"
+        );
+        return None;
+    }
+    Some((width, height))
+}
+
 fn decode_with_metadata(data: &[u8]) -> Option<DecodedImage> {
+    decode_with_metadata_bounded(data, MAX_PIXELS)
+}
+
+fn decode_with_metadata_bounded(data: &[u8], max_pixels: usize) -> Option<DecodedImage> {
     let data = CFData::from_bytes(data);
     // SAFETY: no options dictionary is passed.
     unsafe {
@@ -247,9 +271,23 @@ fn decode_with_metadata(data: &[u8]) -> Option<DecodedImage> {
         if frame_count == 0 {
             return None;
         }
-        let props = source.properties_at_index(0, None);
-        let (orientation, raw_dpi) = extract_orientation_and_dpi(props.as_deref());
+        // Check pixel dimensions from the header BEFORE decoding pixels (decompression-bomb guard),
+        // matching `encode_mcp_image_macos`.
+        let props = source.properties_at_index(0, None)?;
+        header_dimensions_within_limit(&props, max_pixels as u64)?;
+        let (orientation, raw_dpi) = extract_orientation_and_dpi(Some(&props));
         let raw_image = source.image_at_index(0, None)?;
+        let decoded_pixels =
+            CGImage::width(Some(&raw_image)).checked_mul(CGImage::height(Some(&raw_image)))?;
+        if decoded_pixels == 0 || decoded_pixels > max_pixels {
+            warn!(
+                width = CGImage::width(Some(&raw_image)),
+                height = CGImage::height(Some(&raw_image)),
+                max_pixels,
+                "macOS ImageIO rejected decoded image exceeding pixel limit"
+            );
+            return None;
+        }
         if (2..=8).contains(&orientation) {
             let rotated = apply_exif_orientation(&raw_image, orientation)?;
             let dpi = raw_dpi.map(|(w, h)| if orientation >= 5 { (h, w) } else { (w, h) });
@@ -600,19 +638,16 @@ fn encode_mcp_image_macos(
     // Check pixel dimensions from the header BEFORE decoding pixels (decompression-bomb guard).
     // SAFETY: source is valid; no options dictionary is passed.
     let props = unsafe { source.properties_at_index(0, None)? };
-    // SAFETY: `kCGImagePropertyPixelWidth` / `Height` are static ImageIO CFStrings.
-    let (width, height) = unsafe {
-        (
-            cf_number_u64(&props, kCGImagePropertyPixelWidth)?,
-            cf_number_u64(&props, kCGImagePropertyPixelHeight)?,
-        )
-    };
-    if width == 0 || height == 0 || width.saturating_mul(height) > max_source_pixels {
-        return None;
-    }
+    header_dimensions_within_limit(&props, max_source_pixels)?;
     let (orientation, _dpi) = extract_orientation_and_dpi(Some(&props));
     // SAFETY: source is valid; header dimensions are within limit.
     let raw_image = unsafe { source.image_at_index(0, None)? };
+    let decoded_pixels = u64::try_from(CGImage::width(Some(&raw_image)))
+        .ok()?
+        .saturating_mul(u64::try_from(CGImage::height(Some(&raw_image))).ok()?);
+    if decoded_pixels == 0 || decoded_pixels > max_source_pixels {
+        return None;
+    }
     let image = if (2..=8).contains(&orientation) {
         apply_exif_orientation(&raw_image, orientation)?
     } else {
@@ -671,6 +706,101 @@ pub(crate) mod tests_support {
         .unwrap();
         let image = CGBitmapContextCreateImage(Some(&context)).unwrap();
         encode(&image, format, None).unwrap()
+    }
+
+    /// Produces a valid RFC 1950/1951 fixed-Huffman zlib stream that decompresses to `len` zero
+    /// bytes without requiring any extra compression dependency.
+    fn zlib_zeros(len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len / 150 + 64);
+        out.extend_from_slice(&[0x78, 0x01]);
+        let mut buf: u32 = 0;
+        let mut nbits: u32 = 0;
+        let mut put = |val: u32, bits: u32| {
+            buf |= val << nbits;
+            nbits += bits;
+            while nbits >= 8 {
+                out.push((buf & 0xFF) as u8);
+                buf >>= 8;
+                nbits -= 8;
+            }
+        };
+        put(1, 1); // BFINAL = 1
+        put(1, 2); // BTYPE = 01 (fixed Huffman)
+        if len > 0 {
+            put(0x0C, 8); // literal 0x00 (code 0x30 bit-reversed)
+            let mut rem = len - 1;
+            while rem >= 258 {
+                put(0xA3, 8); // length 258 = symbol 285 (code 0xC5 bit-reversed)
+                put(0x00, 5); // distance 1 = symbol 0
+                rem -= 258;
+            }
+            for _ in 0..rem {
+                put(0x0C, 8);
+            }
+        }
+        put(0x00, 7); // end-of-block = symbol 256
+        if nbits > 0 {
+            out.push((buf & 0xFF) as u8);
+        }
+        let adler = (((len % 65_521) as u32) << 16) | 1;
+        out.extend_from_slice(&adler.to_be_bytes());
+        out
+    }
+
+    fn crc32_ieee(parts: &[&[u8]]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for part in parts {
+            for &byte in *part {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+                }
+            }
+        }
+        !crc
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        let crc = crc32_ieee(&[kind, payload]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    /// A valid 1-bit grayscale PNG of `width x height` black pixels (~211 KiB for 16385 x 16384),
+    /// accepted by ImageIO header parsing so decompression-bomb tests exercise the pixel-count
+    /// guard rather than failing earlier on corrupt framing.
+    pub fn valid_zero_png(width: u32, height: u32) -> Vec<u8> {
+        let row_bytes = 1usize + (width as usize).div_ceil(8);
+        let raw_len = row_bytes.checked_mul(height as usize).unwrap();
+        let idat = zlib_zeros(raw_len);
+        let mut out = Vec::with_capacity(idat.len() + 64);
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[1, 0, 0, 0, 0]); // 1-bit grayscale, non-interlaced
+        push_png_chunk(&mut out, b"IHDR", &ihdr);
+        push_png_chunk(&mut out, b"IDAT", &idat);
+        push_png_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    /// A minimal truncated PNG declaring `width x height` in `IHDR` with an empty zlib stream,
+    /// used to verify fail-closed rejection when ImageIO omits header dimensions.
+    pub fn truncated_png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
+        push_png_chunk(&mut out, b"IHDR", &ihdr);
+        push_png_chunk(&mut out, b"IDAT", &zlib_zeros(0));
+        push_png_chunk(&mut out, b"IEND", &[]);
+        out
     }
 }
 
@@ -1170,5 +1300,86 @@ mod tests {
         let written = std::fs::read(&path).unwrap();
         assert_eq!(written, apng);
         assert_eq!(frame_count(&written), 2);
+    }
+
+    #[test]
+    fn decode_rejects_pixel_bomb_headers_before_decoding() {
+        // 1. Direct boundary check on `decode_with_metadata_bounded` with a real 2x1 PNG & TIFF.
+        let png = sample_png();
+        assert!(decode_with_metadata_bounded(&png, 2).is_some());
+        assert!(decode_with_metadata_bounded(&png, 1).is_none());
+
+        let tiff = tests_support::sample("tiff");
+        assert!(decode_with_metadata_bounded(&tiff, 2).is_some());
+        assert!(decode_with_metadata_bounded(&tiff, 1).is_none());
+
+        // 2. Real valid PNG bombs exceeding `MAX_PIXELS` (16384 x 16384 = 268,435,456):
+        //    - 16385 x 16384 (268,451,840 pixels, just above MAX_PIXELS)
+        //    - 65536 x 4097 (268,500,992 pixels, wide aspect ratio)
+        let bombs: [(&str, u32, u32, Vec<u8>); 2] = [
+            (
+                "png-16385x16384",
+                16_385,
+                16_384,
+                tests_support::valid_zero_png(16_385, 16_384),
+            ),
+            (
+                "png-65536x4097",
+                65_536,
+                4_097,
+                tests_support::valid_zero_png(65_536, 4_097),
+            ),
+        ];
+
+        let dir = tempfile::tempdir().unwrap();
+        for (label, exp_w, exp_h, data) in bombs {
+            // Confirm ImageIO actually parses the oversized header dimensions so the test proves
+            // rejection happens inside `header_dimensions_within_limit`, not due to corrupt framing.
+            let cf_data = CFData::from_bytes(&data);
+            let parsed_dims = unsafe {
+                let source = CGImageSource::with_data(&cf_data, None).expect(label);
+                assert!(source.count() > 0, "{label}: expected ImageIO frame");
+                let props = source.properties_at_index(0, None).expect(label);
+                (
+                    cf_number_u64(&props, kCGImagePropertyPixelWidth),
+                    cf_number_u64(&props, kCGImagePropertyPixelHeight),
+                )
+            };
+            assert_eq!(
+                parsed_dims,
+                (Some(u64::from(exp_w)), Some(u64::from(exp_h))),
+                "{label}: ImageIO should report declared pixel dimensions in header"
+            );
+
+            assert!(decode(&data).is_none(), "{label}: decode must reject bomb");
+            assert!(
+                MacosImageWriter.encode_png(&data).is_none(),
+                "{label}: encode_png must reject bomb without PNG passthrough"
+            );
+            assert!(
+                MacosImageWriter.decode_rgba(&data).is_none(),
+                "{label}: decode_rgba must reject bomb"
+            );
+            let out_path = dir.path().join(format!("{label}.png"));
+            assert!(
+                !MacosImageWriter.write_image(&data, "png", &out_path),
+                "{label}: write_image must reject bomb"
+            );
+            assert!(!out_path.exists(), "{label}: must not write output file");
+
+            let in_path = dir.path().join(format!("{label}.in"));
+            std::fs::write(&in_path, &data).unwrap();
+            assert!(
+                MacosImageWriter
+                    .encode_mcp_image(&in_path, 1568, MAX_PIXELS as u64, 0.85)
+                    .is_none(),
+                "{label}: encode_mcp_image must reject bomb"
+            );
+        }
+
+        // 3. Truncated/overflowing header where ImageIO omits pixel dimensions must fail closed.
+        let truncated_bomb = tests_support::truncated_png_header(65_536, 65_536);
+        assert!(decode(&truncated_bomb).is_none());
+        assert!(MacosImageWriter.encode_png(&truncated_bomb).is_none());
     }
 }

@@ -727,6 +727,7 @@ impl PasteboardService {
         }
         let read_options = PasteboardReadOptions {
             include_image: content_types.image,
+            ..PasteboardReadOptions::default()
         };
         if !read_options.include_image {
             let change_for_probe = change.clone();

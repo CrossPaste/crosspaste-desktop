@@ -100,7 +100,11 @@ pub enum Representation {
     NativeFormats(Vec<NativeClipboardFlavor>),
 }
 
-/// Options controlling which expensive formats a platform reader fetches during
+/// Default maximum raw byte size accepted for any single clipboard representation before copying
+/// it into a heap buffer (64 MiB), aligned across macOS, Windows, and Linux.
+pub const DEFAULT_MAX_READ_BYTES: usize = 64 * 1024 * 1024;
+
+/// Options controlling which expensive formats and payload sizes a platform reader fetches during
 /// [`Pasteboard::read_with_options`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PasteboardReadOptions {
@@ -108,12 +112,16 @@ pub struct PasteboardReadOptions {
     /// readers skip reading image bytes completely and only record whether an image format was
     /// advertised via [`PasteboardSnapshot::skipped_image`].
     pub include_image: bool,
+    /// Maximum raw byte size accepted for any single clipboard representation before copying it
+    /// into a heap buffer (defaults to [`DEFAULT_MAX_READ_BYTES`], 64 MiB).
+    pub max_read_bytes: usize,
 }
 
 impl Default for PasteboardReadOptions {
     fn default() -> Self {
         Self {
             include_image: true,
+            max_read_bytes: DEFAULT_MAX_READ_BYTES,
         }
     }
 }
@@ -401,5 +409,22 @@ impl Pasteboard for NamedPasteboard {
         on_change: Box<dyn Fn() + Send + Sync>,
     ) -> Option<Box<dyn Send + Sync>> {
         self.0.subscribe_changes(on_change)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_read_options_align_with_64_mib_limit() {
+        assert_eq!(DEFAULT_MAX_READ_BYTES, 64 * 1024 * 1024);
+        assert_eq!(
+            PasteboardReadOptions::default(),
+            PasteboardReadOptions {
+                include_image: true,
+                max_read_bytes: 64 * 1024 * 1024,
+            }
+        );
     }
 }

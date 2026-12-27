@@ -309,7 +309,15 @@ fn decode_first_frame(factory: &IWICImagingFactory, data: &[u8]) -> Option<IWICB
     if frame_count == 0 {
         return None;
     }
-    unsafe { decoder.GetFrame(0) }.ok()
+    let frame = unsafe { decoder.GetFrame(0) }.ok()?;
+    let (mut width, mut height) = (0u32, 0u32);
+    // SAFETY: `frame` is a valid WIC COM pointer.
+    unsafe { frame.GetSize(&mut width, &mut height) }.ok()?;
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    if pixel_count == 0 || pixel_count > MAX_PIXELS {
+        return None;
+    }
+    Some(frame)
 }
 
 fn frame_to_rgba(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) -> Option<RgbaImage> {
@@ -573,5 +581,83 @@ mod tests {
                 .encode_mcp_image(&png_path, 1568, 1, 0.85)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn rejects_pixel_bomb_header_before_decoding() {
+        // Valid 1-bit grayscale PNG declaring 16385 x 16384 pixels (> MAX_PIXELS = 16384^2).
+        fn zlib_zeros(len: usize) -> Vec<u8> {
+            let mut out = Vec::with_capacity(len / 150 + 64);
+            out.extend_from_slice(&[0x78, 0x01]);
+            let mut buf: u32 = 0;
+            let mut nbits: u32 = 0;
+            let mut put = |val: u32, bits: u32| {
+                buf |= val << nbits;
+                nbits += bits;
+                while nbits >= 8 {
+                    out.push((buf & 0xFF) as u8);
+                    buf >>= 8;
+                    nbits -= 8;
+                }
+            };
+            put(1, 1);
+            put(1, 2);
+            if len > 0 {
+                put(0x0C, 8);
+                let mut rem = len - 1;
+                while rem >= 258 {
+                    put(0xA3, 8);
+                    put(0x00, 5);
+                    rem -= 258;
+                }
+                for _ in 0..rem {
+                    put(0x0C, 8);
+                }
+            }
+            put(0x00, 7);
+            if nbits > 0 {
+                out.push((buf & 0xFF) as u8);
+            }
+            let adler = (((len % 65_521) as u32) << 16) | 1;
+            out.extend_from_slice(&adler.to_be_bytes());
+            out
+        }
+
+        fn crc32_ieee(parts: &[&[u8]]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for part in parts {
+                for &byte in *part {
+                    crc ^= u32::from(byte);
+                    for _ in 0..8 {
+                        let mask = (crc & 1).wrapping_neg();
+                        crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+                    }
+                }
+            }
+            !crc
+        }
+
+        fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&crc32_ieee(&[kind, payload]).to_be_bytes());
+        }
+
+        let (width, height) = (16_385u32, 16_384u32);
+        let idat = zlib_zeros((1 + (width as usize).div_ceil(8)) * height as usize);
+        let mut bomb = Vec::with_capacity(idat.len() + 64);
+        bomb.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[1, 0, 0, 0, 0]);
+        push_chunk(&mut bomb, b"IHDR", &ihdr);
+        push_chunk(&mut bomb, b"IDAT", &idat);
+        push_chunk(&mut bomb, b"IEND", &[]);
+
+        assert!(!can_decode(&bomb));
+        assert!(WindowsImageWriter.encode_png(&bomb).is_none());
+        assert!(WindowsImageWriter.decode_rgba(&bomb).is_none());
     }
 }
