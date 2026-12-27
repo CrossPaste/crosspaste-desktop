@@ -343,6 +343,19 @@ public sealed class OcrAndPluginsParityTests
 
         var openedUrls = new List<string>();
         using var store = new PluginsStore(new ImmediateDispatcher(), url => openedUrls.Add(url));
+        var rev3Tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rev4Tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        store.CrossMousePromoChanged += () =>
+        {
+            if (store.CrossMousePromo.Revision == 3)
+            {
+                rev3Tcs.TrySetResult(true);
+            }
+            else if (store.CrossMousePromo.Revision == 4)
+            {
+                rev4Tcs.TrySetResult(true);
+            }
+        };
         store.Attach(host);
 
         Assert.True(store.CrossMousePromo.ShowContextualModal);
@@ -358,11 +371,13 @@ public sealed class OcrAndPluginsParityTests
 
         store.DismissCrossMousePromo(dontShowAgain: true);
         Assert.True(await dismissArgTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(await rev3Tcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.False(store.CrossMousePromo.ShowContextualModal);
         Assert.Equal(CrossMousePromoKind.None, store.CrossMousePromo.DevicesBannerKind);
 
         store.DismissCrossMouseOwnedPrompt();
         Assert.True(await ownedDismissTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(await rev4Tcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal(CrossMousePromoKind.OwnedInstall, store.CrossMousePromo.PluginsCardKind);
 
         var sub = host.LastCrossMousePromoSubscription;

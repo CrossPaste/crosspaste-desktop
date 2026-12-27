@@ -281,7 +281,7 @@ final class PluginsRuntimeTests: XCTestCase {
         store.detach()
     }
 
-    func testCrossMousePromoAttachDismissOwnedPromptAndOpenInstallUrl() {
+    func testCrossMousePromoAttachDismissOwnedPromptAndOpenInstallUrl() async {
         let host = PluginsProbeHost()
         host.currentPromoSnapshot = CrossMousePromoSnapshot(
             revision: 2,
@@ -326,26 +326,22 @@ final class PluginsRuntimeTests: XCTestCase {
         store.openCrossMouseInstallURL()
         XCTAssertEqual(openedURLs.map(\.absoluteString), ["https://crosspaste.com/crossmouse"])
 
-        let dismissExp = expectation(description: "dismiss promo updates snapshot")
         store.dismissCrossMousePromo(dontShowAgain: true)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            if store.crossMousePromo.revision == 3 {
-                dismissExp.fulfill()
-            }
+        let dismissDeadline = Date().addingTimeInterval(2.0)
+        while store.crossMousePromo.revision != 3 && Date() < dismissDeadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
-        wait(for: [dismissExp], timeout: 2.0)
+        XCTAssertEqual(store.crossMousePromo.revision, 3)
         XCTAssertEqual(host.lastDismissPromoDontShowAgain, true)
         XCTAssertFalse(store.crossMousePromo.showContextualModal)
         XCTAssertEqual(store.crossMousePromo.devicesBannerKind, .none)
 
-        let ownedExp = expectation(description: "dismiss owned prompt updates snapshot")
         store.dismissCrossMouseOwnedPrompt()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            if store.crossMousePromo.revision == 4 {
-                ownedExp.fulfill()
-            }
+        let ownedDeadline = Date().addingTimeInterval(2.0)
+        while store.crossMousePromo.revision != 4 && Date() < ownedDeadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
         }
-        wait(for: [ownedExp], timeout: 2.0)
+        XCTAssertEqual(store.crossMousePromo.revision, 4)
         XCTAssertEqual(host.dismissOwnedPromptCallCount, 1)
         XCTAssertEqual(store.crossMousePromo.pluginsCardKind, .ownedInstall)
         store.detach()
