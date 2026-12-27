@@ -1712,23 +1712,36 @@ async fn encrypted_push_enforcement_rejects_plaintext_and_client_retries_and_cac
         FILE_PUSH_PATH,
         "/sync/icon/push/UnreadIcon",
     ] {
-        let req = Request::post(path)
-            .header(HEADER_APP_INSTANCE_ID, "unverified-peer")
-            .header(HEADER_TARGET_APP_INSTANCE_ID, receiver.id())
-            .body(unread())
-            .unwrap();
-        let resp = tower::ServiceExt::oneshot(direct_router.clone(), req)
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
-        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
-        assert_eq!(
-            serde_json::from_slice::<FailResponse>(&body)
-                .unwrap()
-                .error_code,
-            Code::DECRYPT_FAIL.code(),
-            "{path}"
-        );
+        for (caller, expected_code) in [
+            ("unverified-peer", Code::DECRYPT_FAIL),
+            ("unpaired-stranger", Code::NOT_FOUND_APP_INSTANCE_ID),
+        ] {
+            for secure_hdr in [false, true] {
+                let mut builder = Request::post(path)
+                    .header(HEADER_APP_INSTANCE_ID, caller)
+                    .header(HEADER_TARGET_APP_INSTANCE_ID, receiver.id());
+                if secure_hdr {
+                    builder = builder.header(HEADER_SECURE, "1");
+                }
+                let req = builder.body(unread()).unwrap();
+                let resp = tower::ServiceExt::oneshot(direct_router.clone(), req)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{path} caller={caller} secure={secure_hdr}"
+                );
+                let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<FailResponse>(&body)
+                        .unwrap()
+                        .error_code,
+                    expected_code.code(),
+                    "{path} caller={caller} secure={secure_hdr}"
+                );
+            }
+        }
     }
 
     // 30 repeated uncached 1 MiB chunk uploads against the real PasteServer must all reliably
