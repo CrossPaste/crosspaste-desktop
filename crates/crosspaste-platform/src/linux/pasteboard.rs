@@ -227,6 +227,18 @@ impl Pasteboard for LinuxPasteboard {
             .change_count()
     }
 
+    fn own_write_origin_change_count(&self, live_change_count: i64) -> Option<i64> {
+        self.maybe_fallback_to_x11();
+        let guard = self.active.read().unwrap_or_else(|e| e.into_inner());
+        let offset = guard.change_count_offset;
+        let live_raw = live_change_count.checked_sub(offset)?;
+        let origin_raw = match &guard.backend {
+            Backend::Wayland(w) => w.own_write_origin_change_count(live_raw)?,
+            Backend::X11(_) => return None,
+        };
+        Some(offset.saturating_add(origin_raw))
+    }
+
     fn change(&self, known: i64) -> PasteboardChange {
         self.maybe_fallback_to_x11();
         let guard = self.active.read().unwrap_or_else(|e| e.into_inner());

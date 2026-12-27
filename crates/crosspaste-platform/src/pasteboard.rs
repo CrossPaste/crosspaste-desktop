@@ -188,6 +188,16 @@ pub trait Pasteboard: Send + Sync {
     /// The change counter alone.
     fn change_count(&self) -> i64;
 
+    /// When a backend resyncs an in-flight own write after an intervening external selection and
+    /// advances `change_count`, returns the original `change_count` returned by
+    /// [`Pasteboard::write`] for `live_change_count`.
+    ///
+    /// Upper layers use this to rebind ownership and `current_paste_id` to `live_change_count`
+    /// while keeping `change_count` monotonic and rejecting stale external reads.
+    fn own_write_origin_change_count(&self, _live_change_count: i64) -> Option<i64> {
+        None
+    }
+
     /// The change counter, with the markers scanned when it differs from `known`.
     fn change(&self, known: i64) -> PasteboardChange;
 
