@@ -404,6 +404,9 @@ impl PasteboardService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let last_own_write = *crate::concurrency::lock(&self.last_own_write);
+        if recorded.is_none() && !matches!(last_own_write, Some((_, Some(_)))) {
+            return None;
+        }
         let (live_change_count, resynced_origin) = blocking(&self.pasteboard, |p| {
             let live = p.change_count();
             let origin = p.own_write_origin_change_count(live);
