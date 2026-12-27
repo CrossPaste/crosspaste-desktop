@@ -16,8 +16,8 @@ use tracing::warn;
 
 use crate::account::types::{
     AccessToken, AuthSessionResponse, CloudAccount, CloudDeviceList, CloudFailure, CloudResult,
-    DeviceTokenRequest, EmailCodeStartRequest, EmailCodeStartResponse, EmailCodeVerifyRequest,
-    PluginAssertionRequest, PluginAssertionResponse,
+    ContentKeyResponse, DeviceTokenRequest, EmailCodeStartRequest, EmailCodeStartResponse,
+    EmailCodeVerifyRequest, PluginAssertionRequest, PluginAssertionResponse,
 };
 use crate::config::{ConfigManager, ProxyType};
 
@@ -54,6 +54,11 @@ pub trait CloudAccountClient: Send + Sync {
 
     fn get_account<'a>(&'a self, access_token: &'a str)
     -> BoxFuture<'a, CloudResult<CloudAccount>>;
+
+    fn get_content_key<'a>(
+        &'a self,
+        access_token: &'a str,
+    ) -> BoxFuture<'a, CloudResult<ContentKeyResponse>>;
 
     fn issue_plugin_assertion<'a>(
         &'a self,
@@ -293,6 +298,23 @@ impl CloudAccountClient for HttpCloudAccountClient {
                 .get(url)
                 .header(AUTHORIZATION, format!("Bearer {access_token}"));
             self.send_json("GET account", false, builder).await
+        })
+    }
+
+    fn get_content_key<'a>(
+        &'a self,
+        access_token: &'a str,
+    ) -> BoxFuture<'a, CloudResult<ContentKeyResponse>> {
+        Box::pin(async move {
+            let client = match self.client() {
+                Ok(c) => c,
+                Err(f) => return CloudResult::Failed(f),
+            };
+            let url = format!("{}/v1/account/content-key", self.base_url);
+            let builder = client
+                .get(url)
+                .header(AUTHORIZATION, format!("Bearer {access_token}"));
+            self.send_json("GET content-key", false, builder).await
         })
     }
 
@@ -818,6 +840,57 @@ mod tests {
         assert!(matches!(
             unauth,
             CloudResult::Failed(ref f) if f.status == Some(401)
+        ));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetches_content_key_and_maps_errors_without_signing_out() {
+        let app = Router::new().route(
+            "/v1/account/content-key",
+            get(|headers: HeaderMap| async move {
+                let auth = headers
+                    .get(AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if auth == "Bearer valid-jwt" {
+                    return (
+                        StatusCode::OK,
+                        Json(json!({
+                            "keyId": "ck_01",
+                            "algorithm": "AES-256-GCM",
+                            "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+                            "createdAt": 1766716800
+                        })),
+                    );
+                }
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": { "code": "device_revoked", "message": "revoked" } })),
+                )
+            }),
+        );
+
+        let (base_url, server) = spawn_mock_cloud(app).await;
+        let client = make_client(base_url);
+
+        let resp = match client.get_content_key("valid-jwt").await {
+            CloudResult::Ok(ck) => ck,
+            other => panic!("expected Ok content key, got {other:?}"),
+        };
+        assert_eq!(resp.key_id, "ck_01");
+        assert_eq!(resp.algorithm, "AES-256-GCM");
+        assert_eq!(resp.key, "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=");
+        assert_eq!(resp.created_at, 1_766_716_800);
+
+        // Non-device-token route stays Failed on 401 so CloudSession performs a single refresh.
+        assert!(matches!(
+            client.get_content_key("expired-jwt").await,
+            CloudResult::Failed(CloudFailure {
+                status: Some(401),
+                ..
+            })
         ));
 
         server.abort();

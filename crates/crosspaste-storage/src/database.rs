@@ -495,7 +495,7 @@ mod tests {
         let conn = db.connection();
         conn.execute(
             "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteCollection, size, hash, \
-             createTime, pasteSearchContent, remote) VALUES ('a', 0, '', 0, 'h', 0, 'hello world', 0)",
+             createTime, pasteSearchContent, remote, pasteUuid) VALUES ('a', 0, '', 0, 'h', 0, 'hello world', 0, 'u-fts')",
             [],
         )
         .unwrap();
@@ -536,19 +536,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(DB_NAME);
         {
-            let db = Database::open(&path).unwrap();
-            db.connection()
-                .execute_batch(
-                    "INSERT INTO TagEntity(name, color, sortOrder) VALUES ('kept', 1, 2);
-                     DROP INDEX IdxPeerTransportSpki;
-                     DROP TABLE PeerTransportSecurity;
-                     DROP INDEX IdxPasteDataInstanceStateId;
-                     DROP TABLE PastePendingReceiveEntity;
-                     DROP TABLE PasteRemoteCursorEntity;
-                     DROP TABLE PluginStateEntity;
-                     PRAGMA user_version = 6;",
-                )
-                .unwrap();
+            let conn = Connection::open(&path).unwrap();
+            apply_pragmas(&conn).unwrap();
+            schema::create(&conn).unwrap();
+            schema::migrate(&conn, 0, 6).unwrap();
+            conn.execute_batch(
+                "INSERT INTO TagEntity(name, color, sortOrder) VALUES ('kept', 1, 2);
+                 DROP INDEX IdxPasteDataInstanceStateId;
+                 DROP TABLE PastePendingReceiveEntity;
+                 DROP TABLE PasteRemoteCursorEntity;
+                 DROP TABLE PluginStateEntity;
+                 PRAGMA user_version = 6;",
+            )
+            .unwrap();
         }
 
         let db = Database::open(&path).unwrap();
@@ -652,7 +652,7 @@ mod tests {
             let tx = immediate(&mut conn).unwrap();
             tx.execute(
                 "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteCollection, size, hash, \
-                 createTime, pasteSearchContent, remote) VALUES ('a', 0, '', 0, 'h1', 1, 'x', 0)",
+                 createTime, pasteSearchContent, remote, pasteUuid) VALUES ('a', 0, '', 0, 'h1', 1, 'x', 0, 'u-rb1')",
                 [],
             )
             .unwrap();
@@ -665,7 +665,7 @@ mod tests {
         db.connection()
             .execute(
                 "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteCollection, size, hash, \
-                 createTime, pasteSearchContent, remote) VALUES ('a', 0, '', 0, 'h2', 2, 'y', 0)",
+                 createTime, pasteSearchContent, remote, pasteUuid) VALUES ('a', 0, '', 0, 'h2', 2, 'y', 0, 'u-ok1')",
                 [],
             )
             .unwrap();
@@ -694,7 +694,7 @@ mod tests {
         db.write_connection()
             .execute(
                 "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteCollection, size, hash, \
-                 createTime, pasteSearchContent, remote) VALUES ('a', 0, '', 0, 'h1', 1, 'hello world', 0)",
+                 createTime, pasteSearchContent, remote, pasteUuid) VALUES ('a', 0, '', 0, 'h1', 1, 'hello world', 0, 'u-p1')",
                 [],
             )
             .unwrap();
@@ -706,7 +706,7 @@ mod tests {
         let tx = immediate(&mut writer).unwrap();
         tx.execute(
             "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteCollection, size, hash, \
-             createTime, pasteSearchContent, remote) VALUES ('a', 0, '', 0, 'h2', 2, 'pending row', 0)",
+             createTime, pasteSearchContent, remote, pasteUuid) VALUES ('a', 0, '', 0, 'h2', 2, 'pending row', 0, 'u-p2')",
             [],
         )
         .unwrap();
@@ -743,7 +743,7 @@ mod tests {
         db.write_connection()
             .execute(
                 "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteCollection, size, hash, \
-                 createTime, pasteSearchContent, remote) VALUES ('a', 0, '', 0, 'h3', 3, 'third row', 0)",
+                 createTime, pasteSearchContent, remote, pasteUuid) VALUES ('a', 0, '', 0, 'h3', 3, 'third row', 0, 'u-p3')",
                 [],
             )
             .unwrap();
@@ -867,7 +867,7 @@ mod tests {
             let tx = immediate(&mut writer).unwrap();
             tx.execute(
                 "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteCollection, size, hash, \
-                 createTime, pasteSearchContent, remote) VALUES ('a', 0, '', 0, 'rb', 1, 'x', 0)",
+                 createTime, pasteSearchContent, remote, pasteUuid) VALUES ('a', 0, '', 0, 'rb', 1, 'x', 0, 'u-wrb')",
                 [],
             )
             .unwrap();
@@ -883,7 +883,7 @@ mod tests {
             let tx1 = immediate(&mut writer).unwrap();
             tx1.execute(
                 "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteCollection, size, hash, \
-                 createTime, pasteSearchContent, remote) VALUES ('a', 0, '', 0, 'ok', 2, 'y', 0)",
+                 createTime, pasteSearchContent, remote, pasteUuid) VALUES ('a', 0, '', 0, 'ok', 2, 'y', 0, 'u-wok')",
                 [],
             )
             .unwrap();
@@ -894,7 +894,7 @@ mod tests {
             let tx2 = immediate(&mut writer).unwrap();
             tx2.execute(
                 "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteCollection, size, hash, \
-                 createTime, pasteSearchContent, remote) VALUES ('a', 0, '', 0, 'rb2', 3, 'z', 0)",
+                 createTime, pasteSearchContent, remote, pasteUuid) VALUES ('a', 0, '', 0, 'rb2', 3, 'z', 0, 'u-wrb2')",
                 [],
             )
             .unwrap();

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crosspaste_core::app_info::AppInfo;
+use crosspaste_storage::cloud::SqlCloudSyncStore;
 use crosspaste_storage::paste::{SqlPasteDao, SqlPasteTagDao};
 use crosspaste_storage::path::UserDataPathProvider;
 use crosspaste_storage::plugin::PluginStateDao;
@@ -25,6 +26,7 @@ pub(super) struct StorageContext {
     pub(super) secure_store: Arc<SecureStore>,
     pub(super) paste_dao: Arc<SqlPasteDao>,
     pub(super) paste_tag_dao: Arc<SqlPasteTagDao>,
+    pub(super) cloud_sync_store: Arc<SqlCloudSyncStore>,
     pub(super) sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
     pub(super) plugin_state_dao: Arc<PluginStateDao>,
     pub(super) task_dao: Arc<SqlTaskDao>,
@@ -53,6 +55,7 @@ impl StorageContext {
             user_data_path_provider.clone(),
         ));
         let paste_tag_dao = Arc::new(SqlPasteTagDao::new(database.clone()));
+        let cloud_sync_store = Arc::new(SqlCloudSyncStore::new(database.clone()));
         let plugin_state_dao = Arc::new(PluginStateDao::new(database.clone()));
         let task_dao = Arc::new(SqlTaskDao::new(database.clone()));
         let config_manager = Arc::new(ConfigManager::for_user_dir(
@@ -76,6 +79,7 @@ impl StorageContext {
             secure_store,
             paste_dao,
             paste_tag_dao,
+            cloud_sync_store,
             sync_runtime_info_dao,
             plugin_state_dao,
             task_dao,

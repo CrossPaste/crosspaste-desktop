@@ -9,6 +9,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crosspaste_crypto::{SecureKeyPair, TlsIdentity};
 use zeroize::Zeroizing;
@@ -24,7 +25,7 @@ pub fn encrypt_dir(user_dir: &Path) -> PathBuf {
 }
 
 /// How `secure.data` is protected on this platform.
-pub trait Protector {
+pub trait Protector: Send + Sync {
     /// `Ok(None)` when the data cannot be recovered on this machine (no key, wrong key); like
     /// Kotlin, a new identity is then generated. `Err` when the key store could not be asked at
     /// all (for example, access was denied); startup then stops and leaves the file alone, so a
@@ -68,7 +69,7 @@ pub fn load_or_create_tls_identity(
     )
 }
 
-fn acquire_identity_lock(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn acquire_identity_lock(path: &Path) -> io::Result<fs::File> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| {
             io::Error::new(
@@ -148,6 +149,12 @@ fn load_or_create_protected<T, E: std::fmt::Display>(
     Ok(value)
 }
 
+/// The protector for this platform, wrapped in an `Arc` for shared services such as
+/// [`crate::account::FileCloudContentKeyStore`].
+pub fn platform_protector_arc(app_instance_id: &str) -> io::Result<Arc<dyn Protector>> {
+    platform_protector(app_instance_id).map(Arc::from)
+}
+
 /// The protector for this platform.
 pub fn platform_protector(app_instance_id: &str) -> io::Result<Box<dyn Protector>> {
     #[cfg(target_os = "macos")]
@@ -217,7 +224,7 @@ pub mod keychain {
     use super::Protector;
 
     /// Seam over the system keychain so the lookup rules can be tested anywhere.
-    pub trait Keychain {
+    pub trait Keychain: Send + Sync {
         /// `Ok(None)` only when the item does not exist.
         fn get(&self, service: &str, account: &str) -> io::Result<Option<String>>;
         /// `Ok(false)` when the item already exists; it is left unchanged.
@@ -355,8 +362,8 @@ pub mod keychain {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::sync::Mutex;
 
     use crosspaste_crypto::secure_data;
 
@@ -584,7 +591,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeKeychain {
-        items: RefCell<HashMap<String, String>>,
+        items: Mutex<HashMap<String, String>>,
         denied: Vec<String>,
         /// Simulates another process adding this item between our read and our add.
         added_by_another: Option<(String, String)>,
@@ -595,21 +602,19 @@ mod tests {
             if self.denied.iter().any(|d| d == service) {
                 return Err(io::Error::other("denied"));
             }
-            Ok(self.items.borrow().get(service).cloned())
+            Ok(self.items.lock().unwrap().get(service).cloned())
         }
 
         fn add(&self, service: &str, _: &str, password: &str) -> io::Result<bool> {
             if self.denied.iter().any(|d| d == service) {
                 return Err(io::Error::other("denied"));
             }
+            let mut items = self.items.lock().unwrap();
             if let Some((other_service, other_password)) = &self.added_by_another
                 && other_service == service
             {
-                self.items
-                    .borrow_mut()
-                    .insert(service.to_string(), other_password.clone());
+                items.insert(service.to_string(), other_password.clone());
             }
-            let mut items = self.items.borrow_mut();
             if items.contains_key(service) {
                 return Ok(false);
             }
@@ -631,7 +636,8 @@ mod tests {
         let key = secure_data::generate_key();
         keychain
             .items
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .insert(service.to_string(), secure_data::key_to_string(&key));
         key
     }
@@ -642,11 +648,11 @@ mod tests {
         let protector = KeychainProtector::new("id", "user".into(), &keychain);
 
         let first = protector.protect(b"key pair").unwrap();
-        let password = keychain.items.borrow()[&write_service()].clone();
+        let password = keychain.items.lock().unwrap()[&write_service()].clone();
         let second = protector.protect(b"key pair").unwrap();
 
-        assert_eq!(keychain.items.borrow()[&write_service()], password);
-        assert_eq!(keychain.items.borrow().len(), 1);
+        assert_eq!(keychain.items.lock().unwrap()[&write_service()], password);
+        assert_eq!(keychain.items.lock().unwrap().len(), 1);
         assert_eq!(protector.unprotect(&first).unwrap().unwrap(), b"key pair");
         assert_eq!(protector.unprotect(&second).unwrap().unwrap(), b"key pair");
     }
@@ -677,13 +683,17 @@ mod tests {
         let keychain = FakeKeychain::default();
         keychain
             .items
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .insert(write_service(), "not a key".into());
         let protector = KeychainProtector::new("id", "user".into(), &keychain);
 
         assert_eq!(protector.unprotect(&[0; 48]).unwrap(), None);
         assert!(protector.protect(b"x").is_err());
-        assert_eq!(keychain.items.borrow()[&write_service()], "not a key");
+        assert_eq!(
+            keychain.items.lock().unwrap()[&write_service()],
+            "not a key"
+        );
     }
 
     #[test]
@@ -695,7 +705,7 @@ mod tests {
         let protector = KeychainProtector::new("id", "user".into(), &keychain);
         assert!(protector.unprotect(&[0; 48]).is_err());
         assert!(protector.protect(b"x").is_err());
-        assert!(keychain.items.borrow().is_empty());
+        assert!(keychain.items.lock().unwrap().is_empty());
     }
 
     #[cfg(debug_assertions)]
@@ -721,7 +731,7 @@ mod tests {
         let keychain = FakeKeychain::default();
         let production = service("PRODUCTION", "id");
         let key = stored_key(&keychain, &production);
-        let password = keychain.items.borrow()[&production].clone();
+        let password = keychain.items.lock().unwrap()[&production].clone();
         let data = secure_data::encrypt(&key, b"installed app key pair");
         let protector = KeychainProtector::new("id", "user".into(), &keychain);
 
@@ -731,11 +741,12 @@ mod tests {
         );
         protector.protect(b"new key pair").unwrap();
 
-        assert_eq!(keychain.items.borrow()[&production], password);
+        assert_eq!(keychain.items.lock().unwrap()[&production], password);
         assert!(
             keychain
                 .items
-                .borrow()
+                .lock()
+                .unwrap()
                 .contains_key(&service("DEVELOPMENT", "id"))
         );
     }

@@ -612,9 +612,9 @@ fn cumulative_size_scan_uses_consistent_snapshot_across_batches() {
         let mut first = 0_i64;
         for i in 1..=501_i64 {
             tx.execute(
-                "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteAppearItem, pasteCollection, pasteType, source, size, hash, createTime, pasteSearchContent, pasteState, remote)
-                 VALUES ('local', 0, NULL, '[]', 0, NULL, 1, ?1, ?2, '', 1, 0)",
-                params![format!("h-{i}"), i],
+                "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteAppearItem, pasteCollection, pasteType, source, size, hash, createTime, pasteSearchContent, pasteState, remote, pasteUuid)
+                 VALUES ('local', 0, NULL, '[]', 0, NULL, 1, ?1, ?2, '', 1, 0, ?3)",
+                params![format!("h-{i}"), i, format!("uuid-batch-{i}")],
             )
             .unwrap();
             if i == 1 {
