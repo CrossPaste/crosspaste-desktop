@@ -24,6 +24,7 @@ use crate::net::ws::WsSessionManager;
 use crate::sync::file_receive_destination::{FileReceiveDestination, discard_file_receive};
 use crate::sync::files_index::FilesIndex;
 use crate::sync::progress::{PasteSyncProgressManager, ProgressGuard};
+use crate::sync::remote_paste_ingest::{RemoteIngestDecision, RemoteOrigin, RemotePasteIngest};
 
 const MAX_DOWNLOADS: usize = 4;
 const CHUNKS_PER_DOWNLOAD: usize = 4;
@@ -129,11 +130,25 @@ impl FilePullService {
         let _ = self.progress.set(manager.clone());
     }
 
+    #[cfg(test)]
     pub(super) async fn download(
         &self,
         source: &FileSource,
         paste: PasteData,
         guard: Arc<OwnedMutexGuard<()>>,
+    ) -> Result<Option<PasteData>, String> {
+        let origin = RemoteOrigin::lan(paste.app_instance_id.clone(), None);
+        self.download_with_ingest(source, paste, guard, &origin, None)
+            .await
+    }
+
+    pub(super) async fn download_with_ingest(
+        &self,
+        source: &FileSource,
+        paste: PasteData,
+        guard: Arc<OwnedMutexGuard<()>>,
+        origin: &RemoteOrigin,
+        remote_ingest: Option<&Arc<RemotePasteIngest>>,
     ) -> Result<Option<PasteData>, String> {
         let Some(download) = self
             .claim(paste, Some(guard))
@@ -142,7 +157,8 @@ impl FilePullService {
         else {
             return Ok(None);
         };
-        self.download_claimed(source, download).await
+        self.download_claimed_with_ingest(source, download, origin, remote_ingest)
+            .await
     }
 
     pub(super) async fn claim_live(
@@ -210,10 +226,23 @@ impl FilePullService {
         })?
     }
 
+    #[cfg(test)]
     pub(super) async fn download_claimed(
         &self,
         source: &FileSource,
         claimed: ClaimedDownload,
+    ) -> Result<Option<PasteData>, String> {
+        let origin = RemoteOrigin::lan(claimed.paste.app_instance_id.clone(), None);
+        self.download_claimed_with_ingest(source, claimed, &origin, None)
+            .await
+    }
+
+    pub(super) async fn download_claimed_with_ingest(
+        &self,
+        source: &FileSource,
+        claimed: ClaimedDownload,
+        origin: &RemoteOrigin,
+        remote_ingest: Option<&Arc<RemotePasteIngest>>,
     ) -> Result<Option<PasteData>, String> {
         let slot = self
             .slots
@@ -272,7 +301,25 @@ impl FilePullService {
                 pull_whole_files(sessions, &peer, files, download, progress_manager).await?
             }
         };
+        let origin = origin.clone();
+        let remote_ingest = remote_ingest.cloned();
         tokio::task::spawn_blocking(move || {
+            if let Some(ingest) = remote_ingest
+                && matches!(
+                    ingest.check_before_file_finalize(download.paste.id, &origin),
+                    RemoteIngestDecision::Suppress(_)
+                )
+            {
+                let mut suppressed = download.paste.clone();
+                suppressed.id = remote_id;
+                download.landing.discard();
+                let _ = download
+                    .landing
+                    .cleanup
+                    .dao
+                    .receive_live_paste(&suppressed, false);
+                return Ok(None);
+            }
             match download
                 .files
                 .sync_files(&download.landing.directories)

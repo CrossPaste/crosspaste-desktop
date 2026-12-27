@@ -8,26 +8,36 @@ use crosspaste_core::platform::Platform;
 
 use super::*;
 
-fn make_paired(id: &str, state: DeviceConnectState) -> PairedDeviceViewModel {
-    PairedDeviceViewModel {
+fn make_paired(id: &str, state: DeviceConnectState) -> DeviceUiModel {
+    let lan_online = state == DeviceConnectState::Connected;
+    DeviceUiModel {
         app_instance_id: id.into(),
         device_id: format!("dev-{id}"),
         device_name: format!("Device {id}"),
         note_name: None,
         display_name: format!("Device {id}"),
-        user_name: "user".into(),
-        app_version: "3.0.0".into(),
         platform_kind: DevicePlatformKind::Macos,
         platform_display_name: "macOS".into(),
         platform_version: "15.0".into(),
         arch: "aarch64".into(),
-        connect_host_address: Some("192.168.1.2".into()),
-        port: 13129,
-        connect_state: state,
+        channel: DeviceTransportChannel::Lan,
+        online: lan_online,
+        lan_online,
+        cloud_online: false,
         allow_send: true,
         allow_receive: true,
-        version_relation: DeviceVersionRelation::EqualTo,
-        is_legacy_transport: false,
+        lan: Some(DeviceLanInfo {
+            user_name: "user".into(),
+            app_version: "3.0.0".into(),
+            connect_host_address: Some("192.168.1.2".into()),
+            port: 13129,
+            connect_state: state,
+            allow_send: true,
+            allow_receive: true,
+            version_relation: DeviceVersionRelation::EqualTo,
+            is_legacy_transport: false,
+        }),
+        cloud: None,
     }
 }
 
@@ -580,4 +590,250 @@ fn is_legacy_transport_only_true_when_connected_and_below_v4() {
             "non-connected state {state:?} with v4 must not flag legacy transport"
         );
     }
+}
+
+#[test]
+fn merge_device_ui_models_handles_lan_cloud_dual_self_exclusion_and_presence() {
+    use crosspaste_app::net::sync_api::VersionRelation;
+    use crosspaste_app::sync::{SyncRuntimeInfo, sync_state};
+
+    let make_lan =
+        |id: &str, dev_id: &str, name: &str, note: Option<&str>, plat: &str, state: i32| {
+            SyncRuntimeInfo {
+                app_instance_id: id.into(),
+                app_version: "3.0.0".into(),
+                user_name: "alice".into(),
+                device_id: dev_id.into(),
+                device_name: name.into(),
+                platform: Platform {
+                    name: plat.into(),
+                    arch: "arm64".into(),
+                    bit_mode: 64,
+                    version: "15.1".into(),
+                },
+                host_info_list: Vec::new(),
+                port: 13129,
+                note_name: note.map(Into::into),
+                connect_network_prefix_length: Some(24),
+                connect_host_address: Some("192.168.1.20".into()),
+                connect_state: state,
+                allow_send: false,
+                allow_receive: true,
+                create_time: 1,
+                modify_time: 1,
+            }
+        };
+
+    let lan_only = make_lan(
+        "lan-peer",
+        "dev-lan",
+        "Office Win",
+        None,
+        Platform::WINDOWS,
+        sync_state::CONNECTED,
+    );
+    let dual_lan = make_lan(
+        "dual-peer",
+        "dev-dual",
+        "iPhone LAN",
+        Some("My Phone"),
+        Platform::UNKNOWN_OS,
+        sync_state::DISCONNECTED,
+    );
+    let self_lan = make_lan(
+        "local-app",
+        "local-dev",
+        "This Mac",
+        None,
+        Platform::MACOS,
+        sync_state::CONNECTED,
+    );
+
+    let mut dual_cloud = CloudAccountDevice::from_wire_platform(
+        "dual-peer",
+        "cloud-dev-dual",
+        "iPhone Cloud",
+        "ios",
+        "18.2",
+        "arm64",
+    );
+    dual_cloud.last_seen_at = 1_700_000_000;
+    dual_cloud.is_owner = true;
+
+    let mut cloud_only = CloudAccountDevice::from_wire_platform(
+        "cloud-peer",
+        "cloud-dev-only",
+        "Travel iPad",
+        "ipados",
+        "18.1",
+        "arm64",
+    );
+    cloud_only.allow_receive = false;
+
+    let mut current_cloud = CloudAccountDevice::from_wire_platform(
+        "other-id",
+        "cloud-self",
+        "Self",
+        "macos",
+        "15.0",
+        "arm64",
+    );
+    current_cloud.is_current = true;
+
+    let cloud_state = CloudDevicesState {
+        devices: vec![dual_cloud, cloud_only, current_cloud],
+        link_state: CloudLinkState::Connected,
+        presence: HashSet::from(["dual-peer".to_owned(), "cloud-peer".to_owned()]),
+    };
+
+    let merged = merge_device_ui_models(
+        &[
+            (lan_only, VersionRelation::EqualTo, Some(4)),
+            (dual_lan, VersionRelation::EqualTo, Some(3)),
+            (self_lan, VersionRelation::EqualTo, Some(4)),
+        ],
+        &cloud_state,
+        "local-app",
+        "local-dev",
+    );
+
+    assert_eq!(merged.len(), 3);
+
+    // 1. Pure LAN peer
+    assert_eq!(merged[0].app_instance_id, "lan-peer");
+    assert_eq!(merged[0].channel, DeviceTransportChannel::Lan);
+    assert!(merged[0].online);
+    assert!(merged[0].lan_online);
+    assert!(!merged[0].cloud_online);
+    assert!(merged[0].lan.is_some());
+    assert!(merged[0].cloud.is_none());
+    assert!(merged[0].show_allow_send_control());
+
+    // 2. Dual peer: preserves LAN order & note_name, falls back to Cloud platform when LAN is Unknown,
+    //    stays online via cloud presence even though LAN is Disconnected.
+    assert_eq!(merged[1].app_instance_id, "dual-peer");
+    assert_eq!(merged[1].channel, DeviceTransportChannel::Dual);
+    assert_eq!(merged[1].display_name, "My Phone");
+    assert_eq!(merged[1].platform_kind, DevicePlatformKind::Iphone);
+    assert!(merged[1].is_apple());
+    assert!(merged[1].online);
+    assert!(!merged[1].lan_online);
+    assert!(merged[1].cloud_online);
+    assert!(!merged[1].allow_send); // inherits LAN allow_send
+    assert!(merged[1].lan.is_some());
+    assert!(merged[1].cloud.is_some());
+
+    // 3. Pure Cloud peer: `lan` is None, hides allowSend control, honors cloud allowReceive.
+    assert_eq!(merged[2].app_instance_id, "cloud-peer");
+    assert_eq!(merged[2].channel, DeviceTransportChannel::Cloud);
+    assert_eq!(merged[2].platform_kind, DevicePlatformKind::Ipad);
+    assert!(merged[2].is_apple());
+    assert!(merged[2].online);
+    assert!(!merged[2].lan_online);
+    assert!(merged[2].cloud_online);
+    assert!(merged[2].allow_send);
+    assert!(!merged[2].allow_receive);
+    assert!(!merged[2].show_allow_send_control());
+    assert!(merged[2].lan.is_none());
+    assert!(merged[2].cloud.is_some());
+
+    // Cloud presence does NOT mark peers online when CloudLinkState is not Connected.
+    let disconnected_cloud = CloudDevicesState {
+        link_state: CloudLinkState::Disconnected,
+        ..cloud_state
+    };
+    let merged_offline = merge_device_ui_models(&[], &disconnected_cloud, "local-app", "local-dev");
+    assert_eq!(merged_offline.len(), 2);
+    assert!(merged_offline.iter().all(|d| !d.online && !d.cloud_online));
+}
+
+#[test]
+fn sticky_groups_and_origin_resolution_work_for_cloud_and_dual_models() {
+    let mut groups = StickyDeviceGroups::default();
+
+    let cloud_online = DeviceUiModel {
+        app_instance_id: "cloud-on".into(),
+        device_id: "dev-cloud-on".into(),
+        device_name: "Cloud Phone".into(),
+        note_name: None,
+        display_name: "Cloud Phone".into(),
+        platform_kind: DevicePlatformKind::Android,
+        platform_display_name: "Android".into(),
+        platform_version: "15".into(),
+        arch: "arm64".into(),
+        channel: DeviceTransportChannel::Cloud,
+        online: true,
+        lan_online: false,
+        cloud_online: true,
+        allow_send: true,
+        allow_receive: true,
+        lan: None,
+        cloud: Some(DeviceCloudInfo {
+            cloud_device_id: "cd-1".into(),
+            last_seen_at: 100,
+            is_owner: false,
+            allow_receive: true,
+        }),
+    };
+    let mut cloud_offline = cloud_online.clone();
+    cloud_offline.app_instance_id = "cloud-off".into();
+    cloud_offline.display_name = "Offline Cloud".into();
+    cloud_offline.online = false;
+    cloud_offline.cloud_online = false;
+
+    let mut dual_cloud_up_lan_down = make_paired("dual-1", DeviceConnectState::Disconnected);
+    dual_cloud_up_lan_down.channel = DeviceTransportChannel::Dual;
+    dual_cloud_up_lan_down.cloud_online = true;
+    dual_cloud_up_lan_down.online = true;
+    dual_cloud_up_lan_down.display_name = "Work Laptop".into();
+
+    let (online, offline) = groups.partition(vec![
+        cloud_online.clone(),
+        cloud_offline.clone(),
+        dual_cloud_up_lan_down.clone(),
+    ]);
+    assert_eq!(
+        online
+            .iter()
+            .map(|d| d.app_instance_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cloud-on", "dual-1"]
+    );
+    assert_eq!(
+        offline
+            .iter()
+            .map(|d| d.app_instance_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cloud-off"]
+    );
+
+    let local = LocalDeviceViewModel {
+        app_instance_id: "local-mac".into(),
+        device_name: "Studio Mac".into(),
+        user_name: "alice".into(),
+        app_version: "3.0.0".into(),
+        device_id: "dev-local".into(),
+        platform_kind: DevicePlatformKind::Macos,
+        platform_display_name: "macOS".into(),
+        platform_version: "15.0".into(),
+        arch: "arm64".into(),
+        port: 13129,
+    };
+    let all = vec![cloud_online, dual_cloud_up_lan_down];
+    assert_eq!(
+        resolve_origin_device_display_name("local-mac", &local, &all).as_deref(),
+        Some("Studio Mac")
+    );
+    assert_eq!(
+        resolve_origin_device_display_name("cloud-on", &local, &all).as_deref(),
+        Some("Cloud Phone")
+    );
+    assert_eq!(
+        resolve_origin_device_display_name("dual-1", &local, &all).as_deref(),
+        Some("Work Laptop")
+    );
+    assert_eq!(
+        resolve_origin_device_display_name("unknown", &local, &all),
+        None
+    );
 }

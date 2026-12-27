@@ -15,7 +15,6 @@ mod icon_saver;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -33,7 +32,7 @@ use tokio::time::{Instant, sleep};
 use tracing::{debug, error, info, warn};
 
 use crate::config::ContentTypeFlags;
-use crate::ports::{RemotePasteSink, SyncPeerCatalog};
+use crate::ports::RemotePasteSink;
 
 use super::capture_policy::{
     APPLE_UNIVERSAL_CLIPBOARD_ID, ClipboardCaptureDecision, ClipboardCapturePolicy,
@@ -103,7 +102,6 @@ pub struct PasteboardService {
     /// Conflated one-slot queue for incoming remote pastes (Kotlin `Channel.CONFLATED`).
     remote_write_slot: Mutex<Option<PasteData>>,
     remote_write_notify: Notify,
-    peer_catalog: Option<Arc<dyn SyncPeerCatalog>>,
     config_manager: OnceLock<Arc<crate::config::ConfigManager>>,
     state_manager: OnceLock<Arc<crate::state::StateManager>>,
     icon_saver: Option<Arc<SourceIconSaver>>,
@@ -208,7 +206,6 @@ impl PasteboardService {
             last_own_write: Mutex::new(None),
             remote_write_slot: Mutex::new(None),
             remote_write_notify: Notify::new(),
-            peer_catalog: None,
             config_manager: OnceLock::new(),
             state_manager: OnceLock::new(),
             icon_saver: None,
@@ -219,11 +216,6 @@ impl PasteboardService {
             change_notify: Arc::new(Notify::new()),
             change_watcher: Mutex::new(None),
         }
-    }
-
-    pub fn with_sync_manager<C: SyncPeerCatalog + 'static>(mut self, manager: Arc<C>) -> Self {
-        self.peer_catalog = Some(manager);
-        self
     }
 
     pub fn with_config_manager(self, manager: Arc<crate::config::ConfigManager>) -> Self {
@@ -764,7 +756,6 @@ impl PasteboardService {
                         p.read_clipboard_dword(format_name)
                     })
                 },
-                || self.non_apple_sync_targets(),
                 |rule_id| {
                     if rule_id == APPLE_UNIVERSAL_CLIPBOARD_ID {
                         debug!("Universal Clipboard content");
@@ -831,13 +822,6 @@ impl PasteboardService {
                 }
             }
         }))
-    }
-
-    fn non_apple_sync_targets(&self) -> HashSet<String> {
-        let Some(catalog) = &self.peer_catalog else {
-            return HashSet::new();
-        };
-        catalog.non_apple_peer_ids()
     }
 
     async fn resolve_source(&self, first_change: bool) -> Option<ActiveApp> {

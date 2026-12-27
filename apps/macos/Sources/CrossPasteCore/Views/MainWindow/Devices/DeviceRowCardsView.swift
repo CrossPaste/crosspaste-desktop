@@ -91,7 +91,7 @@ struct LocalDeviceRowCard: View {
 struct PairedDeviceRowCard: View {
     @ObservedObject var localeStore: LocaleStore
     @ObservedObject var devicesStore: DevicesStore
-    let device: PairedDeviceViewModel
+    let device: DeviceUiModel
     let isClickable: Bool
     let onClick: (() -> Void)?
 
@@ -102,7 +102,7 @@ struct PairedDeviceRowCard: View {
     @State private var holdTask: Task<Void, Never>?
 
     private var rawConnecting: Bool {
-        isManuallyRefreshing || device.connectState == .connecting
+        isManuallyRefreshing || device.lan?.connectState == .connecting
     }
 
     var body: some View {
@@ -130,7 +130,7 @@ struct PairedDeviceRowCard: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
 
-                    if device.isLegacyTransport {
+                    if device.lan?.isLegacyTransport == true {
                         let hintText = localeStore.t("legacy_transport_upgrade_hint")
                         HStack(spacing: 4) {
                             CrossPasteIconView(.warning, size: 12)
@@ -323,7 +323,7 @@ struct SyncStateVisual {
     let tag: SyncStateTagStyle
 
     static func resolve(
-        device: PairedDeviceViewModel,
+        device: DeviceUiModel,
         connecting: Bool,
         theme: CrossPasteTheme
     ) -> SyncStateVisual {
@@ -338,8 +338,7 @@ struct SyncStateVisual {
                 )
             )
         }
-        switch device.connectState {
-        case .connected:
+        if device.online {
             if device.allowSend && device.allowReceive {
                 return SyncStateVisual(
                     iconColor: theme.successColor,
@@ -381,16 +380,8 @@ struct SyncStateVisual {
                     )
                 )
             }
-        case .disconnected:
-            return SyncStateVisual(
-                iconColor: theme.error,
-                tag: SyncStateTagStyle(
-                    labelKey: "sync_status_disconnected",
-                    containerColor: theme.errorContainer,
-                    contentColor: theme.onErrorContainer,
-                    icon: .linkOff
-                )
-            )
+        }
+        switch device.lan?.connectState {
         case .unmatched:
             return SyncStateVisual(
                 iconColor: theme.warningColor,
@@ -431,6 +422,16 @@ struct SyncStateVisual {
                     icon: .autorenew
                 )
             )
+        case .connected, .disconnected, .none:
+            return SyncStateVisual(
+                iconColor: theme.error,
+                tag: SyncStateTagStyle(
+                    labelKey: "sync_status_disconnected",
+                    containerColor: theme.errorContainer,
+                    contentColor: theme.onErrorContainer,
+                    icon: .linkOff
+                )
+            )
         }
     }
 }
@@ -462,7 +463,7 @@ struct SyncStateTagView: View {
 
 struct DeviceActionButtonView: View {
     @ObservedObject var localeStore: LocaleStore
-    let device: PairedDeviceViewModel
+    let device: DeviceUiModel
     let connecting: Bool
     let tagStyle: SyncStateTagStyle
     let onRefresh: () -> Void
@@ -472,34 +473,36 @@ struct DeviceActionButtonView: View {
     @Environment(\.crossPasteTheme) private var theme
 
     var body: some View {
-        switch device.connectState {
-        case .connecting, .disconnected:
-            CircleIconActionButton(
-                icon: .refresh,
-                containerColor: tagStyle.containerColor,
-                contentColor: tagStyle.contentColor,
-                helpText: localeStore.t("refresh"),
-                spinning: connecting,
-                action: onRefresh
-            )
-        case .unverified:
-            CircleIconActionButton(
-                icon: .link,
-                containerColor: theme.primaryContainer,
-                contentColor: theme.onPrimaryContainer,
-                helpText: localeStore.t("pair"),
-                action: onPair
-            )
-        case .incompatible where device.versionRelation == .lowerThan:
-            CircleIconActionButton(
-                icon: .upgrade,
-                containerColor: theme.tertiaryContainer,
-                contentColor: theme.onTertiaryContainer,
-                helpText: localeStore.t("upgrade"),
-                action: onUpgrade
-            )
-        default:
-            EmptyView()
+        if let lan = device.lan {
+            switch lan.connectState {
+            case .connecting, .disconnected:
+                CircleIconActionButton(
+                    icon: .refresh,
+                    containerColor: tagStyle.containerColor,
+                    contentColor: tagStyle.contentColor,
+                    helpText: localeStore.t("refresh"),
+                    spinning: connecting,
+                    action: onRefresh
+                )
+            case .unverified:
+                CircleIconActionButton(
+                    icon: .link,
+                    containerColor: theme.primaryContainer,
+                    contentColor: theme.onPrimaryContainer,
+                    helpText: localeStore.t("pair"),
+                    action: onPair
+                )
+            case .incompatible where lan.versionRelation == .lowerThan:
+                CircleIconActionButton(
+                    icon: .upgrade,
+                    containerColor: theme.tertiaryContainer,
+                    contentColor: theme.onTertiaryContainer,
+                    helpText: localeStore.t("upgrade"),
+                    action: onUpgrade
+                )
+            default:
+                EmptyView()
+            }
         }
     }
 }

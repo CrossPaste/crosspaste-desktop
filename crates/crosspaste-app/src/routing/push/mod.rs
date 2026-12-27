@@ -23,6 +23,7 @@ use super::paste::PasteRouting;
 use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
 use crate::net::response::{fail_response, fail_response_with, success_json, success_response};
 use crate::sync::push_session_manager::PushSessionManager;
+use crate::sync::remote_paste_ingest::RemoteOrigin;
 
 pub(super) fn push_routes() -> Router<Arc<PasteRouting>> {
     Router::new()
@@ -31,12 +32,15 @@ pub(super) fn push_routes() -> Router<Arc<PasteRouting>> {
         .route(ICON_PUSH_PATH, post(upload_icon))
 }
 
-pub(super) async fn prepare(
+pub(super) async fn prepare_with_origin(
     sessions: Arc<PushSessionManager>,
     paste: PasteData,
+    origin: RemoteOrigin,
     seen: BTreeSet<String>,
 ) -> Response {
-    match tokio::task::spawn_blocking(move || sessions.prepare_with_seen(paste, seen)).await {
+    match tokio::task::spawn_blocking(move || sessions.prepare_with_origin(paste, origin, seen))
+        .await
+    {
         Ok(Ok(response)) => success_json(response),
         Ok(Err(code)) => fail_response(code),
         Err(error) => {

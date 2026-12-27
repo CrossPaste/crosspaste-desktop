@@ -776,16 +776,13 @@ async fn universal_clipboard_narrows_sync_targets_to_non_apple_peers() {
     ));
     let producer = Arc::new(TransferableProducer::new(plugins));
     let pasteboard = Arc::new(FakePasteboard::default());
-    let service = Arc::new(
-        PasteboardService::new(
-            pasteboard.clone(),
-            consumer,
-            producer,
-            DesktopSourceExclusionService::new("[]", "[]"),
-            RECORD_PRE_LAUNCH,
-        )
-        .with_sync_manager(manager.clone()),
-    );
+    let service = Arc::new(PasteboardService::new(
+        pasteboard.clone(),
+        consumer,
+        producer,
+        DesktopSourceExclusionService::new("[]", "[]"),
+        RECORD_PRE_LAUNCH,
+    ));
 
     {
         let mut state = pasteboard.state.lock().unwrap();
@@ -796,10 +793,6 @@ async fn universal_clipboard_narrows_sync_targets_to_non_apple_peers() {
         });
     }
 
-    assert_eq!(
-        service.non_apple_sync_targets(),
-        HashSet::from(["pixel".to_owned()])
-    );
     let task = service.poll_pasteboard(false).await.unwrap();
     task.await.unwrap();
     assert_eq!(dao.get_paste_data_list(10).unwrap().len(), 1);

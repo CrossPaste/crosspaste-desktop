@@ -208,10 +208,10 @@ public struct DeviceDetailPageView: View {
                             onClick: nil
                         )
 
-                        if device.versionRelation != .equalTo {
+                        if let lan = device.lan, lan.versionRelation != .equalTo {
                             IncompatibleDeviceSection(
                                 localeStore: localeStore,
-                                versionRelation: device.versionRelation
+                                versionRelation: lan.versionRelation
                             )
                         }
 
@@ -245,15 +245,21 @@ public struct DeviceDetailPageView: View {
         }
     }
 
-    private func pairedInfoRows(for device: PairedDeviceViewModel) -> [(String, String)] {
+    private func pairedInfoRows(for device: DeviceUiModel) -> [(String, String)] {
         let unknown = localeStore.t("unknown")
+        guard let lan = device.lan else {
+            return [
+                (localeStore.t("device_id"), device.deviceId),
+                (localeStore.t("arch"), device.arch),
+            ]
+        }
         return [
-            (localeStore.t("app_version"), device.appVersion),
-            (localeStore.t("user_name"), device.userName),
+            (localeStore.t("app_version"), lan.appVersion),
+            (localeStore.t("user_name"), lan.userName),
             (localeStore.t("device_id"), device.deviceId),
             (localeStore.t("arch"), device.arch),
-            (localeStore.t("connect_host"), device.connectHostAddress ?? unknown),
-            (localeStore.t("port"), device.port == 0 ? unknown : String(device.port)),
+            (localeStore.t("connect_host"), lan.connectHostAddress ?? unknown),
+            (localeStore.t("port"), lan.port == 0 ? unknown : String(lan.port)),
         ]
     }
 }

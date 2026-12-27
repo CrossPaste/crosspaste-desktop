@@ -272,7 +272,7 @@ private struct AddDeviceSheet: View {
 private struct EditNoteSheet: View {
     @ObservedObject var localeStore: LocaleStore
     @ObservedObject var devicesStore: DevicesStore
-    let device: PairedDeviceViewModel
+    let device: DeviceUiModel
     let onDismiss: () -> Void
     @Environment(\.crossPasteTheme) private var theme
 
@@ -281,7 +281,7 @@ private struct EditNoteSheet: View {
     init(
         localeStore: LocaleStore,
         devicesStore: DevicesStore,
-        device: PairedDeviceViewModel,
+        device: DeviceUiModel,
         onDismiss: @escaping () -> Void
     ) {
         self.localeStore = localeStore
@@ -350,7 +350,7 @@ private struct EditNoteSheet: View {
 private struct RemoveDeviceSheet: View {
     @ObservedObject var localeStore: LocaleStore
     @ObservedObject var devicesStore: DevicesStore
-    let device: PairedDeviceViewModel
+    let device: DeviceUiModel
     let onDismiss: () -> Void
     @Environment(\.crossPasteTheme) private var theme
 
@@ -396,7 +396,7 @@ private struct RemoveDeviceSheet: View {
 struct PairingV3TrustDeviceSheet: View {
     @ObservedObject var localeStore: LocaleStore
     @ObservedObject var devicesStore: DevicesStore
-    let device: PairedDeviceViewModel
+    let device: DeviceUiModel
     var dismissNonce: Int = 0
     @Environment(\.crossPasteTheme) private var theme
 

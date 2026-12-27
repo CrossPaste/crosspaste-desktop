@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Peer platform. `name` is a wire value compared across versions; never rename it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Platform {
     pub name: String,
@@ -23,6 +23,54 @@ impl Platform {
 
     /// Xcode 27.2's iPhone Duo device profile modelIdentifier, reported in `arch` on iOS.
     pub const IPHONE_DUO_MODEL: &'static str = "iPhone19,4";
+
+    /// Constructs a family-level [`Platform`] carrying only its canonical platform `name`
+    /// (for platform matching and target-exclusion sets).
+    pub fn named(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            arch: String::new(),
+            bit_mode: 0,
+            version: String::new(),
+        }
+    }
+
+    /// Normalizes both LAN wire names (`Platform::MACOS`, `Platform::IPHONE`, `Platform::IPAD`)
+    /// and cloud registration tokens (`"macos"`, `"ios"`, `"ipados"`, `"chrome_extension"`, ...)
+    /// into a canonical lowercase token for cross-channel platform matching.
+    pub fn normalize_token(raw: &str) -> String {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "macos" | "mac" | "darwin" => "macos".to_owned(),
+            "windows" | "win" | "win32" => "windows".to_owned(),
+            "linux" => "linux".to_owned(),
+            "iphone" | "ios" => "iphone".to_owned(),
+            "ipad" | "ipados" => "ipad".to_owned(),
+            "android" => "android".to_owned(),
+            "harmonyos" | "harmony" => "harmonyos".to_owned(),
+            "chromeextension" | "chrome_extension" | "chrome-extension" | "chrome" => {
+                "chromeextension".to_owned()
+            }
+            other => other.to_owned(),
+        }
+    }
+
+    /// Maps a cloud or LAN wire platform label (such as `"ios"`, `"macos"`, `"windows"`,
+    /// `"linux"`, `"android"`, `"ipad"`, `"harmonyos"`, `"chrome"`) into a [`Platform`] with
+    /// canonical wire `name`.
+    pub fn from_wire_name(raw: &str) -> Self {
+        let canonical = match Self::normalize_token(raw).as_str() {
+            "macos" => Self::MACOS,
+            "windows" => Self::WINDOWS,
+            "linux" => Self::LINUX,
+            "iphone" => Self::IPHONE,
+            "ipad" => Self::IPAD,
+            "android" => Self::ANDROID,
+            "harmonyos" => Self::HARMONY,
+            "chromeextension" => Self::CHROME_EXTENSION,
+            _ => Self::UNKNOWN_OS,
+        };
+        Self::named(canonical)
+    }
 
     /// UI name; only macOS differs from the wire value.
     pub fn display_name(&self) -> &str {
