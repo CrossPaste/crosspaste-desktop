@@ -301,13 +301,27 @@ impl SqlCloudOutboxDao {
     pub fn delete(&self, account_id: &str, paste_uuid: &str) -> Result<()> {
         require_non_blank(account_id, "account_id")?;
         require_non_blank(paste_uuid, "paste_uuid")?;
-        self.database.write_connection().execute(
+        delete_in_conn(&self.database.write_connection(), account_id, paste_uuid)
+    }
+
+    /// Deletes any non-`DELETE` outbox row (`UPSERT` / `PATCH_MANIFEST`) for
+    /// `(account_id, paste_uuid)` inside an `IMMEDIATE` transaction (used after an in-place local
+    /// content edit so stale pre-edit recipients are not merged on a subsequent retarget).
+    /// Existing `DELETE` rows are preserved.
+    pub fn cancel_non_delete(&self, account_id: &str, paste_uuid: &str) -> Result<bool> {
+        require_non_blank(account_id, "account_id")?;
+        require_non_blank(paste_uuid, "paste_uuid")?;
+        let mut conn = self.database.write_connection();
+        let tx = immediate(&mut conn)?;
+        let changed = tx.execute(
             "DELETE FROM CloudOutboxEntity
              WHERE accountId = ?1
-               AND pasteUuid = ?2",
+               AND pasteUuid = ?2
+               AND operation != 'DELETE'",
             params![account_id, paste_uuid],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(changed > 0)
     }
 
     pub fn delete_by_id(&self, id: i64) -> Result<()> {
@@ -416,6 +430,31 @@ pub(super) fn enqueue_in_conn(
         ],
     )?;
     get_by_id_in_conn(conn, existing.id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
+
+pub(super) fn complete_in_flight_in_conn(
+    conn: &Connection,
+    id: i64,
+    expected_version: i64,
+) -> Result<bool> {
+    let changed = conn.execute(
+        "DELETE FROM CloudOutboxEntity
+         WHERE id = ?1
+           AND status = 'IN_FLIGHT'
+           AND version = ?2",
+        params![id, expected_version],
+    )?;
+    Ok(changed > 0)
+}
+
+pub(super) fn delete_in_conn(conn: &Connection, account_id: &str, paste_uuid: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM CloudOutboxEntity
+         WHERE accountId = ?1
+           AND pasteUuid = ?2",
+        params![account_id, paste_uuid],
+    )?;
+    Ok(())
 }
 
 pub(super) fn delete_by_account_in_conn(conn: &Connection, account_id: &str) -> Result<()> {

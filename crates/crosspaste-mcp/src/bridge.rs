@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crosspaste_core::app_info::AppInfo;
+use crosspaste_core::paste::PasteData;
 use crosspaste_platform::image::ImageWriter;
 use crosspaste_storage::paste::{SqlPasteDao, SqlPasteTagDao};
 use crosspaste_storage::path::UserDataPathProvider;
@@ -27,6 +28,14 @@ pub trait McpAppBridge: Send + Sync {
 
     /// Wakes the background delete-task drainer after a paste is soft-deleted.
     fn on_paste_deleted(&self) {}
+
+    /// Notifies the host of the explicitly user-deleted [`PasteData`] so cloud sync can record a
+    /// delete tombstone and propagate `DELETE`.
+    fn on_paste_deleted_data(&self, _paste: &PasteData) {}
+
+    /// Notifies the host when a paste's content was edited in place so pending cloud outbox items
+    /// can be cancelled.
+    fn on_paste_content_edited(&self, _paste_id: i64) {}
 
     /// Schedules an OpenGraph preview refresh after a URL paste's URL changes.
     fn on_url_paste_edited(&self, _paste_id: i64) {}

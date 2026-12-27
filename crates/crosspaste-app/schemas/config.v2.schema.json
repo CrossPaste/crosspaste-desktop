@@ -164,6 +164,14 @@
           "type": "boolean",
           "default": true
         },
+        "enableCloudSync": {
+          "type": "boolean",
+          "default": true
+        },
+        "enableCloudHistoryBackup": {
+          "type": "boolean",
+          "default": false
+        },
         "contentTypes": {
           "type": "object",
           "additionalProperties": true,

@@ -22,6 +22,7 @@ use crate::mcp_bridge::AppMcpBridge;
 use crate::paste::AppPluginPasteSink;
 use crate::pid_file::DesktopPidFileService;
 use crate::platform_utils::platform;
+use crate::sync::cloud::CloudSyncOutboundBridge;
 
 use super::LaunchMode;
 use super::paste::PasteSubsystem;
@@ -42,6 +43,7 @@ pub(super) struct ControlSubsystem {
 }
 
 impl ControlSubsystem {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         bootstrap: &Bootstrap,
         app_info: &AppInfo,
@@ -49,6 +51,7 @@ impl ControlSubsystem {
         paste: &PasteSubsystem,
         sync: &SyncSubsystem,
         cloud_session: Arc<CloudSession>,
+        cloud_bridge: Arc<dyn CloudSyncOutboundBridge>,
         image_writer: Arc<dyn ImageWriter>,
     ) -> Self {
         let plugin_environment =
@@ -88,9 +91,11 @@ impl ControlSubsystem {
 
         let mcp_bridge = Arc::new(AppMcpBridge::new(
             sync.paste_sender(storage),
+            storage.paste_dao.clone(),
             storage.config_manager.clone(),
             paste.open_graph_scheduler.clone(),
             paste.clean_scheduler.drain_notifier(),
+            Some(cloud_bridge.clone()),
         ));
         let mcp_server = Arc::new(DesktopMcpServer::new(
             i32::from(bootstrap.config.mcp.port),
@@ -131,6 +136,7 @@ impl ControlSubsystem {
             user_data_path_provider: storage.user_data_path_provider.clone(),
             image_writer,
             image_transcode_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            cloud_bridge: Some(cloud_bridge),
         };
         let plugin_router_state = PluginRouterState {
             app_info: app_info.clone(),

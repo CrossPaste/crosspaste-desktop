@@ -347,6 +347,12 @@ pub fn apply_cli_config_set(
             cfg.sync.enable_remote_show_pairing_code =
                 parse_bool(raw_value).ok_or_else(|| bad(key))?;
         }
+        "sync.enableCloudSync" => {
+            cfg.sync.enable_cloud_sync = parse_bool(raw_value).ok_or_else(|| bad(key))?;
+        }
+        "sync.enableCloudHistoryBackup" => {
+            cfg.sync.enable_cloud_history_backup = parse_bool(raw_value).ok_or_else(|| bad(key))?;
+        }
         "sync.contentTypes.text" => {
             cfg.sync.content_types.text = parse_bool(raw_value).ok_or_else(|| bad(key))?;
         }
@@ -591,6 +597,8 @@ fn is_known_canonical_key(key: &str) -> bool {
             | "sync.enableAutoPastePull"
             | "sync.enableAutoPullWriteClipboard"
             | "sync.enableRemoteShowPairingCode"
+            | "sync.enableCloudSync"
+            | "sync.enableCloudHistoryBackup"
             | "sync.contentTypes.text"
             | "sync.contentTypes.url"
             | "sync.contentTypes.html"

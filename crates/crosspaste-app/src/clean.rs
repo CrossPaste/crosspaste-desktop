@@ -426,6 +426,7 @@ type PendingDeleteHandles = HashMap<i64, Vec<(u64, AbortHandle)>>;
 pub struct DelayedDeleteCoordinator {
     paste_dao: Arc<SqlPasteDao>,
     task_dao: Arc<SqlTaskDao>,
+    cloud_bridge: Arc<std::sync::OnceLock<Arc<dyn crate::sync::cloud::CloudSyncOutboundBridge>>>,
     next_token: std::sync::atomic::AtomicU64,
     pending: Arc<StdMutex<PendingDeleteHandles>>,
 }
@@ -435,9 +436,17 @@ impl DelayedDeleteCoordinator {
         Self {
             paste_dao,
             task_dao,
+            cloud_bridge: Arc::new(std::sync::OnceLock::new()),
             next_token: std::sync::atomic::AtomicU64::new(1),
             pending: Arc::new(StdMutex::new(HashMap::new())),
         }
+    }
+
+    pub fn attach_cloud_bridge(
+        &self,
+        cloud_bridge: Arc<dyn crate::sync::cloud::CloudSyncOutboundBridge>,
+    ) {
+        let _ = self.cloud_bridge.set(cloud_bridge);
     }
 
     /// Resumes any pending delayed-delete tasks left in `PREPARING`/`EXECUTING` across restarts.
@@ -532,6 +541,7 @@ impl DelayedDeleteCoordinator {
         let pending_map = self.pending.clone();
         let paste_dao = self.paste_dao.clone();
         let task_dao = self.task_dao.clone();
+        let cloud_bridge = self.cloud_bridge.clone();
         // Hold `self.pending` while spawning + inserting so a zero-delay task cannot complete and
         // run its cleanup before its `(token, AbortHandle)` entry is recorded.
         let mut pending = self
@@ -550,7 +560,10 @@ impl DelayedDeleteCoordinator {
                         .claim_delayed_delete_task(task_id, paste_id)
                         .unwrap_or(false);
                 if owns_cleanup {
-                    if let Ok(Some(_)) = paste_dao.get_delete_paste_data(paste_id) {
+                    if let Ok(Some(paste)) = paste_dao.get_delete_paste_data(paste_id) {
+                        if let Some(bridge) = cloud_bridge.get() {
+                            bridge.on_user_delete_paste(&paste);
+                        }
                         let _ = paste_dao.delete_paste_data(paste_id);
                     }
                     let _ = task_dao.success_task(task_id, None);

@@ -247,6 +247,10 @@ pub struct SyncConfig {
     pub enable_auto_pull_write_clipboard: bool,
     #[serde(default = "default_true")]
     pub enable_remote_show_pairing_code: bool,
+    #[serde(default = "default_true")]
+    pub enable_cloud_sync: bool,
+    #[serde(default)]
+    pub enable_cloud_history_backup: bool,
     #[serde(default)]
     pub content_types: ContentTypesConfig,
     #[serde(default)]
@@ -659,6 +663,8 @@ impl Default for SyncConfig {
             enable_auto_paste_pull: true,
             enable_auto_pull_write_clipboard: false,
             enable_remote_show_pairing_code: true,
+            enable_cloud_sync: true,
+            enable_cloud_history_backup: false,
             content_types: ContentTypesConfig::default(),
             file_size_limit: SyncFileSizeLimitConfig::default(),
             max_non_file_paste_size_mib: default_max_non_file_paste_size(),

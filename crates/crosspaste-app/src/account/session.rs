@@ -433,6 +433,21 @@ impl CloudSession {
         self.snapshot_tx.borrow().clone()
     }
 
+    pub fn app_info(&self) -> &AppInfo {
+        &self.app_info
+    }
+
+    pub fn client_base_url(&self) -> &str {
+        self.client.base_url()
+    }
+
+    pub fn current_account_id(&self) -> Option<String> {
+        match &self.snapshot_tx.borrow().state {
+            CloudSessionState::SignedIn { account_id, .. } => Some(account_id.clone()),
+            CloudSessionState::SignedOut => None,
+        }
+    }
+
     pub fn content_key_store(&self) -> &Arc<dyn CloudContentKeyStore> {
         &self.content_key_store
     }
@@ -548,6 +563,7 @@ impl CloudSession {
                     code: Some("unexpected_response".to_owned()),
                     message: None,
                     retry_after_seconds: None,
+                    ..CloudFailure::default()
                 });
             }
         };
@@ -617,6 +633,7 @@ impl CloudSession {
                     entitlement_ends_at: None,
                     entitlements: Vec::new(),
                     entitlements_known: false,
+                    entitlement_resolved: true,
                     quota: verified.token.quota,
                     used_bytes: 0,
                 };
@@ -1112,7 +1129,7 @@ impl CloudSession {
             plugin_id: plugin_id.clone(),
         };
         let fetched = self
-            .with_access_token(&pinned, true, |access_token| {
+            .with_access_token_pinned(&pinned, true, |access_token| {
                 let client = Arc::clone(&self.client);
                 let request = request.clone();
                 async move { client.issue_plugin_assertion(&access_token, &request).await }
@@ -1134,6 +1151,7 @@ impl CloudSession {
                 code: Some("bad_response".to_owned()),
                 message: Some("invalid plugin assertion response payload".to_owned()),
                 retry_after_seconds: None,
+                ..CloudFailure::default()
             });
         }
 
@@ -1192,7 +1210,7 @@ impl CloudSession {
             };
         };
         let result = self
-            .with_access_token(&pinned, true, |token| {
+            .with_access_token_pinned(&pinned, true, |token| {
                 let client = Arc::clone(&self.client);
                 async move { client.get_account(&token).await }
             })
@@ -1227,7 +1245,7 @@ impl CloudSession {
         }
 
         let fetched = self
-            .with_access_token(&pinned, true, |token| {
+            .with_access_token_pinned(&pinned, true, |token| {
                 let client = Arc::clone(&self.client);
                 async move { client.get_content_key(&token).await }
             })
@@ -1252,6 +1270,7 @@ impl CloudSession {
                 code: Some("bad_response".to_owned()),
                 message: Some("invalid cloud content key payload".to_owned()),
                 retry_after_seconds: None,
+                ..CloudFailure::default()
             });
         };
 
@@ -1309,7 +1328,7 @@ impl CloudSession {
                 code: "no_session".into(),
             };
         };
-        self.with_access_token(&pinned, true, |token| {
+        self.with_access_token_pinned(&pinned, true, |token| {
             let client = Arc::clone(&self.client);
             async move { client.get_devices(&token).await }
         })
@@ -1325,7 +1344,7 @@ impl CloudSession {
         };
         let target_id = device_id.to_owned();
         let removed = self
-            .with_access_token(&pinned, true, |token| {
+            .with_access_token_pinned(&pinned, true, |token| {
                 let client = Arc::clone(&self.client);
                 let target_id = target_id.clone();
                 async move { client.remove_device(&token, &target_id).await }
@@ -1361,7 +1380,7 @@ impl CloudSession {
             };
         };
         let deleted = self
-            .with_access_token(&pinned, true, |token| {
+            .with_access_token_pinned(&pinned, true, |token| {
                 let client = Arc::clone(&self.client);
                 async move { client.delete_account(&token).await }
             })
@@ -1391,9 +1410,24 @@ impl CloudSession {
         CloudResult::Ok(())
     }
 
+    /// Runs an authenticated request with the current session's cached JWT (pinned to the
+    /// originating session epoch), retrying once on HTTP 401 after a forced single-flight refresh.
+    pub async fn with_access_token<T, F, Fut>(self: &Arc<Self>, op: F) -> CloudResult<T>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = CloudResult<T>>,
+    {
+        let Some(pinned) = self.current_pinned_session().await else {
+            return CloudResult::SignedOut {
+                code: "no_session".into(),
+            };
+        };
+        self.with_access_token_pinned(&pinned, true, op).await
+    }
+
     /// Runs an authenticated request with cached JWT pinned to `pinned`, retrying once on HTTP
     /// 401 after a forced token refresh for that same originating session.
-    async fn with_access_token<T, F, Fut>(
+    async fn with_access_token_pinned<T, F, Fut>(
         self: &Arc<Self>,
         pinned: &PinnedSession,
         notice_on_removal: bool,
@@ -1636,6 +1670,7 @@ impl CloudSession {
                         entitlement_ends_at: preserved_ends_at,
                         entitlements: previous.entitlements,
                         entitlements_known: previous.entitlements_known,
+                        entitlement_resolved: true,
                         quota: token.quota,
                         used_bytes: previous.used_bytes,
                     };
@@ -1789,6 +1824,7 @@ impl CloudSession {
             entitlement_ends_at: account.entitlement_ends_at,
             entitlements: normalized_entitlements,
             entitlements_known: true,
+            entitlement_resolved: true,
             quota: account.quota,
             used_bytes: account.used_bytes,
         };
@@ -2401,6 +2437,7 @@ mod tests {
                 code: Some("unauthorized".into()),
                 message: None,
                 retry_after_seconds: None,
+                ..CloudFailure::default()
             }));
         client
             .device_token_responses
@@ -2719,6 +2756,7 @@ mod tests {
                 code: Some("unauthorized".into()),
                 message: None,
                 retry_after_seconds: None,
+                ..CloudFailure::default()
             }));
 
         let store = Arc::new(MemorySessionStore::default());
@@ -2785,6 +2823,7 @@ mod tests {
                 code: Some("unauthorized".into()),
                 message: None,
                 retry_after_seconds: None,
+                ..CloudFailure::default()
             }));
         client
             .device_token_responses
@@ -3240,6 +3279,7 @@ mod tests {
                 code: Some("unauthorized".into()),
                 message: None,
                 retry_after_seconds: None,
+                ..CloudFailure::default()
             }));
         client
             .plugin_assertion_responses

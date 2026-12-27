@@ -29,6 +29,7 @@ pub use tombstone_dao::{CloudTombstone, DEFAULT_TOMBSTONE_RETENTION_MS, SqlCloud
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteTombstoneOutcome {
     pub deleted_local_paste_id: Option<i64>,
+    pub was_loading: bool,
     pub queued_delete_tasks: Vec<i64>,
     pub sync_state: CloudSyncState,
 }
@@ -99,32 +100,58 @@ impl SqlCloudSyncStore {
 
         tombstone_dao::upsert_in_conn(&tx, account_id, paste_uuid, now)?;
         pending_fallback_dao::delete_in_conn(&tx, account_id, paste_uuid)?;
+        outbox_dao::delete_in_conn(&tx, account_id, paste_uuid)?;
 
-        let active_local_id: Option<i64> = tx
+        let active_local: Option<(i64, i32)> = tx
             .query_row(
-                "SELECT id FROM PasteDataEntity
+                "SELECT id, pasteState FROM PasteDataEntity
                  WHERE pasteUuid = ?1 AND pasteState != -1
                  LIMIT 1",
                 [paste_uuid],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
 
-        let queued_delete_tasks = if let Some(local_id) = active_local_id {
-            pending_fallback_dao::delete_by_local_paste_id_in_conn(&tx, local_id)?;
-            mark_deleted_and_settle_paste_in_tx(&tx, local_id)?
-        } else {
-            Vec::new()
-        };
+        let (deleted_local_paste_id, was_loading, queued_delete_tasks) =
+            if let Some((local_id, state)) = active_local {
+                pending_fallback_dao::delete_by_local_paste_id_in_conn(&tx, local_id)?;
+                let tasks = mark_deleted_and_settle_paste_in_tx(&tx, local_id)?;
+                (Some(local_id), state == 0, tasks)
+            } else {
+                (None, false, Vec::new())
+            };
 
         let sync_state = sync_state_dao::advance_last_seq_in_conn(&tx, account_id, seq, now)?;
         tx.commit()?;
 
         Ok(RemoteTombstoneOutcome {
-            deleted_local_paste_id: active_local_id,
+            deleted_local_paste_id,
+            was_loading,
             queued_delete_tasks,
             sync_state,
         })
+    }
+
+    /// Atomically persists a local tombstone when the server reports terminal `409 item_deleted`,
+    /// clears any pending cloud fallback, and completes the claimed `IN_FLIGHT` outbox row.
+    pub fn record_remote_tombstone_and_complete_outbox(
+        &self,
+        account_id: &str,
+        paste_uuid: &str,
+        outbox_id: i64,
+        expected_version: i64,
+        now: i64,
+    ) -> Result<bool> {
+        require_non_blank(account_id, "account_id")?;
+        require_non_blank(paste_uuid, "paste_uuid")?;
+
+        let mut conn = self.database.write_connection();
+        let tx = immediate(&mut conn)?;
+        tombstone_dao::upsert_in_conn(&tx, account_id, paste_uuid, now)?;
+        pending_fallback_dao::delete_in_conn(&tx, account_id, paste_uuid)?;
+        let completed = outbox_dao::complete_in_flight_in_conn(&tx, outbox_id, expected_version)?;
+        tx.commit()?;
+        Ok(completed)
     }
 
     /// Atomically records a local user-initiated deletion tombstone, clears any pending fallback,

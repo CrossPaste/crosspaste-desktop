@@ -41,6 +41,7 @@ use crate::routing::paste::PasteRouting;
 use crate::routing::pull::PullRouting;
 use crate::routing::sync::SyncRouting;
 use crate::server::{PasteServer, server_module};
+use crate::sync::cloud::CloudSyncOutboundBridge;
 use crate::sync::file_push_service::{FilePushService, FileSendOutcome};
 use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::paste_pull_trigger::PastePullTrigger;
@@ -48,7 +49,7 @@ use crate::sync::paste_sync_queue::PasteSyncQueue;
 use crate::sync::paste_sync_service::{PasteSyncService, SyncJob};
 use crate::sync::progress::PasteSyncProgressManager;
 use crate::sync::push_session_manager::{PushSessionManager, SWEEP_INTERVAL};
-use crate::sync::remote_paste_ingest::RemotePasteIngest;
+use crate::sync::remote_paste_ingest::{RemoteIngestGuard, RemotePasteIngest};
 use crate::sync::source_icon_pull::SourceIconPull;
 use crate::sync::sync_device_manager::SyncDeviceManager;
 use crate::sync::sync_manager::SyncManager;
@@ -293,13 +294,13 @@ pub(super) struct SyncSubsystem {
 }
 
 impl SyncSubsystem {
-    pub(super) fn finalize(
-        core: SyncNetworkCore,
-        app_info: &AppInfo,
+    pub(super) fn build_remote_ingest(
+        core: &SyncNetworkCore,
         storage: &StorageContext,
         paste: &PasteSubsystem,
         config: &AppConfig,
-    ) -> Self {
+        guard: Arc<dyn RemoteIngestGuard>,
+    ) -> Arc<RemotePasteIngest> {
         let mut remote_ingest = RemotePasteIngest::new(
             storage.paste_dao.clone(),
             storage.sync_runtime_info_dao.clone(),
@@ -309,12 +310,23 @@ impl SyncSubsystem {
         .with_sync_manager(core.sync_manager.clone())
         .with_sync_queue(core.paste_sync_queue.clone())
         .with_icon_pull(core.icon_pull.clone())
-        .with_open_graph(paste.open_graph_scheduler.clone());
+        .with_open_graph(paste.open_graph_scheduler.clone())
+        .with_guard(guard);
         if let Some(pasteboard) = &paste.pasteboard_service {
             remote_ingest = remote_ingest.with_pasteboard(pasteboard.clone());
         }
-        let remote_ingest = Arc::new(remote_ingest);
+        Arc::new(remote_ingest)
+    }
 
+    pub(super) fn finalize(
+        core: SyncNetworkCore,
+        app_info: &AppInfo,
+        storage: &StorageContext,
+        paste: &PasteSubsystem,
+        config: &AppConfig,
+        remote_ingest: Arc<RemotePasteIngest>,
+        cloud_bridge: Arc<dyn CloudSyncOutboundBridge>,
+    ) -> Self {
         let mut paste_sync = PasteSyncService::new_with_queue(
             app_info.app_instance_id.clone(),
             storage.paste_dao.clone(),
@@ -329,7 +341,8 @@ impl SyncSubsystem {
         .with_config_manager(storage.config_manager.clone())
         .with_open_graph(paste.open_graph_scheduler.clone())
         .with_file_push(core.file_push_service.clone())
-        .with_remote_ingest(remote_ingest.clone());
+        .with_remote_ingest(remote_ingest.clone())
+        .with_cloud_bridge(cloud_bridge);
         if let Some(pasteboard) = &paste.pasteboard_service {
             paste_sync = paste_sync.with_pasteboard(pasteboard.clone());
         }

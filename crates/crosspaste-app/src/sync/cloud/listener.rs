@@ -1,0 +1,1752 @@
+//! Inbound sync consumer for CrossPaste Cloud (`GET /v1/items?after=lastSeq`).
+//!
+//! Executes the strict pre-R2 filtering and deduplication pipeline for every item:
+//! - **L0 Tombstone**: atomically persists `CloudTombstoneEntity`, soft-deletes any matching local
+//!   `LOADED`/`LOADING` row, clears `CloudPendingFallbackEntity` & `CloudOutboxEntity`, and
+//!   advances `lastSeq` inside one SQLite `IMMEDIATE` transaction.
+//! - **L1 Local Echo / Local Tombstone**: skips own-device echoes and already-tombstoned items.
+//! - **L1.5 TargetScope**: decrypts `inlineCipher` (`CloudItemPayloadV1`), validates canonical
+//!   `payload.paste_uuid == item.item_id`, and checks `targetScope` against local device & platform.
+//! - **L2 Exact `pasteUuid` Dedup**: skips `LOADED` rows; persists `CloudPendingFallbackEntity`
+//!   atomically with `lastSeq` when a matching local row is `LOADING`.
+//! - **L3 Legacy LAN Peer 24h Hash Fallback**: matches recent `legacy:*` rows by
+//!   `(origin, hash, pasteType)`, backfills canonical `pasteUuid`, and either skips (`LOADED`) or
+//!   persists `CloudPendingFallbackEntity` (`LOADING`).
+//! - **L4 Ingest**: delivers inline text/URL/HTML/RTF/Color items through
+//!   [`RemotePasteIngest::ingest_cloud_non_file`] with [`RemoteOrigin::Cloud`], deferring
+//!   blob-backed items via `CloudPendingFallbackEntity`.
+
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crosspaste_core::app_info::AppInfo;
+use crosspaste_core::codec::base64_decode;
+use crosspaste_core::paste::{PasteData, paste_state};
+use crosspaste_core::platform::Platform;
+use crosspaste_core::time::now_epoch_millis;
+use crosspaste_crypto::cloud_envelope::{CloudItemPayloadV1, INLINE_BLOB_IDX, decrypt_v1};
+use crosspaste_storage::cloud::{
+    CloudPendingFallback, DEFAULT_TOMBSTONE_RETENTION_MS, SqlCloudSyncStore,
+};
+use crosspaste_storage::paste::SqlPasteDao;
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, watch};
+use tokio::task::JoinHandle;
+use tracing::{debug, error, warn};
+
+use crate::account::{
+    CloudContentKeyManager, CloudItem, CloudLink, CloudLinkEvent, CloudLinkState, CloudResult,
+    CloudSession, CloudSessionSnapshot, CloudSessionState, CloudSyncApi, ContentKeyResolution,
+    DEFAULT_LIST_LIMIT, ProvisionalCloudDeleteStore,
+};
+use crate::concurrency::lock;
+use crate::sync::remote_paste_ingest::{CloudIngestOutcome, RemoteOrigin, RemotePasteIngest};
+
+/// Tuning parameters for [`CloudListener`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CloudListenerConfig {
+    pub page_limit: usize,
+    pub max_pages_per_drain: usize,
+    pub legacy_dedup_window_ms: i64,
+    pub tombstone_prune_interval_ms: i64,
+    pub tombstone_retention_ms: i64,
+    pub initial_retry_delay_ms: u64,
+    pub max_retry_delay_ms: u64,
+    pub retry_backoff_multiplier: f64,
+    pub max_retry_after_ms: u64,
+}
+
+impl Default for CloudListenerConfig {
+    fn default() -> Self {
+        Self {
+            page_limit: DEFAULT_LIST_LIMIT,
+            max_pages_per_drain: 20,
+            legacy_dedup_window_ms: 24 * 60 * 60 * 1000,
+            tombstone_prune_interval_ms: 6 * 60 * 60 * 1000,
+            tombstone_retention_ms: DEFAULT_TOMBSTONE_RETENTION_MS,
+            initial_retry_delay_ms: 1_000,
+            max_retry_delay_ms: 60_000,
+            retry_backoff_multiplier: 2.0,
+            max_retry_after_ms: 300_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SignalState {
+    live_seq: u64,
+    non_live_seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatchUpOutcome {
+    Completed {
+        examined: usize,
+    },
+    MorePages {
+        examined: usize,
+    },
+    RetryableFailure {
+        examined: usize,
+        retry_after_seconds: Option<u32>,
+        advanced: bool,
+    },
+    Stopped {
+        examined: usize,
+    },
+}
+
+impl CatchUpOutcome {
+    fn examined(self) -> usize {
+        match self {
+            Self::Completed { examined }
+            | Self::MorePages { examined }
+            | Self::RetryableFailure { examined, .. }
+            | Self::Stopped { examined } => examined,
+        }
+    }
+}
+
+enum ItemProcessOutcome {
+    Advanced,
+    RetryLater { retry_after_seconds: Option<u32> },
+    Stopped,
+}
+
+/// Serialized per-account inbound cloud clipboard consumer.
+pub struct CloudListener {
+    app_info: AppInfo,
+    platform: Platform,
+    cloud_session: Arc<CloudSession>,
+    sync_api: Arc<dyn CloudSyncApi>,
+    cloud_link: Arc<CloudLink>,
+    content_key_manager: Arc<CloudContentKeyManager>,
+    cloud_sync_store: Arc<SqlCloudSyncStore>,
+    paste_dao: Arc<SqlPasteDao>,
+    remote_ingest: Arc<RemotePasteIngest>,
+    provisional_delete_store: Option<Arc<dyn ProvisionalCloudDeleteStore>>,
+    clean_delete_drain_notifier: Option<Arc<Notify>>,
+    config: CloudListenerConfig,
+    clock_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+    lifecycle_task: Mutex<Option<JoinHandle<()>>>,
+    drain_mutex: AsyncMutex<()>,
+    signal_tx: watch::Sender<SignalState>,
+    last_prune_at_ms: AtomicI64,
+}
+
+impl CloudListener {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        app_info: AppInfo,
+        platform: Platform,
+        cloud_session: Arc<CloudSession>,
+        sync_api: Arc<dyn CloudSyncApi>,
+        cloud_link: Arc<CloudLink>,
+        content_key_manager: Arc<CloudContentKeyManager>,
+        cloud_sync_store: Arc<SqlCloudSyncStore>,
+        paste_dao: Arc<SqlPasteDao>,
+        remote_ingest: Arc<RemotePasteIngest>,
+        provisional_delete_store: Option<Arc<dyn ProvisionalCloudDeleteStore>>,
+        clean_delete_drain_notifier: Option<Arc<Notify>>,
+        config: CloudListenerConfig,
+    ) -> Arc<Self> {
+        Self::with_clock(
+            app_info,
+            platform,
+            cloud_session,
+            sync_api,
+            cloud_link,
+            content_key_manager,
+            cloud_sync_store,
+            paste_dao,
+            remote_ingest,
+            provisional_delete_store,
+            clean_delete_drain_notifier,
+            config,
+            Arc::new(now_epoch_millis),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_clock(
+        app_info: AppInfo,
+        platform: Platform,
+        cloud_session: Arc<CloudSession>,
+        sync_api: Arc<dyn CloudSyncApi>,
+        cloud_link: Arc<CloudLink>,
+        content_key_manager: Arc<CloudContentKeyManager>,
+        cloud_sync_store: Arc<SqlCloudSyncStore>,
+        paste_dao: Arc<SqlPasteDao>,
+        remote_ingest: Arc<RemotePasteIngest>,
+        provisional_delete_store: Option<Arc<dyn ProvisionalCloudDeleteStore>>,
+        clean_delete_drain_notifier: Option<Arc<Notify>>,
+        config: CloudListenerConfig,
+        clock_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Arc<Self> {
+        let (signal_tx, _) = watch::channel(SignalState {
+            live_seq: 0,
+            non_live_seq: 0,
+        });
+        Arc::new(Self {
+            app_info,
+            platform,
+            cloud_session,
+            sync_api,
+            cloud_link,
+            content_key_manager,
+            cloud_sync_store,
+            paste_dao,
+            remote_ingest,
+            provisional_delete_store,
+            clean_delete_drain_notifier,
+            config,
+            clock_ms,
+            lifecycle_task: Mutex::new(None),
+            drain_mutex: AsyncMutex::new(()),
+            signal_tx,
+            last_prune_at_ms: AtomicI64::new(0),
+        })
+    }
+
+    /// Starts observing entitled signed-in accounts, `CloudLink`, and catch-up triggers. Idempotent.
+    pub fn start(self: &Arc<Self>) {
+        let mut handle = lock(&self.lifecycle_task);
+        if handle.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        let this = Arc::clone(self);
+        *handle = Some(tokio::spawn(async move {
+            this.run_session_observer().await;
+        }));
+    }
+
+    /// Stops background catch-up and WebSocket observers. Idempotent.
+    pub async fn stop(&self) {
+        let handle = { lock(&self.lifecycle_task).take() };
+        if let Some(handle) = handle {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
+    /// Requests a serialized `GET /v1/items?after=lastSeq` catch-up pass (coalesced if already
+    /// pending). Non-live triggers dominate live pushes so reconnect bursts follow batch semantics.
+    pub fn trigger_catch_up_now(&self, live_push: bool) {
+        self.signal_tx.send_modify(|s| {
+            if live_push {
+                s.live_seq = s.live_seq.wrapping_add(1);
+            } else {
+                s.non_live_seq = s.non_live_seq.wrapping_add(1);
+            }
+        });
+    }
+
+    /// Runs one serialized catch-up drain for `account_id`. Returns the number of cloud items
+    /// examined. Exposed for deterministic tests and foreground/wake synchronization.
+    pub async fn catch_up_once(&self, account_id: &str, live_push: bool) -> usize {
+        self.catch_up_pass(account_id, live_push).await.examined()
+    }
+
+    async fn catch_up_pass(&self, account_id: &str, live_push: bool) -> CatchUpOutcome {
+        let _drain_guard = self.drain_mutex.lock().await;
+        if !self.is_account_entitled(account_id) {
+            return CatchUpOutcome::Stopped { examined: 0 };
+        }
+
+        self.maybe_prune_expired_tombstones(account_id).await;
+
+        let mut total_examined = 0usize;
+        let existing_state = {
+            let store = Arc::clone(&self.cloud_sync_store);
+            let acc = account_id.to_owned();
+            tokio::task::spawn_blocking(move || store.sync_state().get(&acc))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+        };
+        let start_after = existing_state.as_ref().map_or(0, |s| s.last_seq);
+        let mut current_after = start_after;
+        // Track initial bootstrap via `last_sync_at > 0` rather than `last_seq == 0` so a brand-new
+        // empty account that already completed its first empty listItems() pass treats its very
+        // first live push as a live delivery.
+        let initial_bootstrap = existing_state.as_ref().is_none_or(|s| s.last_sync_at <= 0);
+        let max_pages = self.config.max_pages_per_drain.max(1);
+
+        for page_index in 0..max_pages {
+            if !self.is_account_entitled(account_id) {
+                return CatchUpOutcome::Stopped {
+                    examined: total_examined,
+                };
+            }
+
+            let page = match self
+                .sync_api
+                .list_items(current_after, self.config.page_limit)
+                .await
+            {
+                CloudResult::Ok(page) => page,
+                CloudResult::SignedOut { code } => {
+                    warn!(account = %account_id, %code, "CloudListener catch-up stopped: signed out");
+                    return CatchUpOutcome::Stopped {
+                        examined: total_examined,
+                    };
+                }
+                CloudResult::ClockSkew { .. } => {
+                    warn!(account = %account_id, "CloudListener catch-up paused on clock skew");
+                    return CatchUpOutcome::RetryableFailure {
+                        examined: total_examined,
+                        retry_after_seconds: None,
+                        advanced: current_after > start_after,
+                    };
+                }
+                CloudResult::Failed(failure) => {
+                    warn!(
+                        account = %account_id,
+                        after = current_after,
+                        status = ?failure.status,
+                        code = ?failure.code,
+                        msg = ?failure.message,
+                        "CloudListener list_items failed"
+                    );
+                    return if failure.is_retryable() {
+                        CatchUpOutcome::RetryableFailure {
+                            examined: total_examined,
+                            retry_after_seconds: failure.retry_after_seconds,
+                            advanced: current_after > start_after,
+                        }
+                    } else {
+                        CatchUpOutcome::Stopped {
+                            examined: total_examined,
+                        }
+                    };
+                }
+            };
+
+            let mut sorted_items = page.items;
+            sorted_items.sort_by_key(|item| item.seq);
+
+            if sorted_items.is_empty() {
+                let prev_after = current_after;
+                let next_seq = current_after.max(page.next_after);
+                if next_seq > current_after || !page.has_more {
+                    self.advance_last_seq(account_id, next_seq, (self.clock_ms)())
+                        .await;
+                    current_after = next_seq;
+                }
+                if !page.has_more {
+                    return CatchUpOutcome::Completed {
+                        examined: total_examined,
+                    };
+                }
+                if page.next_after <= prev_after {
+                    warn!(
+                        cursor = prev_after,
+                        "CloudListener received empty page with hasMore=true and non-advancing cursor"
+                    );
+                    return CatchUpOutcome::RetryableFailure {
+                        examined: total_examined,
+                        retry_after_seconds: None,
+                        advanced: current_after > start_after,
+                    };
+                }
+                if page_index + 1 == max_pages {
+                    return CatchUpOutcome::MorePages {
+                        examined: total_examined,
+                    };
+                }
+                continue;
+            }
+
+            let is_remote_candidate = |item: &CloudItem| {
+                !item.deleted
+                    && item
+                        .inline_cipher
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                    && item.origin_app_instance_id.as_deref()
+                        != Some(self.app_info.app_instance_id.as_str())
+            };
+            let remote_content_candidates = sorted_items
+                .iter()
+                .filter(|item| is_remote_candidate(item))
+                .count();
+            let is_single_live_delivery = live_push
+                && !initial_bootstrap
+                && page_index == 0
+                && !page.has_more
+                && remote_content_candidates == 1;
+            let relay_eligible = live_push && !initial_bootstrap;
+            let last_remote_content_index = sorted_items.iter().rposition(is_remote_candidate);
+
+            for (index, item) in sorted_items.iter().enumerate() {
+                if !self.is_account_entitled(account_id) {
+                    return CatchUpOutcome::Stopped {
+                        examined: total_examined,
+                    };
+                }
+                let is_final_item_of_drain =
+                    !page.has_more && last_remote_content_index == Some(index);
+                match self
+                    .process_item(
+                        account_id,
+                        item,
+                        is_single_live_delivery,
+                        is_final_item_of_drain,
+                        relay_eligible,
+                    )
+                    .await
+                {
+                    ItemProcessOutcome::Advanced => {
+                        total_examined += 1;
+                        if item.seq > current_after {
+                            current_after = item.seq;
+                        }
+                    }
+                    ItemProcessOutcome::RetryLater {
+                        retry_after_seconds,
+                    } => {
+                        return CatchUpOutcome::RetryableFailure {
+                            examined: total_examined,
+                            retry_after_seconds,
+                            advanced: current_after > start_after,
+                        };
+                    }
+                    ItemProcessOutcome::Stopped => {
+                        return CatchUpOutcome::Stopped {
+                            examined: total_examined,
+                        };
+                    }
+                }
+            }
+
+            if page.next_after > current_after {
+                self.advance_last_seq(account_id, page.next_after, (self.clock_ms)())
+                    .await;
+                current_after = page.next_after;
+            }
+            if !page.has_more {
+                return CatchUpOutcome::Completed {
+                    examined: total_examined,
+                };
+            }
+            if page_index + 1 == max_pages {
+                return CatchUpOutcome::MorePages {
+                    examined: total_examined,
+                };
+            }
+        }
+
+        CatchUpOutcome::Completed {
+            examined: total_examined,
+        }
+    }
+
+    pub(crate) fn compute_retry_delay_ms(
+        &self,
+        attempt_count: u32,
+        retry_after_seconds: Option<u32>,
+    ) -> u64 {
+        let normalized = attempt_count.max(1);
+        let initial = self.config.initial_retry_delay_ms.max(1);
+        let max_delay = self.config.max_retry_delay_ms.max(initial);
+        let multiplier = self.config.retry_backoff_multiplier.max(1.0);
+
+        let mut base = initial as f64;
+        for _ in 1..normalized {
+            if base >= max_delay as f64 {
+                break;
+            }
+            base = (base * multiplier).min(max_delay as f64);
+        }
+        let capped = (base.round() as u64).clamp(initial, max_delay);
+        match retry_after_seconds.filter(|&s| s > 0) {
+            Some(secs) => {
+                let retry_ms = (u64::from(secs) * 1_000).min(self.config.max_retry_after_ms);
+                capped.max(retry_ms)
+            }
+            None => capped,
+        }
+    }
+
+    async fn run_session_observer(self: Arc<Self>) {
+        struct AbortOnDrop(JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
+        let mut rx = self.cloud_session.subscribe();
+        let mut active_account: Option<String> = None;
+        let mut account_task: Option<AbortOnDrop> = None;
+
+        loop {
+            let next_account = entitled_account_id(&rx.borrow_and_update());
+            if next_account != active_account {
+                drop(account_task.take());
+                active_account = next_account.clone();
+                if let Some(acc) = next_account {
+                    let this = Arc::clone(&self);
+                    account_task = Some(AbortOnDrop(tokio::spawn(async move {
+                        this.run_account_observers(acc).await;
+                    })));
+                }
+            }
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+        drop(account_task.take());
+    }
+
+    async fn run_account_observers(self: Arc<Self>, account_id: String) {
+        struct AbortOnDrop(JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
+        let state_this = Arc::clone(&self);
+        let _link_state_task = AbortOnDrop(tokio::spawn(async move {
+            let mut rx = state_this.cloud_link.subscribe_state();
+            let mut prev = *rx.borrow_and_update();
+            while rx.changed().await.is_ok() {
+                let next = *rx.borrow_and_update();
+                if next == CloudLinkState::Connected && prev != CloudLinkState::Connected {
+                    state_this.trigger_catch_up_now(false);
+                }
+                prev = next;
+            }
+        }));
+
+        let events_this = Arc::clone(&self);
+        let events_account = account_id.clone();
+        let _link_events_task = AbortOnDrop(tokio::spawn(async move {
+            let mut rx = events_this.cloud_link.subscribe_events();
+            loop {
+                match rx.recv().await {
+                    Ok(CloudLinkEvent::Seq { account_id, .. }) if account_id == events_account => {
+                        events_this.trigger_catch_up_now(true);
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        events_this.trigger_catch_up_now(false);
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }));
+
+        let mut signal_rx = self.signal_tx.subscribe();
+        let initial_signal = *signal_rx.borrow_and_update();
+        let mut last_live_seq = initial_signal.live_seq;
+        let mut last_non_live_seq = initial_signal.non_live_seq;
+        let mut immediate_non_live = true;
+        let mut consecutive_failures: u32 = 0;
+
+        while self.is_account_entitled(&account_id) {
+            let effective_live = if immediate_non_live {
+                immediate_non_live = false;
+                let state = *signal_rx.borrow_and_update();
+                last_live_seq = state.live_seq;
+                last_non_live_seq = state.non_live_seq;
+                false
+            } else {
+                let mut state = *signal_rx.borrow_and_update();
+                if state.live_seq == last_live_seq && state.non_live_seq == last_non_live_seq {
+                    if signal_rx.changed().await.is_err() {
+                        break;
+                    }
+                    state = *signal_rx.borrow_and_update();
+                }
+                let has_non_live = state.non_live_seq != last_non_live_seq;
+                let has_live = state.live_seq != last_live_seq;
+                last_live_seq = state.live_seq;
+                last_non_live_seq = state.non_live_seq;
+                if !has_non_live && !has_live {
+                    continue;
+                }
+                !has_non_live && has_live
+            };
+
+            if !self.is_account_entitled(&account_id) {
+                break;
+            }
+
+            let outcome = self.catch_up_pass(&account_id, effective_live).await;
+            match outcome {
+                CatchUpOutcome::Completed { .. } | CatchUpOutcome::Stopped { .. } => {
+                    consecutive_failures = 0;
+                }
+                CatchUpOutcome::MorePages { .. } => {
+                    consecutive_failures = 0;
+                    tokio::task::yield_now().await;
+                    immediate_non_live = true;
+                }
+                CatchUpOutcome::RetryableFailure {
+                    retry_after_seconds,
+                    advanced,
+                    ..
+                } => {
+                    consecutive_failures = if advanced {
+                        1
+                    } else {
+                        consecutive_failures.saturating_add(1)
+                    };
+                    let delay_ms =
+                        self.compute_retry_delay_ms(consecutive_failures, retry_after_seconds);
+                    let enforce_full_cooldown = retry_after_seconds.unwrap_or(0) > 0;
+                    self.wait_for_retry_window(
+                        delay_ms,
+                        enforce_full_cooldown,
+                        &mut signal_rx,
+                        &mut last_non_live_seq,
+                    )
+                    .await;
+                    immediate_non_live = true;
+                }
+            }
+        }
+    }
+
+    async fn wait_for_retry_window(
+        &self,
+        delay_ms: u64,
+        enforce_full_cooldown: bool,
+        signal_rx: &mut watch::Receiver<SignalState>,
+        last_non_live_seq: &mut u64,
+    ) {
+        if enforce_full_cooldown {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let state = *signal_rx.borrow_and_update();
+            *last_non_live_seq = state.non_live_seq;
+            return;
+        }
+        let sleep = tokio::time::sleep(Duration::from_millis(delay_ms));
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut sleep => break,
+                changed = signal_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let state = *signal_rx.borrow_and_update();
+                    if state.non_live_seq != *last_non_live_seq {
+                        *last_non_live_seq = state.non_live_seq;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn process_item(
+        &self,
+        account_id: &str,
+        item: &CloudItem,
+        is_single_live_delivery: bool,
+        is_final_item_of_drain: bool,
+        relay_eligible: bool,
+    ) -> ItemProcessOutcome {
+        let now = (self.clock_ms)();
+
+        // L0: Tombstone branch — persist tombstone, soft-delete any local LOADED/LOADING row,
+        // clear pending fallback & outbox, and advance lastSeq in one atomic transaction.
+        if item.deleted {
+            self.apply_remote_tombstone(account_id, &item.item_id, item.seq, now)
+                .await;
+            return ItemProcessOutcome::Advanced;
+        }
+
+        let Some(raw_inline_b64) = item
+            .inline_cipher
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            warn!(
+                item_id = %item.item_id,
+                seq = item.seq,
+                "Skipping non-deleted cloud item without inlineCipher manifest"
+            );
+            self.advance_last_seq(account_id, item.seq, now).await;
+            return ItemProcessOutcome::Advanced;
+        };
+
+        // L1: Own-device echo or local tombstone interception.
+        if item.origin_app_instance_id.as_deref() == Some(self.app_info.app_instance_id.as_str()) {
+            self.advance_last_seq(account_id, item.seq, now).await;
+            return ItemProcessOutcome::Advanced;
+        }
+        if self.is_locally_tombstoned(account_id, &item.item_id).await {
+            self.advance_last_seq(account_id, item.seq, now).await;
+            return ItemProcessOutcome::Advanced;
+        }
+
+        // L1.5: Decrypt lightweight inlineCipher manifest & evaluate targetScope.
+        let raw_cipher = match base64_decode(raw_inline_b64.trim()) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                error!(
+                    item_id = %item.item_id,
+                    error = %err,
+                    "Skipping malformed base64 inlineCipher"
+                );
+                self.advance_last_seq(account_id, item.seq, now).await;
+                return ItemProcessOutcome::Advanced;
+            }
+        };
+
+        let decrypt_key = match self
+            .content_key_manager
+            .resolve_decrypt_key(account_id, &item.key_id)
+            .await
+        {
+            ContentKeyResolution::Ready(key) => key,
+            ContentKeyResolution::SignedOut { .. } => return ItemProcessOutcome::Stopped,
+            ContentKeyResolution::ClockSkew { .. } => {
+                return ItemProcessOutcome::RetryLater {
+                    retry_after_seconds: None,
+                };
+            }
+            ContentKeyResolution::Failed(failure) => {
+                if failure.is_retryable() {
+                    return ItemProcessOutcome::RetryLater {
+                        retry_after_seconds: failure.retry_after_seconds,
+                    };
+                }
+                error!(
+                    item_id = %item.item_id,
+                    status = ?failure.status,
+                    code = ?failure.code,
+                    "Skipping cloud item due to non-retryable content key failure"
+                );
+                self.advance_last_seq(account_id, item.seq, now).await;
+                return ItemProcessOutcome::Advanced;
+            }
+            ContentKeyResolution::KeyMismatch {
+                expected_key_id,
+                actual_key_id,
+            } => {
+                error!(
+                    item_id = %item.item_id,
+                    expected = %expected_key_id,
+                    actual = %actual_key_id,
+                    "Skipping cloud item due to content key mismatch"
+                );
+                self.advance_last_seq(account_id, item.seq, now).await;
+                return ItemProcessOutcome::Advanced;
+            }
+        };
+
+        let plaintext_bytes = match decrypt_v1(
+            decrypt_key.key_bytes(),
+            account_id,
+            &item.item_id,
+            &raw_cipher,
+            INLINE_BLOB_IDX,
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                error!(
+                    item_id = %item.item_id,
+                    reason = ?err.reason,
+                    "Skipping cloud item: CloudEnvelope v1 decrypt failed"
+                );
+                self.advance_last_seq(account_id, item.seq, now).await;
+                return ItemProcessOutcome::Advanced;
+            }
+        };
+        let plaintext_json = match String::from_utf8(plaintext_bytes) {
+            Ok(s) => s,
+            Err(err) => {
+                error!(
+                    item_id = %item.item_id,
+                    error = %err,
+                    "Skipping cloud item: decrypted manifest is not UTF-8"
+                );
+                self.advance_last_seq(account_id, item.seq, now).await;
+                return ItemProcessOutcome::Advanced;
+            }
+        };
+        let payload = match CloudItemPayloadV1::decode_from_json(&plaintext_json) {
+            Ok(payload) => payload,
+            Err(err) => {
+                error!(
+                    item_id = %item.item_id,
+                    error = %err,
+                    "Skipping cloud item: invalid CloudItemPayloadV1 JSON"
+                );
+                self.advance_last_seq(account_id, item.seq, now).await;
+                return ItemProcessOutcome::Advanced;
+            }
+        };
+
+        // Canonical AAD identity guard: payload.pasteUuid must match item.itemId.
+        if payload.paste_uuid != item.item_id {
+            warn!(
+                payload_uuid = %payload.paste_uuid,
+                item_id = %item.item_id,
+                "Rejecting cloud item with mismatched pasteUuid vs itemId"
+            );
+            self.advance_last_seq(account_id, item.seq, now).await;
+            return ItemProcessOutcome::Advanced;
+        }
+
+        if !payload.matches_target(&self.app_info.app_instance_id, &self.platform) {
+            debug!(
+                item_id = %item.item_id,
+                scope = ?payload.effective_target_scope(),
+                "Cloud item excluded by targetScope"
+            );
+            self.advance_last_seq(account_id, item.seq, now).await;
+            return ItemProcessOutcome::Advanced;
+        }
+
+        let origin_app_instance_id = item
+            .origin_app_instance_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let dev = item.origin_device_id.trim();
+                (!dev.is_empty()).then_some(dev)
+            })
+            .unwrap_or("cloud-unknown")
+            .to_owned();
+
+        // L2: Exact pasteUuid deduplication — distinguish LOADED vs LOADING.
+        let existing_by_uuid = {
+            let dao = Arc::clone(&self.paste_dao);
+            let uuid = payload.paste_uuid.clone();
+            tokio::task::spawn_blocking(move || dao.get_no_delete_paste_data_by_uuid(&uuid))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+        };
+        if let Some(existing) = existing_by_uuid {
+            if existing.paste_state == paste_state::LOADED {
+                self.advance_last_seq(account_id, item.seq, now).await;
+                return ItemProcessOutcome::Advanced;
+            }
+            // Existing row is LOADING (e.g. in-flight LAN file transfer): persist recoverable
+            // fallback atomically with lastSeq advancement.
+            self.save_pending_fallback_and_advance(
+                account_id,
+                item,
+                &origin_app_instance_id,
+                Some(existing.id),
+                &plaintext_json,
+                &payload,
+                now,
+            )
+            .await;
+            return ItemProcessOutcome::Advanced;
+        }
+
+        // L3: Legacy LAN peer 24h hash fallback.
+        if let Some(origin_app) = item
+            .origin_app_instance_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !payload.hash.is_empty()
+        {
+            let dao = Arc::clone(&self.paste_dao);
+            let origin_owned = origin_app.to_owned();
+            let hash = payload.hash.clone();
+            let paste_type = payload.paste_type;
+            let min_create_time = now
+                .saturating_sub(self.config.legacy_dedup_window_ms)
+                .max(0);
+            let legacy_match = tokio::task::spawn_blocking(move || {
+                dao.find_recent_legacy_paste_by_origin_hash_type(
+                    &origin_owned,
+                    &hash,
+                    paste_type,
+                    min_create_time,
+                )
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+
+            if let Some(legacy) = legacy_match {
+                let dao = Arc::clone(&self.paste_dao);
+                let legacy_id = legacy.id;
+                let canonical_uuid = payload.paste_uuid.clone();
+                if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
+                    dao.update_paste_uuid(legacy_id, &canonical_uuid)
+                })
+                .await
+                {
+                    warn!(
+                        legacy_id = legacy.id,
+                        paste_uuid = %payload.paste_uuid,
+                        error = %err,
+                        "Failed to backfill canonical pasteUuid on legacy LAN row"
+                    );
+                }
+                if legacy.paste_state == paste_state::LOADED {
+                    self.advance_last_seq(account_id, item.seq, now).await;
+                    return ItemProcessOutcome::Advanced;
+                }
+                self.save_pending_fallback_and_advance(
+                    account_id,
+                    item,
+                    &origin_app_instance_id,
+                    Some(legacy.id),
+                    &plaintext_json,
+                    &payload,
+                    now,
+                )
+                .await;
+                return ItemProcessOutcome::Advanced;
+            }
+        }
+
+        // L4: Blob-backed items (images/files/large texts) defer to CloudPendingFallbackEntity.
+        let Some(appear_item) = payload.appear_item.clone() else {
+            self.save_pending_fallback_and_advance(
+                account_id,
+                item,
+                &origin_app_instance_id,
+                None,
+                &plaintext_json,
+                &payload,
+                now,
+            )
+            .await;
+            return ItemProcessOutcome::Advanced;
+        };
+        if !payload.blobs.is_empty() {
+            self.save_pending_fallback_and_advance(
+                account_id,
+                item,
+                &origin_app_instance_id,
+                None,
+                &plaintext_json,
+                &payload,
+                now,
+            )
+            .await;
+            return ItemProcessOutcome::Advanced;
+        }
+
+        let paste_data = PasteData {
+            id: 0,
+            app_instance_id: origin_app_instance_id.clone(),
+            paste_appear_item: Some(appear_item),
+            paste_collection: payload.collection,
+            paste_type: payload.paste_type,
+            source: payload.source,
+            size: payload.size,
+            hash: payload.hash,
+            create_time: now,
+            paste_state: paste_state::LOADED,
+            remote: true,
+            paste_uuid: payload.paste_uuid,
+            ..PasteData::default()
+        };
+        let origin = RemoteOrigin::Cloud {
+            app_instance_id: origin_app_instance_id,
+            account_id: account_id.to_owned(),
+            cloud_item_id: item.item_id.clone(),
+            seq: item.seq,
+            history_pull: !relay_eligible,
+        };
+        let write_clipboard = is_single_live_delivery
+            || (is_final_item_of_drain && self.remote_ingest.live_auto_pull_write_clipboard());
+
+        match self
+            .remote_ingest
+            .ingest_cloud_non_file(paste_data, origin, write_clipboard, relay_eligible)
+            .await
+        {
+            CloudIngestOutcome::Ingested { .. }
+            | CloudIngestOutcome::DiscardedByPolicy
+            | CloudIngestOutcome::Suppressed(_) => {
+                self.advance_last_seq(account_id, item.seq, now).await;
+                ItemProcessOutcome::Advanced
+            }
+            CloudIngestOutcome::Failed(err) => {
+                error!(
+                    item_id = %item.item_id,
+                    error = %err,
+                    "Cloud non-file ingest failed; will retry without advancing lastSeq"
+                );
+                ItemProcessOutcome::RetryLater {
+                    retry_after_seconds: None,
+                }
+            }
+        }
+    }
+
+    async fn apply_remote_tombstone(&self, account_id: &str, item_id: &str, seq: i64, now: i64) {
+        let store = Arc::clone(&self.cloud_sync_store);
+        let acc = account_id.to_owned();
+        let uuid = item_id.to_owned();
+        let outcome = tokio::task::spawn_blocking(move || {
+            store.apply_remote_tombstone_and_advance_seq(&acc, &uuid, seq, now)
+        })
+        .await;
+
+        match outcome {
+            Ok(Ok(outcome)) => {
+                if let Some(deleted_id) = outcome.deleted_local_paste_id {
+                    if outcome.was_loading {
+                        let dao = Arc::clone(&self.paste_dao);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Ok(Some(row)) = dao.get_delete_paste_data(deleted_id) {
+                                crosspaste_storage::paste::files::clear_paste_data(
+                                    &row,
+                                    dao.user_data_path_provider(),
+                                );
+                            }
+                        })
+                        .await;
+                    }
+                    if let Some(notifier) = &self.clean_delete_drain_notifier {
+                        notifier.notify_one();
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                error!(
+                    item_id,
+                    seq,
+                    error = %err,
+                    "Failed to apply L0 remote tombstone transaction"
+                );
+            }
+            Err(err) => {
+                error!(item_id, seq, error = %err, "L0 tombstone worker panicked");
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn save_pending_fallback_and_advance(
+        &self,
+        account_id: &str,
+        item: &CloudItem,
+        origin_app_instance_id: &str,
+        local_paste_id: Option<i64>,
+        manifest_json: &str,
+        payload: &CloudItemPayloadV1,
+        now: i64,
+    ) {
+        let blobs_json = payload
+            .encode_blobs_to_json()
+            .unwrap_or_else(|_| "[]".to_owned());
+        let fallback = CloudPendingFallback {
+            account_id: account_id.to_owned(),
+            paste_uuid: payload.paste_uuid.clone(),
+            local_paste_id,
+            cloud_item_id: item.item_id.clone(),
+            seq: item.seq,
+            key_id: item.key_id.clone(),
+            origin_app_instance_id: origin_app_instance_id.to_owned(),
+            manifest_json: manifest_json.to_owned(),
+            blobs_json,
+            created_at: now,
+            updated_at: now,
+        };
+        let store = Arc::clone(&self.cloud_sync_store);
+        if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
+            store.save_pending_fallback_and_advance_seq(&fallback, now)
+        })
+        .await
+        {
+            error!(
+                item_id = %item.item_id,
+                error = %err,
+                "Failed to persist CloudPendingFallback and advance lastSeq"
+            );
+        }
+    }
+
+    async fn is_locally_tombstoned(&self, account_id: &str, paste_uuid: &str) -> bool {
+        if self
+            .provisional_delete_store
+            .as_ref()
+            .is_some_and(|s| s.contains(account_id, paste_uuid))
+        {
+            return true;
+        }
+        let store = Arc::clone(&self.cloud_sync_store);
+        let acc = account_id.to_owned();
+        let uuid = paste_uuid.to_owned();
+        tokio::task::spawn_blocking(move || store.tombstones().exists(&acc, &uuid))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false)
+    }
+
+    async fn advance_last_seq(&self, account_id: &str, seq: i64, now: i64) {
+        let store = Arc::clone(&self.cloud_sync_store);
+        let acc = account_id.to_owned();
+        if let Ok(Err(err)) =
+            tokio::task::spawn_blocking(move || store.sync_state().advance_last_seq(&acc, seq, now))
+                .await
+        {
+            warn!(account = account_id, seq, error = %err, "Failed to advance CloudSyncState lastSeq");
+        }
+    }
+
+    async fn maybe_prune_expired_tombstones(&self, account_id: &str) {
+        let now = (self.clock_ms)();
+        let last = self.last_prune_at_ms.load(Ordering::Acquire);
+        if last > 0 && now.saturating_sub(last) < self.config.tombstone_prune_interval_ms {
+            return;
+        }
+        let cutoff = now
+            .saturating_sub(self.config.tombstone_retention_ms)
+            .max(0);
+        let store = Arc::clone(&self.cloud_sync_store);
+        let acc = account_id.to_owned();
+        match tokio::task::spawn_blocking(move || store.tombstones().prune_older_than(&acc, cutoff))
+            .await
+        {
+            Ok(Ok(pruned)) => {
+                self.last_prune_at_ms.store(now, Ordering::Release);
+                if pruned > 0 {
+                    debug!(
+                        pruned,
+                        account = account_id,
+                        "Pruned expired local cloud tombstones"
+                    );
+                }
+            }
+            Ok(Err(err)) => {
+                warn!(account = account_id, error = %err, "Failed to prune expired cloud tombstones");
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn is_account_entitled(&self, account_id: &str) -> bool {
+        entitled_account_id(&self.cloud_session.current_snapshot()).as_deref() == Some(account_id)
+    }
+}
+
+fn entitled_account_id(snapshot: &CloudSessionSnapshot) -> Option<String> {
+    if !snapshot.entitlement.has_cloud() {
+        return None;
+    }
+    match &snapshot.state {
+        CloudSessionState::SignedIn { account_id, .. } => Some(account_id.clone()),
+        CloudSessionState::SignedOut => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use crosspaste_core::cloud::CloudTargetScope;
+    use crosspaste_core::codec::base64_encode;
+    use crosspaste_core::paste::{PasteCollection, PasteItem, PasteType, create};
+    use crosspaste_crypto::SecureKeyPair;
+    use crosspaste_crypto::cloud_envelope::encrypt_payload_v1;
+    use crosspaste_storage::Database;
+    use crosspaste_storage::cloud::{CloudOutboxEnqueue, CloudOutboxOperation};
+    use crosspaste_storage::path::UserDataPathProvider;
+    use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
+
+    use super::*;
+    use crate::account::client::{BoxFuture, CloudAccountClient};
+    use crate::account::content_key::{CloudContentKey, InMemoryCloudContentKeyStore};
+    use crate::account::device_key::CloudDeviceKey;
+    use crate::account::session::CloudSessionStore;
+    use crate::account::sync_models::{
+        CloudItemCompleteResponse, CloudItemDownloadsResponse, CloudItemKind, CloudItemPage,
+        CloudItemUpsertRequest, CloudItemUpsertResponse, CloudManifestPatchRequest,
+        CloudManifestPatchResponse, CloudWebSocketSession,
+    };
+    use crate::account::types::{
+        AccessToken, AuthSessionResponse, CloudAccount, CloudDeviceList, CloudFailure, CloudPlan,
+        CloudQuota, ContentKeyResponse, DeviceTokenRequest, EmailCodeStartRequest,
+        EmailCodeStartResponse, EmailCodeVerifyRequest, PluginAssertionRequest,
+        PluginAssertionResponse, StoredCloudSession,
+    };
+    use crate::account::{CloudLinkConfig, InMemoryProvisionalCloudDeleteStore};
+    use crate::app_info_factory::create_app_info;
+    use crate::config::AppConfig;
+    use crate::ports::RemotePasteSink;
+    use crate::sync::cloud::CloudRemoteIngestGuard;
+
+    struct MemSessionStore(Mutex<Option<StoredCloudSession>>);
+    impl CloudSessionStore for MemSessionStore {
+        fn load(&self) -> Option<StoredCloudSession> {
+            self.0.lock().unwrap().clone()
+        }
+        fn save(&self, session: StoredCloudSession) -> Result<(), String> {
+            *self.0.lock().unwrap() = Some(session);
+            Ok(())
+        }
+        fn clear(&self) -> Result<(), String> {
+            *self.0.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    struct StubAccountClient;
+    impl CloudAccountClient for StubAccountClient {
+        fn start_email_code<'a>(
+            &'a self,
+            _req: &'a EmailCodeStartRequest,
+        ) -> BoxFuture<'a, CloudResult<EmailCodeStartResponse>> {
+            Box::pin(async { CloudResult::Failed(CloudFailure::network("unused")) })
+        }
+        fn verify_email_code<'a>(
+            &'a self,
+            _req: &'a EmailCodeVerifyRequest,
+        ) -> BoxFuture<'a, CloudResult<AuthSessionResponse>> {
+            Box::pin(async {
+                CloudResult::Ok(AuthSessionResponse {
+                    account_id: "acc-1".into(),
+                    device_id: "dev-self".into(),
+                    is_new_account: false,
+                    token: AccessToken {
+                        access_token: "jwt-1".into(),
+                        expires_in: 3600,
+                        plan: CloudPlan::CloudMonthly,
+                        quota: CloudQuota::default(),
+                    },
+                })
+            })
+        }
+        fn device_token<'a>(
+            &'a self,
+            _req: &'a DeviceTokenRequest,
+        ) -> BoxFuture<'a, CloudResult<AccessToken>> {
+            Box::pin(async {
+                CloudResult::Ok(AccessToken {
+                    access_token: "jwt-1".into(),
+                    expires_in: 3600,
+                    plan: CloudPlan::CloudMonthly,
+                    quota: CloudQuota::default(),
+                })
+            })
+        }
+        fn get_account<'a>(&'a self, _token: &'a str) -> BoxFuture<'a, CloudResult<CloudAccount>> {
+            Box::pin(async {
+                CloudResult::Ok(CloudAccount {
+                    account_id: "acc-1".into(),
+                    plan: CloudPlan::CloudMonthly,
+                    entitlement_ends_at: None,
+                    entitlements: Vec::new(),
+                    quota: CloudQuota::default(),
+                    used_bytes: 0,
+                    identities: Vec::new(),
+                    created_at: 0,
+                    can_delete_account: true,
+                })
+            })
+        }
+        fn get_content_key<'a>(
+            &'a self,
+            _token: &'a str,
+        ) -> BoxFuture<'a, CloudResult<ContentKeyResponse>> {
+            Box::pin(async {
+                CloudResult::Ok(ContentKeyResponse {
+                    key_id: "k1".into(),
+                    key: base64_encode(&[5u8; 32]),
+                    algorithm: "AES-256-GCM".into(),
+                    created_at: 100,
+                })
+            })
+        }
+        fn get_devices<'a>(
+            &'a self,
+            _token: &'a str,
+        ) -> BoxFuture<'a, CloudResult<CloudDeviceList>> {
+            Box::pin(async {
+                CloudResult::Ok(CloudDeviceList {
+                    devices: Vec::new(),
+                    can_manage_devices: true,
+                    max_devices: 5,
+                })
+            })
+        }
+        fn remove_device<'a>(
+            &'a self,
+            _token: &'a str,
+            _device_id: &'a str,
+        ) -> BoxFuture<'a, CloudResult<()>> {
+            Box::pin(async { CloudResult::Ok(()) })
+        }
+        fn delete_account<'a>(&'a self, _token: &'a str) -> BoxFuture<'a, CloudResult<()>> {
+            Box::pin(async { CloudResult::Ok(()) })
+        }
+        fn issue_plugin_assertion<'a>(
+            &'a self,
+            _token: &'a str,
+            _req: &'a PluginAssertionRequest,
+        ) -> BoxFuture<'a, CloudResult<PluginAssertionResponse>> {
+            Box::pin(async { CloudResult::Failed(CloudFailure::network("unused")) })
+        }
+    }
+
+    struct ScriptedListApi {
+        pages: Mutex<VecDeque<CloudItemPage>>,
+    }
+
+    impl ScriptedListApi {
+        fn new(pages: Vec<CloudItemPage>) -> Arc<Self> {
+            Arc::new(Self {
+                pages: Mutex::new(pages.into()),
+            })
+        }
+    }
+
+    impl CloudSyncApi for ScriptedListApi {
+        fn base_url(&self) -> &str {
+            "http://mock"
+        }
+        fn get_content_key(&self) -> BoxFuture<'_, CloudResult<CloudContentKey>> {
+            Box::pin(async {
+                CloudResult::Ok(CloudContentKey::new(
+                    "k1",
+                    CloudContentKey::ALGORITHM_AES_256_GCM,
+                    [5u8; 32],
+                    100,
+                ))
+            })
+        }
+        fn list_items(
+            &self,
+            after: i64,
+            _limit: usize,
+        ) -> BoxFuture<'_, CloudResult<CloudItemPage>> {
+            Box::pin(async move {
+                Ok(self
+                    .pages
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(CloudItemPage {
+                        items: Vec::new(),
+                        next_after: after,
+                        has_more: false,
+                    }))
+                .map_or_else(|_: ()| unreachable!(), CloudResult::Ok)
+            })
+        }
+        fn get_item<'a>(&'a self, _item_id: &'a str) -> BoxFuture<'a, CloudResult<CloudItem>> {
+            Box::pin(async { CloudResult::Failed(CloudFailure::network("unused")) })
+        }
+        fn put_item<'a>(
+            &'a self,
+            _item_id: &'a str,
+            _request: &'a CloudItemUpsertRequest,
+        ) -> BoxFuture<'a, CloudResult<CloudItemUpsertResponse>> {
+            Box::pin(async { CloudResult::Failed(CloudFailure::network("unused")) })
+        }
+        fn patch_item_manifest<'a>(
+            &'a self,
+            _item_id: &'a str,
+            _request: &'a CloudManifestPatchRequest,
+        ) -> BoxFuture<'a, CloudResult<CloudManifestPatchResponse>> {
+            Box::pin(async { CloudResult::Failed(CloudFailure::network("unused")) })
+        }
+        fn complete_item<'a>(
+            &'a self,
+            _item_id: &'a str,
+        ) -> BoxFuture<'a, CloudResult<CloudItemCompleteResponse>> {
+            Box::pin(async { CloudResult::Failed(CloudFailure::network("unused")) })
+        }
+        fn get_item_downloads<'a>(
+            &'a self,
+            _item_id: &'a str,
+        ) -> BoxFuture<'a, CloudResult<CloudItemDownloadsResponse>> {
+            Box::pin(async { CloudResult::Failed(CloudFailure::network("unused")) })
+        }
+        fn delete_item<'a>(&'a self, _item_id: &'a str) -> BoxFuture<'a, CloudResult<()>> {
+            Box::pin(async { CloudResult::Ok(()) })
+        }
+        fn open_sync_websocket(
+            &self,
+        ) -> BoxFuture<'_, CloudResult<Arc<dyn CloudWebSocketSession>>> {
+            Box::pin(async { CloudResult::Failed(CloudFailure::network("unused")) })
+        }
+    }
+
+    struct RecordingClipboard(Mutex<Vec<PasteData>>);
+    impl RemotePasteSink for RecordingClipboard {
+        fn enqueue_remote_paste(&self, paste: PasteData) {
+            self.0.lock().unwrap().push(paste);
+        }
+    }
+
+    fn encrypt_text_item(
+        key: &CloudContentKey,
+        seq: i64,
+        origin_app: &str,
+        item_id: &str,
+        payload_uuid: &str,
+        text: &str,
+        scope: CloudTargetScope,
+    ) -> CloudItem {
+        let item = PasteItem::Text(create::text(vec!["text/plain".into()], text.into(), None));
+        let payload = CloudItemPayloadV1 {
+            schema_version: CloudItemPayloadV1::SCHEMA_VERSION,
+            paste_uuid: payload_uuid.into(),
+            paste_type: PasteType::TEXT.code,
+            source: None,
+            size: item.size(),
+            hash: item.hash().to_owned(),
+            origin_create_time: 1_700_000_000_000,
+            target_scope: Some(scope),
+            appear_item: Some(item),
+            collection: PasteCollection::default(),
+            thumbnail_base64: None,
+            blobs: Vec::new(),
+        };
+        let cipher = encrypt_payload_v1(key.key_bytes(), "acc-1", &payload, item_id, true).unwrap();
+        CloudItem {
+            item_id: item_id.into(),
+            seq,
+            kind: CloudItemKind::Text,
+            origin_device_id: "dev-remote".into(),
+            origin_app_instance_id: Some(origin_app.into()),
+            key_id: key.key_id.clone(),
+            cipher_size: cipher.len() as i64,
+            inline_cipher: Some(base64_encode(&cipher)),
+            blob_count: 0,
+            created_at: 1_700_000_000,
+            deleted: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn listener_pipeline_enforces_l0_l1_l15_l2_l3_and_empty_bootstrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let store = Arc::new(SqlCloudSyncStore::new(db.clone()));
+        let paths = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let app_info = create_app_info("app-self".into());
+        let paste_dao = Arc::new(SqlPasteDao::new(app_info.clone(), db.clone(), paths));
+        let peers_dao = Arc::new(SqlSyncRuntimeInfoDao::new(db));
+        let session = CloudSession::new(
+            app_info.clone(),
+            Arc::new(StubAccountClient),
+            CloudDeviceKey::new(Arc::new(SecureKeyPair::generate())),
+            Arc::new(MemSessionStore(Mutex::new(None))),
+            Arc::new(InMemoryCloudContentKeyStore::default()),
+        );
+        assert!(matches!(
+            session
+                .verify_email_code("u@example.com", "ch", "123456")
+                .await,
+            CloudResult::Ok(())
+        ));
+
+        let key =
+            CloudContentKey::new("k1", CloudContentKey::ALGORITHM_AES_256_GCM, [5u8; 32], 100);
+        let provisional = Arc::new(InMemoryProvisionalCloudDeleteStore::default());
+        let clipboard = Arc::new(RecordingClipboard(Mutex::new(Vec::new())));
+        let guard = CloudRemoteIngestGuard::new(
+            session.clone(),
+            paste_dao.clone(),
+            store.clone(),
+            Some(provisional.clone()),
+        );
+        let remote_ingest = Arc::new(
+            RemotePasteIngest::new(paste_dao.clone(), peers_dao, &AppConfig::default())
+                .with_guard(guard)
+                .with_pasteboard(clipboard.clone()),
+        );
+
+        // Pre-seed:
+        // - An existing LOADED row + outbox row that L0 tombstone (seq=2) must atomically wipe
+        // - An existing LOADING row for L2 pending fallback (seq=5)
+        // - An existing legacy:* LOADED LAN row for L3 24h hash dedup & UUID backfill (seq=6)
+        let now = 1_700_000_000_000i64;
+        let to_tombstone = PasteItem::Text(create::text(
+            vec!["text/plain".into()],
+            "kill me".into(),
+            None,
+        ));
+        let killed_id = paste_dao
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: "app-remote".into(),
+                    remote: true,
+                    paste_type: PasteType::TEXT.code,
+                    hash: to_tombstone.hash().to_owned(),
+                    size: to_tombstone.size(),
+                    paste_appear_item: Some(to_tombstone),
+                    paste_uuid: "uuid-l0-kill".into(),
+                    create_time: now,
+                    ..PasteData::default()
+                },
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+        store
+            .outbox()
+            .enqueue(&CloudOutboxEnqueue {
+                account_id: "acc-1",
+                paste_uuid: "uuid-l0-kill",
+                local_paste_id: Some(killed_id),
+                operation: CloudOutboxOperation::Upsert,
+                target_scope: CloudTargetScope::All,
+                next_attempt_at: now,
+                now,
+                replace_target_scope: false,
+            })
+            .unwrap();
+
+        let loading_item = PasteItem::Text(create::text(
+            vec!["text/plain".into()],
+            "in flight".into(),
+            None,
+        ));
+        let loading_id = paste_dao
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: "app-remote".into(),
+                    remote: true,
+                    paste_type: PasteType::TEXT.code,
+                    hash: loading_item.hash().to_owned(),
+                    size: loading_item.size(),
+                    paste_appear_item: Some(loading_item),
+                    paste_uuid: "uuid-l2-loading".into(),
+                    create_time: now,
+                    ..PasteData::default()
+                },
+                Some(paste_state::LOADING),
+            )
+            .unwrap();
+
+        let legacy_item = PasteItem::Text(create::text(
+            vec!["text/plain".into()],
+            "legacy lan msg".into(),
+            None,
+        ));
+        let legacy_id = paste_dao
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: "app-remote".into(),
+                    remote: true,
+                    paste_type: PasteType::TEXT.code,
+                    hash: legacy_item.hash().to_owned(),
+                    size: legacy_item.size(),
+                    paste_appear_item: Some(legacy_item),
+                    paste_uuid: "legacy:deadbeef".into(),
+                    create_time: now - 10_000,
+                    ..PasteData::default()
+                },
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+
+        let pages = vec![
+            // Pass 1: empty bootstrap (sets lastSyncAt > 0 at lastSeq = 0).
+            CloudItemPage {
+                items: Vec::new(),
+                next_after: 0,
+                has_more: false,
+            },
+            // Pass 2: live single item (seq=1) after empty bootstrap MUST write to clipboard!
+            CloudItemPage {
+                items: vec![encrypt_text_item(
+                    &key,
+                    1,
+                    "app-remote",
+                    "uuid-live-1",
+                    "uuid-live-1",
+                    "hello live",
+                    CloudTargetScope::All,
+                )],
+                next_after: 1,
+                has_more: false,
+            },
+            // Pass 3: full L0/L1/L1.5/L2/L3 pipeline check.
+            CloudItemPage {
+                items: vec![
+                    // L0 tombstone
+                    CloudItem {
+                        item_id: "uuid-l0-kill".into(),
+                        seq: 2,
+                        kind: CloudItemKind::Text,
+                        origin_device_id: "dev-remote".into(),
+                        origin_app_instance_id: Some("app-remote".into()),
+                        key_id: "k1".into(),
+                        cipher_size: 0,
+                        inline_cipher: None,
+                        blob_count: 0,
+                        created_at: 1_700_000_000,
+                        deleted: true,
+                    },
+                    // L1 own-device echo
+                    encrypt_text_item(
+                        &key,
+                        3,
+                        "app-self",
+                        "uuid-echo",
+                        "uuid-echo",
+                        "my echo",
+                        CloudTargetScope::All,
+                    ),
+                    // L1.5 excluded by targetScope (ExcludePlatforms macos)
+                    encrypt_text_item(
+                        &key,
+                        4,
+                        "app-remote",
+                        "uuid-excluded-apple",
+                        "uuid-excluded-apple",
+                        "apple excluded",
+                        CloudTargetScope::exclude_platforms(["macos"]),
+                    ),
+                    // L2 matching LOADING row -> persists CloudPendingFallbackEntity
+                    encrypt_text_item(
+                        &key,
+                        5,
+                        "app-remote",
+                        "uuid-l2-loading",
+                        "uuid-l2-loading",
+                        "in flight",
+                        CloudTargetScope::All,
+                    ),
+                    // L3 legacy LAN 24h hash match -> backfills canonical pasteUuid, no duplicate
+                    encrypt_text_item(
+                        &key,
+                        6,
+                        "app-remote",
+                        "uuid-l3-canonical",
+                        "uuid-l3-canonical",
+                        "legacy lan msg",
+                        CloudTargetScope::All,
+                    ),
+                    // L1.5 mismatched payload.pasteUuid != item.itemId -> rejected
+                    encrypt_text_item(
+                        &key,
+                        7,
+                        "app-remote",
+                        "uuid-item-id",
+                        "uuid-spoofed-payload",
+                        "spoofed",
+                        CloudTargetScope::All,
+                    ),
+                ],
+                next_after: 7,
+                has_more: false,
+            },
+        ];
+
+        let api = ScriptedListApi::new(pages);
+        let key_mgr = Arc::new(CloudContentKeyManager::new(
+            api.clone(),
+            session.content_key_store().clone(),
+            Some(store.clone()),
+        ));
+        let link = CloudLink::new(session.clone(), api.clone(), CloudLinkConfig::default());
+        let listener = CloudListener::with_clock(
+            app_info,
+            Platform {
+                name: Platform::MACOS.into(),
+                arch: "arm64".into(),
+                bit_mode: 64,
+                version: "15.0".into(),
+            },
+            session,
+            api,
+            link,
+            key_mgr,
+            store.clone(),
+            paste_dao.clone(),
+            remote_ingest,
+            Some(provisional),
+            None,
+            CloudListenerConfig::default(),
+            Arc::new(move || now),
+        );
+
+        // Pass 1: empty bootstrap
+        assert_eq!(listener.catch_up_once("acc-1", false).await, 0);
+        let state_after_boot = store.sync_state().get("acc-1").unwrap().unwrap();
+        assert_eq!(state_after_boot.last_seq, 0);
+        assert!(state_after_boot.last_sync_at > 0);
+
+        // Pass 2: live push after empty bootstrap ingests & writes to clipboard
+        assert_eq!(listener.catch_up_once("acc-1", true).await, 1);
+        assert!(
+            paste_dao
+                .get_loaded_paste_data_by_uuid("uuid-live-1")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(clipboard.0.lock().unwrap().len(), 1);
+
+        // Pass 3: L0..L3 checks
+        assert_eq!(listener.catch_up_once("acc-1", false).await, 6);
+        assert_eq!(
+            store.sync_state().get("acc-1").unwrap().unwrap().last_seq,
+            7
+        );
+
+        // L0: tombstone persisted, local row soft-deleted, outbox cleared
+        assert!(store.tombstones().exists("acc-1", "uuid-l0-kill").unwrap());
+        assert!(
+            paste_dao
+                .get_no_delete_paste_data(killed_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.outbox().list_by_account("acc-1").unwrap().is_empty());
+
+        // L1 & L1.5: echo, scope-excluded, and UUID-mismatched items were NOT stored
+        assert!(
+            paste_dao
+                .get_no_delete_paste_data_by_uuid("uuid-echo")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            paste_dao
+                .get_no_delete_paste_data_by_uuid("uuid-excluded-apple")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            paste_dao
+                .get_no_delete_paste_data_by_uuid("uuid-item-id")
+                .unwrap()
+                .is_none()
+        );
+
+        // L2: LOADING row stayed LOADING and attached a CloudPendingFallbackEntity
+        let fb = store
+            .pending_fallbacks()
+            .get("acc-1", "uuid-l2-loading")
+            .unwrap()
+            .expect("pending fallback must be recorded for LOADING row");
+        assert_eq!(fb.local_paste_id, Some(loading_id));
+
+        // L3: legacy LAN row backfilled canonical pasteUuid with zero duplicate rows
+        let backfilled = paste_dao
+            .get_no_delete_paste_data(legacy_id)
+            .unwrap()
+            .expect("legacy row preserved");
+        assert_eq!(backfilled.paste_uuid, "uuid-l3-canonical");
+        assert_eq!(
+            paste_dao
+                .get_paste_data_list(20)
+                .unwrap()
+                .iter()
+                .filter(|p| p.paste_uuid == "uuid-l3-canonical")
+                .count(),
+            1
+        );
+    }
+}

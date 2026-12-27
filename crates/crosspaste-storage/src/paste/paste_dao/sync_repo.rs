@@ -20,6 +20,30 @@ pub enum LivePasteReceipt {
     ReceiveDisabled,
 }
 
+/// Reason an atomic in-transaction cloud guard suppressed persisting or finalizing a paste.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InTransactionGuardReject {
+    Tombstoned,
+    DuplicatePasteUuid,
+}
+
+/// Result of handling an inbound cloud clipboard item inside one atomic SQLite transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudPasteReceipt {
+    Accepted { local_id: Option<i64> },
+    ReceiveDisabled,
+    Suppressed(InTransactionGuardReject),
+}
+
+/// Result of finalizing an inbound file receive (`LOADING` -> `LOADED`) atomically with
+/// tombstone & duplicate-UUID verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompleteFileReceiveOutcome {
+    Committed,
+    NotFoundOrStale,
+    Suppressed(InTransactionGuardReject),
+}
+
 pub enum FileReceivePrepare {
     Prepared { receipt_bound: bool },
     UnknownPeer,
@@ -127,6 +151,18 @@ VALUES (?, ?)",
     /// row. Otherwise the row insert, the retirement of older same-hash rows, and the
     /// receipt settlement commit together.
     pub fn complete_pull_receipt(&self, paste: &PasteData, keep: bool) -> Result<Option<i64>> {
+        self.complete_pull_receipt_with_account(paste, keep, None)
+    }
+
+    /// Like [`Self::complete_pull_receipt`], atomically suppressing persistence inside the same
+    /// `IMMEDIATE` transaction if `paste.paste_uuid` matches a `CloudTombstoneEntity` for
+    /// `active_account_id` or an already-`LOADED` row while still settling the LAN pull receipt.
+    pub fn complete_pull_receipt_with_account(
+        &self,
+        paste: &PasteData,
+        keep: bool,
+        active_account_id: Option<&str>,
+    ) -> Result<Option<i64>> {
         let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         let peer = &paste.app_instance_id;
@@ -144,7 +180,10 @@ VALUES (?, ?)",
         {
             return Ok(None);
         }
-        let local_id = store_and_settle_receipt(&tx, paste, keep)?;
+        let effective_keep = keep
+            && check_cloud_ingest_guard_in_tx(&tx, active_account_id, &paste.paste_uuid, None)?
+                .is_none();
+        let local_id = store_and_settle_receipt(&tx, paste, effective_keep)?;
         tx.commit()?;
         Ok(local_id)
     }
@@ -154,6 +193,19 @@ VALUES (?, ?)",
     /// As in Kotlin, a live delivery is not deduplicated by its remote ID: a peer can reuse
     /// an ID for new content, and a repeated copy retires the older same-hash row.
     pub fn receive_live_paste(&self, paste: &PasteData, keep: bool) -> Result<LivePasteReceipt> {
+        self.receive_live_paste_with_account(paste, keep, None)
+    }
+
+    /// Like [`Self::receive_live_paste`], atomically checking `CloudTombstoneEntity` (for
+    /// `active_account_id`) and active `LOADED` `pasteUuid` duplicates inside the `IMMEDIATE`
+    /// write transaction so an in-flight LAN delivery cannot resurrect a concurrently tombstoned
+    /// item.
+    pub fn receive_live_paste_with_account(
+        &self,
+        paste: &PasteData,
+        keep: bool,
+        active_account_id: Option<&str>,
+    ) -> Result<LivePasteReceipt> {
         let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         let peer = &paste.app_instance_id;
@@ -163,9 +215,13 @@ VALUES (?, ?)",
             Some(true) => {}
         }
 
-        let local_id = if keep {
+        let effective_keep = keep
+            && check_cloud_ingest_guard_in_tx(&tx, active_account_id, &paste.paste_uuid, None)?
+                .is_none();
+        let local_id = if effective_keep {
             let local_id = insert_paste_data(&tx, paste, paste_state::LOADED)?;
             retire_same_hash(&tx, paste, local_id)?;
+            clear_superseded_fallbacks_in_tx(&tx, local_id, active_account_id, &paste.paste_uuid)?;
             Some(local_id)
         } else {
             None
@@ -182,6 +238,42 @@ VALUES (?, ?)",
         }
         tx.commit()?;
         Ok(LivePasteReceipt::Accepted { local_id })
+    }
+
+    /// Atomically ingests a cloud-delivered non-file paste inside one `IMMEDIATE` transaction:
+    /// 1. Enforces unified `allowReceive` (preferring LAN `SyncRuntimeInfoEntity` for Dual peers,
+    ///    falling back to `CloudAccountDeviceEntity`, defaulting to allowed if not yet cached).
+    /// 2. Checks `CloudTombstoneEntity` and `LOADED` `pasteUuid` duplicates before inserting.
+    /// 3. Inserts the row as `LOADED`, retires same-hash duplicates, and clears any superseded
+    ///    `CloudPendingFallbackEntity`.
+    pub fn receive_cloud_paste(
+        &self,
+        account_id: &str,
+        paste: &PasteData,
+        keep: bool,
+    ) -> Result<CloudPasteReceipt> {
+        let mut conn = self.database.write_connection();
+        let tx = immediate(&mut conn)?;
+        let peer = &paste.app_instance_id;
+        if !cloud_receive_allowed(&tx, account_id, peer)? {
+            return Ok(CloudPasteReceipt::ReceiveDisabled);
+        }
+        if keep
+            && let Some(reject) =
+                check_cloud_ingest_guard_in_tx(&tx, Some(account_id), &paste.paste_uuid, None)?
+        {
+            return Ok(CloudPasteReceipt::Suppressed(reject));
+        }
+        let local_id = if keep {
+            let local_id = insert_paste_data(&tx, paste, paste_state::LOADED)?;
+            retire_same_hash(&tx, paste, local_id)?;
+            clear_superseded_fallbacks_in_tx(&tx, local_id, Some(account_id), &paste.paste_uuid)?;
+            Some(local_id)
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(CloudPasteReceipt::Accepted { local_id })
     }
 
     pub fn prepare_file_push(&self, paste: &mut PasteData) -> Result<FileReceivePrepare> {
@@ -261,11 +353,44 @@ ON CONFLICT(appInstanceId, remotePasteId) DO UPDATE SET localPasteId = excluded.
 
     /// Publish a fully written file push and settle only its own receipt in one transaction.
     pub fn complete_file_push(&self, paste: &PasteData, receipt: Option<i64>) -> Result<bool> {
-        self.complete_file_receive(paste, receipt, FileReceiveMode::Push)
+        Ok(matches!(
+            self.complete_file_push_with_account(paste, receipt, None)?,
+            CompleteFileReceiveOutcome::Committed
+        ))
+    }
+
+    /// Like [`Self::complete_file_push`], enforcing atomic in-transaction `CloudTombstoneEntity`
+    /// and duplicate `LOADED` `pasteUuid` interception plus `CloudPendingFallbackEntity` cleanup.
+    pub fn complete_file_push_with_account(
+        &self,
+        paste: &PasteData,
+        receipt: Option<i64>,
+        active_account_id: Option<&str>,
+    ) -> Result<CompleteFileReceiveOutcome> {
+        self.complete_file_receive(paste, receipt, FileReceiveMode::Push, active_account_id)
     }
 
     pub fn complete_file_pull(&self, paste: &PasteData, receipt: i64) -> Result<bool> {
-        self.complete_file_receive(paste, Some(receipt), FileReceiveMode::Pull)
+        Ok(matches!(
+            self.complete_file_pull_with_account(paste, receipt, None)?,
+            CompleteFileReceiveOutcome::Committed
+        ))
+    }
+
+    /// Like [`Self::complete_file_pull`], enforcing atomic in-transaction `CloudTombstoneEntity`
+    /// and duplicate `LOADED` `pasteUuid` interception plus `CloudPendingFallbackEntity` cleanup.
+    pub fn complete_file_pull_with_account(
+        &self,
+        paste: &PasteData,
+        receipt: i64,
+        active_account_id: Option<&str>,
+    ) -> Result<CompleteFileReceiveOutcome> {
+        self.complete_file_receive(
+            paste,
+            Some(receipt),
+            FileReceiveMode::Pull,
+            active_account_id,
+        )
     }
 
     fn complete_file_receive(
@@ -273,12 +398,13 @@ ON CONFLICT(appInstanceId, remotePasteId) DO UPDATE SET localPasteId = excluded.
         paste: &PasteData,
         receipt: Option<i64>,
         mode: FileReceiveMode,
-    ) -> Result<bool> {
+        active_account_id: Option<&str>,
+    ) -> Result<CompleteFileReceiveOutcome> {
         let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
         let peer = &paste.app_instance_id;
         if mode == FileReceiveMode::Pull && !may_receive_from(&tx, peer)? {
-            return Ok(false);
+            return Ok(CompleteFileReceiveOutcome::NotFoundOrStale);
         }
         if let Some(remote_id) = receipt
             && !tx.query_row(
@@ -288,21 +414,52 @@ WHERE appInstanceId = ? AND remotePasteId = ? AND localPasteId = ?)",
                 |row| row.get::<_, bool>(0),
             )?
         {
-            return Ok(false);
+            return Ok(CompleteFileReceiveOutcome::NotFoundOrStale);
+        }
+        let stored_uuid: Option<String> = tx
+            .query_row(
+                "SELECT pasteUuid FROM PasteDataEntity
+WHERE id = ? AND appInstanceId = ? AND pasteState = 0",
+                params![paste.id, peer],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(stored_uuid) = stored_uuid else {
+            return Ok(CompleteFileReceiveOutcome::NotFoundOrStale);
+        };
+        let effective_uuid = if !stored_uuid.trim().is_empty() {
+            stored_uuid.as_str()
+        } else {
+            paste.paste_uuid.as_str()
+        };
+        if let Some(reject) =
+            check_cloud_ingest_guard_in_tx(&tx, active_account_id, effective_uuid, Some(paste.id))?
+        {
+            clear_superseded_fallbacks_in_tx(&tx, paste.id, active_account_id, effective_uuid)?;
+            if let Some(remote_id) = receipt {
+                settle_pull_receipt(&tx, peer, remote_id)?;
+            }
+            tx.execute(
+                "DELETE FROM PasteDataEntity WHERE id = ? AND pasteState = 0",
+                [paste.id],
+            )?;
+            tx.commit()?;
+            return Ok(CompleteFileReceiveOutcome::Suppressed(reject));
         }
         if tx.execute(
             "UPDATE PasteDataEntity SET pasteState = 1 WHERE id = ? AND appInstanceId = ? AND pasteState = 0",
             params![paste.id, peer],
         )? != 1
         {
-            return Ok(false);
+            return Ok(CompleteFileReceiveOutcome::NotFoundOrStale);
         }
         retire_same_hash(&tx, paste, paste.id)?;
+        clear_superseded_fallbacks_in_tx(&tx, paste.id, active_account_id, effective_uuid)?;
         if let Some(remote_id) = receipt {
             settle_pull_receipt(&tx, peer, remote_id)?;
         }
         tx.commit()?;
-        Ok(true)
+        Ok(CompleteFileReceiveOutcome::Committed)
     }
 
     /// Release a failed landing row and leave any numbered receipt available for retry.
@@ -393,6 +550,100 @@ fn receive_permission(conn: &Connection, peer: &str) -> Result<Option<bool>> {
         |row| row.get(0),
     )
     .optional()
+}
+
+fn cloud_receive_allowed(conn: &Connection, account_id: &str, peer: &str) -> Result<bool> {
+    // Dual peers (paired on LAN + same cloud account) use SyncRuntimeInfoEntity.allowReceive as
+    // authoritative (kept in sync with CloudAccountDeviceEntity by DevicesService).
+    if let Some(lan_allow) = receive_permission(conn, peer)? {
+        return Ok(lan_allow);
+    }
+    if account_id.trim().is_empty() || peer.trim().is_empty() {
+        return Ok(true);
+    }
+    let cloud_allow: Option<bool> = conn
+        .query_row(
+            "SELECT allowReceive FROM CloudAccountDeviceEntity
+WHERE accountId = ?1 AND appInstanceId = ?2",
+            params![account_id, peer],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(cloud_allow.unwrap_or(true))
+}
+
+fn check_cloud_ingest_guard_in_tx(
+    conn: &Connection,
+    active_account_id: Option<&str>,
+    paste_uuid: &str,
+    exclude_local_id: Option<i64>,
+) -> Result<Option<InTransactionGuardReject>> {
+    let Some(account_id) = active_account_id
+        .map(str::trim)
+        .filter(|acc| !acc.is_empty())
+    else {
+        return Ok(None);
+    };
+    let trimmed_uuid = paste_uuid.trim();
+    if trimmed_uuid.is_empty() || PasteData::is_legacy_synthesized_paste_uuid(trimmed_uuid) {
+        return Ok(None);
+    }
+    let tombstoned: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM CloudTombstoneEntity
+            WHERE accountId = ?1 AND pasteUuid = ?2
+        )",
+        params![account_id, trimmed_uuid],
+        |row| row.get(0),
+    )?;
+    if tombstoned {
+        return Ok(Some(InTransactionGuardReject::Tombstoned));
+    }
+    let duplicate_loaded: bool = match exclude_local_id {
+        Some(local_id) => conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM PasteDataEntity
+                WHERE pasteUuid = ?1 AND pasteState = 1 AND id != ?2
+            )",
+            params![trimmed_uuid, local_id],
+            |row| row.get(0),
+        )?,
+        None => conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM PasteDataEntity
+                WHERE pasteUuid = ?1 AND pasteState = 1
+            )",
+            [trimmed_uuid],
+            |row| row.get(0),
+        )?,
+    };
+    if duplicate_loaded {
+        return Ok(Some(InTransactionGuardReject::DuplicatePasteUuid));
+    }
+    Ok(None)
+}
+
+fn clear_superseded_fallbacks_in_tx(
+    conn: &Connection,
+    local_paste_id: i64,
+    active_account_id: Option<&str>,
+    paste_uuid: &str,
+) -> Result<()> {
+    conn.execute(
+        "DELETE FROM CloudPendingFallbackEntity WHERE localPasteId = ?1",
+        [local_paste_id],
+    )?;
+    if let Some(account_id) = active_account_id
+        .map(str::trim)
+        .filter(|acc| !acc.is_empty())
+        && !paste_uuid.trim().is_empty()
+    {
+        conn.execute(
+            "DELETE FROM CloudPendingFallbackEntity WHERE accountId = ?1 AND pasteUuid = ?2",
+            params![account_id, paste_uuid.trim()],
+        )?;
+    }
+    Ok(())
 }
 
 fn remote_paste_cursor(conn: &Connection, peer: &str) -> Result<i64> {

@@ -467,6 +467,7 @@ impl CliTestPeer {
             user_data_path_provider: paths,
             image_writer,
             image_transcode_semaphore: Arc::new(Semaphore::new(1)),
+            cloud_bridge: None,
         });
 
         Self {

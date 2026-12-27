@@ -146,6 +146,14 @@ pub trait CloudDeviceSource: Send + Sync {
     fn subscribe(&self) -> Option<watch::Receiver<CloudDevicesState>> {
         None
     }
+
+    fn set_allow_receive(&self, _app_instance_id: &str, _allow_receive: bool) {}
+
+    fn refresh_devices(&self) {}
+
+    fn find_device(&self, _app_instance_id: &str) -> Option<CloudAccountDevice> {
+        None
+    }
 }
 
 /// Phase 0 no-op cloud device source yielding an empty disconnected cloud state.

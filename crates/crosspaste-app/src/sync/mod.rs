@@ -1,5 +1,6 @@
 //! The sync engine: ports of `app/.../sync/*` in crosspaste-desktop.
 
+pub mod cloud;
 mod file_pull_service;
 pub mod file_push_service;
 mod file_receive_destination;
@@ -9,6 +10,7 @@ pub mod paste_pull_trigger;
 pub mod paste_receive;
 pub mod paste_sync_queue;
 pub mod paste_sync_service;
+pub mod peer_router;
 pub mod progress;
 pub mod push_session_manager;
 pub mod remote_paste_ingest;
@@ -23,8 +25,9 @@ pub mod target_planner;
 
 pub use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
 pub use remote_paste_ingest::{
-    LiveFileAdmission, NoOpRemoteIngestGuard, PulledFileLandingOptions, RemoteFilePushPrepare,
-    RemoteIngestDecision, RemoteIngestGuard, RemoteOrigin, RemotePasteIngest, RemoteSuppressReason,
+    CloudIngestOutcome, LiveFileAdmission, NoOpRemoteIngestGuard, PulledFileLandingOptions,
+    RemoteFilePushPrepare, RemoteIngestDecision, RemoteIngestGuard, RemoteOrigin,
+    RemotePasteIngest, RemoteSuppressReason,
 };
 pub use target_planner::{SyncTargetPlanner, TargetSelection};
 
@@ -43,6 +46,7 @@ mod sans_io_boundary_tests {
         "src/sync/sync_resolver/candidate.rs",
         "src/sync/sync_resolver/state_machine.rs",
         "src/sync/paste_sync_service/policy.rs",
+        "src/sync/peer_router.rs",
         "src/sync/sync_manager/policy.rs",
         "src/sync/target_planner.rs",
         "src/routing/sync/policy.rs",

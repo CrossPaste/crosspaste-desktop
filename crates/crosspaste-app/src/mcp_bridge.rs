@@ -3,34 +3,43 @@
 
 use std::sync::Arc;
 
+use crosspaste_core::paste::PasteData;
 use crosspaste_mcp::{McpAppBridge, McpSyncFuture};
+use crosspaste_storage::paste::SqlPasteDao;
 use tokio::sync::Notify;
 
 use crate::app_module::PasteSender;
 use crate::config::ConfigManager;
 use crate::net::client_api::ClientApiError;
 use crate::rendering::OpenGraphScheduler;
+use crate::sync::cloud::CloudSyncOutboundBridge;
 use crate::sync::paste_receive::non_file_limit_bytes;
 
 pub(crate) struct AppMcpBridge {
     paste_sender: PasteSender,
+    paste_dao: Arc<SqlPasteDao>,
     config_manager: Arc<ConfigManager>,
     open_graph_scheduler: Arc<OpenGraphScheduler>,
     clean_delete_drain_notifier: Arc<Notify>,
+    cloud_bridge: Option<Arc<dyn CloudSyncOutboundBridge>>,
 }
 
 impl AppMcpBridge {
     pub(crate) fn new(
         paste_sender: PasteSender,
+        paste_dao: Arc<SqlPasteDao>,
         config_manager: Arc<ConfigManager>,
         open_graph_scheduler: Arc<OpenGraphScheduler>,
         clean_delete_drain_notifier: Arc<Notify>,
+        cloud_bridge: Option<Arc<dyn CloudSyncOutboundBridge>>,
     ) -> Self {
         Self {
             paste_sender,
+            paste_dao,
             config_manager,
             open_graph_scheduler,
             clean_delete_drain_notifier,
+            cloud_bridge,
         }
     }
 }
@@ -62,6 +71,20 @@ impl McpAppBridge for AppMcpBridge {
 
     fn on_paste_deleted(&self) {
         self.clean_delete_drain_notifier.notify_one();
+    }
+
+    fn on_paste_deleted_data(&self, paste: &PasteData) {
+        if let Some(cloud_bridge) = &self.cloud_bridge {
+            cloud_bridge.on_user_delete_paste(paste);
+        }
+    }
+
+    fn on_paste_content_edited(&self, paste_id: i64) {
+        if let Some(cloud_bridge) = &self.cloud_bridge
+            && let Ok(Some(paste)) = self.paste_dao.get_no_delete_paste_data(paste_id)
+        {
+            cloud_bridge.on_local_paste_content_edited(&paste);
+        }
     }
 
     fn on_url_paste_edited(&self, paste_id: i64) {

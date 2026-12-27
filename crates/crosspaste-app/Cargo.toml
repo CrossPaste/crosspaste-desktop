@@ -38,6 +38,7 @@ mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "socks", "gzip", "deflate", "brotli", "charset"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 rustls-pki-types = "1"
+rustls-platform-verifier = "0.6"
 scraper = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

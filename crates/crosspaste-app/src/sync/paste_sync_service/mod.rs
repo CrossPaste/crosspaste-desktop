@@ -32,6 +32,7 @@ use crate::net::ws::{WsLivePasteHandler, WsReceiveFuture, WsSessionManager};
 use crate::ports::{LocalPasteSyncSink, OpenGraphSink, RemotePasteSink};
 
 use self::policy::ReverseChannelCache;
+use super::cloud::CloudSyncOutboundBridge;
 use super::file_push_service::FilePushService;
 use super::paste_receive::non_file_limit_bytes;
 use super::paste_sync_queue::PasteSyncQueue;
@@ -71,6 +72,7 @@ pub struct PasteSyncService {
     config_manager: Option<Arc<crate::config::ConfigManager>>,
     pasteboard: Option<Arc<dyn RemotePasteSink>>,
     remote_ingest: Option<Arc<RemotePasteIngest>>,
+    cloud_bridge: Option<Arc<dyn CloudSyncOutboundBridge>>,
     default_remote_ingest: OnceLock<Arc<RemotePasteIngest>>,
 }
 
@@ -120,6 +122,7 @@ impl PasteSyncService {
             config_manager: None,
             pasteboard: None,
             remote_ingest: None,
+            cloud_bridge: None,
             default_remote_ingest: OnceLock::new(),
         }
     }
@@ -177,6 +180,11 @@ impl PasteSyncService {
 
     pub fn with_remote_ingest(mut self, remote_ingest: Arc<RemotePasteIngest>) -> Self {
         self.remote_ingest = Some(remote_ingest);
+        self
+    }
+
+    pub fn with_cloud_bridge(mut self, cloud_bridge: Arc<dyn CloudSyncOutboundBridge>) -> Self {
+        self.cloud_bridge = Some(cloud_bridge);
         self
     }
 

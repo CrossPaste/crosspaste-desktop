@@ -1423,6 +1423,7 @@ mod tests {
                 code: Some(CloudFailure::CONFLICT.into()),
                 message: Some("no verified email".into()),
                 retry_after_seconds: None,
+                ..CloudFailure::default()
             }));
         let (status, _) = send_request(
             &app,
@@ -1443,6 +1444,7 @@ mod tests {
                 code: Some(CloudFailure::RATE_LIMITED.into()),
                 message: None,
                 retry_after_seconds: Some(30),
+                ..CloudFailure::default()
             }));
         let req = Request::builder()
             .method(Method::GET)

@@ -124,6 +124,10 @@ pub struct CloudEntitlement {
     /// non-empty list was hydrated from local storage). False for newly signed-in sessions before
     /// `/v1/account` finishes and for legacy persisted sessions from older builds.
     pub entitlements_known: bool,
+    /// True once the server has confirmed `plan` / `quota` for the current session (via
+    /// sign-in, `POST /v1/auth/device-token`, or `GET /v1/account`). False on cold start after
+    /// restoring `StoredCloudSession` from `state.json` until the first server check finishes.
+    pub entitlement_resolved: bool,
     pub quota: CloudQuota,
     pub used_bytes: i64,
 }
@@ -410,19 +414,27 @@ impl<T> CloudResult<T> {
 }
 
 /// Non-terminal request failure.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CloudFailure {
     /// `None` when no HTTP response arrived (network/TLS/timeout error).
     pub status: Option<u16>,
     pub code: Option<String>,
     pub message: Option<String>,
     pub retry_after_seconds: Option<u32>,
+    /// Populated by `POST /v1/items/{itemId}/complete` on 409 when blobs are missing/mismatched.
+    pub missing_blob_indices: Vec<i32>,
 }
 
 impl CloudFailure {
     pub const INVALID_REQUEST: &'static str = "invalid_request";
     pub const UNAUTHORIZED: &'static str = "unauthorized";
+    pub const NOT_FOUND: &'static str = "not_found";
     pub const CONFLICT: &'static str = "conflict";
+    pub const ITEM_DELETED: &'static str = "item_deleted";
+    pub const SEQ_CONFLICT: &'static str = "seq_conflict";
+    pub const SUBSCRIPTION_REQUIRED: &'static str = "subscription_required";
+    pub const QUOTA_EXCEEDED: &'static str = "quota_exceeded";
+    pub const ITEM_TOO_LARGE: &'static str = "item_too_large";
     pub const RATE_LIMITED: &'static str = "rate_limited";
     pub const DEVICE_MANAGE_FORBIDDEN: &'static str = "device_manage_forbidden";
     pub const ACCOUNT_DELETE_FORBIDDEN: &'static str = "account_delete_forbidden";
@@ -436,6 +448,7 @@ impl CloudFailure {
             code: None,
             message: Some(message.into()),
             retry_after_seconds: None,
+            missing_blob_indices: Vec::new(),
         }
     }
 
@@ -445,6 +458,7 @@ impl CloudFailure {
             code: Some(Self::INVALID_REQUEST.to_owned()),
             message,
             retry_after_seconds: None,
+            missing_blob_indices: Vec::new(),
         }
     }
 
@@ -454,6 +468,7 @@ impl CloudFailure {
             code: Some(Self::STALE_SIGN_IN.to_owned()),
             message: None,
             retry_after_seconds: None,
+            missing_blob_indices: Vec::new(),
         }
     }
 
@@ -463,6 +478,7 @@ impl CloudFailure {
             code: Some(Self::SESSION_PERSIST_FAILED.to_owned()),
             message: Some(message.into()),
             retry_after_seconds: None,
+            missing_blob_indices: Vec::new(),
         }
     }
 
@@ -474,6 +490,7 @@ impl CloudFailure {
                 "expected content key '{expected_key_id}', server returned '{actual_key_id}'"
             )),
             retry_after_seconds: None,
+            missing_blob_indices: Vec::new(),
         }
     }
 
@@ -497,12 +514,49 @@ impl CloudFailure {
         self.status == Some(401) || self.code.as_deref() == Some(Self::UNAUTHORIZED)
     }
 
+    pub fn is_not_found(&self) -> bool {
+        self.status == Some(404) || self.code.as_deref() == Some(Self::NOT_FOUND)
+    }
+
     pub fn is_conflict(&self) -> bool {
         self.status == Some(409) || self.code.as_deref() == Some(Self::CONFLICT)
     }
 
+    pub fn is_item_deleted(&self) -> bool {
+        self.code.as_deref() == Some(Self::ITEM_DELETED)
+    }
+
+    pub fn is_seq_conflict(&self) -> bool {
+        self.code.as_deref() == Some(Self::SEQ_CONFLICT)
+            || (self.status == Some(409) && !self.is_item_deleted())
+    }
+
+    pub fn is_subscription_required(&self) -> bool {
+        self.status == Some(402) || self.code.as_deref() == Some(Self::SUBSCRIPTION_REQUIRED)
+    }
+
     pub fn is_rate_limited(&self) -> bool {
         self.status == Some(429) || self.code.as_deref() == Some(Self::RATE_LIMITED)
+    }
+
+    pub fn is_retryable(&self) -> bool {
+        match self.status {
+            None => self.code.is_none() || self.code.as_deref() == Some("ws_disconnected"),
+            Some(408 | 429 | 500..=599) => true,
+            Some(_) => false,
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        let mut out = match self.status {
+            Some(status) => format!("http_{status}"),
+            None => "network_error".to_owned(),
+        };
+        if let Some(code) = self.code.as_deref().filter(|c| !c.is_empty()) {
+            out.push(':');
+            out.push_str(code);
+        }
+        out
     }
 
     pub fn is_device_manage_forbidden(&self) -> bool {

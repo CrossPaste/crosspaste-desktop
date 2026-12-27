@@ -19,7 +19,7 @@ pub use crosspaste_platform::desktop_entry::parse_linux_desktop_source_name;
 
 use crate::account::AccountService;
 use crate::crossmouse_promo::CrossMousePromoService;
-use crate::devices::DevicesService;
+use crate::devices::{AccountRegistryCloudDeviceSource, DevicesService};
 use crate::error::UiError;
 use crate::guide::DesktopGuidePasteDataService;
 use crate::history::HistoryService;
@@ -182,12 +182,16 @@ impl AppHost {
             app.shortcut_keys_manager().clone(),
             runtime.clone(),
         ));
-        let devices = DevicesService::new(
+        let devices = DevicesService::new_with_cloud_source(
             app.app_info().clone(),
             env!("CARGO_PKG_VERSION"),
             app.server_port_receiver(),
             app.show_pairing_code_receiver(),
             app.sync_manager().clone(),
+            AccountRegistryCloudDeviceSource::new(
+                app.account_device_registry().clone(),
+                runtime.clone(),
+            ),
             app.secure_store().clone(),
             app.discovery().cloned(),
             app.config_manager().clone(),
