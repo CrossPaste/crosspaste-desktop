@@ -57,6 +57,9 @@ pub enum HostToPluginMessage {
     LocaleChanged {
         language: String,
     },
+    AccountChanged {
+        signed_in: bool,
+    },
     OpenSettings,
     Shutdown {
         reason: ShutdownReason,
@@ -199,6 +202,21 @@ mod tests {
         );
         assert!(json.contains("\"dataDir\":\"/tmp/data\""), "{json}");
         assert!(!format!("{msg:?}").contains("super-secret-token"));
+
+        let signed_in_json =
+            serde_json::to_string(&HostToPluginMessage::AccountChanged { signed_in: true })
+                .unwrap();
+        assert_eq!(
+            signed_in_json,
+            r#"{"type":"accountChanged","signedIn":true}"#
+        );
+        let signed_out_json =
+            serde_json::to_string(&HostToPluginMessage::AccountChanged { signed_in: false })
+                .unwrap();
+        assert_eq!(
+            signed_out_json,
+            r#"{"type":"accountChanged","signedIn":false}"#
+        );
 
         let ready: PluginToHostMessage =
             serde_json::from_str(r#"{"type":"ready","hasSettingsUi":true,"summary":"ok"}"#)

@@ -847,6 +847,7 @@ public sealed partial class CrossPasteMainWindow
                 ShortcutsStore: _shortcutsStore,
                 StorageStore: _storageStore,
                 NotificationStore: _notificationStore,
+                PluginsStore: _pluginsStore,
                 Router: _router,
                 Palette: _palette,
                 OwnerHwnd: _hwnd,

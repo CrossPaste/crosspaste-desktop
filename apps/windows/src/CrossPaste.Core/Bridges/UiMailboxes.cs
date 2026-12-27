@@ -492,6 +492,19 @@ internal sealed class PluginsListenerBridge : CoalescingListenerBridge<PluginLis
     public void OnPluginsChanged(PluginListSnapshot snapshot) => Push(snapshot);
 }
 
+internal sealed class CrossMousePromoListenerBridge
+    : CoalescingListenerBridge<CrossMousePromoSnapshot>, CrossMousePromoListener
+{
+    public CrossMousePromoListenerBridge(
+        IUiDispatcher dispatcher,
+        Action<CrossMousePromoSnapshot> onDeliver)
+        : base(dispatcher, onDeliver)
+    {
+    }
+
+    public void OnCrossmousePromoChanged(CrossMousePromoSnapshot snapshot) => Push(snapshot);
+}
+
 internal sealed class AccountListenerBridge : CoalescingListenerBridge<AccountSnapshot>, AccountListener
 {
     public AccountListenerBridge(IUiDispatcher dispatcher, Action<AccountSnapshot> onDeliver)

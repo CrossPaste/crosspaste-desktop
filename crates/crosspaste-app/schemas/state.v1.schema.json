@@ -21,6 +21,30 @@
       "type": "string",
       "default": ""
     },
+    "firstSeenAtMs": {
+      "type": ["integer", "null"],
+      "minimum": 1,
+      "description": "Unix epoch milliseconds when this CrossPaste installation was first observed."
+    },
+    "crossmousePromo": {
+      "type": ["object", "null"],
+      "additionalProperties": true,
+      "properties": {
+        "permanentlyDismissed": {
+          "type": "boolean",
+          "default": false
+        },
+        "lastShownMajorVersion": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        },
+        "ownedPromptDismissed": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
     "platform": {
       "type": "object",
       "additionalProperties": true,

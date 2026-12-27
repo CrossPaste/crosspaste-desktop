@@ -751,6 +751,45 @@ impl MainWindowController {
         });
     }
 
+    pub fn spawn_mark_crossmouse_promo_shown(&self) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            if let Ok(snapshot) = shell.mark_crossmouse_promo_shown() {
+                events.post(MainEvent::CrossMousePromoUpdated(snapshot));
+            }
+        });
+    }
+
+    pub fn spawn_dismiss_crossmouse_promo(&self, dont_show_again: bool) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            if let Ok(snapshot) = shell.dismiss_crossmouse_promo(dont_show_again) {
+                events.post(MainEvent::CrossMousePromoUpdated(snapshot));
+            }
+        });
+    }
+
+    pub fn spawn_dismiss_crossmouse_owned_prompt(&self) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        let shell = self.shell.clone();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            if let Ok(snapshot) = shell.dismiss_crossmouse_owned_prompt() {
+                events.post(MainEvent::CrossMousePromoUpdated(snapshot));
+            }
+        });
+    }
+
     pub fn spawn_refresh_all_devices(&self) {
         if !self.shell.is_host_running() {
             return;

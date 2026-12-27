@@ -335,6 +335,13 @@ final class PluginsListenerBridge: CoalescingListenerBridge<PluginListSnapshot>,
     }
 }
 
+/// Coalescing bridge for `CrossMousePromoListener`.
+final class CrossMousePromoListenerBridge: CoalescingListenerBridge<CrossMousePromoSnapshot>, CrossMousePromoListener, @unchecked Sendable {
+    func onCrossmousePromoChanged(snapshot: CrossMousePromoSnapshot) {
+        push(snapshot)
+    }
+}
+
 /// Coalescing bridge for `TransferProgressListener`.
 final class TransferProgressListenerBridge: CoalescingListenerBridge<Double>, TransferProgressListener, @unchecked Sendable {
     init(onUpdate: @escaping @MainActor (Double) -> Void) {

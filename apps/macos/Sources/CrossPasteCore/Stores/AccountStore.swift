@@ -66,6 +66,7 @@ public final class AccountStore: ObservableObject {
             avatarInitial: nil,
             plan: .none,
             planI18nKey: "account_plan_free",
+            entitlements: [],
             entitlementEndsAtDate: nil,
             usedBytes: 0,
             quotaStorageBytes: 0,

@@ -8,7 +8,8 @@ use crosspaste_ui_core::CliSymlinkState;
 use std::sync::Arc;
 
 use crosspaste_ui_core::{
-    AppHost, PluginItemViewModel, PluginListSnapshot, PluginsListener, UiError,
+    AppHost, CrossMousePromoListener, CrossMousePromoSnapshot, PluginItemViewModel,
+    PluginListSnapshot, PluginsListener, UiError,
 };
 
 use crate::mailbox::CoalescedSubscription;
@@ -20,6 +21,13 @@ pub trait PluginsHost: Send + Sync {
         &self,
         listener: Arc<dyn PluginsListener>,
     ) -> Result<Box<dyn CancelableSubscription>, UiError>;
+
+    fn current_crossmouse_promo(&self) -> Result<CrossMousePromoSnapshot, UiError>;
+
+    fn subscribe_crossmouse_promo(
+        &self,
+        listener: Arc<dyn CrossMousePromoListener>,
+    ) -> Result<Box<dyn CancelableSubscription>, UiError>;
 }
 
 impl PluginsHost for AppHost {
@@ -30,13 +38,29 @@ impl PluginsHost for AppHost {
         AppHost::subscribe_plugins(self, listener)
             .map(|handle| Box::new(handle) as Box<dyn CancelableSubscription>)
     }
+
+    fn current_crossmouse_promo(&self) -> Result<CrossMousePromoSnapshot, UiError> {
+        AppHost::current_crossmouse_promo(self)
+    }
+
+    fn subscribe_crossmouse_promo(
+        &self,
+        listener: Arc<dyn CrossMousePromoListener>,
+    ) -> Result<Box<dyn CancelableSubscription>, UiError> {
+        AppHost::subscribe_crossmouse_promo(self, listener)
+            .map(|handle| Box::new(handle) as Box<dyn CancelableSubscription>)
+    }
 }
 
-/// App-scoped GTK-free store for installed plugins and reload state.
+/// App-scoped GTK-free store for installed plugins, reload state, and CrossMouse discovery/owned
+/// prompt state.
 pub struct PluginsStore {
     snapshot: Option<PluginListSnapshot>,
     reloading: bool,
     subscription: CoalescedSubscription<PluginListSnapshot>,
+    crossmouse_promo: CrossMousePromoSnapshot,
+    promo_revision: u64,
+    promo_subscription: CoalescedSubscription<CrossMousePromoSnapshot>,
 }
 
 impl Default for PluginsStore {
@@ -51,6 +75,9 @@ impl PluginsStore {
             snapshot: None,
             reloading: false,
             subscription: CoalescedSubscription::new(),
+            crossmouse_promo: CrossMousePromoSnapshot::default(),
+            promo_revision: 0,
+            promo_subscription: CoalescedSubscription::new(),
         }
     }
 
@@ -62,8 +89,27 @@ impl PluginsStore {
             .attach(schedule_wakeup, |listener| host.subscribe_plugins(listener))
     }
 
+    pub fn attach_crossmouse_promo<W>(
+        &mut self,
+        host: &dyn PluginsHost,
+        schedule_wakeup: W,
+    ) -> Result<(), UiError>
+    where
+        W: Fn() + Send + Sync + 'static,
+    {
+        self.promo_revision = 0;
+        if let Ok(initial) = host.current_crossmouse_promo() {
+            self.apply_promo_snapshot(initial);
+        }
+        self.promo_subscription.attach(schedule_wakeup, |listener| {
+            host.subscribe_crossmouse_promo(listener)
+        })
+    }
+
     pub fn detach(&mut self) {
         self.subscription.detach();
+        self.promo_subscription.detach();
+        self.promo_revision = 0;
     }
 
     /// Drains the latest coalesced plugin catalog snapshot. Returns `true` if a new snapshot arrived.
@@ -73,6 +119,28 @@ impl PluginsStore {
         };
         self.snapshot = Some(snapshot);
         true
+    }
+
+    /// Drains the latest coalesced CrossMouse promo snapshot. Returns `true` if state updated.
+    pub fn drain_promo_mailbox(&mut self) -> bool {
+        let Some(snapshot) = self.promo_subscription.take_latest() else {
+            return false;
+        };
+        self.apply_promo_snapshot(snapshot)
+    }
+
+    pub fn crossmouse_promo(&self) -> &CrossMousePromoSnapshot {
+        &self.crossmouse_promo
+    }
+
+    pub fn apply_promo_snapshot(&mut self, next: CrossMousePromoSnapshot) -> bool {
+        if next.revision < self.promo_revision {
+            return false;
+        }
+        self.promo_revision = next.revision;
+        let changed = self.crossmouse_promo != next;
+        self.crossmouse_promo = next;
+        changed
     }
 
     pub fn set_snapshot(&mut self, snapshot: Option<PluginListSnapshot>) {
@@ -202,6 +270,9 @@ mod tests {
     struct FakePluginsHost {
         listener: Mutex<Option<Arc<dyn PluginsListener>>>,
         cancelled: Arc<AtomicBool>,
+        promo_listener: Mutex<Option<Arc<dyn CrossMousePromoListener>>>,
+        promo_cancelled: Arc<AtomicBool>,
+        initial_promo: Mutex<CrossMousePromoSnapshot>,
     }
 
     impl FakePluginsHost {
@@ -209,12 +280,21 @@ mod tests {
             Self {
                 listener: Mutex::new(None),
                 cancelled: Arc::new(AtomicBool::new(false)),
+                promo_listener: Mutex::new(None),
+                promo_cancelled: Arc::new(AtomicBool::new(false)),
+                initial_promo: Mutex::new(CrossMousePromoSnapshot::default()),
             }
         }
 
         fn emit(&self, snapshot: PluginListSnapshot) {
             if let Some(l) = self.listener.lock().unwrap().as_ref() {
                 l.on_plugins_changed(snapshot);
+            }
+        }
+
+        fn emit_promo(&self, snapshot: CrossMousePromoSnapshot) {
+            if let Some(l) = self.promo_listener.lock().unwrap().as_ref() {
+                l.on_crossmouse_promo_changed(snapshot);
             }
         }
     }
@@ -226,6 +306,18 @@ mod tests {
         ) -> Result<Box<dyn CancelableSubscription>, UiError> {
             *self.listener.lock().unwrap() = Some(listener);
             Ok(Box::new(FakeSub(self.cancelled.clone())))
+        }
+
+        fn current_crossmouse_promo(&self) -> Result<CrossMousePromoSnapshot, UiError> {
+            Ok(self.initial_promo.lock().unwrap().clone())
+        }
+
+        fn subscribe_crossmouse_promo(
+            &self,
+            listener: Arc<dyn CrossMousePromoListener>,
+        ) -> Result<Box<dyn CancelableSubscription>, UiError> {
+            *self.promo_listener.lock().unwrap() = Some(listener);
+            Ok(Box::new(FakeSub(self.promo_cancelled.clone())))
         }
     }
 
@@ -294,6 +386,17 @@ mod tests {
                     plugins: Vec::new(),
                 });
                 Ok(Box::new(FakeSub(self.cancelled.clone())))
+            }
+
+            fn current_crossmouse_promo(&self) -> Result<CrossMousePromoSnapshot, UiError> {
+                Ok(CrossMousePromoSnapshot::default())
+            }
+
+            fn subscribe_crossmouse_promo(
+                &self,
+                _listener: Arc<dyn CrossMousePromoListener>,
+            ) -> Result<Box<dyn CancelableSubscription>, UiError> {
+                Ok(Box::new(FakeSub(Arc::new(AtomicBool::new(false)))))
             }
         }
 
@@ -416,5 +519,64 @@ mod tests {
         let mut disabled = base.clone();
         disabled.toggleable = false;
         assert!(!plugin_consent_still_valid(&base, &[disabled]));
+    }
+
+    #[test]
+    fn coalesces_crossmouse_promo_updates_enforces_monotonic_revisions_and_cancels_on_detach() {
+        use crosspaste_ui_core::CrossMousePromoKind;
+
+        let host = FakePluginsHost::new();
+        *host.initial_promo.lock().unwrap() = CrossMousePromoSnapshot {
+            revision: 2,
+            crossmouse_installed: false,
+            has_crossmouse_entitlement: false,
+            online_desktop_count: 2,
+            show_contextual_modal: true,
+            devices_banner_kind: CrossMousePromoKind::TrialDiscovery,
+            plugins_card_kind: CrossMousePromoKind::TrialDiscovery,
+            install_url: "https://crosspaste.com/crossmouse".to_owned(),
+        };
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let w = wakeups.clone();
+
+        let mut store = PluginsStore::new();
+        store
+            .attach_crossmouse_promo(&host, move || {
+                w.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        assert!(store.crossmouse_promo().show_contextual_modal);
+        assert_eq!(
+            store.crossmouse_promo().devices_banner_kind,
+            CrossMousePromoKind::TrialDiscovery
+        );
+
+        // Stale revision 1 is dropped.
+        host.emit_promo(CrossMousePromoSnapshot {
+            revision: 1,
+            show_contextual_modal: false,
+            ..CrossMousePromoSnapshot::default()
+        });
+        assert!(!store.drain_promo_mailbox());
+        assert!(store.crossmouse_promo().show_contextual_modal);
+
+        // Newer revision 3 applies cleanly.
+        host.emit_promo(CrossMousePromoSnapshot {
+            revision: 3,
+            has_crossmouse_entitlement: true,
+            show_contextual_modal: false,
+            devices_banner_kind: CrossMousePromoKind::OwnedInstall,
+            plugins_card_kind: CrossMousePromoKind::OwnedInstall,
+            ..CrossMousePromoSnapshot::default()
+        });
+        assert!(store.drain_promo_mailbox());
+        assert!(!store.crossmouse_promo().show_contextual_modal);
+        assert_eq!(
+            store.crossmouse_promo().devices_banner_kind,
+            CrossMousePromoKind::OwnedInstall
+        );
+
+        store.detach();
+        assert!(host.promo_cancelled.load(Ordering::SeqCst));
     }
 }

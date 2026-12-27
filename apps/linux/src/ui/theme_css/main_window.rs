@@ -1621,6 +1621,63 @@ button.cp-account-action-row:disabled {{
     opacity: 0.45;
 }}
 
+/* ============================================================================
+ * CrossMouse Discovery & Owned-Install Banner Card
+ * ============================================================================ */
+
+.cp-crossmouse-banner {{
+    padding: 16px;
+    border-radius: 16px;
+    background-color: {card_bg};
+    border: 1px solid {card_border};
+}}
+
+.cp-crossmouse-banner.cp-owned {{
+    background-color: {primary_container};
+    border-color: alpha({primary}, 0.28);
+}}
+
+.cp-crossmouse-banner-title {{
+    color: {on_surface};
+    font-size: 14px;
+    font-weight: 600;
+}}
+
+.cp-crossmouse-banner.cp-owned .cp-crossmouse-banner-title {{
+    color: {on_primary_container};
+}}
+
+.cp-crossmouse-banner-desc {{
+    color: {on_surface_variant};
+    font-size: 12px;
+    font-weight: 400;
+}}
+
+.cp-crossmouse-banner.cp-owned .cp-crossmouse-banner-desc {{
+    color: alpha({on_primary_container}, 0.85);
+}}
+
+button.cp-crossmouse-dismiss-btn {{
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0;
+    border-radius: 6px;
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    color: {on_surface_variant};
+}}
+
+.cp-crossmouse-banner.cp-owned button.cp-crossmouse-dismiss-btn {{
+    color: alpha({on_primary_container}, 0.75);
+}}
+
+button.cp-crossmouse-dismiss-btn:hover {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.08);
+}}
+
 "#
     );
 }

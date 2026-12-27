@@ -2,6 +2,7 @@
 //! with single-flight proactive refresh, clock-skew recovery, HTTP 401 retry, email-code sign-in
 //! generation guarding, best-effort device revocation on sign-out, and reactive state publishing.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
@@ -19,14 +20,18 @@ use crate::account::rules::{
 use crate::account::types::{
     AccessToken, AuthSessionResponse, CloudAccount, CloudDeviceList, CloudEntitlement,
     CloudFailure, CloudPlan, CloudResult, DeviceRegistration, DeviceTokenRequest,
-    EmailCodeStartRequest, EmailCodeStartResponse, EmailCodeVerifyRequest, SignInProvider,
-    StoredCloudSession,
+    EmailCodeStartRequest, EmailCodeStartResponse, EmailCodeVerifyRequest, PluginAssertionRequest,
+    PluginAssertionResponse, SignInProvider, StoredCloudSession, normalize_entitlements,
 };
 use crate::state::StateManager;
 
 pub const CHECK_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
 pub const TOKEN_REFRESH_LEAD_SECONDS: i64 = 120;
+pub const PLUGIN_ASSERTION_REFRESH_LEAD_SECONDS: i64 = 30;
 pub const MAX_DEVICES: u32 = 5;
+
+const PLUGIN_ASSERTION_MAX_TTL_SECONDS: i64 = 300;
+const MAX_CACHED_PLUGIN_ASSERTIONS: usize = 16;
 
 const MAX_APP_INSTANCE_ID_CHARS: usize = 64;
 const MAX_DEVICE_NAME_CHARS: usize = 64;
@@ -155,6 +160,56 @@ struct TokenState {
     generation: u64,
 }
 
+#[derive(Clone)]
+struct CachedPluginAssertion {
+    session_epoch: u64,
+    account_id: String,
+    device_id: String,
+    assertion: PluginAssertionResponse,
+    issued_at_secs: i64,
+    local_expires_at_secs: i64,
+}
+
+impl CachedPluginAssertion {
+    fn is_fresh_at(&self, now_secs: i64) -> bool {
+        let ttl = self
+            .local_expires_at_secs
+            .saturating_sub(self.issued_at_secs);
+        if ttl <= 0 {
+            return false;
+        }
+        let lead = if ttl > PLUGIN_ASSERTION_REFRESH_LEAD_SECONDS {
+            PLUGIN_ASSERTION_REFRESH_LEAD_SECONDS
+        } else {
+            (ttl / 4).max(1)
+        };
+        now_secs >= self.issued_at_secs
+            && now_secs < self.local_expires_at_secs.saturating_sub(lead)
+    }
+}
+
+struct InFlightPluginAssertion {
+    session_epoch: u64,
+    device_id: String,
+    generation: u64,
+    rx: watch::Receiver<Option<CloudResult<PluginAssertionResponse>>>,
+}
+
+#[derive(Default)]
+struct PluginAssertionState {
+    cached: HashMap<String, CachedPluginAssertion>,
+    in_flight: HashMap<String, InFlightPluginAssertion>,
+    generation: u64,
+}
+
+impl PluginAssertionState {
+    fn invalidate_all(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.cached.clear();
+        self.in_flight.clear();
+    }
+}
+
 struct SessionState {
     session_epoch: u64,
     active_session: Option<StoredCloudSession>,
@@ -183,7 +238,8 @@ pub type DeviceNameFn = Arc<dyn Fn() -> String + Send + Sync>;
 /// Cloud account session coordinator shared across the desktop host.
 ///
 /// Lock ordering invariant (mirrors `crosspaste-mobile` `CloudSession`):
-/// `session_mutex` -> `token_mutex` (`token_mutex` NEVER acquires `session_mutex`).
+/// `session_mutex` -> `token_mutex` -> `plugin_assertion_mutex`
+/// (`token_mutex` and `plugin_assertion_mutex` NEVER acquire `session_mutex`).
 pub struct CloudSession {
     app_info: AppInfo,
     client: Arc<dyn CloudAccountClient>,
@@ -194,6 +250,7 @@ pub struct CloudSession {
     clock_ms: ClockFn,
     session_mutex: AsyncMutex<SessionState>,
     token_mutex: AsyncMutex<TokenState>,
+    plugin_assertion_mutex: AsyncMutex<PluginAssertionState>,
     sign_out_revoke_mutex: AsyncMutex<SignOutRevokeSlot>,
     sign_in_generation: AtomicU64,
     clock_offset_seconds: AtomicI64,
@@ -249,9 +306,24 @@ impl CloudSession {
         };
         let initial_epoch = u64::from(initial_stored.is_some());
         let initial_pending_clear = startup_clear_failed.then_some(initial_epoch);
+        let (initial_entitlement_account_id, initial_entitlement) = match initial_stored.as_ref() {
+            Some(stored) => {
+                let normalized = normalize_entitlements(&stored.entitlements);
+                let entitlements_known = stored.entitlements_known || !normalized.is_empty();
+                (
+                    Some(stored.account_id.clone()),
+                    CloudEntitlement {
+                        entitlements: normalized,
+                        entitlements_known,
+                        ..CloudEntitlement::default()
+                    },
+                )
+            }
+            None => (None, CloudEntitlement::default()),
+        };
         let initial_snapshot = CloudSessionSnapshot {
             state: session_state_from_stored(initial_stored.as_ref()),
-            entitlement: CloudEntitlement::default(),
+            entitlement: initial_entitlement.clone(),
             removed_from_account: false,
         };
         let (snapshot_tx, _) = watch::channel(initial_snapshot);
@@ -267,8 +339,8 @@ impl CloudSession {
                 session_epoch: initial_epoch,
                 active_session: initial_stored,
                 pending_clear_epoch: initial_pending_clear,
-                entitlement_account_id: None,
-                entitlement: CloudEntitlement::default(),
+                entitlement_account_id: initial_entitlement_account_id,
+                entitlement: initial_entitlement,
                 removed_from_account: false,
             }),
             token_mutex: AsyncMutex::new(TokenState {
@@ -276,6 +348,7 @@ impl CloudSession {
                 in_flight: None,
                 generation: 0,
             }),
+            plugin_assertion_mutex: AsyncMutex::new(PluginAssertionState::default()),
             sign_out_revoke_mutex: AsyncMutex::new(SignOutRevokeSlot::default()),
             sign_in_generation: AtomicU64::new(0),
             clock_offset_seconds: AtomicI64::new(0),
@@ -456,6 +529,8 @@ impl CloudSession {
                     key_fingerprint,
                     provider,
                     email: initial_email,
+                    entitlements: Vec::new(),
+                    entitlements_known: false,
                     last_checked_at: now_ms,
                 };
                 if let Err(err) = self.store.save(stored.clone()) {
@@ -471,6 +546,8 @@ impl CloudSession {
                 session_guard.entitlement = CloudEntitlement {
                     plan: verified.token.plan,
                     entitlement_ends_at: None,
+                    entitlements: Vec::new(),
+                    entitlements_known: false,
                     quota: verified.token.quota,
                     used_bytes: 0,
                 };
@@ -486,6 +563,10 @@ impl CloudSession {
                         issued_at_secs: now_secs,
                         expires_at_secs: now_secs.saturating_add(verified.token.expires_in.max(0)),
                     });
+                }
+                {
+                    let mut assertion_guard = self.plugin_assertion_mutex.lock().await;
+                    assertion_guard.invalidate_all();
                 }
                 self.publish_locked(&session_guard);
                 Some(next_epoch)
@@ -557,6 +638,10 @@ impl CloudSession {
             token_guard.in_flight = None;
             reusable
         };
+        {
+            let mut assertion_guard = self.plugin_assertion_mutex.lock().await;
+            assertion_guard.invalidate_all();
+        }
 
         if let Some(session) = stored {
             if revoke_on_server {
@@ -727,10 +812,16 @@ impl CloudSession {
         let Some((epoch, session)) = self.current_active_session().await else {
             return;
         };
+        let entitlements_known = {
+            let guard = self.session_mutex.lock().await;
+            guard.entitlement_account_id.as_deref() == Some(session.account_id.as_str())
+                && guard.entitlement.entitlements_known
+        };
         let now_ms = (self.clock_ms)();
         let since_last_check = now_ms - session.last_checked_at;
         // Negative delta means wall clock moved backward: verify instead of deferring indefinitely.
-        if (0..CHECK_INTERVAL_MS).contains(&since_last_check) {
+        let check_due = !(0..CHECK_INTERVAL_MS).contains(&since_last_check);
+        if !check_due && entitlements_known {
             return;
         }
         let pinned = PinnedSession {
@@ -738,9 +829,192 @@ impl CloudSession {
             account_id: session.account_id,
             device_id: session.device_id,
         };
-        let _ = self
-            .get_valid_access_token_for(true, true, Some(&pinned))
+        if check_due {
+            if let CloudResult::Ok(token) = self
+                .get_valid_access_token_for(true, true, Some(&pinned))
+                .await
+                && let CloudResult::Ok(account) = self.client.get_account(&token.access_token).await
+            {
+                self.apply_fetched_account(pinned.epoch, &pinned.account_id, &account)
+                    .await;
+            }
+        } else {
+            // Legacy session (or failed post-login fetch) within the 24h window: hydrate
+            // `/v1/account` right away so product entitlements are known without waiting 24h.
+            let _ = self.refresh_account().await;
+        }
+    }
+
+    /// Returns a short-lived, plugin-scoped `accountAssertion` JWT minted by
+    /// `POST /v1/account/plugin-assertion`, caching it briefly in memory and coalescing
+    /// concurrent requests per `(session_epoch, plugin_id)`.
+    ///
+    /// CrossPaste's primary session `accessToken` is used strictly to call `crosspaste-cloud`
+    /// and is never returned to the caller.
+    pub async fn get_plugin_account_assertion(
+        self: &Arc<Self>,
+        plugin_id: &str,
+    ) -> CloudResult<PluginAssertionResponse> {
+        let plugin_id = plugin_id.trim();
+        if plugin_id.is_empty() {
+            return CloudResult::Failed(CloudFailure::invalid_request(Some(
+                "pluginId must not be empty".into(),
+            )));
+        }
+
+        self.sign_out_if_key_changed().await;
+        let Some((epoch, session)) = self.current_active_session().await else {
+            return CloudResult::SignedOut {
+                code: "no_session".into(),
+            };
+        };
+        let now_secs = (self.clock_ms)() / 1000;
+
+        let wait_or_start = {
+            let mut assertion_guard = self.plugin_assertion_mutex.lock().await;
+            if let Some(cached) = assertion_guard.cached.get(plugin_id)
+                && cached.session_epoch == epoch
+                && cached.account_id == session.account_id
+                && cached.device_id == session.device_id
+                && cached.is_fresh_at(now_secs)
+            {
+                return CloudResult::Ok(cached.assertion.clone());
+            }
+
+            if let Some(in_flight) = assertion_guard.in_flight.get(plugin_id)
+                && in_flight.session_epoch == epoch
+                && in_flight.device_id == session.device_id
+            {
+                PluginAssertionWaitOrStart::Join(in_flight.rx.clone())
+            } else {
+                let generation = assertion_guard.generation.wrapping_add(1);
+                assertion_guard.generation = generation;
+                let (tx, rx) = watch::channel(None);
+                assertion_guard.in_flight.insert(
+                    plugin_id.to_owned(),
+                    InFlightPluginAssertion {
+                        session_epoch: epoch,
+                        device_id: session.device_id.clone(),
+                        generation,
+                        rx: rx.clone(),
+                    },
+                );
+                PluginAssertionWaitOrStart::Start { generation, tx, rx }
+            }
+        };
+
+        match wait_or_start {
+            PluginAssertionWaitOrStart::Join(mut rx) => {
+                wait_for_plugin_assertion_result(&mut rx).await
+            }
+            PluginAssertionWaitOrStart::Start {
+                generation,
+                tx,
+                mut rx,
+            } => {
+                let this = Arc::clone(self);
+                let plugin_id_owned = plugin_id.to_owned();
+                let pinned = PinnedSession {
+                    epoch,
+                    account_id: session.account_id,
+                    device_id: session.device_id,
+                };
+                tokio::spawn(async move {
+                    let result = this
+                        .execute_plugin_assertion_fetch(pinned, plugin_id_owned.clone(), generation)
+                        .await;
+                    {
+                        let mut assertion_guard = this.plugin_assertion_mutex.lock().await;
+                        let matches_gen = assertion_guard
+                            .in_flight
+                            .get(&plugin_id_owned)
+                            .is_some_and(|f| f.generation == generation);
+                        if matches_gen {
+                            assertion_guard.in_flight.remove(&plugin_id_owned);
+                        }
+                    }
+                    let _ = tx.send(Some(result));
+                });
+                wait_for_plugin_assertion_result(&mut rx).await
+            }
+        }
+    }
+
+    async fn execute_plugin_assertion_fetch(
+        self: &Arc<Self>,
+        pinned: PinnedSession,
+        plugin_id: String,
+        generation: u64,
+    ) -> CloudResult<PluginAssertionResponse> {
+        let request = PluginAssertionRequest {
+            plugin_id: plugin_id.clone(),
+        };
+        let fetched = self
+            .with_access_token(&pinned, true, |access_token| {
+                let client = Arc::clone(&self.client);
+                let request = request.clone();
+                async move { client.issue_plugin_assertion(&access_token, &request).await }
+            })
             .await;
+
+        let resp = match fetched {
+            CloudResult::Ok(resp) => resp,
+            other => return other,
+        };
+
+        if resp.plugin_id != plugin_id
+            || resp.email.trim().is_empty()
+            || resp.account_assertion.trim().is_empty()
+            || resp.expires_at <= 0
+        {
+            return CloudResult::Failed(CloudFailure {
+                status: Some(200),
+                code: Some("bad_response".to_owned()),
+                message: Some("invalid plugin assertion response payload".to_owned()),
+                retry_after_seconds: None,
+            });
+        }
+
+        let bounded_ttl = resp.expires_in.clamp(0, PLUGIN_ASSERTION_MAX_TTL_SECONDS);
+        let now_secs = (self.clock_ms)() / 1000;
+        let session_guard = self.session_mutex.lock().await;
+        let still_active = session_guard
+            .active_session
+            .as_ref()
+            .is_some_and(|s| pinned.matches(session_guard.session_epoch, s));
+        if !still_active {
+            return CloudResult::SignedOut {
+                code: "session_changed".into(),
+            };
+        }
+        if bounded_ttl > 0 {
+            let mut assertion_guard = self.plugin_assertion_mutex.lock().await;
+            let in_flight_matches = assertion_guard
+                .in_flight
+                .get(&plugin_id)
+                .is_some_and(|f| f.generation == generation);
+            if in_flight_matches {
+                if assertion_guard.cached.len() >= MAX_CACHED_PLUGIN_ASSERTIONS
+                    && !assertion_guard.cached.contains_key(&plugin_id)
+                {
+                    assertion_guard.cached.clear();
+                }
+                assertion_guard.cached.insert(
+                    plugin_id,
+                    CachedPluginAssertion {
+                        session_epoch: pinned.epoch,
+                        account_id: pinned.account_id,
+                        device_id: pinned.device_id,
+                        assertion: resp.clone(),
+                        issued_at_secs: now_secs,
+                        local_expires_at_secs: now_secs.saturating_add(bounded_ttl),
+                    },
+                );
+            }
+        }
+        drop(session_guard);
+
+        CloudResult::Ok(resp)
     }
 
     /// Forces a fresh `POST /v1/auth/device-token` exchange (e.g., on external plan-change signal).
@@ -1084,7 +1358,7 @@ impl CloudSession {
                     let previous = if session_guard.entitlement_account_id.as_deref()
                         == Some(session.account_id.as_str())
                     {
-                        session_guard.entitlement
+                        session_guard.entitlement.clone()
                     } else {
                         CloudEntitlement::default()
                     };
@@ -1100,6 +1374,8 @@ impl CloudSession {
                     session_guard.entitlement = CloudEntitlement {
                         plan: token.plan,
                         entitlement_ends_at: preserved_ends_at,
+                        entitlements: previous.entitlements,
+                        entitlements_known: previous.entitlements_known,
                         quota: token.quota,
                         used_bytes: previous.used_bytes,
                     };
@@ -1234,10 +1510,16 @@ impl CloudSession {
         let updated_email = account
             .display_email(session.provider)
             .or(session.email.clone());
-        if updated_email != session.email {
+        let normalized_entitlements = normalize_entitlements(&account.entitlements);
+        if updated_email != session.email
+            || normalized_entitlements != session.entitlements
+            || !session.entitlements_known
+        {
             session.email = updated_email;
+            session.entitlements = normalized_entitlements.clone();
+            session.entitlements_known = true;
             if let Err(err) = self.store.save(session.clone()) {
-                warn!(error = %err, "Failed to persist updated cloud account email");
+                warn!(error = %err, "Failed to persist updated cloud account metadata");
             }
             session_guard.active_session = Some(session);
         }
@@ -1245,6 +1527,8 @@ impl CloudSession {
         session_guard.entitlement = CloudEntitlement {
             plan: account.plan,
             entitlement_ends_at: account.entitlement_ends_at,
+            entitlements: normalized_entitlements,
+            entitlements_known: true,
             quota: account.quota,
             used_bytes: account.used_bytes,
         };
@@ -1274,6 +1558,10 @@ impl CloudSession {
                 token_guard.cached = None;
                 token_guard.in_flight = None;
             }
+            {
+                let mut assertion_guard = self.plugin_assertion_mutex.lock().await;
+                assertion_guard.invalidate_all();
+            }
             let cleared_epoch = session_guard.session_epoch.wrapping_add(1);
             session_guard.session_epoch = cleared_epoch;
             session_guard.active_session = None;
@@ -1302,7 +1590,7 @@ impl CloudSession {
                 if session_guard.entitlement_account_id.as_deref()
                     == Some(s.account_id.as_str()) =>
             {
-                session_guard.entitlement
+                session_guard.entitlement.clone()
             }
             _ => CloudEntitlement::default(),
         };
@@ -1344,6 +1632,15 @@ enum WaitOrStart {
     },
 }
 
+enum PluginAssertionWaitOrStart {
+    Join(watch::Receiver<Option<CloudResult<PluginAssertionResponse>>>),
+    Start {
+        generation: u64,
+        tx: watch::Sender<Option<CloudResult<PluginAssertionResponse>>>,
+        rx: watch::Receiver<Option<CloudResult<PluginAssertionResponse>>>,
+    },
+}
+
 async fn wait_for_refresh_result(
     rx: &mut watch::Receiver<Option<CloudResult<AccessToken>>>,
 ) -> CloudResult<AccessToken> {
@@ -1355,6 +1652,20 @@ async fn wait_for_refresh_result(
             CloudResult::Failed(CloudFailure::network("token refresh channel closed"))
         }),
         Err(_) => CloudResult::Failed(CloudFailure::network("token refresh cancelled")),
+    }
+}
+
+async fn wait_for_plugin_assertion_result(
+    rx: &mut watch::Receiver<Option<CloudResult<PluginAssertionResponse>>>,
+) -> CloudResult<PluginAssertionResponse> {
+    if let Some(result) = rx.borrow().clone() {
+        return result;
+    }
+    match rx.wait_for(|v| v.is_some()).await {
+        Ok(guard) => guard.clone().unwrap_or_else(|| {
+            CloudResult::Failed(CloudFailure::network("plugin assertion channel closed"))
+        }),
+        Err(_) => CloudResult::Failed(CloudFailure::network("plugin assertion cancelled")),
     }
 }
 
@@ -1436,15 +1747,18 @@ mod tests {
         verify_responses: Mutex<VecDeque<CloudResult<AuthSessionResponse>>>,
         device_token_responses: Mutex<VecDeque<CloudResult<AccessToken>>>,
         account_responses: Mutex<VecDeque<CloudResult<CloudAccount>>>,
+        plugin_assertion_responses: Mutex<VecDeque<CloudResult<PluginAssertionResponse>>>,
         devices_responses: Mutex<VecDeque<CloudResult<CloudDeviceList>>>,
         remove_device_responses: Mutex<VecDeque<CloudResult<()>>>,
         delete_account_responses: Mutex<VecDeque<CloudResult<()>>>,
         device_token_calls: Mutex<Vec<DeviceTokenRequest>>,
+        plugin_assertion_calls: Mutex<Vec<(String, String)>>,
         remove_device_calls: Mutex<Vec<(String, String)>>,
         delete_account_calls: Mutex<Vec<String>>,
         events: Mutex<Vec<&'static str>>,
         verify_delay_ms: AtomicU64,
         device_token_delay_ms: AtomicU64,
+        plugin_assertion_delay_ms: AtomicU64,
         delete_account_started: Option<Arc<Notify>>,
         delete_account_release: Option<Arc<Notify>>,
         remove_device_started: Option<Arc<Notify>>,
@@ -1458,15 +1772,18 @@ mod tests {
                 verify_responses: Mutex::default(),
                 device_token_responses: Mutex::default(),
                 account_responses: Mutex::default(),
+                plugin_assertion_responses: Mutex::default(),
                 devices_responses: Mutex::default(),
                 remove_device_responses: Mutex::default(),
                 delete_account_responses: Mutex::default(),
                 device_token_calls: Mutex::default(),
+                plugin_assertion_calls: Mutex::default(),
                 remove_device_calls: Mutex::default(),
                 delete_account_calls: Mutex::default(),
                 events: Mutex::default(),
                 verify_delay_ms: AtomicU64::new(0),
                 device_token_delay_ms: AtomicU64::new(0),
+                plugin_assertion_delay_ms: AtomicU64::new(0),
                 delete_account_started: None,
                 delete_account_release: None,
                 remove_device_started: None,
@@ -1579,6 +1896,7 @@ mod tests {
                         }],
                         plan: CloudPlan::CloudMonthly,
                         entitlement_ends_at: Some(1_800_000_000),
+                        entitlements: Vec::new(),
                         quota: CloudQuota {
                             storage_bytes: 5_368_709_120,
                             max_item_bytes: 52_428_800,
@@ -1590,6 +1908,40 @@ mod tests {
                     })
                 });
             Box::pin(async move { resp })
+        }
+
+        fn issue_plugin_assertion<'a>(
+            &'a self,
+            access_token: &'a str,
+            request: &'a PluginAssertionRequest,
+        ) -> BoxFuture<'a, CloudResult<PluginAssertionResponse>> {
+            self.plugin_assertion_calls
+                .lock()
+                .unwrap()
+                .push((access_token.to_owned(), request.plugin_id.clone()));
+            let delay = self.plugin_assertion_delay_ms.load(Ordering::Relaxed);
+            let plugin_id = request.plugin_id.clone();
+            let resp = self
+                .plugin_assertion_responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| {
+                    CloudResult::Ok(PluginAssertionResponse {
+                        plugin_id,
+                        email: "alice@example.com".into(),
+                        account_assertion: "scoped-assertion-jwt".into(),
+                        expires_in: 300,
+                        expires_at: 1_760_000_300,
+                        scope: "license:read license:activate".into(),
+                    })
+                });
+            Box::pin(async move {
+                if delay > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                }
+                resp
+            })
         }
 
         fn delete_account<'a>(&'a self, access_token: &'a str) -> BoxFuture<'a, CloudResult<()>> {
@@ -1784,6 +2136,8 @@ mod tests {
                 key_fingerprint: key.fingerprint(),
                 provider: SignInProvider::Email,
                 email: Some("alice@example.com".into()),
+                entitlements: Vec::new(),
+                entitlements_known: true,
                 last_checked_at: 1_760_000_000_000,
             })
             .unwrap();
@@ -1816,6 +2170,8 @@ mod tests {
                 key_fingerprint: key.fingerprint(),
                 provider: SignInProvider::Email,
                 email: Some("alice@example.com".into()),
+                entitlements: Vec::new(),
+                entitlements_known: true,
                 last_checked_at: 1_760_000_000_000 - CHECK_INTERVAL_MS - 1_000,
             })
             .unwrap();
@@ -1981,6 +2337,8 @@ mod tests {
                 key_fingerprint: "old-fingerprint".into(),
                 provider: SignInProvider::Email,
                 email: Some("alice@example.com".into()),
+                entitlements: Vec::new(),
+                entitlements_known: true,
                 last_checked_at: 1_760_000_000_000,
             })
             .unwrap();
@@ -2037,6 +2395,7 @@ mod tests {
                 }],
                 plan: CloudPlan::None,
                 entitlement_ends_at: None,
+                entitlements: Vec::new(),
                 quota: CloudQuota::default(),
                 used_bytes: 0,
                 created_at: 1_750_000_000,
@@ -2050,6 +2409,7 @@ mod tests {
                 }],
                 plan: CloudPlan::None,
                 entitlement_ends_at: None,
+                entitlements: Vec::new(),
                 quota: CloudQuota::default(),
                 used_bytes: 0,
                 created_at: 1_750_000_000,
@@ -2404,6 +2764,297 @@ mod tests {
         assert_eq!(
             *client.events.lock().unwrap(),
             vec!["remove_device_done", "verify_email_code_start"]
+        );
+    }
+
+    #[tokio::test]
+    async fn account_entitlements_hydrate_persist_across_restart_and_clear_on_sign_out() {
+        let client = Arc::new(FakeCloudClient::default());
+        client
+            .account_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Ok(CloudAccount {
+                account_id: "acc-1".into(),
+                identities: vec![CloudIdentity {
+                    provider: "email".into(),
+                    subject: "alice@example.com".into(),
+                }],
+                plan: CloudPlan::None,
+                entitlement_ends_at: None,
+                entitlements: vec![
+                    " com.crosspaste.mouse.v1 ".into(),
+                    "com.crosspaste.mouse.v1".into(),
+                ],
+                quota: CloudQuota::default(),
+                used_bytes: 0,
+                created_at: 1_750_000_000,
+                can_delete_account: true,
+            }));
+
+        let store = Arc::new(MemorySessionStore::default());
+        let clock = Arc::new(AtomicI64::new(1_760_000_000_000));
+        let key_pair = Arc::new(SecureKeyPair::generate());
+        let session = CloudSession::with_hooks(
+            test_app_info(),
+            client.clone(),
+            CloudDeviceKey::new(key_pair.clone()),
+            "macos".into(),
+            store.clone(),
+            Arc::new(|| "MacBook Pro".into()),
+            Arc::new({
+                let clock = clock.clone();
+                move || clock.load(Ordering::Relaxed)
+            }),
+        );
+
+        assert_eq!(
+            session
+                .verify_email_code("alice@example.com", "chg-1", "123456")
+                .await,
+            CloudResult::Ok(())
+        );
+        // Wait for background account hydration.
+        for _ in 0..20 {
+            if !session
+                .current_snapshot()
+                .entitlement
+                .entitlements
+                .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            session.current_snapshot().entitlement.entitlements,
+            vec!["com.crosspaste.mouse.v1".to_owned()]
+        );
+
+        // Forced device-token refresh preserves entitlements.
+        assert!(session.force_refresh_access_token().await.is_ok());
+        assert_eq!(
+            session.current_snapshot().entitlement.entitlements,
+            vec!["com.crosspaste.mouse.v1".to_owned()]
+        );
+
+        // Restarting with the same store restores cached entitlements immediately (offline-safe).
+        let restarted = CloudSession::with_hooks(
+            test_app_info(),
+            client.clone(),
+            CloudDeviceKey::new(key_pair),
+            "macos".into(),
+            store.clone(),
+            Arc::new(|| "MacBook Pro".into()),
+            Arc::new(move || clock.load(Ordering::Relaxed)),
+        );
+        assert_eq!(
+            restarted.current_snapshot().entitlement.entitlements,
+            vec!["com.crosspaste.mouse.v1".to_owned()]
+        );
+
+        // Signing out clears entitlements immediately.
+        restarted.sign_out().await.unwrap();
+        assert!(
+            restarted
+                .current_snapshot()
+                .entitlement
+                .entitlements
+                .is_empty()
+        );
+        assert!(store.load().is_none());
+    }
+
+    #[tokio::test]
+    async fn plugin_assertion_caches_coalesces_refreshes_and_invalidates_on_sign_out() {
+        let client = Arc::new(FakeCloudClient::default());
+        client
+            .plugin_assertion_delay_ms
+            .store(30, Ordering::Relaxed);
+        let store = Arc::new(MemorySessionStore::default());
+        let clock = Arc::new(AtomicI64::new(1_760_000_000_000));
+        let session = make_session(client.clone(), store, clock.clone());
+
+        // Signed out -> no network call.
+        assert_eq!(
+            session
+                .get_plugin_account_assertion("com.crosspaste.mouse")
+                .await,
+            CloudResult::SignedOut {
+                code: "no_session".into()
+            }
+        );
+        assert!(client.plugin_assertion_calls.lock().unwrap().is_empty());
+
+        assert_eq!(
+            session
+                .verify_email_code("alice@example.com", "chg-1", "123456")
+                .await,
+            CloudResult::Ok(())
+        );
+
+        client
+            .plugin_assertion_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Ok(PluginAssertionResponse {
+                plugin_id: "com.crosspaste.mouse".into(),
+                email: "alice@example.com".into(),
+                account_assertion: "assertion-1".into(),
+                expires_in: 300,
+                expires_at: 1_760_000_300,
+                scope: "license:read license:activate".into(),
+            }));
+
+        // Two concurrent callers coalesce into a single POST /v1/account/plugin-assertion call.
+        let (a, b) = tokio::join!(
+            session.get_plugin_account_assertion("com.crosspaste.mouse"),
+            session.get_plugin_account_assertion("com.crosspaste.mouse"),
+        );
+        let a = match a {
+            CloudResult::Ok(v) => v,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        let b = match b {
+            CloudResult::Ok(v) => v,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        assert_eq!(a.account_assertion, "assertion-1");
+        assert_eq!(b.account_assertion, "assertion-1");
+        assert_ne!(a.account_assertion, "jwt-initial");
+        assert_eq!(client.plugin_assertion_calls.lock().unwrap().len(), 1);
+
+        // Subsequent call within cache window (200s < 300 - 30 = 270s) reuses cached assertion.
+        clock.fetch_add(200_000, Ordering::Relaxed);
+        let cached = session
+            .get_plugin_account_assertion("com.crosspaste.mouse")
+            .await;
+        assert!(matches!(
+            cached,
+            CloudResult::Ok(ref resp) if resp.account_assertion == "assertion-1"
+        ));
+        assert_eq!(client.plugin_assertion_calls.lock().unwrap().len(), 1);
+
+        // Advance into the 30s lead window (275s elapsed) -> refreshes cleanly (with 401 retry!).
+        clock.fetch_add(75_000, Ordering::Relaxed);
+        client
+            .plugin_assertion_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Failed(CloudFailure {
+                status: Some(401),
+                code: Some("unauthorized".into()),
+                message: None,
+                retry_after_seconds: None,
+            }));
+        client
+            .plugin_assertion_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Ok(PluginAssertionResponse {
+                plugin_id: "com.crosspaste.mouse".into(),
+                email: "alice@example.com".into(),
+                account_assertion: "assertion-2".into(),
+                expires_in: 300,
+                expires_at: 1_760_000_575,
+                scope: "license:read license:activate".into(),
+            }));
+        let refreshed = session
+            .get_plugin_account_assertion("com.crosspaste.mouse")
+            .await;
+        assert!(matches!(
+            refreshed,
+            CloudResult::Ok(ref resp) if resp.account_assertion == "assertion-2"
+        ));
+        assert_eq!(client.device_token_calls.lock().unwrap().len(), 1);
+        assert_eq!(client.plugin_assertion_calls.lock().unwrap().len(), 3);
+
+        // Sign out immediately invalidates the assertion cache.
+        session.sign_out().await.unwrap();
+        assert_eq!(
+            session
+                .get_plugin_account_assertion("com.crosspaste.mouse")
+                .await,
+            CloudResult::SignedOut {
+                code: "no_session".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_session_with_unknown_entitlements_hydrates_immediately_in_check_if_due() {
+        let client = Arc::new(FakeCloudClient::default());
+        client
+            .account_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Ok(CloudAccount {
+                account_id: "acc-1".into(),
+                identities: vec![CloudIdentity {
+                    provider: "email".into(),
+                    subject: "buyer@example.com".into(),
+                }],
+                plan: CloudPlan::None,
+                entitlement_ends_at: None,
+                entitlements: vec!["com.crosspaste.mouse.v1".into()],
+                quota: CloudQuota::default(),
+                used_bytes: 0,
+                created_at: 1_760_000_000,
+                can_delete_account: true,
+            }));
+
+        let store = Arc::new(MemorySessionStore::default());
+        let clock = Arc::new(AtomicI64::new(1_760_000_000_000));
+        let key = CloudDeviceKey::new(Arc::new(SecureKeyPair::generate()));
+        // Simulates a pre-Stage-4 persisted session checked only 1 hour ago with no `entitlements`.
+        let legacy_json = serde_json::json!({
+            "accountId": "acc-1",
+            "deviceId": "dev-1",
+            "keyFingerprint": key.fingerprint(),
+            "provider": "email",
+            "email": "buyer@example.com",
+            "lastCheckedAt": 1_760_000_000_000_i64 - 3_600_000,
+        });
+        let legacy_session: StoredCloudSession = serde_json::from_value(legacy_json).unwrap();
+        assert!(!legacy_session.entitlements_known);
+        store.save(legacy_session).unwrap();
+
+        let session = CloudSession::with_hooks(
+            test_app_info(),
+            client.clone(),
+            key,
+            "macos".into(),
+            store.clone(),
+            Arc::new(|| "Mac".into()),
+            Arc::new(move || clock.load(Ordering::Relaxed)),
+        );
+
+        // Before hydration completes, entitlements are marked unknown (not falsely confirmed empty).
+        let before = session.current_snapshot();
+        assert!(!before.entitlement.entitlements_known);
+        assert!(before.entitlement.entitlements.is_empty());
+
+        // `check_if_due()` bypasses the 24h throttle to hydrate missing entitlements immediately.
+        session.check_if_due().await;
+        let after = session.current_snapshot();
+        assert!(after.entitlement.entitlements_known);
+        assert_eq!(
+            after.entitlement.entitlements,
+            vec!["com.crosspaste.mouse.v1".to_owned()]
+        );
+        let persisted = store.load().unwrap();
+        assert!(persisted.entitlements_known);
+        assert_eq!(
+            persisted.entitlements,
+            vec!["com.crosspaste.mouse.v1".to_owned()]
+        );
+
+        // A second `check_if_due()` within 24h is now a no-op (no redundant account fetch).
+        let calls_after_first = client.device_token_calls.lock().unwrap().len();
+        session.check_if_due().await;
+        assert_eq!(
+            client.device_token_calls.lock().unwrap().len(),
+            calls_after_first
         );
     }
 }

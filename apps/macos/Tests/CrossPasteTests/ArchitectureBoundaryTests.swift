@@ -19,6 +19,7 @@ final class ArchitectureBoundaryTests: XCTestCase {
         "subscribeLocale",
         "subscribeShortcuts",
         "subscribePlugins",
+        "subscribeCrossmousePromo",
         "subscribeNotifications",
         "subscribeSavedNotifications",
         "subscribeNetworkInterfaces",

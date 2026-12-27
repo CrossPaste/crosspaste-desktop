@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::executor::{configure_plugin_environment, resolve_plugin_command};
-use crate::manifest::{PluginServiceConfig, ServiceRestartPolicy};
+use crate::manifest::{PluginServiceConfig, ServiceRestartPolicy, capability};
 use crate::repository::{LocalPlugin, PluginRepository};
 use crate::requirements::plugin_extra_path_dirs;
 use crate::session::{PluginSession, PluginSessionRegistry};
@@ -130,6 +130,7 @@ struct DesiredServiceSpec {
 
 enum WorkerCommand {
     LocaleChanged(String),
+    AccountChanged(bool),
     OpenSettings(oneshot::Sender<Result<(), String>>),
     Stop(ShutdownReason),
 }
@@ -149,6 +150,9 @@ enum CoordinatorCommand {
     },
     LocaleChanged {
         language: String,
+    },
+    AccountChanged {
+        signed_in: bool,
     },
     OpenSettings {
         directory: PathBuf,
@@ -376,6 +380,20 @@ impl ServicePluginSupervisor {
         }
     }
 
+    /// Notifies running service plugins declaring `"account.read"` that the host's CrossPaste
+    /// Cloud account sign-in state changed.
+    pub fn notify_account_changed(&self, signed_in: bool) {
+        let tx = self
+            .coordinator
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cmd_tx
+            .clone();
+        if let Some(tx) = tx {
+            let _ = tx.send(CoordinatorCommand::AccountChanged { signed_in });
+        }
+    }
+
     pub async fn open_settings(&self, directory: &Path) -> Result<(), String> {
         let tx = self
             .coordinator
@@ -465,6 +483,18 @@ async fn run_coordinator(
                     Some(CoordinatorCommand::LocaleChanged { language }) => {
                         for worker in workers.values() {
                             let _ = worker.cmd_tx.try_send(WorkerCommand::LocaleChanged(language.clone()));
+                        }
+                    }
+                    Some(CoordinatorCommand::AccountChanged { signed_in }) => {
+                        for worker in workers.values() {
+                            if worker
+                                .fingerprint
+                                .capabilities
+                                .iter()
+                                .any(|cap| cap == capability::ACCOUNT_READ)
+                            {
+                                let _ = worker.cmd_tx.try_send(WorkerCommand::AccountChanged(signed_in));
+                            }
                         }
                     }
                     Some(CoordinatorCommand::OpenSettings { directory, reply }) => {
@@ -882,7 +912,8 @@ async fn run_service_worker(
                                 Some(WorkerCommand::OpenSettings(reply)) => {
                                     let _ = reply.send(Err("service plugin is restarting".to_owned()));
                                 }
-                                Some(WorkerCommand::LocaleChanged(_)) => {}
+                                Some(WorkerCommand::LocaleChanged(_))
+                                | Some(WorkerCommand::AccountChanged(_)) => {}
                             }
                         }
                     }
@@ -913,7 +944,7 @@ async fn park_until_stop(
             WorkerCommand::OpenSettings(reply) => {
                 let _ = reply.send(Err(settings_error.to_owned()));
             }
-            WorkerCommand::LocaleChanged(_) => {}
+            WorkerCommand::LocaleChanged(_) | WorkerCommand::AccountChanged(_) => {}
         }
     }
 }
@@ -1169,6 +1200,7 @@ async fn run_single_attempt(
 
     let mut ready_at: Option<Instant> = None;
     let mut pending_language: Option<String> = None;
+    let mut pending_account_signed_in: Option<bool> = None;
     let mut stdout_open = true;
 
     // Phase 1: wait for `ready` within `startup_timeout_ms`, watching `child.wait()` directly so
@@ -1182,6 +1214,10 @@ async fn run_single_attempt(
                     None => Some(ShutdownReason::AppExit),
                     Some(WorkerCommand::LocaleChanged(new_lang)) => {
                         pending_language = Some(new_lang);
+                        None
+                    }
+                    Some(WorkerCommand::AccountChanged(signed_in)) => {
+                        pending_account_signed_in = Some(signed_in);
                         None
                     }
                     Some(WorkerCommand::OpenSettings(reply)) => {
@@ -1282,6 +1318,13 @@ async fn run_single_attempt(
         )
         .await;
     }
+    if let Some(signed_in) = pending_account_signed_in.take() {
+        let _ = write_control_message(
+            &mut stdin,
+            &HostToPluginMessage::AccountChanged { signed_in },
+        )
+        .await;
+    }
 
     // Phase 2: steady-state control loop until stop or child exit.
     let mut stdin_opt = Some(stdin);
@@ -1322,6 +1365,16 @@ async fn run_single_attempt(
                             ).await
                         {
                             tracing::debug!(plugin_id = %fp.plugin_id, %err, "Failed to write localeChanged");
+                        }
+                    }
+                    Some(WorkerCommand::AccountChanged(signed_in)) => {
+                        if let Some(pipe) = stdin_opt.as_mut()
+                            && let Err(err) = write_control_message(
+                                pipe,
+                                &HostToPluginMessage::AccountChanged { signed_in },
+                            ).await
+                        {
+                            tracing::debug!(plugin_id = %fp.plugin_id, %err, "Failed to write accountChanged");
                         }
                     }
                     Some(WorkerCommand::OpenSettings(reply)) => {
@@ -1438,7 +1491,8 @@ async fn drain_stdout_after_exit(
                 Some(WorkerCommand::OpenSettings(reply)) => {
                     let _ = reply.send(Err("service plugin is stopping".to_owned()));
                 }
-                Some(WorkerCommand::LocaleChanged(_)) => {}
+                Some(WorkerCommand::LocaleChanged(_))
+                | Some(WorkerCommand::AccountChanged(_)) => {}
             },
             _ = &mut deadline => break,
             evt = stdout_rx.recv() => match evt {
@@ -2416,5 +2470,131 @@ done
         assert_eq!(final_state.state, ServiceLifecycleState::Stopped);
 
         supervisor.stop().await;
+    }
+
+    #[tokio::test]
+    async fn account_changed_pushes_only_to_plugins_declaring_account_read_and_buffers_until_ready()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugins_dir = tmp.path().join("plugins");
+        let with_cap_log = tmp.path().join("with_cap.log");
+        let without_cap_log = tmp.path().join("without_cap.log");
+        let release_ready = tmp.path().join("release_ready");
+        let started_marker = tmp.path().join("started");
+
+        let with_cap_script = format!(
+            r#"
+IFS= read -r boot
+printf '%s\n' "$boot" > "{log}"
+: > "{started}"
+while [ ! -f "{release}" ]; do sleep 0.01; done
+printf '{{"type":"ready","hasSettingsUi":false}}\n'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log}"
+  case "$line" in
+    *'"type":"shutdown"'*) exit 0 ;;
+  esac
+done
+"#,
+            log = with_cap_log.display(),
+            started = started_marker.display(),
+            release = release_ready.display(),
+        );
+        let with_cap_dir = plugins_dir.join("with-account-read");
+        std::fs::create_dir_all(&with_cap_dir).unwrap();
+        let with_cap_sh = with_cap_dir.join("run.sh");
+        std::fs::write(&with_cap_sh, with_cap_script).unwrap();
+        std::fs::set_permissions(&with_cap_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            with_cap_dir.join(MANIFEST_FILE_NAME),
+            r#"{
+              "id": "com.crosspaste.mouse",
+              "version": "1.0.0",
+              "name": { "en": "Mouse" },
+              "runtime": "service",
+              "capabilities": ["devices.read", "account.read"],
+              "service": { "startupTimeoutMs": 3000, "shutdownTimeoutMs": 1500, "restartPolicy": "onFailure" },
+              "platforms": {
+                "macos": { "command": ["/bin/sh", "run.sh"] },
+                "linux": { "command": ["/bin/sh", "run.sh"] }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let without_cap_script = format!(
+            r#"
+IFS= read -r boot
+printf '%s\n' "$boot" > "{log}"
+printf '{{"type":"ready","hasSettingsUi":false}}\n'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log}"
+  case "$line" in
+    *'"type":"shutdown"'*) exit 0 ;;
+  esac
+done
+"#,
+            log = without_cap_log.display(),
+        );
+        let without_cap_dir = write_service_plugin(
+            &plugins_dir,
+            "without-account-read",
+            "com.example.nocap",
+            "1.0.0",
+            &without_cap_script,
+            "onFailure",
+            1500,
+        );
+
+        let (repo, _registry, supervisor) =
+            make_supervisor(tmp.path().to_path_buf(), ServiceSupervisorTiming::default());
+        supervisor.start("/tmp/test-plugin.sock".to_owned());
+        enable_plugin(&repo, &with_cap_dir).await;
+        enable_plugin(&repo, &without_cap_dir).await;
+
+        wait_for_state(&supervisor, &without_cap_dir, |s| {
+            s.state == ServiceLifecycleState::Running
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !started_marker.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Notify while `with_cap` is still in Phase 1 (before Ready) -> buffered & flushed after Ready.
+        supervisor.notify_account_changed(true);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        std::fs::write(&release_ready, b"go").unwrap();
+
+        wait_for_state(&supervisor, &with_cap_dir, |s| {
+            s.state == ServiceLifecycleState::Running
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Notify sign-out in steady state.
+        supervisor.notify_account_changed(false);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        supervisor.stop().await;
+
+        let with_cap_logged = std::fs::read_to_string(&with_cap_log).unwrap();
+        assert!(
+            with_cap_logged.contains(r#"{"type":"accountChanged","signedIn":true}"#),
+            "{with_cap_logged}"
+        );
+        assert!(
+            with_cap_logged.contains(r#"{"type":"accountChanged","signedIn":false}"#),
+            "{with_cap_logged}"
+        );
+
+        let without_cap_logged = std::fs::read_to_string(&without_cap_log).unwrap();
+        assert!(
+            !without_cap_logged.contains("accountChanged"),
+            "plugin without account.read must never receive accountChanged: {without_cap_logged}"
+        );
     }
 }
