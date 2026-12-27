@@ -318,7 +318,8 @@ impl PasteSyncService {
             Err(err)
                 if !use_tls
                     && !encrypted
-                    && err.error_code() == Some(Code::DECRYPT_FAIL.code()) =>
+                    && err.error_code() == Some(Code::DECRYPT_FAIL.code())
+                    && self.client.can_retry_encrypted_plaintext(id) =>
             {
                 // Receiver may have `enableEncryptSync` enabled while ours is off (`#5355`):
                 // retry once with application-layer encryption and cache the peer on success.
@@ -330,7 +331,7 @@ impl PasteSyncService {
                     }
                     Err(ClientApiError::EncryptFail) => err,
                     Err(retry_err) => {
-                        if retry_err.error_code() != Some(Code::DECRYPT_FAIL.code()) {
+                        if crate::net::paste_client::PasteClient::should_remember_encrypted_peer_on_retry_error(&retry_err) {
                             self.client.remember_peer_requires_encrypt_sync(id);
                         }
                         retry_err

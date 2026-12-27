@@ -18,7 +18,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
 use crosspaste_core::dto::pull::FILE_PULL_PATH;
-use crosspaste_core::dto::push::{FILE_PUSH_PATH, ICON_PUSH_PREFIX};
+use crosspaste_core::dto::push::{FILE_PUSH_PATH, ICON_PUSH_PREFIX, PUSH_PREPARE_PATH};
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_crypto::SecureMessageProcessor;
 use futures_util::StreamExt;
@@ -54,17 +54,18 @@ pub async fn server_encryption(
         .inspect_err(|e| tracing::error!("Encrypt fail for {app_instance_id}: {e}"))
         .ok();
     let path = request.uri().path();
-    let mut request =
-        if matches!(path, FILE_PUSH_PATH | FILE_PULL_PATH) || path.starts_with(ICON_PUSH_PREFIX) {
-            // File routes authorize the caller before receive_body reads or decrypts the
-            // payload. That read applies the same ciphertext cap as limit_request.
-            request
-        } else {
-            match limit_request(request).await {
-                Ok(request) => request,
-                Err(refusal) => return refusal.into_response(),
-            }
-        };
+    let mut request = if matches!(path, PUSH_PREPARE_PATH | FILE_PUSH_PATH | FILE_PULL_PATH)
+        || path.starts_with(ICON_PUSH_PREFIX)
+    {
+        // Paired data routes authorize the caller before receive_body reads or decrypts the
+        // payload. That read applies the same ciphertext cap as limit_request.
+        request
+    } else {
+        match limit_request(request).await {
+            Ok(request) => request,
+            Err(refusal) => return refusal.into_response(),
+        }
+    };
     request.extensions_mut().insert(SecurePeer {
         processor: processor.clone(),
     });
@@ -194,6 +195,15 @@ pub async fn receive_body(request: Request) -> Result<Bytes, ReceiveError> {
     let secure_peer = request.extensions().get::<SecurePeer>().cloned();
     let path = request.uri().path().to_owned();
     let max_bytes = request_ciphertext_limit(&path);
+    let declared_length = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok());
+    if declared_length.is_some_and(|length| length > max_bytes) {
+        tracing::warn!("Request Content-Length over {max_bytes} bytes: {path}");
+        return Err(ReceiveError::TooLarge);
+    }
     let body =
         read_limited(request.into_body(), max_bytes)
             .await

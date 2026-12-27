@@ -58,9 +58,9 @@ async fn upload_chunk(
             "Rejected unencrypted push chunk while enableEncryptSync is enabled"
         );
         // Only drain the body when the caller holds a valid active push session token so
-        // unauthenticated or invalid-token uploads still read zero bytes.
-        if ctx.paired
-            && let Ok((id, token)) = session_headers(request.headers())
+        // invalid-token uploads still read zero bytes. (`PairedChannelContext` already verified
+        // the caller has a live `SyncHandler` and real pairing credentials.)
+        if let Ok((id, token)) = session_headers(request.headers())
             && let Some(index) = request
                 .headers()
                 .get(headers::CHUNK_INDEX)
@@ -79,9 +79,6 @@ async fn upload_chunk(
             }
         }
         return fail_response(Code::DECRYPT_FAIL);
-    }
-    if !ctx.paired {
-        return fail_response(Code::NOT_FOUND_APP_INSTANCE_ID);
     }
     let peer = ctx.peer;
     // Once prepared, the session token authorizes upload even if receive was disabled.

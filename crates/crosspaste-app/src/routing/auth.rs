@@ -31,6 +31,10 @@ pub(crate) trait PairedRoutingState: Send + Sync {
     fn app_instance_id(&self) -> &str;
     fn require_encrypt_sync(&self) -> bool;
     fn sync_manager(&self) -> &SyncManager;
+
+    fn is_paired(&self, peer: &str) -> Result<bool, crosspaste_storage::Error> {
+        self.sync_manager().is_paired(peer)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -73,13 +77,16 @@ pub(crate) async fn drain_rejected_body(body: Body, path: &str) {
 }
 
 /// Pre-parsed channel authorization context for body-bearing paired POST routes (`POST /sync/paste`,
-/// `POST /sync/file/push`, `POST /sync/icon/push/{source}`). Lets routes drain a rejected
-/// unencrypted body *only* after confirming the caller is an authorized paired peer/session while
-/// still rejecting unauthenticated/invalid requests with zero body reads.
+/// `POST /sync/file/push`, `POST /sync/icon/push/{source}`).
+///
+/// Guarantees by construction that the caller has a matching `targetAppInstanceId`, a live
+/// `SyncHandler`, AND real pairing credentials (mTLS authenticated as `peer`, or a persisted ECDH
+/// crypt public key in `SecureStore`). Lets routes drain a rejected unencrypted body *only* after
+/// confirming the caller is an authorized paired peer/session while still rejecting
+/// unauthenticated, unverified, or invalid-session requests with zero body reads.
 pub(crate) struct PairedChannelContext {
     pub peer: String,
     pub encrypt_satisfied: bool,
-    pub paired: bool,
     pub allow_receive: bool,
 }
 
@@ -99,22 +106,29 @@ impl<S: PairedRoutingState> FromRequestParts<Arc<S>> for PairedChannelContext {
         if !target_ok {
             return Err(fail_response(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID));
         }
+        let Some(handler) = state.sync_manager().get_sync_handler(&peer) else {
+            return Err(fail_response(StandardErrorCode::NOT_FOUND_APP_INSTANCE_ID));
+        };
+        if !has_pairing_credential(parts, state.as_ref(), &peer)? {
+            tracing::warn!(
+                caller = %peer,
+                path = %parts.uri.path(),
+                "Rejected paired sync request from unverified/unpaired peer without pairing credentials"
+            );
+            return Err(fail_response(StandardErrorCode::DECRYPT_FAIL));
+        }
         let encrypt_satisfied =
             is_encrypt_sync_satisfied(parts, &peer, state.require_encrypt_sync());
-        let (paired, allow_receive) = match state.sync_manager().get_sync_handler(&peer) {
-            Some(handler) => (true, handler.current_sync_runtime_info().allow_receive),
-            None => (false, false),
-        };
+        let allow_receive = handler.current_sync_runtime_info().allow_receive;
         Ok(Self {
             peer,
             encrypt_satisfied,
-            paired,
             allow_receive,
         })
     }
 }
 
-/// Enforces `enableEncryptSync` + paired peer + `allow_receive` for body-bearing receive routes
+/// Enforces `enableEncryptSync` + `allow_receive` for body-bearing receive routes
 /// (`POST /sync/paste`, `POST /sync/icon/push/{source}`), draining the body in O(1) memory before
 /// replying `DECRYPT_FAIL` only when the caller is a paired peer permitted to send.
 pub(crate) async fn enforce_receive_channel(
@@ -128,13 +142,10 @@ pub(crate) async fn enforce_receive_channel(
             %path,
             "Rejected unencrypted paired sync request while enableEncryptSync is enabled"
         );
-        if ctx.paired && ctx.allow_receive {
+        if ctx.allow_receive {
             drain_rejected_body(request.into_body(), &path).await;
         }
         return Err(fail_response(StandardErrorCode::DECRYPT_FAIL));
-    }
-    if !ctx.paired {
-        return Err(fail_response(StandardErrorCode::NOT_FOUND_APP_INSTANCE_ID));
     }
     if !ctx.allow_receive {
         return Err(fail_response(
@@ -144,9 +155,43 @@ pub(crate) async fn enforce_receive_channel(
     Ok((ctx.peer, request))
 }
 
+fn is_authenticated_tls(parts: &Parts, caller: &str) -> bool {
+    parts
+        .extensions
+        .get::<TransportContext>()
+        .is_some_and(|ctx| ctx.authenticated_peer() == Some(caller))
+}
+
+/// Verifies that `caller` holds real pairing credentials — either authenticated over mTLS via a
+/// pinned peer certificate or carrying a persisted ECDH crypt public key in `SecureStore`.
+///
+/// A nearby or manually-added device already has a `SyncRuntimeInfo` row and `SyncHandler` in
+/// `UNVERIFIED` state before pairing finishes (and a peer whose keys were revoked returns to
+/// `UNVERIFIED` while retaining its handler), so checking `SyncHandler` alone does not prove
+/// pairing.
+fn has_pairing_credential<S: PairedRoutingState>(
+    parts: &Parts,
+    state: &S,
+    caller: &str,
+) -> Result<bool, Response> {
+    if is_authenticated_tls(parts, caller) {
+        return Ok(true);
+    }
+    state.is_paired(caller).map_err(|error| {
+        tracing::error!(
+            caller,
+            path = %parts.uri.path(),
+            %error,
+            "Failed to verify peer pairing credentials"
+        );
+        fail_response(StandardErrorCode::UNKNOWN_ERROR)
+    })
+}
+
 /// Returns whether a paired request satisfies the local `enableEncryptSync` policy:
 /// either encryption is disabled, the request arrived over mTLS authenticated for `caller`,
-/// or it carries `secure: 1` for legacy v3 application-layer encryption.
+/// or (on non-TLS legacy v3 transport only) it carries `secure: 1` for application-layer
+/// encryption. Unauthenticated TLS can never satisfy encryption via a spoofed `secure: 1` header.
 pub(crate) fn is_encrypt_sync_satisfied(
     parts: &Parts,
     caller: &str,
@@ -155,11 +200,12 @@ pub(crate) fn is_encrypt_sync_satisfied(
     if !require_encrypt_sync {
         return true;
     }
-    let authenticated_tls = parts
-        .extensions
-        .get::<TransportContext>()
-        .is_some_and(|ctx| ctx.authenticated_peer() == Some(caller));
-    authenticated_tls || parts.headers.get(HEADER_SECURE).map(HeaderValue::as_bytes) == Some(b"1")
+    if let Some(transport) = parts.extensions.get::<TransportContext>()
+        && transport.is_tls()
+    {
+        return transport.authenticated_peer() == Some(caller);
+    }
+    parts.headers.get(HEADER_SECURE).map(HeaderValue::as_bytes) == Some(b"1")
 }
 
 async fn authorize_paired_channel<S: PairedRoutingState>(
@@ -185,6 +231,17 @@ async fn authorize_paired_channel<S: PairedRoutingState>(
     if !target_ok {
         return Err(fail_response(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID));
     }
+    let Some(handler) = state.sync_manager().get_sync_handler(&caller) else {
+        return Err(fail_response(StandardErrorCode::NOT_FOUND_APP_INSTANCE_ID));
+    };
+    if !has_pairing_credential(parts, state.as_ref(), &caller)? {
+        tracing::warn!(
+            caller,
+            path = %parts.uri.path(),
+            "Rejected paired sync request from unverified/unpaired peer without pairing credentials"
+        );
+        return Err(fail_response(StandardErrorCode::DECRYPT_FAIL));
+    }
     if !is_encrypt_sync_satisfied(parts, &caller, state.require_encrypt_sync()) {
         tracing::warn!(
             caller,
@@ -193,9 +250,6 @@ async fn authorize_paired_channel<S: PairedRoutingState>(
         );
         return Err(fail_response(StandardErrorCode::DECRYPT_FAIL));
     }
-    let Some(handler) = state.sync_manager().get_sync_handler(&caller) else {
-        return Err(fail_response(StandardErrorCode::NOT_FOUND_APP_INSTANCE_ID));
-    };
     match permission {
         PeerPermission::PairedOnly => {}
         PeerPermission::AllowSend => {
@@ -273,5 +327,88 @@ impl<S: PairedRoutingState> FromRequestParts<Arc<S>> for AuthorizedPushSession {
         )
         .await
         .map(Self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::Request;
+
+    use super::*;
+
+    #[test]
+    fn encrypt_sync_policy_rejects_spoofed_secure_header_on_unauthenticated_tls() {
+        let mut plain_no_hdr = Request::get("/pull/paste").body(()).unwrap().into_parts().0;
+        plain_no_hdr.extensions.insert(TransportContext::Plaintext);
+        assert!(is_encrypt_sync_satisfied(&plain_no_hdr, "peer-a", false));
+        assert!(!is_encrypt_sync_satisfied(&plain_no_hdr, "peer-a", true));
+
+        let mut plain_secure = Request::get("/pull/paste")
+            .header(HEADER_SECURE, "1")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        plain_secure.extensions.insert(TransportContext::Plaintext);
+        assert!(is_encrypt_sync_satisfied(&plain_secure, "peer-a", true));
+
+        let mut plain_secure_zero = Request::get("/pull/paste")
+            .header(HEADER_SECURE, "0")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        plain_secure_zero
+            .extensions
+            .insert(TransportContext::Plaintext);
+        assert!(!is_encrypt_sync_satisfied(
+            &plain_secure_zero,
+            "peer-a",
+            true
+        ));
+
+        let mut auth_tls = Request::get("/pull/paste").body(()).unwrap().into_parts().0;
+        auth_tls.extensions.insert(TransportContext::Tls {
+            peer_spki_sha256: Some([0x11; 32]),
+            authenticated_peer: Some("peer-a".into()),
+        });
+        assert!(is_encrypt_sync_satisfied(&auth_tls, "peer-a", true));
+        assert!(!is_encrypt_sync_satisfied(&auth_tls, "peer-b", true));
+
+        // Defense-in-depth: an unauthenticated TLS connection (or TLS authenticated for a
+        // different peer) must NEVER satisfy enableEncryptSync via a spoofed `secure: 1` header.
+        let mut unauth_tls_spoofed = Request::get("/pull/paste")
+            .header(HEADER_SECURE, "1")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        unauth_tls_spoofed.extensions.insert(TransportContext::Tls {
+            peer_spki_sha256: None,
+            authenticated_peer: None,
+        });
+        assert!(!is_encrypt_sync_satisfied(
+            &unauth_tls_spoofed,
+            "peer-a",
+            true
+        ));
+
+        let mut wrong_peer_tls_spoofed = Request::get("/pull/paste")
+            .header(HEADER_SECURE, "1")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        wrong_peer_tls_spoofed
+            .extensions
+            .insert(TransportContext::Tls {
+                peer_spki_sha256: Some([0x22; 32]),
+                authenticated_peer: Some("peer-b".into()),
+            });
+        assert!(!is_encrypt_sync_satisfied(
+            &wrong_peer_tls_spoofed,
+            "peer-a",
+            true
+        ));
     }
 }

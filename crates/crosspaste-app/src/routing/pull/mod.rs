@@ -31,6 +31,7 @@ pub struct PullRouting {
     config: PasteSyncConfig,
     enable_encrypt_sync: bool,
     config_manager: Option<Arc<crate::config::ConfigManager>>,
+    secure_store: Option<Arc<crate::secure::SecureStore>>,
     batch_byte_budget: usize,
 }
 
@@ -55,6 +56,13 @@ impl PairedRoutingState for PullRouting {
 
     fn sync_manager(&self) -> &SyncManager {
         &self.sync_manager
+    }
+
+    fn is_paired(&self, peer: &str) -> Result<bool, crosspaste_storage::Error> {
+        match &self.secure_store {
+            Some(store) => store.exist_crypt_public_key(peer),
+            None => self.sync_manager.is_paired(peer),
+        }
     }
 }
 
@@ -208,6 +216,7 @@ impl PullRouting {
             config,
             enable_encrypt_sync: false,
             config_manager: None,
+            secure_store: None,
             batch_byte_budget: MAX_JSON_RESPONSE_PLAINTEXT_SIZE as usize,
         }
     }
@@ -219,6 +228,11 @@ impl PullRouting {
 
     pub fn with_config_manager(mut self, manager: Arc<crate::config::ConfigManager>) -> Self {
         self.config_manager = Some(manager);
+        self
+    }
+
+    pub fn with_secure_store(mut self, secure_store: Arc<crate::secure::SecureStore>) -> Self {
+        self.secure_store = Some(secure_store);
         self
     }
 

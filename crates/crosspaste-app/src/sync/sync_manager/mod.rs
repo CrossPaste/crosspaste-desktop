@@ -185,6 +185,12 @@ impl SyncManager {
             .cloned()
     }
 
+    /// Returns whether `app_instance_id` currently holds a persisted pairing credential
+    /// (ECDH crypt public key) in `SecureStore`.
+    pub fn is_paired(&self, app_instance_id: &str) -> Result<bool, crosspaste_storage::Error> {
+        self.sync_resolver.is_paired(app_instance_id)
+    }
+
     /// Returns the most recent observed routable IPv4 socket address from an outbound heartbeat
     /// matching `(host, port)`, if any.
     pub fn observed_outbound_ip(

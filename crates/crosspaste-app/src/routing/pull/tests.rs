@@ -39,6 +39,13 @@ impl Fixture {
 
     async fn with_batch_byte_budget(config: PasteSyncConfig, batch_byte_budget: usize) -> Self {
         let desktop = Device::new(LOCAL);
+        desktop
+            .secure_store
+            .save_crypt_public_key(
+                CALLER,
+                &crosspaste_crypto::SecureKeyPair::generate().crypt_public_key_bytes(),
+            )
+            .unwrap();
         desktop.know_as(CALLER, 1, Vec::new(), sync_state::DISCONNECTED, None);
         let manager = desktop.sync_manager();
         manager.start();
@@ -55,6 +62,7 @@ impl Fixture {
             config,
             enable_encrypt_sync: false,
             config_manager: None,
+            secure_store: None,
             batch_byte_budget,
         });
         let router = pull_routing(routing.clone()).layer(middleware::from_fn_with_state(

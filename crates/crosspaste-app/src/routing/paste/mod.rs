@@ -29,6 +29,7 @@ pub struct PasteRouting {
     max_non_file_bytes: i64,
     enable_encrypt_sync: bool,
     config_manager: Option<Arc<crate::config::ConfigManager>>,
+    secure_store: Option<Arc<crate::secure::SecureStore>>,
     paste_sync: Option<Arc<PasteSyncService>>,
     pub(super) file_pull: Option<Arc<PastePullService>>,
 }
@@ -49,6 +50,7 @@ impl PasteRouting {
             max_non_file_bytes: non_file_limit_bytes(max_non_file_paste_size),
             enable_encrypt_sync: false,
             config_manager: None,
+            secure_store: None,
             paste_sync: None,
             file_pull: None,
         }
@@ -64,6 +66,11 @@ impl PasteRouting {
         config_manager: Arc<crate::config::ConfigManager>,
     ) -> Self {
         self.config_manager = Some(config_manager);
+        self
+    }
+
+    pub fn with_secure_store(mut self, secure_store: Arc<crate::secure::SecureStore>) -> Self {
+        self.secure_store = Some(secure_store);
         self
     }
 
@@ -104,6 +111,13 @@ impl PairedRoutingState for PasteRouting {
 
     fn sync_manager(&self) -> &SyncManager {
         &self.sync_manager
+    }
+
+    fn is_paired(&self, peer: &str) -> Result<bool, crosspaste_storage::Error> {
+        match &self.secure_store {
+            Some(store) => store.exist_crypt_public_key(peer),
+            None => self.sync_manager.is_paired(peer),
+        }
     }
 }
 
