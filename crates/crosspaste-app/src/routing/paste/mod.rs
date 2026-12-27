@@ -174,7 +174,6 @@ async fn sync_paste(
         return fail_response(StandardErrorCode::UNKNOWN_ERROR);
     };
     let origin = RemoteOrigin::from_peer_and_sync_manager(&peer, Some(&routing.sync_manager));
-    bind_authenticated_remote_identity(&mut paste, &origin);
     let seen = sanitize_relay_seen(
         headers
             .get(RELAY_SEEN_HEADER)
@@ -197,6 +196,7 @@ async fn sync_paste(
                 Err(code) => fail_response(code),
             };
         }
+        bind_authenticated_remote_identity(&mut paste, &origin);
         return super::push::prepare_with_origin(
             routing.push_sessions.clone(),
             paste,

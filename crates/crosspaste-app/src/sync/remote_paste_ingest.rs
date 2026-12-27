@@ -1009,38 +1009,46 @@ mod tests {
         use crate::net::client_api::pull::PullClientApi;
         use crate::net::paste_client::PasteClient;
         use crate::sync::paste_pull_service::PastePullService;
-        use crate::sync::test_support::{LOOPBACK, serve, wait_until};
+        use crate::sync::test_support::{LOOPBACK, wait_until};
 
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
         let desktop = Device::new("desktop");
         let sender = Device::new("phone");
         desktop.pair(&sender);
+        sender.know_as(desktop.id(), 1, Vec::new(), sync_state::DISCONNECTED, None);
+        let sender_manager = sender.sync_manager();
+        sender_manager.start();
+        wait_until(|| sender_manager.get_sync_handler(desktop.id()).is_some()).await;
 
         let chunk_started = Arc::new(Notify::new());
         let release_chunk = Arc::new(Notify::new());
         let file_bytes: &'static [u8] = b"pull-mode-payload";
-        let server = serve(Router::new().route(
-            FILE_PULL_PATH,
-            post({
-                let chunk_started = chunk_started.clone();
-                let release_chunk = release_chunk.clone();
-                move || {
-                    let chunk_started = chunk_started.clone();
-                    let release_chunk = release_chunk.clone();
-                    async move {
-                        chunk_started.notify_one();
-                        release_chunk.notified().await;
-                        (
-                            [(header::CONTENT_TYPE, "application/octet-stream")],
-                            file_bytes,
-                        )
-                            .into_response()
-                    }
-                }
-            }),
-        ))
-        .await;
+        let server = sender
+            .serve_routes(
+                sender_manager.clone(),
+                Router::new().route(
+                    FILE_PULL_PATH,
+                    post({
+                        let chunk_started = chunk_started.clone();
+                        let release_chunk = release_chunk.clone();
+                        move || {
+                            let chunk_started = chunk_started.clone();
+                            let release_chunk = release_chunk.clone();
+                            async move {
+                                chunk_started.notify_one();
+                                release_chunk.notified().await;
+                                (
+                                    [(header::CONTENT_TYPE, "application/octet-stream")],
+                                    file_bytes,
+                                )
+                                    .into_response()
+                            }
+                        }
+                    }),
+                ),
+            )
+            .await;
 
         let mut peer_info = desktop.know(
             &sender,
@@ -1155,6 +1163,7 @@ mod tests {
 
         pull_service.stop_downloads().await;
         manager.stop();
+        sender_manager.stop();
     }
 
     #[tokio::test]

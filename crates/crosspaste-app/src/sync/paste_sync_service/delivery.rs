@@ -144,6 +144,9 @@ impl PasteSyncService {
         selection: &TargetSelection,
         retry_target_ids: Option<&HashSet<String>>,
     ) -> PlannedLanSync {
+        if !SyncTargetPlanner::allows_local_sync(paste, sync_config, selection) {
+            return PlannedLanSync::empty();
+        }
         let is_file = paste.is_file_type();
         let snapshots: Vec<(SyncRuntimeInfo, crate::net::sync_api::VersionRelation)> = manager
             .get_sync_handlers()

@@ -222,6 +222,16 @@ impl SyncTargetPlanner {
         Some(HostAndPort::new(host, port))
     }
 
+    /// Fast content/selection pre-check for automatic local sync before enumerating per-peer
+    /// runtime snapshots.
+    pub fn allows_local_sync(
+        paste: &PasteData,
+        sync_config: &PasteSyncConfig,
+        selection: &TargetSelection,
+    ) -> bool {
+        !paste.remote && sync_config.allows_paste(paste) && selection.can_dispatch()
+    }
+
     /// Plans LAN targets and `X-CrossPaste-Relay-Seen` entries for an automatic local sync round.
     ///
     /// Enforces:
@@ -241,7 +251,7 @@ impl SyncTargetPlanner {
         candidates: &[LanPeerCandidate<'_>],
         max_relay_ids: usize,
     ) -> PlannedLanSync {
-        if paste.remote || !sync_config.allows_paste(paste) || !selection.can_dispatch() {
+        if !Self::allows_local_sync(paste, sync_config, selection) {
             return PlannedLanSync::empty();
         }
         let is_file = paste.is_file_type();

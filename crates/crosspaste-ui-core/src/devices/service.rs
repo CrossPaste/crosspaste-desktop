@@ -39,9 +39,9 @@ use crate::notifications::{
 use crate::subscription::{dispatch_listener_blocking, wait_cancelled};
 
 use super::helpers::{
-    StickyDeviceGroups, filter_nearby_devices, map_pin_result, map_refresh_result,
-    map_start_result, merge_device_ui_models, resolve_origin_device_display_name,
-    sync_info_to_nearby_vm,
+    StickyDeviceGroups, filter_nearby_devices, is_legacy_transport_state, map_pin_result,
+    map_refresh_result, map_start_result, merge_device_ui_models,
+    resolve_origin_device_display_name, sync_info_to_nearby_vm,
 };
 use super::models::{
     AddDeviceOutcome, CloudDeviceSource, DeviceConnectState, DevicePlatformKind, DeviceUiModel,
@@ -356,11 +356,43 @@ impl DevicesService {
         )
     }
 
+    /// Computes a lightweight merged [`DeviceUiModel`] list from in-memory LAN runtime infos and
+    /// cloud state without cloning the sync handler map or reading per-peer [`SecureStore`]
+    /// transport metadata.
+    fn current_devices_lightweight(&self) -> Vec<DeviceUiModel> {
+        let local_device_id = self.sync_manager.local_device_id();
+        let lan_entries: Vec<_> = self
+            .sync_manager
+            .current_real_time_sync_runtime_infos()
+            .into_iter()
+            .map(|info| (info, VersionRelation::EqualTo, None))
+            .collect();
+        let cloud_state = self.cloud_source.current_state();
+        merge_device_ui_models(
+            &lan_entries,
+            &cloud_state,
+            &self.app_info.app_instance_id,
+            &local_device_id,
+        )
+    }
+
     /// Resolves a peer device by `app_instance_id` across LAN, Cloud, and Dual channels.
     pub fn find_device(&self, app_instance_id: &str) -> Option<DeviceUiModel> {
-        self.current_devices()
+        let mut device = self
+            .current_devices_lightweight()
             .into_iter()
-            .find(|device| device.app_instance_id == app_instance_id)
+            .find(|device| device.app_instance_id == app_instance_id)?;
+        if let Some(lan) = device.lan.as_mut() {
+            if let Some(handler) = self.sync_manager.get_sync_handler(app_instance_id) {
+                lan.version_relation = handler.current_version_relation().into();
+            }
+            lan.is_legacy_transport = self
+                .secure_store
+                .peer_min_transport_version(app_instance_id)
+                .ok()
+                .is_some_and(|version| is_legacy_transport_state(lan.connect_state, version));
+        }
+        Some(device)
     }
 
     /// Resolves a human-readable origin device display name for `app_instance_id` across local
@@ -368,13 +400,13 @@ impl DevicesService {
     pub fn resolve_origin_display_name(&self, app_instance_id: &str) -> Option<String> {
         let port = *self.server_port.borrow();
         let local_device = Self::build_local_device(&self.app_info, &self.app_version, port);
-        let devices = self.current_devices();
+        let devices = self.current_devices_lightweight();
         resolve_origin_device_display_name(app_instance_id, &local_device, &devices)
     }
 
     /// Returns currently online devices available as "Sync to" targets via [`DeviceUiModel`].
     pub fn connected_devices(&self) -> Vec<ConnectedDeviceViewModel> {
-        self.current_devices()
+        self.current_devices_lightweight()
             .into_iter()
             .filter(|device| device.online)
             .map(|device| ConnectedDeviceViewModel {
@@ -386,7 +418,9 @@ impl DevicesService {
 
     /// Returns `true` when any known peer device (LAN or Cloud) is an Apple device.
     pub fn has_apple_peer(&self) -> bool {
-        self.current_devices().iter().any(DeviceUiModel::is_apple)
+        self.current_devices_lightweight()
+            .iter()
+            .any(DeviceUiModel::is_apple)
     }
 
     fn recompute_and_publish(&self) {
