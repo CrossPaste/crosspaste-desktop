@@ -1511,20 +1511,19 @@ async fn e2e_lan_failure_falls_back_to_cloud_reusing_uuid_without_duplicates() {
 async fn e2e_apple_universal_clipboard_excludes_apple_cloud_devices_and_reaches_windows() {
     let cloud = MockCloudServer::start().await;
     let desktop_mac_sender = TestDesktop::start("mac-sender", &cloud.base_url, |_| {}).await;
-    let desktop_mac_peer = TestDesktop::start("mac-peer", &cloud.base_url, |_| {}).await;
 
     desktop_mac_sender.sign_in().await;
-    desktop_mac_peer.sign_in().await;
     desktop_mac_sender.wait_cloud_connected().await;
-    desktop_mac_peer.wait_cloud_connected().await;
-    desktop_mac_sender.wait_known_cloud_device("mac-peer").await;
-    desktop_mac_peer.wait_known_cloud_device("mac-sender").await;
 
-    // 1. Account has ONLY Apple cloud devices (`mac-peer` is macOS on macOS test host; add an
-    //    iOS virtual device too). Universal Clipboard paste MUST produce ZERO cloud writes!
+    // 1. Account has ONLY Apple cloud peer devices (`macos` and `ios`, explicit regardless of
+    //    test host OS). Universal Clipboard paste MUST produce ZERO cloud writes!
+    cloud
+        .state
+        .add_virtual_device("acc-main", "mac-peer", "Mac Peer", "macos");
     cloud
         .state
         .add_virtual_device("acc-main", "ios-peer", "iPhone", "ios");
+    desktop_mac_sender.wait_known_cloud_device("mac-peer").await;
     desktop_mac_sender.wait_known_cloud_device("ios-peer").await;
 
     let (_, _uuid_apple_only) = desktop_mac_sender.release_item(
@@ -1572,7 +1571,6 @@ async fn e2e_apple_universal_clipboard_excludes_apple_cloud_devices_and_reaches_
                 && platforms.iter().any(|p| p == "ipados")
     ));
 
-    // Verify macOS cloud receiver (`mac-peer`) consumes the seq and skips at L1.5 (0 local rows).
     let target_seq = cloud
         .state
         .accounts
@@ -1581,20 +1579,102 @@ async fn e2e_apple_universal_clipboard_excludes_apple_cloud_devices_and_reaches_
         .get("acc-main")
         .unwrap()
         .next_seq;
-    wait_until(Duration::from_secs(5), || {
-        desktop_mac_peer
-            .app
-            .cloud_sync_store()
+
+    let run_platform_listener = |peer_id: &str, platform: Platform| {
+        let base_url = cloud.base_url.clone();
+        let peer_id = peer_id.to_owned();
+        async move {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Arc::new(Database::open_in_memory().unwrap());
+            let store = Arc::new(SqlCloudSyncStore::new(db.clone()));
+            let paths = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+            let app_info = make_app_info(peer_id);
+            let dao = Arc::new(SqlPasteDao::new(app_info.clone(), db.clone(), paths));
+            let peers = Arc::new(SqlSyncRuntimeInfoDao::new(db));
+            let cfg = Arc::new(ConfigManager::for_user_dir(
+                dir.path(),
+                AppConfig::default(),
+            ));
+            let client = Arc::new(HttpCloudAccountClient::with_base_url(
+                cfg.clone(),
+                &base_url,
+            ));
+            let session = crosspaste_app::account::CloudSession::new(
+                app_info.clone(),
+                client,
+                crosspaste_app::account::CloudDeviceKey::new(Arc::new(SecureKeyPair::generate())),
+                Arc::new(crosspaste_app::account::StateCloudSessionStore::new(
+                    Arc::new(crosspaste_app::state::StateManager::for_user_dir(
+                        dir.path(),
+                        AppState::default(),
+                    )),
+                )),
+                Arc::new(crosspaste_app::account::InMemoryCloudContentKeyStore::default()),
+            );
+            assert!(matches!(
+                session
+                    .verify_email_code("user@shadeborne.com", "ch-1", "123456")
+                    .await,
+                CloudResult::Ok(())
+            ));
+            let sync_api: Arc<dyn CloudSyncApi> =
+                Arc::new(HttpCloudSyncApi::new(session.clone(), cfg));
+            let key_mgr = Arc::new(crosspaste_app::account::CloudContentKeyManager::new(
+                sync_api.clone(),
+                session.content_key_store().clone(),
+                Some(store.clone()),
+            ));
+            let link = crosspaste_app::account::CloudLink::new(
+                session.clone(),
+                sync_api.clone(),
+                crosspaste_app::account::CloudLinkConfig::default(),
+            );
+            let guard =
+                CloudRemoteIngestGuard::new(session.clone(), dao.clone(), store.clone(), None);
+            let ingest = Arc::new(
+                RemotePasteIngest::new(dao.clone(), peers, &AppConfig::default()).with_guard(guard),
+            );
+            let listener = CloudListener::new(
+                app_info,
+                platform,
+                session,
+                sync_api,
+                link,
+                key_mgr,
+                store.clone(),
+                dao.clone(),
+                ingest,
+                None,
+                None,
+                CloudListenerConfig::default(),
+            );
+            listener.catch_up_once("acc-main", false).await;
+            (dao, store, dir)
+        }
+    };
+
+    // Verify a macOS CloudListener consumes the seq and skips at L1.5 (0 local rows),
+    // deterministically on any host OS (macOS, Linux, or Windows).
+    let (mac_dao, mac_store, _mac_dir) = run_platform_listener(
+        "mac-peer",
+        Platform {
+            name: Platform::MACOS.into(),
+            arch: "aarch64".into(),
+            bit_mode: 64,
+            version: "15.0".into(),
+        },
+    )
+    .await;
+    assert!(
+        mac_store
             .sync_state()
             .get("acc-main")
             .unwrap()
-            .is_some_and(|s| s.last_seq >= target_seq)
-    })
-    .await;
+            .is_some_and(|s| s.last_seq >= target_seq),
+        "macOS cloud peer must advance last_seq past the excluded Universal Clipboard item"
+    );
     assert!(
-        desktop_mac_peer
-            .app
-            .paste_dao()
+        mac_dao
             .get_no_delete_paste_data_by_uuid(&uuid_uc)
             .unwrap()
             .is_none(),
@@ -1602,85 +1682,16 @@ async fn e2e_apple_universal_clipboard_excludes_apple_cloud_devices_and_reaches_
     );
 
     // Verify a Windows CloudListener pointing at the exact same cloud server DOES ingest it!
-    let win_dir = tempfile::tempdir().unwrap();
-    let win_db = Arc::new(Database::open_in_memory().unwrap());
-    let win_store = Arc::new(SqlCloudSyncStore::new(win_db.clone()));
-    let win_paths = Arc::new(UserDataPathProvider::new(win_dir.path().to_path_buf()));
-    let win_app_info = make_app_info("win-peer".into());
-    let win_dao = Arc::new(SqlPasteDao::new(
-        win_app_info.clone(),
-        win_db.clone(),
-        win_paths,
-    ));
-    let win_peers = Arc::new(SqlSyncRuntimeInfoDao::new(win_db));
-    let win_cfg = Arc::new(ConfigManager::for_user_dir(
-        win_dir.path(),
-        AppConfig::default(),
-    ));
-    let win_client = Arc::new(HttpCloudAccountClient::with_base_url(
-        win_cfg.clone(),
-        &cloud.base_url,
-    ));
-    let win_session = crosspaste_app::account::CloudSession::new(
-        win_app_info.clone(),
-        win_client,
-        crosspaste_app::account::CloudDeviceKey::new(Arc::new(SecureKeyPair::generate())),
-        Arc::new(crosspaste_app::account::StateCloudSessionStore::new(
-            Arc::new(crosspaste_app::state::StateManager::for_user_dir(
-                win_dir.path(),
-                AppState::default(),
-            )),
-        )),
-        Arc::new(crosspaste_app::account::InMemoryCloudContentKeyStore::default()),
-    );
-    assert!(matches!(
-        win_session
-            .verify_email_code("user@shadeborne.com", "ch-1", "123456")
-            .await,
-        CloudResult::Ok(())
-    ));
-    let win_sync_api: Arc<dyn CloudSyncApi> =
-        Arc::new(HttpCloudSyncApi::new(win_session.clone(), win_cfg));
-    let win_key_mgr = Arc::new(crosspaste_app::account::CloudContentKeyManager::new(
-        win_sync_api.clone(),
-        win_session.content_key_store().clone(),
-        Some(win_store.clone()),
-    ));
-    let win_link = crosspaste_app::account::CloudLink::new(
-        win_session.clone(),
-        win_sync_api.clone(),
-        crosspaste_app::account::CloudLinkConfig::default(),
-    );
-    let win_guard = CloudRemoteIngestGuard::new(
-        win_session.clone(),
-        win_dao.clone(),
-        win_store.clone(),
-        None,
-    );
-    let win_ingest = Arc::new(
-        RemotePasteIngest::new(win_dao.clone(), win_peers, &AppConfig::default())
-            .with_guard(win_guard),
-    );
-    let win_listener = CloudListener::new(
-        win_app_info,
+    let (win_dao, _win_store, _win_dir) = run_platform_listener(
+        "win-peer",
         Platform {
             name: Platform::WINDOWS.into(),
             arch: "x86_64".into(),
             bit_mode: 64,
             version: "11".into(),
         },
-        win_session,
-        win_sync_api,
-        win_link,
-        win_key_mgr,
-        win_store,
-        win_dao.clone(),
-        win_ingest,
-        None,
-        None,
-        CloudListenerConfig::default(),
-    );
-    win_listener.catch_up_once("acc-main", false).await;
+    )
+    .await;
     assert!(
         win_dao
             .get_loaded_paste_data_by_uuid(&uuid_uc)
@@ -1690,7 +1701,6 @@ async fn e2e_apple_universal_clipboard_excludes_apple_cloud_devices_and_reaches_
     );
 
     desktop_mac_sender.shutdown().await;
-    desktop_mac_peer.shutdown().await;
 }
 
 // ============================================================================
