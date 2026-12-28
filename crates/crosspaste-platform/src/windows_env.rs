@@ -4,7 +4,10 @@
 use std::io;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS,
+};
+use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY,
@@ -264,6 +267,15 @@ pub fn read_expanded_machine_path() -> Option<String> {
 /// Writes HKCU `Environment\Path` as `REG_EXPAND_SZ` or `REG_SZ`.
 pub fn write_user_path(value: &str, expandable: bool) -> io::Result<()> {
     write_hkcu_string_typed(USER_ENV_KEY, PATH_VALUE, value, expandable)
+}
+
+/// Returns whether the current process is running with an MSIX / Microsoft Store package identity.
+pub fn has_package_identity() -> bool {
+    let mut length: u32 = 0;
+    // SAFETY: Querying required length with a null output buffer is the documented pattern for
+    // `GetCurrentPackageFullName`.
+    let status = unsafe { GetCurrentPackageFullName(&mut length, ptr::null_mut()) };
+    status == ERROR_INSUFFICIENT_BUFFER || (status == ERROR_SUCCESS && length > 0)
 }
 
 /// Broadcasts `WM_SETTINGCHANGE("Environment")` so Explorer and new shells observe PATH updates.

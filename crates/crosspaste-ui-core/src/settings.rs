@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crosspaste_app::app_startup::sync_launch_at_login_from_config;
+use crosspaste_app::app_startup::update_launch_at_login_atomically;
 use crosspaste_app::config::{
     AppConfig, ConfigManager, PastePanelButtonSize as ConfigButtonSize, ProxyType,
     ThemeMode as ConfigThemeMode,
@@ -445,7 +445,6 @@ impl SettingsService {
 
         let discovery_selection_changed =
             patch.enable_discovery.is_some() || patch.use_network_interfaces.is_some();
-        let auto_start_changed = patch.enable_auto_start_up.is_some();
 
         let has_config_update = patch.font.is_some()
             || patch.theme_mode.is_some()
@@ -582,210 +581,217 @@ impl SettingsService {
             linux_remote_desktop_restore_token,
         } = patch;
 
-        let (cfg_rev, updated_cfg) = if has_config_update {
+        let apply_non_auto_start_config = |cfg: &mut AppConfig| {
+            if let Some(font) = font {
+                cfg.appearance.font = font;
+            }
+            if let Some(mode) = theme_mode {
+                cfg.appearance.theme_mode = mode.to_app_theme();
+            }
+            if let Some(v) = auto_download_update {
+                cfg.general.auto_download_update = v;
+            }
+            if let Some(v) = enable_debug_mode {
+                cfg.general.enable_debug_mode = v;
+            }
+            if let Some(height) = search_window_height {
+                let clamped = height.clamp(MIN_SEARCH_WINDOW_HEIGHT, MAX_SEARCH_WINDOW_HEIGHT);
+                cfg.desktop.search_window_height = clamped as i32;
+            }
+            if let Some(v) = enable_search_window_animation {
+                cfg.desktop.enable_search_window_animation = v;
+            }
+            if let Some(v) = search_window_cover_taskbar {
+                cfg.platform.windows.search_window_cover_taskbar = v;
+            }
+            if let Some(v) = show_dock_icon {
+                cfg.platform.macos.show_dock_icon = v;
+            }
+            if let Some(v) = show_paste_panel_button {
+                cfg.desktop.show_paste_panel_button = v;
+            }
+            if let Some(size) = paste_panel_button_size {
+                cfg.desktop.paste_panel_button_size = size.to_app_size();
+            }
+            if let Some(v) = enable_pasteboard_listening {
+                cfg.pasteboard.listening = v;
+            }
+            if let Some(v) = paste_primary_type_only {
+                cfg.pasteboard.primary_type_only = v;
+            }
+            if let Some(v) = legacy_software_compatibility {
+                cfg.platform.windows.legacy_software_compatibility = v;
+            }
+            if let Some(v) = enable_url_preview {
+                cfg.general.enable_url_preview = v;
+            }
+            if let Some(v) = enable_sound_effect {
+                cfg.general.enable_sound_effect = v;
+            }
+            if let Some(exclusions) = source_exclusions {
+                cfg.pasteboard.source_exclusions =
+                    DesktopSourceExclusionService::normalize_exclusions(exclusions);
+            }
+            if let Some(patterns) = source_exclusion_patterns {
+                cfg.pasteboard.source_exclusion_patterns =
+                    DesktopSourceExclusionService::normalize_patterns(patterns);
+            }
+            if let Some(v) = enable_record_text {
+                cfg.pasteboard.content_types.text = v;
+            }
+            if let Some(v) = enable_record_url {
+                cfg.pasteboard.content_types.url = v;
+            }
+            if let Some(v) = enable_record_html {
+                cfg.pasteboard.content_types.html = v;
+            }
+            if let Some(v) = enable_record_rtf {
+                cfg.pasteboard.content_types.rtf = v;
+            }
+            if let Some(v) = enable_record_image {
+                cfg.pasteboard.content_types.image = v;
+            }
+            if let Some(v) = enable_record_file {
+                cfg.pasteboard.content_types.file = v;
+            }
+            if let Some(v) = enable_record_color {
+                cfg.pasteboard.content_types.color = v;
+            }
+            if let Some(v) = max_non_file_paste_size_mib {
+                cfg.sync.max_non_file_paste_size_mib = v;
+            }
+            if let Some(v) = max_backup_file_size_mib {
+                cfg.sync.max_backup_file_size_mib = v;
+            }
+            if let Some(path) = large_file_destination_path {
+                cfg.sync.large_file_destination_path = path;
+            }
+            if let Some(port) = port {
+                cfg.sync.port = port;
+            }
+            if let Some(v) = enable_discovery {
+                cfg.sync.enable_discovery = v;
+            }
+            if let Some(interfaces) = use_network_interfaces {
+                let mut normalized: Vec<String> = Vec::new();
+                for name in interfaces {
+                    let trimmed = name.trim();
+                    if trimmed.is_empty() || normalized.iter().any(|existing| existing == trimmed) {
+                        continue;
+                    }
+                    normalized.push(trimmed.to_owned());
+                }
+                cfg.sync.network_interfaces = normalized;
+            }
+            if let Some(v) = enable_encrypt_sync {
+                cfg.sync.enable_encrypt_sync = v;
+            }
+            if let Some(v) = enable_clipboard_relay {
+                cfg.sync.enable_clipboard_relay = v;
+            }
+            if let Some(v) = enable_auto_paste_pull {
+                cfg.sync.enable_auto_paste_pull = v;
+            }
+            if let Some(v) = enable_auto_pull_write_clipboard {
+                cfg.sync.enable_auto_pull_write_clipboard = v;
+            }
+            if let Some(v) = enable_remote_show_pairing_code {
+                cfg.sync.enable_remote_show_pairing_code = v;
+            }
+            if let Some(v) = enable_sync_text {
+                cfg.sync.content_types.text = v;
+            }
+            if let Some(v) = enable_sync_url {
+                cfg.sync.content_types.url = v;
+            }
+            if let Some(v) = enable_sync_html {
+                cfg.sync.content_types.html = v;
+            }
+            if let Some(v) = enable_sync_rtf {
+                cfg.sync.content_types.rtf = v;
+            }
+            if let Some(v) = enable_sync_image {
+                cfg.sync.content_types.image = v;
+            }
+            if let Some(v) = enable_sync_file {
+                cfg.sync.content_types.file = v;
+            }
+            if let Some(v) = enable_sync_color {
+                cfg.sync.content_types.color = v;
+            }
+            if let Some(v) = enabled_sync_file_size_limit {
+                cfg.sync.file_size_limit.enabled = v;
+            }
+            if let Some(v) = max_sync_file_size_mib {
+                cfg.sync.file_size_limit.max_size_mib = v;
+            }
+            if let Some(v) = enable_expiration_cleanup {
+                cfg.storage.expiration_cleanup.enabled = v;
+            }
+            if let Some(v) = image_clean_time_index {
+                let clamped = v.clamp(
+                    0,
+                    (crosspaste_app::clean::CLEAN_TIME_OPTIONS.len() - 1) as i32,
+                );
+                cfg.storage.expiration_cleanup.image_clean_time_index = clamped;
+            }
+            if let Some(v) = file_clean_time_index {
+                let clamped = v.clamp(
+                    0,
+                    (crosspaste_app::clean::CLEAN_TIME_OPTIONS.len() - 1) as i32,
+                );
+                cfg.storage.expiration_cleanup.file_clean_time_index = clamped;
+            }
+            if let Some(v) = enable_threshold_cleanup {
+                cfg.storage.threshold_cleanup.enabled = v;
+            }
+            if let Some(v) = max_storage_mib {
+                cfg.storage.threshold_cleanup.max_storage_mib = v;
+            }
+            if let Some(v) = cleanup_percentage {
+                cfg.storage.threshold_cleanup.cleanup_percentage = v.clamp(10, 50);
+            }
+            if let Some(v) = show_tutorial {
+                cfg.general.show_tutorial = v;
+            }
+            if let Some(v) = ocr_language {
+                cfg.general.ocr_language = v;
+            }
+            if let Some(v) = use_manual_proxy {
+                cfg.proxy.use_manual = v;
+            }
+            if let Some(v) = proxy_type {
+                cfg.proxy.proxy_type = ProxyType::from_str_lenient(normalize_proxy_type(&v));
+            }
+            if let Some(v) = proxy_host {
+                cfg.proxy.host = v.trim().to_owned();
+            }
+            if let Some(v) = proxy_port {
+                cfg.proxy.port = v.trim().to_owned();
+            }
+            if let Some(v) = enable_mcp_server {
+                cfg.mcp.enabled = v;
+            }
+            if let Some(v) = mcp_server_port {
+                cfg.mcp.port = v;
+            }
+        };
+
+        let (cfg_rev, updated_cfg) = if let Some(requested_auto_start) = enable_auto_start_up {
+            let (rev, cfg, outcome) = update_launch_at_login_atomically(
+                &self.config_manager,
+                requested_auto_start,
+                self.apply_launch_at_login,
+                apply_non_auto_start_config,
+            )
+            .map_err(|e| UiError::InvalidInput(format!("failed to persist settings: {e}")))?;
+            if let Some(reason) = outcome.rejection_message() {
+                return Err(UiError::InvalidInput(reason));
+            }
+            (rev, cfg)
+        } else if has_config_update {
             self.config_manager
-                .update_with_revision(|cfg| {
-                    if let Some(font) = font {
-                        cfg.appearance.font = font;
-                    }
-                    if let Some(mode) = theme_mode {
-                        cfg.appearance.theme_mode = mode.to_app_theme();
-                    }
-                    if let Some(v) = enable_auto_start_up {
-                        cfg.general.enable_auto_start_up = v;
-                    }
-                    if let Some(v) = auto_download_update {
-                        cfg.general.auto_download_update = v;
-                    }
-                    if let Some(v) = enable_debug_mode {
-                        cfg.general.enable_debug_mode = v;
-                    }
-                    if let Some(height) = search_window_height {
-                        let clamped =
-                            height.clamp(MIN_SEARCH_WINDOW_HEIGHT, MAX_SEARCH_WINDOW_HEIGHT);
-                        cfg.desktop.search_window_height = clamped as i32;
-                    }
-                    if let Some(v) = enable_search_window_animation {
-                        cfg.desktop.enable_search_window_animation = v;
-                    }
-                    if let Some(v) = search_window_cover_taskbar {
-                        cfg.platform.windows.search_window_cover_taskbar = v;
-                    }
-                    if let Some(v) = show_dock_icon {
-                        cfg.platform.macos.show_dock_icon = v;
-                    }
-                    if let Some(v) = show_paste_panel_button {
-                        cfg.desktop.show_paste_panel_button = v;
-                    }
-                    if let Some(size) = paste_panel_button_size {
-                        cfg.desktop.paste_panel_button_size = size.to_app_size();
-                    }
-                    if let Some(v) = enable_pasteboard_listening {
-                        cfg.pasteboard.listening = v;
-                    }
-                    if let Some(v) = paste_primary_type_only {
-                        cfg.pasteboard.primary_type_only = v;
-                    }
-                    if let Some(v) = legacy_software_compatibility {
-                        cfg.platform.windows.legacy_software_compatibility = v;
-                    }
-                    if let Some(v) = enable_url_preview {
-                        cfg.general.enable_url_preview = v;
-                    }
-                    if let Some(v) = enable_sound_effect {
-                        cfg.general.enable_sound_effect = v;
-                    }
-                    if let Some(exclusions) = source_exclusions {
-                        cfg.pasteboard.source_exclusions =
-                            DesktopSourceExclusionService::normalize_exclusions(exclusions);
-                    }
-                    if let Some(patterns) = source_exclusion_patterns {
-                        cfg.pasteboard.source_exclusion_patterns =
-                            DesktopSourceExclusionService::normalize_patterns(patterns);
-                    }
-                    if let Some(v) = enable_record_text {
-                        cfg.pasteboard.content_types.text = v;
-                    }
-                    if let Some(v) = enable_record_url {
-                        cfg.pasteboard.content_types.url = v;
-                    }
-                    if let Some(v) = enable_record_html {
-                        cfg.pasteboard.content_types.html = v;
-                    }
-                    if let Some(v) = enable_record_rtf {
-                        cfg.pasteboard.content_types.rtf = v;
-                    }
-                    if let Some(v) = enable_record_image {
-                        cfg.pasteboard.content_types.image = v;
-                    }
-                    if let Some(v) = enable_record_file {
-                        cfg.pasteboard.content_types.file = v;
-                    }
-                    if let Some(v) = enable_record_color {
-                        cfg.pasteboard.content_types.color = v;
-                    }
-                    if let Some(v) = max_non_file_paste_size_mib {
-                        cfg.sync.max_non_file_paste_size_mib = v;
-                    }
-                    if let Some(v) = max_backup_file_size_mib {
-                        cfg.sync.max_backup_file_size_mib = v;
-                    }
-                    if let Some(path) = large_file_destination_path {
-                        cfg.sync.large_file_destination_path = path;
-                    }
-                    if let Some(port) = port {
-                        cfg.sync.port = port;
-                    }
-                    if let Some(v) = enable_discovery {
-                        cfg.sync.enable_discovery = v;
-                    }
-                    if let Some(interfaces) = use_network_interfaces {
-                        let mut normalized: Vec<String> = Vec::new();
-                        for name in interfaces {
-                            let trimmed = name.trim();
-                            if trimmed.is_empty()
-                                || normalized.iter().any(|existing| existing == trimmed)
-                            {
-                                continue;
-                            }
-                            normalized.push(trimmed.to_owned());
-                        }
-                        cfg.sync.network_interfaces = normalized;
-                    }
-                    if let Some(v) = enable_encrypt_sync {
-                        cfg.sync.enable_encrypt_sync = v;
-                    }
-                    if let Some(v) = enable_clipboard_relay {
-                        cfg.sync.enable_clipboard_relay = v;
-                    }
-                    if let Some(v) = enable_auto_paste_pull {
-                        cfg.sync.enable_auto_paste_pull = v;
-                    }
-                    if let Some(v) = enable_auto_pull_write_clipboard {
-                        cfg.sync.enable_auto_pull_write_clipboard = v;
-                    }
-                    if let Some(v) = enable_remote_show_pairing_code {
-                        cfg.sync.enable_remote_show_pairing_code = v;
-                    }
-                    if let Some(v) = enable_sync_text {
-                        cfg.sync.content_types.text = v;
-                    }
-                    if let Some(v) = enable_sync_url {
-                        cfg.sync.content_types.url = v;
-                    }
-                    if let Some(v) = enable_sync_html {
-                        cfg.sync.content_types.html = v;
-                    }
-                    if let Some(v) = enable_sync_rtf {
-                        cfg.sync.content_types.rtf = v;
-                    }
-                    if let Some(v) = enable_sync_image {
-                        cfg.sync.content_types.image = v;
-                    }
-                    if let Some(v) = enable_sync_file {
-                        cfg.sync.content_types.file = v;
-                    }
-                    if let Some(v) = enable_sync_color {
-                        cfg.sync.content_types.color = v;
-                    }
-                    if let Some(v) = enabled_sync_file_size_limit {
-                        cfg.sync.file_size_limit.enabled = v;
-                    }
-                    if let Some(v) = max_sync_file_size_mib {
-                        cfg.sync.file_size_limit.max_size_mib = v;
-                    }
-                    if let Some(v) = enable_expiration_cleanup {
-                        cfg.storage.expiration_cleanup.enabled = v;
-                    }
-                    if let Some(v) = image_clean_time_index {
-                        let clamped = v.clamp(
-                            0,
-                            (crosspaste_app::clean::CLEAN_TIME_OPTIONS.len() - 1) as i32,
-                        );
-                        cfg.storage.expiration_cleanup.image_clean_time_index = clamped;
-                    }
-                    if let Some(v) = file_clean_time_index {
-                        let clamped = v.clamp(
-                            0,
-                            (crosspaste_app::clean::CLEAN_TIME_OPTIONS.len() - 1) as i32,
-                        );
-                        cfg.storage.expiration_cleanup.file_clean_time_index = clamped;
-                    }
-                    if let Some(v) = enable_threshold_cleanup {
-                        cfg.storage.threshold_cleanup.enabled = v;
-                    }
-                    if let Some(v) = max_storage_mib {
-                        cfg.storage.threshold_cleanup.max_storage_mib = v;
-                    }
-                    if let Some(v) = cleanup_percentage {
-                        cfg.storage.threshold_cleanup.cleanup_percentage = v.clamp(10, 50);
-                    }
-                    if let Some(v) = show_tutorial {
-                        cfg.general.show_tutorial = v;
-                    }
-                    if let Some(v) = ocr_language {
-                        cfg.general.ocr_language = v;
-                    }
-                    if let Some(v) = use_manual_proxy {
-                        cfg.proxy.use_manual = v;
-                    }
-                    if let Some(v) = proxy_type {
-                        cfg.proxy.proxy_type =
-                            ProxyType::from_str_lenient(normalize_proxy_type(&v));
-                    }
-                    if let Some(v) = proxy_host {
-                        cfg.proxy.host = v.trim().to_owned();
-                    }
-                    if let Some(v) = proxy_port {
-                        cfg.proxy.port = v.trim().to_owned();
-                    }
-                    if let Some(v) = enable_mcp_server {
-                        cfg.mcp.enabled = v;
-                    }
-                    if let Some(v) = mcp_server_port {
-                        cfg.mcp.port = v;
-                    }
-                })
+                .update_with_revision(apply_non_auto_start_config)
                 .map_err(|e| UiError::InvalidInput(format!("failed to persist settings: {e}")))?
         } else {
             self.config_manager.current_with_revision()
@@ -814,10 +820,6 @@ impl SettingsService {
 
         if discovery_selection_changed && let Some(ni) = &self.network_interfaces {
             ni.refresh_unresolved_legacy_interfaces();
-        }
-
-        if auto_start_changed && self.apply_launch_at_login {
-            sync_launch_at_login_from_config(&self.config_manager);
         }
 
         Ok(self.build_snapshot(

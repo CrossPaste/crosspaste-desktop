@@ -27,3 +27,5 @@ pub mod process;
 pub(crate) mod windows;
 #[cfg(windows)]
 pub mod windows_env;
+#[cfg(windows)]
+pub mod windows_startup_task;

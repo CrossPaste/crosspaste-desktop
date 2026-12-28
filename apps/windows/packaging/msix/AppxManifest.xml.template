@@ -2,6 +2,7 @@
 <Package
   IgnorableNamespaces="uap7 uap8"
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
   xmlns:desktop2="http://schemas.microsoft.com/appx/manifest/desktop/windows10/2"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
@@ -47,6 +48,15 @@
         <uap8:ActiveCodePage>UTF-8</uap8:ActiveCodePage>
       </uap7:Properties>
       <Extensions>
+        <desktop:Extension
+          Category="windows.startupTask"
+          Executable="CrossPaste.exe"
+          EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask
+            TaskId="CrossPasteStartupTask"
+            Enabled="false"
+            DisplayName="CrossPaste" />
+        </desktop:Extension>
         <uap:Extension Category="windows.protocol">
           <uap:Protocol Name="crosspaste">
             <uap:DisplayName>CrossPaste</uap:DisplayName>

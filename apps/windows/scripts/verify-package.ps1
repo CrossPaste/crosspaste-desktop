@@ -243,6 +243,7 @@ function Assert-MsixArchive {
         $ns.AddNamespace("m", "http://schemas.microsoft.com/appx/manifest/foundation/windows10")
         $ns.AddNamespace("uap3", "http://schemas.microsoft.com/appx/manifest/uap/windows10/3")
         $ns.AddNamespace("uap8", "http://schemas.microsoft.com/appx/manifest/uap/windows10/8")
+        $ns.AddNamespace("desktop", "http://schemas.microsoft.com/appx/manifest/desktop/windows10")
         $ns.AddNamespace("desktop2", "http://schemas.microsoft.com/appx/manifest/desktop/windows10/2")
 
         $identity = $doc.SelectSingleNode("/m:Package/m:Identity", $ns)
@@ -258,6 +259,10 @@ function Assert-MsixArchive {
         Assert-Condition (($resourceLangs -join ",") -eq ($expectedLangs -join ",")) "$Label <Resources> languages '$($resourceLangs -join ', ')' do not match expected '$($expectedLangs -join ', ')'"
         $apps = $doc.SelectNodes("/m:Package/m:Applications/m:Application", $ns)
         Assert-Condition ($apps.Count -eq 1) "$Label must declare exactly one <Application>"
+        $startupExt = $doc.SelectSingleNode("//desktop:Extension[@Category='windows.startupTask']", $ns)
+        Assert-Condition ($null -ne $startupExt -and $startupExt.Attributes["Executable"].Value -eq "CrossPaste.exe" -and $startupExt.Attributes["EntryPoint"].Value -eq "Windows.FullTrustApplication") "$Label windows.startupTask must target CrossPaste.exe with EntryPoint Windows.FullTrustApplication"
+        $startupTask = $startupExt.SelectSingleNode("./desktop:StartupTask", $ns)
+        Assert-Condition ($null -ne $startupTask -and $startupTask.Attributes["TaskId"].Value -eq "CrossPasteStartupTask" -and $startupTask.Attributes["Enabled"].Value -eq "false" -and $startupTask.Attributes["DisplayName"].Value -eq "CrossPaste") "$Label desktop:StartupTask attributes mismatch"
         $aliasExt = $doc.SelectSingleNode("//uap3:Extension[@Category='windows.appExecutionAlias']", $ns)
         Assert-Condition ($null -ne $aliasExt -and $aliasExt.Attributes["Executable"].Value -eq "bin\crosspaste-cli.exe") "$Label execution alias must target bin\crosspaste-cli.exe"
         $aliases = @($aliasExt.SelectNodes(".//uap8:ExecutionAlias", $ns) | ForEach-Object { $_.Attributes["Alias"].Value })

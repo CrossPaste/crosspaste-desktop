@@ -20,7 +20,7 @@ impl ShellController {
         capabilities: SessionCapabilities,
         shell_coordinator: Arc<AppShellCoordinator>,
         hold_guard: Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
-        start_minimized: bool,
+        allow_first_launch_main_window: bool,
     ) -> Rc<Self> {
         let is_system_dark = detect_gtk_dark_preference();
         let theme_mode = ThemeMode::System;
@@ -440,7 +440,7 @@ impl ShellController {
             focus_grace_source: RefCell::new(None),
             last_focus_loss_hide_at: Cell::new(None),
             shown_limited_capture_toast: Cell::new(false),
-            start_minimized,
+            allow_first_launch_main_window,
             main_window: RefCell::new(None),
             height_preview_override: Cell::new(None),
             first_launch_completed: Cell::new(false),
