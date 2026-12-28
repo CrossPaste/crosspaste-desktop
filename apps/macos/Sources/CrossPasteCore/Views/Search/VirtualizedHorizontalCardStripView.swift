@@ -226,6 +226,7 @@ struct VirtualizedHorizontalCardStripView: NSViewRepresentable {
     let showTop9Badges: Bool
     let relativeTimeLabels: [Int64: String]
     let syncProgressByPasteId: [Int64: Float]
+    let downloadingOriginalPasteIds: Set<Int64>
     let editingCardTitlePasteId: Int64?
     let isSearchWindowVisible: Bool
     let hasMore: Bool
@@ -294,6 +295,7 @@ struct VirtualizedHorizontalCardStripView: NSViewRepresentable {
             let showTop9: Bool
             let relativeTime: String
             let syncProgress: Float?
+            let isDownloadingOriginal: Bool
             let isEditingTitle: Bool
             let isSearchWindowVisible: Bool
             let theme: CrossPasteTheme
@@ -744,6 +746,7 @@ struct VirtualizedHorizontalCardStripView: NSViewRepresentable {
                     showTop9: parent.showTop9Badges,
                     relativeTime: parent.relativeTimeLabels[card.id] ?? "",
                     syncProgress: parent.syncProgressByPasteId[card.id],
+                    isDownloadingOriginal: parent.downloadingOriginalPasteIds.contains(card.id),
                     isEditingTitle: parent.editingCardTitlePasteId == card.id,
                     isSearchWindowVisible: parent.isSearchWindowVisible,
                     theme: parent.theme,
@@ -931,6 +934,7 @@ struct VirtualizedHorizontalCardStripView: NSViewRepresentable {
                 showTop9: signature.showTop9,
                 relativeTime: signature.relativeTime,
                 syncProgress: signature.syncProgress,
+                isDownloadingOriginal: signature.isDownloadingOriginal,
                 isEditingTitle: signature.isEditingTitle,
                 isSearchWindowVisible: signature.isSearchWindowVisible,
                 localeStore: localeStore,
@@ -1020,6 +1024,9 @@ struct VirtualizedHorizontalCardStripView: NSViewRepresentable {
                 },
                 onSyncToDevice: { device in
                     store.syncPasteToDevice(pasteId: cardId, device: device)
+                },
+                onDownloadOriginal: {
+                    store.downloadCloudOriginalImage(pasteId: cardId)
                 },
                 onLoadDetailForDragAsync: { completion in
                     store.loadDetailForDragAsync(pasteId: cardId, completion: completion)

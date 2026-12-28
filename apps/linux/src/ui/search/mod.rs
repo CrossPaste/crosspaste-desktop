@@ -74,7 +74,9 @@ use crate::stores::update_check_store::{
 };
 use crate::ui::bubble_editor::{BubbleEditorAnchor, BubbleEditorCallbacks, BubbleEditorWindow};
 use crate::ui::color_picker::open_color_picker_dialog;
-use crate::ui::detail_dialog::{PasteDetailCallbacks, PasteDetailInput, open_paste_detail_dialog};
+use crate::ui::detail_dialog::{
+    DetailCloudBannerHandle, PasteDetailCallbacks, PasteDetailInput, open_paste_detail_dialog,
+};
 use crate::ui::icons;
 use crate::ui::main_window::{CrossPasteWebUrl, MainWindowRoute, MainWindowTrigger};
 use crate::ui::main_window::{MainWindowCallbacks, MainWindowController};
@@ -254,6 +256,10 @@ enum UiEvent {
     HideSearchForAutoPaste,
     OcrFinished(Result<Option<OcrOutcome>, OcrFailure>),
     PluginFinished(Result<PluginRunResult, UiError>),
+    CloudOriginalImageFinished {
+        paste_id: i64,
+        loaded: bool,
+    },
     SystemDarkChanged(Option<bool>),
 }
 
@@ -548,6 +554,15 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
     app.run_with_args(raw_args)
 }
 
+struct ActiveDetailDialog {
+    dialog_id: u64,
+    paste_id: Option<i64>,
+    window: gtk4::Window,
+    cloud_banner: Option<DetailCloudBannerHandle>,
+    cloud_original_pending: bool,
+    saw_active_download: bool,
+}
+
 struct ShellController {
     app: gtk4::Application,
     window: gtk4::ApplicationWindow,
@@ -557,7 +572,7 @@ struct ShellController {
     modal_barrier: gtk4::Box,
     toast_stack: gtk4::Box,
     persistent_toast_count: Rc<Cell<usize>>,
-    detail_dialog: RefCell<Option<(u64, gtk4::Window)>>,
+    detail_dialog: RefCell<Option<ActiveDetailDialog>>,
     bubble_editor: RefCell<Option<Rc<BubbleEditorWindow>>>,
     capabilities: SessionCapabilities,
     shell_coordinator: Arc<AppShellCoordinator>,

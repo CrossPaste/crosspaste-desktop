@@ -398,6 +398,7 @@ pub(super) fn build_paired_device_row_card(
         None,
         &format_platform_os(&dev.platform_display_name, &dev.platform_version),
     );
+    info_col.append(&build_device_channel_badge(ctrl, dev.channel_badge()));
     if dev.lan.as_ref().is_some_and(|lan| lan.is_legacy_transport) {
         let hint_text = ctrl.translate("legacy_transport_upgrade_hint");
         let hint_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
@@ -431,30 +432,55 @@ pub(super) fn build_paired_device_row_card(
         trailing.append(&action_btn);
     }
 
-    // 3. Overflow menu button (`MoreVert` 32x32 circular)
-    trailing.append(&build_paired_device_overflow_button(ctrl, dev));
+    // 3. Overflow menu button (`MoreVert` 32x32 circular) — LAN-paired devices only.
+    if dev.show_lan_device_actions() {
+        trailing.append(&build_paired_device_overflow_button(ctrl, dev));
+    }
 
-    let card = device_card_container(
-        primary.upcast(),
-        Some(trailing.upcast()),
-        is_clickable,
-        on_click,
-    );
+    let trailing_widget = trailing.first_child().is_some().then(|| trailing.upcast());
 
-    // Right-click context menu anywhere on the paired device card (1:1 macOS/Windows parity)
-    let ctx_popover = build_paired_device_menu_popover(ctrl, dev, card.upcast_ref());
-    let right_click = gtk4::GestureClick::new();
-    right_click.set_button(3);
-    let pop_weak = ctx_popover.downgrade();
-    right_click.connect_pressed(move |_, _, x, y| {
-        if let Some(pop) = pop_weak.upgrade() {
-            pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-            pop.popup();
-        }
-    });
-    card.add_controller(right_click);
+    let card = device_card_container(primary.upcast(), trailing_widget, is_clickable, on_click);
+
+    // Right-click context menu anywhere on LAN-paired device cards (1:1 macOS/Windows parity)
+    if dev.show_lan_device_actions() {
+        let ctx_popover = build_paired_device_menu_popover(ctrl, dev, card.upcast_ref());
+        let right_click = gtk4::GestureClick::new();
+        right_click.set_button(3);
+        let pop_weak = ctx_popover.downgrade();
+        right_click.connect_pressed(move |_, _, x, y| {
+            if let Some(pop) = pop_weak.upgrade() {
+                pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+                pop.popup();
+            }
+        });
+        card.add_controller(right_click);
+    }
 
     card.upcast()
+}
+
+fn build_device_channel_badge(
+    ctrl: &MainWindowController,
+    badge: DeviceChannelBadgeKind,
+) -> gtk4::Box {
+    let pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    pill.add_css_class("cp-device-channel-badge");
+    let (cls, icon) = match badge {
+        DeviceChannelBadgeKind::LanDirect => ("cp-channel-lan", CrossPasteIcon::Devices),
+        DeviceChannelBadgeKind::CloudOnline => ("cp-channel-cloud-online", CrossPasteIcon::Cloud),
+        DeviceChannelBadgeKind::CloudOffline => ("cp-channel-cloud-offline", CrossPasteIcon::Cloud),
+        DeviceChannelBadgeKind::DualChannel => ("cp-channel-dual", CrossPasteIcon::SyncAlt),
+    };
+    pill.add_css_class(cls);
+    pill.set_halign(gtk4::Align::Start);
+    pill.set_valign(gtk4::Align::Center);
+    pill.set_margin_top(2);
+
+    pill.append(&icon_image(icon, 11));
+    let lbl = gtk4::Label::new(Some(&ctrl.translate(device_channel_badge_i18n_key(badge))));
+    lbl.set_single_line_mode(true);
+    pill.append(&lbl);
+    pill
 }
 
 fn build_sync_state_tag(

@@ -279,6 +279,7 @@ impl MainWindowController {
         self.active_storage_stats_table.borrow_mut().take();
         self.active_storage_counters.borrow_mut().take();
         self.active_network_counters.borrow_mut().take();
+        self.active_account_counters.borrow_mut().take();
         self.active_mcp_page.borrow_mut().take();
         self.active_notification_center.borrow_mut().take();
         self.active_account_sign_in_modal.borrow_mut().take();
@@ -449,6 +450,10 @@ impl MainWindowController {
         *self.active_network_counters.borrow_mut() = Some(counters);
     }
 
+    pub fn register_account_counters(&self, counters: secondary_pages::ActiveAccountCounters) {
+        *self.active_account_counters.borrow_mut() = Some(counters);
+    }
+
     pub fn register_pairing_code_view(&self, view: devices_pages::ActivePairingCodeView) {
         *self.active_pairing_code_view.borrow_mut() = Some(view);
     }
@@ -471,6 +476,17 @@ impl MainWindowController {
                 return true;
             }
             self.active_network_counters.borrow_mut().take();
+        }
+        false
+    }
+
+    pub(super) fn sync_account_counters_in_place(&self, settings: &SettingsSnapshot) -> bool {
+        let counters = self.active_account_counters.borrow().clone();
+        if let Some(counters) = counters {
+            if counters.sync_from_settings(settings) {
+                return true;
+            }
+            self.active_account_counters.borrow_mut().take();
         }
         false
     }

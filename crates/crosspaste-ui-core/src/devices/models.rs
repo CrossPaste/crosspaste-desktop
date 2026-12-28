@@ -72,6 +72,19 @@ pub enum DeviceTransportChannel {
     Dual,
 }
 
+/// Transport channel badge displayed on paired device rows and device detail pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeviceChannelBadgeKind {
+    /// Paired on local network only (`LAN Direct`).
+    LanDirect,
+    /// Registered under the same cloud account and currently online over Cloud (`Cloud Online`).
+    CloudOnline,
+    /// Registered under the same cloud account and currently offline over Cloud (`Cloud`).
+    CloudOffline,
+    /// Both paired on LAN and registered under the same cloud account (`Dual Channel`).
+    DualChannel,
+}
+
 /// Live connection state of the CrossPaste Cloud real-time link (reserved for Phase 2).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum CloudLinkState {
@@ -342,6 +355,26 @@ impl DeviceUiModel {
     /// `allowSend` toggle on the detail page is only shown for peers with a LAN pairing.
     pub fn show_allow_send_control(&self) -> bool {
         self.lan.is_some()
+    }
+
+    /// LAN-only overflow/context actions (nickname, remove LAN pairing) are only shown when the
+    /// peer has a local-network pairing; pure cloud devices are managed from the Account page.
+    pub fn show_lan_device_actions(&self) -> bool {
+        self.lan.is_some()
+    }
+
+    /// Returns `true` when the row should render a connecting indicator: LAN is connecting and
+    /// the peer is not already online over Cloud.
+    pub fn is_lan_connecting(&self) -> bool {
+        !self.cloud_online
+            && self
+                .lan
+                .as_ref()
+                .is_some_and(|lan| lan.connect_state == DeviceConnectState::Connecting)
+    }
+
+    pub fn channel_badge(&self) -> DeviceChannelBadgeKind {
+        super::helpers::resolve_device_channel_badge(self.channel, self.cloud_online)
     }
 
     pub fn lan_connect_state(&self) -> Option<DeviceConnectState> {

@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use crosspaste_ui_core::{DeviceConnectState, DeviceUiModel, NearbyDeviceViewModel};
+use crosspaste_ui_core::{CloudSyncLinkStatus, DeviceUiModel, NearbyDeviceViewModel};
 use gtk4::glib;
 use gtk4::prelude::*;
 
@@ -273,7 +273,15 @@ impl MainWindowController {
         self.decoration_bar.append(&spacer);
 
         // Account sign-in / profile avatar button immediately left of the notification bell.
-        let (account_attached, account_signed_in, account_email, account_initial) = {
+        let (
+            account_attached,
+            account_signed_in,
+            account_email,
+            account_initial,
+            account_link_status,
+            account_link_status_key,
+            account_has_alert,
+        ) = {
             let store = self.stores.account.borrow();
             let snap = store.snapshot();
             (
@@ -281,6 +289,9 @@ impl MainWindowController {
                 snap.signed_in,
                 snap.email.clone(),
                 snap.avatar_initial.clone(),
+                snap.cloud_sync_link_status,
+                snap.cloud_sync_link_status_i18n_key.clone(),
+                snap.cloud_sync_alert.is_some(),
             )
         };
         let account_open = route == MainWindowRoute::Account;
@@ -291,11 +302,20 @@ impl MainWindowController {
         account_btn.set_margin_end(4);
         if account_signed_in {
             account_btn.set_sensitive(!account_open);
-            let tooltip = account_email
+            let base_tooltip = account_email
                 .filter(|e| !e.trim().is_empty())
                 .unwrap_or_else(|| self.translate("account"));
+            let tooltip = if account_link_status != CloudSyncLinkStatus::Inactive {
+                format!(
+                    "{base_tooltip} · {}",
+                    self.translate(&account_link_status_key)
+                )
+            } else {
+                base_tooltip
+            };
             account_btn.set_tooltip_text(Some(&sanitize_for_gtk_label(&tooltip)));
 
+            let avatar_overlay = gtk4::Overlay::new();
             let avatar = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
             avatar.add_css_class("cp-account-avatar-circle");
             if account_open {
@@ -318,7 +338,26 @@ impl MainWindowController {
                 icon.set_valign(gtk4::Align::Center);
                 avatar.append(&icon);
             }
-            account_btn.set_child(Some(&avatar));
+            avatar_overlay.set_child(Some(&avatar));
+            let dot_class = if account_has_alert {
+                Some("cp-alert")
+            } else {
+                match account_link_status {
+                    CloudSyncLinkStatus::Connected => Some("cp-connected"),
+                    CloudSyncLinkStatus::Reconnecting => Some("cp-reconnecting"),
+                    CloudSyncLinkStatus::FallbackToLan => Some("cp-fallback-lan"),
+                    CloudSyncLinkStatus::Inactive => None,
+                }
+            };
+            if let Some(cls) = dot_class {
+                let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+                dot.add_css_class("cp-account-status-dot");
+                dot.add_css_class(cls);
+                dot.set_halign(gtk4::Align::End);
+                dot.set_valign(gtk4::Align::End);
+                avatar_overlay.add_overlay(&dot);
+            }
+            account_btn.set_child(Some(&avatar_overlay));
             let ctrl = self.clone();
             account_btn.connect_clicked(move |_| {
                 if ctrl.router.borrow().current_route() != MainWindowRoute::Account {
@@ -446,6 +485,7 @@ impl MainWindowController {
         self.active_storage_stats_table.borrow_mut().take();
         self.active_storage_counters.borrow_mut().take();
         self.active_network_counters.borrow_mut().take();
+        self.active_account_counters.borrow_mut().take();
         self.active_mcp_page.borrow_mut().take();
         self.active_notification_center.borrow_mut().take();
         self.active_pairing_code_view.borrow_mut().take();
@@ -540,7 +580,7 @@ impl MainWindowController {
     }
 
     pub fn is_device_connecting_visual(&self, dev: &DeviceUiModel) -> bool {
-        dev.lan_connect_state() == Some(DeviceConnectState::Connecting)
+        dev.is_lan_connecting()
             || self
                 .stores
                 .devices

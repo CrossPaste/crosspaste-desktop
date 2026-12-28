@@ -1090,6 +1090,8 @@ public struct HistoryPanelView: View {
                     detail: detail,
                     tags: store.tags,
                     relativeTime: store.relativeTimeLabel(for: detail.id),
+                    isDownloadingOriginal: store.downloadingOriginalPasteIds.contains(detail.id),
+                    downloadProgress: store.syncProgress(for: detail.id),
                     localeStore: localeStore,
                     onCopy: {
                         store.copyPaste(pasteId: detail.id)
@@ -1100,6 +1102,9 @@ public struct HistoryPanelView: View {
                     },
                     onToggleTag: { tagId in
                         store.togglePasteTag(pasteId: detail.id, tagId: tagId)
+                    },
+                    onDownloadOriginal: {
+                        store.downloadCloudOriginalImage(pasteId: detail.id)
                     },
                     onDelete: {
                         store.deletePaste(pasteId: detail.id)
@@ -1548,6 +1553,7 @@ public struct HistoryPanelView: View {
                         showTop9Badges: store.showTop9Badges,
                         relativeTimeLabels: store.relativeTimeLabels,
                         syncProgressByPasteId: store.syncProgressByPasteId,
+                        downloadingOriginalPasteIds: store.downloadingOriginalPasteIds,
                         editingCardTitlePasteId: store.editingCardTitlePasteId,
                         isSearchWindowVisible: store.isSubscribed,
                         hasMore: store.hasMore,

@@ -583,6 +583,7 @@ public struct MainWindowView: View {
             AccountView(
                 localeStore: localeStore,
                 accountStore: accountStore,
+                settingsStore: settingsStore,
                 router: router
             )
         case .importData:

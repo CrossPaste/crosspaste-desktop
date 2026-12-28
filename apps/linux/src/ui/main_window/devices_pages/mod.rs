@@ -13,9 +13,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crosspaste_ui_core::{
-    DeviceConnectState, DevicePlatformKind, DeviceUiModel, DeviceVersionRelation, DevicesSnapshot,
-    LocalDeviceViewModel, NearbyDeviceViewModel, PairingSessionState, PairingSessionViewModel,
-    PairingV3Recovery, PairingV3UiError, PairingV3UiResult, SettingsPatch, ThemePalette,
+    DeviceChannelBadgeKind, DeviceConnectState, DevicePlatformKind, DeviceUiModel,
+    DeviceVersionRelation, DevicesSnapshot, LocalDeviceViewModel, NearbyDeviceViewModel,
+    PairingSessionState, PairingSessionViewModel, PairingV3Recovery, PairingV3UiError,
+    PairingV3UiResult, SettingsPatch, ThemePalette, device_channel_badge_i18n_key,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -195,10 +196,14 @@ pub fn build_device_detail_page(
     // 3. SyncControlSection
     root.append(&build_sync_control_section(ctrl, &dev));
 
-    // 4. DeviceInfoSection (exact 6 rows for LAN-paired peers matching Kotlin `DeviceInfoSection.kt`)
+    // 4. DeviceInfoSection (sync channel + LAN-paired or pure-cloud peer rows)
     let unknown = ctrl.translate("unknown");
-    let rows = if let Some(lan) = &dev.lan {
-        vec![
+    let mut rows = vec![(
+        ctrl.translate("device_sync_channel"),
+        ctrl.translate(device_channel_badge_i18n_key(dev.channel_badge())),
+    )];
+    if let Some(lan) = &dev.lan {
+        rows.extend([
             (ctrl.translate("app_version"), lan.app_version.clone()),
             (ctrl.translate("user_name"), lan.user_name.clone()),
             (ctrl.translate("device_id"), dev.device_id.clone()),
@@ -218,13 +223,13 @@ pub fn build_device_detail_page(
                     lan.port.to_string()
                 },
             ),
-        ]
+        ]);
     } else {
-        vec![
-            (ctrl.translate("device_id"), dev.device_id.clone()),
-            (ctrl.translate("arch"), dev.arch.clone()),
-        ]
-    };
+        rows.push((ctrl.translate("device_id"), dev.device_id.clone()));
+        if !dev.arch.trim().is_empty() {
+            rows.push((ctrl.translate("arch"), dev.arch.clone()));
+        }
+    }
     root.append(&build_device_info_section(ctrl, &rows));
 
     root.upcast()

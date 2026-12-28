@@ -101,6 +101,7 @@ public sealed partial class MainWindow : Window
             GetPluginMenuItems: kind => _pluginsStore.ContributedMenuItems(kind),
             OnRunPlugin: (dirPath, pasteId, actionId) => _pluginsStore.RunPlugin(dirPath, pasteId, actionId),
             OnDelete: pasteId => _ = _historyStore.DeletePasteAsync(pasteId),
+            OnDownloadOriginal: pasteId => _ = HandleDownloadCloudOriginalAsync(pasteId),
             OnEditingTitleChanged: pasteId => _historyStore.EditingCardTitlePasteId = pasteId,
             OnCommitTitleAsync: (pasteId, newTitle) => _historyStore.UpdatePasteTitleAsync(pasteId, newTitle),
             OnGetCachedPasteTags: pasteId => _historyStore.GetCachedPasteTags(pasteId),

@@ -15,7 +15,10 @@ use crosspaste_storage::sync::SyncRuntimeInfo;
 use indexmap::IndexSet;
 
 use crate::account::{CloudAccountDevice, CloudSessionSnapshot, CloudSessionState};
-use crate::config::PasteSyncConfig;
+use crate::config::{
+    DEFAULT_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB, MAX_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB,
+    MIN_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB, PasteSyncConfig,
+};
 use crate::sync::target_planner::{
     LanPeerCandidate, PlannedLanSync, SyncTargetPlanner, TargetSelection,
 };
@@ -23,6 +26,7 @@ use crate::sync::target_planner::{
 pub const DEFAULT_MAX_NON_FILE_BYTES: i64 = 2 * 1024 * 1024;
 pub const DEFAULT_MAX_IMAGE_BYTES: i64 = 25 * 1024 * 1024;
 pub const DEFAULT_MAX_FILE_BYTES: i64 = 100 * 1024 * 1024;
+pub const DEFAULT_AUTO_UPLOAD_MAX_BYTES: i64 = DEFAULT_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB * 1024 * 1024;
 
 /// Policy inputs controlling whether a locally originated clipboard item is eligible for cloud
 /// upload.
@@ -35,6 +39,7 @@ pub struct CloudRoutingPolicy {
     pub max_non_file_bytes: i64,
     pub max_image_bytes: i64,
     pub max_file_bytes: i64,
+    pub auto_upload_max_bytes: i64,
     pub quota_max_item_bytes: i64,
     pub bypass_auto_size_threshold: bool,
 }
@@ -49,6 +54,7 @@ impl Default for CloudRoutingPolicy {
             max_non_file_bytes: DEFAULT_MAX_NON_FILE_BYTES,
             max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            auto_upload_max_bytes: DEFAULT_AUTO_UPLOAD_MAX_BYTES,
             quota_max_item_bytes: 0,
             bypass_auto_size_threshold: false,
         }
@@ -66,17 +72,23 @@ impl CloudRoutingPolicy {
         snapshot: &CloudSessionSnapshot,
         cloud_sync_enabled: bool,
         always_backup_to_cloud_history: bool,
+        auto_upload_max_size_mib: i64,
         bypass_auto_size_threshold: bool,
     ) -> Self {
         let account_id = match &snapshot.state {
             CloudSessionState::SignedIn { account_id, .. } => Some(account_id.clone()),
             CloudSessionState::SignedOut => None,
         };
+        let clamped_mib = auto_upload_max_size_mib.clamp(
+            MIN_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB,
+            MAX_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB,
+        );
         Self {
             account_id,
             has_cloud_entitlement: snapshot.entitlement.has_cloud(),
             cloud_sync_enabled,
             always_backup_to_cloud_history,
+            auto_upload_max_bytes: clamped_mib * 1024 * 1024,
             quota_max_item_bytes: snapshot.entitlement.quota.max_item_bytes,
             bypass_auto_size_threshold,
             ..Self::default()
@@ -118,6 +130,8 @@ pub enum CloudSkipReason {
     NoFailedAccountPeers,
     /// Payload exceeds the hard cloud item ceiling (2 MiB non-file / 25 MiB image / 100 MiB file / quota).
     ExceedsHardLimit,
+    /// Automatic image/file upload exceeds the user-configured auto-upload size threshold.
+    ExceedsAutoUploadThreshold,
 }
 
 /// Concrete cloud upload plan handed to `CloudOutbox` with its canonical recipient
@@ -692,6 +706,13 @@ fn check_payload_size_limit(
     if payload_size_bytes > effective_hard_limit {
         return Some(CloudSkipReason::ExceedsHardLimit);
     }
+    if matches!(paste_type, PasteType::IMAGE | PasteType::FILE)
+        && !cloud_policy.bypass_auto_size_threshold
+        && cloud_policy.auto_upload_max_bytes > 0
+        && payload_size_bytes > cloud_policy.auto_upload_max_bytes
+    {
+        return Some(CloudSkipReason::ExceedsAutoUploadThreshold);
+    }
     None
 }
 
@@ -948,6 +969,89 @@ mod tests {
         assert_eq!(
             plan.target_scope,
             CloudTargetScope::include_devices(["acc-win"])
+        );
+    }
+
+    #[test]
+    fn auto_upload_threshold_skips_large_auto_media_unless_explicitly_bypassed() {
+        let devices = vec![
+            cloud_peer("self-mac", "macos", true),
+            cloud_peer("remote-win", "windows", false),
+        ];
+        let empty = HashSet::new();
+        let mut auto_policy = policy(false);
+        auto_policy.auto_upload_max_bytes = 10 * 1024 * 1024;
+
+        let skipped = PeerRouter::plan_cloud_upload(
+            "self-mac",
+            false,
+            PasteType::FILE,
+            &TargetSelection::AllEligible,
+            &empty,
+            &PasteSyncConfig::default(),
+            &devices,
+            &auto_policy,
+            Some(12 * 1024 * 1024),
+            false,
+            &empty,
+        );
+        assert_eq!(
+            skipped,
+            CloudRouteDecision::Skip(CloudSkipReason::ExceedsAutoUploadThreshold)
+        );
+
+        // Text/non-media items are governed by max_non_file_bytes, not the media threshold.
+        auto_policy.auto_upload_max_bytes = 1024;
+        let text_upload = PeerRouter::plan_cloud_upload(
+            "self-mac",
+            false,
+            PasteType::TEXT,
+            &TargetSelection::AllEligible,
+            &empty,
+            &PasteSyncConfig::default(),
+            &devices,
+            &auto_policy,
+            Some(2048),
+            false,
+            &empty,
+        );
+        assert!(text_upload.upload_plan().is_some());
+
+        // Manual send bypasses the auto-upload threshold while still enforcing hard limits.
+        let mut manual_policy = policy(false);
+        manual_policy.auto_upload_max_bytes = 10 * 1024 * 1024;
+        manual_policy.bypass_auto_size_threshold = true;
+        let manual_upload = PeerRouter::plan_cloud_upload(
+            "self-mac",
+            false,
+            PasteType::FILE,
+            &TargetSelection::AllEligible,
+            &empty,
+            &PasteSyncConfig::default(),
+            &devices,
+            &manual_policy,
+            Some(12 * 1024 * 1024),
+            true,
+            &empty,
+        );
+        assert!(manual_upload.upload_plan().is_some());
+
+        let hard_limit_skip = PeerRouter::plan_cloud_upload(
+            "self-mac",
+            false,
+            PasteType::FILE,
+            &TargetSelection::AllEligible,
+            &empty,
+            &PasteSyncConfig::default(),
+            &devices,
+            &manual_policy,
+            Some(101 * 1024 * 1024),
+            true,
+            &empty,
+        );
+        assert_eq!(
+            hard_limit_skip,
+            CloudRouteDecision::Skip(CloudSkipReason::ExceedsHardLimit)
         );
     }
 }

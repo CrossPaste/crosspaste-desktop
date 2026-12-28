@@ -30,11 +30,19 @@ final class AccountStoreTests: XCTestCase {
             avatarInitial: email.flatMap { $0.first.map { String($0).uppercased() } },
             plan: .none,
             planI18nKey: "account_plan_free",
+            hasCloudEntitlement: false,
             entitlementEndsAtDate: nil,
+            entitlementRemainingDays: nil,
             usedBytes: 0,
             quotaStorageBytes: 0,
+            quotaRetentionDays: 0,
+            quotaMaxItemBytes: 0,
             storageUsageLabel: nil,
             storageUsageRatio: 0.0,
+            cloudSyncLinkStatus: .inactive,
+            cloudSyncLinkStatusI18nKey: "cloud_sync_status_inactive",
+            subscriptionActionI18nKey: nil,
+            cloudSyncAlert: nil,
             removedFromAccount: removedFromAccount,
             identities: [],
             canDeleteAccount: signedIn,
@@ -248,5 +256,197 @@ final class AccountStoreTests: XCTestCase {
             XCTAssertLessThan(beginIdx, verifyIdx)
         }
         XCTAssertFalse(host.accountVerifyCalls.contains(where: { $0.code == "111111" }))
+    }
+
+    func testCloudAlertDismissalSubscriptionUrlAndOriginalImageDownload() async {
+        let host = FakeAppHost()
+        let localeStore = LocaleStore()
+        let store = AccountStore(localeStore: localeStore)
+        store.attach(host: host)
+
+        // Dismissing cloud sync alert executes synchronously on MainActor in strict UI order.
+        store.dismissCloudSyncAlert()
+        XCTAssertEqual(host.accountDismissAlertCount, 1)
+        XCTAssertEqual(host.accountEventLog.last, "dismissAlert")
+
+        // Subscription CTA/URL remains hidden while web subscription pages are unpublished.
+        XCTAssertNil(store.subscriptionUrl())
+
+        // Cloud sync settings update offline & clamp auto-upload threshold.
+        let settingsStore = SettingsStore(allowOfflineMutations: true)
+        _ = settingsStore.update(
+            SettingsPatch(
+                enableCloudSync: false,
+                enableCloudHistoryBackup: true,
+                autoDownloadCloudOriginalImage: false,
+                cloudAutoUploadMaxSizeMib: 60
+            )
+        )
+        XCTAssertFalse(settingsStore.snapshot.enableCloudSync)
+        XCTAssertTrue(settingsStore.snapshot.enableCloudHistoryBackup)
+        XCTAssertFalse(settingsStore.snapshot.autoDownloadCloudOriginalImage)
+        XCTAssertEqual(settingsStore.snapshot.cloudAutoUploadMaxSizeMib, 60)
+
+        // On-demand original image download invokes FFI off-main-thread and tracks in-flight IDs.
+        let historyStore = HistoryStore(localeStore: localeStore)
+        var toastMessages: [String] = []
+        historyStore.onPushNotification = { msg, _ in toastMessages.append(msg) }
+        historyStore.activateSubscription(host: host)
+
+        host.ensureOriginalImageHandler = { _ in false }
+        historyStore.downloadCloudOriginalImage(pasteId: 99)
+        await waitUntil { !historyStore.downloadingOriginalPasteIds.contains(99) }
+        XCTAssertEqual(host.ensureOriginalImageIds, [99])
+        XCTAssertEqual(toastMessages.count, 1)
+
+        // Background original-image upgrade refreshes an already-open detail sheet automatically.
+        final class UpgradeFlagBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+
+            func get() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+
+            func set(_ next: Bool) {
+                lock.lock()
+                value = next
+                lock.unlock()
+            }
+        }
+        let upgradeFlag = UpgradeFlagBox()
+        host.detailHandler = { id in
+            let isUpgraded = upgradeFlag.get()
+            return PasteDetailViewModel(
+                id: id,
+                createdAtMs: 1_700_000_000_000,
+                kind: .image,
+                title: "Photo",
+                sourceApp: "Photos",
+                sourceIconPath: nil,
+                fullText: nil,
+                html: nil,
+                rtf: nil,
+                url: nil,
+                urlTitle: nil,
+                colorArgb: nil,
+                imagePath: isUpgraded ? "/tmp/full.png" : "/tmp/preview.cloud_thumb.webp",
+                imageWidth: isUpgraded ? 1920 : 320,
+                imageHeight: isUpgraded ? 1080 : 180,
+                filePaths: [isUpgraded ? "/tmp/full.png" : "/tmp/preview.cloud_thumb.webp"],
+                sizeBytes: isUpgraded ? 2_400_000 : 18_000,
+                favorite: false,
+                isRemote: true,
+                tagIds: [],
+                cloudOriginalPending: !isUpgraded
+            )
+        }
+
+        let pendingCard = PasteCardViewModel(
+            id: 77,
+            createdAtMs: 1_700_000_000_000,
+            kind: .image,
+            preview: "",
+            title: "Photo",
+            sourceApp: "Photos",
+            sourceIconPath: nil,
+            thumbnailPath: "/tmp/preview.cloud_thumb.webp",
+            colorArgb: nil,
+            fileCount: 1,
+            charCount: nil,
+            urlTitle: nil,
+            urlRaw: nil,
+            primaryFileName: "preview.cloud_thumb.webp",
+            primaryFilePath: "/tmp/preview.cloud_thumb.webp",
+            externalFolderName: nil,
+            isRefFiles: false,
+            imageWidth: 320,
+            imageHeight: 180,
+            richBackgroundArgb: nil,
+            richPreviewHtml: nil,
+            richPreviewRtf: nil,
+            sizeBytes: 18_000,
+            favorite: false,
+            isRemote: true,
+            isLoading: false,
+            cloudOriginalPending: true
+        )
+        historyStore.applySnapshot(
+            HistorySnapshot(
+                revision: 1,
+                queryGeneration: 1,
+                items: [pendingCard],
+                nextCursor: nil,
+                hasMore: false
+            )
+        )
+        historyStore.openDetail(pasteId: 77)
+        await waitUntil { historyStore.activeDetail?.id == 77 }
+        XCTAssertEqual(historyStore.activeDetail?.cloudOriginalPending, true)
+        XCTAssertEqual(historyStore.activeDetail?.imagePath, "/tmp/preview.cloud_thumb.webp")
+
+        upgradeFlag.set(true)
+        let upgradedCard = PasteCardViewModel(
+            id: 77,
+            createdAtMs: 1_700_000_000_000,
+            kind: .image,
+            preview: "",
+            title: "Photo",
+            sourceApp: "Photos",
+            sourceIconPath: nil,
+            thumbnailPath: "/tmp/full.png",
+            colorArgb: nil,
+            fileCount: 1,
+            charCount: nil,
+            urlTitle: nil,
+            urlRaw: nil,
+            primaryFileName: "full.png",
+            primaryFilePath: "/tmp/full.png",
+            externalFolderName: nil,
+            isRefFiles: false,
+            imageWidth: 1920,
+            imageHeight: 1080,
+            richBackgroundArgb: nil,
+            richPreviewHtml: nil,
+            richPreviewRtf: nil,
+            sizeBytes: 2_400_000,
+            favorite: false,
+            isRemote: true,
+            isLoading: false,
+            cloudOriginalPending: false
+        )
+        historyStore.applySnapshot(
+            HistorySnapshot(
+                revision: 2,
+                queryGeneration: 1,
+                items: [upgradedCard],
+                nextCursor: nil,
+                hasMore: false
+            )
+        )
+        await waitUntil { historyStore.activeDetail?.cloudOriginalPending == false }
+        XCTAssertEqual(historyStore.activeDetail?.imagePath, "/tmp/full.png")
+        XCTAssertEqual(historyStore.activeDetail?.filePaths, ["/tmp/full.png"])
+
+        // When a tail item finishes downloading (progress disappears while pending), detail also reloads.
+        upgradeFlag.set(false)
+        historyStore.openDetail(pasteId: 88)
+        await waitUntil { historyStore.activeDetail?.id == 88 }
+        XCTAssertEqual(historyStore.activeDetail?.cloudOriginalPending, true)
+
+        historyStore.applySyncProgressSnapshot(
+            SyncProgressSnapshot(
+                revision: 1,
+                items: [PasteSyncProgressItem(pasteId: 88, progress: 0.6)]
+            )
+        )
+        upgradeFlag.set(true)
+        historyStore.applySyncProgressSnapshot(SyncProgressSnapshot(revision: 2, items: []))
+        await waitUntil { historyStore.activeDetail?.id == 88 && historyStore.activeDetail?.cloudOriginalPending == false }
+        XCTAssertEqual(historyStore.activeDetail?.imagePath, "/tmp/full.png")
+
+        historyStore.deactivateSubscription()
     }
 }

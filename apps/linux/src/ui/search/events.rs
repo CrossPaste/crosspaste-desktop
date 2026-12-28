@@ -640,6 +640,23 @@ impl ShellController {
                         );
                     }
                 },
+                UiEvent::CloudOriginalImageFinished { paste_id, loaded } => {
+                    self.store.borrow_mut().finish_download_original(paste_id);
+                    let _ = self.sync_cloud_original_visuals();
+                    if loaded {
+                        let should_reload_detail =
+                            self.detail_dialog.borrow().as_ref().is_some_and(|active| {
+                                active.paste_id == Some(paste_id) && active.cloud_original_pending
+                            });
+                        if should_reload_detail {
+                            self.open_detail_dialog(paste_id);
+                        }
+                    } else {
+                        self.play_sound(SoundEffect::Error);
+                        let msg = self.translate("cloud_original_download_failed");
+                        self.show_toast(&msg, None, NotificationMessageType::Warning, 3_500);
+                    }
+                }
                 UiEvent::SystemDarkChanged(pref) => {
                     self.portal_dark_override.set(pref);
                     self.refresh_system_dark_preference();
@@ -662,16 +679,62 @@ impl ShellController {
         }
         if changed {
             self.render_history();
+            let reload_paste_id = {
+                let pending_pid = self
+                    .detail_dialog
+                    .borrow()
+                    .as_ref()
+                    .filter(|active| active.cloud_original_pending)
+                    .and_then(|active| active.paste_id);
+                pending_pid.filter(|&pid| {
+                    self.store
+                        .borrow()
+                        .items()
+                        .iter()
+                        .any(|item| item.id == pid && !item.cloud_original_pending)
+                })
+            };
+            if let Some(pid) = reload_paste_id {
+                self.open_detail_dialog(pid);
+            }
         }
     }
 
-    pub(super) fn drain_sync_progress_mailbox(&self) {
+    pub(super) fn drain_sync_progress_mailbox(self: &Rc<Self>) {
         let updated = self.store.borrow_mut().drain_sync_progress_mailbox();
-        if updated {
-            let store = self.store.borrow();
-            self.card_strip
-                .update_sync_progress(store.sync_progress_map());
+        if updated
+            && let Some(pid) = self.sync_cloud_original_visuals()
+            && let Ok(refreshed) = self.shell_coordinator.get_paste_detail(pid)
+            && !refreshed.cloud_original_pending
+        {
+            self.open_detail_dialog(pid);
         }
+    }
+
+    pub(super) fn sync_cloud_original_visuals(&self) -> Option<i64> {
+        let store = self.store.borrow();
+        let progress_map = store.sync_progress_map();
+        let downloading_ids = store.downloading_original_paste_ids();
+        self.card_strip
+            .update_sync_progress(progress_map, downloading_ids);
+        let mut check_upgraded_pid = None;
+        if let Some(active) = self.detail_dialog.borrow_mut().as_mut()
+            && active.cloud_original_pending
+            && let Some(pid) = active.paste_id
+        {
+            let is_downloading = downloading_ids.contains(&pid);
+            let progress = progress_map.get(&pid).copied();
+            if let Some(banner) = active.cloud_banner.as_ref() {
+                banner.sync(is_downloading, progress);
+            }
+            if is_downloading || progress.is_some() {
+                active.saw_active_download = true;
+            } else if active.saw_active_download {
+                active.saw_active_download = false;
+                check_upgraded_pid = Some(pid);
+            }
+        }
+        check_upgraded_pid
     }
 
     pub(super) fn drain_settings_mailbox(self: &Rc<Self>) {

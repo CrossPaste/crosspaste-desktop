@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crosspaste_app::app_startup::sync_launch_at_login_from_config;
 use crosspaste_app::config::{
-    AppConfig, ConfigManager, PastePanelButtonSize as ConfigButtonSize, ProxyType,
+    AppConfig, ConfigManager, MAX_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB,
+    MIN_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB, PastePanelButtonSize as ConfigButtonSize, ProxyType,
     ThemeMode as ConfigThemeMode,
 };
 use crosspaste_app::net::network_interface::NetworkInterfaceService;
@@ -190,6 +191,10 @@ pub struct SettingsSnapshot {
     pub enable_auto_paste_pull: bool,
     pub enable_auto_pull_write_clipboard: bool,
     pub enable_remote_show_pairing_code: bool,
+    pub enable_cloud_sync: bool,
+    pub enable_cloud_history_backup: bool,
+    pub auto_download_cloud_original_image: bool,
+    pub cloud_auto_upload_max_size_mib: i64,
     pub enable_sync_text: bool,
     pub enable_sync_url: bool,
     pub enable_sync_html: bool,
@@ -262,6 +267,10 @@ pub struct SettingsPatch {
     pub enable_auto_paste_pull: Option<bool>,
     pub enable_auto_pull_write_clipboard: Option<bool>,
     pub enable_remote_show_pairing_code: Option<bool>,
+    pub enable_cloud_sync: Option<bool>,
+    pub enable_cloud_history_backup: Option<bool>,
+    pub auto_download_cloud_original_image: Option<bool>,
+    pub cloud_auto_upload_max_size_mib: Option<i64>,
     pub enable_sync_text: Option<bool>,
     pub enable_sync_url: Option<bool>,
     pub enable_sync_html: Option<bool>,
@@ -420,6 +429,14 @@ impl SettingsService {
                 "max_sync_file_size_mib must be at least 0".into(),
             ));
         }
+        if let Some(v) = patch.cloud_auto_upload_max_size_mib
+            && !(MIN_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB..=MAX_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB)
+                .contains(&v)
+        {
+            return Err(UiError::InvalidInput(format!(
+                "cloud_auto_upload_max_size_mib must be between {MIN_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB} and {MAX_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB}"
+            )));
+        }
         if let Some(v) = patch.max_storage_mib
             && v < 256
         {
@@ -483,6 +500,10 @@ impl SettingsService {
             || patch.enable_auto_paste_pull.is_some()
             || patch.enable_auto_pull_write_clipboard.is_some()
             || patch.enable_remote_show_pairing_code.is_some()
+            || patch.enable_cloud_sync.is_some()
+            || patch.enable_cloud_history_backup.is_some()
+            || patch.auto_download_cloud_original_image.is_some()
+            || patch.cloud_auto_upload_max_size_mib.is_some()
             || patch.enable_sync_text.is_some()
             || patch.enable_sync_url.is_some()
             || patch.enable_sync_html.is_some()
@@ -553,6 +574,10 @@ impl SettingsService {
             enable_auto_paste_pull,
             enable_auto_pull_write_clipboard,
             enable_remote_show_pairing_code,
+            enable_cloud_sync,
+            enable_cloud_history_backup,
+            auto_download_cloud_original_image,
+            cloud_auto_upload_max_size_mib,
             enable_sync_text,
             enable_sync_url,
             enable_sync_html,
@@ -706,6 +731,18 @@ impl SettingsService {
                     }
                     if let Some(v) = enable_remote_show_pairing_code {
                         cfg.sync.enable_remote_show_pairing_code = v;
+                    }
+                    if let Some(v) = enable_cloud_sync {
+                        cfg.sync.enable_cloud_sync = v;
+                    }
+                    if let Some(v) = enable_cloud_history_backup {
+                        cfg.sync.enable_cloud_history_backup = v;
+                    }
+                    if let Some(v) = auto_download_cloud_original_image {
+                        cfg.sync.auto_download_cloud_original_image = v;
+                    }
+                    if let Some(v) = cloud_auto_upload_max_size_mib {
+                        cfg.sync.cloud_auto_upload_max_size_mib = v;
                     }
                     if let Some(v) = enable_sync_text {
                         cfg.sync.content_types.text = v;
@@ -1097,6 +1134,13 @@ fn snapshot_from_config(
         enable_auto_paste_pull: cfg.sync.enable_auto_paste_pull,
         enable_auto_pull_write_clipboard: cfg.sync.enable_auto_pull_write_clipboard,
         enable_remote_show_pairing_code: cfg.sync.enable_remote_show_pairing_code,
+        enable_cloud_sync: cfg.sync.enable_cloud_sync,
+        enable_cloud_history_backup: cfg.sync.enable_cloud_history_backup,
+        auto_download_cloud_original_image: cfg.sync.auto_download_cloud_original_image,
+        cloud_auto_upload_max_size_mib: cfg.sync.cloud_auto_upload_max_size_mib.clamp(
+            MIN_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB,
+            MAX_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB,
+        ),
         enable_sync_text: cfg.sync.content_types.text,
         enable_sync_url: cfg.sync.content_types.url,
         enable_sync_html: cfg.sync.content_types.html,
@@ -1485,5 +1529,63 @@ mod tests {
                 .join(crosspaste_app::config::CONFIG_FILE_NAME)
                 .exists()
         );
+    }
+
+    #[test]
+    fn settings_service_persists_and_validates_cloud_sync_settings() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(JsonConfigStore::for_user_dir(dir.path()));
+        let manager = Arc::new(ConfigManager::new(store.clone(), AppConfig::default()));
+        let state_manager = Arc::new(StateManager::for_user_dir(dir.path(), AppState::default()));
+        let service = SettingsService::new(
+            manager,
+            state_manager,
+            dir.path().to_path_buf(),
+            "3.0.0",
+            false,
+            rt.handle().clone(),
+        );
+
+        let initial = service.current_snapshot();
+        assert!(initial.enable_cloud_sync);
+        assert!(!initial.enable_cloud_history_backup);
+        assert!(initial.auto_download_cloud_original_image);
+        assert_eq!(initial.cloud_auto_upload_max_size_mib, 25);
+
+        let updated = service
+            .update(SettingsPatch {
+                enable_cloud_sync: Some(false),
+                enable_cloud_history_backup: Some(true),
+                auto_download_cloud_original_image: Some(false),
+                cloud_auto_upload_max_size_mib: Some(50),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!updated.enable_cloud_sync);
+        assert!(updated.enable_cloud_history_backup);
+        assert!(!updated.auto_download_cloud_original_image);
+        assert_eq!(updated.cloud_auto_upload_max_size_mib, 50);
+
+        assert!(matches!(
+            service.update(SettingsPatch {
+                cloud_auto_upload_max_size_mib: Some(0),
+                ..Default::default()
+            }),
+            Err(UiError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            service.update(SettingsPatch {
+                cloud_auto_upload_max_size_mib: Some(101),
+                ..Default::default()
+            }),
+            Err(UiError::InvalidInput(_))
+        ));
+
+        let persisted = store.load().unwrap();
+        assert!(!persisted.sync.enable_cloud_sync);
+        assert!(persisted.sync.enable_cloud_history_backup);
+        assert!(!persisted.sync.auto_download_cloud_original_image);
+        assert_eq!(persisted.sync.cloud_auto_upload_max_size_mib, 50);
     }
 }

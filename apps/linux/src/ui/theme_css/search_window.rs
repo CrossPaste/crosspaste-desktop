@@ -579,6 +579,52 @@ entry.cp-card-title-entry {{
     font-weight: 500;
 }}
 
+button.cp-cloud-original-btn {{
+    min-height: 22px;
+    min-width: 0;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: rgba(0, 0, 0, 0.66);
+    color: #FFFFFF;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+    outline: none;
+    font-size: 11px;
+    font-weight: 600;
+    transition: background-color 120ms ease;
+}}
+
+button.cp-cloud-original-btn:hover {{
+    background-image: none;
+    background-color: rgba(0, 0, 0, 0.82);
+}}
+
+button.cp-cloud-original-btn:disabled {{
+    opacity: 0.90;
+}}
+
+progressbar.cp-cloud-original-progress {{
+    min-height: 3px;
+    min-width: 48px;
+}}
+
+progressbar.cp-cloud-original-progress > trough {{
+    min-height: 3px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.28);
+    border: none;
+}}
+
+progressbar.cp-cloud-original-progress > trough > progress {{
+    min-height: 3px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: #FFFFFF;
+    border: none;
+}}
+
 .cp-count-badge {{
     min-width: 20px;
     min-height: 20px;

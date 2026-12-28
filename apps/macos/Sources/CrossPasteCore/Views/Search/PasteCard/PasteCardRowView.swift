@@ -13,6 +13,7 @@ public struct PasteCardRowView: View {
     public let showTop9: Bool
     public let relativeTime: String
     public let syncProgress: Float?
+    public let isDownloadingOriginal: Bool
     public let tags: [PasteTagViewModel]
     public let pasteTagsState: PasteTagsLoadState
     public let connectedDevices: [ConnectedDeviceViewModel]
@@ -43,6 +44,7 @@ public struct PasteCardRowView: View {
     public let onToggleTag: (Int64) -> Void
     public let onRetryLoadTags: () -> Void
     public let onSyncToDevice: (ConnectedDeviceViewModel) -> Void
+    public let onDownloadOriginal: (() -> Void)?
     public let onLoadDetailForDragAsync: (@escaping @Sendable (PasteDetailViewModel?) -> Void) -> Void
     public let onDelete: () -> Void
 
@@ -75,6 +77,7 @@ public struct PasteCardRowView: View {
         showTop9: Bool,
         relativeTime: String,
         syncProgress: Float? = nil,
+        isDownloadingOriginal: Bool = false,
         tags: [PasteTagViewModel] = [],
         pasteTagsState: PasteTagsLoadState = .loaded([]),
         connectedDevices: [ConnectedDeviceViewModel] = [],
@@ -107,6 +110,7 @@ public struct PasteCardRowView: View {
         onToggleTag: @escaping (Int64) -> Void,
         onRetryLoadTags: @escaping () -> Void = {},
         onSyncToDevice: @escaping (ConnectedDeviceViewModel) -> Void = { _ in },
+        onDownloadOriginal: (() -> Void)? = nil,
         onLoadDetailForDragAsync: @escaping (@escaping @Sendable (PasteDetailViewModel?) -> Void) -> Void = { done in done(nil) },
         onDelete: @escaping () -> Void
     ) {
@@ -117,6 +121,7 @@ public struct PasteCardRowView: View {
         self.showTop9 = showTop9
         self.relativeTime = relativeTime
         self.syncProgress = syncProgress
+        self.isDownloadingOriginal = isDownloadingOriginal
         self.tags = tags
         self.pasteTagsState = pasteTagsState
         self.connectedDevices = connectedDevices
@@ -147,6 +152,7 @@ public struct PasteCardRowView: View {
         self.onToggleTag = onToggleTag
         self.onRetryLoadTags = onRetryLoadTags
         self.onSyncToDevice = onSyncToDevice
+        self.onDownloadOriginal = onDownloadOriginal
         self.onLoadDetailForDragAsync = onLoadDetailForDragAsync
         self.onDelete = onDelete
     }
@@ -605,6 +611,19 @@ public struct PasteCardRowView: View {
                 .frame(width: metrics.cardSize, height: metrics.cardSize)
                 .coordinateSpace(name: "PasteCardLocalSpace")
                 .clipShape(shape)
+
+                if !card.isLoading && card.kind == .image && card.cloudOriginalPending {
+                    VStack {
+                        HStack {
+                            cloudOriginalDownloadPill
+                                .padding(.top, metrics.cardTitleHeight + 8)
+                                .padding(.leading, 8)
+                            Spacer(minLength: 0)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .frame(width: metrics.cardSize, height: metrics.cardSize)
+                }
             }
 
             if showTop9 && index < 9 {
@@ -639,6 +658,65 @@ public struct PasteCardRowView: View {
                 detailRequestTracker.lastMultiFileDragKey = nil
             }
         }
+    }
+
+    @ViewBuilder
+    private var cloudOriginalDownloadPill: some View {
+        let activeProgress = syncProgress.map { Double(min(max($0, 0), 1)) }
+        let busy = isDownloadingOriginal || activeProgress != nil
+        Button {
+            if !busy {
+                onDownloadOriginal?()
+            }
+        } label: {
+            HStack(spacing: 4) {
+                if busy {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(.white)
+                    if let progress = activeProgress {
+                        Text("\(Int((progress * 100).rounded()))%")
+                            .font(theme.font(size: 11, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(Color.white)
+                    } else {
+                        Text(localeStore.t("cloud_downloading_original"))
+                            .font(theme.font(size: 11, weight: .medium))
+                            .foregroundStyle(Color.white)
+                            .lineLimit(1)
+                    }
+                } else {
+                    CrossPasteIconView(.download, size: 12)
+                        .foregroundStyle(Color.white)
+                    Text(localeStore.t("cloud_download_original"))
+                        .font(theme.font(size: 11, weight: .medium))
+                        .foregroundStyle(Color.white)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background {
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.black.opacity(0.68))
+                    if let progress = activeProgress {
+                        GeometryReader { geo in
+                            Capsule()
+                                .fill(theme.primary.opacity(0.85))
+                                .frame(width: max(0, geo.size.width * CGFloat(progress)))
+                        }
+                    }
+                }
+            }
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(busy || onDownloadOriginal == nil)
+        .help(
+            busy
+                ? localeStore.t("cloud_downloading_original")
+                : localeStore.t("cloud_download_original_full")
+        )
     }
 
 }

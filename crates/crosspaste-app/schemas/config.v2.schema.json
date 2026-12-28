@@ -176,6 +176,12 @@
           "type": "boolean",
           "default": true
         },
+        "cloudAutoUploadMaxSizeMib": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 25
+        },
         "contentTypes": {
           "type": "object",
           "additionalProperties": true,

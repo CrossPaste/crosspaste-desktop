@@ -463,6 +463,7 @@ mod tests {
             favorite: false,
             is_remote: false,
             is_loading,
+            cloud_original_pending: false,
         }
     }
 

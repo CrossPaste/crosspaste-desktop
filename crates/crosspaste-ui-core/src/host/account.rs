@@ -84,6 +84,11 @@ impl AppHost {
         Ok(())
     }
 
+    pub fn account_dismiss_cloud_sync_alert(&self) -> Result<(), UiError> {
+        self.account_service()?.dismiss_cloud_sync_alert();
+        Ok(())
+    }
+
     pub fn account_check_session_if_due(&self) -> Result<(), UiError> {
         self.account_service()?.check_session_if_due();
         Ok(())

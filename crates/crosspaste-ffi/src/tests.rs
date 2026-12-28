@@ -64,6 +64,7 @@ fn history_query_and_snapshot_conversions_preserve_fields() {
             favorite: true,
             is_remote: false,
             is_loading: false,
+            cloud_original_pending: false,
         }],
         next_cursor: Some(ui::HistoryCursor {
             created_at_ms: 1_700_000_000_000,

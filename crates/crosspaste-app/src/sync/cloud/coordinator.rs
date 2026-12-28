@@ -367,6 +367,7 @@ impl CloudSyncCoordinator {
             &snapshot,
             cfg.sync.enable_cloud_sync,
             cfg.sync.enable_cloud_history_backup,
+            cfg.sync.cloud_auto_upload_max_size_mib,
             explicit_manual_sync,
         )
     }

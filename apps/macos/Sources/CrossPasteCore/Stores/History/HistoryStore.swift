@@ -36,6 +36,7 @@ public final class HistoryStore: ObservableObject {
     public internal(set) var failedPasteTagLoads: Set<Int64> = []
     @Published public internal(set) var relativeTimeLabels: [Int64: String] = [:]
     @Published public internal(set) var syncProgressByPasteId: [Int64: Float] = [:]
+    @Published public internal(set) var downloadingOriginalPasteIds: Set<Int64> = []
     @Published public var activeDetail: PasteDetailViewModel?
     @Published public var activeColorEdit: ColorEditTarget?
     @Published public internal(set) var isLoadingDetail: Bool = false
@@ -229,6 +230,7 @@ public final class HistoryStore: ObservableObject {
         lastAppliedTagVersion = 0
         lastAppliedSyncProgressRevision = 0
         syncProgressByPasteId = [:]
+        downloadingOriginalPasteIds = []
         startRelativeTimeTimer()
         startConnectedDevicesTimer()
         refreshTags()
@@ -297,6 +299,7 @@ public final class HistoryStore: ObservableObject {
         editingCardTitlePasteId = nil
         draftNewTag = nil
         editingTagId = nil
+        downloadingOriginalPasteIds = []
         closeColorPicker()
         closeDetail()
         tailRefreshRetryContext = nil
@@ -337,10 +340,12 @@ public final class HistoryStore: ObservableObject {
         }
     }
 
-    func applySyncProgressSnapshot(_ snapshot: SyncProgressSnapshot) {
+    public func applySyncProgressSnapshot(_ snapshot: SyncProgressSnapshot) {
         guard isSubscribed else { return }
         guard snapshot.revision > lastAppliedSyncProgressRevision else { return }
         lastAppliedSyncProgressRevision = snapshot.revision
+        let pendingDetailId = activeDetail?.cloudOriginalPending == true ? activeDetail?.id : nil
+        let detailHadActiveProgress = pendingDetailId.map { syncProgressByPasteId[$0] != nil } ?? false
         var next: [Int64: Float] = [:]
         next.reserveCapacity(snapshot.items.count)
         for item in snapshot.items {
@@ -348,6 +353,14 @@ public final class HistoryStore: ObservableObject {
         }
         if syncProgressByPasteId != next {
             syncProgressByPasteId = next
+        }
+        if let detailId = pendingDetailId,
+           detailHadActiveProgress,
+           next[detailId] == nil,
+           !downloadingOriginalPasteIds.contains(detailId),
+           pendingDetailPasteId != detailId
+        {
+            openDetail(pasteId: detailId)
         }
     }
 

@@ -11,7 +11,7 @@
 //! - `pagination.rs`: `TailPaginationState`, cursor tail fetch execution, and Load more state machine
 //! - `selection.rs`: primary/Shift multi-selection, action-target validation, and reconciliation
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crosspaste_ui_core::{
@@ -136,6 +136,7 @@ pub struct HistoryStore {
     subscription: CoalescedSubscription<HistorySnapshot, Box<dyn HistorySubscription>>,
     sync_progress: HashMap<i64, f32>,
     sync_progress_sub: CoalescedSubscription<SyncProgressSnapshot>,
+    downloading_original_paste_ids: HashSet<i64>,
 }
 
 impl Default for HistoryStore {
@@ -174,6 +175,7 @@ impl HistoryStore {
             subscription: CoalescedSubscription::new(),
             sync_progress: HashMap::new(),
             sync_progress_sub: CoalescedSubscription::new(),
+            downloading_original_paste_ids: HashSet::new(),
         }
     }
 
@@ -284,6 +286,7 @@ impl HistoryStore {
         self.selected_ids = Vec::new();
         self.window_limit = self.page_size;
         self.error_message = None;
+        self.downloading_original_paste_ids.clear();
     }
 
     /// Drains the latest coalesced snapshot from the active mailbox and applies it if fresh.
@@ -330,6 +333,22 @@ impl HistoryStore {
 
     pub fn sync_progress_map(&self) -> &HashMap<i64, f32> {
         &self.sync_progress
+    }
+
+    pub fn begin_download_original(&mut self, paste_id: i64) -> bool {
+        self.downloading_original_paste_ids.insert(paste_id)
+    }
+
+    pub fn finish_download_original(&mut self, paste_id: i64) -> bool {
+        self.downloading_original_paste_ids.remove(&paste_id)
+    }
+
+    pub fn is_downloading_original(&self, paste_id: i64) -> bool {
+        self.downloading_original_paste_ids.contains(&paste_id)
+    }
+
+    pub fn downloading_original_paste_ids(&self) -> &HashSet<i64> {
+        &self.downloading_original_paste_ids
     }
 
     /// Updates the committed search text (from `search-changed`) and submits a new

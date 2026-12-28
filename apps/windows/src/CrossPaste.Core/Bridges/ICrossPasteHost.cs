@@ -45,6 +45,7 @@ public interface ICrossPasteHost : IDisposable
 
     ConnectedDeviceViewModel[] ListConnectedDevices();
     void SyncPasteToDevice(long pasteId, string targetAppInstanceId);
+    bool EnsureCloudOriginalImageLoaded(long pasteId);
 
     LocaleSnapshot CurrentLocale();
     LocaleSnapshot SetLocale(string locale);
@@ -148,6 +149,7 @@ public interface ICrossPasteHost : IDisposable
     void AccountSignOut();
     AccountActionOutcome AccountDelete();
     void AccountDismissRemovedNotice();
+    void AccountDismissCloudSyncAlert();
     void AccountCheckSessionIfDue();
 
     void ReleaseIdleMemory();
@@ -224,6 +226,8 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
     public ConnectedDeviceViewModel[] ListConnectedDevices() => _inner.ListConnectedDevices();
     public void SyncPasteToDevice(long pasteId, string targetAppInstanceId)
         => _inner.SyncPasteToDevice(pasteId, targetAppInstanceId);
+    public bool EnsureCloudOriginalImageLoaded(long pasteId)
+        => _inner.EnsureCloudOriginalImageLoaded(pasteId);
 
     public LocaleSnapshot CurrentLocale() => _inner.CurrentLocale();
     public LocaleSnapshot SetLocale(string locale) => _inner.SetLocale(locale);
@@ -385,6 +389,7 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
     public void AccountSignOut() => _inner.AccountSignOut();
     public AccountActionOutcome AccountDelete() => _inner.AccountDelete();
     public void AccountDismissRemovedNotice() => _inner.AccountDismissRemovedNotice();
+    public void AccountDismissCloudSyncAlert() => _inner.AccountDismissCloudSyncAlert();
     public void AccountCheckSessionIfDue() => _inner.AccountCheckSessionIfDue();
 
     public void ReleaseIdleMemory() => _inner.ReleaseIdleMemory();

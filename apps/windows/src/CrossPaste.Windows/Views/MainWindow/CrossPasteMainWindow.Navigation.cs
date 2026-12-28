@@ -123,14 +123,39 @@ public sealed partial class CrossPasteMainWindow
                 AccountAvatarFallbackIcon.Visibility = Visibility.Visible;
             }
 
-            ToolTipService.SetToolTip(
-                AccountHeaderButton,
-                string.IsNullOrWhiteSpace(snapshot.Email) ? _localeStore.T("account") : snapshot.Email);
+            var baseTooltip = string.IsNullOrWhiteSpace(snapshot.Email)
+                ? _localeStore.T("account")
+                : snapshot.Email;
+            var tooltip = snapshot.CloudSyncLinkStatus != CloudSyncLinkStatus.Inactive
+                ? $"{baseTooltip} · {_localeStore.T(snapshot.CloudSyncLinkStatusI18nKey)}"
+                : baseTooltip;
+            ToolTipService.SetToolTip(AccountHeaderButton, tooltip);
+
+            uint? dotArgb = snapshot.CloudSyncAlert is not null
+                ? _palette.Scheme.Error
+                : snapshot.CloudSyncLinkStatus switch
+                {
+                    CloudSyncLinkStatus.Connected => _palette.Success.Color,
+                    CloudSyncLinkStatus.Reconnecting => _palette.Warning.Color,
+                    CloudSyncLinkStatus.FallbackToLan => _palette.Info.Color,
+                    _ => null,
+                };
+            if (dotArgb is uint statusColor)
+            {
+                AccountStatusDot.Fill = ThemeBrushHelper.BrushFromArgb(statusColor);
+                AccountStatusDot.Stroke = ThemeBrushHelper.BrushFromArgb(_palette.Ui.ContentBackground);
+                AccountStatusDot.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                AccountStatusDot.Visibility = Visibility.Collapsed;
+            }
         }
         else
         {
             AccountHeaderButton.IsEnabled = _accountStore.IsAttached;
             AccountAvatarBorder.Visibility = Visibility.Collapsed;
+            AccountStatusDot.Visibility = Visibility.Collapsed;
             AccountHeaderIcon.Visibility = Visibility.Visible;
             AccountHeaderIcon.Foreground = _accountStore.IsAttached
                 ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface)

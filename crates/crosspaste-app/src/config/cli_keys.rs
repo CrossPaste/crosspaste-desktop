@@ -7,7 +7,10 @@ use serde_json::Value;
 
 use crate::clean::CLEAN_TIME_OPTIONS;
 
-use super::schema::{AppConfig, BlacklistEntry, PastePanelButtonSize, ProxyType, ThemeMode};
+use super::schema::{
+    AppConfig, BlacklistEntry, MAX_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB,
+    MIN_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB, PastePanelButtonSize, ProxyType, ThemeMode,
+};
 
 pub const MIN_STORAGE_MIB: i64 = 256;
 pub const MIN_CLEANUP_PERCENTAGE: i32 = 10;
@@ -357,6 +360,17 @@ pub fn apply_cli_config_set(
             cfg.sync.auto_download_cloud_original_image =
                 parse_bool(raw_value).ok_or_else(|| bad(key))?;
         }
+        "sync.cloudAutoUploadMaxSizeMib" => {
+            let v = raw_value.parse::<i64>().map_err(|_| bad(key))?;
+            if !(MIN_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB..=MAX_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB)
+                .contains(&v)
+            {
+                return Err(format!(
+                    "Config '{key}' must be between {MIN_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB} and {MAX_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB} MiB."
+                ));
+            }
+            cfg.sync.cloud_auto_upload_max_size_mib = v;
+        }
         "sync.contentTypes.text" => {
             cfg.sync.content_types.text = parse_bool(raw_value).ok_or_else(|| bad(key))?;
         }
@@ -604,6 +618,7 @@ fn is_known_canonical_key(key: &str) -> bool {
             | "sync.enableCloudSync"
             | "sync.enableCloudHistoryBackup"
             | "sync.autoDownloadCloudOriginalImage"
+            | "sync.cloudAutoUploadMaxSizeMib"
             | "sync.contentTypes.text"
             | "sync.contentTypes.url"
             | "sync.contentTypes.html"

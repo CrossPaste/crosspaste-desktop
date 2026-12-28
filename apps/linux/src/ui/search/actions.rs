@@ -741,6 +741,24 @@ impl ShellController {
         });
     }
 
+    pub(super) fn spawn_download_cloud_original_image(&self, paste_id: i64) {
+        if !self.shell_coordinator.is_host_running() {
+            return;
+        }
+        if !self.store.borrow_mut().begin_download_original(paste_id) {
+            return;
+        }
+        let _ = self.sync_cloud_original_visuals();
+        let coordinator = self.shell_coordinator.clone();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let loaded = coordinator
+                .ensure_cloud_original_image_loaded(paste_id)
+                .unwrap_or(false);
+            events.post(UiEvent::CloudOriginalImageFinished { paste_id, loaded });
+        });
+    }
+
     pub(super) fn spawn_refresh_tags(&self) {
         if !self.shell_coordinator.is_host_running() {
             return;
@@ -1013,7 +1031,7 @@ impl ShellController {
         let on_closed: Rc<dyn Fn(u64)> = Rc::new(move |dlg_id| {
             if let Some(shell) = shell_closed.upgrade() {
                 if let Ok(mut slot) = shell.detail_dialog.try_borrow_mut()
-                    && slot.as_ref().is_some_and(|(cur_id, _)| *cur_id == dlg_id)
+                    && slot.as_ref().is_some_and(|cur| cur.dialog_id == dlg_id)
                 {
                     slot.take();
                 }
@@ -1030,7 +1048,14 @@ impl ShellController {
             on_save,
             on_closed,
         );
-        *self.detail_dialog.borrow_mut() = Some((dialog_id, dlg));
+        *self.detail_dialog.borrow_mut() = Some(ActiveDetailDialog {
+            dialog_id,
+            paste_id: None,
+            window: dlg,
+            cloud_banner: None,
+            cloud_original_pending: false,
+            saw_active_download: false,
+        });
     }
 
     pub(super) fn open_bubble_editor(self: &Rc<Self>, paste_id: i64) {
@@ -1204,11 +1229,20 @@ impl ShellController {
         let shell_paste = Rc::downgrade(self);
         let shell_primary = Rc::downgrade(self);
         let shell_del = Rc::downgrade(self);
+        let shell_dl = Rc::downgrade(self);
         let shell_tag = Rc::downgrade(self);
         let shell_url = Rc::downgrade(self);
         let shell_closed = Rc::downgrade(self);
         let shell_tr = Rc::downgrade(self);
         let shell_tra = Rc::downgrade(self);
+
+        let (is_downloading_original, download_progress) = {
+            let store = self.store.borrow();
+            (
+                store.is_downloading_original(paste_id),
+                store.sync_progress_map().get(&paste_id).copied(),
+            )
+        };
 
         let callbacks = PasteDetailCallbacks {
             on_copy: Rc::new(move |id| {
@@ -1231,6 +1265,11 @@ impl ShellController {
                     shell.spawn_delete_paste(id);
                 }
             }),
+            on_download_original: Rc::new(move |id| {
+                if let Some(shell) = shell_dl.upgrade() {
+                    shell.spawn_download_cloud_original_image(id);
+                }
+            }),
             on_toggle_tag: Rc::new(move |pid, tid| {
                 if let Some(shell) = shell_tag.upgrade() {
                     shell.spawn_toggle_paste_tag(pid, tid);
@@ -1244,9 +1283,7 @@ impl ShellController {
             on_closed: Rc::new(move || {
                 if let Some(shell) = shell_closed.upgrade() {
                     if let Ok(mut slot) = shell.detail_dialog.try_borrow_mut()
-                        && slot
-                            .as_ref()
-                            .is_some_and(|(cur_id, _)| *cur_id == dialog_id)
+                        && slot.as_ref().is_some_and(|cur| cur.dialog_id == dialog_id)
                     {
                         slot.take();
                     }
@@ -1267,19 +1304,28 @@ impl ShellController {
             }),
         };
 
-        let dlg = open_paste_detail_dialog(
+        let (dlg, cloud_banner) = open_paste_detail_dialog(
             &self.window,
             PasteDetailInput {
                 detail: &detail,
                 palette,
                 relative_time: relative_time.as_deref(),
                 all_tags: &all_tags,
+                is_downloading_original,
+                download_progress,
                 cached_source_icon: cached_source_icon.as_ref(),
                 cached_image: cached_image.as_ref(),
             },
             callbacks,
         );
-        *self.detail_dialog.borrow_mut() = Some((dialog_id, dlg));
+        *self.detail_dialog.borrow_mut() = Some(ActiveDetailDialog {
+            dialog_id,
+            paste_id: Some(paste_id),
+            window: dlg,
+            cloud_banner,
+            cloud_original_pending: detail.cloud_original_pending,
+            saw_active_download: is_downloading_original || download_progress.is_some(),
+        });
     }
 
     // ========================================================================

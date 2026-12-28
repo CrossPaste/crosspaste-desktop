@@ -53,6 +53,16 @@ extension PasteCardRowView {
             case .image:
                 menu.addItem(makeItem(title: localeStore.t("edit"), action: onOpen))
                 menu.addItem(makeItem(title: localeStore.t("quick_preview"), action: onOpenDetail))
+                if card.cloudOriginalPending, let onDownloadOriginal {
+                    let downloadItem = makeItem(
+                        title: isDownloadingOriginal
+                            ? localeStore.t("cloud_downloading_original")
+                            : localeStore.t("cloud_download_original_full"),
+                        action: onDownloadOriginal
+                    )
+                    downloadItem.isEnabled = !isDownloadingOriginal
+                    menu.addItem(downloadItem)
+                }
             case .color, .url, .rtf, .file:
                 menu.addItem(makeItem(title: localeStore.t("open"), action: onOpen))
                 menu.addItem(makeItem(title: localeStore.t("quick_preview"), action: onOpenDetail))

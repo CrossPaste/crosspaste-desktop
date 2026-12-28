@@ -40,11 +40,19 @@ extension AppHostProtocol {
             avatarInitial: nil,
             plan: .none,
             planI18nKey: "account_plan_free",
+            hasCloudEntitlement: false,
             entitlementEndsAtDate: nil,
+            entitlementRemainingDays: nil,
             usedBytes: 0,
             quotaStorageBytes: 0,
+            quotaRetentionDays: 0,
+            quotaMaxItemBytes: 0,
             storageUsageLabel: nil,
             storageUsageRatio: 0.0,
+            cloudSyncLinkStatus: .inactive,
+            cloudSyncLinkStatusI18nKey: "cloud_sync_status_inactive",
+            subscriptionActionI18nKey: nil,
+            cloudSyncAlert: nil,
             removedFromAccount: false,
             identities: [],
             canDeleteAccount: false,
@@ -92,5 +100,7 @@ extension AppHostProtocol {
     }
 
     public func accountDismissRemovedNotice() throws {}
+    public func accountDismissCloudSyncAlert() throws {}
     public func accountCheckSessionIfDue() throws {}
+    public func ensureCloudOriginalImageLoaded(pasteId: Int64) throws -> Bool { false }
 }

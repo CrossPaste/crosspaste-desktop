@@ -299,6 +299,16 @@ window.cp-detail-window {{
     background-color: {surface_container};
 }}
 
+.cp-detail-cloud-banner {{
+    padding: 10px 12px;
+    border-radius: 10px;
+    background-color: {surface_container};
+    border: 1px solid {outline_variant};
+    color: {on_surface};
+    font-size: 12px;
+    font-weight: 500;
+}}
+
 button.cp-detail-tag-chip {{
     min-height: 26px;
     padding: 2px 10px;

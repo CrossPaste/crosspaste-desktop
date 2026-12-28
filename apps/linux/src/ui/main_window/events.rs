@@ -302,6 +302,22 @@ impl MainWindowController {
         {
             return;
         }
+        if route == MainWindowRoute::Account {
+            if prev
+                .as_ref()
+                .is_some_and(|p| !secondary_pages::account_cloud_settings_changed(p, snapshot))
+            {
+                return;
+            }
+            if prev.as_ref().is_some_and(|p| {
+                secondary_pages::account_settings_only_counters_changed(p, snapshot)
+            }) && self.sync_account_counters_in_place(snapshot)
+            {
+                return;
+            }
+            self.render_content();
+            return;
+        }
         if route == MainWindowRoute::McpSettings && self.sync_mcp_page_in_place(snapshot, false) {
             return;
         }

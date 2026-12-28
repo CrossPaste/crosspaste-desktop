@@ -31,6 +31,7 @@ fn sample_card(id: i64, preview: &str) -> PasteCardViewModel {
         favorite: false,
         is_remote: false,
         is_loading: false,
+        cloud_original_pending: false,
     }
 }
 
@@ -1384,4 +1385,22 @@ fn reset_for_window_open_clears_search_kind_and_tag_filters() {
     assert_eq!(store.kind_filter(), None);
     assert_eq!(store.tag_filter(), None);
     assert!(store.generation() > gen_before);
+}
+
+#[test]
+fn download_original_tracking_deduplicates_and_clears_on_detach() {
+    let mut store = HistoryStore::new(20);
+    assert!(!store.is_downloading_original(101));
+    assert!(store.begin_download_original(101));
+    assert!(!store.begin_download_original(101));
+    assert!(store.is_downloading_original(101));
+
+    assert!(store.finish_download_original(101));
+    assert!(!store.finish_download_original(101));
+    assert!(!store.is_downloading_original(101));
+
+    assert!(store.begin_download_original(202));
+    store.detach_and_clear();
+    assert!(!store.is_downloading_original(202));
+    assert!(store.downloading_original_paste_ids().is_empty());
 }

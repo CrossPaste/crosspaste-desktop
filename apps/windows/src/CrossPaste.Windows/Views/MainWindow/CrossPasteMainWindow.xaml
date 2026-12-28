@@ -173,6 +173,15 @@
                                         Visibility="Collapsed" />
                                 </Grid>
                             </Border>
+                            <Ellipse
+                                x:Name="AccountStatusDot"
+                                Width="8"
+                                Height="8"
+                                HorizontalAlignment="Right"
+                                VerticalAlignment="Bottom"
+                                Margin="0,0,2,2"
+                                StrokeThickness="1.5"
+                                Visibility="Collapsed" />
                         </Grid>
                     </Button>
 

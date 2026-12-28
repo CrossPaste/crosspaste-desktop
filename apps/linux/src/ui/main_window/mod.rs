@@ -277,6 +277,7 @@ pub struct MainWindowController {
     active_storage_stats_table: RefCell<Option<settings_pages::ActiveStorageStatsTable>>,
     active_storage_counters: RefCell<Option<settings_pages::ActiveStorageCounters>>,
     active_network_counters: RefCell<Option<settings_pages::ActiveNetworkCounters>>,
+    active_account_counters: RefCell<Option<secondary_pages::ActiveAccountCounters>>,
     active_mcp_page: RefCell<Option<secondary_pages::ActiveMcpPageHandle>>,
     active_notification_center: RefCell<Option<secondary_pages::ActiveNotificationCenterHandle>>,
     active_set_shortcut_modal: RefCell<Option<secondary_pages::ActiveSetShortcutModal>>,

@@ -1539,6 +1539,59 @@ button.cp-transfer-action-btn:focus-visible {{
     font-weight: 600;
 }}
 
+.cp-account-status-dot {{
+    min-width: 8px;
+    min-height: 8px;
+    border-radius: 999px;
+    border: 1.5px solid {content_bg};
+}}
+
+.cp-account-status-dot.cp-connected {{
+    background-color: {success_color};
+}}
+
+.cp-account-status-dot.cp-reconnecting {{
+    background-color: {warning_color};
+}}
+
+.cp-account-status-dot.cp-fallback-lan {{
+    background-color: {info_color};
+}}
+
+.cp-account-status-dot.cp-alert {{
+    background-color: {error};
+}}
+
+.cp-cloud-alert-banner {{
+    border-radius: 12px;
+}}
+
+button.cp-cloud-alert-cta {{
+    min-height: 26px;
+    margin-top: 4px;
+    padding: 2px 10px;
+    border-radius: 999px;
+    background-image: none;
+    background-color: alpha({on_surface}, 0.10);
+    color: inherit;
+    border: none;
+    box-shadow: none;
+    font-size: 12px;
+    font-weight: 600;
+}}
+
+button.cp-cloud-alert-cta:hover {{
+    background-image: none;
+    background-color: alpha({on_surface}, 0.18);
+}}
+
+.cp-cloud-link-pill {{
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
 .cp-account-device-badge {{
     min-width: 32px;
     min-height: 32px;
@@ -1566,6 +1619,14 @@ progressbar.cp-account-storage-bar > trough > progress {{
     background-image: none;
     background-color: {primary};
     border: none;
+}}
+
+progressbar.cp-account-storage-bar.cp-warn > trough > progress {{
+    background-color: {warning_color};
+}}
+
+progressbar.cp-account-storage-bar.cp-error > trough > progress {{
+    background-color: {error};
 }}
 
 button.cp-account-remove-btn {{

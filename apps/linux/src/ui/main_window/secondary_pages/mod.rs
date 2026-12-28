@@ -54,7 +54,8 @@ mod plugins;
 mod shortcuts;
 
 pub use account::{
-    ActiveAccountSignInModal, build_account_page, build_account_removed_notice_modal,
+    ActiveAccountCounters, ActiveAccountSignInModal, account_cloud_settings_changed,
+    account_settings_only_counters_changed, build_account_page, build_account_removed_notice_modal,
     build_account_sign_in_modal,
 };
 pub use extensions::{

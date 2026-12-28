@@ -8,16 +8,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crosspaste_app::account::{
-    CloudAccount, CloudDeviceList, CloudFailure, CloudPlan, CloudResult, CloudSession,
-    CloudSessionSnapshot, CloudSessionState, MAX_DEVICES, is_valid_email, is_valid_email_code,
-    normalize_email, sanitize_email_code,
+    CloudAccount, CloudDeviceList, CloudFailure, CloudLink, CloudLinkState as AppCloudLinkState,
+    CloudPlan, CloudResult, CloudSession, CloudSessionSnapshot, CloudSessionState, MAX_DEVICES,
+    is_valid_email, is_valid_email_code, normalize_email, sanitize_email_code,
 };
+use crosspaste_app::config::ConfigManager;
+use crosspaste_app::sync::cloud::{CloudSyncNotice, CloudTransferStateTracker};
+use crosspaste_app::sync::sync_manager::SyncManager;
+use crosspaste_app::sync::{SyncRuntimeInfo, sync_state};
 use crosspaste_core::file_utils::format_bytes;
+use crosspaste_core::time::now_epoch_millis;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::devices::DevicePlatformKind;
+use crate::devices::{CloudLinkState, DevicePlatformKind};
 use crate::i18n::LocalizationService;
 use crate::notifications::{
     DEFAULT_NOTIFICATION_DURATION_MS, NotificationMessageType, NotificationService,
@@ -37,6 +42,12 @@ pub enum AccountCloudPlan {
     CloudLifetime,
 }
 
+impl AccountCloudPlan {
+    pub fn has_cloud_entitlement(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 impl From<CloudPlan> for AccountCloudPlan {
     fn from(plan: CloudPlan) -> Self {
         match plan {
@@ -46,6 +57,38 @@ impl From<CloudPlan> for AccountCloudPlan {
             CloudPlan::CloudLifetime => Self::CloudLifetime,
         }
     }
+}
+
+/// Real-time status of the CrossPaste Cloud sync link surfaced in the Account dashboard and
+/// top-bar status indicator.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum CloudSyncLinkStatus {
+    /// Signed out, no active Cloud plan, or Cloud Sync disabled in settings.
+    #[default]
+    Inactive,
+    /// Real-time cloud WebSocket link is connected.
+    Connected,
+    /// Cloud sync is enabled and entitled, currently reconnecting without a live LAN fallback.
+    Reconnecting,
+    /// Cloud link is offline/reconnecting, while at least one paired LAN peer is connected.
+    FallbackToLan,
+}
+
+/// Non-intrusive inline cloud sync alert kind surfaced on the Account dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CloudSyncAlertKind {
+    /// HTTP 413 quota exceeded (storage cap or daily Fair Use limit).
+    QuotaExceeded,
+    /// HTTP 402 active CrossPaste Cloud subscription required.
+    SubscriptionRequired,
+}
+
+/// Dismissible inline cloud sync alert attached to [`AccountSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudSyncAlertViewModel {
+    pub kind: CloudSyncAlertKind,
+    pub i18n_key: String,
+    pub detail_message: Option<String>,
 }
 
 /// One sign-in identity attached to the signed-in account.
@@ -79,11 +122,19 @@ pub struct AccountSnapshot {
     pub avatar_initial: Option<String>,
     pub plan: AccountCloudPlan,
     pub plan_i18n_key: String,
+    pub has_cloud_entitlement: bool,
     pub entitlement_ends_at_date: Option<String>,
+    pub entitlement_remaining_days: Option<i32>,
     pub used_bytes: i64,
     pub quota_storage_bytes: i64,
+    pub quota_retention_days: i32,
+    pub quota_max_item_bytes: i64,
     pub storage_usage_label: Option<String>,
     pub storage_usage_ratio: f64,
+    pub cloud_sync_link_status: CloudSyncLinkStatus,
+    pub cloud_sync_link_status_i18n_key: String,
+    pub subscription_action_i18n_key: Option<String>,
+    pub cloud_sync_alert: Option<CloudSyncAlertViewModel>,
     pub removed_from_account: bool,
     pub identities: Vec<AccountIdentityViewModel>,
     pub can_delete_account: bool,
@@ -105,11 +156,25 @@ impl Default for AccountSnapshot {
             avatar_initial: None,
             plan: AccountCloudPlan::None,
             plan_i18n_key: account_plan_i18n_key(AccountCloudPlan::None).to_owned(),
+            has_cloud_entitlement: false,
             entitlement_ends_at_date: None,
+            entitlement_remaining_days: None,
             used_bytes: 0,
             quota_storage_bytes: 0,
+            quota_retention_days: 0,
+            quota_max_item_bytes: 0,
             storage_usage_label: None,
             storage_usage_ratio: 0.0,
+            cloud_sync_link_status: CloudSyncLinkStatus::Inactive,
+            cloud_sync_link_status_i18n_key: cloud_sync_link_status_i18n_key(
+                CloudSyncLinkStatus::Inactive,
+            )
+            .to_owned(),
+            subscription_action_i18n_key: account_subscription_action_i18n_key(
+                AccountCloudPlan::None,
+            )
+            .map(str::to_owned),
+            cloud_sync_alert: None,
             removed_from_account: false,
             identities: Vec::new(),
             can_delete_account: false,
@@ -233,6 +298,75 @@ pub fn account_plan_i18n_key(plan: AccountCloudPlan) -> &'static str {
     }
 }
 
+/// Resolves the subscription / upgrade CTA i18n key for `plan`.
+/// Returns `None` for lifetime accounts or while the web subscription page is not yet published.
+pub fn account_subscription_action_i18n_key(plan: AccountCloudPlan) -> Option<&'static str> {
+    crate::layout_metrics::crosspaste_cloud_subscription_url("en")?;
+    match plan {
+        AccountCloudPlan::None => Some("account_cloud_upgrade"),
+        AccountCloudPlan::CloudMonthly | AccountCloudPlan::CloudYearly => {
+            Some("account_cloud_manage_subscription")
+        }
+        AccountCloudPlan::CloudLifetime => None,
+    }
+}
+
+/// Computes remaining subscription days (rounded up to whole days, clamped at `0`) for renewable
+/// plans. Returns `None` for Free or Lifetime plans, or when `entitlement_ends_at_secs` is absent.
+pub fn account_entitlement_remaining_days(
+    plan: AccountCloudPlan,
+    entitlement_ends_at_secs: Option<i64>,
+    now_epoch_secs: i64,
+) -> Option<i32> {
+    if matches!(
+        plan,
+        AccountCloudPlan::None | AccountCloudPlan::CloudLifetime
+    ) {
+        return None;
+    }
+    let ends_at = entitlement_ends_at_secs.filter(|&ts| ts > 0)?;
+    let diff = ends_at.saturating_sub(now_epoch_secs);
+    if diff <= 0 {
+        Some(0)
+    } else {
+        Some((diff.saturating_add(86_399) / 86_400).min(i64::from(i32::MAX)) as i32)
+    }
+}
+
+/// Resolves the real-time cloud sync link status from session, settings, WebSocket link state,
+/// and live LAN peer connectivity.
+pub fn resolve_cloud_sync_link_status(
+    signed_in: bool,
+    has_cloud_entitlement: bool,
+    cloud_sync_enabled: bool,
+    link_state: CloudLinkState,
+    has_connected_lan_peer: bool,
+) -> CloudSyncLinkStatus {
+    if !signed_in || !has_cloud_entitlement || !cloud_sync_enabled {
+        return CloudSyncLinkStatus::Inactive;
+    }
+    match link_state {
+        CloudLinkState::Connected => CloudSyncLinkStatus::Connected,
+        CloudLinkState::Connecting | CloudLinkState::Disconnected => {
+            if has_connected_lan_peer {
+                CloudSyncLinkStatus::FallbackToLan
+            } else {
+                CloudSyncLinkStatus::Reconnecting
+            }
+        }
+    }
+}
+
+/// Returns the Fluent localization key for a [`CloudSyncLinkStatus`].
+pub fn cloud_sync_link_status_i18n_key(status: CloudSyncLinkStatus) -> &'static str {
+    match status {
+        CloudSyncLinkStatus::Inactive => "cloud_sync_status_inactive",
+        CloudSyncLinkStatus::Connected => "cloud_sync_status_connected",
+        CloudSyncLinkStatus::Reconnecting => "cloud_sync_status_reconnecting",
+        CloudSyncLinkStatus::FallbackToLan => "cloud_sync_status_fallback_lan",
+    }
+}
+
 pub fn account_format_storage_usage(used_bytes: i64, quota_storage_bytes: i64) -> Option<String> {
     if quota_storage_bytes <= 0 {
         return None;
@@ -320,10 +454,55 @@ struct PageState {
     fetched_devices: Option<FetchedDevicesCache>,
     refreshing: bool,
     refresh_failed_account_id: Option<String>,
+    active_account_id: Option<String>,
+    cloud_link_state: CloudLinkState,
+    cloud_sync_enabled: bool,
+    has_connected_lan_peer: bool,
+    cloud_sync_alert: Option<CloudSyncAlertViewModel>,
+}
+
+fn map_app_cloud_link_state(state: AppCloudLinkState) -> CloudLinkState {
+    match state {
+        AppCloudLinkState::Disconnected => CloudLinkState::Disconnected,
+        AppCloudLinkState::Connecting => CloudLinkState::Connecting,
+        AppCloudLinkState::Connected => CloudLinkState::Connected,
+    }
+}
+
+fn has_connected_lan_peer(infos: &[SyncRuntimeInfo], local_app_instance_id: Option<&str>) -> bool {
+    infos.iter().any(|info| {
+        info.connect_state == sync_state::CONNECTED
+            && local_app_instance_id.is_none_or(|local| info.app_instance_id != local)
+    })
+}
+
+fn notice_to_alert(notice: &CloudSyncNotice) -> Option<CloudSyncAlertViewModel> {
+    match notice {
+        CloudSyncNotice::QuotaExceeded { message, .. } => Some(CloudSyncAlertViewModel {
+            kind: CloudSyncAlertKind::QuotaExceeded,
+            i18n_key: notice.i18n_key().to_owned(),
+            detail_message: message
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        }),
+        CloudSyncNotice::SubscriptionRequired { message, .. } => Some(CloudSyncAlertViewModel {
+            kind: CloudSyncAlertKind::SubscriptionRequired,
+            i18n_key: notice.i18n_key().to_owned(),
+            detail_message: message
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        }),
+        _ => None,
+    }
 }
 
 /// Long-lived presentation service coordinating [`CloudSession`] with page-scoped account &
-/// device queries, revisioned snapshot publishing, and localized action outcomes.
+/// device queries, live cloud link status, inline quota/subscription alerts, revisioned snapshot
+/// publishing, and localized action outcomes.
 pub struct AccountService {
     cloud_session: Arc<CloudSession>,
     localization: Arc<LocalizationService>,
@@ -345,8 +524,65 @@ impl AccountService {
         notifications: Arc<NotificationService>,
         runtime: Handle,
     ) -> Arc<Self> {
+        Self::new_with_cloud_sync(
+            cloud_session,
+            None,
+            None,
+            None,
+            None,
+            None,
+            localization,
+            notifications,
+            runtime,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_cloud_sync(
+        cloud_session: Arc<CloudSession>,
+        local_app_instance_id: Option<String>,
+        cloud_link: Option<Arc<CloudLink>>,
+        config_manager: Option<Arc<ConfigManager>>,
+        sync_manager: Option<Arc<SyncManager>>,
+        cloud_transfer_state: Option<Arc<CloudTransferStateTracker>>,
+        localization: Arc<LocalizationService>,
+        notifications: Arc<NotificationService>,
+        runtime: Handle,
+    ) -> Arc<Self> {
         let initial_session = cloud_session.current_snapshot();
-        let initial_snapshot = build_snapshot(1, &initial_session, &PageState::default());
+        let initial_account_id = match &initial_session.state {
+            CloudSessionState::SignedIn { account_id, .. } => Some(account_id.clone()),
+            CloudSessionState::SignedOut => None,
+        };
+        let mut initial_page = PageState {
+            active_account_id: initial_account_id,
+            cloud_link_state: cloud_link
+                .as_ref()
+                .map(|link| map_app_cloud_link_state(link.current_state()))
+                .unwrap_or(CloudLinkState::Disconnected),
+            cloud_sync_enabled: config_manager
+                .as_ref()
+                .map(|cm| cm.current().sync.enable_cloud_sync)
+                .unwrap_or(true),
+            has_connected_lan_peer: sync_manager
+                .as_ref()
+                .map(|sm| {
+                    let rx = sm.subscribe_real_time_sync_runtime_infos();
+                    has_connected_lan_peer(&rx.borrow(), local_app_instance_id.as_deref())
+                })
+                .unwrap_or(false),
+            cloud_sync_alert: cloud_transfer_state.as_ref().and_then(|tracker| {
+                tracker
+                    .snapshot()
+                    .last_notice
+                    .as_ref()
+                    .and_then(notice_to_alert)
+            }),
+            ..PageState::default()
+        };
+        reconcile_alert_with_session(&mut initial_page.cloud_sync_alert, &initial_session, false);
+
+        let initial_snapshot = build_snapshot(1, &initial_session, &initial_page);
         let (snapshot_tx, _) = watch::channel(initial_snapshot);
         let (host_cancel_tx, _) = watch::channel(false);
 
@@ -359,13 +595,21 @@ impl AccountService {
             revision: AtomicU64::new(1),
             refresh_generation: AtomicU64::new(0),
             devices_mutation_epoch: AtomicU64::new(0),
-            page_state: Mutex::new(PageState::default()),
+            page_state: Mutex::new(initial_page),
             snapshot_tx,
             watcher_task: Mutex::new(None),
         });
 
         let weak_service = Arc::downgrade(&service);
         let mut session_rx = cloud_session.subscribe();
+        let mut link_rx = cloud_link.as_ref().map(|link| link.subscribe_state());
+        let mut config_rx = config_manager.as_ref().map(|cm| cm.subscribe());
+        let mut lan_rx = sync_manager
+            .as_ref()
+            .map(|sm| sm.subscribe_real_time_sync_runtime_infos());
+        let mut notices_rx = cloud_transfer_state
+            .as_ref()
+            .map(|tracker| tracker.subscribe_notices());
         let mut cancel_rx = service.host_cancel_tx.subscribe();
         let handle = runtime.spawn(async move {
             loop {
@@ -381,6 +625,82 @@ impl AccountService {
                         };
                         let session_snap = session_rx.borrow_and_update().clone();
                         svc.on_session_snapshot_changed(&session_snap);
+                    }
+                    link_changed = async {
+                        match link_rx.as_mut() {
+                            Some(rx) => rx.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if link_changed.is_err() {
+                            link_rx = None;
+                            continue;
+                        }
+                        let Some(svc) = weak_service.upgrade() else {
+                            break;
+                        };
+                        if let Some(rx) = link_rx.as_mut() {
+                            let next_link = map_app_cloud_link_state(*rx.borrow_and_update());
+                            svc.on_cloud_link_state_changed(next_link);
+                        }
+                    }
+                    cfg_changed = async {
+                        match config_rx.as_mut() {
+                            Some(rx) => rx.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if cfg_changed.is_err() {
+                            config_rx = None;
+                            continue;
+                        }
+                        let Some(svc) = weak_service.upgrade() else {
+                            break;
+                        };
+                        if let Some(rx) = config_rx.as_mut() {
+                            let enabled = rx.borrow_and_update().1.sync.enable_cloud_sync;
+                            svc.on_cloud_sync_enabled_changed(enabled);
+                        }
+                    }
+                    lan_changed = async {
+                        match lan_rx.as_mut() {
+                            Some(rx) => rx.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if lan_changed.is_err() {
+                            lan_rx = None;
+                            continue;
+                        }
+                        let Some(svc) = weak_service.upgrade() else {
+                            break;
+                        };
+                        if let Some(rx) = lan_rx.as_mut() {
+                            let connected = has_connected_lan_peer(
+                                &rx.borrow_and_update(),
+                                local_app_instance_id.as_deref(),
+                            );
+                            svc.on_lan_connectivity_changed(connected);
+                        }
+                    }
+                    notice_res = async {
+                        match notices_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        match notice_res {
+                            Ok(notice) => {
+                                let Some(svc) = weak_service.upgrade() else {
+                                    break;
+                                };
+                                svc.on_cloud_sync_notice(&notice);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                notices_rx = None;
+                            }
+                        }
                     }
                 }
             }
@@ -799,6 +1119,21 @@ impl AccountService {
         });
     }
 
+    /// Synchronously dismisses the inline cloud sync alert (`413` quota / `402` subscription)
+    /// from the Account dashboard.
+    pub fn dismiss_cloud_sync_alert(&self) {
+        let changed = {
+            let mut page = self
+                .page_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            page.cloud_sync_alert.take().is_some()
+        };
+        if changed {
+            self.publish_current();
+        }
+    }
+
     pub fn check_session_if_due(&self) {
         let session = Arc::clone(&self.cloud_session);
         self.runtime.spawn(async move {
@@ -895,6 +1230,8 @@ impl AccountService {
             CloudSessionState::SignedIn { account_id, .. } => Some(account_id.as_str()),
             CloudSessionState::SignedOut => None,
         };
+        let account_changed = page.active_account_id.as_deref() != active_account_id;
+        page.active_account_id = active_account_id.map(str::to_owned);
         if page
             .fetched_account
             .as_ref()
@@ -915,9 +1252,89 @@ impl AccountService {
         if active_account_id.is_none() {
             page.refreshing = false;
         }
+        reconcile_alert_with_session(&mut page.cloud_sync_alert, session_snap, account_changed);
         let rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
         let next = build_snapshot(rev, session_snap, &page);
         self.snapshot_tx.send_replace(next);
+    }
+
+    fn on_cloud_link_state_changed(&self, link_state: CloudLinkState) {
+        let changed = {
+            let mut page = self
+                .page_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if page.cloud_link_state == link_state {
+                false
+            } else {
+                page.cloud_link_state = link_state;
+                true
+            }
+        };
+        if changed {
+            self.publish_current();
+        }
+    }
+
+    fn on_cloud_sync_enabled_changed(&self, enabled: bool) {
+        let changed = {
+            let mut page = self
+                .page_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if page.cloud_sync_enabled == enabled {
+                false
+            } else {
+                page.cloud_sync_enabled = enabled;
+                true
+            }
+        };
+        if changed {
+            self.publish_current();
+        }
+    }
+
+    fn on_lan_connectivity_changed(&self, has_lan: bool) {
+        let changed = {
+            let mut page = self
+                .page_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if page.has_connected_lan_peer == has_lan {
+                false
+            } else {
+                page.has_connected_lan_peer = has_lan;
+                true
+            }
+        };
+        if changed {
+            self.publish_current();
+        }
+    }
+
+    fn on_cloud_sync_notice(&self, notice: &CloudSyncNotice) {
+        let Some(alert) = notice_to_alert(notice) else {
+            return;
+        };
+        let session_snap = self.cloud_session.current_snapshot();
+        if !matches!(session_snap.state, CloudSessionState::SignedIn { .. }) {
+            return;
+        }
+        let changed = {
+            let mut page = self
+                .page_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if page.cloud_sync_alert.as_ref() == Some(&alert) {
+                false
+            } else {
+                page.cloud_sync_alert = Some(alert);
+                true
+            }
+        };
+        if changed {
+            self.publish_current();
+        }
     }
 
     fn publish_current(&self) {
@@ -932,10 +1349,37 @@ impl AccountService {
     }
 }
 
+fn reconcile_alert_with_session(
+    alert: &mut Option<CloudSyncAlertViewModel>,
+    session_snap: &CloudSessionSnapshot,
+    account_changed: bool,
+) {
+    if !matches!(session_snap.state, CloudSessionState::SignedIn { .. }) || account_changed {
+        *alert = None;
+        return;
+    }
+    if alert
+        .as_ref()
+        .is_some_and(|a| a.kind == CloudSyncAlertKind::SubscriptionRequired)
+        && session_snap.entitlement.has_cloud()
+    {
+        *alert = None;
+    }
+}
+
 fn build_snapshot(
     revision: u64,
     session_snap: &CloudSessionSnapshot,
     page: &PageState,
+) -> AccountSnapshot {
+    build_snapshot_at(revision, session_snap, page, now_epoch_millis() / 1000)
+}
+
+fn build_snapshot_at(
+    revision: u64,
+    session_snap: &CloudSessionSnapshot,
+    page: &PageState,
+    now_epoch_secs: i64,
 ) -> AccountSnapshot {
     match &session_snap.state {
         CloudSessionState::SignedOut => AccountSnapshot {
@@ -950,8 +1394,11 @@ fn build_snapshot(
             ..
         } => {
             let plan = AccountCloudPlan::from(session_snap.entitlement.plan);
+            let has_cloud_entitlement = session_snap.entitlement.has_cloud();
             let used_bytes = session_snap.entitlement.used_bytes.max(0);
             let quota_storage_bytes = session_snap.entitlement.quota.storage_bytes.max(0);
+            let quota_retention_days = session_snap.entitlement.quota.retention_days.max(0);
+            let quota_max_item_bytes = session_snap.entitlement.quota.max_item_bytes.max(0);
             let storage_usage_label = account_format_storage_usage(used_bytes, quota_storage_bytes);
             let storage_usage_ratio = if quota_storage_bytes > 0 {
                 (used_bytes as f64 / quota_storage_bytes as f64).clamp(0.0, 1.0)
@@ -967,6 +1414,18 @@ fn build_snapshot(
                         && plan != AccountCloudPlan::CloudLifetime
                 })
                 .map(account_format_date_utc);
+            let entitlement_remaining_days = account_entitlement_remaining_days(
+                plan,
+                session_snap.entitlement.entitlement_ends_at,
+                now_epoch_secs,
+            );
+            let cloud_sync_link_status = resolve_cloud_sync_link_status(
+                true,
+                has_cloud_entitlement,
+                page.cloud_sync_enabled,
+                page.cloud_link_state,
+                page.has_connected_lan_peer,
+            );
 
             let fetched_account = page
                 .fetched_account
@@ -996,11 +1455,23 @@ fn build_snapshot(
                 avatar_initial: account_avatar_initial(email.as_deref()),
                 plan,
                 plan_i18n_key: account_plan_i18n_key(plan).to_owned(),
+                has_cloud_entitlement,
                 entitlement_ends_at_date,
+                entitlement_remaining_days,
                 used_bytes,
                 quota_storage_bytes,
+                quota_retention_days,
+                quota_max_item_bytes,
                 storage_usage_label,
                 storage_usage_ratio,
+                cloud_sync_link_status,
+                cloud_sync_link_status_i18n_key: cloud_sync_link_status_i18n_key(
+                    cloud_sync_link_status,
+                )
+                .to_owned(),
+                subscription_action_i18n_key: account_subscription_action_i18n_key(plan)
+                    .map(str::to_owned),
+                cloud_sync_alert: page.cloud_sync_alert.clone(),
                 removed_from_account: session_snap.removed_from_account,
                 identities,
                 can_delete_account: fetched_account.is_some_and(|a| a.can_delete_account),
@@ -1065,5 +1536,149 @@ mod tests {
             verify_failure_i18n_key(&CloudFailure::network("timeout")),
             "account_network_error"
         );
+    }
+
+    #[test]
+    fn cloud_link_status_remaining_days_and_subscription_cta_cover_all_states() {
+        assert_eq!(
+            resolve_cloud_sync_link_status(false, true, true, CloudLinkState::Connected, true),
+            CloudSyncLinkStatus::Inactive
+        );
+        assert_eq!(
+            resolve_cloud_sync_link_status(true, false, true, CloudLinkState::Connected, true),
+            CloudSyncLinkStatus::Inactive
+        );
+        assert_eq!(
+            resolve_cloud_sync_link_status(true, true, false, CloudLinkState::Connected, true),
+            CloudSyncLinkStatus::Inactive
+        );
+        assert_eq!(
+            resolve_cloud_sync_link_status(true, true, true, CloudLinkState::Connected, false),
+            CloudSyncLinkStatus::Connected
+        );
+        assert_eq!(
+            resolve_cloud_sync_link_status(true, true, true, CloudLinkState::Connecting, false),
+            CloudSyncLinkStatus::Reconnecting
+        );
+        assert_eq!(
+            resolve_cloud_sync_link_status(true, true, true, CloudLinkState::Disconnected, true),
+            CloudSyncLinkStatus::FallbackToLan
+        );
+        assert_eq!(
+            cloud_sync_link_status_i18n_key(CloudSyncLinkStatus::FallbackToLan),
+            "cloud_sync_status_fallback_lan"
+        );
+
+        let now = 1_700_000_000;
+        assert_eq!(
+            account_entitlement_remaining_days(AccountCloudPlan::None, Some(now + 86_400), now),
+            None
+        );
+        assert_eq!(
+            account_entitlement_remaining_days(
+                AccountCloudPlan::CloudLifetime,
+                Some(now + 86_400),
+                now
+            ),
+            None
+        );
+        assert_eq!(
+            account_entitlement_remaining_days(
+                AccountCloudPlan::CloudMonthly,
+                Some(now + 3_600),
+                now
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            account_entitlement_remaining_days(
+                AccountCloudPlan::CloudYearly,
+                Some(now + 86_400 * 10),
+                now
+            ),
+            Some(10)
+        );
+        assert_eq!(
+            account_entitlement_remaining_days(AccountCloudPlan::CloudMonthly, Some(now - 10), now),
+            Some(0)
+        );
+
+        // Web subscription pages are not yet published, so the CTA remains hidden across plans.
+        assert_eq!(
+            account_subscription_action_i18n_key(AccountCloudPlan::None),
+            None
+        );
+        assert_eq!(
+            account_subscription_action_i18n_key(AccountCloudPlan::CloudMonthly),
+            None
+        );
+        assert_eq!(
+            account_subscription_action_i18n_key(AccountCloudPlan::CloudYearly),
+            None
+        );
+        assert_eq!(
+            account_subscription_action_i18n_key(AccountCloudPlan::CloudLifetime),
+            None
+        );
+    }
+
+    #[test]
+    fn cloud_sync_alerts_map_and_reconcile_on_entitlement_and_sign_out() {
+        let quota_alert = notice_to_alert(&CloudSyncNotice::QuotaExceeded {
+            paste_uuid: "p1".into(),
+            message: Some("Daily limit reached".into()),
+        })
+        .expect("quota notice maps to alert");
+        assert_eq!(quota_alert.kind, CloudSyncAlertKind::QuotaExceeded);
+        assert_eq!(quota_alert.i18n_key, "cloud_quota_exceeded");
+        assert_eq!(
+            quota_alert.detail_message.as_deref(),
+            Some("Daily limit reached")
+        );
+
+        let sub_alert = notice_to_alert(&CloudSyncNotice::SubscriptionRequired {
+            paste_uuid: "p2".into(),
+            message: Some("   ".into()),
+        })
+        .expect("subscription notice maps to alert");
+        assert_eq!(sub_alert.kind, CloudSyncAlertKind::SubscriptionRequired);
+        assert_eq!(sub_alert.i18n_key, "cloud_subscription_required");
+        assert_eq!(sub_alert.detail_message, None);
+
+        // Size-limit notices stay as toasts and do not occupy the persistent account alert slot.
+        assert!(
+            notice_to_alert(&CloudSyncNotice::FileTooLarge {
+                paste_uuid: "p3".into(),
+                actual_bytes: 200,
+                max_bytes: 100,
+            })
+            .is_none()
+        );
+
+        let mut alert = Some(sub_alert);
+        let entitled_session = CloudSessionSnapshot {
+            state: CloudSessionState::SignedIn {
+                account_id: "acc-1".into(),
+                device_id: "dev-1".into(),
+                provider: crosspaste_app::account::SignInProvider::Email,
+                email: Some("a@b.com".into()),
+            },
+            entitlement: crosspaste_app::account::CloudEntitlement {
+                plan: CloudPlan::CloudMonthly,
+                ..crosspaste_app::account::CloudEntitlement::default()
+            },
+            removed_from_account: false,
+        };
+        reconcile_alert_with_session(&mut alert, &entitled_session, false);
+        assert!(alert.is_none());
+
+        let mut alert = Some(quota_alert);
+        let signed_out_session = CloudSessionSnapshot {
+            state: CloudSessionState::SignedOut,
+            entitlement: crosspaste_app::account::CloudEntitlement::default(),
+            removed_from_account: false,
+        };
+        reconcile_alert_with_session(&mut alert, &signed_out_session, false);
+        assert!(alert.is_none());
     }
 }

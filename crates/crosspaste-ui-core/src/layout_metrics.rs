@@ -897,6 +897,13 @@ pub fn crosspaste_tutorial_url(locale_code: &str) -> String {
     crosspaste_web_url(locale_code, "tutorial/pasteboard")
 }
 
+/// Returns the locale-aware web subscription management / upgrade URL once the web page is live.
+/// Currently returns `None` because the web subscription endpoints are not published yet; shells
+/// hide the upgrade / manage-subscription CTA whenever this returns `None`.
+pub fn crosspaste_cloud_subscription_url(_locale_code: &str) -> Option<String> {
+    None
+}
+
 // ---------------------------------------------------------------------------
 // Overlay Scrollbar & Animated Segmented Control Geometry
 // ---------------------------------------------------------------------------
@@ -1601,5 +1608,12 @@ mod tests {
 
         assert_eq!(compute_fallback_header_icon_metrics(f64::NAN), default);
         assert_eq!(compute_fallback_header_icon_metrics(0.0), default);
+    }
+
+    #[test]
+    fn cloud_subscription_url_is_hidden_until_web_page_is_live() {
+        for locale in ["zh", "en", "ja", "es", "fr"] {
+            assert_eq!(crosspaste_cloud_subscription_url(locale), None);
+        }
     }
 }

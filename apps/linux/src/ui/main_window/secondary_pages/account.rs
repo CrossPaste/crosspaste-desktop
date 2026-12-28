@@ -5,7 +5,10 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crosspaste_ui_core::{
-    AccountDeviceViewModel, AccountIdentityViewModel, account_sanitize_email_code,
+    AccountCloudPlan, AccountDeviceViewModel, AccountIdentityViewModel, CloudSyncAlertKind,
+    CloudSyncAlertViewModel, CloudSyncLinkStatus, MAX_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB,
+    MIN_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB, SettingsPatch, SettingsSnapshot,
+    account_sanitize_email_code,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -17,12 +20,50 @@ use crate::stores::account_store::AccountEmailSignInStep;
 use crate::stores::devices_store::TokenViewMetrics;
 use crate::ui::icons::icon_image;
 use crate::ui::main_window::MainWindowController;
-use crate::ui::main_window::router::MainWindowRoute;
+use crate::ui::main_window::router::{CrossPasteWebUrl, MainWindowRoute};
 use crate::ui::main_window::widgets::{
-    DIVIDER_INSET_NORMAL, icon_badge, icon_badge_sized, platform_icon, section_header,
-    setting_section_card, wrap_centered_modal_card,
+    DIVIDER_INSET_NORMAL, SettingCounterHandle, SettingRowOptions, icon_badge, icon_badge_sized,
+    platform_icon, row_divider, section_header, setting_counter_control,
+    setting_list_item_with_options, setting_section_card, setting_switch_item_with_options,
+    wrap_centered_modal_card,
 };
 use crate::ui::search::paste_card::sanitize_for_gtk_label;
+
+/// Weak handle for the mounted `Account` cloud auto-upload size counter so echoed numeric saves
+/// sync in place without rebuilding the page or disturbing focus.
+#[derive(Clone)]
+pub struct ActiveAccountCounters {
+    cloud_auto_upload_max_size: SettingCounterHandle,
+}
+
+impl ActiveAccountCounters {
+    pub fn sync_from_settings(&self, settings: &SettingsSnapshot) -> bool {
+        self.cloud_auto_upload_max_size
+            .sync_value(settings.cloud_auto_upload_max_size_mib.clamp(
+                MIN_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB,
+                MAX_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB,
+            ))
+    }
+}
+
+/// Returns `true` when any cloud sync setting surfaced on the Account page changed.
+pub fn account_cloud_settings_changed(prev: &SettingsSnapshot, next: &SettingsSnapshot) -> bool {
+    prev.enable_cloud_sync != next.enable_cloud_sync
+        || prev.enable_cloud_history_backup != next.enable_cloud_history_backup
+        || prev.auto_download_cloud_original_image != next.auto_download_cloud_original_image
+        || prev.cloud_auto_upload_max_size_mib != next.cloud_auto_upload_max_size_mib
+}
+
+/// Returns `true` when only the numeric auto-upload threshold counter changed on Account.
+pub fn account_settings_only_counters_changed(
+    prev: &SettingsSnapshot,
+    next: &SettingsSnapshot,
+) -> bool {
+    prev.enable_cloud_sync == next.enable_cloud_sync
+        && prev.enable_cloud_history_backup == next.enable_cloud_history_backup
+        && prev.auto_download_cloud_original_image == next.auto_download_cloud_original_image
+        && prev.cloud_auto_upload_max_size_mib != next.cloud_auto_upload_max_size_mib
+}
 
 // ============================================================================
 // Account Management Page (`MainWindowRoute::Account`)
@@ -59,6 +100,11 @@ pub fn build_account_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
 
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
 
+    // 0. Non-intrusive inline cloud sync alert (413 quota exceeded / 402 subscription required)
+    if let Some(alert) = snapshot.cloud_sync_alert.as_ref() {
+        root.append(&build_cloud_sync_alert_banner(ctrl, &snapshot, alert));
+    }
+
     // 1. Sign-in methods
     root.append(&section_header(
         &ctrl.translate("account_sign_in_methods"),
@@ -74,7 +120,7 @@ pub fn build_account_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
         root.append(&setting_section_card(identity_rows, DIVIDER_INSET_NORMAL));
     }
 
-    // 2. Cloud plan & storage usage
+    // 2. Cloud plan, real-time sync link & storage dashboard
     root.append(&section_header(
         &ctrl.translate("account_cloud_plan"),
         14,
@@ -82,6 +128,28 @@ pub fn build_account_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     ));
     let plan_row = build_cloud_plan_row(ctrl, &snapshot, palette.icon_colors.blue);
     root.append(&setting_section_card(vec![plan_row], 0));
+
+    // 2b. Cloud sync settings
+    if let Some(settings) = ctrl.stores.settings.borrow().snapshot().cloned() {
+        root.append(&section_header(
+            &ctrl.translate("cloud_sync_settings"),
+            14,
+            None,
+        ));
+        root.append(&build_cloud_sync_settings_card(
+            ctrl, &snapshot, &settings, &palette,
+        ));
+        if !snapshot.has_cloud_entitlement {
+            let note = gtk4::Label::new(Some(&ctrl.translate("cloud_sync_requires_subscription")));
+            note.add_css_class("cp-row-subtitle");
+            note.set_xalign(0.0);
+            note.set_wrap(true);
+            note.set_margin_start(8);
+            note.set_margin_end(8);
+            note.set_margin_top(4);
+            root.append(&note);
+        }
+    }
 
     // 3. Active devices
     let devices_title = if snapshot.devices.is_empty() {
@@ -286,17 +354,92 @@ fn build_identity_row(
     row.upcast()
 }
 
+fn build_cloud_sync_alert_banner(
+    ctrl: &Rc<MainWindowController>,
+    snapshot: &crosspaste_ui_core::AccountSnapshot,
+    alert: &CloudSyncAlertViewModel,
+) -> gtk4::Widget {
+    let banner = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    banner.add_css_class("cp-inline-alert");
+    banner.add_css_class(match alert.kind {
+        CloudSyncAlertKind::QuotaExceeded => "cp-inline-alert-error",
+        CloudSyncAlertKind::SubscriptionRequired => "cp-inline-alert-warn",
+    });
+    banner.add_css_class("cp-cloud-alert-banner");
+    banner.set_margin_top(6);
+
+    let icon = icon_image(CrossPasteIcon::WarningFilled, 18);
+    icon.add_css_class("cp-inline-alert-icon");
+    icon.set_valign(gtk4::Align::Start);
+    icon.set_margin_top(2);
+    banner.append(&icon);
+
+    let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    text_col.set_hexpand(true);
+
+    let title_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(
+        &ctrl.translate(&alert.i18n_key),
+    )));
+    title_lbl.add_css_class("cp-inline-alert-title");
+    title_lbl.set_xalign(0.0);
+    title_lbl.set_wrap(true);
+    text_col.append(&title_lbl);
+
+    if let Some(detail) = alert
+        .detail_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let detail_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(detail)));
+        detail_lbl.add_css_class("cp-inline-alert-message");
+        detail_lbl.set_xalign(0.0);
+        detail_lbl.set_wrap(true);
+        text_col.append(&detail_lbl);
+    }
+
+    if let (Some(action_key), Some(url)) = (
+        snapshot.subscription_action_i18n_key.as_deref(),
+        CrossPasteWebUrl::cloud_subscription_url(ctrl.stores.locale.borrow().locale_code()),
+    ) {
+        let action_btn = gtk4::Button::with_label(&ctrl.translate(action_key));
+        action_btn.add_css_class("cp-cloud-alert-cta");
+        action_btn.set_halign(gtk4::Align::Start);
+        let c = ctrl.clone();
+        action_btn.connect_clicked(move |_| {
+            (c.callbacks.on_open_external)(&url);
+        });
+        text_col.append(&action_btn);
+    }
+
+    banner.append(&text_col);
+
+    let dismiss_btn = gtk4::Button::new();
+    dismiss_btn.add_css_class("cp-inline-alert-dismiss");
+    dismiss_btn.set_valign(gtk4::Align::Start);
+    dismiss_btn.set_tooltip_text(Some(&ctrl.translate("close")));
+    dismiss_btn.set_child(Some(&icon_image(CrossPasteIcon::Close, 16)));
+    {
+        let c = ctrl.clone();
+        dismiss_btn.connect_clicked(move |_| c.account_dismiss_cloud_sync_alert());
+    }
+    banner.append(&dismiss_btn);
+
+    banner.upcast()
+}
+
 fn build_cloud_plan_row(
     ctrl: &Rc<MainWindowController>,
     snapshot: &crosspaste_ui_core::AccountSnapshot,
     badge_color: crosspaste_ui_core::IconColorPair,
 ) -> gtk4::Widget {
-    let outer = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    let outer = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     outer.set_margin_start(16);
     outer.set_margin_end(16);
     outer.set_margin_top(12);
     outer.set_margin_bottom(12);
 
+    // Header: Plan icon + name + remaining days / subtitle + Upgrade / Manage CTA button
     let top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
     top_row.append(&icon_badge_sized(CrossPasteIcon::Cloud, badge_color, true));
 
@@ -309,39 +452,262 @@ fn build_cloud_plan_row(
     plan_lbl.set_xalign(0.0);
     col.append(&plan_lbl);
 
-    if let Some(date) = snapshot.entitlement_ends_at_date.as_deref()
-        && !date.is_empty()
-    {
-        let until_lbl = gtk4::Label::new(Some(&ctrl.translate_arg(
-            "account_cloud_active_until",
-            "date",
-            date,
-        )));
-        until_lbl.add_css_class("cp-row-subtitle");
-        until_lbl.set_xalign(0.0);
-        col.append(&until_lbl);
+    let plan_subtitle = cloud_plan_subtitle(ctrl, snapshot);
+    if !plan_subtitle.is_empty() {
+        let sub_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(&plan_subtitle)));
+        sub_lbl.add_css_class("cp-row-subtitle");
+        sub_lbl.set_xalign(0.0);
+        sub_lbl.set_wrap(true);
+        col.append(&sub_lbl);
     }
     top_row.append(&col);
 
-    if let Some(usage) = snapshot.storage_usage_label.as_deref()
-        && !usage.is_empty()
-    {
-        let usage_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(usage)));
-        usage_lbl.add_css_class("cp-row-subtitle");
-        usage_lbl.set_valign(gtk4::Align::Center);
-        top_row.append(&usage_lbl);
+    if let (Some(action_key), Some(url)) = (
+        snapshot.subscription_action_i18n_key.as_deref(),
+        CrossPasteWebUrl::cloud_subscription_url(ctrl.stores.locale.borrow().locale_code()),
+    ) {
+        let cta_btn = gtk4::Button::with_label(&ctrl.translate(action_key));
+        cta_btn.add_css_class(if snapshot.has_cloud_entitlement {
+            "cp-tonal-btn"
+        } else {
+            "cp-primary-btn"
+        });
+        cta_btn.set_valign(gtk4::Align::Center);
+        let c = ctrl.clone();
+        cta_btn.connect_clicked(move |_| {
+            (c.callbacks.on_open_external)(&url);
+        });
+        top_row.append(&cta_btn);
     }
 
     outer.append(&top_row);
 
+    // Real-time sync link status row
+    outer.append(&row_divider(0));
+    let link_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    link_row.set_valign(gtk4::Align::Center);
+    let link_title = gtk4::Label::new(Some(&ctrl.translate("cloud_sync_link_status")));
+    link_title.add_css_class("cp-row-subtitle");
+    link_title.set_xalign(0.0);
+    link_title.set_hexpand(true);
+    link_row.append(&link_title);
+
+    let link_pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    link_pill.add_css_class("cp-cloud-link-pill");
+    let (pill_class, dot_class) = match snapshot.cloud_sync_link_status {
+        CloudSyncLinkStatus::Connected => ("cp-status-success", "cp-status-dot-online"),
+        CloudSyncLinkStatus::Reconnecting => ("cp-status-warn", "cp-status-dot-warn"),
+        CloudSyncLinkStatus::FallbackToLan => ("cp-status-info", "cp-status-dot-info"),
+        CloudSyncLinkStatus::Inactive => ("cp-status-neutral", "cp-status-dot-offline"),
+    };
+    link_pill.add_css_class(pill_class);
+    link_pill.set_valign(gtk4::Align::Center);
+
+    let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    dot.add_css_class(dot_class);
+    dot.set_valign(gtk4::Align::Center);
+    link_pill.append(&dot);
+
+    let status_lbl = gtk4::Label::new(Some(
+        &ctrl.translate(&snapshot.cloud_sync_link_status_i18n_key),
+    ));
+    status_lbl.set_single_line_mode(true);
+    link_pill.append(&status_lbl);
+    link_row.append(&link_pill);
+    outer.append(&link_row);
+
+    // Cloud storage usage dashboard & history retention
     if snapshot.quota_storage_bytes > 0 {
+        outer.append(&row_divider(0));
+        let storage_col = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+
+        let storage_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let storage_lbl = gtk4::Label::new(Some(&ctrl.translate("account_cloud_storage")));
+        storage_lbl.add_css_class("cp-row-subtitle");
+        storage_lbl.set_xalign(0.0);
+        storage_lbl.set_hexpand(true);
+        storage_header.append(&storage_lbl);
+
+        if let Some(usage) = snapshot.storage_usage_label.as_deref()
+            && !usage.is_empty()
+        {
+            let usage_lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(usage)));
+            usage_lbl.add_css_class("cp-row-subtitle");
+            usage_lbl.set_valign(gtk4::Align::Center);
+            storage_header.append(&usage_lbl);
+        }
+        storage_col.append(&storage_header);
+
+        let ratio = snapshot.storage_usage_ratio.clamp(0.0, 1.0);
         let bar = gtk4::ProgressBar::new();
         bar.add_css_class("cp-account-storage-bar");
-        bar.set_fraction(snapshot.storage_usage_ratio.clamp(0.0, 1.0));
-        outer.append(&bar);
+        if ratio >= 0.95 {
+            bar.add_css_class("cp-error");
+        } else if ratio >= 0.80 {
+            bar.add_css_class("cp-warn");
+        }
+        bar.set_fraction(ratio);
+        storage_col.append(&bar);
+
+        if snapshot.quota_retention_days > 0 {
+            let days_str = snapshot.quota_retention_days.to_string();
+            let retention_lbl = gtk4::Label::new(Some(&ctrl.translate_arg(
+                "account_cloud_retention_days",
+                "days",
+                &days_str,
+            )));
+            retention_lbl.add_css_class("cp-muted");
+            retention_lbl.set_xalign(0.0);
+            storage_col.append(&retention_lbl);
+        }
+
+        outer.append(&storage_col);
     }
 
     outer.upcast()
+}
+
+fn cloud_plan_subtitle(
+    ctrl: &MainWindowController,
+    snapshot: &crosspaste_ui_core::AccountSnapshot,
+) -> String {
+    if !snapshot.has_cloud_entitlement {
+        return ctrl.translate("account_cloud_free_desc");
+    }
+    if snapshot.plan == AccountCloudPlan::CloudLifetime {
+        return ctrl.translate("account_cloud_lifetime_active");
+    }
+    let mut parts = Vec::new();
+    if let Some(days) = snapshot.entitlement_remaining_days {
+        parts.push(ctrl.translate_arg("account_cloud_days_remaining", "days", &days.to_string()));
+    }
+    if let Some(date) = snapshot
+        .entitlement_ends_at_date
+        .as_deref()
+        .filter(|d| !d.is_empty())
+    {
+        parts.push(ctrl.translate_arg("account_cloud_active_until", "date", date));
+    }
+    parts.join(" · ")
+}
+
+fn build_cloud_sync_settings_card(
+    ctrl: &Rc<MainWindowController>,
+    snapshot: &crosspaste_ui_core::AccountSnapshot,
+    settings: &SettingsSnapshot,
+    palette: &crosspaste_ui_core::ThemePalette,
+) -> gtk4::Widget {
+    let entitled = snapshot.has_cloud_entitlement;
+    let cloud_active = entitled && settings.enable_cloud_sync;
+    let opts = SettingRowOptions {
+        is_small: true,
+        subtitle_max_lines: 2,
+        ..SettingRowOptions::small()
+    };
+
+    let mut rows: Vec<gtk4::Widget> = Vec::with_capacity(4);
+
+    // 1. Master Cloud Clipboard Sync switch
+    {
+        let c = ctrl.clone();
+        rows.push(setting_switch_item_with_options(
+            Some((CrossPasteIcon::Cloud, palette.icon_colors.blue)),
+            &ctrl.translate("cloud_sync_enable"),
+            Some(&ctrl.translate("cloud_sync_enable_desc")),
+            settings.enable_cloud_sync,
+            entitled,
+            opts,
+            Box::new(move |v| {
+                c.update_settings_patch(SettingsPatch {
+                    enable_cloud_sync: Some(v),
+                    ..Default::default()
+                });
+            }),
+        ));
+    }
+
+    // 2. Always back up to cloud history
+    {
+        let c = ctrl.clone();
+        rows.push(setting_switch_item_with_options(
+            Some((CrossPasteIcon::Archive, palette.icon_colors.indigo)),
+            &ctrl.translate("cloud_sync_always_backup"),
+            Some(&ctrl.translate("cloud_sync_always_backup_desc")),
+            settings.enable_cloud_history_backup,
+            cloud_active,
+            opts,
+            Box::new(move |v| {
+                c.update_settings_patch(SettingsPatch {
+                    enable_cloud_history_backup: Some(v),
+                    ..Default::default()
+                });
+            }),
+        ));
+    }
+
+    // 3. Auto-download original images
+    {
+        let c = ctrl.clone();
+        rows.push(setting_switch_item_with_options(
+            Some((CrossPasteIcon::Image, palette.icon_colors.green)),
+            &ctrl.translate("cloud_sync_auto_download_original"),
+            Some(&ctrl.translate("cloud_sync_auto_download_original_desc")),
+            settings.auto_download_cloud_original_image,
+            cloud_active,
+            opts,
+            Box::new(move |v| {
+                c.update_settings_patch(SettingsPatch {
+                    auto_download_cloud_original_image: Some(v),
+                    ..Default::default()
+                });
+            }),
+        ));
+    }
+
+    // 4. Auto-upload max size (1..=100 MB)
+    {
+        let c = ctrl.clone();
+        let initial_mib = settings.cloud_auto_upload_max_size_mib.clamp(
+            MIN_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB,
+            MAX_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB,
+        );
+        let (counter, handle) = setting_counter_control(
+            initial_mib,
+            MIN_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB,
+            Some(MAX_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB),
+            1,
+            "MB",
+            cloud_active,
+            Rc::new(move |v| {
+                let clamped = v.clamp(
+                    MIN_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB,
+                    MAX_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB,
+                );
+                c.update_settings_patch(SettingsPatch {
+                    cloud_auto_upload_max_size_mib: Some(clamped),
+                    ..Default::default()
+                });
+            }),
+        );
+        ctrl.register_account_counters(ActiveAccountCounters {
+            cloud_auto_upload_max_size: handle,
+        });
+        let row = setting_list_item_with_options(
+            Some((CrossPasteIcon::Upload, palette.icon_colors.amber)),
+            &ctrl.translate("cloud_sync_auto_upload_max_size"),
+            Some(&ctrl.translate("cloud_sync_auto_upload_max_size_desc")),
+            Some(counter.upcast()),
+            false,
+            opts,
+            None,
+        );
+        if !cloud_active {
+            row.set_opacity(0.60);
+        }
+        rows.push(row);
+    }
+
+    setting_section_card(rows, DIVIDER_INSET_NORMAL).upcast()
 }
 
 fn build_device_row(

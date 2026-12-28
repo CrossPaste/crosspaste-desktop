@@ -29,8 +29,33 @@ internal sealed partial class PasteCardControl
         return (state & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
     }
 
+    private bool IsInsideCloudOriginalButton(object? originalSource)
+    {
+        if (_cloudOriginalButton is null || originalSource is not DependencyObject current)
+        {
+            return false;
+        }
+        while (current is not null)
+        {
+            if (ReferenceEquals(current, _cloudOriginalButton))
+            {
+                return true;
+            }
+            if (ReferenceEquals(current, _rootGrid))
+            {
+                return false;
+            }
+            current = VisualTreeHelper.GetParent(current);
+        }
+        return false;
+    }
+
     private void Card_PointerPressed(object sender, PointerRoutedEventArgs e)
     {
+        if (IsInsideCloudOriginalButton(e.OriginalSource))
+        {
+            return;
+        }
         var point = e.GetCurrentPoint(_cardContainer);
         var props = point.Properties;
         var isShiftPressed = (e.KeyModifiers & VirtualKeyModifiers.Shift) != 0;
@@ -48,7 +73,7 @@ internal sealed partial class PasteCardControl
 
     private void Card_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
-        if (_isEditingTitle || _lastPressWasShift || IsShiftCurrentlyDown())
+        if (_isEditingTitle || _lastPressWasShift || IsShiftCurrentlyDown() || IsInsideCloudOriginalButton(e.OriginalSource))
         {
             return;
         }
@@ -514,6 +539,13 @@ internal sealed partial class PasteCardControl
                     AddMenuItem(flyout, _localeStore.T("edit"), () => _callbacks.OnEdit(_card.Id));
                     break;
                 case PasteKind.Image:
+                    if (_card.CloudOriginalPending && !_isDownloadingOriginal)
+                    {
+                        AddMenuItem(
+                            flyout,
+                            _localeStore.T("cloud_download_original_full"),
+                            () => _callbacks.OnDownloadOriginal(_card.Id));
+                    }
                     AddMenuItem(flyout, _localeStore.T("edit"), () => _callbacks.OnOpen(_card.Id));
                     break;
                 case PasteKind.Color:

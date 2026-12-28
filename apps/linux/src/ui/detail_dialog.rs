@@ -44,6 +44,45 @@ const MIN_ANIMATION_FRAME_MS: u64 = 20;
 
 pub type TranslateArgFn = Rc<dyn Fn(&str, &str, &str) -> String>;
 
+/// Live widget handle for the inline cloud original image download banner inside the Paste Detail dialog.
+pub struct DetailCloudBannerHandle {
+    label: glib::WeakRef<gtk4::Label>,
+    button: glib::WeakRef<gtk4::Button>,
+    progress_bar: glib::WeakRef<gtk4::ProgressBar>,
+    download_label: String,
+    downloading_label: String,
+}
+
+impl DetailCloudBannerHandle {
+    pub fn sync(&self, is_downloading: bool, progress: Option<f32>) {
+        let active = is_downloading || progress.is_some();
+        if let Some(btn) = self.button.upgrade() {
+            btn.set_sensitive(!active);
+            btn.set_visible(!active);
+        }
+        if let Some(lbl) = self.label.upgrade() {
+            if active {
+                if let Some(p) = progress {
+                    let pct = (p.clamp(0.0, 1.0) * 100.0).round() as u32;
+                    lbl.set_text(&format!("{} ({pct}%)", self.downloading_label));
+                } else {
+                    lbl.set_text(&sanitize_for_gtk_label(&self.downloading_label));
+                }
+            } else {
+                lbl.set_text(&sanitize_for_gtk_label(&self.download_label));
+            }
+        }
+        if let Some(bar) = self.progress_bar.upgrade() {
+            if let Some(p) = progress {
+                bar.set_fraction(f64::from(p.clamp(0.0, 1.0)));
+                bar.set_visible(true);
+            } else {
+                bar.set_visible(false);
+            }
+        }
+    }
+}
+
 /// Callbacks wired from `ShellController` into the Paste Detail dialog.
 #[derive(Clone)]
 pub struct PasteDetailCallbacks {
@@ -51,6 +90,7 @@ pub struct PasteDetailCallbacks {
     pub on_paste: Rc<dyn Fn(i64)>,
     pub on_paste_primary: Rc<dyn Fn(i64)>,
     pub on_delete: Rc<dyn Fn(i64)>,
+    pub on_download_original: Rc<dyn Fn(i64)>,
     pub on_toggle_tag: Rc<dyn Fn(i64, i64)>,
     pub on_open_url: Rc<dyn Fn(String)>,
     pub on_closed: Rc<dyn Fn()>,
@@ -64,16 +104,19 @@ pub struct PasteDetailInput<'a> {
     pub palette: ThemePalette,
     pub relative_time: Option<&'a str>,
     pub all_tags: &'a [PasteTagViewModel],
+    pub is_downloading_original: bool,
+    pub download_progress: Option<f32>,
     pub cached_source_icon: Option<&'a CachedSourceIcon>,
     pub cached_image: Option<&'a CachedCardImage>,
 }
 
-/// Opens the full Paste Detail dialog transient to `parent` and returns the created `gtk4::Window`.
+/// Opens the full Paste Detail dialog transient to `parent` and returns the created `gtk4::Window`
+/// plus an optional live handle to its cloud original-image download banner.
 pub fn open_paste_detail_dialog(
     parent: &impl IsA<gtk4::Window>,
     input: PasteDetailInput<'_>,
     callbacks: PasteDetailCallbacks,
-) -> gtk4::Window {
+) -> (gtk4::Window, Option<DetailCloudBannerHandle>) {
     let detail = input.detail;
     let paste_id = detail.id;
     let kind_label = (callbacks.translate)(kind_i18n_key(detail.kind));
@@ -242,8 +285,10 @@ pub fn open_paste_detail_dialog(
     content_wrap.set_margin_end(16);
 
     let anim_timer_slot: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-    let body_widget = build_detail_body(
+    let (body_widget, cloud_banner) = build_detail_body(
         detail,
+        input.is_downloading_original,
+        input.download_progress,
         input.cached_image,
         &callbacks,
         &anim_timer_slot,
@@ -387,39 +432,94 @@ pub fn open_paste_detail_dialog(
 
     dlg.set_child(Some(&root));
     dlg.present();
-    dlg
+    (dlg, cloud_banner)
 }
 
 fn build_detail_body(
     detail: &PasteDetailViewModel,
+    is_downloading_original: bool,
+    download_progress: Option<f32>,
     cached_image: Option<&CachedCardImage>,
     callbacks: &PasteDetailCallbacks,
     anim_timer_slot: &Rc<RefCell<Option<glib::SourceId>>>,
     dlg: &gtk4::Window,
-) -> gtk4::Widget {
+) -> (gtk4::Widget, Option<DetailCloudBannerHandle>) {
     match detail.kind {
-        PasteKind::Image => {
-            build_image_detail_body(detail, cached_image, callbacks, anim_timer_slot, dlg)
-        }
-        PasteKind::File => build_file_detail_body(detail, callbacks),
-        PasteKind::Color => build_color_detail_body(detail),
-        PasteKind::Url => build_url_detail_body(detail, callbacks),
+        PasteKind::Image => build_image_detail_body(
+            detail,
+            is_downloading_original,
+            download_progress,
+            cached_image,
+            callbacks,
+            anim_timer_slot,
+            dlg,
+        ),
+        PasteKind::File => (build_file_detail_body(detail, callbacks), None),
+        PasteKind::Color => (build_color_detail_body(detail), None),
+        PasteKind::Url => (build_url_detail_body(detail, callbacks), None),
         PasteKind::Text | PasteKind::Html | PasteKind::Rtf | PasteKind::Unknown => {
-            build_text_detail_body(detail, callbacks)
+            (build_text_detail_body(detail, callbacks), None)
         }
     }
 }
 
 fn build_image_detail_body(
     detail: &PasteDetailViewModel,
+    is_downloading_original: bool,
+    download_progress: Option<f32>,
     cached_image: Option<&CachedCardImage>,
     callbacks: &PasteDetailCallbacks,
     anim_timer_slot: &Rc<RefCell<Option<glib::SourceId>>>,
     dlg: &gtk4::Window,
-) -> gtk4::Widget {
+) -> (gtk4::Widget, Option<DetailCloudBannerHandle>) {
     let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     vbox.set_hexpand(true);
     vbox.set_vexpand(true);
+
+    let cloud_banner = if detail.cloud_original_pending {
+        let banner = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        banner.add_css_class("cp-detail-cloud-banner");
+
+        let top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        top_row.set_valign(gtk4::Align::Center);
+        top_row.append(&icon_image(CrossPasteIcon::Cloud, 16));
+
+        let download_label = (callbacks.translate)("cloud_download_original_full");
+        let downloading_label = (callbacks.translate)("cloud_downloading_original");
+        let lbl = gtk4::Label::new(Some(&sanitize_for_gtk_label(&download_label)));
+        lbl.set_xalign(0.0);
+        lbl.set_hexpand(true);
+        lbl.set_ellipsize(pango::EllipsizeMode::End);
+        top_row.append(&lbl);
+
+        let dl_btn = gtk4::Button::with_label(&download_label);
+        dl_btn.add_css_class("cp-primary-btn");
+        dl_btn.set_valign(gtk4::Align::Center);
+        let on_download = callbacks.on_download_original.clone();
+        let pid = detail.id;
+        dl_btn.connect_clicked(move |_| on_download(pid));
+        top_row.append(&dl_btn);
+
+        banner.append(&top_row);
+
+        let progress_bar = gtk4::ProgressBar::new();
+        progress_bar.add_css_class("cp-account-storage-bar");
+        progress_bar.set_visible(false);
+        banner.append(&progress_bar);
+
+        let handle = DetailCloudBannerHandle {
+            label: lbl.downgrade(),
+            button: dl_btn.downgrade(),
+            progress_bar: progress_bar.downgrade(),
+            download_label,
+            downloading_label,
+        };
+        handle.sync(is_downloading_original, download_progress);
+        vbox.append(&banner);
+        Some(handle)
+    } else {
+        None
+    };
 
     let fallback_path = detail
         .image_path
@@ -523,7 +623,7 @@ fn build_image_detail_body(
         vbox.append(&list);
     }
 
-    vbox.upcast()
+    (vbox.upcast(), cloud_banner)
 }
 
 fn build_image_preview_surface() -> (gtk4::Overlay, gtk4::Picture) {

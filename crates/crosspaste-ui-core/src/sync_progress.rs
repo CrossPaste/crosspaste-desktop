@@ -9,10 +9,14 @@
 //!   flood the FFI bridge or UI main actor while always converging on the latest state.
 //! - Cooperative cancellation on both per-handle `cancel()` / `Drop` and `AppHost::shutdown()`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crosspaste_app::sync::cloud::{
+    CloudTransferDirection, CloudTransferStateSnapshot, CloudTransferStateTracker,
+};
 use crosspaste_app::sync::progress::{PasteSyncProgressEntry, PasteSyncProgressManager};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -82,9 +86,11 @@ impl Drop for SyncProgressSubscriptionHandle {
     }
 }
 
-/// Presentation-layer facade over [`PasteSyncProgressManager`].
+/// Presentation-layer facade over [`PasteSyncProgressManager`] and optional
+/// [`CloudTransferStateTracker`] download progress.
 pub struct SyncProgressService {
     manager: Arc<PasteSyncProgressManager>,
+    cloud_transfer_state: Option<Arc<CloudTransferStateTracker>>,
     runtime: Handle,
     host_cancel_tx: watch::Sender<bool>,
     throttle: Duration,
@@ -95,10 +101,21 @@ impl SyncProgressService {
         let (host_cancel_tx, _) = watch::channel(false);
         Self {
             manager,
+            cloud_transfer_state: None,
             runtime,
             host_cancel_tx,
             throttle: PROGRESS_COALESCE_INTERVAL,
         }
+    }
+
+    /// Attaches [`CloudTransferStateTracker`] so active cloud blob downloads (both `LOADING`
+    /// files and on-demand original images) merge seamlessly into [`SyncProgressSnapshot`].
+    pub fn with_cloud_transfer_state(
+        mut self,
+        cloud_transfer_state: Arc<CloudTransferStateTracker>,
+    ) -> Self {
+        self.cloud_transfer_state = Some(cloud_transfer_state);
+        self
     }
 
     #[cfg(test)]
@@ -109,9 +126,13 @@ impl SyncProgressService {
 
     /// Returns the current ordered list of active sync transfer progress items.
     pub fn current_snapshot(&self) -> SyncProgressSnapshot {
+        let cloud = self
+            .cloud_transfer_state
+            .as_ref()
+            .map(|tracker| tracker.snapshot());
         SyncProgressSnapshot {
             revision: 1,
-            items: map_entries(&self.manager.snapshot()),
+            items: merge_entries(&self.manager.snapshot(), cloud.as_ref()),
         }
     }
 
@@ -132,6 +153,7 @@ impl SyncProgressService {
         }
 
         let manager = self.manager.clone();
+        let cloud_tracker = self.cloud_transfer_state.clone();
         let throttle = self.throttle;
         let cancelled_for_task = cancelled.clone();
         let host_cancel_rx_for_handle = host_cancel_rx.clone();
@@ -140,7 +162,12 @@ impl SyncProgressService {
             // Subscribe before reading the initial snapshot so a transfer starting concurrently
             // with subscription setup is never missed.
             let mut change_rx = manager.subscribe();
-            let initial = map_entries(&change_rx.borrow_and_update());
+            let mut cloud_rx = cloud_tracker.as_ref().map(|t| t.subscribe_state());
+            let initial = {
+                let lan = change_rx.borrow_and_update().clone();
+                let cloud = cloud_rx.as_mut().map(|rx| rx.borrow_and_update().clone());
+                merge_entries(&lan, cloud.as_ref())
+            };
 
             if cancelled_for_task.load(Ordering::SeqCst) || *host_cancel_rx.borrow() {
                 return;
@@ -168,7 +195,7 @@ impl SyncProgressService {
 
             let mut flush_deadline: Option<tokio::time::Instant> = None;
             loop {
-                tokio::select! {
+                let next_candidate = tokio::select! {
                     biased;
                     _ = wait_cancelled(&mut cancel_rx) => {
                         break;
@@ -184,36 +211,26 @@ impl SyncProgressService {
                         {
                             break;
                         }
-                        let next = map_entries(&change_rx.borrow_and_update());
-                        if next == last_delivered {
-                            flush_deadline = None;
+                        let lan = change_rx.borrow_and_update().clone();
+                        let cloud = cloud_rx.as_ref().map(|rx| rx.borrow().clone());
+                        Some((merge_entries(&lan, cloud.as_ref()), false))
+                    }
+                    cloud_changed = async {
+                        match cloud_rx.as_mut() {
+                            Some(rx) => rx.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if cloud_changed.is_err() {
+                            cloud_rx = None;
                             continue;
                         }
-                        let now = tokio::time::Instant::now();
-                        if should_emit_immediately(&last_delivered, &next, last_emit, now, throttle) {
-                            flush_deadline = None;
-                            revision = revision.wrapping_add(1);
-                            last_delivered = next.clone();
-                            last_emit = now;
-                            if !dispatch_listener_blocking(
-                                &listener,
-                                &cancelled_for_task,
-                                &mut cancel_rx,
-                                &mut host_cancel_rx,
-                                move |l| {
-                                    l.on_snapshot(SyncProgressSnapshot {
-                                        revision,
-                                        items: next,
-                                    });
-                                },
-                            )
-                            .await
-                            {
-                                break;
-                            }
-                        } else if flush_deadline.is_none() {
-                            flush_deadline = Some(last_emit + throttle);
+                        if cancelled_for_task.load(Ordering::SeqCst) || *host_cancel_rx.borrow() {
+                            break;
                         }
+                        let lan = change_rx.borrow().clone();
+                        let cloud = cloud_rx.as_mut().map(|rx| rx.borrow_and_update().clone());
+                        Some((merge_entries(&lan, cloud.as_ref()), false))
                     }
                     _ = async {
                         if let Some(deadline) = flush_deadline {
@@ -226,29 +243,45 @@ impl SyncProgressService {
                         if cancelled_for_task.load(Ordering::SeqCst) || *host_cancel_rx.borrow() {
                             break;
                         }
-                        let next = map_entries(&change_rx.borrow_and_update());
-                        if next != last_delivered {
-                            revision = revision.wrapping_add(1);
-                            last_delivered = next.clone();
-                            last_emit = tokio::time::Instant::now();
-                            if !dispatch_listener_blocking(
-                                &listener,
-                                &cancelled_for_task,
-                                &mut cancel_rx,
-                                &mut host_cancel_rx,
-                                move |l| {
-                                    l.on_snapshot(SyncProgressSnapshot {
-                                        revision,
-                                        items: next,
-                                    });
-                                },
-                            )
-                            .await
-                            {
-                                break;
-                            }
-                        }
+                        let lan = change_rx.borrow().clone();
+                        let cloud = cloud_rx.as_ref().map(|rx| rx.borrow().clone());
+                        Some((merge_entries(&lan, cloud.as_ref()), true))
                     }
+                };
+
+                let Some((next, force_flush)) = next_candidate else {
+                    continue;
+                };
+                if next == last_delivered {
+                    flush_deadline = None;
+                    continue;
+                }
+                let now = tokio::time::Instant::now();
+                if force_flush
+                    || should_emit_immediately(&last_delivered, &next, last_emit, now, throttle)
+                {
+                    flush_deadline = None;
+                    revision = revision.wrapping_add(1);
+                    last_delivered = next.clone();
+                    last_emit = now;
+                    if !dispatch_listener_blocking(
+                        &listener,
+                        &cancelled_for_task,
+                        &mut cancel_rx,
+                        &mut host_cancel_rx,
+                        move |l| {
+                            l.on_snapshot(SyncProgressSnapshot {
+                                revision,
+                                items: next,
+                            });
+                        },
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                } else if flush_deadline.is_none() {
+                    flush_deadline = Some(last_emit + throttle);
                 }
             }
         });
@@ -266,11 +299,37 @@ impl SyncProgressService {
     }
 }
 
-fn map_entries(entries: &[PasteSyncProgressEntry]) -> Vec<PasteSyncProgressItem> {
-    entries
-        .iter()
-        .copied()
-        .map(PasteSyncProgressItem::from)
+fn merge_entries(
+    lan_entries: &[PasteSyncProgressEntry],
+    cloud_state: Option<&CloudTransferStateSnapshot>,
+) -> Vec<PasteSyncProgressItem> {
+    let mut by_paste_id: BTreeMap<i64, f32> = BTreeMap::new();
+    for entry in lan_entries {
+        let item = PasteSyncProgressItem::from(*entry);
+        by_paste_id.insert(item.paste_id, item.progress);
+    }
+    if let Some(cloud) = cloud_state {
+        for transfer in cloud.active_transfers.values() {
+            if transfer.direction != CloudTransferDirection::Download {
+                continue;
+            }
+            let Some(paste_id) = transfer.local_paste_id else {
+                continue;
+            };
+            let fraction = transfer.fraction();
+            by_paste_id
+                .entry(paste_id)
+                .and_modify(|existing| {
+                    if fraction > *existing {
+                        *existing = fraction;
+                    }
+                })
+                .or_insert(fraction);
+        }
+    }
+    by_paste_id
+        .into_iter()
+        .map(|(paste_id, progress)| PasteSyncProgressItem { paste_id, progress })
         .collect()
 }
 
@@ -415,5 +474,52 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn merges_cloud_download_progress_and_ignores_uploads() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let manager = Arc::new(PasteSyncProgressManager::new());
+        let cloud_tracker = Arc::new(CloudTransferStateTracker::new());
+        let service = SyncProgressService::new(manager, rt.handle().clone())
+            .with_cloud_transfer_state(cloud_tracker.clone())
+            .with_throttle(Duration::from_millis(10));
+
+        let listener = Arc::new(CollectingListener::new());
+        let handle = service.subscribe(listener.clone());
+        listener.wait_until(Duration::from_secs(2), |s| !s.is_empty());
+
+        // Uploads must not appear as card download progress.
+        cloud_tracker.report_progress(
+            "upload-1",
+            Some(201),
+            CloudTransferDirection::Upload,
+            50,
+            100,
+        );
+        assert!(service.current_snapshot().items.is_empty());
+
+        // Downloads with a local_paste_id appear immediately and update through completion.
+        cloud_tracker.report_progress(
+            "download-1",
+            Some(202),
+            CloudTransferDirection::Download,
+            25,
+            100,
+        );
+        let snaps = listener.wait_until(Duration::from_secs(2), |s| {
+            s.last()
+                .and_then(|snap| snap.items.first())
+                .is_some_and(|item| item.paste_id == 202 && (item.progress - 0.25).abs() < 1e-6)
+        });
+        assert_eq!(snaps.last().unwrap().items.len(), 1);
+
+        cloud_tracker.finish_transfer("download-1");
+        let snaps = listener.wait_until(Duration::from_secs(2), |s| {
+            s.len() >= 3 && s.last().is_some_and(|snap| snap.items.is_empty())
+        });
+        assert!(snaps.last().unwrap().items.is_empty());
+
+        handle.cancel();
     }
 }

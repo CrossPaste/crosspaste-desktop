@@ -85,6 +85,7 @@ pub(crate) fn assert_xvfb_search_window_layout_and_scrollbar() {
         on_extract_text: Rc::new(|_| {}),
         on_run_plugin: Rc::new(|_, _, _| {}),
         on_delete: Rc::new(|_| {}),
+        on_download_original: Rc::new(|_| {}),
         on_rename_title: Rc::new(|_, _| {}),
         on_title_edit_ended: Rc::new(|| {}),
         on_toggle_paste_tag: Rc::new(|_, _| {}),
@@ -128,6 +129,7 @@ pub(crate) fn assert_xvfb_search_window_layout_and_scrollbar() {
             favorite: false,
             is_remote: false,
             is_loading: false,
+            cloud_original_pending: false,
         };
         let render_ctx = CardRenderContext {
             card: &card,
@@ -139,6 +141,7 @@ pub(crate) fn assert_xvfb_search_window_layout_and_scrollbar() {
             palette,
             relative_time_text: Some("just now"),
             sync_progress: None,
+            is_downloading_original: false,
             cached_image: None,
             cached_source_icon: None,
             cached_file_meta: None,
@@ -794,6 +797,7 @@ pub(crate) fn assert_xvfb_search_window_layout_and_scrollbar() {
             palette,
             relative_time_text: Some("just now"),
             sync_progress: None,
+            is_downloading_original: false,
             cached_image: None,
             cached_source_icon: None,
             cached_file_meta: None,

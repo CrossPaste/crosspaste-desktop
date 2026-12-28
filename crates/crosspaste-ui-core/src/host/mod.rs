@@ -151,10 +151,10 @@ impl AppHost {
             localization.clone(),
             runtime.clone(),
         );
-        let sync_progress = Arc::new(SyncProgressService::new(
-            app.sync_progress().clone(),
-            runtime.clone(),
-        ));
+        let sync_progress = Arc::new(
+            SyncProgressService::new(app.sync_progress().clone(), runtime.clone())
+                .with_cloud_transfer_state(app.cloud_transfer_state().clone()),
+        );
         let shortcuts = Arc::new(ShortcutsService::new(
             app.shortcut_keys_manager().clone(),
             runtime.clone(),
@@ -180,8 +180,13 @@ impl AppHost {
             network_profile.clone(),
             runtime.clone(),
         );
-        let account = AccountService::new(
+        let account = AccountService::new_with_cloud_sync(
             app.cloud_session().clone(),
+            Some(app_instance_id.clone()),
+            Some(app.cloud_sync_coordinator().cloud_link().clone()),
+            Some(app.config_manager().clone()),
+            Some(app.sync_manager().clone()),
+            Some(app.cloud_transfer_state().clone()),
             localization.clone(),
             notifications.clone(),
             runtime.clone(),
@@ -292,9 +297,23 @@ impl AppHost {
             Some(
                 runtime
                     .spawn(async move {
+                        let mut last_toast_by_code: std::collections::HashMap<
+                            &'static str,
+                            Instant,
+                        > = std::collections::HashMap::new();
+                        let cooldown = std::time::Duration::from_secs(15);
                         loop {
                             match rx.recv().await {
                                 Ok(notice) => {
+                                    let now = Instant::now();
+                                    let code = notice.error_code();
+                                    if last_toast_by_code
+                                        .get(code)
+                                        .is_some_and(|prev| now.duration_since(*prev) < cooldown)
+                                    {
+                                        continue;
+                                    }
+                                    last_toast_by_code.insert(code, now);
                                     let title = i18n.translate(notice.i18n_key(), &[]);
                                     toasts.send(
                                         title,

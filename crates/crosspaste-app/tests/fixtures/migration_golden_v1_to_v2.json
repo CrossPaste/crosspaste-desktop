@@ -49,6 +49,7 @@
           "enableCloudSync": true,
           "enableCloudHistoryBackup": false,
           "autoDownloadCloudOriginalImage": true,
+          "cloudAutoUploadMaxSizeMib": 25,
           "contentTypes": {
             "text": true,
             "url": true,
@@ -280,6 +281,7 @@
           "enableCloudSync": true,
           "enableCloudHistoryBackup": false,
           "autoDownloadCloudOriginalImage": true,
+          "cloudAutoUploadMaxSizeMib": 25,
           "contentTypes": {
             "text": false,
             "url": false,
@@ -425,6 +427,7 @@
           "enableCloudSync": true,
           "enableCloudHistoryBackup": false,
           "autoDownloadCloudOriginalImage": true,
+          "cloudAutoUploadMaxSizeMib": 25,
           "contentTypes": {
             "text": true,
             "url": true,

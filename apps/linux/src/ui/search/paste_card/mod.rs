@@ -83,6 +83,7 @@ pub struct CardCallbacks {
     pub on_extract_text: Rc<dyn Fn(i64)>,
     pub on_run_plugin: RunPluginFn,
     pub on_delete: Rc<dyn Fn(i64)>,
+    pub on_download_original: Rc<dyn Fn(i64)>,
     pub on_rename_title: Rc<dyn Fn(i64, String)>,
     pub on_title_edit_ended: Rc<dyn Fn()>,
     pub on_toggle_paste_tag: Rc<dyn Fn(i64, i64)>,
@@ -107,6 +108,7 @@ pub struct CardRenderContext<'a> {
     pub palette: ThemePalette,
     pub relative_time_text: Option<&'a str>,
     pub sync_progress: Option<f32>,
+    pub is_downloading_original: bool,
     pub cached_image: Option<Option<&'a CachedCardImage>>,
     pub cached_source_icon: Option<&'a CachedSourceIcon>,
     pub cached_file_meta: Option<&'a FileCardMeta>,
@@ -133,6 +135,103 @@ enum CardMediaSlot {
     },
 }
 
+/// Interactive on-demand cloud original image download pill mounted on image cards when
+/// `cloud_original_pending` is true.
+pub struct CloudOriginalDownloadControl {
+    button: gtk4::Button,
+    label: gtk4::Label,
+    progress_bar: gtk4::ProgressBar,
+    download_label: String,
+    downloading_label: String,
+    is_downloading: Cell<bool>,
+}
+
+impl CloudOriginalDownloadControl {
+    pub(super) fn new(
+        paste_id: i64,
+        is_downloading: bool,
+        progress: Option<f32>,
+        callbacks: &CardCallbacks,
+    ) -> Self {
+        let download_label = (callbacks.translate)("cloud_download_original");
+        let downloading_label = (callbacks.translate)("cloud_downloading_original");
+        let tooltip = (callbacks.translate)("cloud_download_original_full");
+
+        let button = gtk4::Button::new();
+        button.add_css_class("cp-cloud-original-btn");
+        button.set_halign(gtk4::Align::Start);
+        button.set_valign(gtk4::Align::Start);
+        button.set_margin_top(12);
+        button.set_margin_start(12);
+        button.set_focusable(false);
+        button.set_tooltip_text(Some(&sanitize_for_gtk_label(&tooltip)));
+
+        let outer = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        row.set_valign(gtk4::Align::Center);
+        row.append(&icon_image(CrossPasteIcon::Download, 12));
+
+        let label = gtk4::Label::new(Some(&sanitize_for_gtk_label(&download_label)));
+        label.set_single_line_mode(true);
+        row.append(&label);
+        outer.append(&row);
+
+        let progress_bar = gtk4::ProgressBar::new();
+        progress_bar.add_css_class("cp-cloud-original-progress");
+        progress_bar.set_visible(false);
+        outer.append(&progress_bar);
+
+        button.set_child(Some(&outer));
+
+        let on_download = callbacks.on_download_original.clone();
+        button.connect_clicked(move |_| {
+            on_download(paste_id);
+        });
+
+        let control = Self {
+            button,
+            label,
+            progress_bar,
+            download_label,
+            downloading_label,
+            is_downloading: Cell::new(false),
+        };
+        control.sync(is_downloading, progress);
+        control
+    }
+
+    pub fn widget(&self) -> &gtk4::Button {
+        &self.button
+    }
+
+    pub fn is_downloading(&self) -> bool {
+        self.is_downloading.get()
+    }
+
+    pub fn sync(&self, is_downloading: bool, progress: Option<f32>) {
+        let active = is_downloading || progress.is_some();
+        self.is_downloading.set(active);
+        self.button.set_sensitive(!active);
+        if active {
+            if let Some(p) = progress {
+                let clamped = p.clamp(0.0, 1.0);
+                let pct = (clamped * 100.0).round() as u32;
+                self.label.set_text(&format!("{pct}%"));
+                self.progress_bar.set_fraction(f64::from(clamped));
+                self.progress_bar.set_visible(true);
+            } else {
+                self.label
+                    .set_text(&sanitize_for_gtk_label(&self.downloading_label));
+                self.progress_bar.set_visible(false);
+            }
+        } else {
+            self.label
+                .set_text(&sanitize_for_gtk_label(&self.download_label));
+            self.progress_bar.set_visible(false);
+        }
+    }
+}
+
 /// Handle returned for each rendered card so the strip can cheaply toggle selection border,
 /// Top-9 badge visibility, live sync progress, in-place media slots, viewport animation state,
 /// and container-level hit-tested pointer/DnD interactions without rebuilding the card widget tree.
@@ -145,6 +244,7 @@ pub struct RenderedCardHandle {
     pub progress_fill: Option<gtk4::Box>,
     pub progress_track: Option<gtk4::Box>,
     pub shimmer_bar: Option<gtk4::Box>,
+    pub cloud_original_control: Option<CloudOriginalDownloadControl>,
     pub card_size: i32,
     header_box: Option<gtk4::Box>,
     header_css_provider: RefCell<Option<gtk4::CssProvider>>,
@@ -197,6 +297,18 @@ impl RenderedCardHandle {
                     shimmer.set_visible(true);
                 }
             }
+        }
+    }
+
+    pub fn is_downloading_original(&self) -> bool {
+        self.cloud_original_control
+            .as_ref()
+            .is_some_and(CloudOriginalDownloadControl::is_downloading)
+    }
+
+    pub fn update_cloud_original_state(&self, is_downloading: bool, progress: Option<f32>) {
+        if let Some(ctrl) = &self.cloud_original_control {
+            ctrl.sync(is_downloading, progress);
         }
     }
 
@@ -454,6 +566,7 @@ pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
     let mut progress_fill = None;
     let mut progress_track = None;
     let mut shimmer_bar = None;
+    let mut cloud_original_control = None;
     let mut header_box = None;
     let mut header_css_provider = None;
     let mut header_time_label = None;
@@ -499,6 +612,7 @@ pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
         media_slot = body_parts.media_slot;
         anim_paintable = body_parts.anim_paintable;
         loading_spinner = body_parts.loading_spinner;
+        cloud_original_control = body_parts.cloud_original_control;
 
         overlay.add_overlay(&card_col);
         overlay.set_measure_overlay(&card_col, false);
@@ -548,6 +662,7 @@ pub fn build_paste_card(ctx: &CardRenderContext<'_>) -> RenderedCardHandle {
         progress_fill,
         progress_track,
         shimmer_bar,
+        cloud_original_control,
         card_size: metrics.card_size,
         header_box,
         header_css_provider: RefCell::new(header_css_provider),

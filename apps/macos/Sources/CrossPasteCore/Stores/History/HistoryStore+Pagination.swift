@@ -182,6 +182,7 @@ extension HistoryStore {
             itemRemovalRevision &+= 1
         }
         refreshRelativeTimes()
+        refreshActiveDetailIfCloudOriginalUpgraded(fromUpdatedItems: items)
 
         if let spec = effect.startTailRefresh, let host {
             let request = TailRefreshRequest(
@@ -364,6 +365,7 @@ extension HistoryStore {
                     self.itemRemovalRevision &+= 1
                 }
                 self.refreshRelativeTimes()
+                self.refreshActiveDetailIfCloudOriginalUpgraded(fromUpdatedItems: self.items)
 
                 if effect.shouldTriggerLoadMore {
                     self.loadMoreIfNeeded()

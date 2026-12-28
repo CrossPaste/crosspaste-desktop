@@ -246,6 +246,7 @@ public sealed partial class MainWindow
                 showTop9: showTop9,
                 relativeTime: _historyStore.GetRelativeTimeLabel(item.Id),
                 syncProgress: _historyStore.GetSyncProgress(item.Id),
+                isDownloadingOriginal: _historyStore.IsDownloadingOriginal(item.Id),
                 isPanelVisible: _isPanelVisible,
                 fontUri: fontUri,
                 forceRebind: forceRebind || newlyMounted);

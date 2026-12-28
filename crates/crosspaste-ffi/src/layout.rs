@@ -427,6 +427,11 @@ pub fn crosspaste_tutorial_url(locale_code: String) -> String {
     ui::crosspaste_tutorial_url(&locale_code)
 }
 
+#[uniffi::export]
+pub fn crosspaste_cloud_subscription_url(locale_code: String) -> Option<String> {
+    ui::crosspaste_cloud_subscription_url(&locale_code)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
 pub struct UiScrollbarMetrics {
     pub is_scrollable: bool,
