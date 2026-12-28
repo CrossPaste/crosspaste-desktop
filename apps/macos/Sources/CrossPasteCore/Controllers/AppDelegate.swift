@@ -411,9 +411,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
                         self.markFirstLaunchCompleted()
                     }
                 )
-                if !isFirstLaunch {
-                    panelController.showPanel()
-                }
             }
 
         case let .alreadyRunning(runningPid):

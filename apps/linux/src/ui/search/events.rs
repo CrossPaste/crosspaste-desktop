@@ -775,16 +775,15 @@ impl ShellController {
                 }
                 // First-launch onboarding: open Main Window once on brand-new installs.
                 let is_first_launch = self.shell_coordinator.is_first_launch();
-                if is_first_launch
+                if self.allow_first_launch_main_window
+                    && is_first_launch
                     && !self.first_launch_completed.replace(true)
                     && let Some(mw) = self.main_window.borrow().as_ref().cloned()
                 {
                     mw.set_first_launch_completed(true);
-                    if !self.start_minimized {
-                        mw.show_route(MainWindowRoute::Devices, MainWindowTrigger::User, None);
-                    }
+                    mw.show_route(MainWindowRoute::Devices, MainWindowTrigger::System, None);
                 }
-                if !self.start_minimized || self.window.is_visible() {
+                if self.window.is_visible() {
                     self.attach_history();
                 }
                 self.start_periodic_update_checks();

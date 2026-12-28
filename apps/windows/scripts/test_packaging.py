@@ -264,6 +264,7 @@ class WindowsPackagingConfigTests(unittest.TestCase):
             "uap3": "http://schemas.microsoft.com/appx/manifest/uap/windows10/3",
             "uap7": "http://schemas.microsoft.com/appx/manifest/uap/windows10/7",
             "uap8": "http://schemas.microsoft.com/appx/manifest/uap/windows10/8",
+            "desktop": "http://schemas.microsoft.com/appx/manifest/desktop/windows10",
             "desktop2": "http://schemas.microsoft.com/appx/manifest/desktop/windows10/2",
             "rescap": "http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities",
         }
@@ -292,6 +293,16 @@ class WindowsPackagingConfigTests(unittest.TestCase):
 
         code_page = apps[0].find("uap7:Properties/uap8:ActiveCodePage", ns)
         self.assertEqual(code_page.text, "UTF-8")
+
+        startup_ext = apps[0].find("m:Extensions/desktop:Extension[@Category='windows.startupTask']", ns)
+        self.assertIsNotNone(startup_ext)
+        self.assertEqual(startup_ext.attrib["Executable"], "CrossPaste.exe")
+        self.assertEqual(startup_ext.attrib["EntryPoint"], "Windows.FullTrustApplication")
+        startup_task = startup_ext.find("desktop:StartupTask", ns)
+        self.assertIsNotNone(startup_task)
+        self.assertEqual(startup_task.attrib["TaskId"], "CrossPasteStartupTask")
+        self.assertEqual(startup_task.attrib["Enabled"], "true")
+        self.assertEqual(startup_task.attrib["DisplayName"], "CrossPaste")
 
         protocol = apps[0].find("m:Extensions/uap:Extension[@Category='windows.protocol']/uap:Protocol", ns)
         self.assertIsNotNone(protocol)
