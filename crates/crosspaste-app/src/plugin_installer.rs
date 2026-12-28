@@ -700,6 +700,17 @@ impl OfficialPluginManager {
         result
     }
 
+    /// Runs one-time cleanup of stale dot-prefixed staging/trash directories left behind by a
+    /// prior crashed process before any install or uninstall creates live working directories.
+    async fn ensure_stale_cleanup(&self) {
+        let plugins_dir = self.repository.plugins_directory();
+        self.stale_cleanup
+            .get_or_init(|| async move {
+                cleanup_stale_installer_dirs(&plugins_dir);
+            })
+            .await;
+    }
+
     /// Stops any running service instance for `plugin_id`, removes its directory and SQLite
     /// state, and reloads [`PluginRepository`].
     pub async fn uninstall(
@@ -707,15 +718,23 @@ impl OfficialPluginManager {
         plugin_id: &str,
         expected_directory: Option<&Path>,
     ) -> Result<Vec<LocalPlugin>, PluginInstallError> {
-        {
-            let active = self
+        let _op_guard = {
+            let mut active = self
                 .active_cancels
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if active.contains_key(plugin_id) {
                 return Err(PluginInstallError::AlreadyInProgress);
             }
-        }
+            let (tx, _rx) = watch::channel(false);
+            active.insert(plugin_id.to_owned(), tx);
+            ActiveOperationGuard {
+                active_cancels: self.active_cancels.clone(),
+                plugin_id: plugin_id.to_owned(),
+            }
+        };
+
+        self.ensure_stale_cleanup().await;
 
         let updated = uninstall_plugin_by_id(
             &self.repository,
@@ -745,18 +764,8 @@ impl OfficialPluginManager {
             },
         );
 
+        self.ensure_stale_cleanup().await;
         let plugins_dir = self.repository.plugins_directory();
-        // Run stale staging/trash cleanup strictly once before any install allocates a live
-        // staging directory, preventing concurrent installs of different plugins from deleting
-        // each other's active `archive.part` directories.
-        self.stale_cleanup
-            .get_or_init(|| {
-                let dir = plugins_dir.clone();
-                async move {
-                    cleanup_stale_installer_dirs(&dir);
-                }
-            })
-            .await;
 
         // Always fetch fresh manifest metadata before downloading so installs/updates never use
         // stale URLs or stale checksums.
@@ -1619,5 +1628,112 @@ mod tests {
         ));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn first_operation_uninstall_overlapping_with_first_install_preserves_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(ConfigManager::for_user_dir(
+            dir.path(),
+            AppConfig::default(),
+        ));
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let dao = Arc::new(PluginStateDao::new(db.clone()));
+        let provider = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let env = PluginEnvironment::desktop_default(
+            Platform {
+                name: Platform::MACOS.to_owned(),
+                arch: "aarch64".to_owned(),
+                bit_mode: 64,
+                version: "15".to_owned(),
+            },
+            "3.0.1",
+        );
+        let repo = Arc::new(PluginRepository::with_requirement_checker(
+            env,
+            dao.clone(),
+            provider.clone(),
+            Arc::new(|_| Vec::new()),
+        ));
+        let supervisor = Arc::new(ServicePluginSupervisor::new(
+            repo.clone(),
+            Arc::new(PluginSessionRegistry::new()),
+            provider,
+        ));
+
+        // Pre-populate an already-installed plugin and a stale staging directory on disk BEFORE
+        // creating `OfficialPluginManager` (simulating app restart where uninstall is the first
+        // operation).
+        let plugins_dir = repo.plugins_directory();
+        let installed_dir = plugins_dir.join("com.crosspaste.mouse");
+        fs::create_dir_all(installed_dir.join("CrossMouse.app/Contents/MacOS")).unwrap();
+        fs::write(
+            installed_dir.join("CrossMouse.app/Contents/MacOS/crossmouse"),
+            b"real-binary-bytes",
+        )
+        .unwrap();
+        fs::write(
+            installed_dir.join("manifest.json"),
+            r#"{
+                "id": "com.crosspaste.mouse",
+                "version": "0.1.0",
+                "minAppVersion": "3.0.1",
+                "name": { "en": "CrossMouse" },
+                "runtime": "service",
+                "capabilities": ["devices.read"],
+                "platforms": { "macos": { "command": ["./CrossMouse.app/Contents/MacOS/crossmouse"] } }
+            }"#,
+        )
+        .unwrap();
+        let stale_dir = plugins_dir.join(".crosspaste-staging-stale-previous-run");
+        fs::create_dir_all(&stale_dir).unwrap();
+
+        repo.persist_official_state("com.crosspaste.mouse", "0.1.0", false, None)
+            .await
+            .unwrap();
+        assert_eq!(repo.reload().await.len(), 1);
+
+        // Inject SQLite delete failure so uninstall must roll back from its backup copy.
+        db.connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_uninstall_delete BEFORE DELETE ON PluginStateEntity \
+                 BEGIN SELECT RAISE(ABORT, 'injected uninstall delete failure'); END;",
+            )
+            .unwrap();
+
+        let manager = OfficialPluginManager::with_transport(
+            "http://127.0.0.1:9/release-manifest.json",
+            Arc::new(HttpOfficialPluginTransport::new(cfg)),
+            repo.clone(),
+            supervisor,
+            PluginArchiveLimits::default(),
+        );
+
+        let m1 = manager.clone();
+        let dir_for_uninstall = installed_dir.clone();
+        let m2 = manager.clone();
+        let m3 = manager.clone();
+        let (uninstall_res, _other_install_res, _same_install_res) = tokio::join!(
+            m1.uninstall("com.crosspaste.mouse", Some(&dir_for_uninstall)),
+            m2.install_or_update("com.crosspaste.second"),
+            m3.install_or_update("com.crosspaste.mouse"),
+        );
+
+        assert!(matches!(uninstall_res, Err(PluginInstallError::Io(_))));
+        assert!(
+            !stale_dir.exists(),
+            "stale staging dir from prior run must still be cleaned up once"
+        );
+        assert_eq!(
+            fs::read(installed_dir.join("CrossMouse.app/Contents/MacOS/crossmouse")).unwrap(),
+            b"real-binary-bytes",
+            "uninstall rollback must restore original plugin files even when overlapping with first install"
+        );
+        assert_eq!(repo.reload().await.len(), 1);
+        assert!(!dao.get_all().unwrap().is_empty());
+
+        db.connection()
+            .execute_batch("DROP TRIGGER fail_uninstall_delete;")
+            .unwrap();
     }
 }

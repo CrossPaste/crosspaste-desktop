@@ -1222,20 +1222,20 @@ pub async fn uninstall_plugin_by_id(
         .pause_directory(&target_dir, ShutdownReason::Disabled)
         .await;
 
-    // Move out of live visibility first (atomic on same mount), keeping trash intact until SQLite
-    // deletion commits so we can cleanly restore on DB failure.
-    let trash_dir = plugins_dir.join(format!("{TRASH_DIR_PREFIX}{}", Uuid::new_v4()));
-    if let Err(err) = rename_with_retry(&target_dir, &trash_dir) {
+    // Move out of live visibility first (atomic on same mount), using the backup prefix so
+    // stale-staging cleanup never touches an in-flight rollback copy before SQLite commits.
+    let rollback_dir = plugins_dir.join(format!("{BACKUP_DIR_PREFIX}{}", Uuid::new_v4()));
+    if let Err(err) = rename_with_retry(&target_dir, &rollback_dir) {
         supervisor.resume_directory(&target_dir).await;
         return Err(err);
     }
 
     if let Err(err) = repository.delete_plugin_state(plugin_id).await {
         tracing::warn!(%err, plugin_id, "Failed to remove SQLite state for uninstalled plugin; restoring directory");
-        if let Err(restore_err) = rename_with_retry(&trash_dir, &target_dir) {
+        if let Err(restore_err) = rename_with_retry(&rollback_dir, &target_dir) {
             tracing::error!(
                 %restore_err,
-                trash = %trash_dir.display(),
+                backup = %rollback_dir.display(),
                 "Failed to restore plugin directory after SQLite uninstall failure"
             );
         }
@@ -1244,7 +1244,7 @@ pub async fn uninstall_plugin_by_id(
         return Err(PluginInstallError::Io(err));
     }
 
-    let _ = fs::remove_dir_all(&trash_dir);
+    let _ = fs::remove_dir_all(&rollback_dir);
     let updated = repository.reload().await;
     supervisor.resume_directory(&target_dir).await;
     Ok(updated)
