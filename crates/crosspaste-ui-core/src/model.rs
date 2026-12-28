@@ -120,6 +120,9 @@ pub struct PasteCardViewModel {
     pub favorite: bool,
     pub is_remote: bool,
     pub is_loading: bool,
+    /// `true` when this item is an image card currently displaying a cloud inline thumbnail whose
+    /// full-resolution original blob has not yet been downloaded locally.
+    pub cloud_original_pending: bool,
 }
 
 impl PasteCardViewModel {
@@ -299,6 +302,7 @@ impl PasteCardViewModel {
             favorite: paste.favorite,
             is_remote: paste.remote,
             is_loading: paste.paste_state == paste_state::LOADING,
+            cloud_original_pending: paste.is_cloud_original_pending(),
         }
     }
 }
@@ -345,6 +349,8 @@ pub struct PasteDetailViewModel {
     pub size_bytes: i64,
     pub favorite: bool,
     pub is_remote: bool,
+    /// `true` when this image item currently holds a cloud thumbnail pending full original download.
+    pub cloud_original_pending: bool,
     pub tag_ids: Vec<i64>,
 }
 
@@ -478,6 +484,7 @@ impl PasteDetailViewModel {
             size_bytes: paste.size,
             favorite: paste.favorite,
             is_remote: paste.remote,
+            cloud_original_pending: paste.is_cloud_original_pending(),
             tag_ids,
         }
     }

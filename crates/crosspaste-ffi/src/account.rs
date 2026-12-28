@@ -23,6 +23,79 @@ impl From<ui::AccountCloudPlan> for AccountCloudPlan {
     }
 }
 
+impl From<AccountCloudPlan> for ui::AccountCloudPlan {
+    fn from(plan: AccountCloudPlan) -> Self {
+        match plan {
+            AccountCloudPlan::None => Self::None,
+            AccountCloudPlan::CloudMonthly => Self::CloudMonthly,
+            AccountCloudPlan::CloudYearly => Self::CloudYearly,
+            AccountCloudPlan::CloudLifetime => Self::CloudLifetime,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CloudSyncLinkStatus {
+    Inactive,
+    Connected,
+    Reconnecting,
+    FallbackToLan,
+}
+
+impl From<ui::CloudSyncLinkStatus> for CloudSyncLinkStatus {
+    fn from(status: ui::CloudSyncLinkStatus) -> Self {
+        match status {
+            ui::CloudSyncLinkStatus::Inactive => Self::Inactive,
+            ui::CloudSyncLinkStatus::Connected => Self::Connected,
+            ui::CloudSyncLinkStatus::Reconnecting => Self::Reconnecting,
+            ui::CloudSyncLinkStatus::FallbackToLan => Self::FallbackToLan,
+        }
+    }
+}
+
+impl From<CloudSyncLinkStatus> for ui::CloudSyncLinkStatus {
+    fn from(status: CloudSyncLinkStatus) -> Self {
+        match status {
+            CloudSyncLinkStatus::Inactive => Self::Inactive,
+            CloudSyncLinkStatus::Connected => Self::Connected,
+            CloudSyncLinkStatus::Reconnecting => Self::Reconnecting,
+            CloudSyncLinkStatus::FallbackToLan => Self::FallbackToLan,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CloudSyncAlertKind {
+    QuotaExceeded,
+    SubscriptionRequired,
+}
+
+impl From<ui::CloudSyncAlertKind> for CloudSyncAlertKind {
+    fn from(kind: ui::CloudSyncAlertKind) -> Self {
+        match kind {
+            ui::CloudSyncAlertKind::QuotaExceeded => Self::QuotaExceeded,
+            ui::CloudSyncAlertKind::SubscriptionRequired => Self::SubscriptionRequired,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CloudSyncAlertViewModel {
+    pub kind: CloudSyncAlertKind,
+    pub i18n_key: String,
+    pub detail_message: Option<String>,
+}
+
+impl From<ui::CloudSyncAlertViewModel> for CloudSyncAlertViewModel {
+    fn from(value: ui::CloudSyncAlertViewModel) -> Self {
+        Self {
+            kind: value.kind.into(),
+            i18n_key: value.i18n_key,
+            detail_message: value.detail_message,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct AccountIdentityViewModel {
     pub provider: String,
@@ -75,11 +148,19 @@ pub struct AccountSnapshot {
     pub avatar_initial: Option<String>,
     pub plan: AccountCloudPlan,
     pub plan_i18n_key: String,
+    pub has_cloud_entitlement: bool,
     pub entitlement_ends_at_date: Option<String>,
+    pub entitlement_remaining_days: Option<i32>,
     pub used_bytes: i64,
     pub quota_storage_bytes: i64,
+    pub quota_retention_days: i32,
+    pub quota_max_item_bytes: i64,
     pub storage_usage_label: Option<String>,
     pub storage_usage_ratio: f64,
+    pub cloud_sync_link_status: CloudSyncLinkStatus,
+    pub cloud_sync_link_status_i18n_key: String,
+    pub subscription_action_i18n_key: Option<String>,
+    pub cloud_sync_alert: Option<CloudSyncAlertViewModel>,
     pub removed_from_account: bool,
     pub identities: Vec<AccountIdentityViewModel>,
     pub can_delete_account: bool,
@@ -101,11 +182,19 @@ impl From<ui::AccountSnapshot> for AccountSnapshot {
             avatar_initial: value.avatar_initial,
             plan: value.plan.into(),
             plan_i18n_key: value.plan_i18n_key,
+            has_cloud_entitlement: value.has_cloud_entitlement,
             entitlement_ends_at_date: value.entitlement_ends_at_date,
+            entitlement_remaining_days: value.entitlement_remaining_days,
             used_bytes: value.used_bytes,
             quota_storage_bytes: value.quota_storage_bytes,
+            quota_retention_days: value.quota_retention_days,
+            quota_max_item_bytes: value.quota_max_item_bytes,
             storage_usage_label: value.storage_usage_label,
             storage_usage_ratio: value.storage_usage_ratio,
+            cloud_sync_link_status: value.cloud_sync_link_status.into(),
+            cloud_sync_link_status_i18n_key: value.cloud_sync_link_status_i18n_key,
+            subscription_action_i18n_key: value.subscription_action_i18n_key,
+            cloud_sync_alert: value.cloud_sync_alert.map(Into::into),
             removed_from_account: value.removed_from_account,
             identities: value.identities.into_iter().map(Into::into).collect(),
             can_delete_account: value.can_delete_account,
@@ -201,4 +290,14 @@ pub fn account_sanitize_email_code(raw: String) -> String {
 #[uniffi::export]
 pub fn account_is_valid_email_code(code: String) -> bool {
     ui::account_is_valid_email_code(&code)
+}
+
+#[uniffi::export]
+pub fn cloud_sync_link_status_i18n_key(status: CloudSyncLinkStatus) -> String {
+    ui::cloud_sync_link_status_i18n_key(status.into()).to_owned()
+}
+
+#[uniffi::export]
+pub fn account_subscription_action_i18n_key(plan: AccountCloudPlan) -> Option<String> {
+    ui::account_subscription_action_i18n_key(plan.into()).map(str::to_owned)
 }

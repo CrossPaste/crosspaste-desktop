@@ -469,6 +469,11 @@ impl AppShellCoordinator {
             .sync_paste_to_device(paste_id, target_app_instance_id)
     }
 
+    pub fn ensure_cloud_original_image_loaded(&self, paste_id: i64) -> Result<bool, UiError> {
+        self.require_host()?
+            .ensure_cloud_original_image_loaded(paste_id)
+    }
+
     // ========================================================================
     // Devices & Pairing v3 / QR
     // ========================================================================
@@ -752,6 +757,10 @@ impl AppShellCoordinator {
 
     pub fn account_dismiss_removed_notice(&self) -> Result<(), UiError> {
         self.require_host()?.account_dismiss_removed_notice()
+    }
+
+    pub fn account_dismiss_cloud_sync_alert(&self) -> Result<(), UiError> {
+        self.require_host()?.account_dismiss_cloud_sync_alert()
     }
 
     pub fn account_check_session_if_due(&self) -> Result<(), UiError> {

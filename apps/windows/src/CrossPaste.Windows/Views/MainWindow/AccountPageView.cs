@@ -6,6 +6,8 @@ using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
+using Windows.System;
 
 namespace CrossPaste.Windows;
 
@@ -53,6 +55,7 @@ internal sealed partial class AccountPageView : Grid
         Children.Add(_scrollViewer);
 
         _accountStore.StateChanged += OnAccountStateChanged;
+        _settingsStore.SettingsChanged += OnSettingsChanged;
 
         if (_accountStore.Snapshot.SignedIn)
         {
@@ -79,7 +82,17 @@ internal sealed partial class AccountPageView : Grid
         }
         _detached = true;
         _accountStore.StateChanged -= OnAccountStateChanged;
+        _settingsStore.SettingsChanged -= OnSettingsChanged;
         _accountStore.OnAccountPageDisappear();
+    }
+
+    private void OnSettingsChanged(SettingsSnapshot _)
+    {
+        if (_detached || !_accountStore.Snapshot.SignedIn)
+        {
+            return;
+        }
+        RebuildLayout();
     }
 
     private void OnAccountStateChanged()
@@ -125,6 +138,12 @@ internal sealed partial class AccountPageView : Grid
             Padding = new Thickness(16, 0, 16, 16),
         };
 
+        // 0. Non-intrusive inline cloud sync alert (413 quota exceeded / 402 subscription required)
+        if (snapshot.CloudSyncAlert is { } alert)
+        {
+            root.Children.Add(BuildCloudSyncAlertBanner(snapshot, alert, fontFamily));
+        }
+
         // 1. Sign-in methods
         root.Children.Add(BuildSectionHeader(_localeStore.T("account_sign_in_methods"), fontFamily, topMargin: 8));
 
@@ -139,9 +158,25 @@ internal sealed partial class AccountPageView : Grid
         }
         root.Children.Add(BuildSectionCard(identitiesPanel));
 
-        // 2. Cloud plan & storage usage
+        // 2. Cloud plan, real-time sync link & storage dashboard
         root.Children.Add(BuildSectionHeader(_localeStore.T("account_cloud_plan"), fontFamily, topMargin: 16));
         root.Children.Add(BuildSectionCard(BuildCloudPlanContent(snapshot, fontFamily)));
+
+        // 2b. Cloud sync settings
+        root.Children.Add(BuildSectionHeader(_localeStore.T("cloud_sync_settings"), fontFamily, topMargin: 16));
+        root.Children.Add(BuildSectionCard(BuildCloudSyncSettingsContent(snapshot, _settingsStore.Snapshot, fontFamily)));
+        if (!snapshot.HasCloudEntitlement)
+        {
+            root.Children.Add(new TextBlock
+            {
+                Text = _localeStore.T("cloud_sync_requires_subscription"),
+                FontFamily = fontFamily,
+                FontSize = 12,
+                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(6, 4, 6, 0),
+            });
+        }
 
         // 3. Active devices
         var devicesHeaderTitle = snapshot.Devices.Length == 0
@@ -410,15 +445,128 @@ internal sealed partial class AccountPageView : Grid
         return grid;
     }
 
+    private Border BuildCloudSyncAlertBanner(
+        AccountSnapshot snapshot,
+        CloudSyncAlertViewModel alert,
+        FontFamily fontFamily)
+    {
+        var (bgArgb, fgArgb) = alert.Kind == CloudSyncAlertKind.QuotaExceeded
+            ? (_palette.Scheme.ErrorContainer, _palette.Scheme.OnErrorContainer)
+            : (_palette.Warning.Container, _palette.Warning.OnContainer);
+        var fgBrush = ThemeBrushHelper.BrushFromArgb(fgArgb);
+
+        var grid = new Grid
+        {
+            ColumnSpacing = 10,
+            Padding = new Thickness(14, 12, 10, 12),
+        };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var icon = new CrossPasteIconView
+        {
+            Icon = CrossPasteIcon.WarningFilled,
+            IconSize = 18,
+            Foreground = fgBrush,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 2, 0, 0),
+        };
+        Grid.SetColumn(icon, 0);
+        grid.Children.Add(icon);
+
+        var textStack = new StackPanel { Orientation = Orientation.Vertical, Spacing = 4 };
+        textStack.Children.Add(new TextBlock
+        {
+            Text = _localeStore.T(alert.I18nKey),
+            FontFamily = fontFamily,
+            FontSize = 13,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = fgBrush,
+            TextWrapping = TextWrapping.Wrap,
+        });
+        if (!string.IsNullOrWhiteSpace(alert.DetailMessage))
+        {
+            textStack.Children.Add(new TextBlock
+            {
+                Text = alert.DetailMessage,
+                FontFamily = fontFamily,
+                FontSize = 12,
+                Foreground = ThemeBrushHelper.BrushFromArgb(fgArgb, 0.80),
+                TextWrapping = TextWrapping.Wrap,
+            });
+        }
+        if (!string.IsNullOrEmpty(snapshot.SubscriptionActionI18nKey))
+        {
+            var actionBtn = new Button
+            {
+                Padding = new Thickness(10, 4, 10, 4),
+                MinHeight = 26,
+                Margin = new Thickness(0, 4, 0, 0),
+                CornerRadius = new CornerRadius(13),
+                BorderThickness = new Thickness(0),
+                Background = ThemeBrushHelper.BrushFromArgb(fgArgb, 0.14),
+                Content = new TextBlock
+                {
+                    Text = _localeStore.T(snapshot.SubscriptionActionI18nKey),
+                    FontFamily = fontFamily,
+                    FontSize = 12,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = fgBrush,
+                },
+            };
+            actionBtn.Resources["ButtonBackgroundPointerOver"] = ThemeBrushHelper.BrushFromArgb(fgArgb, 0.22);
+            actionBtn.Resources["ButtonBackgroundPressed"] = ThemeBrushHelper.BrushFromArgb(fgArgb, 0.28);
+            actionBtn.Click += (_, _) => Win32Interop.OpenShellTarget(_accountStore.SubscriptionUrl());
+            textStack.Children.Add(actionBtn);
+        }
+        Grid.SetColumn(textStack, 1);
+        grid.Children.Add(textStack);
+
+        var dismissBtn = new Button
+        {
+            Width = 26,
+            Height = 26,
+            MinWidth = 26,
+            MinHeight = 26,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(13),
+            BorderThickness = new Thickness(0),
+            Background = new SolidColorBrush(Colors.Transparent),
+            VerticalAlignment = VerticalAlignment.Top,
+            Content = new CrossPasteIconView
+            {
+                Icon = CrossPasteIcon.Close,
+                IconSize = 14,
+                Foreground = ThemeBrushHelper.BrushFromArgb(fgArgb, 0.72),
+            },
+        };
+        dismissBtn.Resources["ButtonBackgroundPointerOver"] = ThemeBrushHelper.BrushFromArgb(fgArgb, 0.12);
+        dismissBtn.Resources["ButtonBackgroundPressed"] = ThemeBrushHelper.BrushFromArgb(fgArgb, 0.18);
+        ToolTipService.SetToolTip(dismissBtn, _localeStore.T("close"));
+        dismissBtn.Click += (_, _) => _accountStore.DismissCloudSyncAlert();
+        Grid.SetColumn(dismissBtn, 2);
+        grid.Children.Add(dismissBtn);
+
+        return new Border
+        {
+            Margin = new Thickness(0, 6, 0, 0),
+            CornerRadius = new CornerRadius(12),
+            Background = ThemeBrushHelper.BrushFromArgb(bgArgb),
+            Child = grid,
+        };
+    }
+
     private StackPanel BuildCloudPlanContent(AccountSnapshot snapshot, FontFamily fontFamily)
     {
         var outer = new StackPanel
         {
             Orientation = Orientation.Vertical,
-            Spacing = 8,
+            Spacing = 10,
             Padding = new Thickness(16, 12, 16, 12),
         };
 
+        // Plan header + CTA button
         var topRow = new Grid { ColumnSpacing = 12 };
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -456,39 +604,160 @@ internal sealed partial class AccountPageView : Grid
             FontWeight = FontWeights.Medium,
             Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface),
         });
-        if (!string.IsNullOrEmpty(snapshot.EntitlementEndsAtDate))
+        var subtitle = BuildCloudPlanSubtitle(snapshot);
+        if (!string.IsNullOrEmpty(subtitle))
         {
             textStack.Children.Add(new TextBlock
             {
-                Text = _localeStore.T("account_cloud_active_until", ("date", snapshot.EntitlementEndsAtDate)),
+                Text = subtitle,
                 FontFamily = fontFamily,
                 FontSize = 12,
                 Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
+                TextWrapping = TextWrapping.Wrap,
             });
         }
         Grid.SetColumn(textStack, 1);
         topRow.Children.Add(textStack);
 
-        if (!string.IsNullOrEmpty(snapshot.StorageUsageLabel))
+        if (!string.IsNullOrEmpty(snapshot.SubscriptionActionI18nKey))
         {
-            var usageText = new TextBlock
+            var isPrimary = !snapshot.HasCloudEntitlement;
+            var btnBg = isPrimary ? _palette.Scheme.Primary : _palette.Scheme.SecondaryContainer;
+            var btnFg = isPrimary ? _palette.Scheme.OnPrimary : _palette.Scheme.OnSecondaryContainer;
+            var ctaBtn = new Button
             {
-                Text = snapshot.StorageUsageLabel,
-                FontFamily = fontFamily,
-                FontSize = 12,
-                FontWeight = FontWeights.Medium,
-                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
+                Padding = new Thickness(12, 5, 12, 5),
+                MinHeight = 30,
+                CornerRadius = new CornerRadius(15),
+                BorderThickness = new Thickness(0),
                 VerticalAlignment = VerticalAlignment.Center,
+                Background = ThemeBrushHelper.BrushFromArgb(btnBg),
+                Content = new TextBlock
+                {
+                    Text = _localeStore.T(snapshot.SubscriptionActionI18nKey),
+                    FontFamily = fontFamily,
+                    FontSize = 12,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = ThemeBrushHelper.BrushFromArgb(btnFg),
+                },
             };
-            Grid.SetColumn(usageText, 2);
-            topRow.Children.Add(usageText);
+            ctaBtn.Resources["ButtonBackgroundPointerOver"] = ThemeBrushHelper.BrushFromArgb(btnBg, 0.88);
+            ctaBtn.Resources["ButtonBackgroundPressed"] = ThemeBrushHelper.BrushFromArgb(btnBg, 0.80);
+            ctaBtn.Click += (_, _) => Win32Interop.OpenShellTarget(_accountStore.SubscriptionUrl());
+            Grid.SetColumn(ctaBtn, 2);
+            topRow.Children.Add(ctaBtn);
         }
 
         outer.Children.Add(topRow);
 
+        // Real-time Sync Link status row
+        outer.Children.Add(new Border
+        {
+            Height = 1,
+            Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OutlineVariant, 0.45),
+        });
+
+        var linkRow = new Grid { ColumnSpacing = 8 };
+        linkRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        linkRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var linkLabel = new TextBlock
+        {
+            Text = _localeStore.T("cloud_sync_link_status"),
+            FontFamily = fontFamily,
+            FontSize = 12,
+            Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(linkLabel, 0);
+        linkRow.Children.Add(linkLabel);
+
+        var (pillBg, pillFg, dotColor) = snapshot.CloudSyncLinkStatus switch
+        {
+            CloudSyncLinkStatus.Connected => (_palette.Success.Container, _palette.Success.OnContainer, _palette.Success.Color),
+            CloudSyncLinkStatus.Reconnecting => (_palette.Warning.Container, _palette.Warning.OnContainer, _palette.Warning.Color),
+            CloudSyncLinkStatus.FallbackToLan => (_palette.Info.Container, _palette.Info.OnContainer, _palette.Info.Color),
+            _ => (_palette.Scheme.SurfaceContainerHigh, _palette.Scheme.OnSurfaceVariant, _palette.Scheme.OnSurfaceVariant),
+        };
+        var pillStack = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        pillStack.Children.Add(new Ellipse
+        {
+            Width = 7,
+            Height = 7,
+            Fill = ThemeBrushHelper.BrushFromArgb(dotColor),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        pillStack.Children.Add(new TextBlock
+        {
+            Text = _localeStore.T(snapshot.CloudSyncLinkStatusI18nKey),
+            FontFamily = fontFamily,
+            FontSize = 11,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = ThemeBrushHelper.BrushFromArgb(pillFg),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        var linkPill = new Border
+        {
+            Padding = new Thickness(10, 3, 10, 3),
+            CornerRadius = new CornerRadius(12),
+            Background = ThemeBrushHelper.BrushFromArgb(pillBg),
+            Child = pillStack,
+        };
+        Grid.SetColumn(linkPill, 1);
+        linkRow.Children.Add(linkPill);
+        outer.Children.Add(linkRow);
+
+        // Cloud storage usage dashboard & history retention
         if (snapshot.QuotaStorageBytes > 0)
         {
+            outer.Children.Add(new Border
+            {
+                Height = 1,
+                Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OutlineVariant, 0.45),
+            });
+
+            var storageHeader = new Grid { ColumnSpacing = 8 };
+            storageHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            storageHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var storageTitle = new TextBlock
+            {
+                Text = _localeStore.T("account_cloud_storage"),
+                FontFamily = fontFamily,
+                FontSize = 12,
+                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            Grid.SetColumn(storageTitle, 0);
+            storageHeader.Children.Add(storageTitle);
+
+            if (!string.IsNullOrEmpty(snapshot.StorageUsageLabel))
+            {
+                var usageText = new TextBlock
+                {
+                    Text = snapshot.StorageUsageLabel,
+                    FontFamily = fontFamily,
+                    FontSize = 12,
+                    FontWeight = FontWeights.Medium,
+                    Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                Grid.SetColumn(usageText, 1);
+                storageHeader.Children.Add(usageText);
+            }
+            outer.Children.Add(storageHeader);
+
             var ratio = Math.Clamp(snapshot.StorageUsageRatio, 0.0, 1.0);
+            var barColor = ratio >= 0.95
+                ? _palette.Scheme.Error
+                : ratio >= 0.80
+                    ? _palette.Warning.Color
+                    : _palette.Scheme.Primary;
             var bar = new ProgressBar
             {
                 Minimum = 0.0,
@@ -496,13 +765,412 @@ internal sealed partial class AccountPageView : Grid
                 Value = ratio,
                 Height = 6,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
-                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary),
+                Foreground = ThemeBrushHelper.BrushFromArgb(barColor),
                 Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OutlineVariant, 0.45),
             };
             outer.Children.Add(bar);
+
+            if (snapshot.QuotaRetentionDays > 0)
+            {
+                outer.Children.Add(new TextBlock
+                {
+                    Text = _localeStore.T(
+                        "account_cloud_retention_days",
+                        ("days", snapshot.QuotaRetentionDays.ToString(System.Globalization.CultureInfo.InvariantCulture))),
+                    FontFamily = fontFamily,
+                    FontSize = 11,
+                    Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
+                });
+            }
         }
 
         return outer;
+    }
+
+    private string BuildCloudPlanSubtitle(AccountSnapshot snapshot)
+    {
+        if (!snapshot.HasCloudEntitlement)
+        {
+            return _localeStore.T("account_cloud_free_desc");
+        }
+        if (snapshot.Plan == AccountCloudPlan.CloudLifetime)
+        {
+            return _localeStore.T("account_cloud_lifetime_active");
+        }
+        var parts = new List<string>(2);
+        if (snapshot.EntitlementRemainingDays is int days)
+        {
+            parts.Add(_localeStore.T(
+                "account_cloud_days_remaining",
+                ("days", days.ToString(System.Globalization.CultureInfo.InvariantCulture))));
+        }
+        if (!string.IsNullOrEmpty(snapshot.EntitlementEndsAtDate))
+        {
+            parts.Add(_localeStore.T("account_cloud_active_until", ("date", snapshot.EntitlementEndsAtDate)));
+        }
+        return string.Join(" · ", parts);
+    }
+
+    private StackPanel BuildCloudSyncSettingsContent(
+        AccountSnapshot snapshot,
+        SettingsSnapshot settings,
+        FontFamily fontFamily)
+    {
+        var entitled = snapshot.HasCloudEntitlement;
+        var cloudActive = entitled && settings.EnableCloudSync;
+
+        var panel = new StackPanel { Orientation = Orientation.Vertical };
+
+        panel.Children.Add(BuildCloudSwitchRow(
+            icon: CrossPasteIcon.Cloud,
+            iconColor: _palette.IconColors.Blue,
+            title: _localeStore.T("cloud_sync_enable"),
+            subtitle: _localeStore.T("cloud_sync_enable_desc"),
+            isOn: settings.EnableCloudSync,
+            isEnabled: entitled,
+            fontFamily: fontFamily,
+            onToggled: v => _settingsStore.Update(new SettingsPatch(EnableCloudSync: v))));
+
+        panel.Children.Add(BuildRowDivider());
+        panel.Children.Add(BuildCloudSwitchRow(
+            icon: CrossPasteIcon.Archive,
+            iconColor: _palette.IconColors.Indigo,
+            title: _localeStore.T("cloud_sync_always_backup"),
+            subtitle: _localeStore.T("cloud_sync_always_backup_desc"),
+            isOn: settings.EnableCloudHistoryBackup,
+            isEnabled: cloudActive,
+            fontFamily: fontFamily,
+            onToggled: v => _settingsStore.Update(new SettingsPatch(EnableCloudHistoryBackup: v))));
+
+        panel.Children.Add(BuildRowDivider());
+        panel.Children.Add(BuildCloudSwitchRow(
+            icon: CrossPasteIcon.Image,
+            iconColor: _palette.IconColors.Green,
+            title: _localeStore.T("cloud_sync_auto_download_original"),
+            subtitle: _localeStore.T("cloud_sync_auto_download_original_desc"),
+            isOn: settings.AutoDownloadCloudOriginalImage,
+            isEnabled: cloudActive,
+            fontFamily: fontFamily,
+            onToggled: v => _settingsStore.Update(new SettingsPatch(AutoDownloadCloudOriginalImage: v))));
+
+        panel.Children.Add(BuildRowDivider());
+        panel.Children.Add(BuildCloudThresholdCounterRow(
+            value: Math.Clamp(
+                settings.CloudAutoUploadMaxSizeMib,
+                SyncSettingsSpec.MinCloudAutoUploadMaxSizeMib,
+                SyncSettingsSpec.MaxCloudAutoUploadMaxSizeMib),
+            isEnabled: cloudActive,
+            fontFamily: fontFamily,
+            onChanged: next => _settingsStore.Update(new SettingsPatch(CloudAutoUploadMaxSizeMib: next))));
+
+        return panel;
+    }
+
+    private Grid BuildCloudSwitchRow(
+        CrossPasteIcon icon,
+        IconColorPair iconColor,
+        string title,
+        string subtitle,
+        bool isOn,
+        bool isEnabled,
+        FontFamily fontFamily,
+        Action<bool> onToggled)
+    {
+        var grid = new Grid
+        {
+            Padding = new Thickness(16, 10, 16, 10),
+            ColumnSpacing = 12,
+            Opacity = isEnabled ? 1.0 : 0.55,
+        };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var badge = new Border
+        {
+            Width = 32,
+            Height = 32,
+            CornerRadius = new CornerRadius(8),
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = ThemeBrushHelper.BrushFromArgb(iconColor.BgColor),
+            Child = new CrossPasteIconView
+            {
+                Icon = icon,
+                IconSize = 18,
+                Foreground = ThemeBrushHelper.BrushFromArgb(iconColor.Color),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        };
+        Grid.SetColumn(badge, 0);
+        grid.Children.Add(badge);
+
+        var textStack = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Spacing = 2,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        textStack.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontFamily = fontFamily,
+            FontSize = 14,
+            FontWeight = FontWeights.Medium,
+            Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        textStack.Children.Add(new TextBlock
+        {
+            Text = subtitle,
+            FontFamily = fontFamily,
+            FontSize = 12,
+            Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        Grid.SetColumn(textStack, 1);
+        grid.Children.Add(textStack);
+
+        var toggle = new ToggleSwitch
+        {
+            IsOn = isOn,
+            IsEnabled = isEnabled,
+            OnContent = null,
+            OffContent = null,
+            MinWidth = 0,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        toggle.Toggled += (_, _) =>
+        {
+            if (toggle.IsOn != isOn)
+            {
+                onToggled(toggle.IsOn);
+            }
+        };
+        Grid.SetColumn(toggle, 2);
+        grid.Children.Add(toggle);
+
+        return grid;
+    }
+
+    private Grid BuildCloudThresholdCounterRow(
+        long value,
+        bool isEnabled,
+        FontFamily fontFamily,
+        Action<long> onChanged)
+    {
+        var grid = new Grid
+        {
+            Padding = new Thickness(16, 10, 16, 10),
+            ColumnSpacing = 12,
+            Opacity = isEnabled ? 1.0 : 0.55,
+        };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var badge = new Border
+        {
+            Width = 32,
+            Height = 32,
+            CornerRadius = new CornerRadius(8),
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = ThemeBrushHelper.BrushFromArgb(_palette.IconColors.Amber.BgColor),
+            Child = new CrossPasteIconView
+            {
+                Icon = CrossPasteIcon.Upload,
+                IconSize = 18,
+                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.IconColors.Amber.Color),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        };
+        Grid.SetColumn(badge, 0);
+        grid.Children.Add(badge);
+
+        var textStack = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Spacing = 2,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        textStack.Children.Add(new TextBlock
+        {
+            Text = _localeStore.T("cloud_sync_auto_upload_max_size"),
+            FontFamily = fontFamily,
+            FontSize = 14,
+            FontWeight = FontWeights.Medium,
+            Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        textStack.Children.Add(new TextBlock
+        {
+            Text = _localeStore.T("cloud_sync_auto_upload_max_size_desc"),
+            FontFamily = fontFamily,
+            FontSize = 12,
+            Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        Grid.SetColumn(textStack, 1);
+        grid.Children.Add(textStack);
+
+        var formattedValue = value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var counterTextBoxStyle = Application.Current.Resources["CrossPasteCounterTextBoxStyle"] as Style;
+        var inputBox = new TextBox
+        {
+            Style = counterTextBoxStyle,
+            Text = formattedValue,
+            IsEnabled = isEnabled,
+            FontFamily = fontFamily,
+            FontSize = 13,
+            MinWidth = 40,
+            MaxWidth = 64,
+            Height = 28,
+            MinHeight = 28,
+            Padding = new Thickness(6, 0, 2, 0),
+            BorderThickness = new Thickness(0),
+            Background = new SolidColorBrush(Colors.Transparent),
+            Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface),
+            TextAlignment = TextAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+        };
+
+        void CommitDraft()
+        {
+            if (SyncSettingsSpec.TryParseCounterValue(
+                inputBox.Text,
+                SyncSettingsSpec.MinCloudAutoUploadMaxSizeMib,
+                SyncSettingsSpec.MaxCloudAutoUploadMaxSizeMib,
+                out var parsed))
+            {
+                if (parsed != value)
+                {
+                    onChanged(parsed);
+                }
+                else
+                {
+                    inputBox.Text = formattedValue;
+                }
+            }
+            else
+            {
+                inputBox.Text = formattedValue;
+            }
+        }
+
+        inputBox.LostFocus += (_, _) => CommitDraft();
+        inputBox.KeyDown += (_, e) =>
+        {
+            if (e.Key == VirtualKey.Enter)
+            {
+                e.Handled = true;
+                CommitDraft();
+            }
+            else if (e.Key == VirtualKey.Escape)
+            {
+                e.Handled = true;
+                inputBox.Text = formattedValue;
+            }
+        };
+
+        var canDec = isEnabled && SyncSettingsSpec.CanDecrement(value, SyncSettingsSpec.MinCloudAutoUploadMaxSizeMib);
+        var minusBtn = new Button
+        {
+            Width = 28,
+            Height = 28,
+            MinWidth = 28,
+            MinHeight = 28,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(6, 0, 0, 6),
+            BorderThickness = new Thickness(0),
+            Background = new SolidColorBrush(Colors.Transparent),
+            IsEnabled = canDec,
+            Content = new CrossPasteIconView
+            {
+                Icon = CrossPasteIcon.Remove,
+                IconSize = 14,
+                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, canDec ? 1.0 : 0.38),
+            },
+        };
+        minusBtn.Click += (_, _) =>
+        {
+            var next = SyncSettingsSpec.StepCounterValue(
+                value,
+                -1,
+                SyncSettingsSpec.MinCloudAutoUploadMaxSizeMib,
+                SyncSettingsSpec.MaxCloudAutoUploadMaxSizeMib);
+            if (next != value)
+            {
+                onChanged(next);
+            }
+        };
+
+        var canInc = isEnabled && SyncSettingsSpec.CanIncrement(value, SyncSettingsSpec.MaxCloudAutoUploadMaxSizeMib);
+        var plusBtn = new Button
+        {
+            Width = 28,
+            Height = 28,
+            MinWidth = 28,
+            MinHeight = 28,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(0, 6, 6, 0),
+            BorderThickness = new Thickness(0),
+            Background = new SolidColorBrush(Colors.Transparent),
+            IsEnabled = canInc,
+            Content = new CrossPasteIconView
+            {
+                Icon = CrossPasteIcon.Add,
+                IconSize = 14,
+                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, canInc ? 1.0 : 0.38),
+            },
+        };
+        plusBtn.Click += (_, _) =>
+        {
+            var next = SyncSettingsSpec.StepCounterValue(
+                value,
+                1,
+                SyncSettingsSpec.MinCloudAutoUploadMaxSizeMib,
+                SyncSettingsSpec.MaxCloudAutoUploadMaxSizeMib);
+            if (next != value)
+            {
+                onChanged(next);
+            }
+        };
+
+        var unitText = new TextBlock
+        {
+            Text = "MB",
+            FontFamily = fontFamily,
+            FontSize = 12,
+            Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(2, 0, 6, 0),
+        };
+
+        var counterStack = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        counterStack.Children.Add(minusBtn);
+        counterStack.Children.Add(inputBox);
+        counterStack.Children.Add(unitText);
+        counterStack.Children.Add(plusBtn);
+
+        var counterBorder = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            BorderBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OutlineVariant),
+            Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Surface),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = counterStack,
+        };
+        Grid.SetColumn(counterBorder, 2);
+        grid.Children.Add(counterBorder);
+
+        return grid;
     }
 
     private Grid BuildDeviceRow(AccountDeviceViewModel device, bool refreshing, FontFamily fontFamily)

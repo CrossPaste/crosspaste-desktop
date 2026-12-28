@@ -837,3 +837,102 @@ fn sticky_groups_and_origin_resolution_work_for_cloud_and_dual_models() {
         None
     );
 }
+
+#[test]
+fn device_channel_badge_and_lan_controls_match_transport_channel() {
+    assert_eq!(
+        resolve_device_channel_badge(DeviceTransportChannel::Lan, false),
+        DeviceChannelBadgeKind::LanDirect
+    );
+    assert_eq!(
+        resolve_device_channel_badge(DeviceTransportChannel::Cloud, true),
+        DeviceChannelBadgeKind::CloudOnline
+    );
+    assert_eq!(
+        resolve_device_channel_badge(DeviceTransportChannel::Cloud, false),
+        DeviceChannelBadgeKind::CloudOffline
+    );
+    assert_eq!(
+        resolve_device_channel_badge(DeviceTransportChannel::Dual, false),
+        DeviceChannelBadgeKind::DualChannel
+    );
+    assert_eq!(
+        device_channel_badge_i18n_key(DeviceChannelBadgeKind::LanDirect),
+        "device_channel_lan_direct"
+    );
+    assert_eq!(
+        device_channel_badge_i18n_key(DeviceChannelBadgeKind::CloudOnline),
+        "device_channel_cloud_online"
+    );
+    assert_eq!(
+        device_channel_badge_i18n_key(DeviceChannelBadgeKind::CloudOffline),
+        "device_channel_cloud"
+    );
+    assert_eq!(
+        device_channel_badge_i18n_key(DeviceChannelBadgeKind::DualChannel),
+        "device_channel_dual"
+    );
+
+    let cloud_only = DeviceUiModel {
+        app_instance_id: "cloud-only".into(),
+        device_id: "d-cloud".into(),
+        device_name: "Phone".into(),
+        note_name: None,
+        display_name: "Phone".into(),
+        platform_kind: DevicePlatformKind::Iphone,
+        platform_display_name: "iPhone".into(),
+        platform_version: String::new(),
+        arch: String::new(),
+        channel: DeviceTransportChannel::Cloud,
+        online: true,
+        lan_online: false,
+        cloud_online: true,
+        allow_send: true,
+        allow_receive: true,
+        lan: None,
+        cloud: Some(DeviceCloudInfo {
+            cloud_device_id: "d-cloud".into(),
+            last_seen_at: 0,
+            is_owner: false,
+            allow_receive: true,
+        }),
+    };
+    assert!(!cloud_only.show_allow_send_control());
+    assert!(!cloud_only.show_lan_device_actions());
+    assert!(!cloud_only.is_lan_connecting());
+    assert_eq!(
+        cloud_only.channel_badge(),
+        DeviceChannelBadgeKind::CloudOnline
+    );
+
+    let dual_cloud_up_lan_connecting = DeviceUiModel {
+        channel: DeviceTransportChannel::Dual,
+        lan: Some(DeviceLanInfo {
+            user_name: "u".into(),
+            app_version: "3.0.0".into(),
+            connect_host_address: None,
+            port: 13129,
+            connect_state: DeviceConnectState::Connecting,
+            allow_send: true,
+            allow_receive: true,
+            version_relation: DeviceVersionRelation::EqualTo,
+            is_legacy_transport: false,
+        }),
+        ..cloud_only.clone()
+    };
+    assert!(dual_cloud_up_lan_connecting.show_allow_send_control());
+    assert!(dual_cloud_up_lan_connecting.show_lan_device_actions());
+    // Must not show connecting spinner while already online via Cloud.
+    assert!(!dual_cloud_up_lan_connecting.is_lan_connecting());
+    assert_eq!(
+        dual_cloud_up_lan_connecting.channel_badge(),
+        DeviceChannelBadgeKind::DualChannel
+    );
+
+    let dual_cloud_down_lan_connecting = DeviceUiModel {
+        cloud_online: false,
+        online: false,
+        ..dual_cloud_up_lan_connecting
+    };
+    assert!(dual_cloud_down_lan_connecting.is_lan_connecting());
+}

@@ -23,6 +23,11 @@ pub const DEFAULT_PORT: u16 = 13129;
 /// Default height in logical units of the bottom horizontal search window.
 pub const DEFAULT_SEARCH_WINDOW_HEIGHT: i32 = 332;
 
+/// Auto-upload size threshold (in MiB) for cloud image/file sync.
+pub const DEFAULT_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB: i64 = 25;
+pub const MIN_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB: i64 = 1;
+pub const MAX_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB: i64 = 100;
+
 /// UI theme selection replacing legacy coupled `isFollowSystemTheme` + `isDarkTheme` booleans.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -253,6 +258,9 @@ pub struct SyncConfig {
     pub enable_cloud_history_backup: bool,
     #[serde(default = "default_true")]
     pub auto_download_cloud_original_image: bool,
+    /// Maximum size in MiB of an image or file item automatically uploaded to CrossPaste Cloud.
+    #[serde(default = "default_cloud_auto_upload_max_size_mib")]
+    pub cloud_auto_upload_max_size_mib: i64,
     #[serde(default)]
     pub content_types: ContentTypesConfig,
     #[serde(default)]
@@ -668,6 +676,7 @@ impl Default for SyncConfig {
             enable_cloud_sync: true,
             enable_cloud_history_backup: false,
             auto_download_cloud_original_image: true,
+            cloud_auto_upload_max_size_mib: default_cloud_auto_upload_max_size_mib(),
             content_types: ContentTypesConfig::default(),
             file_size_limit: SyncFileSizeLimitConfig::default(),
             max_non_file_paste_size_mib: default_max_non_file_paste_size(),
@@ -818,6 +827,10 @@ fn default_max_non_file_paste_size() -> i64 {
 
 fn default_max_backup_file_size() -> i64 {
     32
+}
+
+fn default_cloud_auto_upload_max_size_mib() -> i64 {
+    DEFAULT_CLOUD_AUTO_UPLOAD_MAX_SIZE_MIB
 }
 
 fn default_max_sync_file_size() -> i64 {

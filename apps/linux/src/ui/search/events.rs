@@ -640,6 +640,24 @@ impl ShellController {
                         );
                     }
                 },
+                UiEvent::CloudOriginalImageFinished { paste_id, loaded } => {
+                    self.store.borrow_mut().finish_download_original(paste_id);
+                    self.sync_cloud_original_visuals();
+                    if loaded {
+                        let should_reload_detail = self
+                            .detail_dialog
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|active| active.paste_id == Some(paste_id));
+                        if should_reload_detail {
+                            self.open_detail_dialog(paste_id);
+                        }
+                    } else {
+                        self.play_sound(SoundEffect::Error);
+                        let msg = self.translate("cloud_original_download_failed");
+                        self.show_toast(&msg, None, NotificationMessageType::Warning, 3_500);
+                    }
+                }
                 UiEvent::SystemDarkChanged(pref) => {
                     self.portal_dark_override.set(pref);
                     self.refresh_system_dark_preference();
@@ -668,9 +686,23 @@ impl ShellController {
     pub(super) fn drain_sync_progress_mailbox(&self) {
         let updated = self.store.borrow_mut().drain_sync_progress_mailbox();
         if updated {
-            let store = self.store.borrow();
-            self.card_strip
-                .update_sync_progress(store.sync_progress_map());
+            self.sync_cloud_original_visuals();
+        }
+    }
+
+    pub(super) fn sync_cloud_original_visuals(&self) {
+        let store = self.store.borrow();
+        let progress_map = store.sync_progress_map();
+        let downloading_ids = store.downloading_original_paste_ids();
+        self.card_strip
+            .update_sync_progress(progress_map, downloading_ids);
+        if let Some(active) = self.detail_dialog.borrow().as_ref()
+            && let (Some(pid), Some(banner)) = (active.paste_id, active.cloud_banner.as_ref())
+        {
+            banner.sync(
+                downloading_ids.contains(&pid),
+                progress_map.get(&pid).copied(),
+            );
         }
     }
 

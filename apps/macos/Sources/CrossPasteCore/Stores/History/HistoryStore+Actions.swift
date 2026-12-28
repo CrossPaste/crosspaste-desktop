@@ -191,6 +191,33 @@ extension HistoryStore {
         }
     }
 
+    public func downloadCloudOriginalImage(pasteId: Int64) {
+        guard !downloadingOriginalPasteIds.contains(pasteId), let host else { return }
+        downloadingOriginalPasteIds.insert(pasteId)
+        actionQueue.async { [weak self] in
+            let loaded: Bool
+            do {
+                loaded = try host.ensureCloudOriginalImageLoaded(pasteId: pasteId)
+            } catch {
+                loaded = false
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.downloadingOriginalPasteIds.remove(pasteId)
+                if loaded {
+                    if self.activeDetail?.id == pasteId {
+                        self.openDetail(pasteId: pasteId)
+                    }
+                } else {
+                    self.pushFeedback(
+                        self.localeStore.t("cloud_original_download_failed"),
+                        type: .warning
+                    )
+                }
+            }
+        }
+    }
+
     // MARK: - Image OCR
 
     public func updateOCRLanguageConfig(_ config: String) {

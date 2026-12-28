@@ -205,6 +205,8 @@ pub(crate) fn show_paste_context_menu(
     is_loading: bool,
     is_ref_files: bool,
     is_remote: bool,
+    cloud_original_pending: bool,
+    is_downloading_original: bool,
     primary_file_path: Option<&str>,
     callbacks: &CardCallbacks,
 ) -> gtk4::Popover {
@@ -486,6 +488,17 @@ pub(crate) fn show_paste_context_menu(
                 );
             }
             PasteKind::Image => {
+                if cloud_original_pending && !is_downloading_original {
+                    let on_download = callbacks.on_download_original.clone();
+                    add_action(
+                        &root,
+                        CrossPasteIcon::Download,
+                        (callbacks.translate)("cloud_download_original_full"),
+                        false,
+                        true,
+                        Box::new(move || on_download(paste_id)),
+                    );
+                }
                 if !is_ref_files {
                     let on_cut = callbacks.on_cut.clone();
                     add_action(

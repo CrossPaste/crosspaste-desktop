@@ -195,6 +195,46 @@ impl From<ui::DeviceTransportChannel> for DeviceTransportChannel {
     }
 }
 
+impl From<DeviceTransportChannel> for ui::DeviceTransportChannel {
+    fn from(channel: DeviceTransportChannel) -> Self {
+        match channel {
+            DeviceTransportChannel::Lan => Self::Lan,
+            DeviceTransportChannel::Cloud => Self::Cloud,
+            DeviceTransportChannel::Dual => Self::Dual,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum DeviceChannelBadgeKind {
+    LanDirect,
+    CloudOnline,
+    CloudOffline,
+    DualChannel,
+}
+
+impl From<ui::DeviceChannelBadgeKind> for DeviceChannelBadgeKind {
+    fn from(badge: ui::DeviceChannelBadgeKind) -> Self {
+        match badge {
+            ui::DeviceChannelBadgeKind::LanDirect => Self::LanDirect,
+            ui::DeviceChannelBadgeKind::CloudOnline => Self::CloudOnline,
+            ui::DeviceChannelBadgeKind::CloudOffline => Self::CloudOffline,
+            ui::DeviceChannelBadgeKind::DualChannel => Self::DualChannel,
+        }
+    }
+}
+
+impl From<DeviceChannelBadgeKind> for ui::DeviceChannelBadgeKind {
+    fn from(badge: DeviceChannelBadgeKind) -> Self {
+        match badge {
+            DeviceChannelBadgeKind::LanDirect => Self::LanDirect,
+            DeviceChannelBadgeKind::CloudOnline => Self::CloudOnline,
+            DeviceChannelBadgeKind::CloudOffline => Self::CloudOffline,
+            DeviceChannelBadgeKind::DualChannel => Self::DualChannel,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct DeviceLanInfo {
     pub user_name: String,
@@ -677,4 +717,17 @@ pub fn is_valid_port(raw: String) -> bool {
 #[uniffi::export]
 pub fn is_valid_add_device_input(ip: String, port: String) -> bool {
     ui::is_valid_add_device_input(&ip, &port)
+}
+
+#[uniffi::export]
+pub fn resolve_device_channel_badge(
+    channel: DeviceTransportChannel,
+    cloud_online: bool,
+) -> DeviceChannelBadgeKind {
+    ui::resolve_device_channel_badge(channel.into(), cloud_online).into()
+}
+
+#[uniffi::export]
+pub fn device_channel_badge_i18n_key(badge: DeviceChannelBadgeKind) -> String {
+    ui::device_channel_badge_i18n_key(badge.into()).to_owned()
 }

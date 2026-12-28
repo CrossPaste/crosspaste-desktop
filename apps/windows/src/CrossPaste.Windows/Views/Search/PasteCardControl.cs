@@ -34,6 +34,7 @@ internal sealed record PasteCardCallbacks(
     Func<PasteKind, IReadOnlyList<PluginContributedMenuItem>> GetPluginMenuItems,
     Action<string, long, string?> OnRunPlugin,
     Action<long> OnDelete,
+    Action<long> OnDownloadOriginal,
     Action<long?> OnEditingTitleChanged,
     Func<long, string, Task<bool>> OnCommitTitleAsync,
     Func<long, IReadOnlySet<long>?> OnGetCachedPasteTags,
@@ -89,6 +90,10 @@ internal sealed partial class PasteCardControl : UserControl
     private SoftwareBitmap? _activeDragPreviewBitmap;
 
     private PasteSyncProgressItem? _syncProgress;
+    private bool _isDownloadingOriginal;
+    private Button? _cloudOriginalButton;
+    private TextBlock? _cloudOriginalLabel;
+    private ProgressBar? _cloudOriginalProgressBar;
     private PreSidePreviewView? _loadingView;
     private BitmapImage? _activeAnimatedBitmap;
     private AnimatedFramePlayer? _activeFramePlayer;
@@ -169,6 +174,7 @@ internal sealed partial class PasteCardControl : UserControl
         string? PrimaryFilePath,
         string? ExternalFolderName,
         uint? FileCount,
+        bool CloudOriginalPending,
         bool IsDark,
         string LocaleCode,
         ulong LocaleRevision,
@@ -395,6 +401,7 @@ internal sealed partial class PasteCardControl : UserControl
         bool showTop9,
         string relativeTime,
         PasteSyncProgressItem? syncProgress = null,
+        bool isDownloadingOriginal = false,
         bool isPanelVisible = true,
         string? fontUri = null,
         bool forceRebind = false)
@@ -409,6 +416,7 @@ internal sealed partial class PasteCardControl : UserControl
         _isSelected = isSelected;
         _showTop9 = showTop9;
         _syncProgress = syncProgress;
+        _isDownloadingOriginal = isDownloadingOriginal;
         _isPanelVisible = isPanelVisible;
         UpdateCanDrag();
 
@@ -537,6 +545,7 @@ internal sealed partial class PasteCardControl : UserControl
                 card.PrimaryFilePath,
                 card.ExternalFolderName,
                 card.FileCount,
+                card.CloudOriginalPending,
                 palette.IsDark,
                 localeSnap.Locale,
                 localeSnap.Revision,
@@ -546,7 +555,14 @@ internal sealed partial class PasteCardControl : UserControl
             if (forceRebind || _appliedBodySig != bodySig)
             {
                 _appliedBodySig = bodySig;
+                _cloudOriginalButton = null;
+                _cloudOriginalLabel = null;
+                _cloudOriginalProgressBar = null;
                 _bodyHost.Content = BuildContentArea(card, palette, localeStore, metrics);
+            }
+            else
+            {
+                SyncCloudOriginalButtonVisual();
             }
         }
 
@@ -566,12 +582,47 @@ internal sealed partial class PasteCardControl : UserControl
         UpdateBorderVisual(forceRebind);
     }
 
-    public void UpdateSyncProgress(PasteSyncProgressItem? progress)
+    public void UpdateSyncProgress(PasteSyncProgressItem? progress, bool isDownloadingOriginal = false)
     {
         _syncProgress = progress;
+        _isDownloadingOriginal = isDownloadingOriginal;
         if (_card.IsLoading && _loadingView is not null)
         {
             _loadingView.UpdateSyncProgress(progress);
+        }
+        SyncCloudOriginalButtonVisual();
+    }
+
+    private void SyncCloudOriginalButtonVisual()
+    {
+        if (_cloudOriginalButton is null || _cloudOriginalLabel is null || _cloudOriginalProgressBar is null)
+        {
+            return;
+        }
+
+        var progress = _syncProgress?.Progress;
+        var active = _isDownloadingOriginal || progress.HasValue;
+        _cloudOriginalButton.IsEnabled = !active;
+        if (active)
+        {
+            if (progress is float rawProgress)
+            {
+                var clamped = Math.Clamp(rawProgress, 0.0f, 1.0f);
+                var pct = (int)Math.Round(clamped * 100.0);
+                _cloudOriginalLabel.Text = $"{pct}%";
+                _cloudOriginalProgressBar.Value = clamped;
+                _cloudOriginalProgressBar.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                _cloudOriginalLabel.Text = _localeStore.T("cloud_downloading_original");
+                _cloudOriginalProgressBar.Visibility = Visibility.Collapsed;
+            }
+        }
+        else
+        {
+            _cloudOriginalLabel.Text = _localeStore.T("cloud_download_original");
+            _cloudOriginalProgressBar.Visibility = Visibility.Collapsed;
         }
     }
 
@@ -613,6 +664,10 @@ internal sealed partial class PasteCardControl : UserControl
         }
         _bodyHost.Content = null;
         _headerIconHost.Content = null;
+        _cloudOriginalButton = null;
+        _cloudOriginalLabel = null;
+        _cloudOriginalProgressBar = null;
+        _isDownloadingOriginal = false;
         EndDragState();
         _isHovered = false;
         _extractedHeaderArgb = null;

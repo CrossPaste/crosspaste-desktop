@@ -102,6 +102,8 @@ pub struct PasteCardViewModel {
     pub favorite: bool,
     pub is_remote: bool,
     pub is_loading: bool,
+    #[uniffi(default = false)]
+    pub cloud_original_pending: bool,
 }
 
 impl From<ui::PasteCardViewModel> for PasteCardViewModel {
@@ -133,6 +135,7 @@ impl From<ui::PasteCardViewModel> for PasteCardViewModel {
             favorite: card.favorite,
             is_remote: card.is_remote,
             is_loading: card.is_loading,
+            cloud_original_pending: card.cloud_original_pending,
         }
     }
 }
@@ -178,6 +181,8 @@ pub struct PasteDetailViewModel {
     pub favorite: bool,
     pub is_remote: bool,
     pub tag_ids: Vec<i64>,
+    #[uniffi(default = false)]
+    pub cloud_original_pending: bool,
 }
 
 impl From<ui::PasteDetailViewModel> for PasteDetailViewModel {
@@ -202,6 +207,7 @@ impl From<ui::PasteDetailViewModel> for PasteDetailViewModel {
             size_bytes: detail.size_bytes,
             favorite: detail.favorite,
             is_remote: detail.is_remote,
+            cloud_original_pending: detail.cloud_original_pending,
             tag_ids: detail.tag_ids,
         }
     }

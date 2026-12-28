@@ -8,10 +8,13 @@ public struct PasteDetailSheetView: View {
     public let detail: PasteDetailViewModel
     public let tags: [PasteTagViewModel]
     public let relativeTime: String
+    public let isDownloadingOriginal: Bool
+    public let downloadProgress: Float?
     @ObservedObject private var localeStore: LocaleStore
     public let onCopy: () -> Void
     public let onPaste: (PasteWriteMode) -> Void
     public let onToggleTag: (Int64) -> Void
+    public let onDownloadOriginal: (() -> Void)?
     public let onDelete: () -> Void
     public let onClose: () -> Void
 
@@ -26,20 +29,26 @@ public struct PasteDetailSheetView: View {
         detail: PasteDetailViewModel,
         tags: [PasteTagViewModel],
         relativeTime: String,
+        isDownloadingOriginal: Bool = false,
+        downloadProgress: Float? = nil,
         localeStore: LocaleStore? = nil,
         onCopy: @escaping () -> Void,
         onPaste: @escaping (PasteWriteMode) -> Void,
         onToggleTag: @escaping (Int64) -> Void,
+        onDownloadOriginal: (() -> Void)? = nil,
         onDelete: @escaping () -> Void,
         onClose: @escaping () -> Void
     ) {
         self.detail = detail
         self.tags = tags
         self.relativeTime = relativeTime
+        self.isDownloadingOriginal = isDownloadingOriginal
+        self.downloadProgress = downloadProgress
         self._localeStore = ObservedObject(wrappedValue: localeStore ?? LocaleStore())
         self.onCopy = onCopy
         self.onPaste = onPaste
         self.onToggleTag = onToggleTag
+        self.onDownloadOriginal = onDownloadOriginal
         self.onDelete = onDelete
         self.onClose = onClose
     }
@@ -239,6 +248,9 @@ public struct PasteDetailSheetView: View {
                     }
 
                 case .image:
+                    if detail.cloudOriginalPending {
+                        cloudOriginalDetailBanner
+                    }
                     if let path = detail.imagePath {
                         let resolvedMeta = imageMetadata ?? ImageMetadataCache.shared.cachedMetadata(forPath: path)
                         let isAnimated = resolvedMeta?.isAnimated ?? false
@@ -330,6 +342,60 @@ public struct PasteDetailSheetView: View {
             }
             .padding(16)
         }
+    }
+
+    private var cloudOriginalDetailBanner: some View {
+        let activeProgress = downloadProgress.map { Double(min(max($0, 0), 1)) }
+        let busy = isDownloadingOriginal || activeProgress != nil
+        return HStack(spacing: 10) {
+            CrossPasteIconView(.cloud, size: 16)
+                .foregroundStyle(theme.infoColor)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(
+                    busy
+                        ? localeStore.t("cloud_downloading_original")
+                        : localeStore.t("cloud_download_original_full")
+                )
+                .font(theme.font(size: 12, weight: .medium))
+                .foregroundStyle(theme.onSurface)
+                if let progress = activeProgress {
+                    ProgressView(value: progress)
+                        .progressViewStyle(.linear)
+                }
+            }
+            Spacer(minLength: 8)
+            if busy {
+                if let progress = activeProgress {
+                    Text("\(Int((progress * 100).rounded()))%")
+                        .font(theme.font(size: 12, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(theme.primary)
+                } else {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            } else if let onDownloadOriginal {
+                Button {
+                    onDownloadOriginal()
+                } label: {
+                    HStack(spacing: 4) {
+                        CrossPasteIconView(.download, size: 13)
+                        Text(localeStore.t("cloud_download_original"))
+                            .font(theme.font(size: 12, weight: .semibold))
+                    }
+                    .foregroundStyle(theme.onPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(theme.primary))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(theme.infoContainer)
+        )
     }
 
     private func fileListView(_ paths: [String]) -> some View {

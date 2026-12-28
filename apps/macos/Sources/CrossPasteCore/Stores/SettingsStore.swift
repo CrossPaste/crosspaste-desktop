@@ -94,6 +94,10 @@ public final class SettingsStore: ObservableObject {
             enableAutoPastePull: true,
             enableAutoPullWriteClipboard: false,
             enableRemoteShowPairingCode: true,
+            enableCloudSync: true,
+            enableCloudHistoryBackup: false,
+            autoDownloadCloudOriginalImage: true,
+            cloudAutoUploadMaxSizeMib: 25,
             enableSyncText: true,
             enableSyncUrl: true,
             enableSyncHtml: true,
@@ -589,6 +593,12 @@ public final class SettingsStore: ObservableObject {
         if let v = patch.enableAutoPastePull { next.enableAutoPastePull = v }
         if let v = patch.enableAutoPullWriteClipboard { next.enableAutoPullWriteClipboard = v }
         if let v = patch.enableRemoteShowPairingCode { next.enableRemoteShowPairingCode = v }
+        if let v = patch.enableCloudSync { next.enableCloudSync = v }
+        if let v = patch.enableCloudHistoryBackup { next.enableCloudHistoryBackup = v }
+        if let v = patch.autoDownloadCloudOriginalImage { next.autoDownloadCloudOriginalImage = v }
+        if let v = patch.cloudAutoUploadMaxSizeMib {
+            next.cloudAutoUploadMaxSizeMib = min(max(v, 1), 100)
+        }
         if let v = patch.enableSyncText { next.enableSyncText = v }
         if let v = patch.enableSyncUrl { next.enableSyncUrl = v }
         if let v = patch.enableSyncHtml { next.enableSyncHtml = v }

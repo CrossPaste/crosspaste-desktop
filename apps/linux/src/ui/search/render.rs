@@ -364,6 +364,7 @@ impl ShellController {
                     palette,
                     relative_time_text: None,
                     sync_progress: None,
+                    is_downloading_original: false,
                     cached_image: None,
                     cached_source_icon: None,
                     cached_file_meta: None,
@@ -378,11 +379,12 @@ impl ShellController {
             let source_icon_request_px = shell.source_icon_request_px(metrics);
             let relative_time = shell.format_single_relative_time(card.created_at_ms);
 
-            let (is_selected, sync_progress) = {
+            let (is_selected, sync_progress, is_downloading_original) = {
                 let store_ref = shell.store.borrow();
                 (
                     store_ref.selected_ids().contains(&card.id),
                     store_ref.sync_progress_map().get(&card.id).copied(),
+                    store_ref.is_downloading_original(card.id),
                 )
             };
             let (card_img_w, card_img_h) = shell.card_image_target_for_kind(metrics, card.kind);
@@ -410,6 +412,7 @@ impl ShellController {
                 palette,
                 relative_time_text: relative_time.as_deref(),
                 sync_progress,
+                is_downloading_original,
                 cached_image,
                 cached_source_icon: cached_source_icon.as_ref(),
                 cached_file_meta,
@@ -471,6 +474,7 @@ impl ShellController {
         let shell_edit = self.clone();
         let shell_open = self.clone();
         let shell_del = self.clone();
+        let shell_dl = self.clone();
         let shell_ren = self.clone();
         let shell_edit_ended = self.clone();
         let shell_ptag = self.clone();
@@ -530,6 +534,9 @@ impl ShellController {
             }),
             on_delete: Rc::new(move |paste_id| {
                 shell_del.spawn_delete_paste(paste_id);
+            }),
+            on_download_original: Rc::new(move |paste_id| {
+                shell_dl.spawn_download_cloud_original_image(paste_id);
             }),
             on_rename_title: Rc::new(move |paste_id, title| {
                 shell_ren.spawn_update_paste_title(paste_id, title);

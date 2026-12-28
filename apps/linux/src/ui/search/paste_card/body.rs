@@ -15,6 +15,7 @@ pub(super) struct CardBodyParts {
     pub(super) media_slot: CardMediaSlot,
     pub(super) anim_paintable: Option<SmartImagePaintable>,
     pub(super) loading_spinner: Option<gtk4::Spinner>,
+    pub(super) cloud_original_control: Option<CloudOriginalDownloadControl>,
 }
 
 impl CardBodyParts {
@@ -24,6 +25,7 @@ impl CardBodyParts {
             media_slot: CardMediaSlot::None,
             anim_paintable: None,
             loading_spinner: None,
+            cloud_original_control: None,
         }
     }
 }
@@ -369,6 +371,7 @@ fn build_rich_text_body(ctx: &CardRenderContext<'_>) -> CardBodyParts {
         media_slot: CardMediaSlot::RichText { label },
         anim_paintable: None,
         loading_spinner: None,
+        cloud_original_control: None,
     }
 }
 
@@ -669,6 +672,7 @@ fn build_url_body(ctx: &CardRenderContext<'_>, viewport_active: bool) -> CardBod
         media_slot: CardMediaSlot::Url { preview_slot },
         anim_paintable,
         loading_spinner: None,
+        cloud_original_control: None,
     }
 }
 
@@ -804,6 +808,21 @@ fn build_image_body(ctx: &CardRenderContext<'_>, viewport_active: bool) -> CardB
         overlay.add_overlay(&badge);
     }
 
+    // Interactive on-demand cloud original image download pill (top-start overlay).
+    let cloud_original_control = if ctx.card.cloud_original_pending {
+        let ctrl = CloudOriginalDownloadControl::new(
+            ctx.card.id,
+            ctx.is_downloading_original,
+            ctx.sync_progress,
+            ctx.callbacks,
+        );
+        overlay.add_overlay(ctrl.widget());
+        overlay.set_measure_overlay(ctrl.widget(), false);
+        Some(ctrl)
+    } else {
+        None
+    };
+
     // Bottom centered info pills (`ImageInfoLabels`: optional `in_folder` + format / resolution / size).
     let info_col_holder = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     info_col_holder.set_halign(gtk4::Align::Center);
@@ -823,6 +842,7 @@ fn build_image_body(ctx: &CardRenderContext<'_>, viewport_active: bool) -> CardB
         },
         anim_paintable,
         loading_spinner,
+        cloud_original_control,
     }
 }
 
@@ -846,6 +866,7 @@ fn build_file_body(ctx: &CardRenderContext<'_>, viewport_active: bool) -> CardBo
         media_slot: CardMediaSlot::File { body_holder },
         anim_paintable,
         loading_spinner: None,
+        cloud_original_control: None,
     }
 }
 

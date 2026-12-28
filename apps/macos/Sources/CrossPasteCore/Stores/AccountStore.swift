@@ -66,11 +66,19 @@ public final class AccountStore: ObservableObject {
             avatarInitial: nil,
             plan: .none,
             planI18nKey: "account_plan_free",
+            hasCloudEntitlement: false,
             entitlementEndsAtDate: nil,
+            entitlementRemainingDays: nil,
             usedBytes: 0,
             quotaStorageBytes: 0,
+            quotaRetentionDays: 0,
+            quotaMaxItemBytes: 0,
             storageUsageLabel: nil,
             storageUsageRatio: 0.0,
+            cloudSyncLinkStatus: .inactive,
+            cloudSyncLinkStatusI18nKey: "cloud_sync_status_inactive",
+            subscriptionActionI18nKey: "account_cloud_upgrade",
+            cloudSyncAlert: nil,
             removedFromAccount: false,
             identities: [],
             canDeleteAccount: false,
@@ -325,6 +333,17 @@ public final class AccountStore: ObservableObject {
     public func dismissRemovedNotice() {
         guard let activeHost = host else { return }
         try? activeHost.accountDismissRemovedNotice()
+    }
+
+    public func dismissCloudSyncAlert() {
+        guard let activeHost = host else { return }
+        // Non-blocking in-memory dismissal in Rust; run synchronously on MainActor to preserve UI order.
+        try? activeHost.accountDismissCloudSyncAlert()
+    }
+
+    public func subscriptionUrl() -> URL? {
+        let locale = localeStore?.snapshot.locale ?? "en"
+        return URL(string: CrossPasteFFI.crosspasteCloudSubscriptionUrl(localeCode: locale))
     }
 
     public func checkSessionIfDue() {

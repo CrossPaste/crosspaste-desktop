@@ -552,11 +552,13 @@ public sealed partial class MainWindow
                 _historyStore.GetRelativeTimeLabel(detail.Id),
                 _palette,
                 _localeStore,
+                _historyStore,
                 DispatcherQueue,
                 onCopy: id => _ = HandleCopyPasteAsync(id),
                 onPaste: (id, mode) => TriggerPaste(id, mode),
                 onToggleTagAsync: (id, tagId) => _historyStore.TogglePasteTagAsync(id, tagId),
                 onDelete: id => _ = _historyStore.DeletePasteAsync(id),
+                onDownloadOriginalAsync: HandleDownloadCloudOriginalAsync,
                 fontUri: _settingsStore.Snapshot.Font,
                 requestedTheme: _palette.IsDark ? ElementTheme.Dark : ElementTheme.Light);
         }
@@ -564,6 +566,19 @@ public sealed partial class MainWindow
         {
             _isDetailDialogOpen = false;
         }
+    }
+
+    private async Task<bool> HandleDownloadCloudOriginalAsync(long pasteId)
+    {
+        var loaded = await _historyStore.DownloadCloudOriginalImageAsync(pasteId);
+        if (!loaded && !IsQuitting)
+        {
+            _notificationStore.PushLocal(
+                title: _localeStore.T("cloud_original_download_failed"),
+                messageType: NotificationMessageType.Warning,
+                durationMs: 3_500);
+        }
+        return loaded;
     }
 
     private async Task HandleSyncToDeviceAsync(long pasteId, string targetDeviceId)

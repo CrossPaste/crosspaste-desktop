@@ -30,11 +30,19 @@ final class AccountStoreTests: XCTestCase {
             avatarInitial: email.flatMap { $0.first.map { String($0).uppercased() } },
             plan: .none,
             planI18nKey: "account_plan_free",
+            hasCloudEntitlement: false,
             entitlementEndsAtDate: nil,
+            entitlementRemainingDays: nil,
             usedBytes: 0,
             quotaStorageBytes: 0,
+            quotaRetentionDays: 0,
+            quotaMaxItemBytes: 0,
             storageUsageLabel: nil,
             storageUsageRatio: 0.0,
+            cloudSyncLinkStatus: .inactive,
+            cloudSyncLinkStatusI18nKey: "cloud_sync_status_inactive",
+            subscriptionActionI18nKey: "account_cloud_upgrade",
+            cloudSyncAlert: nil,
             removedFromAccount: removedFromAccount,
             identities: [],
             canDeleteAccount: signedIn,
@@ -248,5 +256,49 @@ final class AccountStoreTests: XCTestCase {
             XCTAssertLessThan(beginIdx, verifyIdx)
         }
         XCTAssertFalse(host.accountVerifyCalls.contains(where: { $0.code == "111111" }))
+    }
+
+    func testCloudAlertDismissalSubscriptionUrlAndOriginalImageDownload() async {
+        let host = FakeAppHost()
+        let localeStore = LocaleStore()
+        let store = AccountStore(localeStore: localeStore)
+        store.attach(host: host)
+
+        // Dismissing cloud sync alert executes synchronously on MainActor in strict UI order.
+        store.dismissCloudSyncAlert()
+        XCTAssertEqual(host.accountDismissAlertCount, 1)
+        XCTAssertEqual(host.accountEventLog.last, "dismissAlert")
+
+        // Subscription URL resolves through shared L1 locale-aware URL helper.
+        XCTAssertEqual(store.subscriptionUrl()?.absoluteString, "https://crosspaste.com/en/cloud")
+
+        // Cloud sync settings update offline & clamp auto-upload threshold.
+        let settingsStore = SettingsStore(allowOfflineMutations: true)
+        _ = settingsStore.update(
+            SettingsPatch(
+                enableCloudSync: false,
+                enableCloudHistoryBackup: true,
+                autoDownloadCloudOriginalImage: false,
+                cloudAutoUploadMaxSizeMib: 60
+            )
+        )
+        XCTAssertFalse(settingsStore.snapshot.enableCloudSync)
+        XCTAssertTrue(settingsStore.snapshot.enableCloudHistoryBackup)
+        XCTAssertFalse(settingsStore.snapshot.autoDownloadCloudOriginalImage)
+        XCTAssertEqual(settingsStore.snapshot.cloudAutoUploadMaxSizeMib, 60)
+
+        // On-demand original image download invokes FFI off-main-thread and tracks in-flight IDs.
+        let historyStore = HistoryStore(localeStore: localeStore)
+        var toastMessages: [String] = []
+        historyStore.onPushNotification = { msg, _ in toastMessages.append(msg) }
+        historyStore.activateSubscription(host: host)
+
+        host.ensureOriginalImageHandler = { _ in false }
+        historyStore.downloadCloudOriginalImage(pasteId: 99)
+        await waitUntil { !historyStore.downloadingOriginalPasteIds.contains(99) }
+        XCTAssertEqual(host.ensureOriginalImageIds, [99])
+        XCTAssertEqual(toastMessages.count, 1)
+
+        historyStore.deactivateSubscription()
     }
 }

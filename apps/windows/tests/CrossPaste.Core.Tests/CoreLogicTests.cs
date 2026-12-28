@@ -518,6 +518,10 @@ internal sealed class FakeHost : ICrossPasteHost
             EnableAutoPastePull = patch.EnableAutoPastePull ?? current.EnableAutoPastePull,
             EnableAutoPullWriteClipboard = patch.EnableAutoPullWriteClipboard ?? current.EnableAutoPullWriteClipboard,
             EnableRemoteShowPairingCode = patch.EnableRemoteShowPairingCode ?? current.EnableRemoteShowPairingCode,
+            EnableCloudSync = patch.EnableCloudSync ?? current.EnableCloudSync,
+            EnableCloudHistoryBackup = patch.EnableCloudHistoryBackup ?? current.EnableCloudHistoryBackup,
+            AutoDownloadCloudOriginalImage = patch.AutoDownloadCloudOriginalImage ?? current.AutoDownloadCloudOriginalImage,
+            CloudAutoUploadMaxSizeMib = patch.CloudAutoUploadMaxSizeMib ?? current.CloudAutoUploadMaxSizeMib,
             EnableSyncText = patch.EnableSyncText ?? current.EnableSyncText,
             EnableSyncUrl = patch.EnableSyncUrl ?? current.EnableSyncUrl,
             EnableSyncHtml = patch.EnableSyncHtml ?? current.EnableSyncHtml,
@@ -984,7 +988,10 @@ internal sealed class FakeHost : ICrossPasteHost
     public int AccountSignOutCount { get; private set; }
     public int AccountDeleteCount { get; private set; }
     public int AccountDismissRemovedCount { get; private set; }
+    public int AccountDismissCloudAlertCount { get; private set; }
     public int AccountCheckSessionIfDueCount { get; private set; }
+    public List<long> EnsureCloudOriginalCalls { get; } = new();
+    public Func<long, bool>? OnEnsureCloudOriginalImageLoaded { get; set; }
     public List<string> AccountEventLog { get; } = new();
     private readonly object _accountLogLock = new();
     private ulong _accountSignInGeneration;
@@ -1112,7 +1119,26 @@ internal sealed class FakeHost : ICrossPasteHost
     }
 
     public void AccountDismissRemovedNotice() => AccountDismissRemovedCount++;
+    public void AccountDismissCloudSyncAlert()
+    {
+        lock (_accountLogLock)
+        {
+            AccountDismissCloudAlertCount++;
+            AccountEventLog.Add("dismissCloudAlert");
+        }
+    }
     public void AccountCheckSessionIfDue() => AccountCheckSessionIfDueCount++;
+
+    public bool EnsureCloudOriginalImageLoaded(long pasteId)
+    {
+        lock (_accountLogLock)
+        {
+            EnsureCloudOriginalCalls.Add(pasteId);
+        }
+        return OnEnsureCloudOriginalImageLoaded is not null
+            ? OnEnsureCloudOriginalImageLoaded(pasteId)
+            : true;
+    }
 
     public void ReleaseIdleMemory()
     {
@@ -3959,6 +3985,50 @@ public sealed class CoreLogicTests
         var beginIdx = Array.LastIndexOf(events, "beginAttempt:2");
         var verifyIdx = Array.LastIndexOf(events, "verify:654321");
         Assert.True(cancelIdx >= 0 && beginIdx > cancelIdx && verifyIdx > beginIdx);
+    }
+
+    [Fact]
+    public async Task CloudSyncUi_AlertDismissalSettingsPatchAndOriginalImageDownload()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var host = new FakeHost
+        {
+            OnEnsureCloudOriginalImageLoaded = id => id == 42,
+        };
+
+        using var accountStore = new AccountStore(dispatcher);
+        accountStore.Attach(host);
+        accountStore.DismissCloudSyncAlert();
+        Assert.Equal(1, host.AccountDismissCloudAlertCount);
+        Assert.Equal("dismissCloudAlert", host.SnapshotAccountEventLog()[^1]);
+        Assert.Equal("https://crosspaste.com/en/cloud", accountStore.SubscriptionUrl());
+
+        using var settingsStore = new SettingsStore(dispatcher, allowOfflineMutations: true);
+        Assert.True(settingsStore.Snapshot.EnableCloudSync);
+        Assert.False(settingsStore.Snapshot.EnableCloudHistoryBackup);
+        Assert.True(settingsStore.Snapshot.AutoDownloadCloudOriginalImage);
+        Assert.Equal(25L, settingsStore.Snapshot.CloudAutoUploadMaxSizeMib);
+
+        Assert.True(settingsStore.Update(new SettingsPatch(
+            EnableCloudSync: false,
+            EnableCloudHistoryBackup: true,
+            AutoDownloadCloudOriginalImage: false,
+            CloudAutoUploadMaxSizeMib: 150)));
+        Assert.False(settingsStore.Snapshot.EnableCloudSync);
+        Assert.True(settingsStore.Snapshot.EnableCloudHistoryBackup);
+        Assert.False(settingsStore.Snapshot.AutoDownloadCloudOriginalImage);
+        Assert.Equal(100L, settingsStore.Snapshot.CloudAutoUploadMaxSizeMib);
+
+        using var historyStore = new HistoryStore(dispatcher);
+        historyStore.Attach(host);
+        var downloadTask = historyStore.DownloadCloudOriginalImageAsync(42);
+        Assert.True(historyStore.IsDownloadingOriginal(42));
+        // Duplicate concurrent request for the same paste ID is deduplicated.
+        Assert.False(await historyStore.DownloadCloudOriginalImageAsync(42));
+        await WaitUntilAsync(dispatcher, () => downloadTask.IsCompleted);
+        Assert.True(await downloadTask);
+        Assert.False(historyStore.IsDownloadingOriginal(42));
+        Assert.Equal([42L], host.EnsureCloudOriginalCalls);
     }
 
     private sealed class ManualFallbackSparkleDriver : INetSparkleUpdateDriver

@@ -96,6 +96,10 @@ pub struct SettingsSnapshot {
     pub enable_auto_paste_pull: bool,
     pub enable_auto_pull_write_clipboard: bool,
     pub enable_remote_show_pairing_code: bool,
+    pub enable_cloud_sync: bool,
+    pub enable_cloud_history_backup: bool,
+    pub auto_download_cloud_original_image: bool,
+    pub cloud_auto_upload_max_size_mib: i64,
     pub enable_sync_text: bool,
     pub enable_sync_url: bool,
     pub enable_sync_html: bool,
@@ -172,6 +176,10 @@ impl From<ui::SettingsSnapshot> for SettingsSnapshot {
             enable_auto_paste_pull: s.enable_auto_paste_pull,
             enable_auto_pull_write_clipboard: s.enable_auto_pull_write_clipboard,
             enable_remote_show_pairing_code: s.enable_remote_show_pairing_code,
+            enable_cloud_sync: s.enable_cloud_sync,
+            enable_cloud_history_backup: s.enable_cloud_history_backup,
+            auto_download_cloud_original_image: s.auto_download_cloud_original_image,
+            cloud_auto_upload_max_size_mib: s.cloud_auto_upload_max_size_mib,
             enable_sync_text: s.enable_sync_text,
             enable_sync_url: s.enable_sync_url,
             enable_sync_html: s.enable_sync_html,
@@ -281,6 +289,14 @@ pub struct SettingsPatch {
     #[uniffi(default = None)]
     pub enable_remote_show_pairing_code: Option<bool>,
     #[uniffi(default = None)]
+    pub enable_cloud_sync: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_cloud_history_backup: Option<bool>,
+    #[uniffi(default = None)]
+    pub auto_download_cloud_original_image: Option<bool>,
+    #[uniffi(default = None)]
+    pub cloud_auto_upload_max_size_mib: Option<i64>,
+    #[uniffi(default = None)]
     pub enable_sync_text: Option<bool>,
     #[uniffi(default = None)]
     pub enable_sync_url: Option<bool>,
@@ -373,6 +389,10 @@ impl From<SettingsPatch> for ui::SettingsPatch {
             enable_auto_paste_pull: p.enable_auto_paste_pull,
             enable_auto_pull_write_clipboard: p.enable_auto_pull_write_clipboard,
             enable_remote_show_pairing_code: p.enable_remote_show_pairing_code,
+            enable_cloud_sync: p.enable_cloud_sync,
+            enable_cloud_history_backup: p.enable_cloud_history_backup,
+            auto_download_cloud_original_image: p.auto_download_cloud_original_image,
+            cloud_auto_upload_max_size_mib: p.cloud_auto_upload_max_size_mib,
             enable_sync_text: p.enable_sync_text,
             enable_sync_url: p.enable_sync_url,
             enable_sync_html: p.enable_sync_html,

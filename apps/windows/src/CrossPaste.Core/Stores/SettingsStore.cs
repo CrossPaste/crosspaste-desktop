@@ -104,6 +104,10 @@ public sealed class SettingsStore : IDisposable
         EnableAutoPastePull: true,
         EnableAutoPullWriteClipboard: false,
         EnableRemoteShowPairingCode: true,
+        EnableCloudSync: true,
+        EnableCloudHistoryBackup: false,
+        AutoDownloadCloudOriginalImage: true,
+        CloudAutoUploadMaxSizeMib: SyncSettingsSpec.DefaultCloudAutoUploadMaxSizeMib,
         EnableSyncText: true,
         EnableSyncUrl: true,
         EnableSyncHtml: true,
@@ -663,6 +667,15 @@ public sealed class SettingsStore : IDisposable
             EnableAutoPastePull = patch.EnableAutoPastePull ?? _snapshot.EnableAutoPastePull,
             EnableAutoPullWriteClipboard = patch.EnableAutoPullWriteClipboard ?? _snapshot.EnableAutoPullWriteClipboard,
             EnableRemoteShowPairingCode = patch.EnableRemoteShowPairingCode ?? _snapshot.EnableRemoteShowPairingCode,
+            EnableCloudSync = patch.EnableCloudSync ?? _snapshot.EnableCloudSync,
+            EnableCloudHistoryBackup = patch.EnableCloudHistoryBackup ?? _snapshot.EnableCloudHistoryBackup,
+            AutoDownloadCloudOriginalImage = patch.AutoDownloadCloudOriginalImage ?? _snapshot.AutoDownloadCloudOriginalImage,
+            CloudAutoUploadMaxSizeMib = patch.CloudAutoUploadMaxSizeMib is long threshold
+                ? Math.Clamp(
+                    threshold,
+                    SyncSettingsSpec.MinCloudAutoUploadMaxSizeMib,
+                    SyncSettingsSpec.MaxCloudAutoUploadMaxSizeMib)
+                : _snapshot.CloudAutoUploadMaxSizeMib,
             EnableSyncText = patch.EnableSyncText ?? _snapshot.EnableSyncText,
             EnableSyncUrl = patch.EnableSyncUrl ?? _snapshot.EnableSyncUrl,
             EnableSyncHtml = patch.EnableSyncHtml ?? _snapshot.EnableSyncHtml,
@@ -745,6 +758,10 @@ public sealed class SettingsStore : IDisposable
             && a.EnableAutoPastePull == b.EnableAutoPastePull
             && a.EnableAutoPullWriteClipboard == b.EnableAutoPullWriteClipboard
             && a.EnableRemoteShowPairingCode == b.EnableRemoteShowPairingCode
+            && a.EnableCloudSync == b.EnableCloudSync
+            && a.EnableCloudHistoryBackup == b.EnableCloudHistoryBackup
+            && a.AutoDownloadCloudOriginalImage == b.AutoDownloadCloudOriginalImage
+            && a.CloudAutoUploadMaxSizeMib == b.CloudAutoUploadMaxSizeMib
             && a.EnableSyncText == b.EnableSyncText
             && a.EnableSyncUrl == b.EnableSyncUrl
             && a.EnableSyncHtml == b.EnableSyncHtml

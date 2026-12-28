@@ -1403,6 +1403,15 @@ impl MainWindowController {
         let _ = self.shell.account_check_session_if_due();
     }
 
+    pub fn account_dismiss_cloud_sync_alert(&self) {
+        if !self.shell.is_host_running() {
+            return;
+        }
+        // Non-blocking in-memory alert dismissal; run synchronously on the UI thread to preserve
+        // ordering with subsequent account/cloud actions.
+        let _ = self.shell.account_dismiss_cloud_sync_alert();
+    }
+
     pub fn pairing_error_text(&self, err: PairingV3UiError) -> String {
         let key = match err {
             PairingV3UiError::PinExpired => "pairing_v3_pin_expired",

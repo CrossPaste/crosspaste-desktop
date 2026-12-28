@@ -282,8 +282,8 @@ impl ShellController {
         self.bubble_editor_store.borrow_mut().close();
         self.modal_barrier.set_visible(false);
         let mut closed_any = false;
-        if let Some((_, dlg)) = prev_dlg {
-            dlg.close();
+        if let Some(active) = prev_dlg {
+            active.window.close();
             closed_any = true;
         }
         if let Some(bubble) = prev_bubble {
@@ -297,11 +297,8 @@ impl ShellController {
     pub(super) fn close_detail_dialog_if_id(&self, dialog_id: u64) {
         let to_close_dlg = {
             let mut slot = self.detail_dialog.borrow_mut();
-            if slot
-                .as_ref()
-                .is_some_and(|(cur_id, _)| *cur_id == dialog_id)
-            {
-                slot.take().map(|(_, dlg)| dlg)
+            if slot.as_ref().is_some_and(|cur| cur.dialog_id == dialog_id) {
+                slot.take().map(|cur| cur.window)
             } else {
                 None
             }

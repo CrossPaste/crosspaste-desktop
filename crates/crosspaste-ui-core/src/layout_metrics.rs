@@ -897,6 +897,10 @@ pub fn crosspaste_tutorial_url(locale_code: &str) -> String {
     crosspaste_web_url(locale_code, "tutorial/pasteboard")
 }
 
+pub fn crosspaste_cloud_subscription_url(locale_code: &str) -> String {
+    crosspaste_web_url(locale_code, "cloud")
+}
+
 // ---------------------------------------------------------------------------
 // Overlay Scrollbar & Animated Segmented Control Geometry
 // ---------------------------------------------------------------------------
@@ -1601,5 +1605,29 @@ mod tests {
 
         assert_eq!(compute_fallback_header_icon_metrics(f64::NAN), default);
         assert_eq!(compute_fallback_header_icon_metrics(0.0), default);
+    }
+
+    #[test]
+    fn cloud_subscription_url_follows_locale_prefix() {
+        assert_eq!(
+            crosspaste_cloud_subscription_url("zh"),
+            "https://crosspaste.com/cloud"
+        );
+        assert_eq!(
+            crosspaste_cloud_subscription_url("en"),
+            "https://crosspaste.com/en/cloud"
+        );
+        assert_eq!(
+            crosspaste_cloud_subscription_url("ja"),
+            "https://crosspaste.com/ja/cloud"
+        );
+        assert_eq!(
+            crosspaste_cloud_subscription_url("es"),
+            "https://crosspaste.com/es/cloud"
+        );
+        assert_eq!(
+            crosspaste_cloud_subscription_url("fr"),
+            "https://crosspaste.com/en/cloud"
+        );
     }
 }

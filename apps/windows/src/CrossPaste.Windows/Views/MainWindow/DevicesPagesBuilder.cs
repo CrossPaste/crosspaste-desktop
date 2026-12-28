@@ -159,21 +159,28 @@ internal static class DevicesPagesBuilder
         stack.Children.Add(BuildSyncControlSection(ctx, device));
 
         var unknown = ctx.LocaleStore.T("unknown");
-        (string Label, string Value)[] rows = device.Lan is { } lanInfo
-            ? new (string Label, string Value)[]
+        var channelBadge = CrosspasteFfiMethods.ResolveDeviceChannelBadge(device.Channel, device.CloudOnline);
+        var rows = new List<(string Label, string Value)>
+        {
+            (ctx.LocaleStore.T("device_sync_channel"), ctx.LocaleStore.T(CrosspasteFfiMethods.DeviceChannelBadgeI18nKey(channelBadge))),
+        };
+        if (device.Lan is { } lanInfo)
+        {
+            rows.Add((ctx.LocaleStore.T("app_version"), lanInfo.AppVersion));
+            rows.Add((ctx.LocaleStore.T("user_name"), lanInfo.UserName));
+            rows.Add((ctx.LocaleStore.T("device_id"), device.DeviceId));
+            rows.Add((ctx.LocaleStore.T("arch"), device.Arch));
+            rows.Add((ctx.LocaleStore.T("connect_host"), string.IsNullOrEmpty(lanInfo.ConnectHostAddress) ? unknown : lanInfo.ConnectHostAddress));
+            rows.Add((ctx.LocaleStore.T("port"), lanInfo.Port == 0 ? unknown : lanInfo.Port.ToString()));
+        }
+        else
+        {
+            rows.Add((ctx.LocaleStore.T("device_id"), device.DeviceId));
+            if (!string.IsNullOrWhiteSpace(device.Arch))
             {
-                (ctx.LocaleStore.T("app_version"), lanInfo.AppVersion),
-                (ctx.LocaleStore.T("user_name"), lanInfo.UserName),
-                (ctx.LocaleStore.T("device_id"), device.DeviceId),
-                (ctx.LocaleStore.T("arch"), device.Arch),
-                (ctx.LocaleStore.T("connect_host"), string.IsNullOrEmpty(lanInfo.ConnectHostAddress) ? unknown : lanInfo.ConnectHostAddress),
-                (ctx.LocaleStore.T("port"), lanInfo.Port == 0 ? unknown : lanInfo.Port.ToString()),
+                rows.Add((ctx.LocaleStore.T("arch"), device.Arch));
             }
-            : new (string Label, string Value)[]
-            {
-                (ctx.LocaleStore.T("device_id"), device.DeviceId),
-                (ctx.LocaleStore.T("arch"), device.Arch),
-            };
+        }
         stack.Children.Add(BuildDeviceInfoSection(ctx, rows));
 
         return new ScrollViewer
@@ -590,7 +597,7 @@ internal static class DevicesPagesBuilder
         Action? onClick)
     {
         var fontFamily = ThemeBrushHelper.ResolveFontFamily(ctx.SettingsStore.Snapshot.Font);
-        var isConnecting = device.Lan?.ConnectState == DeviceConnectState.Connecting;
+        var isConnecting = !device.CloudOnline && device.Lan?.ConnectState == DeviceConnectState.Connecting;
         var visual = ResolveSyncStateVisual(device, isConnecting, ctx.Palette);
 
         var grid = new Grid { ColumnSpacing = 12 };
@@ -627,6 +634,7 @@ internal static class DevicesPagesBuilder
             TextTrimming = TextTrimming.CharacterEllipsis,
             MaxLines = 1,
         });
+        infoStack.Children.Add(BuildDeviceChannelBadge(ctx, device, fontFamily));
         if (device.Lan?.IsLegacyTransport == true)
         {
             var hintText = ctx.LocaleStore.T("legacy_transport_upgrade_hint");
@@ -674,15 +682,70 @@ internal static class DevicesPagesBuilder
             trailingStack.Children.Add(actionBtn);
         }
 
-        trailingStack.Children.Add(BuildPairedDeviceOverflowButton(ctx, device));
+        if (device.Lan is not null)
+        {
+            trailingStack.Children.Add(BuildPairedDeviceOverflowButton(ctx, device));
+        }
 
         Grid.SetColumn(trailingStack, 2);
         grid.Children.Add(trailingStack);
 
         var card = CreateDeviceCardContainer(ctx, grid, isClickable, onClick);
-        // Right-click context menu anywhere on the paired device row (macOS #91 parity).
-        card.ContextFlyout = BuildPairedDeviceMenuFlyout(ctx, device);
+        // Right-click context menu on LAN-paired device rows only; pure cloud devices are managed on Account page.
+        if (device.Lan is not null)
+        {
+            card.ContextFlyout = BuildPairedDeviceMenuFlyout(ctx, device);
+        }
         return card;
+    }
+
+    private static Border BuildDeviceChannelBadge(
+        SettingsPageContext ctx,
+        DeviceUiModel device,
+        FontFamily fontFamily)
+    {
+        var badgeKind = CrosspasteFfiMethods.ResolveDeviceChannelBadge(device.Channel, device.CloudOnline);
+        var (bgArgb, fgArgb, icon) = badgeKind switch
+        {
+            DeviceChannelBadgeKind.LanDirect => (ctx.Palette.Scheme.SurfaceContainerHigh, ctx.Palette.Scheme.OnSurfaceVariant, CrossPasteIcon.Devices),
+            DeviceChannelBadgeKind.CloudOnline => (ctx.Palette.Info.Container, ctx.Palette.Info.OnContainer, CrossPasteIcon.Cloud),
+            DeviceChannelBadgeKind.CloudOffline => (ctx.Palette.Neutral.Container, ctx.Palette.Neutral.OnContainer, CrossPasteIcon.Cloud),
+            DeviceChannelBadgeKind.DualChannel => (ctx.Palette.Scheme.PrimaryContainer, ctx.Palette.Scheme.OnPrimaryContainer, CrossPasteIcon.SyncAlt),
+            _ => (ctx.Palette.Scheme.SurfaceContainerHigh, ctx.Palette.Scheme.OnSurfaceVariant, CrossPasteIcon.Devices),
+        };
+        var fgBrush = ThemeBrushHelper.BrushFromArgb(fgArgb);
+        var stack = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 4,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        stack.Children.Add(new CrossPasteIconView
+        {
+            Icon = icon,
+            IconSize = 11,
+            Foreground = fgBrush,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        stack.Children.Add(new TextBlock
+        {
+            Text = ctx.LocaleStore.T(CrosspasteFfiMethods.DeviceChannelBadgeI18nKey(badgeKind)),
+            FontFamily = fontFamily,
+            FontSize = 10,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = fgBrush,
+            MaxLines = 1,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        return new Border
+        {
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Margin = new Thickness(0, 2, 0, 0),
+            Padding = new Thickness(7, 1, 7, 1),
+            CornerRadius = new CornerRadius(999),
+            Background = ThemeBrushHelper.BrushFromArgb(bgArgb),
+            Child = stack,
+        };
     }
 
     private static MenuFlyout BuildPairedDeviceMenuFlyout(SettingsPageContext ctx, DeviceUiModel device)

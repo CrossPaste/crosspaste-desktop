@@ -792,8 +792,19 @@ impl AppHost {
         Ok(self.inner.account_dismiss_removed_notice()?)
     }
 
+    pub fn account_dismiss_cloud_sync_alert(&self) -> Result<(), CrossPasteError> {
+        Ok(self.inner.account_dismiss_cloud_sync_alert()?)
+    }
+
     pub fn account_check_session_if_due(&self) -> Result<(), CrossPasteError> {
         Ok(self.inner.account_check_session_if_due()?)
+    }
+
+    pub fn ensure_cloud_original_image_loaded(
+        &self,
+        paste_id: i64,
+    ) -> Result<bool, CrossPasteError> {
+        Ok(self.inner.ensure_cloud_original_image_loaded(paste_id)?)
     }
 
     pub fn release_idle_memory(&self) {

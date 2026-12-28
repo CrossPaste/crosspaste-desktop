@@ -237,13 +237,23 @@ public struct DeviceDetailPageView: View {
 
     private func pairedInfoRows(for device: DeviceUiModel) -> [(String, String)] {
         let unknown = localeStore.t("unknown")
+        let channelBadge = resolveDeviceChannelBadge(
+            channel: device.channel,
+            cloudOnline: device.cloudOnline
+        )
+        let channelLabel = localeStore.t(deviceChannelBadgeI18nKey(badge: channelBadge))
         guard let lan = device.lan else {
-            return [
+            var rows: [(String, String)] = [
+                (localeStore.t("device_sync_channel"), channelLabel),
                 (localeStore.t("device_id"), device.deviceId),
-                (localeStore.t("arch"), device.arch),
             ]
+            if !device.arch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                rows.append((localeStore.t("arch"), device.arch))
+            }
+            return rows
         }
         return [
+            (localeStore.t("device_sync_channel"), channelLabel),
             (localeStore.t("app_version"), lan.appVersion),
             (localeStore.t("user_name"), lan.userName),
             (localeStore.t("device_id"), device.deviceId),

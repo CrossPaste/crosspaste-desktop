@@ -45,6 +45,27 @@ impl HorizontalCardStrip {
         }
     }
 
+    /// Returns `true` when `(x, y)` in `cards_row` coordinates lies inside an inline card action
+    /// button (such as the cloud original image download pill) so strip clicks/drags do not
+    /// trigger double-tap paste or card drag-and-drop.
+    pub(super) fn is_card_action_button_at(&self, x: f64, y: f64) -> bool {
+        let Some(mut widget) = self.cards_row.pick(x, y, gtk4::PickFlags::DEFAULT) else {
+            return false;
+        };
+        loop {
+            if widget.has_css_class("cp-cloud-original-btn") {
+                return true;
+            }
+            if widget == self.cards_row {
+                return false;
+            }
+            match widget.parent() {
+                Some(parent) => widget = parent,
+                None => return false,
+            }
+        }
+    }
+
     pub fn is_drag_active(&self) -> bool {
         self.active_drag_widget.borrow().is_some()
     }
@@ -141,12 +162,16 @@ impl HorizontalCardStrip {
         let Some(cbs) = self.card_callbacks.borrow().clone() else {
             return;
         };
-        let (anchor, card) = {
+        let (anchor, card, is_downloading_original) = {
             let handles = self.handles.borrow();
             let Some(handle) = handles.get(idx) else {
                 return;
             };
-            (handle.root.clone(), handle.card.clone())
+            (
+                handle.root.clone(),
+                handle.card.clone(),
+                handle.is_downloading_original(),
+            )
         };
         (cbs.on_press)(card.id, false);
         self.close_context_menu();
@@ -159,6 +184,8 @@ impl HorizontalCardStrip {
             card.is_loading,
             card.is_ref_files,
             card.is_remote,
+            card.cloud_original_pending,
+            is_downloading_original,
             card.primary_file_path.as_deref(),
             &cbs,
         );
@@ -193,6 +220,9 @@ impl HorizontalCardStrip {
                 };
                 strip.stop_xdnd_heartbeat();
                 strip.clear_dragging_visual();
+                if strip.is_card_action_button_at(x, y) {
+                    return;
+                }
                 let Some((idx, _, _)) = strip.hit_test_card(x, y) else {
                     strip.last_click_paste_id.set(None);
                     return;
@@ -255,7 +285,7 @@ impl HorizontalCardStrip {
                 strip.stop_xdnd_heartbeat();
                 strip.clear_dragging_visual();
                 strip.pending_drag.borrow_mut().take();
-                if strip.is_text_entry_at(x, y) {
+                if strip.is_text_entry_at(x, y) || strip.is_card_action_button_at(x, y) {
                     return None;
                 }
                 let (idx, local_x, local_y) = strip.hit_test_card(x, y)?;
@@ -460,11 +490,23 @@ impl HorizontalCardStrip {
         }
     }
 
-    /// Updates live sync transfer progress bars on any visible `LOADING` cards without rebuilding.
-    pub fn update_sync_progress(&self, progress_map: &HashMap<i64, f32>) {
+    /// Updates live sync transfer progress bars on any visible `LOADING` cards and cloud original
+    /// image download buttons without rebuilding.
+    pub fn update_sync_progress(
+        &self,
+        progress_map: &HashMap<i64, f32>,
+        downloading_original_ids: &std::collections::HashSet<i64>,
+    ) {
         for handle in self.handles.borrow().iter() {
+            let progress = progress_map.get(&handle.paste_id).copied();
             if handle.progress_track.is_some() {
-                handle.update_sync_progress(progress_map.get(&handle.paste_id).copied());
+                handle.update_sync_progress(progress);
+            }
+            if handle.cloud_original_control.is_some() {
+                handle.update_cloud_original_state(
+                    downloading_original_ids.contains(&handle.paste_id),
+                    progress,
+                );
             }
         }
     }

@@ -315,6 +315,7 @@ fn sample_drag_card(kind: PasteKind, preview: &str) -> PasteCardViewModel {
         favorite: false,
         is_remote: false,
         is_loading: false,
+        cloud_original_pending: false,
     }
 }
 
@@ -340,6 +341,7 @@ fn sample_drag_detail(kind: PasteKind) -> PasteDetailViewModel {
         favorite: false,
         is_remote: false,
         tag_ids: Vec::new(),
+        cloud_original_pending: false,
     }
 }
 

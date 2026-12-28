@@ -707,7 +707,9 @@ final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     private var _accountSignOutCount = 0
     private var _accountDeleteCount = 0
     private var _accountDismissRemovedCount = 0
+    private var _accountDismissAlertCount = 0
     private var _accountCheckSessionCount = 0
+    private var _ensureOriginalImageIds: [Int64] = []
     private var _accountSignInGeneration: UInt64 = 0
     private var _accountEventLog: [String] = []
 
@@ -715,6 +717,7 @@ final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     var accountVerifyHandler: (@Sendable (String, String, String) -> AccountActionOutcome)?
     var accountRemoveDeviceHandler: (@Sendable (String) -> AccountActionOutcome)?
     var accountDeleteHandler: (@Sendable () -> AccountActionOutcome)?
+    var ensureOriginalImageHandler: (@Sendable (Int64) throws -> Bool)?
 
     var accountSnapshot: AccountSnapshot {
         get { lock.lock(); defer { lock.unlock() }; return _accountSnapshot }
@@ -751,6 +754,14 @@ final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
 
     var accountDismissRemovedCount: Int {
         lock.lock(); defer { lock.unlock() }; return _accountDismissRemovedCount
+    }
+
+    var accountDismissAlertCount: Int {
+        lock.lock(); defer { lock.unlock() }; return _accountDismissAlertCount
+    }
+
+    var ensureOriginalImageIds: [Int64] {
+        lock.lock(); defer { lock.unlock() }; return _ensureOriginalImageIds
     }
 
     var accountCheckSessionCount: Int {
@@ -871,8 +882,26 @@ final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         lock.lock(); _accountDismissRemovedCount += 1; lock.unlock()
     }
 
+    func accountDismissCloudSyncAlert() throws {
+        lock.lock()
+        _accountDismissAlertCount += 1
+        _accountEventLog.append("dismissAlert")
+        lock.unlock()
+    }
+
     func accountCheckSessionIfDue() throws {
         lock.lock(); _accountCheckSessionCount += 1; lock.unlock()
+    }
+
+    func ensureCloudOriginalImageLoaded(pasteId: Int64) throws -> Bool {
+        lock.lock()
+        _ensureOriginalImageIds.append(pasteId)
+        let handler = ensureOriginalImageHandler
+        lock.unlock()
+        if let handler {
+            return try handler(pasteId)
+        }
+        return true
     }
 }
 

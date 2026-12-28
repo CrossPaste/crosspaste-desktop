@@ -79,11 +79,19 @@ public sealed class AccountStore : IDisposable
         AvatarInitial: null,
         Plan: AccountCloudPlan.None,
         PlanI18nKey: "account_plan_free",
+        HasCloudEntitlement: false,
         EntitlementEndsAtDate: null,
+        EntitlementRemainingDays: null,
         UsedBytes: 0,
         QuotaStorageBytes: 0,
+        QuotaRetentionDays: 0,
+        QuotaMaxItemBytes: 0,
         StorageUsageLabel: null,
         StorageUsageRatio: 0.0,
+        CloudSyncLinkStatus: CloudSyncLinkStatus.Inactive,
+        CloudSyncLinkStatusI18nKey: "cloud_sync_status_inactive",
+        SubscriptionActionI18nKey: "account_cloud_upgrade",
+        CloudSyncAlert: null,
         RemovedFromAccount: false,
         Identities: Array.Empty<AccountIdentityViewModel>(),
         CanDeleteAccount: false,
@@ -517,8 +525,14 @@ public sealed class AccountStore : IDisposable
     public void DismissRemovedNotice() =>
         InvokeHostBestEffort(static host => host.AccountDismissRemovedNotice());
 
+    public void DismissCloudSyncAlert() =>
+        InvokeHostBestEffort(static host => host.AccountDismissCloudSyncAlert());
+
     public void CheckSessionIfDue() =>
         InvokeHostBestEffort(static host => host.AccountCheckSessionIfDue());
+
+    public string SubscriptionUrl() =>
+        CrossPasteWebUrlBuilder.CloudSubscriptionUrl(_localeStore?.Snapshot.Locale);
 
     // =========================================================================
     // Private

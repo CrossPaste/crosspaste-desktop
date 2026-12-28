@@ -18,10 +18,10 @@ use crosspaste_core::dto::pairing_v3::PairingV3ErrorCode;
 use crosspaste_core::dto::sync::SyncInfo;
 
 use super::models::{
-    CloudAccountDevice, CloudDevicesState, CloudLinkState, DeviceCloudInfo, DeviceConnectState,
-    DeviceLanInfo, DevicePlatformKind, DeviceTransportChannel, DeviceUiModel, LocalDeviceViewModel,
-    NearbyDeviceViewModel, PairingRole, PairingSessionState, PairingSessionViewModel,
-    PairingV3Recovery, PairingV3UiError, PairingV3UiResult,
+    CloudAccountDevice, CloudDevicesState, CloudLinkState, DeviceChannelBadgeKind, DeviceCloudInfo,
+    DeviceConnectState, DeviceLanInfo, DevicePlatformKind, DeviceTransportChannel, DeviceUiModel,
+    LocalDeviceViewModel, NearbyDeviceViewModel, PairingRole, PairingSessionState,
+    PairingSessionViewModel, PairingV3Recovery, PairingV3UiError, PairingV3UiResult,
 };
 
 /// Sticky online / offline grouping state, 1:1 port of Kotlin `DeviceGroups`, extended for
@@ -558,6 +558,34 @@ pub fn merge_device_ui_models(
     }
 
     merged
+}
+
+/// Resolves the transport channel badge shown for a paired/account device across all shells.
+pub fn resolve_device_channel_badge(
+    channel: DeviceTransportChannel,
+    cloud_online: bool,
+) -> DeviceChannelBadgeKind {
+    match channel {
+        DeviceTransportChannel::Lan => DeviceChannelBadgeKind::LanDirect,
+        DeviceTransportChannel::Dual => DeviceChannelBadgeKind::DualChannel,
+        DeviceTransportChannel::Cloud => {
+            if cloud_online {
+                DeviceChannelBadgeKind::CloudOnline
+            } else {
+                DeviceChannelBadgeKind::CloudOffline
+            }
+        }
+    }
+}
+
+/// Returns the Fluent localization key for a [`DeviceChannelBadgeKind`].
+pub fn device_channel_badge_i18n_key(badge: DeviceChannelBadgeKind) -> &'static str {
+    match badge {
+        DeviceChannelBadgeKind::LanDirect => "device_channel_lan_direct",
+        DeviceChannelBadgeKind::CloudOnline => "device_channel_cloud_online",
+        DeviceChannelBadgeKind::CloudOffline => "device_channel_cloud",
+        DeviceChannelBadgeKind::DualChannel => "device_channel_dual",
+    }
 }
 
 /// Resolves a human-readable origin device display name for `app_instance_id` across the local

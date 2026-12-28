@@ -19,24 +19,45 @@ struct AccountTopBarButton: View {
     var body: some View {
         let snapshot = accountStore.snapshot
         if snapshot.signedIn {
+            let dotColor = topBarStatusDotColor(for: snapshot)
+            let helpText: String = {
+                let base = snapshot.email ?? localeStore.t("account")
+                if snapshot.cloudSyncLinkStatus != .inactive {
+                    return "\(base) · \(localeStore.t(snapshot.cloudSyncLinkStatusI18nKey))"
+                }
+                return base
+            }()
             Button(action: onOpenAccount) {
-                ZStack {
-                    Circle()
-                        .fill(theme.primaryContainer)
-                        .frame(width: 26, height: 26)
-                        .overlay {
-                            if isAccountRouteOpen {
-                                Circle()
-                                    .stroke(theme.primary, lineWidth: 1.5)
+                ZStack(alignment: .bottomTrailing) {
+                    ZStack {
+                        Circle()
+                            .fill(theme.primaryContainer)
+                            .frame(width: 26, height: 26)
+                            .overlay {
+                                if isAccountRouteOpen {
+                                    Circle()
+                                        .stroke(theme.primary, lineWidth: 1.5)
+                                }
                             }
+                        if let initial = snapshot.avatarInitial, !initial.isEmpty {
+                            Text(initial)
+                                .font(theme.font(size: 12, weight: .semibold))
+                                .foregroundStyle(theme.onPrimaryContainer)
+                        } else {
+                            CrossPasteIconView(.person, size: 15)
+                                .foregroundStyle(theme.onPrimaryContainer)
                         }
-                    if let initial = snapshot.avatarInitial, !initial.isEmpty {
-                        Text(initial)
-                            .font(theme.font(size: 12, weight: .semibold))
-                            .foregroundStyle(theme.onPrimaryContainer)
-                    } else {
-                        CrossPasteIconView(.person, size: 15)
-                            .foregroundStyle(theme.onPrimaryContainer)
+                    }
+
+                    if let dotColor {
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 8, height: 8)
+                            .overlay(
+                                Circle()
+                                    .stroke(theme.contentBackground, lineWidth: 1.5)
+                            )
+                            .offset(x: 1, y: 1)
                     }
                 }
                 .frame(width: 32, height: 32)
@@ -44,7 +65,7 @@ struct AccountTopBarButton: View {
             }
             .buttonStyle(.plain)
             .disabled(isAccountRouteOpen)
-            .help(snapshot.email ?? localeStore.t("account"))
+            .help(helpText)
         } else {
             Button(action: onOpenSignIn) {
                 CrossPasteIconView(.accountCircle, size: 20)
@@ -55,6 +76,22 @@ struct AccountTopBarButton: View {
             .buttonStyle(.plain)
             .disabled(!accountStore.isAttached)
             .help(localeStore.t("account_sign_in"))
+        }
+    }
+
+    private func topBarStatusDotColor(for snapshot: AccountSnapshot) -> Color? {
+        if snapshot.cloudSyncAlert != nil {
+            return theme.warningColor
+        }
+        switch snapshot.cloudSyncLinkStatus {
+        case .connected:
+            return theme.successColor
+        case .reconnecting:
+            return theme.warningColor
+        case .fallbackToLan:
+            return theme.infoColor
+        case .inactive:
+            return nil
         }
     }
 }
@@ -455,19 +492,23 @@ private struct AccountRemovedNoticeSheet: View {
 public struct AccountView: View {
     @ObservedObject public var localeStore: LocaleStore
     @ObservedObject public var accountStore: AccountStore
+    @ObservedObject public var settingsStore: SettingsStore
     @ObservedObject public var router: MainWindowRouter
 
     @Environment(\.crossPasteTheme) private var theme
     @State private var devicePendingRemove: AccountDeviceViewModel? = nil
     @State private var confirmingDeleteAccount = false
 
+    @MainActor
     public init(
         localeStore: LocaleStore,
         accountStore: AccountStore,
+        settingsStore: SettingsStore? = nil,
         router: MainWindowRouter
     ) {
         self.localeStore = localeStore
         self.accountStore = accountStore
+        self.settingsStore = settingsStore ?? SettingsStore(localeStore: localeStore)
         self.router = router
     }
 
@@ -540,8 +581,15 @@ public struct AccountView: View {
     }
 
     private func signedInContent(snapshot: AccountSnapshot) -> some View {
-        MainWindowScrollView {
+        let settings = settingsStore.snapshot
+        return MainWindowScrollView {
             VStack(alignment: .leading, spacing: CrossPasteUISize.tiny) {
+                // 0. Non-intrusive inline cloud alert banner (413 quota / 402 subscription)
+                if let alert = snapshot.cloudSyncAlert {
+                    cloudSyncAlertBanner(alert: alert, snapshot: snapshot)
+                        .padding(.bottom, CrossPasteUISize.tiny)
+                }
+
                 // 1. Sign-in methods
                 SettingSectionHeader(title: localeStore.t("account_sign_in_methods"))
 
@@ -576,14 +624,15 @@ public struct AccountView: View {
                     }
                 }
 
-                // 2. Cloud plan & storage usage
+                // 2. Cloud plan, sync link status & usage dashboard
                 SettingSectionHeader(
                     title: localeStore.t("account_cloud_plan"),
                     topPadding: CrossPasteUISize.medium
                 )
 
                 SettingSectionCard {
-                    VStack(alignment: .leading, spacing: CrossPasteUISize.tiny) {
+                    VStack(spacing: 0) {
+                        // Plan header + subscription CTA
                         HStack(spacing: CrossPasteUISize.small2X) {
                             ZStack {
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -596,39 +645,174 @@ public struct AccountView: View {
                                 Text(localeStore.t(snapshot.planI18nKey))
                                     .font(theme.font(size: 14, weight: .medium))
                                     .foregroundStyle(theme.onSurface)
-                                if let endDate = snapshot.entitlementEndsAtDate, !endDate.isEmpty {
-                                    Text(localeStore.t("account_cloud_active_until", ["date": endDate]))
+                                if let subtitle = planSubtitle(for: snapshot) {
+                                    Text(subtitle)
                                         .font(theme.font(size: 12, weight: .regular))
                                         .foregroundStyle(theme.onSurfaceVariant)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
-                            Spacer(minLength: 0)
-                            if let usageLabel = snapshot.storageUsageLabel, !usageLabel.isEmpty {
-                                Text(usageLabel)
-                                    .font(theme.font(size: 12, weight: .medium))
-                                    .foregroundStyle(theme.onSurfaceVariant)
+                            Spacer(minLength: 8)
+                            if let ctaKey = snapshot.subscriptionActionI18nKey {
+                                Button {
+                                    openSubscriptionPage()
+                                } label: {
+                                    Text(localeStore.t(ctaKey))
+                                        .font(theme.font(size: 12, weight: .semibold))
+                                        .foregroundStyle(
+                                            snapshot.hasCloudEntitlement ? theme.primary : theme.onPrimary
+                                        )
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(
+                                            Capsule()
+                                                .fill(
+                                                    snapshot.hasCloudEntitlement
+                                                        ? theme.primaryContainer
+                                                        : theme.primary
+                                                )
+                                        )
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
+                        .padding(.horizontal, CrossPasteUISize.medium)
+                        .padding(.vertical, 12)
 
+                        // Real-time cloud sync link status row
+                        SettingRowDivider(leadingInset: CrossPasteUISize.medium)
+                        HStack(spacing: CrossPasteUISize.small2X) {
+                            Text(localeStore.t("cloud_sync_link_status"))
+                                .font(theme.font(size: 13, weight: .regular))
+                                .foregroundStyle(theme.onSurfaceVariant)
+                            Spacer(minLength: 8)
+                            cloudLinkStatusBadge(snapshot: snapshot)
+                        }
+                        .padding(.horizontal, CrossPasteUISize.medium)
+                        .padding(.vertical, 10)
+
+                        // Storage usage dashboard
                         if snapshot.quotaStorageBytes > 0 {
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    Capsule()
-                                        .fill(theme.outlineVariant.opacity(0.45))
-                                    Capsule()
-                                        .fill(theme.primary)
-                                        .frame(width: max(0, geo.size.width * CGFloat(snapshot.storageUsageRatio)))
+                            SettingRowDivider(leadingInset: CrossPasteUISize.medium)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text(localeStore.t("account_cloud_storage"))
+                                        .font(theme.font(size: 13, weight: .regular))
+                                        .foregroundStyle(theme.onSurfaceVariant)
+                                    Spacer(minLength: 8)
+                                    if let usageLabel = snapshot.storageUsageLabel, !usageLabel.isEmpty {
+                                        Text(usageLabel)
+                                            .font(theme.font(size: 12, weight: .medium).monospacedDigit())
+                                            .foregroundStyle(theme.onSurface)
+                                    }
+                                }
+
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        Capsule()
+                                            .fill(theme.outlineVariant.opacity(0.45))
+                                        Capsule()
+                                            .fill(storageBarColor(ratio: snapshot.storageUsageRatio))
+                                            .frame(width: max(0, geo.size.width * CGFloat(snapshot.storageUsageRatio)))
+                                    }
+                                }
+                                .frame(height: 6)
+
+                                if snapshot.quotaRetentionDays > 0 {
+                                    Text(
+                                        localeStore.t(
+                                            "account_cloud_retention_days",
+                                            ["days": String(snapshot.quotaRetentionDays)]
+                                        )
+                                    )
+                                    .font(theme.font(size: 11, weight: .regular))
+                                    .foregroundStyle(theme.onSurfaceVariant)
                                 }
                             }
-                            .frame(height: 6)
-                            .padding(.top, 2)
+                            .padding(.horizontal, CrossPasteUISize.medium)
+                            .padding(.vertical, 10)
                         }
                     }
-                    .padding(.horizontal, CrossPasteUISize.medium)
-                    .padding(.vertical, 12)
                 }
 
-                // 3. Active devices
+                // 3. Cloud Sync Settings
+                SettingSectionHeader(
+                    title: localeStore.t("cloud_sync_settings"),
+                    topPadding: CrossPasteUISize.medium
+                )
+
+                SettingSectionCard {
+                    SettingSwitchRow(
+                        title: localeStore.t("cloud_sync_enable"),
+                        subtitle: localeStore.t("cloud_sync_enable_desc"),
+                        icon: .cloud,
+                        iconColor: theme.iconColors.blue,
+                        isSmall: true,
+                        isOn: settings.enableCloudSync
+                    ) { enabled in
+                        _ = settingsStore.update(SettingsPatch(enableCloudSync: enabled))
+                    }
+
+                    if settings.enableCloudSync {
+                        SettingRowDivider()
+                        SettingSwitchRow(
+                            title: localeStore.t("cloud_sync_always_backup"),
+                            subtitle: localeStore.t("cloud_sync_always_backup_desc"),
+                            icon: .upload,
+                            iconColor: theme.iconColors.indigo,
+                            isSmall: true,
+                            isOn: settings.enableCloudHistoryBackup
+                        ) { enabled in
+                            _ = settingsStore.update(SettingsPatch(enableCloudHistoryBackup: enabled))
+                        }
+
+                        SettingRowDivider()
+                        SettingSwitchRow(
+                            title: localeStore.t("cloud_sync_auto_download_original"),
+                            subtitle: localeStore.t("cloud_sync_auto_download_original_desc"),
+                            icon: .image,
+                            iconColor: theme.iconColors.green,
+                            isSmall: true,
+                            isOn: settings.autoDownloadCloudOriginalImage
+                        ) { enabled in
+                            _ = settingsStore.update(
+                                SettingsPatch(autoDownloadCloudOriginalImage: enabled)
+                            )
+                        }
+
+                        SettingRowDivider()
+                        SettingCounterRow(
+                            title: localeStore.t("cloud_sync_auto_upload_max_size"),
+                            subtitle: localeStore.t("cloud_sync_auto_upload_max_size_desc"),
+                            icon: .storage,
+                            iconColor: theme.iconColors.amber,
+                            isSmall: true,
+                            value: settings.cloudAutoUploadMaxSizeMib,
+                            minimum: 1,
+                            maximum: 100,
+                            step: 1,
+                            unit: "MB",
+                            isEnabled: snapshot.hasCloudEntitlement
+                        ) { value in
+                            _ = settingsStore.update(
+                                SettingsPatch(cloudAutoUploadMaxSizeMib: value)
+                            )
+                        }
+                    }
+                }
+                .disabled(!snapshot.hasCloudEntitlement)
+                .opacity(snapshot.hasCloudEntitlement ? 1.0 : 0.6)
+
+                if !snapshot.hasCloudEntitlement {
+                    Text(localeStore.t("cloud_sync_requires_subscription"))
+                        .font(theme.font(size: 12, weight: .regular))
+                        .foregroundStyle(theme.onSurfaceVariant)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, CrossPasteUISize.tiny)
+                        .padding(.top, 2)
+                }
+
+                // 4. Active devices
                 let devicesHeaderTitle = snapshot.devices.isEmpty
                     ? localeStore.t("devices")
                     : "\(localeStore.t("devices")) (\(snapshot.devices.count)/\(snapshot.maxDevices))"
@@ -841,6 +1025,125 @@ public struct AccountView: View {
         case "email": return localeStore.t("account_provider_email")
         default: return provider
         }
+    }
+
+    private func planSubtitle(for snapshot: AccountSnapshot) -> String? {
+        switch snapshot.plan {
+        case .none:
+            return localeStore.t("account_cloud_free_desc")
+        case .cloudLifetime:
+            return localeStore.t("account_cloud_lifetime_active")
+        case .cloudMonthly, .cloudYearly:
+            var parts: [String] = []
+            if let days = snapshot.entitlementRemainingDays {
+                parts.append(localeStore.t("account_cloud_days_remaining", ["days": String(days)]))
+            }
+            if let endDate = snapshot.entitlementEndsAtDate, !endDate.isEmpty {
+                parts.append(localeStore.t("account_cloud_active_until", ["date": endDate]))
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        }
+    }
+
+    private func storageBarColor(ratio: Double) -> Color {
+        if ratio >= 0.95 {
+            return theme.error
+        }
+        if ratio >= 0.80 {
+            return theme.warningColor
+        }
+        return theme.primary
+    }
+
+    private func openSubscriptionPage() {
+        if let url = accountStore.subscriptionUrl() {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func cloudLinkStatusBadge(snapshot: AccountSnapshot) -> some View {
+        let (container, content, dot): (Color, Color, Color) = {
+            switch snapshot.cloudSyncLinkStatus {
+            case .connected:
+                return (theme.successContainer, theme.successOnContainer, theme.successColor)
+            case .reconnecting:
+                return (theme.warningContainer, theme.warningOnContainer, theme.warningColor)
+            case .fallbackToLan:
+                return (theme.infoContainer, theme.infoOnContainer, theme.infoColor)
+            case .inactive:
+                return (theme.neutralContainer, theme.neutralOnContainer, theme.neutralColor)
+            }
+        }()
+
+        return HStack(spacing: 6) {
+            Circle()
+                .fill(dot)
+                .frame(width: 7, height: 7)
+            Text(localeStore.t(snapshot.cloudSyncLinkStatusI18nKey))
+                .font(theme.font(size: 12, weight: .medium))
+                .foregroundStyle(content)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(Capsule().fill(container))
+    }
+
+    private func cloudSyncAlertBanner(
+        alert: CloudSyncAlertViewModel,
+        snapshot: AccountSnapshot
+    ) -> some View {
+        let shape = RoundedRectangle(
+            cornerRadius: CrossPasteUISize.sectionCardCornerRadius,
+            style: .continuous
+        )
+        return HStack(alignment: .top, spacing: CrossPasteUISize.small2X) {
+            CrossPasteIconView(.warningFilled, size: 18)
+                .foregroundStyle(theme.warningColor)
+                .padding(.top, 1)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(localeStore.t(alert.i18nKey))
+                    .font(theme.font(size: 13, weight: .medium))
+                    .foregroundStyle(theme.warningOnContainer)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let detail = alert.detailMessage, !detail.isEmpty {
+                    Text(detail)
+                        .font(theme.font(size: 12, weight: .regular))
+                        .foregroundStyle(theme.warningOnContainer.opacity(0.85))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let ctaKey = snapshot.subscriptionActionI18nKey {
+                    Button {
+                        openSubscriptionPage()
+                    } label: {
+                        Text(localeStore.t(ctaKey))
+                            .font(theme.font(size: 12, weight: .semibold))
+                            .foregroundStyle(theme.warningOnContainer)
+                            .underline()
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                accountStore.dismissCloudSyncAlert()
+            } label: {
+                CrossPasteIconView(.close, size: 16)
+                    .foregroundStyle(theme.warningOnContainer.opacity(0.8))
+                    .frame(width: 24, height: 24)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help(localeStore.t("close"))
+        }
+        .padding(.horizontal, CrossPasteUISize.medium)
+        .padding(.vertical, 12)
+        .background(shape.fill(theme.warningContainer))
+        .overlay(shape.stroke(theme.warningColor.opacity(0.35), lineWidth: 1))
     }
 
     private func confirmationOverlay(

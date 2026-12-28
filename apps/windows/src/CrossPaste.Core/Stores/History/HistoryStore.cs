@@ -40,6 +40,7 @@ public sealed partial class HistoryStore : IDisposable
         new(static handle => handle.Cancel());
     private ulong _latestSyncProgressRevision;
     private Dictionary<long, PasteSyncProgressItem> _syncProgressByPasteId = new();
+    private readonly HashSet<long> _downloadingOriginalPasteIds = new();
     private CancellationTokenSource? _loadMoreCts;
     private CancellationTokenSource? _tailRefreshCts;
     private CancellationTokenSource? _pendingCutCts;
@@ -110,6 +111,9 @@ public sealed partial class HistoryStore : IDisposable
     public IReadOnlyList<ConnectedDeviceViewModel> ConnectedDevices => _connectedDevices;
     public IReadOnlyDictionary<long, string> RelativeTimeLabels => _relativeTimeLabels;
     public IReadOnlyDictionary<long, PasteSyncProgressItem> SyncProgressByPasteId => _syncProgressByPasteId;
+    public IReadOnlySet<long> DownloadingOriginalPasteIds => _downloadingOriginalPasteIds;
+
+    public bool IsDownloadingOriginal(long pasteId) => _downloadingOriginalPasteIds.Contains(pasteId);
 
     public PasteSyncProgressItem? GetSyncProgress(long pasteId) =>
         _syncProgressByPasteId.TryGetValue(pasteId, out var item) ? item : null;
@@ -443,8 +447,9 @@ public sealed partial class HistoryStore : IDisposable
         _settingsSubscription.Detach();
         _syncProgressSubscription.Detach();
 
-        var hadSyncProgress = _syncProgressByPasteId.Count > 0;
+        var hadSyncProgress = _syncProgressByPasteId.Count > 0 || _downloadingOriginalPasteIds.Count > 0;
         _syncProgressByPasteId.Clear();
+        _downloadingOriginalPasteIds.Clear();
         _latestSyncProgressRevision = 0;
 
         _host = null;

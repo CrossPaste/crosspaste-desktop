@@ -311,7 +311,9 @@ public sealed partial class MainWindow
     {
         foreach (var (pasteId, card) in _cardControlsById)
         {
-            card.UpdateSyncProgress(_historyStore.GetSyncProgress(pasteId));
+            card.UpdateSyncProgress(
+                _historyStore.GetSyncProgress(pasteId),
+                _historyStore.IsDownloadingOriginal(pasteId));
         }
     }
 

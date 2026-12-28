@@ -65,6 +65,11 @@ internal sealed partial class PasteCardControl
             grid.Children.Add(CardVisualBuilders.BuildCountBadge(count, palette, FontFamily));
         }
 
+        if (card.CloudOriginalPending)
+        {
+            grid.Children.Add(BuildCloudOriginalDownloadPill(card.Id, localeStore));
+        }
+
         var formatSource = card.ThumbnailPath ?? card.PrimaryFilePath ?? card.PrimaryFileName;
         var fileFormat = string.IsNullOrWhiteSpace(formatSource) ? null : Path.GetExtension(formatSource);
         var externalFolderLabel = string.IsNullOrWhiteSpace(card.ExternalFolderName)
@@ -152,6 +157,82 @@ internal sealed partial class PasteCardControl
         }
 
         return grid;
+    }
+
+    private Button BuildCloudOriginalDownloadPill(long pasteId, LocaleStore localeStore)
+    {
+        var label = new TextBlock
+        {
+            FontFamily = FontFamily,
+            FontSize = 11,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(Colors.White),
+            MaxLines = 1,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        var row = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 4,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        row.Children.Add(new CrossPasteIconView
+        {
+            Icon = CrossPasteIcon.Download,
+            IconSize = 12,
+            Foreground = new SolidColorBrush(Colors.White),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        row.Children.Add(label);
+
+        var progressBar = new ProgressBar
+        {
+            Minimum = 0.0,
+            Maximum = 1.0,
+            Height = 3,
+            MinWidth = 48,
+            Foreground = new SolidColorBrush(Colors.White),
+            Background = new SolidColorBrush(global::Windows.UI.Color.FromArgb(72, 255, 255, 255)),
+            Visibility = Visibility.Collapsed,
+        };
+
+        var stack = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Spacing = 3,
+        };
+        stack.Children.Add(row);
+        stack.Children.Add(progressBar);
+
+        var normalBg = new SolidColorBrush(global::Windows.UI.Color.FromArgb(168, 0, 0, 0));
+        var hoverBg = new SolidColorBrush(global::Windows.UI.Color.FromArgb(210, 0, 0, 0));
+
+        var button = new Button
+        {
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(12, 12, 0, 0),
+            Padding = new Thickness(8, 3, 8, 3),
+            MinWidth = 0,
+            MinHeight = 22,
+            CornerRadius = new CornerRadius(999),
+            BorderThickness = new Thickness(1),
+            BorderBrush = new SolidColorBrush(global::Windows.UI.Color.FromArgb(48, 255, 255, 255)),
+            Background = normalBg,
+            Content = stack,
+        };
+        button.Resources["ButtonBackgroundPointerOver"] = hoverBg;
+        button.Resources["ButtonBackgroundPressed"] = hoverBg;
+        button.Resources["ButtonBackgroundDisabled"] = normalBg;
+        ToolTipService.SetToolTip(button, localeStore.T("cloud_download_original_full"));
+        button.Click += (_, _) => _callbacks.OnDownloadOriginal(pasteId);
+
+        _cloudOriginalButton = button;
+        _cloudOriginalLabel = label;
+        _cloudOriginalProgressBar = progressBar;
+        SyncCloudOriginalButtonVisual();
+        return button;
     }
 
     private async Task LoadImagePreviewAsync(

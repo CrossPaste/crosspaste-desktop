@@ -84,6 +84,43 @@ public sealed partial class HistoryStore
         }
     }
 
+    public async Task<bool> DownloadCloudOriginalImageAsync(long pasteId)
+    {
+        var host = _host;
+        if (host is null || !_downloadingOriginalPasteIds.Add(pasteId))
+        {
+            return false;
+        }
+
+        var epoch = _subscriptionEpoch;
+        SyncProgressChanged?.Invoke();
+
+        bool loaded;
+        try
+        {
+            loaded = await Task.Run(() => host.EnsureCloudOriginalImageLoaded(pasteId));
+        }
+        catch
+        {
+            loaded = false;
+        }
+
+        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_dispatcher.TryEnqueue(() =>
+        {
+            if (epoch == _subscriptionEpoch && _downloadingOriginalPasteIds.Remove(pasteId))
+            {
+                SyncProgressChanged?.Invoke();
+            }
+            completion.TrySetResult(loaded);
+        }))
+        {
+            completion.TrySetResult(loaded);
+        }
+
+        return await completion.Task;
+    }
+
     public async Task<bool> UpdatePasteTitleAsync(long pasteId, string title)
     {
         var host = _host;

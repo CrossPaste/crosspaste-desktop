@@ -102,7 +102,7 @@ struct PairedDeviceRowCard: View {
     @State private var holdTask: Task<Void, Never>?
 
     private var rawConnecting: Bool {
-        isManuallyRefreshing || device.lan?.connectState == .connecting
+        isManuallyRefreshing || (!device.cloudOnline && device.lan?.connectState == .connecting)
     }
 
     var body: some View {
@@ -124,11 +124,24 @@ struct PairedDeviceRowCard: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
 
-                    Text("\(device.platformDisplayName) \(device.platformVersion)")
-                        .font(theme.font(size: 12, weight: .regular))
-                        .foregroundStyle(theme.onSurfaceVariant)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    HStack(spacing: 6) {
+                        let osLabel = [device.platformDisplayName, device.platformVersion]
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                            .joined(separator: " ")
+                        if !osLabel.isEmpty {
+                            Text(osLabel)
+                                .font(theme.font(size: 12, weight: .regular))
+                                .foregroundStyle(theme.onSurfaceVariant)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        DeviceChannelBadgeView(
+                            localeStore: localeStore,
+                            channel: device.channel,
+                            cloudOnline: device.cloudOnline
+                        )
+                    }
 
                     if device.lan?.isLegacyTransport == true {
                         let hintText = localeStore.t("legacy_transport_upgrade_hint")
@@ -173,33 +186,37 @@ struct PairedDeviceRowCard: View {
                         }
                     )
 
-                    MyDeviceMenuButton(
-                        localeStore: localeStore,
-                        onEditNickname: {
-                            devicesStore.activeDialog = .editNote(device)
-                        },
-                        onRemoveDevice: {
-                            devicesStore.activeDialog = .removeDevice(device)
-                        }
-                    )
+                    if device.lan != nil {
+                        MyDeviceMenuButton(
+                            localeStore: localeStore,
+                            onEditNickname: {
+                                devicesStore.activeDialog = .editNote(device)
+                            },
+                            onRemoveDevice: {
+                                devicesStore.activeDialog = .removeDevice(device)
+                            }
+                        )
+                    }
                 }
                 .fixedSize(horizontal: true, vertical: false)
                 .layoutPriority(1)
             }
         }
-        .overlay(
-            DeviceContextMenuOverlay(
-                editNicknameTitle: localeStore.t("add_nickname"),
-                removeDeviceTitle: localeStore.t("remove_device"),
-                errorColor: NSColor(argb: theme.palette.scheme.error),
-                onEditNickname: {
-                    devicesStore.activeDialog = .editNote(device)
-                },
-                onRemoveDevice: {
-                    devicesStore.activeDialog = .removeDevice(device)
-                }
-            )
-        )
+        .overlay {
+            if device.lan != nil {
+                DeviceContextMenuOverlay(
+                    editNicknameTitle: localeStore.t("add_nickname"),
+                    removeDeviceTitle: localeStore.t("remove_device"),
+                    errorColor: NSColor(argb: theme.palette.scheme.error),
+                    onEditNickname: {
+                        devicesStore.activeDialog = .editNote(device)
+                    },
+                    onRemoveDevice: {
+                        devicesStore.activeDialog = .removeDevice(device)
+                    }
+                )
+            }
+        }
         .onAppear {
             syncConnectingIndicator(rawConnecting)
         }
@@ -316,6 +333,44 @@ struct SyncStateTagStyle {
     let containerColor: Color
     let contentColor: Color
     let icon: CrossPasteIcon
+}
+
+struct DeviceChannelBadgeView: View {
+    @ObservedObject var localeStore: LocaleStore
+    let channel: DeviceTransportChannel
+    let cloudOnline: Bool
+
+    @Environment(\.crossPasteTheme) private var theme
+
+    var body: some View {
+        let badge = resolveDeviceChannelBadge(channel: channel, cloudOnline: cloudOnline)
+        let label = localeStore.t(deviceChannelBadgeI18nKey(badge: badge))
+        let (icon, container, content): (CrossPasteIcon, Color, Color) = {
+            switch badge {
+            case .lanDirect:
+                return (.link, theme.neutralContainer, theme.neutralOnContainer)
+            case .cloudOnline:
+                return (.cloud, theme.infoContainer, theme.infoOnContainer)
+            case .cloudOffline:
+                return (.cloud, theme.neutralContainer, theme.neutralOnContainer)
+            case .dualChannel:
+                return (.syncAlt, theme.primaryContainer, theme.onPrimaryContainer)
+            }
+        }()
+
+        HStack(spacing: 3) {
+            CrossPasteIconView(icon, size: 11)
+                .foregroundStyle(content)
+            Text(label)
+                .font(theme.font(size: 10.5, weight: .medium))
+                .foregroundStyle(content)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Capsule().fill(container))
+        .fixedSize(horizontal: true, vertical: false)
+    }
 }
 
 struct SyncStateVisual {

@@ -1332,6 +1332,7 @@ mod tests {
                     favorite: false,
                     is_remote: false,
                     is_loading: false,
+                    cloud_original_pending: false,
                 }],
                 next_cursor: None,
             }
@@ -1393,6 +1394,7 @@ mod tests {
                     favorite: false,
                     is_remote: false,
                     is_loading: false,
+                    cloud_original_pending: false,
                 }],
                 next_cursor: None,
             }

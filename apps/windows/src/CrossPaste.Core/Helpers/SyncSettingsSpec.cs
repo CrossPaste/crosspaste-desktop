@@ -43,6 +43,10 @@ public static class SyncSettingsSpec
     /// </summary>
     public const int ExportMaxFileSizeLimitMib = 100_000;
 
+    public const long MinCloudAutoUploadMaxSizeMib = 1;
+    public const long MaxCloudAutoUploadMaxSizeMib = 100;
+    public const long DefaultCloudAutoUploadMaxSizeMib = 25;
+
     /// <summary>
     /// Clamps a persisted <c>maxSyncFileSize</c> (MiB) into the valid Export counter range
     /// (<c>[0, ExportMaxFileSizeLimitMib]</c>) so inherited defaults never overflow 32-bit

@@ -239,6 +239,7 @@ impl MainWindowController {
             active_storage_stats_table: RefCell::new(None),
             active_storage_counters: RefCell::new(None),
             active_network_counters: RefCell::new(None),
+            active_account_counters: RefCell::new(None),
             active_mcp_page: RefCell::new(None),
             active_notification_center: RefCell::new(None),
             active_set_shortcut_modal: RefCell::new(None),

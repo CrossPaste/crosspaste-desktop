@@ -36,6 +36,7 @@ public final class HistoryStore: ObservableObject {
     public internal(set) var failedPasteTagLoads: Set<Int64> = []
     @Published public internal(set) var relativeTimeLabels: [Int64: String] = [:]
     @Published public internal(set) var syncProgressByPasteId: [Int64: Float] = [:]
+    @Published public internal(set) var downloadingOriginalPasteIds: Set<Int64> = []
     @Published public var activeDetail: PasteDetailViewModel?
     @Published public var activeColorEdit: ColorEditTarget?
     @Published public internal(set) var isLoadingDetail: Bool = false
@@ -229,6 +230,7 @@ public final class HistoryStore: ObservableObject {
         lastAppliedTagVersion = 0
         lastAppliedSyncProgressRevision = 0
         syncProgressByPasteId = [:]
+        downloadingOriginalPasteIds = []
         startRelativeTimeTimer()
         startConnectedDevicesTimer()
         refreshTags()
@@ -297,6 +299,7 @@ public final class HistoryStore: ObservableObject {
         editingCardTitlePasteId = nil
         draftNewTag = nil
         editingTagId = nil
+        downloadingOriginalPasteIds = []
         closeColorPicker()
         closeDetail()
         tailRefreshRetryContext = nil
