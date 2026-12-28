@@ -7,7 +7,7 @@
 use rusqlite::{Connection, Result};
 
 /// `Database.Schema.version`: one more than the last migration file.
-pub const VERSION: i64 = 10;
+pub const VERSION: i64 = 11;
 
 /// The statements of `Schema.create`, in the generated order. The FTS table comes last, after
 /// the triggers that write to it: SQLite resolves trigger bodies only when they fire.
@@ -238,6 +238,13 @@ const CLOUD_SYNC_STATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS CloudSyncStateE
     entitlementEndsAt INTEGER,
     updatedAt INTEGER NOT NULL DEFAULT 0
 )";
+const REMOTE_PASTE_REVISION_TABLE: &str = "CREATE TABLE IF NOT EXISTS RemotePasteRevisionEntity (
+    appInstanceId TEXT NOT NULL,
+    pasteUuid TEXT NOT NULL,
+    maxRevision INTEGER NOT NULL,
+    updatedAt INTEGER NOT NULL,
+    PRIMARY KEY (appInstanceId, pasteUuid)
+)";
 /// Migration `n.sqm` upgrades version `n` to `n + 1`.
 const MIGRATIONS: &[&[&str]] = &[
     // 1.sqm
@@ -314,6 +321,9 @@ WHERE pasteUuid = ''",
         CLOUD_TOMBSTONE_ACCOUNT_DELETED_AT_INDEX,
         CLOUD_SYNC_STATE_TABLE,
     ],
+    // 10.sqm: Retain highest received sender revision when receiver forks a remote paste via
+    // local edit, preventing stale cross-channel deliveries from re-inserting superseded versions.
+    &[REMOTE_PASTE_REVISION_TABLE],
 ];
 
 /// `Schema.create`.
@@ -582,8 +592,8 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_from_v8_and_v9_to_v10_backfill_uuids_and_preserve_existing_rows() {
-        for from_version in [8_i64, 9_i64] {
+    fn upgrades_from_v8_v9_and_v10_to_v11_backfill_uuids_and_preserve_existing_rows() {
+        for from_version in [8_i64, 9_i64, 10_i64] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join(crate::DB_NAME);
             {
@@ -593,15 +603,32 @@ mod tests {
                 conn.pragma_update(None, "user_version", from_version)
                     .unwrap();
 
-                // Seed pre-v10 PasteDataEntity rows (active + soft-deleted) without pasteUuid.
+                // Seed pre-v10 PasteDataEntity rows (active + soft-deleted) without pasteUuid,
+                // or v10 rows with pasteUuid already populated.
                 for (id, hash, state) in [(1_i64, "h1", 1_i64), (2, "h2", 0), (3, "h3", -1)] {
-                    conn.execute(
-                        "INSERT INTO PasteDataEntity(id, appInstanceId, favorite, pasteCollection, size, hash, \
-                         createTime, pasteSearchContent, pasteState, remote) \
-                         VALUES (?1, 'inst-1', 0, '[]', 10, ?2, ?3, 'word', ?4, 0)",
-                        params![id, hash, id * 1000, state],
-                    )
-                    .unwrap();
+                    if from_version >= 10 {
+                        conn.execute(
+                            "INSERT INTO PasteDataEntity(id, appInstanceId, favorite, pasteCollection, size, hash, \
+                             createTime, pasteSearchContent, pasteState, remote, pasteUuid) \
+                             VALUES (?1, 'inst-1', 0, '[]', 10, ?2, ?3, 'word', ?4, 0, ?5)",
+                            params![
+                                id,
+                                hash,
+                                id * 1000,
+                                state,
+                                format!("11111111-1111-4111-8111-11111111111{id}")
+                            ],
+                        )
+                        .unwrap();
+                    } else {
+                        conn.execute(
+                            "INSERT INTO PasteDataEntity(id, appInstanceId, favorite, pasteCollection, size, hash, \
+                             createTime, pasteSearchContent, pasteState, remote) \
+                             VALUES (?1, 'inst-1', 0, '[]', 10, ?2, ?3, 'word', ?4, 0)",
+                            params![id, hash, id * 1000, state],
+                        )
+                        .unwrap();
+                    }
                 }
                 if from_version >= 9 {
                     let spki = [0x33u8; 32];
@@ -674,12 +701,12 @@ mod tests {
                 assert_eq!(peer_count, 1);
             }
 
-            // Upgraded sqlite_master matches a freshly created v10 database identically.
+            // Upgraded sqlite_master matches a freshly created v11 database identically.
             let fresh = Database::open_in_memory().unwrap();
             assert_eq!(
                 sqlite_master_rows(&conn),
                 sqlite_master_rows(&fresh.connection()),
-                "upgraded v{from_version} sqlite_master must match fresh v10 schema"
+                "upgraded v{from_version} sqlite_master must match fresh v11 schema"
             );
         }
     }

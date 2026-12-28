@@ -3,6 +3,7 @@
 //! Pure relay eligibility, subnet comparison, seen-set building, and 3-tier host resolution rules
 //! live in [`super::policy`].
 
+use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
 use crosspaste_core::dto::sync::HostInfo;
@@ -10,6 +11,7 @@ use crosspaste_storage::sync::SyncRuntimeInfo;
 
 use crate::net::client_api::ClientApiResult;
 use crate::sync::paste_sync_queue::Relay;
+use crate::sync::remote_paste_ingest::RemoteOrigin;
 use crate::sync::sync_manager::SyncManager;
 use crate::sync::target_planner::{RelayPeerCandidate, RelaySubnetFilter, SyncTargetPlanner};
 
@@ -42,35 +44,74 @@ impl PasteSyncService {
         let Some(paste) = paste else {
             return Ok(());
         };
+        if let Some(expected) = relay.expected.as_ref()
+            && !expected.matches(&paste)
+        {
+            tracing::debug!(
+                local_paste_id = relay.local_paste_id,
+                expected_rev = expected.content_revision,
+                actual_rev = paste.content_revision(),
+                "Dropping stale queued relay job because local row changed after enqueue"
+            );
+            return Ok(());
+        }
         let sync_config = self.live_paste_sync_config();
         if !sync_config.allows_paste(&paste) {
             return Ok(());
         }
+
         let source_id = relay.origin.app_instance_id();
-        let Some(source) = peers.iter().find(|peer| peer.app_instance_id == source_id) else {
-            return Ok(());
-        };
-        let source_is_extension = source.platform.is_extension();
-        let origin_numeric_host = relay
-            .origin
-            .connect_host_info()
-            .filter(|host| !host.is_hostname())
-            .cloned();
-        let source_observed_ip = observed_outbound_ip_for(manager, source);
-        let source_host_info = if source_is_extension {
-            None
-        } else if let Some(host) = origin_numeric_host {
-            Some(host)
-        } else {
-            resolve_relay_host_info(
-                source,
-                source_observed_ip.as_deref(),
-                RELAY_HOSTNAME_RESOLVE_TIMEOUT,
-                |h| async move { crate::net::resolve_hostname_to_ipv4s(&h).await },
-            )
-            .await
-        };
-        let subnet_filter = if source_is_extension {
+        let mut effective_seen: BTreeSet<String> = relay.seen.clone();
+        let excluded_peer_ids: HashSet<String>;
+        let source_unconstrained: bool;
+        let source_host_info: Option<HostInfo>;
+
+        match &relay.origin {
+            RemoteOrigin::Cloud { account_id, .. } => {
+                // Desktop cloud-to-LAN relay: relay with empty source subnet ONLY to LAN peers
+                // not signed into the same cloud account (e.g. Chrome extensions or unsigned
+                // LAN devices). Same-account LAN devices receive directly from cloud.
+                excluded_peer_ids = self
+                    .cloud_bridge
+                    .as_ref()
+                    .map(|bridge| bridge.same_account_peer_app_instance_ids(account_id))
+                    .unwrap_or_default();
+                effective_seen.extend(excluded_peer_ids.iter().cloned());
+                source_unconstrained = true;
+                source_host_info = None;
+            }
+            RemoteOrigin::Lan {
+                connect_host_info, ..
+            } => {
+                let Some(source) = peers.iter().find(|peer| peer.app_instance_id == source_id)
+                else {
+                    return Ok(());
+                };
+                excluded_peer_ids = HashSet::new();
+                let source_is_extension = source.platform.is_extension();
+                let origin_numeric_host = connect_host_info
+                    .as_ref()
+                    .filter(|host| !host.is_hostname())
+                    .cloned();
+                let source_observed_ip = observed_outbound_ip_for(manager, source);
+                source_host_info = if source_is_extension {
+                    None
+                } else if let Some(host) = origin_numeric_host {
+                    Some(host)
+                } else {
+                    resolve_relay_host_info(
+                        source,
+                        source_observed_ip.as_deref(),
+                        RELAY_HOSTNAME_RESOLVE_TIMEOUT,
+                        |h| async move { crate::net::resolve_hostname_to_ipv4s(&h).await },
+                    )
+                    .await
+                };
+                source_unconstrained = source_is_extension;
+            }
+        }
+
+        let subnet_filter = if source_unconstrained {
             RelaySubnetFilter::NoSubnetFilter
         } else {
             RelaySubnetFilter::LanHost(source_host_info.as_ref())
@@ -80,6 +121,7 @@ impl PasteSyncService {
         }
         let pre_candidates: Vec<RelayPeerCandidate<'_>> = peers
             .iter()
+            .filter(|peer| !excluded_peer_ids.contains(&peer.app_instance_id))
             .map(|peer| RelayPeerCandidate {
                 info: peer,
                 version_relation: manager
@@ -90,17 +132,17 @@ impl PasteSyncService {
             .collect();
         let eligible_peers = SyncTargetPlanner::filter_relay_candidates(
             &self.local_id,
-            &source.app_instance_id,
+            source_id,
             &paste,
             &sync_config,
-            &relay.seen,
+            &effective_seen,
             &pre_candidates,
         );
         let resolved_hosts: Vec<Option<HostInfo>> =
             futures_util::future::join_all(eligible_peers.iter().map(|peer| {
                 let target_observed_ip = observed_outbound_ip_for(manager, peer);
                 async move {
-                    if source_is_extension || peer.platform.is_extension() {
+                    if source_unconstrained || peer.platform.is_extension() {
                         None
                     } else {
                         resolve_relay_host_info(
@@ -128,7 +170,7 @@ impl PasteSyncService {
             source_id,
             &paste,
             &sync_config,
-            &relay.seen,
+            &effective_seen,
             subnet_filter,
             &resolved_candidates,
             MAX_RELAY_IDS,

@@ -27,8 +27,11 @@ use crosspaste_storage::path::UserDataPathProvider;
 use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 
 use crate::account::{
-    CloudContentKeyStore, CloudDeviceKey, CloudSession, FileCloudContentKeyStore,
-    HttpCloudAccountClient, StateCloudSessionStore,
+    AccountDeviceRegistry, CloudAccountClient, CloudContentKeyManager, CloudContentKeyStore,
+    CloudDeviceKey, CloudLink, CloudLinkConfig, CloudSession, CloudSyncApi,
+    FileCloudContentKeyStore, FileProvisionalCloudDeleteStore, HttpCloudAccountClient,
+    HttpCloudSyncApi, InMemoryCloudContentKeyStore, ProvisionalCloudDeleteStore,
+    StateCloudSessionStore,
 };
 use crate::app_info_factory::create_app_info;
 use crate::bootstrap::Bootstrap;
@@ -48,10 +51,15 @@ use crate::paste::paste_service::{PasteService, PasteServiceError};
 use crate::paste::pasteboard_service::PasteboardService;
 use crate::paste::transferable_consumer::TransferableConsumer;
 use crate::paste::{system_image_writer, system_pasteboard};
+use crate::platform_utils::platform;
 use crate::rendering::OpenGraphScheduler;
 use crate::secure::SecureStore;
 use crate::shortcut_keys::ShortcutKeysManager;
 use crate::state::StateManager;
+use crate::sync::cloud::{
+    CloudListener, CloudListenerConfig, CloudOutbox, CloudOutboxConfig, CloudRemoteIngestGuard,
+    CloudSyncCoordinator,
+};
 use crate::sync::file_push_service::FileSendOutcome;
 use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::progress::PasteSyncProgressManager;
@@ -127,6 +135,8 @@ pub struct AppModule {
     sync: SyncSubsystem,
     control: ControlSubsystem,
     cloud_session: Arc<CloudSession>,
+    account_device_registry: Arc<AccountDeviceRegistry>,
+    cloud_sync_coordinator: Arc<CloudSyncCoordinator>,
     cloud_startup_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -142,10 +152,112 @@ impl AppModule {
         bootstrap: Bootstrap,
         pasteboard: Option<Arc<dyn crosspaste_platform::pasteboard::Pasteboard>>,
     ) -> Result<Self, crosspaste_storage::Error> {
+        Self::new_with_options(bootstrap, pasteboard, None, None, None)
+    }
+
+    /// Like [`Self::new_with_pasteboard`], with an explicit [`CloudAccountClient`] (used by
+    /// integration tests to point account and sync calls at a local mock cloud server without
+    /// touching host OS Keychain/DPAPI storage).
+    pub fn new_with_cloud_client(
+        bootstrap: Bootstrap,
+        pasteboard: Option<Arc<dyn crosspaste_platform::pasteboard::Pasteboard>>,
+        cloud_client: Arc<dyn CloudAccountClient>,
+    ) -> Result<Self, crosspaste_storage::Error> {
+        Self::new_with_options(
+            bootstrap,
+            pasteboard,
+            Some(cloud_client),
+            None,
+            Some(Arc::new(InMemoryCloudContentKeyStore::default())),
+        )
+    }
+
+    /// Like [`Self::new_with_cloud_client`], with an explicit [`CloudSyncApi`] override.
+    pub fn new_with_cloud_clients(
+        bootstrap: Bootstrap,
+        pasteboard: Option<Arc<dyn crosspaste_platform::pasteboard::Pasteboard>>,
+        cloud_client: Arc<dyn CloudAccountClient>,
+        cloud_sync_api: Arc<dyn CloudSyncApi>,
+    ) -> Result<Self, crosspaste_storage::Error> {
+        Self::new_with_options(
+            bootstrap,
+            pasteboard,
+            Some(cloud_client),
+            Some(cloud_sync_api),
+            Some(Arc::new(InMemoryCloudContentKeyStore::default())),
+        )
+    }
+
+    fn new_with_options(
+        bootstrap: Bootstrap,
+        pasteboard: Option<Arc<dyn crosspaste_platform::pasteboard::Pasteboard>>,
+        cloud_client: Option<Arc<dyn CloudAccountClient>>,
+        cloud_sync_api: Option<Arc<dyn CloudSyncApi>>,
+        content_key_store: Option<Arc<dyn CloudContentKeyStore>>,
+    ) -> Result<Self, crosspaste_storage::Error> {
         let app_info = create_app_info(bootstrap.app_instance_id.clone());
         let storage = StorageContext::open(&bootstrap, &app_info)?;
         let sync_core = SyncNetworkCore::new(&app_info, &storage, &bootstrap.config);
         let image_writer = system_image_writer();
+        let cloud_client: Arc<dyn CloudAccountClient> = cloud_client.unwrap_or_else(|| {
+            Arc::new(HttpCloudAccountClient::new(storage.config_manager.clone()))
+        });
+        let cloud_device_key = CloudDeviceKey::new(storage.secure_store.secure_key_pair().clone());
+        let cloud_session_store =
+            Arc::new(StateCloudSessionStore::new(storage.state_manager.clone()));
+        let cloud_content_key_store: Arc<dyn CloudContentKeyStore> = content_key_store
+            .unwrap_or_else(|| {
+                Arc::new(FileCloudContentKeyStore::for_user_dir(
+                    &bootstrap.user_dir,
+                    &bootstrap.app_instance_id,
+                ))
+            });
+        let cloud_session = CloudSession::new(
+            app_info.clone(),
+            cloud_client,
+            cloud_device_key,
+            cloud_session_store,
+            cloud_content_key_store,
+        );
+        let cloud_sync_api: Arc<dyn CloudSyncApi> = cloud_sync_api.unwrap_or_else(|| {
+            Arc::new(HttpCloudSyncApi::new(
+                cloud_session.clone(),
+                storage.config_manager.clone(),
+            ))
+        });
+        let content_key_manager = Arc::new(CloudContentKeyManager::new(
+            cloud_sync_api.clone(),
+            cloud_session.content_key_store().clone(),
+            Some(storage.cloud_sync_store.clone()),
+        ));
+        let provisional_delete_store: Arc<dyn ProvisionalCloudDeleteStore> = Arc::new(
+            FileProvisionalCloudDeleteStore::for_user_dir(&bootstrap.user_dir),
+        );
+        let cloud_link = CloudLink::new(
+            cloud_session.clone(),
+            cloud_sync_api.clone(),
+            CloudLinkConfig::default(),
+        );
+        let account_device_registry = AccountDeviceRegistry::new(
+            cloud_session.clone(),
+            cloud_link.clone(),
+            storage.cloud_sync_store.clone(),
+            app_info.app_instance_id.clone(),
+        );
+        let cloud_outbox = CloudOutbox::new(
+            cloud_session.clone(),
+            cloud_sync_api.clone(),
+            content_key_manager.clone(),
+            storage.cloud_sync_store.clone(),
+            storage.paste_dao.clone(),
+            CloudOutboxConfig::default(),
+        );
+        let cloud_ingest_guard = CloudRemoteIngestGuard::new(
+            cloud_session.clone(),
+            storage.paste_dao.clone(),
+            storage.cloud_sync_store.clone(),
+            Some(provisional_delete_store.clone()),
+        );
         let paste = PasteSubsystem::new(
             &app_info,
             &storage,
@@ -154,23 +266,61 @@ impl AppModule {
             image_writer.clone(),
             pasteboard,
         );
-        let sync =
-            SyncSubsystem::finalize(sync_core, &app_info, &storage, &paste, &bootstrap.config);
-        let control =
-            ControlSubsystem::new(&bootstrap, &app_info, &storage, &paste, &sync, image_writer);
-        let cloud_client = Arc::new(HttpCloudAccountClient::new(storage.config_manager.clone()));
-        let cloud_device_key = CloudDeviceKey::new(storage.secure_store.secure_key_pair().clone());
-        let cloud_session_store =
-            Arc::new(StateCloudSessionStore::new(storage.state_manager.clone()));
-        let cloud_content_key_store: Arc<dyn CloudContentKeyStore> = Arc::new(
-            FileCloudContentKeyStore::for_user_dir(&bootstrap.user_dir, &bootstrap.app_instance_id),
+        let remote_ingest = SyncSubsystem::build_remote_ingest(
+            &sync_core,
+            &storage,
+            &paste,
+            &bootstrap.config,
+            cloud_ingest_guard,
         );
-        let cloud_session = CloudSession::new(
+        let cloud_listener = CloudListener::new(
             app_info.clone(),
-            cloud_client,
-            cloud_device_key,
-            cloud_session_store,
-            cloud_content_key_store,
+            platform().clone(),
+            cloud_session.clone(),
+            cloud_sync_api,
+            cloud_link.clone(),
+            content_key_manager.clone(),
+            storage.cloud_sync_store.clone(),
+            storage.paste_dao.clone(),
+            remote_ingest.clone(),
+            Some(provisional_delete_store.clone()),
+            Some(paste.clean_scheduler.drain_notifier()),
+            CloudListenerConfig::default(),
+        );
+        let cloud_sync_coordinator = CloudSyncCoordinator::new(
+            app_info.clone(),
+            storage.config_manager.clone(),
+            cloud_session.clone(),
+            account_device_registry.clone(),
+            cloud_link,
+            cloud_outbox,
+            cloud_listener,
+            content_key_manager,
+            provisional_delete_store,
+        );
+        paste
+            .paste_service
+            .attach_cloud_bridge(cloud_sync_coordinator.clone());
+        paste
+            .delayed_delete
+            .attach_cloud_bridge(cloud_sync_coordinator.clone());
+        let sync = SyncSubsystem::finalize(
+            sync_core,
+            &app_info,
+            &storage,
+            &paste,
+            &bootstrap.config,
+            remote_ingest,
+            cloud_sync_coordinator.clone(),
+        );
+        let control = ControlSubsystem::new(
+            &bootstrap,
+            &app_info,
+            &storage,
+            &paste,
+            &sync,
+            cloud_sync_coordinator.clone(),
+            image_writer,
         );
 
         Ok(Self {
@@ -180,6 +330,8 @@ impl AppModule {
             sync,
             control,
             cloud_session,
+            account_device_registry,
+            cloud_sync_coordinator,
             cloud_startup_task: None,
         })
     }
@@ -190,6 +342,14 @@ impl AppModule {
 
     pub fn cloud_session(&self) -> &Arc<CloudSession> {
         &self.cloud_session
+    }
+
+    pub fn account_device_registry(&self) -> &Arc<AccountDeviceRegistry> {
+        &self.account_device_registry
+    }
+
+    pub fn cloud_sync_coordinator(&self) -> &Arc<CloudSyncCoordinator> {
+        &self.cloud_sync_coordinator
     }
 
     pub fn cloud_content_key_store(&self) -> &Arc<dyn CloudContentKeyStore> {
@@ -317,6 +477,7 @@ impl AppModule {
     /// clears backoff on disconnected paired peers so they reconnect immediately on the new link.
     pub fn notify_network_change(&self) {
         self.sync.notify_network_change();
+        self.cloud_sync_coordinator.on_network_or_wake();
     }
 
     /// Recovers discovery and peer connections after the host machine wakes from sleep:
@@ -324,6 +485,7 @@ impl AppModule {
     /// sockets even when the IP address is unchanged), and triggers immediate peer liveness/reconnect.
     pub fn notify_system_wake(&self) {
         self.sync.notify_system_wake();
+        self.cloud_sync_coordinator.on_network_or_wake();
     }
 
     pub fn sync_manager(&self) -> &Arc<SyncManager> {
@@ -476,7 +638,8 @@ impl AppModule {
         self.control.spawn_plugin_init();
         self.control.start_mcp_if_enabled(&self.storage).await;
         self.control.start_pid_file()?;
-        if mode == LaunchMode::Gui {
+        self.cloud_sync_coordinator.start();
+        if mode == LaunchMode::Gui || self.cloud_session.current_account_id().is_some() {
             let cloud_session = self.cloud_session.clone();
             self.cloud_startup_task = Some(tokio::spawn(async move {
                 cloud_session.check_if_due().await;
@@ -495,6 +658,7 @@ impl AppModule {
             handle.abort();
             let _ = handle.await;
         }
+        self.cloud_sync_coordinator.stop().await;
         self.control.abort_plugin_init().await;
         self.paste.stop_background_tasks().await;
         self.sync.stop_qr_tokens();

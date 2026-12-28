@@ -825,6 +825,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "rustls-pki-types",
+ "rustls-platform-verifier",
  "scraper",
  "serde",
  "serde_json",

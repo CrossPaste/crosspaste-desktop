@@ -396,12 +396,16 @@ impl DevicesService {
     }
 
     /// Resolves a human-readable origin device display name for `app_instance_id` across local
-    /// and remote LAN/Cloud/Dual devices.
+    /// and remote LAN/Cloud/Dual devices (with cold-start DAO fallback for historical cloud peers).
     pub fn resolve_origin_display_name(&self, app_instance_id: &str) -> Option<String> {
         let port = *self.server_port.borrow();
         let local_device = Self::build_local_device(&self.app_info, &self.app_version, port);
         let devices = self.current_devices_lightweight();
-        resolve_origin_device_display_name(app_instance_id, &local_device, &devices)
+        resolve_origin_device_display_name(app_instance_id, &local_device, &devices).or_else(|| {
+            self.cloud_source
+                .find_device(app_instance_id)
+                .map(|device| device.device_name)
+        })
     }
 
     /// Returns currently online devices available as "Sync to" targets via [`DeviceUiModel`].
@@ -581,7 +585,8 @@ impl DevicesService {
         }
     }
 
-    /// Triggers an asynchronous refresh of all paired devices (called when opening the Devices page).
+    /// Triggers an asynchronous refresh of all paired LAN devices and cloud account devices
+    /// (called when opening the Devices page).
     pub fn refresh_all_devices(&self) {
         let active = self
             .lifecycle_gate
@@ -590,6 +595,7 @@ impl DevicesService {
         if !*active {
             return;
         }
+        self.cloud_source.refresh_devices();
         let sync_manager = self.sync_manager.clone();
         self.runtime.spawn(async move {
             sync_manager.refresh(&[]).await;
@@ -929,6 +935,8 @@ impl DevicesService {
     pub fn update_allow_receive(&self, app_instance_id: &str, allow_receive: bool) {
         self.sync_manager
             .update_allow_receive(app_instance_id, allow_receive);
+        self.cloud_source
+            .set_allow_receive(app_instance_id, allow_receive);
     }
 
     pub fn remove_device(&self, app_instance_id: &str) {

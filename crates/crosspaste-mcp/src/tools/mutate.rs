@@ -99,6 +99,7 @@ impl McpToolProvider {
             ));
         }
 
+        let content_edited = content.is_some();
         let dao = self.paste_dao.clone();
         let outcome = tokio::task::spawn_blocking(move || {
             apply_paste_edit(
@@ -113,6 +114,9 @@ impl McpToolProvider {
 
         match outcome {
             Ok(Ok(success)) => {
+                if content_edited && let Some(bridge) = &self.app_bridge {
+                    bridge.on_paste_content_edited(id);
+                }
                 if let Some((old_url, coordinate)) = success.url_cleanup {
                     let old_url_item = PasteItem::Url(old_url);
                     if old_url_item.marketing_path().is_none() {
@@ -152,17 +156,26 @@ impl McpToolProvider {
         };
 
         let dao = self.paste_dao.clone();
-        let deleted =
-            tokio::task::spawn_blocking(move || dao.mark_delete_active_paste_data(id)).await;
+        let deleted = tokio::task::spawn_blocking(move || {
+            let paste_before = dao.get_no_delete_paste_data(id)?;
+            let marked = dao.mark_delete_active_paste_data(id)?;
+            Ok::<_, crosspaste_storage::Error>((marked, paste_before))
+        })
+        .await;
 
         match deleted {
-            Ok(Ok(true)) => {
+            Ok(Ok((true, paste_before))) => {
                 if let Some(bridge) = &self.app_bridge {
+                    if let Some(paste) = paste_before.as_ref() {
+                        bridge.on_paste_deleted_data(paste);
+                    }
                     bridge.on_paste_deleted();
                 }
                 CallToolResult::text(format!("Successfully deleted paste item #{id}."))
             }
-            Ok(Ok(false)) => CallToolResult::error(format!("No paste item found with ID: {id}")),
+            Ok(Ok((false, _))) => {
+                CallToolResult::error(format!("No paste item found with ID: {id}"))
+            }
             Ok(Err(e)) => CallToolResult::error(format!("Error: {e}")),
             Err(e) => CallToolResult::error(format!("Error: {e}")),
         }

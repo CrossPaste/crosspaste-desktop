@@ -324,14 +324,15 @@ mod tests {
 
         let updated = dao.get_no_delete_paste_snapshot(id).unwrap().unwrap();
         assert_eq!(updated.raw_collection, raw_collection);
+        let extra = updated
+            .paste
+            .paste_appear_item
+            .as_ref()
+            .and_then(PasteItem::extra_info);
         assert!(
-            updated
-                .paste
-                .paste_appear_item
-                .as_ref()
-                .and_then(PasteItem::extra_info)
-                .is_none(),
+            extra.and_then(|e| e.get("guideIndex")).is_none(),
             "guideIndex must be stripped after CLI edit"
         );
+        assert_eq!(updated.paste.content_revision(), 1);
     }
 }

@@ -17,7 +17,7 @@ pub use item::{
     ColorPasteItem, ExtraInfo, FilesPasteItem, HtmlPasteItem, ImagesPasteItem, PasteItem,
     RtfPasteItem, TextPasteItem, UrlPasteItem,
 };
-pub use paste_data::{PasteCollection, PasteCoordinate, PasteData};
+pub use paste_data::{PasteCollection, PasteCoordinate, PasteData, SameUuidConflictAction};
 pub use tag::PasteTag;
 
 /// Paste type: the wire `type` code, a display priority and a name.
@@ -113,6 +113,9 @@ pub mod properties {
     pub const SYNC_TO_DOWNLOAD: &str = "syncToDownload";
     /// Preserved allowlisted native Office/WPS/iWork clipboard formats (base64-encoded array).
     pub const NATIVE_FORMATS: &str = "nativeFormats";
+    /// Monotonic local edit revision stamped on in-place content edits so cross-channel
+    /// `pasteUuid` deduplication distinguishes newer edited re-sends from stale deliveries.
+    pub const CONTENT_REVISION: &str = "contentRevision";
 }
 
 /// Canonical desktop paste representation identifiers shared across clipboard capture,

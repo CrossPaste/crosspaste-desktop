@@ -16,7 +16,9 @@ use crosspaste_crypto::signature::{sign_data, verify_data};
 use crosspaste_storage::paste::files::{
     ExternalReceiveKind, file_push_directories, file_receive_directories,
 };
-use crosspaste_storage::paste::{FileReceivePrepare, SourceIcon, SqlPasteDao};
+use crosspaste_storage::paste::{
+    CompleteFileReceiveOutcome, FileReceivePrepare, SourceIcon, SqlPasteDao,
+};
 use crosspaste_storage::path::UserDataPathProvider;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
@@ -438,15 +440,36 @@ impl PushSessionManager {
                 tracing::warn!(id, %error, "Failed to sync pushed files");
                 Code::PUSH_COMPLETE_FAIL
             })?;
-        let committed = self
+        let active_account = self
+            .remote_ingest
+            .as_ref()
+            .and_then(|ingest| ingest.active_account_id());
+        match self
             .dao
-            .complete_file_push(&session.paste, session.receipt)
+            .complete_file_push_with_account(
+                &session.paste,
+                session.receipt,
+                active_account.as_deref(),
+            )
             .map_err(|error| {
                 tracing::warn!(id, %error, "Failed to commit pushed files");
                 Code::PUSH_COMPLETE_FAIL
-            })?;
-        if !committed {
-            return Err(Code::NOT_FOUND_PUSH_SESSION);
+            })? {
+            CompleteFileReceiveOutcome::Committed => {}
+            CompleteFileReceiveOutcome::Suppressed(_) => {
+                lock(&session.progress).state = SessionState::Discarding;
+                lock(&self.sessions).remove(&id);
+                if let Some(guard) = &session.progress_guard {
+                    guard.clear();
+                }
+                if !self.discard(id, &session.directories) {
+                    lock(&self.interrupted).push((id, session.directories.clone()));
+                }
+                return Ok(());
+            }
+            CompleteFileReceiveOutcome::NotFoundOrStale => {
+                return Err(Code::NOT_FOUND_PUSH_SESSION);
+            }
         }
         lock(&session.progress).state = SessionState::Complete;
         lock(&self.sessions).remove(&id);
@@ -464,10 +487,14 @@ impl PushSessionManager {
                 pasteboard.enqueue_remote_paste(session.paste.clone());
             }
             if let Some(sync_queue) = &self.sync_queue {
-                sync_queue.enqueue_relay_origin(
+                sync_queue.enqueue_relay_origin_guarded(
                     session.paste.id,
                     session.origin.clone(),
                     session.relay_seen.clone(),
+                    Some(crate::sync::paste_sync_queue::RelayPasteGuard::from_paste(
+                        &session.paste,
+                        false,
+                    )),
                 );
             }
         }

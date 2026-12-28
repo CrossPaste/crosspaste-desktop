@@ -46,6 +46,8 @@
           "enableAutoPastePull": true,
           "enableAutoPullWriteClipboard": false,
           "enableRemoteShowPairingCode": true,
+          "enableCloudSync": true,
+          "enableCloudHistoryBackup": false,
           "contentTypes": {
             "text": true,
             "url": true,
@@ -274,6 +276,8 @@
           "enableAutoPastePull": false,
           "enableAutoPullWriteClipboard": true,
           "enableRemoteShowPairingCode": false,
+          "enableCloudSync": true,
+          "enableCloudHistoryBackup": false,
           "contentTypes": {
             "text": false,
             "url": false,
@@ -416,6 +420,8 @@
           "enableAutoPastePull": true,
           "enableAutoPullWriteClipboard": false,
           "enableRemoteShowPairingCode": true,
+          "enableCloudSync": true,
+          "enableCloudHistoryBackup": false,
           "contentTypes": {
             "text": true,
             "url": true,

@@ -301,13 +301,70 @@ impl SqlCloudOutboxDao {
     pub fn delete(&self, account_id: &str, paste_uuid: &str) -> Result<()> {
         require_non_blank(account_id, "account_id")?;
         require_non_blank(paste_uuid, "paste_uuid")?;
-        self.database.write_connection().execute(
+        delete_in_conn(&self.database.write_connection(), account_id, paste_uuid)
+    }
+
+    /// Deletes any non-`DELETE` outbox row (`UPSERT` / `PATCH_MANIFEST`) for
+    /// `(account_id, paste_uuid)` inside an `IMMEDIATE` transaction (used after an in-place local
+    /// content edit so stale pre-edit recipients are not merged on a subsequent retarget).
+    /// Existing `DELETE` rows are preserved.
+    pub fn cancel_non_delete(&self, account_id: &str, paste_uuid: &str) -> Result<bool> {
+        require_non_blank(account_id, "account_id")?;
+        require_non_blank(paste_uuid, "paste_uuid")?;
+        let mut conn = self.database.write_connection();
+        let tx = immediate(&mut conn)?;
+        let changed = tx.execute(
             "DELETE FROM CloudOutboxEntity
              WHERE accountId = ?1
-               AND pasteUuid = ?2",
+               AND pasteUuid = ?2
+               AND operation != 'DELETE'",
             params![account_id, paste_uuid],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Deletes all non-`DELETE` outbox rows (`UPSERT` / `PATCH_MANIFEST`) matching `paste_uuid`
+    /// and/or `local_paste_id` across **all** accounts inside an `IMMEDIATE` transaction.
+    ///
+    /// Prevents edits made while signed out or switched to another account from later being
+    /// uploaded to an earlier account's original recipients when that account signs back in.
+    /// Existing `DELETE` rows are never touched.
+    pub fn cancel_non_delete_for_paste_all_accounts(
+        &self,
+        paste_uuid: Option<&str>,
+        local_paste_id: Option<i64>,
+    ) -> Result<usize> {
+        let trimmed_uuid = paste_uuid.map(str::trim).filter(|s| !s.is_empty());
+        let valid_local_id = local_paste_id.filter(|&id| id > 0);
+        if trimmed_uuid.is_none() && valid_local_id.is_none() {
+            return Ok(0);
+        }
+        let mut conn = self.database.write_connection();
+        let tx = immediate(&mut conn)?;
+        let changed = match (trimmed_uuid, valid_local_id) {
+            (Some(uuid), Some(local_id)) => tx.execute(
+                "DELETE FROM CloudOutboxEntity
+                 WHERE operation != 'DELETE'
+                   AND (pasteUuid = ?1 OR localPasteId = ?2)",
+                params![uuid, local_id],
+            )?,
+            (Some(uuid), None) => tx.execute(
+                "DELETE FROM CloudOutboxEntity
+                 WHERE operation != 'DELETE'
+                   AND pasteUuid = ?1",
+                [uuid],
+            )?,
+            (None, Some(local_id)) => tx.execute(
+                "DELETE FROM CloudOutboxEntity
+                 WHERE operation != 'DELETE'
+                   AND localPasteId = ?1",
+                [local_id],
+            )?,
+            (None, None) => 0,
+        };
+        tx.commit()?;
+        Ok(changed)
     }
 
     pub fn delete_by_id(&self, id: i64) -> Result<()> {
@@ -416,6 +473,31 @@ pub(super) fn enqueue_in_conn(
         ],
     )?;
     get_by_id_in_conn(conn, existing.id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
+
+pub(super) fn complete_in_flight_in_conn(
+    conn: &Connection,
+    id: i64,
+    expected_version: i64,
+) -> Result<bool> {
+    let changed = conn.execute(
+        "DELETE FROM CloudOutboxEntity
+         WHERE id = ?1
+           AND status = 'IN_FLIGHT'
+           AND version = ?2",
+        params![id, expected_version],
+    )?;
+    Ok(changed > 0)
+}
+
+pub(super) fn delete_in_conn(conn: &Connection, account_id: &str, paste_uuid: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM CloudOutboxEntity
+         WHERE accountId = ?1
+           AND pasteUuid = ?2",
+        params![account_id, paste_uuid],
+    )?;
+    Ok(())
 }
 
 pub(super) fn delete_by_account_in_conn(conn: &Connection, account_id: &str) -> Result<()> {

@@ -12,7 +12,7 @@ use crosspaste_core::exception::StandardErrorCode as Code;
 use crosspaste_core::net::ws::{WS_MAX_FRAME_SIZE, message_type};
 use crosspaste_core::paste::{FileInfoTree, PasteData, PasteItem};
 use crosspaste_storage::paste::files::ExternalReceiveKind;
-use crosspaste_storage::paste::{FileReceivePrepare, SqlPasteDao};
+use crosspaste_storage::paste::{CompleteFileReceiveOutcome, FileReceivePrepare, SqlPasteDao};
 use futures_util::{StreamExt, stream};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
@@ -304,6 +304,9 @@ impl FilePullService {
         let origin = origin.clone();
         let remote_ingest = remote_ingest.cloned();
         tokio::task::spawn_blocking(move || {
+            let active_account = remote_ingest
+                .as_ref()
+                .and_then(|ingest| ingest.active_account_id());
             if let Some(ingest) = remote_ingest
                 && matches!(
                     ingest.check_before_file_finalize(download.paste.id, &origin),
@@ -329,14 +332,21 @@ impl FilePullService {
                         .landing
                         .cleanup
                         .dao
-                        .complete_file_pull(&download.paste, remote_id)
+                        .complete_file_pull_with_account(
+                            &download.paste,
+                            remote_id,
+                            active_account.as_deref(),
+                        )
                         .map_err(describe)
                 }) {
-                Ok(true) => {
+                Ok(CompleteFileReceiveOutcome::Committed) => {
                     download.landing.permits.take();
                     Ok(Some(download.paste))
                 }
-                Ok(false) => {
+                Ok(
+                    CompleteFileReceiveOutcome::Suppressed(_)
+                    | CompleteFileReceiveOutcome::NotFoundOrStale,
+                ) => {
                     download.landing.discard();
                     Ok(None)
                 }

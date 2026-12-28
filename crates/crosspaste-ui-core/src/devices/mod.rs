@@ -8,11 +8,14 @@
 //! - Device action & notification flows from `DeviceActionButton`, `NearbyDeviceActions`,
 //!   and `AddDeviceDialog`.
 
+mod cloud_source;
 mod helpers;
 mod models;
 mod service;
 #[cfg(test)]
 mod tests;
+
+pub use cloud_source::AccountRegistryCloudDeviceSource;
 
 pub use helpers::*;
 pub use models::*;

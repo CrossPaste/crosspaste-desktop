@@ -65,6 +65,20 @@ impl SqlSyncRuntimeInfoDao {
         get_in(&conn, app_instance_id, |row| self.mapper(row))
     }
 
+    /// Returns the `appInstanceId`s of all LAN peers with `allowSend = 0` without hydrating full
+    /// `SyncRuntimeInfo` rows.
+    pub fn get_disallowed_send_peer_ids(&self) -> Result<HashSet<String>> {
+        let conn = self.database.read_connection()?;
+        let mut statement =
+            conn.prepare("SELECT appInstanceId FROM SyncRuntimeInfoEntity WHERE allowSend = 0")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let mut disallowed = HashSet::new();
+        for row in rows {
+            disallowed.insert(row?);
+        }
+        Ok(disallowed)
+    }
+
     /// Saves the connect address and state (and the port). Returns whether a row changed
     /// (Kotlin returns its `appInstanceId`, or null).
     pub fn update_connect_info(&self, info: &SyncRuntimeInfo) -> Result<bool> {

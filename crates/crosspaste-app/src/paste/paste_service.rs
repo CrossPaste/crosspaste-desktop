@@ -6,7 +6,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crosspaste_core::paste::native_formats::strip_native_formats;
 use crosspaste_core::paste::search_content::create_search_content;
@@ -37,6 +37,7 @@ use crate::paste::export_import::{
 use crate::paste::paste_release_service::PasteReleaseService;
 use crate::paste::pasteboard_service::PasteboardService;
 use crate::paste::plugin::type_plugin::PasteWriteScope;
+use crate::sync::cloud::CloudSyncOutboundBridge;
 
 /// Application-layer errors raised by [`PasteService`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,6 +268,7 @@ pub struct PasteService {
     pasteboard_service: Option<Arc<PasteboardService>>,
     delayed_delete: Arc<DelayedDeleteCoordinator>,
     clean_delete_drain_notifier: Arc<Notify>,
+    cloud_bridge: OnceLock<Arc<dyn CloudSyncOutboundBridge>>,
 }
 
 impl PasteService {
@@ -291,7 +293,12 @@ impl PasteService {
             pasteboard_service,
             delayed_delete,
             clean_delete_drain_notifier,
+            cloud_bridge: OnceLock::new(),
         }
+    }
+
+    pub fn attach_cloud_bridge(&self, cloud_bridge: Arc<dyn CloudSyncOutboundBridge>) {
+        let _ = self.cloud_bridge.set(cloud_bridge);
     }
 
     pub fn asset_resolver(&self) -> &PasteAssetResolver {
@@ -421,7 +428,15 @@ impl PasteService {
     }
 
     pub fn delete_paste(&self, paste_id: i64) -> Result<(), PasteServiceError> {
+        let paste_before = if self.cloud_bridge.get().is_some() {
+            self.paste_dao.get_no_delete_paste_data(paste_id)?
+        } else {
+            None
+        };
         self.paste_dao.mark_delete_paste_data(paste_id)?;
+        if let (Some(bridge), Some(paste)) = (self.cloud_bridge.get(), paste_before.as_ref()) {
+            bridge.on_user_delete_paste(paste);
+        }
         self.clean_delete_drain_notifier.notify_one();
         Ok(())
     }
@@ -475,12 +490,14 @@ impl PasteService {
         new_text: String,
         original_content_hash: &str,
     ) -> Result<PasteEditOutcome, PasteServiceError> {
-        content_editor::update_paste_text_content(
+        let outcome = content_editor::update_paste_text_content(
             &self.paste_dao,
             paste_id,
             new_text,
             original_content_hash,
-        )
+        )?;
+        self.notify_cloud_content_edited(paste_id, &outcome);
+        Ok(outcome)
     }
 
     pub fn update_paste_html_content(
@@ -490,13 +507,15 @@ impl PasteService {
         plain_text_companion: String,
         original_content_hash: &str,
     ) -> Result<PasteEditOutcome, PasteServiceError> {
-        content_editor::update_paste_html_content(
+        let outcome = content_editor::update_paste_html_content(
             &self.paste_dao,
             paste_id,
             new_html,
             plain_text_companion,
             original_content_hash,
-        )
+        )?;
+        self.notify_cloud_content_edited(paste_id, &outcome);
+        Ok(outcome)
     }
 
     pub fn update_paste_color(
@@ -505,12 +524,23 @@ impl PasteService {
         new_color_argb: i32,
         original_color_argb: i32,
     ) -> Result<PasteEditOutcome, PasteServiceError> {
-        content_editor::update_paste_color(
+        let outcome = content_editor::update_paste_color(
             &self.paste_dao,
             paste_id,
             new_color_argb,
             original_color_argb,
-        )
+        )?;
+        self.notify_cloud_content_edited(paste_id, &outcome);
+        Ok(outcome)
+    }
+
+    fn notify_cloud_content_edited(&self, paste_id: i64, outcome: &PasteEditOutcome) {
+        if matches!(outcome, PasteEditOutcome::Updated)
+            && let Some(bridge) = self.cloud_bridge.get()
+            && let Ok(Some(paste)) = self.paste_dao.get_no_delete_paste_data(paste_id)
+        {
+            bridge.on_local_paste_content_edited(&paste);
+        }
     }
 
     pub fn prepare_rtf_temp_file(&self, paste_id: i64) -> Result<String, PasteServiceError> {

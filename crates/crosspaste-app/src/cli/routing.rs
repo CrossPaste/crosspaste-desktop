@@ -31,6 +31,7 @@ use crate::config::cli_keys::{apply_cli_config_set, blocked_key_hint, resolve_cl
 use crate::paste::paste_release_service::PasteReleaseService;
 use crate::paste::pasteboard_service::PasteboardService;
 use crate::rendering::OpenGraphScheduler;
+use crate::sync::cloud::CloudSyncOutboundBridge;
 use crate::sync::paste_receive::non_file_limit_bytes;
 use crate::sync::sync_manager::SyncManager;
 
@@ -88,6 +89,7 @@ pub struct CliRouterState {
     pub user_data_path_provider: Arc<UserDataPathProvider>,
     pub image_writer: Arc<dyn ImageWriter>,
     pub image_transcode_semaphore: Arc<Semaphore>,
+    pub cloud_bridge: Option<Arc<dyn CloudSyncOutboundBridge>>,
 }
 
 pub fn cli_router(state: CliRouterState) -> Router {
@@ -502,6 +504,14 @@ async fn handle_paste_update(
 
     match outcome {
         Ok(Ok(EditOutcome::Updated { url_changed, .. })) => {
+            if let Some(cloud_bridge) = state.cloud_bridge.clone() {
+                let dao = state.paste_dao.clone();
+                if let Ok(Ok(Some(updated))) =
+                    tokio::task::spawn_blocking(move || dao.get_no_delete_paste_data(id)).await
+                {
+                    cloud_bridge.on_local_paste_content_edited(&updated);
+                }
+            }
             if url_changed && let Some(old_url) = old_url_item {
                 let old_url_paste_item = PasteItem::Url(old_url);
                 if old_url_paste_item.marketing_path().is_none() {
@@ -539,17 +549,22 @@ async fn handle_paste_delete(
     };
     let dao = state.paste_dao.clone();
     let deleted = tokio::task::spawn_blocking(move || {
-        if dao.get_no_delete_paste_data(id)?.is_none() {
-            return Ok::<_, crosspaste_storage::Error>(false);
-        }
+        let Some(paste) = dao.get_no_delete_paste_data(id)? else {
+            return Ok::<_, crosspaste_storage::Error>(None);
+        };
         dao.mark_delete_paste_data(id)?;
-        Ok(true)
+        Ok(Some(paste))
     })
     .await;
 
     match deleted {
-        Ok(Ok(true)) => msg(StatusCode::OK, format!("Paste #{id} deleted.")),
-        Ok(Ok(false)) => msg(StatusCode::NOT_FOUND, format!("Paste #{id} not found.")),
+        Ok(Ok(Some(paste))) => {
+            if let Some(cloud_bridge) = &state.cloud_bridge {
+                cloud_bridge.on_user_delete_paste(&paste);
+            }
+            msg(StatusCode::OK, format!("Paste #{id} deleted."))
+        }
+        Ok(Ok(None)) => msg(StatusCode::NOT_FOUND, format!("Paste #{id} not found.")),
         Ok(Err(err)) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         Err(err) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }

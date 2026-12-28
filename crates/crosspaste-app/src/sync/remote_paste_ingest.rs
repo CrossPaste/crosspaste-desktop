@@ -20,7 +20,7 @@ use crosspaste_core::dto::sync::HostInfo;
 use crosspaste_core::exception::StandardErrorCode as Code;
 use crosspaste_core::paste::{PasteData, PasteItem};
 use crosspaste_core::time::now_epoch_millis;
-use crosspaste_storage::paste::SqlPasteDao;
+use crosspaste_storage::paste::{CloudPasteReceipt, InTransactionGuardReject, SqlPasteDao};
 use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, SyncRuntimeInfo};
 use tokio::sync::OwnedMutexGuard;
 
@@ -31,9 +31,10 @@ use crate::striped_mutex::StripedMutex;
 
 use super::files_index::validate_file_transfer_metadata;
 use super::paste_receive::{
-    PasteDisposition, bind_peer, classify, non_file_limit_bytes, store_live, store_live_discard,
+    PasteDisposition, bind_peer, classify, non_file_limit_bytes, store_live_discard,
+    store_live_with_account,
 };
-use super::paste_sync_queue::PasteSyncQueue;
+use super::paste_sync_queue::{PasteSyncQueue, RelayPasteGuard};
 use super::paste_sync_service::policy::{
     RecentReceipts, compute_receipt, evaluate_duplicate_receive_peer,
     sanitize_relay_seen as sanitize_seen_with_limit,
@@ -47,7 +48,7 @@ pub const MAX_RELAY_SEEN_IDS: usize = 256;
 
 /// Identifies the authenticated remote transport origin of an incoming clipboard item.
 ///
-/// Phase 0 implements [`Self::Lan`]. Future Cloud Clipboard phases add a `Cloud` variant so
+/// Unifies LAN deliveries (`Self::Lan`) and CrossPaste Cloud deliveries (`Self::Cloud`) so
 /// [`RemotePasteIngest`] enforces transport-specific receive policy, local delete-tombstone
 /// interception, cross-channel deduplication, and relay rules through one centralized boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +59,18 @@ pub enum RemoteOrigin {
         /// Optional peer [`HostInfo`] carried into cross-subnet relay filtering (`None` falls back
         /// to runtime peer host resolution; Chrome extensions bypass subnet filtering regardless).
         connect_host_info: Option<HostInfo>,
+    },
+    Cloud {
+        /// Origin device's `appInstanceId` (falling back to cloud `originDeviceId` when absent).
+        app_instance_id: String,
+        /// Signed-in cloud account ID from which the item was pulled.
+        account_id: String,
+        /// Canonical cloud item ID (`pasteUuid`).
+        cloud_item_id: String,
+        /// Monotonic account-scoped sequence number.
+        seq: i64,
+        /// `true` for reconnect/history catch-up batches; `false` for live single-item pushes.
+        history_pull: bool,
     },
 }
 
@@ -104,6 +117,9 @@ impl RemoteOrigin {
         match self {
             Self::Lan {
                 app_instance_id, ..
+            }
+            | Self::Cloud {
+                app_instance_id, ..
             } => app_instance_id,
         }
     }
@@ -113,8 +129,19 @@ impl RemoteOrigin {
             Self::Lan {
                 connect_host_info, ..
             } => connect_host_info.as_ref(),
+            Self::Cloud { .. } => None,
         }
     }
+}
+
+/// Outcome of ingesting a cloud-delivered non-file clipboard item via
+/// [`RemotePasteIngest::ingest_cloud_non_file`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudIngestOutcome {
+    Ingested { local_id: Option<i64> },
+    DiscardedByPolicy,
+    Suppressed(RemoteSuppressReason),
+    Failed(String),
 }
 
 /// Reason why [`RemoteIngestGuard`] suppressed an incoming remote item as an acknowledged no-op.
@@ -142,6 +169,13 @@ pub enum RemoteIngestDecision {
 /// Phase 0 ships [`NoOpRemoteIngestGuard`]; Phase 2 plugs in local delete-tombstone
 /// interception and cross-channel deduplication without changing transport callers.
 pub trait RemoteIngestGuard: Send + Sync {
+    /// Returns the currently signed-in cloud account ID when active, allowing SQLite write
+    /// transactions to atomically check `CloudTombstoneEntity` and `LOADED` `pasteUuid`
+    /// deduplication without a TOCTOU window.
+    fn active_account_id(&self) -> Option<String> {
+        None
+    }
+
     fn check_before_ingest(
         &self,
         _paste: &PasteData,
@@ -345,6 +379,11 @@ impl RemotePasteIngest {
             })
     }
 
+    /// Returns the active signed-in cloud account ID reported by the attached guard, if any.
+    pub fn active_account_id(&self) -> Option<String> {
+        self.guard.active_account_id()
+    }
+
     /// Evaluates the pre-finalize guard for a `LOADING` remote file paste before committing it
     /// to `LOADED`.
     pub fn check_before_file_finalize(
@@ -354,6 +393,91 @@ impl RemotePasteIngest {
     ) -> RemoteIngestDecision {
         self.guard
             .check_before_file_finalize(local_paste_id, origin)
+    }
+
+    /// Entry point 6 (Cloud non-file): ingests an inline cloud clipboard item (Text, URL, HTML,
+    /// RTF, Color) inside one atomic SQLite transaction enforcing unified `allowReceive`,
+    /// `CloudTombstoneEntity`, and `LOADED` `pasteUuid` deduplication, then schedules OpenGraph,
+    /// system clipboard writeback, and desktop cloud-to-LAN relay for non-account LAN peers.
+    pub async fn ingest_cloud_non_file(
+        &self,
+        mut paste: PasteData,
+        origin: RemoteOrigin,
+        write_to_pasteboard: bool,
+        allow_relay: bool,
+    ) -> CloudIngestOutcome {
+        let account_id = match &origin {
+            RemoteOrigin::Cloud { account_id, .. } => account_id.clone(),
+            RemoteOrigin::Lan { .. } => {
+                return CloudIngestOutcome::Failed(
+                    "ingest_cloud_non_file requires RemoteOrigin::Cloud".to_owned(),
+                );
+            }
+        };
+        bind_authenticated_remote_identity(&mut paste, &origin);
+        if let RemoteIngestDecision::Suppress(reason) =
+            self.guard.check_before_ingest(&paste, &origin)
+        {
+            return CloudIngestOutcome::Suppressed(reason);
+        }
+        let max_non_file_bytes = self.live_max_non_file_bytes();
+        if classify(&paste, max_non_file_bytes) != PasteDisposition::Store {
+            return CloudIngestOutcome::DiscardedByPolicy;
+        }
+        let has_url_item = paste
+            .appear_items()
+            .any(|item| matches!(item, PasteItem::Url(_)));
+        let relay_guard = RelayPasteGuard::from_paste(&paste, true);
+        let clipboard_paste =
+            (write_to_pasteboard && self.pasteboard.is_some()).then(|| paste.clone());
+        let dao = self.dao.clone();
+        let receipt =
+            tokio::task::spawn_blocking(move || dao.receive_cloud_paste(&account_id, &paste, true))
+                .await;
+        let local_id = match receipt {
+            Ok(Ok(CloudPasteReceipt::Accepted { local_id })) => local_id,
+            Ok(Ok(CloudPasteReceipt::RevisionAdvanced)) => {
+                return CloudIngestOutcome::Suppressed(RemoteSuppressReason::DuplicatePasteUuid);
+            }
+            Ok(Ok(CloudPasteReceipt::ReceiveDisabled)) => {
+                return CloudIngestOutcome::DiscardedByPolicy;
+            }
+            Ok(Ok(CloudPasteReceipt::Suppressed(InTransactionGuardReject::Tombstoned))) => {
+                return CloudIngestOutcome::Suppressed(RemoteSuppressReason::Tombstoned);
+            }
+            Ok(Ok(CloudPasteReceipt::Suppressed(InTransactionGuardReject::DuplicatePasteUuid))) => {
+                return CloudIngestOutcome::Suppressed(RemoteSuppressReason::DuplicatePasteUuid);
+            }
+            Ok(Err(error)) => {
+                return CloudIngestOutcome::Failed(error.to_string());
+            }
+            Err(error) => {
+                return CloudIngestOutcome::Failed(error.to_string());
+            }
+        };
+        if let Some(local_paste_id) = local_id {
+            if has_url_item && let Some(open_graph) = &self.open_graph {
+                open_graph.enqueue_open_graph(local_paste_id);
+            }
+            if let Some(pasteboard) = &self.pasteboard
+                && let Some(mut stored) = clipboard_paste
+            {
+                stored.id = local_paste_id;
+                pasteboard.enqueue_remote_paste(stored);
+            }
+            if allow_relay
+                && self.live_enable_relay()
+                && let Some(sync_queue) = &self.sync_queue
+            {
+                sync_queue.send_relay_origin_guarded_unchecked(
+                    local_paste_id,
+                    origin,
+                    BTreeSet::new(),
+                    Some(relay_guard),
+                );
+            }
+        }
+        CloudIngestOutcome::Ingested { local_id }
     }
 
     /// Entry point 1 & 2 (non-file): ingests a live non-file paste from HTTP `POST /sync/paste`
@@ -416,7 +540,14 @@ impl RemotePasteIngest {
             }
 
             let clipboard_paste = pasteboard.as_ref().map(|_| paste.clone());
-            let local_id = store_live(dao, paste, max_non_file_bytes).await?;
+            let active_account = guard.active_account_id();
+            let relay_guard = RelayPasteGuard::from_paste(
+                &paste,
+                active_account.is_some()
+                    && !PasteData::is_legacy_synthesized_paste_uuid(&paste.paste_uuid),
+            );
+            let local_id =
+                store_live_with_account(dao, paste, max_non_file_bytes, active_account).await?;
             if let Some(receipt) = receipt {
                 lock(&recent).insert(receipt);
             }
@@ -438,7 +569,12 @@ impl RemotePasteIngest {
                     pasteboard.enqueue_remote_paste(stored);
                 }
                 if enable_relay && let Some(sync_queue) = sync_queue {
-                    sync_queue.send_relay_origin_unchecked(local_paste_id, origin, seen);
+                    sync_queue.send_relay_origin_guarded_unchecked(
+                        local_paste_id,
+                        origin,
+                        seen,
+                        Some(relay_guard),
+                    );
                 }
             }
             Ok(local_id)
@@ -578,6 +714,11 @@ impl RemotePasteIngest {
         options: PulledFileLandingOptions,
     ) {
         let landed_id = paste.id;
+        // File/image rows are never edited in place, and `prepare_file_receive` /
+        // `complete_file_receive` can assign a fresh DB UUID when a tagged or >24h copy still
+        // holds the sender's original UUID; keep content/type/revision checking without forcing
+        // an exact in-memory UUID match.
+        let relay_guard = RelayPasteGuard::from_paste(&paste, false);
         if let (Some(icon_source), Some(icon_pull), Some(endpoint)) =
             (paste.source.clone(), &self.icon_pull, options.icon_endpoint)
         {
@@ -589,7 +730,7 @@ impl RemotePasteIngest {
             pasteboard.enqueue_remote_paste(paste);
         }
         if let Some(seen) = options.relay_seen {
-            self.maybe_enqueue_relay(landed_id, origin, seen);
+            self.maybe_enqueue_relay_guarded(landed_id, origin, seen, Some(relay_guard));
         }
     }
 
@@ -601,10 +742,15 @@ impl RemotePasteIngest {
         origin: RemoteOrigin,
         relay_seen: BTreeSet<String>,
     ) {
+        // File/image rows are never edited in place, and `prepare_file_receive` /
+        // `complete_file_receive` can assign a fresh DB UUID when a tagged or >24h copy still
+        // holds the sender's original UUID; keep content/type/revision checking without forcing
+        // an exact in-memory UUID match.
+        let relay_guard = RelayPasteGuard::from_paste(paste, false);
         if let Some(pasteboard) = &self.pasteboard {
             pasteboard.enqueue_remote_paste(paste.clone());
         }
-        self.maybe_enqueue_relay(paste.id, origin, relay_seen);
+        self.maybe_enqueue_relay_guarded(paste.id, origin, relay_seen, Some(relay_guard));
     }
 
     /// Triggers clipboard relay when `enable_clipboard_relay` is enabled.
@@ -614,11 +760,21 @@ impl RemotePasteIngest {
         origin: RemoteOrigin,
         seen: BTreeSet<String>,
     ) {
+        self.maybe_enqueue_relay_guarded(local_paste_id, origin, seen, None);
+    }
+
+    fn maybe_enqueue_relay_guarded(
+        &self,
+        local_paste_id: i64,
+        origin: RemoteOrigin,
+        seen: BTreeSet<String>,
+        expected: Option<RelayPasteGuard>,
+    ) {
         if !self.live_enable_relay() {
             return;
         }
         if let Some(sync_queue) = &self.sync_queue {
-            sync_queue.send_relay_origin_unchecked(local_paste_id, origin, seen);
+            sync_queue.send_relay_origin_guarded_unchecked(local_paste_id, origin, seen, expected);
         }
     }
 }
@@ -683,7 +839,12 @@ pub(super) fn receive_pull_batch_blocking(
             }
             continue;
         }
-        let local_id = dao.complete_pull_receipt(&paste, disposition == PasteDisposition::Store)?;
+        let active_account = guard.active_account_id();
+        let local_id = dao.complete_pull_receipt_with_account(
+            &paste,
+            disposition == PasteDisposition::Store,
+            active_account.as_deref(),
+        )?;
         if let Some(local_id) = local_id {
             if paste
                 .appear_items()

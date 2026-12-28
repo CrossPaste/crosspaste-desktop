@@ -35,6 +35,10 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Transport interface for `crosspaste-cloud` account routes.
 pub trait CloudAccountClient: Send + Sync {
+    fn base_url(&self) -> &str {
+        CLOUD_API_BASE_URL
+    }
+
     fn start_email_code<'a>(
         &'a self,
         request: &'a EmailCodeStartRequest,
@@ -102,6 +106,10 @@ impl HttpCloudAccountClient {
             direct_client,
             proxy_clients: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     fn current_proxy_key(&self) -> Option<ProxyKey> {
@@ -202,6 +210,7 @@ impl HttpCloudAccountClient {
                     code: None,
                     message: Some(err.to_string()),
                     retry_after_seconds,
+                    ..CloudFailure::default()
                 });
             }
         };
@@ -214,6 +223,7 @@ impl HttpCloudAccountClient {
                     code: Some("bad_response".to_owned()),
                     message: Some(err),
                     retry_after_seconds: None,
+                    ..CloudFailure::default()
                 }),
             }
         } else {
@@ -223,6 +233,10 @@ impl HttpCloudAccountClient {
 }
 
 impl CloudAccountClient for HttpCloudAccountClient {
+    fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     fn start_email_code<'a>(
         &'a self,
         request: &'a EmailCodeStartRequest,
@@ -408,10 +422,11 @@ fn parse_rejection<T>(
         code,
         message: error.and_then(|e| e.message),
         retry_after_seconds,
+        ..CloudFailure::default()
     })
 }
 
-fn resolve_base_url() -> String {
+pub(crate) fn resolve_base_url() -> String {
     #[cfg(debug_assertions)]
     if let Ok(raw) = std::env::var(CLOUD_API_BASE_URL_ENV) {
         let trimmed = raw.trim();
@@ -555,6 +570,7 @@ mod tests {
                 code: Some("rate_limited".into()),
                 message: Some("slow down".into()),
                 retry_after_seconds: Some(45),
+                ..CloudFailure::default()
             })
         );
 
