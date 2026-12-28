@@ -17,18 +17,18 @@ use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::paste::PasteData;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::account::client::BoxFuture;
 use crate::account::{
-    AccountDeviceRegistry, CloudContentKeyManager, CloudLink, CloudSession, CloudSessionSnapshot,
-    CloudSessionState, ProvisionalCloudDeleteStore,
+    AccountDeviceRegistry, CloudContentKeyManager, CloudLink, CloudResult, CloudSession,
+    CloudSessionSnapshot, CloudSessionState, ProvisionalCloudDeleteStore,
 };
 use crate::concurrency::lock;
 use crate::config::ConfigManager;
-use crate::sync::cloud::bridge::CloudSyncOutboundBridge;
+use crate::sync::cloud::bridge::{CloudEnqueueOutcome, CloudSyncOutboundBridge};
 use crate::sync::cloud::listener::CloudListener;
-use crate::sync::cloud::outbox::CloudOutbox;
+use crate::sync::cloud::outbox::{CloudOutbox, fits_inline_cloud_cipher_limit};
 use crate::sync::peer_router::{CloudRouteDecision, CloudRoutingPolicy, PeerRouter};
 use crate::sync::target_planner::TargetSelection;
 
@@ -45,6 +45,7 @@ pub struct CloudSyncCoordinator {
     provisional_delete_store: Arc<dyn ProvisionalCloudDeleteStore>,
     running_tx: watch::Sender<bool>,
     observer_task: Mutex<Option<JoinHandle<()>>>,
+    entitlement_refresh_task: Mutex<Option<JoinHandle<()>>>,
     provisional_reconcile_mutex: AsyncMutex<()>,
 }
 
@@ -74,6 +75,7 @@ impl CloudSyncCoordinator {
             provisional_delete_store,
             running_tx,
             observer_task: Mutex::new(None),
+            entitlement_refresh_task: Mutex::new(None),
             provisional_reconcile_mutex: AsyncMutex::new(()),
         })
     }
@@ -113,27 +115,55 @@ impl CloudSyncCoordinator {
     }
 
     /// Wakes WebSocket reconnect, catch-up pull, and outbox drain after network change or wake.
+    ///
+    /// If the user is signed in with cloud sync enabled but cold-started offline (so server
+    /// entitlement has not yet been confirmed), schedules a single-flight access-token + device
+    /// refresh so cloud sync activates and staged provisional deletes are reconciled once online.
     pub fn on_network_or_wake(self: &Arc<Self>) {
         if !*self.running_tx.borrow() {
             return;
         }
         let snapshot = self.cloud_session.current_snapshot();
         let enabled = self.config_manager.current().sync.enable_cloud_sync;
-        if matches!(snapshot.state, CloudSessionState::SignedIn { .. })
-            && snapshot.entitlement.has_cloud()
-            && enabled
-        {
+        if !matches!(snapshot.state, CloudSessionState::SignedIn { .. }) || !enabled {
+            return;
+        }
+        if snapshot.entitlement.has_cloud() {
             self.cloud_link.reconnect_now();
             self.cloud_listener.trigger_catch_up_now(false);
             self.cloud_outbox.wake_now();
+        } else if !snapshot.entitlement.entitlement_resolved {
+            self.schedule_unresolved_entitlement_refresh();
         }
+    }
+
+    fn schedule_unresolved_entitlement_refresh(self: &Arc<Self>) {
+        let mut slot = lock(&self.entitlement_refresh_task);
+        if slot.as_ref().is_some_and(|handle| !handle.is_finished()) {
+            return;
+        }
+        let this = Arc::clone(self);
+        *slot = Some(tokio::spawn(async move {
+            if !*this.running_tx.borrow() {
+                return;
+            }
+            if matches!(
+                this.cloud_session.force_refresh_access_token().await,
+                CloudResult::Ok(_)
+            ) {
+                this.account_device_registry.trigger_refresh_now();
+            }
+        }));
     }
 
     /// Gracefully stops all cloud WebSocket and SQLite workers. Idempotent.
     pub async fn stop(&self) {
         self.running_tx.send_replace(false);
-        let handle = { lock(&self.observer_task).take() };
-        if let Some(handle) = handle {
+        let handles = [
+            lock(&self.observer_task).take(),
+            lock(&self.entitlement_refresh_task).take(),
+        ];
+        for handle in handles.into_iter().flatten() {
             handle.abort();
             let _ = handle.await;
         }
@@ -298,7 +328,59 @@ impl CloudSyncCoordinator {
     }
 }
 
+impl CloudSyncCoordinator {
+    fn enqueue_inline_upload_if_within_limit(
+        &self,
+        paste: &PasteData,
+        plan: &crate::sync::peer_router::CloudUploadPlan,
+        prefer_manifest_patch: bool,
+    ) -> CloudEnqueueOutcome {
+        match fits_inline_cloud_cipher_limit(paste, &plan.target_scope) {
+            Ok(true) => {
+                if self
+                    .cloud_outbox
+                    .enqueue_upload(
+                        &plan.account_id,
+                        &paste.paste_uuid,
+                        Some(paste.id),
+                        plan.target_scope.clone(),
+                        prefer_manifest_patch,
+                    )
+                    .is_some()
+                {
+                    CloudEnqueueOutcome::Enqueued
+                } else {
+                    CloudEnqueueOutcome::NotApplicable
+                }
+            }
+            Ok(false) => {
+                debug!(
+                    paste_uuid = %paste.paste_uuid,
+                    size = paste.size,
+                    "Skipping cloud inline enqueue: serialized manifest + framing exceeds 64 KiB limit"
+                );
+                CloudEnqueueOutcome::PayloadTooLarge
+            }
+            Err(err) => {
+                warn!(
+                    paste_uuid = %paste.paste_uuid,
+                    error = %err,
+                    "Skipping cloud inline enqueue: manifest serialization check failed"
+                );
+                CloudEnqueueOutcome::NotApplicable
+            }
+        }
+    }
+}
+
 impl CloudSyncOutboundBridge for CloudSyncCoordinator {
+    fn is_cloud_outbound_active(&self) -> bool {
+        let snapshot = self.cloud_session.current_snapshot();
+        matches!(snapshot.state, CloudSessionState::SignedIn { .. })
+            && snapshot.entitlement.has_cloud()
+            && self.config_manager.current().sync.enable_cloud_sync
+    }
+
     fn on_local_sync_planned<'a>(
         &'a self,
         paste: &'a PasteData,
@@ -306,10 +388,10 @@ impl CloudSyncOutboundBridge for CloudSyncCoordinator {
         covered_lan_peer_ids: &'a HashSet<String>,
         explicit_manual_sync: bool,
         disallowed_send_peer_ids: &'a HashSet<String>,
-    ) -> BoxFuture<'a, bool> {
+    ) -> BoxFuture<'a, CloudEnqueueOutcome> {
         Box::pin(async move {
             if paste.remote || paste.is_file_type() {
-                return false;
+                return CloudEnqueueOutcome::NotApplicable;
             }
             let policy = self.current_routing_policy(explicit_manual_sync);
             let sync_config = self.config_manager.current().sync.paste_sync_policy();
@@ -328,17 +410,9 @@ impl CloudSyncOutboundBridge for CloudSyncCoordinator {
                 disallowed_send_peer_ids,
             );
             if let CloudRouteDecision::Upload(plan) = decision {
-                self.cloud_outbox
-                    .enqueue_upload(
-                        &plan.account_id,
-                        &paste.paste_uuid,
-                        Some(paste.id),
-                        plan.target_scope,
-                        explicit_manual_sync,
-                    )
-                    .is_some()
+                self.enqueue_inline_upload_if_within_limit(paste, &plan, explicit_manual_sync)
             } else {
-                false
+                CloudEnqueueOutcome::NotApplicable
             }
         })
     }
@@ -350,10 +424,10 @@ impl CloudSyncOutboundBridge for CloudSyncCoordinator {
         failed_lan_peer_ids: &'a HashSet<String>,
         explicit_manual_sync: bool,
         disallowed_send_peer_ids: &'a HashSet<String>,
-    ) -> BoxFuture<'a, bool> {
+    ) -> BoxFuture<'a, CloudEnqueueOutcome> {
         Box::pin(async move {
             if paste.remote || paste.is_file_type() || failed_lan_peer_ids.is_empty() {
-                return false;
+                return CloudEnqueueOutcome::NotApplicable;
             }
             let policy = self.current_routing_policy(explicit_manual_sync);
             let sync_config = self.config_manager.current().sync.paste_sync_policy();
@@ -372,17 +446,9 @@ impl CloudSyncOutboundBridge for CloudSyncCoordinator {
                 disallowed_send_peer_ids,
             );
             if let CloudRouteDecision::Upload(plan) = decision {
-                self.cloud_outbox
-                    .enqueue_upload(
-                        &plan.account_id,
-                        &paste.paste_uuid,
-                        Some(paste.id),
-                        plan.target_scope,
-                        true,
-                    )
-                    .is_some()
+                self.enqueue_inline_upload_if_within_limit(paste, &plan, true)
             } else {
-                false
+                CloudEnqueueOutcome::NotApplicable
             }
         })
     }
@@ -391,15 +457,16 @@ impl CloudSyncOutboundBridge for CloudSyncCoordinator {
         if paste.remote || paste.is_file_type() {
             return;
         }
-        let Some(account_id) = self.cloud_session.current_account_id() else {
-            return;
-        };
         let paste_uuid = paste.paste_uuid.trim();
-        if paste_uuid.is_empty() || PasteData::is_legacy_synthesized_paste_uuid(paste_uuid) {
+        let valid_uuid = (!paste_uuid.is_empty()
+            && !PasteData::is_legacy_synthesized_paste_uuid(paste_uuid))
+        .then_some(paste_uuid);
+        let valid_local_id = (paste.id > 0).then_some(paste.id);
+        if valid_uuid.is_none() && valid_local_id.is_none() {
             return;
         }
         self.cloud_outbox
-            .cancel_pending_upload_for_edited_paste(&account_id, paste_uuid);
+            .cancel_pending_uploads_for_edited_paste_all_accounts(valid_uuid, valid_local_id);
     }
 
     fn on_user_delete_paste(&self, paste: &PasteData) {

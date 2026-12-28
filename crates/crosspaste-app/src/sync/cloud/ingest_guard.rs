@@ -84,6 +84,7 @@ impl RemoteIngestGuard for CloudRemoteIngestGuard {
         }
         if let Ok(Some(existing)) = self.paste_dao.get_loaded_paste_data_by_uuid(paste_uuid)
             && existing.paste_state == paste_state::LOADED
+            && !paste.is_valid_content_update_for(&existing)
         {
             return RemoteIngestDecision::Suppress(RemoteSuppressReason::DuplicatePasteUuid);
         }

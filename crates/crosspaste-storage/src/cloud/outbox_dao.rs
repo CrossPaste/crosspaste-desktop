@@ -324,6 +324,49 @@ impl SqlCloudOutboxDao {
         Ok(changed > 0)
     }
 
+    /// Deletes all non-`DELETE` outbox rows (`UPSERT` / `PATCH_MANIFEST`) matching `paste_uuid`
+    /// and/or `local_paste_id` across **all** accounts inside an `IMMEDIATE` transaction.
+    ///
+    /// Prevents edits made while signed out or switched to another account from later being
+    /// uploaded to an earlier account's original recipients when that account signs back in.
+    /// Existing `DELETE` rows are never touched.
+    pub fn cancel_non_delete_for_paste_all_accounts(
+        &self,
+        paste_uuid: Option<&str>,
+        local_paste_id: Option<i64>,
+    ) -> Result<usize> {
+        let trimmed_uuid = paste_uuid.map(str::trim).filter(|s| !s.is_empty());
+        let valid_local_id = local_paste_id.filter(|&id| id > 0);
+        if trimmed_uuid.is_none() && valid_local_id.is_none() {
+            return Ok(0);
+        }
+        let mut conn = self.database.write_connection();
+        let tx = immediate(&mut conn)?;
+        let changed = match (trimmed_uuid, valid_local_id) {
+            (Some(uuid), Some(local_id)) => tx.execute(
+                "DELETE FROM CloudOutboxEntity
+                 WHERE operation != 'DELETE'
+                   AND (pasteUuid = ?1 OR localPasteId = ?2)",
+                params![uuid, local_id],
+            )?,
+            (Some(uuid), None) => tx.execute(
+                "DELETE FROM CloudOutboxEntity
+                 WHERE operation != 'DELETE'
+                   AND pasteUuid = ?1",
+                [uuid],
+            )?,
+            (None, Some(local_id)) => tx.execute(
+                "DELETE FROM CloudOutboxEntity
+                 WHERE operation != 'DELETE'
+                   AND localPasteId = ?1",
+                [local_id],
+            )?,
+            (None, None) => 0,
+        };
+        tx.commit()?;
+        Ok(changed)
+    }
+
     pub fn delete_by_id(&self, id: i64) -> Result<()> {
         self.database
             .write_connection()

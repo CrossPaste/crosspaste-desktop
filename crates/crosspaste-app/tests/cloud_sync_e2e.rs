@@ -6,7 +6,7 @@
 //! server implementing the Stage A/B API and `AccountHub` WebSocket contract.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -185,6 +185,7 @@ struct MockCloudState {
     patch_count: AtomicUsize,
     delete_count: AtomicUsize,
     device_token_count: AtomicUsize,
+    offline: AtomicBool,
 }
 
 impl MockCloudState {
@@ -202,7 +203,12 @@ impl MockCloudState {
             patch_count: AtomicUsize::new(0),
             delete_count: AtomicUsize::new(0),
             device_token_count: AtomicUsize::new(0),
+            offline: AtomicBool::new(false),
         })
+    }
+
+    fn set_offline(&self, offline: bool) {
+        self.offline.store(offline, Ordering::SeqCst);
     }
 
     fn authenticate(&self, headers: &HeaderMap) -> Option<TokenBinding> {
@@ -468,6 +474,13 @@ async fn handle_device_token(
     State(state): State<Arc<MockCloudState>>,
     Json(body): Json<MockDeviceTokenReq>,
 ) -> Response {
+    if state.offline.load(Ordering::SeqCst) {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "upstream_unavailable",
+            "simulated offline",
+        );
+    }
     state.device_token_count.fetch_add(1, Ordering::SeqCst);
     let accounts = state.accounts.lock().unwrap();
     let acc = accounts.get("acc-main").unwrap();
@@ -661,11 +674,32 @@ async fn handle_put_item(
     state.put_count.fetch_add(1, Ordering::SeqCst);
     let mut accounts = state.accounts.lock().unwrap();
     let acc = accounts.get_mut(&auth.account_id).unwrap();
-    if acc.items.get(&item_id).is_some_and(|i| i.deleted) {
+    if let Some(existing) = acc.items.get(&item_id) {
+        if existing.deleted {
+            return json_error(
+                StatusCode::CONFLICT,
+                "item_deleted",
+                "item has been deleted",
+            );
+        }
+        // Match real AccountHub `putMatchesExisting`: idempotent PUT requires identical origin
+        // device, kind, keyId, and ciphertext bytes; any mismatch returns 409 conflict.
+        if existing.origin_device_id == auth.device_id
+            && existing.kind == body.kind
+            && existing.key_id == body.key_id
+            && existing.inline_cipher == body.inline_cipher
+        {
+            return Json(json!({
+                "itemId": item_id,
+                "complete": true,
+                "seq": existing.seq,
+            }))
+            .into_response();
+        }
         return json_error(
             StatusCode::CONFLICT,
-            "item_deleted",
-            "item has been deleted",
+            "conflict",
+            "itemId already exists with a different origin device or content",
         );
     }
     let cipher_size = body
@@ -884,6 +918,26 @@ struct TestDesktop {
 impl TestDesktop {
     async fn start(id: &str, cloud_url: &str, customize_cfg: impl FnOnce(&mut AppConfig)) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let key_pair = SecureKeyPair::generate();
+        Self::start_in_dir(
+            id,
+            dir,
+            key_pair,
+            AppState::default(),
+            cloud_url,
+            customize_cfg,
+        )
+        .await
+    }
+
+    async fn start_in_dir(
+        id: &str,
+        dir: tempfile::TempDir,
+        key_pair: SecureKeyPair,
+        state: AppState,
+        cloud_url: &str,
+        customize_cfg: impl FnOnce(&mut AppConfig),
+    ) -> Self {
         let mut cfg = AppConfig::default();
         cfg.sync.port = 0;
         cfg.sync.enable_discovery = false;
@@ -892,7 +946,6 @@ impl TestDesktop {
         cfg.pasteboard.listening = false;
         customize_cfg(&mut cfg);
 
-        let key_pair = SecureKeyPair::generate();
         let tls_identity = TlsIdentity::generate();
         let client_cfg_mgr = Arc::new(ConfigManager::for_user_dir(dir.path(), cfg.clone()));
         let cloud_client = Arc::new(HttpCloudAccountClient::with_base_url(
@@ -907,7 +960,7 @@ impl TestDesktop {
                 secure_key_pair: key_pair.clone(),
                 tls_identity,
                 config: cfg,
-                state: AppState::default(),
+                state,
             },
             None,
             cloud_client,
@@ -921,6 +974,12 @@ impl TestDesktop {
             port,
             key_pair,
         }
+    }
+
+    async fn shutdown_preserving_dir(mut self) -> (tempfile::TempDir, SecureKeyPair, AppState) {
+        let state = self.app.state_manager().current();
+        self.app.shutdown().await;
+        (self._dir, self.key_pair, state)
     }
 
     async fn sign_in(&self) {
@@ -2108,4 +2167,255 @@ async fn e2e_desktop_cloud_relay_reaches_extension_skips_same_account_and_lan_ne
     desktop_a.shutdown().await;
     desktop_unsigned.shutdown().await;
     desktop_same_acct.shutdown().await;
+}
+
+// ============================================================================
+// Scenario 7: Edited re-send (Cloud & LAN) + stale guard + 64 KiB manual send
+//             error + offline cold-start network recovery
+// ============================================================================
+
+#[tokio::test]
+async fn e2e_edited_resend_oversized_manual_send_and_offline_cold_start_wake() {
+    let cloud = MockCloudServer::start().await;
+    let desktop_a = TestDesktop::start("desk-edit-a", &cloud.base_url, |_| {}).await;
+    let desktop_b = TestDesktop::start("desk-edit-b", &cloud.base_url, |_| {}).await;
+
+    desktop_a.sign_in().await;
+    desktop_b.sign_in().await;
+    desktop_a.wait_cloud_connected().await;
+    desktop_b.wait_cloud_connected().await;
+    desktop_a.wait_known_cloud_device(&desktop_b.id).await;
+
+    // 1. Initial cross-network text sync ("v1") via Cloud.
+    let v1_item = PasteItem::Text(create::text(
+        vec!["text/plain".into()],
+        "initial v1 text".into(),
+        None,
+    ));
+    let v1_hash = v1_item.hash().to_owned();
+    let (v1_id, edit_uuid) = desktop_a.release_item(v1_item.clone(), TargetSelection::AllEligible);
+    wait_until_labeled("b_receives_v1", Duration::from_secs(6), || {
+        desktop_b
+            .app
+            .paste_dao()
+            .get_loaded_paste_data_by_uuid(&edit_uuid)
+            .unwrap()
+            .is_some()
+    })
+    .await;
+
+    // 2. Edit in place on Desktop A ("v1" -> "v2"), preserving pasteUuid & bumping contentRevision,
+    //    then manually re-send to cloud-only Desktop B -> Desktop B MUST update to "v2"!
+    let edit_outcome = desktop_a
+        .app
+        .paste_service()
+        .update_paste_text_content(v1_id, "edited v2 via cloud".into(), &v1_hash)
+        .unwrap();
+    assert_eq!(
+        edit_outcome,
+        crosspaste_app::paste::content_editor::PasteEditOutcome::Updated
+    );
+    desktop_a
+        .app
+        .send_paste(v1_id, &desktop_b.id)
+        .await
+        .expect("manual cloud resend after edit must succeed");
+    wait_until_labeled("b_updates_to_v2_via_cloud", Duration::from_secs(6), || {
+        desktop_b
+            .app
+            .paste_dao()
+            .get_loaded_paste_data_by_uuid(&edit_uuid)
+            .unwrap()
+            .is_some_and(|p| {
+                p.content_revision() == 1
+                    && matches!(
+                        p.paste_appear_item.as_ref(),
+                        Some(PasteItem::Text(t)) if t.text == "edited v2 via cloud"
+                    )
+            })
+    })
+    .await;
+
+    // 3. Oversized manual send (70 KiB > 64 KiB inlineCipher limit) to cloud-only Desktop B
+    //    MUST fail explicitly instead of returning Ok(()) and failing silently in outbox.
+    let big_text = "A".repeat(70 * 1024);
+    let big_item = PasteItem::Text(create::text(vec!["text/plain".into()], big_text, None));
+    let big_uuid = "uuid-e2e-oversized-manual";
+    let big_id = desktop_a
+        .app
+        .paste_dao()
+        .create_paste_data(
+            &PasteData {
+                app_instance_id: desktop_a.id.clone(),
+                remote: false,
+                paste_type: PasteType::TEXT.code,
+                source: Some("Editor".into()),
+                size: big_item.size(),
+                hash: big_item.hash().to_owned(),
+                paste_appear_item: Some(big_item),
+                paste_uuid: big_uuid.into(),
+                ..PasteData::default()
+            },
+            Some(paste_state::LOADED),
+        )
+        .unwrap();
+    let oversized_res = desktop_a.app.send_paste(big_id, &desktop_b.id).await;
+    assert!(
+        oversized_res.is_err(),
+        "manual cloud send exceeding 64 KiB inline limit must return an explicit error"
+    );
+    assert!(
+        desktop_a
+            .app
+            .cloud_sync_store()
+            .outbox()
+            .get("acc-main", big_uuid)
+            .unwrap()
+            .is_none(),
+        "oversized payload must not enqueue a doomed outbox row"
+    );
+
+    // 4. Pair LAN between A and B, edit in place again ("v2" -> "v3", rev=2), manually resend over
+    //    LAN -> Desktop B MUST update to "v3", and stale "v1" (rev=0) over LAN MUST NOT overwrite!
+    pair_on_lan(&desktop_a, &desktop_b).await;
+    let v2_row = desktop_a
+        .app
+        .paste_dao()
+        .get_loaded_paste_data(v1_id)
+        .unwrap()
+        .unwrap();
+    let edit_v3 = desktop_a
+        .app
+        .paste_service()
+        .update_paste_text_content(v1_id, "edited v3 via lan".into(), &v2_row.hash)
+        .unwrap();
+    assert_eq!(
+        edit_v3,
+        crosspaste_app::paste::content_editor::PasteEditOutcome::Updated
+    );
+    desktop_a
+        .app
+        .send_paste(v1_id, &desktop_b.id)
+        .await
+        .expect("manual LAN resend after edit must succeed");
+    wait_until_labeled("b_updates_to_v3_via_lan", Duration::from_secs(6), || {
+        desktop_b
+            .app
+            .paste_dao()
+            .get_loaded_paste_data_by_uuid(&edit_uuid)
+            .unwrap()
+            .is_some_and(|p| {
+                p.content_revision() == 2
+                    && matches!(
+                        p.paste_appear_item.as_ref(),
+                        Some(PasteItem::Text(t)) if t.text == "edited v3 via lan"
+                    )
+            })
+    })
+    .await;
+
+    // Simulate a late stale "v1" (rev=0) arriving via LAN ingest: must be suppressed so "v3"
+    // (rev=2) is never overwritten!
+    let guard_b = CloudRemoteIngestGuard::new(
+        desktop_b.app.cloud_session().clone(),
+        desktop_b.app.paste_dao().clone(),
+        desktop_b.app.cloud_sync_store().clone(),
+        None,
+    );
+    let ingest_b = Arc::new(
+        RemotePasteIngest::minimal(
+            desktop_b.app.paste_dao().clone(),
+            desktop_b.app.sync_runtime_info_dao().clone(),
+            2 * 1024 * 1024,
+        )
+        .with_guard(guard_b),
+    );
+    let stale_v1 = PasteData {
+        id: 999,
+        app_instance_id: desktop_a.id.clone(),
+        remote: true,
+        paste_type: PasteType::TEXT.code,
+        source: Some("Editor".into()),
+        size: v1_item.size(),
+        hash: v1_hash,
+        paste_appear_item: Some(v1_item),
+        paste_state: paste_state::LOADED,
+        paste_uuid: edit_uuid.clone(),
+        ..PasteData::default()
+    };
+    let stale_res = ingest_b
+        .ingest_live_non_file(
+            stale_v1,
+            RemoteOrigin::lan(&desktop_a.id, None),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_res, None, "stale v1 delivery must be suppressed");
+    let still_v3 = desktop_b
+        .app
+        .paste_dao()
+        .get_loaded_paste_data_by_uuid(&edit_uuid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_v3.content_revision(), 2);
+    assert!(matches!(
+        still_v3.paste_appear_item.as_ref(),
+        Some(PasteItem::Text(t)) if t.text == "edited v3 via lan"
+    ));
+
+    // 5. Offline cold-start recovery: restart Desktop A while cloud is offline so restored session
+    //    starts with `entitlement_resolved = false`, explicitly delete an item (staged in
+    //    ProvisionalCloudDeleteStore), restore network, call `on_network_or_wake()` -> entitlement
+    //    resolves, cloud activates, and the staged delete propagates to server!
+    let (dir_a, kp_a, state_a) = desktop_a.shutdown_preserving_dir().await;
+    cloud.state.set_offline(true);
+    let desktop_a_cold =
+        TestDesktop::start_in_dir("desk-edit-a", dir_a, kp_a, state_a, &cloud.base_url, |_| {})
+            .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let cold_snap = desktop_a_cold.app.cloud_session().current_snapshot();
+    assert!(matches!(
+        cold_snap.state,
+        crosspaste_app::account::CloudSessionState::SignedIn { .. }
+    ));
+    assert!(!cold_snap.entitlement.entitlement_resolved);
+    assert!(!cold_snap.entitlement.has_cloud());
+
+    let deletes_before = cloud.state.delete_count();
+    desktop_a_cold
+        .app
+        .paste_service()
+        .delete_paste(v1_id)
+        .unwrap();
+
+    // Bring network back and trigger wake recovery.
+    cloud.state.set_offline(false);
+    desktop_a_cold
+        .app
+        .cloud_sync_coordinator()
+        .on_network_or_wake();
+    desktop_a_cold.wait_cloud_connected().await;
+    wait_until_labeled(
+        "provisional_delete_promoted",
+        Duration::from_secs(6),
+        || cloud.state.delete_count() > deletes_before,
+    )
+    .await;
+    wait_until_labeled(
+        "b_deleted_after_cold_start_recovery",
+        Duration::from_secs(6),
+        || {
+            desktop_b
+                .app
+                .paste_dao()
+                .get_no_delete_paste_data_by_uuid(&edit_uuid)
+                .unwrap()
+                .is_none()
+        },
+    )
+    .await;
+
+    desktop_a_cold.shutdown().await;
+    desktop_b.shutdown().await;
 }

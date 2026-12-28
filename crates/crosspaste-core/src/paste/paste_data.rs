@@ -172,6 +172,56 @@ impl PasteData {
     pub fn is_file_type(&self) -> bool {
         matches!(self.paste_type(), PasteType::FILE | PasteType::IMAGE)
     }
+
+    /// Monotonic in-place edit revision carried on `pasteAppearItem.extraInfo.contentRevision`.
+    pub fn content_revision(&self) -> u64 {
+        self.paste_appear_item
+            .as_ref()
+            .map_or(0, PasteItem::content_revision)
+    }
+
+    /// Returns `true` when `self` and `other` carry the same synced content body (immune to
+    /// receiver-side OpenGraph title enrichment and local card renames).
+    ///
+    /// File-type pastes are never edited in place (and local paths are rewritten on receive), so
+    /// two file-type items sharing a canonical `pasteUuid` always represent the same content.
+    pub fn has_same_sync_content(&self, other: &PasteData) -> bool {
+        if self.is_file_type() || other.is_file_type() {
+            return self.is_file_type() && other.is_file_type();
+        }
+        if self.paste_type != other.paste_type {
+            return false;
+        }
+        if self.hash.is_empty() && other.hash.is_empty() {
+            return self.paste_appear_item == other.paste_appear_item
+                && self.paste_collection == other.paste_collection;
+        }
+        if self.hash != other.hash {
+            return false;
+        }
+        match (&self.paste_appear_item, &other.paste_appear_item) {
+            (Some(PasteItem::Html(a)), Some(PasteItem::Html(b))) => {
+                a.background_color() == b.background_color()
+            }
+            _ => true,
+        }
+    }
+
+    /// Returns `true` when `self` (an incoming remote delivery sharing `pasteUuid` with an
+    /// already-`LOADED` row `existing`) is a strictly newer in-place edited version from the same
+    /// origin device rather than a duplicate or stale out-of-order retry.
+    pub fn is_valid_content_update_for(&self, existing: &PasteData) -> bool {
+        if self.is_file_type() || existing.is_file_type() {
+            return false;
+        }
+        if !existing.remote || existing.app_instance_id != self.app_instance_id {
+            return false;
+        }
+        if self.has_same_sync_content(existing) {
+            return false;
+        }
+        self.content_revision() > existing.content_revision()
+    }
 }
 
 fn serialize_paste_uuid<S: Serializer>(paste_uuid: &str, serializer: S) -> Result<S::Ok, S::Error> {

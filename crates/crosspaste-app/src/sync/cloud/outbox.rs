@@ -21,7 +21,8 @@ use crosspaste_core::codec::base64_encode;
 use crosspaste_core::paste::{PasteData, paste_state};
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_crypto::cloud_envelope::{
-    CloudItemPayloadV1, MAX_INLINE_CIPHER_BYTES, encrypt_payload_v1,
+    CloudEnvelopeError, CloudItemPayloadV1, MAX_INLINE_CIPHER_BYTES, V1_OVERHEAD_BYTES,
+    encrypt_payload_v1,
 };
 use crosspaste_storage::cloud::{
     CloudOutboxEnqueue, CloudOutboxEntry, CloudOutboxOperation, CloudOutboxStatus,
@@ -33,11 +34,44 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::account::{
-    CloudContentKeyManager, CloudItemKind, CloudItemUpsertRequest, CloudManifestMergeResult,
-    CloudResult, CloudSession, CloudSessionState, CloudSyncApi, ContentKeyResolution,
-    DEFAULT_MANIFEST_MERGE_MAX_ATTEMPTS, expand_item_target_scope,
+    CloudContentKeyManager, CloudFailure, CloudItemKind, CloudItemUpsertRequest,
+    CloudManifestMergeResult, CloudResult, CloudSession, CloudSessionState, CloudSyncApi,
+    ContentKeyResolution, DEFAULT_MANIFEST_MERGE_MAX_ATTEMPTS, expand_item_target_scope,
 };
 use crate::concurrency::lock;
+
+/// Builds the inline `CloudItemPayloadV1` manifest for a non-file local paste.
+pub(crate) fn build_inline_cloud_payload(
+    paste_data: &PasteData,
+    paste_uuid: &str,
+    target_scope: &CloudTargetScope,
+) -> CloudItemPayloadV1 {
+    CloudItemPayloadV1 {
+        schema_version: CloudItemPayloadV1::SCHEMA_VERSION,
+        paste_uuid: paste_uuid.to_owned(),
+        paste_type: paste_data.paste_type,
+        source: paste_data.source.clone(),
+        size: paste_data.size,
+        hash: paste_data.hash.clone(),
+        origin_create_time: paste_data.create_time,
+        target_scope: Some(target_scope.clone()),
+        appear_item: paste_data.paste_appear_item.clone(),
+        collection: paste_data.paste_collection.clone(),
+        thumbnail_base64: None,
+        blobs: Vec::new(),
+    }
+}
+
+/// Checks whether the serialized inline manifest plus `CloudEnvelope` v1 framing overhead fits
+/// within the 64 KiB `inlineCipher` limit (exact pre-check before R2 blob upload support lands).
+pub(crate) fn fits_inline_cloud_cipher_limit(
+    paste_data: &PasteData,
+    target_scope: &CloudTargetScope,
+) -> Result<bool, CloudEnvelopeError> {
+    let payload = build_inline_cloud_payload(paste_data, &paste_data.paste_uuid, target_scope);
+    let encoded_json = payload.encode_to_json()?;
+    Ok(encoded_json.len().saturating_add(V1_OVERHEAD_BYTES) <= MAX_INLINE_CIPHER_BYTES)
+}
 
 /// Retry and batch parameters for [`CloudOutbox`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -216,6 +250,28 @@ impl CloudOutbox {
                 paste_uuid = trimmed_uuid,
                 error = %err,
                 "Failed to cancel stale pre-edit CloudOutbox upload"
+            );
+        }
+    }
+
+    /// Cancels all non-`DELETE` outbox rows matching `paste_uuid` and/or `local_paste_id` across
+    /// **all** accounts after an in-place local content edit (even while signed out or switched
+    /// to another account). Existing `DELETE` rows are never touched.
+    pub fn cancel_pending_uploads_for_edited_paste_all_accounts(
+        &self,
+        paste_uuid: Option<&str>,
+        local_paste_id: Option<i64>,
+    ) {
+        if let Err(err) = self
+            .cloud_sync_store
+            .outbox()
+            .cancel_non_delete_for_paste_all_accounts(paste_uuid, local_paste_id)
+        {
+            warn!(
+                ?paste_uuid,
+                ?local_paste_id,
+                error = %err,
+                "Failed to cancel stale pre-edit CloudOutbox uploads across accounts"
             );
         }
     }
@@ -531,20 +587,8 @@ impl CloudOutbox {
             return false;
         };
 
-        let local_snapshot = CloudItemPayloadV1 {
-            schema_version: CloudItemPayloadV1::SCHEMA_VERSION,
-            paste_uuid: entry.paste_uuid.clone(),
-            paste_type: paste_data.paste_type,
-            source: paste_data.source.clone(),
-            size: paste_data.size,
-            hash: paste_data.hash.clone(),
-            origin_create_time: paste_data.create_time,
-            target_scope: Some(entry.target_scope.clone()),
-            appear_item: paste_data.paste_appear_item.clone(),
-            collection: paste_data.paste_collection.clone(),
-            thumbnail_base64: None,
-            blobs: Vec::new(),
-        };
+        let local_snapshot =
+            build_inline_cloud_payload(&paste_data, &entry.paste_uuid, &entry.target_scope);
 
         let should_try_manifest_patch_first = entry.operation
             == CloudOutboxOperation::PatchManifest
@@ -555,36 +599,7 @@ impl CloudOutbox {
         }
 
         if should_try_manifest_patch_first {
-            let merge_result = expand_item_target_scope(
-                self.sync_api.as_ref(),
-                &entry.account_id,
-                &entry.paste_uuid,
-                &entry.target_scope,
-                |key_id| {
-                    let km = Arc::clone(&self.content_key_manager);
-                    let acc = entry.account_id.clone();
-                    async move {
-                        match km.resolve_decrypt_key(&acc, &key_id).await {
-                            ContentKeyResolution::Ready(key) => Some(key),
-                            _ => None,
-                        }
-                    }
-                },
-                || {
-                    let km = Arc::clone(&self.content_key_manager);
-                    let acc = entry.account_id.clone();
-                    async move {
-                        match km.resolve_encrypt_key(&acc).await {
-                            ContentKeyResolution::Ready(key) => Some(key),
-                            _ => None,
-                        }
-                    }
-                },
-                DEFAULT_MANIFEST_MERGE_MAX_ATTEMPTS,
-                Some(&local_snapshot),
-            )
-            .await;
-
+            let merge_result = self.run_manifest_patch_merge(&entry, &local_snapshot).await;
             match merge_result {
                 CloudManifestMergeResult::Updated { .. } => {
                     self.complete_in_flight(entry.id, entry.version).await;
@@ -602,22 +617,7 @@ impl CloudOutbox {
                     // Item does not exist on server yet; fall through to PUT.
                 }
                 CloudManifestMergeResult::Failed(failure) => {
-                    if failure.is_item_deleted() {
-                        self.record_remote_tombstone_and_complete(&entry).await;
-                    } else if failure.is_retryable()
-                        || failure.is_seq_conflict()
-                        || failure.code.as_deref() == Some("clock_skew")
-                    {
-                        self.requeue_or_fail(
-                            &entry,
-                            &failure.describe(),
-                            failure.retry_after_seconds,
-                        )
-                        .await;
-                    } else {
-                        self.mark_terminal_failure(&entry, &failure.describe())
-                            .await;
-                    }
+                    self.handle_manifest_merge_failure(&entry, failure).await;
                     return false;
                 }
             }
@@ -715,6 +715,32 @@ impl CloudOutbox {
             CloudResult::Failed(failure) => {
                 if failure.is_item_deleted() {
                     self.record_remote_tombstone_and_complete(&entry).await;
+                } else if failure.is_conflict() {
+                    // A prior PUT may have succeeded on the server before the response dropped
+                    // (and fresh encryption uses a new random nonce, so idempotent PUT returns
+                    // 409 conflict). Reconcile via the optimistic-lock GET + PATCH manifest flow
+                    // so newly merged targetScope or edited content is preserved without failing.
+                    let merge_result = self.run_manifest_patch_merge(&entry, &local_snapshot).await;
+                    match merge_result {
+                        CloudManifestMergeResult::Updated { .. } => {
+                            self.complete_in_flight(entry.id, entry.version).await;
+                        }
+                        CloudManifestMergeResult::ItemDeleted { .. } => {
+                            self.record_remote_tombstone_and_complete(&entry).await;
+                        }
+                        CloudManifestMergeResult::SignedOut { code } => {
+                            self.requeue_entry(&entry, &code, None, false).await;
+                            return true;
+                        }
+                        CloudManifestMergeResult::NotFound { .. } => {
+                            self.requeue_or_fail(&entry, "put_conflict_then_not_found", None)
+                                .await;
+                        }
+                        CloudManifestMergeResult::Failed(merge_failure) => {
+                            self.handle_manifest_merge_failure(&entry, merge_failure)
+                                .await;
+                        }
+                    }
                 } else if failure.is_retryable() {
                     self.requeue_or_fail(&entry, &failure.describe(), failure.retry_after_seconds)
                         .await;
@@ -724,6 +750,45 @@ impl CloudOutbox {
                 }
                 false
             }
+        }
+    }
+
+    async fn run_manifest_patch_merge(
+        &self,
+        entry: &CloudOutboxEntry,
+        local_snapshot: &CloudItemPayloadV1,
+    ) -> CloudManifestMergeResult {
+        expand_item_target_scope(
+            self.sync_api.as_ref(),
+            &entry.account_id,
+            &entry.paste_uuid,
+            &entry.target_scope,
+            |key_id| {
+                let km = Arc::clone(&self.content_key_manager);
+                let acc = entry.account_id.clone();
+                async move { km.resolve_decrypt_key(&acc, &key_id).await }
+            },
+            || {
+                let km = Arc::clone(&self.content_key_manager);
+                let acc = entry.account_id.clone();
+                async move { km.resolve_encrypt_key(&acc).await }
+            },
+            DEFAULT_MANIFEST_MERGE_MAX_ATTEMPTS,
+            Some(local_snapshot),
+        )
+        .await
+    }
+
+    async fn handle_manifest_merge_failure(&self, entry: &CloudOutboxEntry, failure: CloudFailure) {
+        if failure.is_item_deleted() {
+            self.record_remote_tombstone_and_complete(entry).await;
+        } else if failure.code.as_deref() == Some("clock_skew") {
+            self.requeue_entry(entry, "clock_skew", None, true).await;
+        } else if failure.is_retryable() || failure.is_seq_conflict() {
+            self.requeue_or_fail(entry, &failure.describe(), failure.retry_after_seconds)
+                .await;
+        } else {
+            self.mark_terminal_failure(entry, &failure.describe()).await;
         }
     }
 
@@ -1017,18 +1082,24 @@ mod tests {
     }
 
     struct ScriptedOutboxApi {
+        key_responses: Mutex<VecDeque<CloudResult<CloudContentKey>>>,
         get_responses: Mutex<VecDeque<CloudResult<CloudItem>>>,
         put_responses: Mutex<VecDeque<CloudResult<CloudItemUpsertResponse>>>,
+        patch_responses: Mutex<VecDeque<CloudResult<CloudManifestPatchResponse>>>,
         puts: Mutex<Vec<(String, CloudItemUpsertRequest)>>,
+        patches: Mutex<Vec<(String, CloudManifestPatchRequest)>>,
         deletes: Mutex<Vec<String>>,
     }
 
     impl ScriptedOutboxApi {
         fn new() -> Arc<Self> {
             Arc::new(Self {
+                key_responses: Mutex::new(VecDeque::new()),
                 get_responses: Mutex::new(VecDeque::new()),
                 put_responses: Mutex::new(VecDeque::new()),
+                patch_responses: Mutex::new(VecDeque::new()),
                 puts: Mutex::new(Vec::new()),
+                patches: Mutex::new(Vec::new()),
                 deletes: Mutex::new(Vec::new()),
             })
         }
@@ -1039,13 +1110,19 @@ mod tests {
             "http://mock"
         }
         fn get_content_key(&self) -> BoxFuture<'_, CloudResult<CloudContentKey>> {
-            Box::pin(async {
-                CloudResult::Ok(CloudContentKey::new(
-                    "k1",
-                    CloudContentKey::ALGORITHM_AES_256_GCM,
-                    [9u8; 32],
-                    100,
-                ))
+            Box::pin(async move {
+                self.key_responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| {
+                        CloudResult::Ok(CloudContentKey::new(
+                            "k1",
+                            CloudContentKey::ALGORITHM_AES_256_GCM,
+                            [9u8; 32],
+                            100,
+                        ))
+                    })
             })
         }
         fn list_items(
@@ -1097,10 +1174,24 @@ mod tests {
         }
         fn patch_item_manifest<'a>(
             &'a self,
-            _item_id: &'a str,
-            _request: &'a CloudManifestPatchRequest,
+            item_id: &'a str,
+            request: &'a CloudManifestPatchRequest,
         ) -> BoxFuture<'a, CloudResult<CloudManifestPatchResponse>> {
-            Box::pin(async { CloudResult::Failed(CloudFailure::network("unused")) })
+            self.patches
+                .lock()
+                .unwrap()
+                .push((item_id.to_owned(), request.clone()));
+            let item_id_owned = item_id.to_owned();
+            Box::pin(async move {
+                self.patch_responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(CloudResult::Ok(CloudManifestPatchResponse {
+                        item_id: item_id_owned,
+                        seq: 2,
+                    }))
+            })
         }
         fn complete_item<'a>(
             &'a self,
@@ -1294,5 +1385,210 @@ mod tests {
         .expect("startup IN_FLIGHT reset must recover and upload entry");
         outbox.stop().await;
         assert_eq!(api.puts.lock().unwrap()[0].0, "uuid-crash-1");
+    }
+
+    #[tokio::test]
+    async fn outbox_put_409_conflict_reconciles_via_manifest_patch_and_preserves_retryable_key_errors()
+     {
+        let (_dir, outbox, api, store, dao) = setup_outbox().await;
+        let key =
+            CloudContentKey::new("k1", CloudContentKey::ALGORITHM_AES_256_GCM, [9u8; 32], 100);
+
+        // 1. PUT hits ordinary 409 conflict (e.g. previous PUT succeeded on server before response
+        //    dropped and retry used a new random nonce). Outbox reconciles via GET + PATCH instead
+        //    of permanently failing the entry.
+        let id1 = insert_local_text(&dao, "uuid-put-conflict", "already on server");
+        let existing_paste = dao.get_loaded_paste_data(id1).unwrap().unwrap();
+        let existing_payload = build_inline_cloud_payload(
+            &existing_paste,
+            "uuid-put-conflict",
+            &CloudTargetScope::include_devices(["peer-old"]),
+        );
+        let existing_cipher = encrypt_payload_v1(
+            key.key_bytes(),
+            "acc-1",
+            &existing_payload,
+            "uuid-put-conflict",
+            false,
+        )
+        .unwrap();
+        api.put_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Failed(CloudFailure {
+                status: Some(409),
+                code: Some(CloudFailure::CONFLICT.into()),
+                message: Some("itemId already exists with different ciphertext".into()),
+                ..CloudFailure::default()
+            }));
+        api.get_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Ok(CloudItem {
+                item_id: "uuid-put-conflict".into(),
+                seq: 7,
+                kind: CloudItemKind::Text,
+                origin_device_id: "dev-1".into(),
+                origin_app_instance_id: Some("app-local".into()),
+                key_id: "k1".into(),
+                cipher_size: existing_cipher.len() as i64,
+                inline_cipher: Some(base64_encode(&existing_cipher)),
+                blob_count: 0,
+                created_at: 1_700_000_000,
+                deleted: false,
+            }));
+        api.patch_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Ok(CloudManifestPatchResponse {
+                item_id: "uuid-put-conflict".into(),
+                seq: 8,
+            }));
+        assert!(
+            outbox
+                .enqueue_upload(
+                    "acc-1",
+                    "uuid-put-conflict",
+                    Some(id1),
+                    CloudTargetScope::All,
+                    false,
+                )
+                .is_some()
+        );
+        assert_eq!(outbox.drain_due_once("acc-1").await, 1);
+        assert!(
+            store.outbox().list_by_account("acc-1").unwrap().is_empty(),
+            "409 conflict must reconcile via PATCH and complete instead of marking FAILED"
+        );
+        {
+            let patches = api.patches.lock().unwrap();
+            assert_eq!(patches.len(), 1);
+            assert_eq!(patches[0].0, "uuid-put-conflict");
+            assert_eq!(patches[0].1.expected_seq, 7);
+        }
+
+        // 2. Retryable content-key failure (HTTP 429 + Retry-After) during PATCH path must requeue
+        //    as PENDING with backoff instead of permanently failing as missing_content_key.
+        let id2 = insert_local_text(&dao, "uuid-key-429", "needs uncached key");
+        let paste2 = dao.get_loaded_paste_data(id2).unwrap().unwrap();
+        let payload2 = build_inline_cloud_payload(
+            &paste2,
+            "uuid-key-429",
+            &CloudTargetScope::include_devices(["peer-a"]),
+        );
+        let cipher2 =
+            encrypt_payload_v1(key.key_bytes(), "acc-1", &payload2, "uuid-key-429", false).unwrap();
+        // Force a fresh remote key fetch by requesting key_id "k2" (not cached locally).
+        api.get_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Ok(CloudItem {
+                item_id: "uuid-key-429".into(),
+                seq: 9,
+                kind: CloudItemKind::Text,
+                origin_device_id: "dev-1".into(),
+                origin_app_instance_id: Some("app-local".into()),
+                key_id: "k2".into(),
+                cipher_size: cipher2.len() as i64,
+                inline_cipher: Some(base64_encode(&cipher2)),
+                blob_count: 0,
+                created_at: 1_700_000_000,
+                deleted: false,
+            }));
+        api.key_responses
+            .lock()
+            .unwrap()
+            .push_back(CloudResult::Failed(CloudFailure {
+                status: Some(429),
+                code: Some(CloudFailure::RATE_LIMITED.into()),
+                retry_after_seconds: Some(30),
+                ..CloudFailure::default()
+            }));
+        assert!(
+            outbox
+                .enqueue_upload(
+                    "acc-1",
+                    "uuid-key-429",
+                    Some(id2),
+                    CloudTargetScope::include_devices(["peer-b"]),
+                    true,
+                )
+                .is_some()
+        );
+        assert_eq!(outbox.drain_due_once("acc-1").await, 1);
+        let entry2 = store
+            .outbox()
+            .get("acc-1", "uuid-key-429")
+            .unwrap()
+            .expect("entry must remain queued for retry");
+        assert_eq!(
+            entry2.status,
+            CloudOutboxStatus::Pending,
+            "429 from content key lookup during PATCH must be retried, not FAILED"
+        );
+        assert_eq!(entry2.attempt_count, 1);
+        assert!(entry2.next_attempt_at >= entry2.updated_at + 30_000);
+    }
+
+    #[tokio::test]
+    async fn cross_account_edit_cancel_clears_signed_out_account_uploads_without_touching_deletes()
+    {
+        let (_dir, outbox, _api, store, dao) = setup_outbox().await;
+        let local_id = insert_local_text(&dao, "uuid-cross-acc", "before offline edit");
+        assert!(
+            outbox
+                .enqueue_upload(
+                    "acc-a",
+                    "uuid-cross-acc",
+                    Some(local_id),
+                    CloudTargetScope::All,
+                    false,
+                )
+                .is_some()
+        );
+        assert!(
+            outbox
+                .enqueue_upload(
+                    "acc-b",
+                    "uuid-cross-acc",
+                    Some(local_id),
+                    CloudTargetScope::include_devices(["peer-b"]),
+                    true,
+                )
+                .is_some()
+        );
+        assert!(
+            outbox
+                .enqueue_user_delete("acc-a", "uuid-delete-must-stay")
+                .is_some()
+        );
+
+        outbox.cancel_pending_uploads_for_edited_paste_all_accounts(
+            Some("uuid-cross-acc"),
+            Some(local_id),
+        );
+
+        assert!(
+            store
+                .outbox()
+                .get("acc-a", "uuid-cross-acc")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .outbox()
+                .get("acc-b", "uuid-cross-acc")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .outbox()
+                .get("acc-a", "uuid-delete-must-stay")
+                .unwrap()
+                .is_some(),
+            "DELETE outbox entries must never be removed by edit cancellation"
+        );
     }
 }

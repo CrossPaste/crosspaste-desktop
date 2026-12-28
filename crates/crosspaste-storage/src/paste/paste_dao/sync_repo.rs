@@ -7,7 +7,10 @@ use crosspaste_core::paste::{PasteCollection, PasteData, paste_state};
 use rusqlite::{Connection, OptionalExtension, Result, params, params_from_iter};
 
 use super::crud::retire_same_hash;
-use super::{SqlPasteDao, insert_paste_data, update_file_path};
+use super::{
+    SqlPasteDao, insert_paste_data, mark_deleted_and_queue_delete_tasks, paste_data_from_row,
+    update_file_path,
+};
 use crate::database::immediate;
 use crate::paste::files::{FileReceiveMode, bind_external_receive_paths, bind_file_receive_paths};
 use crate::paste::in_list;
@@ -180,10 +183,34 @@ VALUES (?, ?)",
         {
             return Ok(None);
         }
-        let effective_keep = keep
-            && check_cloud_ingest_guard_in_tx(&tx, active_account_id, &paste.paste_uuid, None)?
-                .is_none();
+        let guard_outcome = if keep {
+            check_cloud_ingest_guard_in_tx(
+                &tx,
+                active_account_id,
+                &paste.paste_uuid,
+                Some(paste),
+                None,
+            )?
+        } else {
+            InTxGuardOutcome::Allow
+        };
+        let effective_keep = match guard_outcome {
+            InTxGuardOutcome::Allow => keep,
+            InTxGuardOutcome::ReplaceSuperseded(superseded_id) => {
+                mark_deleted_and_queue_delete_tasks(&tx, &[superseded_id])?;
+                keep
+            }
+            InTxGuardOutcome::Suppress(_) => false,
+        };
         let local_id = store_and_settle_receipt(&tx, paste, effective_keep)?;
+        if let Some(inserted_id) = local_id {
+            clear_superseded_fallbacks_in_tx(
+                &tx,
+                inserted_id,
+                active_account_id,
+                &paste.paste_uuid,
+            )?;
+        }
         tx.commit()?;
         Ok(local_id)
     }
@@ -215,9 +242,25 @@ VALUES (?, ?)",
             Some(true) => {}
         }
 
-        let effective_keep = keep
-            && check_cloud_ingest_guard_in_tx(&tx, active_account_id, &paste.paste_uuid, None)?
-                .is_none();
+        let guard_outcome = if keep {
+            check_cloud_ingest_guard_in_tx(
+                &tx,
+                active_account_id,
+                &paste.paste_uuid,
+                Some(paste),
+                None,
+            )?
+        } else {
+            InTxGuardOutcome::Allow
+        };
+        let effective_keep = match guard_outcome {
+            InTxGuardOutcome::Allow => keep,
+            InTxGuardOutcome::ReplaceSuperseded(superseded_id) => {
+                mark_deleted_and_queue_delete_tasks(&tx, &[superseded_id])?;
+                keep
+            }
+            InTxGuardOutcome::Suppress(_) => false,
+        };
         let local_id = if effective_keep {
             let local_id = insert_paste_data(&tx, paste, paste_state::LOADED)?;
             retire_same_hash(&tx, paste, local_id)?;
@@ -258,11 +301,22 @@ VALUES (?, ?)",
         if !cloud_receive_allowed(&tx, account_id, peer)? {
             return Ok(CloudPasteReceipt::ReceiveDisabled);
         }
-        if keep
-            && let Some(reject) =
-                check_cloud_ingest_guard_in_tx(&tx, Some(account_id), &paste.paste_uuid, None)?
-        {
-            return Ok(CloudPasteReceipt::Suppressed(reject));
+        if keep {
+            match check_cloud_ingest_guard_in_tx(
+                &tx,
+                Some(account_id),
+                &paste.paste_uuid,
+                Some(paste),
+                None,
+            )? {
+                InTxGuardOutcome::Allow => {}
+                InTxGuardOutcome::ReplaceSuperseded(superseded_id) => {
+                    mark_deleted_and_queue_delete_tasks(&tx, &[superseded_id])?;
+                }
+                InTxGuardOutcome::Suppress(reject) => {
+                    return Ok(CloudPasteReceipt::Suppressed(reject));
+                }
+            }
         }
         let local_id = if keep {
             let local_id = insert_paste_data(&tx, paste, paste_state::LOADED)?;
@@ -432,9 +486,13 @@ WHERE id = ? AND appInstanceId = ? AND pasteState = 0",
         } else {
             paste.paste_uuid.as_str()
         };
-        if let Some(reject) =
-            check_cloud_ingest_guard_in_tx(&tx, active_account_id, effective_uuid, Some(paste.id))?
-        {
+        if let InTxGuardOutcome::Suppress(reject) = check_cloud_ingest_guard_in_tx(
+            &tx,
+            active_account_id,
+            effective_uuid,
+            None,
+            Some(paste.id),
+        )? {
             clear_superseded_fallbacks_in_tx(&tx, paste.id, active_account_id, effective_uuid)?;
             if let Some(remote_id) = receipt {
                 settle_pull_receipt(&tx, peer, remote_id)?;
@@ -572,21 +630,31 @@ WHERE accountId = ?1 AND appInstanceId = ?2",
     Ok(cloud_allow.unwrap_or(true))
 }
 
+enum InTxGuardOutcome {
+    Allow,
+    /// Incoming non-file delivery is a strictly newer edited revision from the same remote peer;
+    /// soft-delete the superseded `LOADED` row inside the same transaction so the replacement
+    /// reclaims the canonical `pasteUuid`.
+    ReplaceSuperseded(i64),
+    Suppress(InTransactionGuardReject),
+}
+
 fn check_cloud_ingest_guard_in_tx(
     conn: &Connection,
     active_account_id: Option<&str>,
     paste_uuid: &str,
+    incoming_non_file: Option<&PasteData>,
     exclude_local_id: Option<i64>,
-) -> Result<Option<InTransactionGuardReject>> {
+) -> Result<InTxGuardOutcome> {
     let Some(account_id) = active_account_id
         .map(str::trim)
         .filter(|acc| !acc.is_empty())
     else {
-        return Ok(None);
+        return Ok(InTxGuardOutcome::Allow);
     };
     let trimmed_uuid = paste_uuid.trim();
     if trimmed_uuid.is_empty() || PasteData::is_legacy_synthesized_paste_uuid(trimmed_uuid) {
-        return Ok(None);
+        return Ok(InTxGuardOutcome::Allow);
     }
     let tombstoned: bool = conn.query_row(
         "SELECT EXISTS(
@@ -597,30 +665,41 @@ fn check_cloud_ingest_guard_in_tx(
         |row| row.get(0),
     )?;
     if tombstoned {
-        return Ok(Some(InTransactionGuardReject::Tombstoned));
+        return Ok(InTxGuardOutcome::Suppress(
+            InTransactionGuardReject::Tombstoned,
+        ));
     }
-    let duplicate_loaded: bool = match exclude_local_id {
-        Some(local_id) => conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM PasteDataEntity
-                WHERE pasteUuid = ?1 AND pasteState = 1 AND id != ?2
-            )",
-            params![trimmed_uuid, local_id],
-            |row| row.get(0),
-        )?,
-        None => conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM PasteDataEntity
-                WHERE pasteUuid = ?1 AND pasteState = 1
-            )",
-            [trimmed_uuid],
-            |row| row.get(0),
-        )?,
+    let existing_loaded: Option<PasteData> = match exclude_local_id {
+        Some(local_id) => conn
+            .query_row(
+                "SELECT * FROM PasteDataEntity
+                 WHERE pasteUuid = ?1 AND pasteState = 1 AND id != ?2
+                 LIMIT 1",
+                params![trimmed_uuid, local_id],
+                paste_data_from_row,
+            )
+            .optional()?,
+        None => conn
+            .query_row(
+                "SELECT * FROM PasteDataEntity
+                 WHERE pasteUuid = ?1 AND pasteState = 1
+                 LIMIT 1",
+                [trimmed_uuid],
+                paste_data_from_row,
+            )
+            .optional()?,
     };
-    if duplicate_loaded {
-        return Ok(Some(InTransactionGuardReject::DuplicatePasteUuid));
+    if let Some(existing) = existing_loaded {
+        if let Some(incoming) = incoming_non_file
+            && incoming.is_valid_content_update_for(&existing)
+        {
+            return Ok(InTxGuardOutcome::ReplaceSuperseded(existing.id));
+        }
+        return Ok(InTxGuardOutcome::Suppress(
+            InTransactionGuardReject::DuplicatePasteUuid,
+        ));
     }
-    Ok(None)
+    Ok(InTxGuardOutcome::Allow)
 }
 
 fn clear_superseded_fallbacks_in_tx(

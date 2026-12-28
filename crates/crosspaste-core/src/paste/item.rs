@@ -263,6 +263,36 @@ impl PasteItem {
             .get(properties::MARKETING_PATH)
             .and_then(primitive_content)
     }
+
+    /// Monotonic in-place edit revision (`extraInfo.contentRevision`), `0` when never edited.
+    pub fn content_revision(&self) -> u64 {
+        self.extra_info()
+            .and_then(|extra| extra.get(properties::CONTENT_REVISION))
+            .and_then(primitive_content)
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    /// Stamps `extraInfo.contentRevision` when `revision > 0`.
+    pub fn set_content_revision(&mut self, revision: u64) {
+        if revision == 0 {
+            return;
+        }
+        let extra = match self {
+            PasteItem::Color(i) => i.extra_info.get_or_insert_with(ExtraInfo::new),
+            PasteItem::Files(i) | PasteItem::Images(i) => {
+                i.extra_info.get_or_insert_with(ExtraInfo::new)
+            }
+            PasteItem::Html(i) => i.extra_info.get_or_insert_with(ExtraInfo::new),
+            PasteItem::Rtf(i) => i.extra_info.get_or_insert_with(ExtraInfo::new),
+            PasteItem::Text(i) => i.extra_info.get_or_insert_with(ExtraInfo::new),
+            PasteItem::Url(i) => i.extra_info.get_or_insert_with(ExtraInfo::new),
+        };
+        extra.insert(
+            properties::CONTENT_REVISION.to_owned(),
+            Value::Number(revision.into()),
+        );
+    }
 }
 
 impl UrlPasteItem {

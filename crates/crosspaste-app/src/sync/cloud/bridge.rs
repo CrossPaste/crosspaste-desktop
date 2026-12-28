@@ -8,11 +8,29 @@ use crosspaste_core::paste::PasteData;
 use crate::account::client::BoxFuture;
 use crate::sync::target_planner::TargetSelection;
 
+/// Outcome of evaluating and enqueueing an outbound cloud sync / fallback item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudEnqueueOutcome {
+    /// Upload or manifest patch was accepted and persisted to `CloudOutbox`.
+    Enqueued,
+    /// Cloud routing did not apply (signed out, disabled, LAN-covered, unsupported, or tombstoned).
+    NotApplicable,
+    /// Cloud routing selected an upload, but the serialized inline manifest + encryption framing
+    /// exceeds the 64 KiB `inlineCipher` limit (before R2 blob upload support lands).
+    PayloadTooLarge,
+}
+
 /// Outbound cloud routing, edit-cancellation, explicit user-delete tombstone, and same-account
 /// peer lookup hooks consumed by `PasteSyncService`, `PasteService`, CLI, and MCP.
 pub trait CloudSyncOutboundBridge: Send + Sync {
+    /// Fast O(1) check indicating whether outbound cloud sync is currently active (signed in,
+    /// cloud-entitled, and `sync.enableCloudSync` enabled). Used to skip LAN-device DB lookups
+    /// when cloud routing cannot run.
+    fn is_cloud_outbound_active(&self) -> bool {
+        false
+    }
+
     /// Evaluates cloud upload routing after LAN target planning for a locally originated item.
-    /// Returns `true` if a cloud upload/manifest patch was enqueued into `CloudOutbox`.
     fn on_local_sync_planned<'a>(
         &'a self,
         paste: &'a PasteData,
@@ -20,10 +38,10 @@ pub trait CloudSyncOutboundBridge: Send + Sync {
         covered_lan_peer_ids: &'a HashSet<String>,
         explicit_manual_sync: bool,
         disallowed_send_peer_ids: &'a HashSet<String>,
-    ) -> BoxFuture<'a, bool>;
+    ) -> BoxFuture<'a, CloudEnqueueOutcome>;
 
     /// Evaluates cloud fallback routing after one or more LAN deliveries fail for a locally
-    /// originated item. Returns `true` if a cloud fallback was enqueued into `CloudOutbox`.
+    /// originated item.
     fn on_lan_delivery_failed<'a>(
         &'a self,
         paste: &'a PasteData,
@@ -31,10 +49,11 @@ pub trait CloudSyncOutboundBridge: Send + Sync {
         failed_lan_peer_ids: &'a HashSet<String>,
         explicit_manual_sync: bool,
         disallowed_send_peer_ids: &'a HashSet<String>,
-    ) -> BoxFuture<'a, bool>;
+    ) -> BoxFuture<'a, CloudEnqueueOutcome>;
 
-    /// Cancels any stale non-`DELETE` outbox entry for a locally edited paste so a subsequent
-    /// manual retarget cannot merge pre-edit recipients into the edited snapshot.
+    /// Cancels any stale non-`DELETE` outbox entries for a locally edited paste across all
+    /// accounts so neither a subsequent manual retarget nor a later re-sign-in can upload
+    /// post-edit content to pre-edit recipients.
     fn on_local_paste_content_edited(&self, paste: &PasteData);
 
     /// Records a local delete tombstone and enqueues a cloud `DELETE` mutation on explicit user
@@ -58,8 +77,8 @@ impl CloudSyncOutboundBridge for NoOpCloudSyncOutboundBridge {
         _covered_lan_peer_ids: &'a HashSet<String>,
         _explicit_manual_sync: bool,
         _disallowed_send_peer_ids: &'a HashSet<String>,
-    ) -> BoxFuture<'a, bool> {
-        Box::pin(async { false })
+    ) -> BoxFuture<'a, CloudEnqueueOutcome> {
+        Box::pin(async { CloudEnqueueOutcome::NotApplicable })
     }
 
     fn on_lan_delivery_failed<'a>(
@@ -69,8 +88,8 @@ impl CloudSyncOutboundBridge for NoOpCloudSyncOutboundBridge {
         _failed_lan_peer_ids: &'a HashSet<String>,
         _explicit_manual_sync: bool,
         _disallowed_send_peer_ids: &'a HashSet<String>,
-    ) -> BoxFuture<'a, bool> {
-        Box::pin(async { false })
+    ) -> BoxFuture<'a, CloudEnqueueOutcome> {
+        Box::pin(async { CloudEnqueueOutcome::NotApplicable })
     }
 
     fn on_local_paste_content_edited(&self, _paste: &PasteData) {}

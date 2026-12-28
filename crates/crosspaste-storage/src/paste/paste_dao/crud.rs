@@ -65,6 +65,12 @@ impl SqlPasteDao {
         let Some(expected_item) = &expected_paste_data.paste_appear_item else {
             return Ok(false);
         };
+        let next_revision = expected_item
+            .content_revision()
+            .max(paste_item.content_revision())
+            .saturating_add(1);
+        let mut stamped_item = paste_item.clone();
+        stamped_item.set_content_revision(next_revision);
         let changed = self.database.write_connection().execute(
             "UPDATE PasteDataEntity
 SET pasteAppearItem = :pasteAppearItem,
@@ -78,11 +84,11 @@ WHERE id = :id AND
     pasteAppearItem = :expectedPasteAppearItem AND
     pasteCollection = :expectedPasteCollection",
             rusqlite::named_params! {
-                ":pasteAppearItem": paste_item.to_stored_json(),
+                ":pasteAppearItem": stamped_item.to_stored_json(),
                 ":pasteCollection": paste_collection.to_stored_json(),
                 ":pasteSearchContent": paste_search_content,
                 ":addedSize": added_size,
-                ":hash": paste_item.hash(),
+                ":hash": stamped_item.hash(),
                 ":id": expected_paste_data.id,
                 ":expectedHash": expected_hash,
                 ":expectedPasteAppearItem": expected_item.to_stored_json(),
@@ -129,6 +135,13 @@ WHERE id = :id AND
         let Some(expected_raw_appear) = snapshot.raw_appear_item.as_deref() else {
             return Ok(false);
         };
+        let next_revision = snapshot
+            .paste
+            .content_revision()
+            .max(paste_item.content_revision())
+            .saturating_add(1);
+        let mut stamped_item = paste_item.clone();
+        stamped_item.set_content_revision(next_revision);
         let changed = self.database.write_connection().execute(
             "UPDATE PasteDataEntity
 SET pasteAppearItem = :pasteAppearItem,
@@ -142,11 +155,11 @@ WHERE id = :id AND
     pasteAppearItem = :expectedPasteAppearItem AND
     pasteCollection = :expectedPasteCollection",
             rusqlite::named_params! {
-                ":pasteAppearItem": paste_item.to_stored_json(),
+                ":pasteAppearItem": stamped_item.to_stored_json(),
                 ":pasteCollection": paste_collection_json,
                 ":pasteSearchContent": paste_search_content,
                 ":addedSize": added_size,
-                ":hash": paste_item.hash(),
+                ":hash": stamped_item.hash(),
                 ":id": snapshot.paste.id,
                 ":expectedHash": expected_hash,
                 ":expectedPasteAppearItem": expected_raw_appear,

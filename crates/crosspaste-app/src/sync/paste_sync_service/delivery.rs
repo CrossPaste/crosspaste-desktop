@@ -15,6 +15,7 @@ use crate::concurrency::lock;
 use crate::net::HostAndPort;
 use crate::net::client_api::{ClientApiError, ClientApiResult, request_unit};
 use crate::net::paste_client::Target;
+use crate::sync::cloud::CloudEnqueueOutcome;
 use crate::sync::paste_sync_queue::LocalSync;
 use crate::sync::sync_manager::SyncManager;
 use crate::sync::target_planner::{
@@ -33,50 +34,50 @@ const MAX_SYNC_ATTEMPTS: usize = 3;
 impl PasteSyncService {
     pub(super) async fn sync_local(&self, job: LocalSync) -> ClientApiResult<()> {
         let dao = self.dao.clone();
-        let peers = self.peers.clone();
         let paste_id = job.paste_id;
-        let (paste, all_lan_peers) = tokio::task::spawn_blocking(move || {
-            Ok::<_, crosspaste_storage::Error>((
-                dao.get_no_delete_paste_data(paste_id)?,
-                peers.get_all_sync_runtime_infos()?,
-            ))
-        })
-        .await
-        .map_err(storage_error)?
-        .map_err(storage_error)?;
+        let paste = tokio::task::spawn_blocking(move || dao.get_no_delete_paste_data(paste_id))
+            .await
+            .map_err(storage_error)?
+            .map_err(storage_error)?;
         let Some(paste) = paste else {
             return Ok(());
         };
 
-        let mut disallowed_send_peer_ids: HashSet<String> = all_lan_peers
-            .into_iter()
-            .filter(|peer| !peer.allow_send)
-            .map(|peer| peer.app_instance_id)
-            .collect();
         let sync_config = self.live_paste_sync_config();
         let initial_plan = if let Some(manager) = self.sync_manager.as_ref() {
-            for handler in manager.get_sync_handlers().into_values() {
-                let info = handler.current_sync_runtime_info();
-                if !info.allow_send {
-                    disallowed_send_peer_ids.insert(info.app_instance_id);
-                }
-            }
             self.plan_local_targets(manager, &paste, &sync_config, &job.target_selection, None)
         } else {
             PlannedLanSync::empty()
         };
 
         let is_local_origin = !paste.remote && paste.app_instance_id == self.local_id;
-        if is_local_origin && let Some(cloud_bridge) = self.cloud_bridge.as_ref() {
-            cloud_bridge
-                .on_local_sync_planned(
-                    &paste,
-                    &job.target_selection,
-                    &initial_plan.all_eligible_target_ids,
-                    false,
-                    &disallowed_send_peer_ids,
-                )
-                .await;
+        let mut disallowed_send_peer_ids: Option<HashSet<String>> = None;
+        if is_local_origin
+            && !paste.is_file_type()
+            && let Some(cloud_bridge) = self.cloud_bridge.as_ref()
+            && cloud_bridge.is_cloud_outbound_active()
+        {
+            match self.load_disallowed_send_peer_ids().await {
+                Ok(disallowed) => {
+                    let _ = cloud_bridge
+                        .on_local_sync_planned(
+                            &paste,
+                            &job.target_selection,
+                            &initial_plan.all_eligible_target_ids,
+                            false,
+                            &disallowed,
+                        )
+                        .await;
+                    disallowed_send_peer_ids = Some(disallowed);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        paste_id,
+                        %error,
+                        "Skipping cloud sync planning because loading LAN allowSend flags failed"
+                    );
+                }
+            }
         }
 
         let Some(manager) = self.sync_manager.as_ref() else {
@@ -138,17 +139,38 @@ impl PasteSyncService {
             }
 
             if !newly_failed_peers.is_empty()
+                && !paste.is_file_type()
                 && let Some(cloud_bridge) = self.cloud_bridge.as_ref()
+                && cloud_bridge.is_cloud_outbound_active()
             {
-                cloud_bridge
-                    .on_lan_delivery_failed(
-                        &paste,
-                        &job.target_selection,
-                        &newly_failed_peers,
-                        false,
-                        &disallowed_send_peer_ids,
-                    )
-                    .await;
+                let disallowed = match disallowed_send_peer_ids.as_ref() {
+                    Some(cached) => Some(cached.clone()),
+                    None => match self.load_disallowed_send_peer_ids().await {
+                        Ok(loaded) => {
+                            disallowed_send_peer_ids = Some(loaded.clone());
+                            Some(loaded)
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                paste_id,
+                                %error,
+                                "Skipping cloud fallback because loading LAN allowSend flags failed"
+                            );
+                            None
+                        }
+                    },
+                };
+                if let Some(disallowed) = disallowed {
+                    let _ = cloud_bridge
+                        .on_lan_delivery_failed(
+                            &paste,
+                            &job.target_selection,
+                            &newly_failed_peers,
+                            false,
+                            &disallowed,
+                        )
+                        .await;
+                }
             }
 
             let LocalBatchOutcome::RetryAfter {
@@ -278,7 +300,7 @@ impl PasteSyncService {
                             && let Some(cloud_bridge) = self.cloud_bridge.as_ref()
                         {
                             let failed = HashSet::from([peer.to_owned()]);
-                            if cloud_bridge
+                            match cloud_bridge
                                 .on_lan_delivery_failed(
                                     planned.paste,
                                     &selection,
@@ -288,7 +310,11 @@ impl PasteSyncService {
                                 )
                                 .await
                             {
-                                return Ok(());
+                                CloudEnqueueOutcome::Enqueued => return Ok(()),
+                                CloudEnqueueOutcome::PayloadTooLarge => {
+                                    return Err(cloud_inline_payload_too_large_error());
+                                }
+                                CloudEnqueueOutcome::NotApplicable => {}
                             }
                         }
                         Err(lan_error)
@@ -305,7 +331,8 @@ impl PasteSyncService {
                     && !paste.remote
                     && paste.app_instance_id == self.local_id
                     && !paste.is_file_type()
-                    && cloud_bridge
+                {
+                    match cloud_bridge
                         .on_local_sync_planned(
                             paste,
                             &selection,
@@ -314,8 +341,13 @@ impl PasteSyncService {
                             &disallowed,
                         )
                         .await
-                {
-                    return Ok(());
+                    {
+                        CloudEnqueueOutcome::Enqueued => return Ok(()),
+                        CloudEnqueueOutcome::PayloadTooLarge => {
+                            return Err(cloud_inline_payload_too_large_error());
+                        }
+                        CloudEnqueueOutcome::NotApplicable => {}
+                    }
                 }
                 Err(fail(code))
             }
@@ -538,9 +570,34 @@ impl PasteSyncService {
         );
     }
 
+    async fn load_disallowed_send_peer_ids(&self) -> Result<HashSet<String>, String> {
+        let peers = self.peers.clone();
+        let mut disallowed =
+            tokio::task::spawn_blocking(move || peers.get_disallowed_send_peer_ids())
+                .await
+                .map_err(|err| err.to_string())?
+                .map_err(|err| err.to_string())?;
+        if let Some(manager) = self.sync_manager.as_ref() {
+            for handler in manager.get_sync_handlers().into_values() {
+                let info = handler.current_sync_runtime_info();
+                if !info.allow_send {
+                    disallowed.insert(info.app_instance_id);
+                }
+            }
+        }
+        Ok(disallowed)
+    }
+
     fn clear_reverse_channel_endpoint(&self, peer: &str) {
         lock(&self.reverse_channel_endpoints).clear(peer);
     }
+}
+
+fn cloud_inline_payload_too_large_error() -> ClientApiError {
+    ClientApiError::with_code(
+        Code::SYNC_PASTE_ERROR,
+        "Content exceeds the 64 KiB inline cloud sync limit",
+    )
 }
 
 fn is_policy_rejection_for_cloud_fallback(error: &ClientApiError) -> bool {

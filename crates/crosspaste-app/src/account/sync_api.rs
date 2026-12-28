@@ -48,6 +48,7 @@ use tracing::warn;
 
 use crate::account::client::{BoxFuture, resolve_base_url};
 use crate::account::content_key::CloudContentKey;
+use crate::account::content_key_manager::ContentKeyResolution;
 use crate::account::session::CloudSession;
 use crate::account::sync_models::{
     CloudItem, CloudItemCompleteResponse, CloudItemDownloadsResponse, CloudItemKind, CloudItemPage,
@@ -161,9 +162,9 @@ pub async fn expand_item_target_scope<FD, FDfut, FE, FEfut>(
 ) -> CloudManifestMergeResult
 where
     FD: FnMut(String) -> FDfut,
-    FDfut: Future<Output = Option<CloudContentKey>>,
+    FDfut: Future<Output = ContentKeyResolution>,
     FE: FnMut() -> FEfut,
-    FEfut: Future<Output = Option<CloudContentKey>>,
+    FEfut: Future<Output = ContentKeyResolution>,
 {
     if account_id.trim().is_empty()
         || item_id.trim().is_empty()
@@ -222,19 +223,41 @@ where
             });
         };
 
-        let Some(decrypt_key) = resolve_decrypt_key(current_item.key_id.clone())
-            .await
-            .filter(CloudContentKey::is_valid)
-        else {
-            return CloudManifestMergeResult::Failed(CloudFailure {
-                status: None,
-                code: Some("missing_content_key".to_owned()),
-                message: Some(format!(
-                    "Unable to resolve content key '{}' to decrypt manifest",
-                    current_item.key_id
-                )),
-                ..CloudFailure::default()
-            });
+        let decrypt_key = match resolve_decrypt_key(current_item.key_id.clone()).await {
+            ContentKeyResolution::Ready(key) if key.is_valid() => key,
+            ContentKeyResolution::Ready(_) => {
+                return CloudManifestMergeResult::Failed(CloudFailure {
+                    status: None,
+                    code: Some("invalid_content_key".to_owned()),
+                    message: Some(format!(
+                        "Resolved content key '{}' failed validation",
+                        current_item.key_id
+                    )),
+                    ..CloudFailure::default()
+                });
+            }
+            ContentKeyResolution::SignedOut { code } => {
+                return CloudManifestMergeResult::SignedOut { code };
+            }
+            ContentKeyResolution::ClockSkew { .. } => {
+                return CloudManifestMergeResult::Failed(CloudFailure {
+                    status: Some(401),
+                    code: Some("clock_skew".to_owned()),
+                    ..CloudFailure::default()
+                });
+            }
+            ContentKeyResolution::Failed(failure) => {
+                return CloudManifestMergeResult::Failed(failure);
+            }
+            ContentKeyResolution::KeyMismatch {
+                expected_key_id,
+                actual_key_id,
+            } => {
+                return CloudManifestMergeResult::Failed(CloudFailure::content_key_id_mismatch(
+                    &expected_key_id,
+                    &actual_key_id,
+                ));
+            }
         };
 
         let cipher_bytes = match base64_decode(raw_inline_cipher.trim()) {
@@ -271,10 +294,18 @@ where
             }
             _ => false,
         };
+        let current_rev = current_payload
+            .appear_item
+            .as_ref()
+            .map_or(0, PasteItem::content_revision);
+        let local_rev = local_snapshot
+            .and_then(|s| s.appear_item.as_ref())
+            .map_or(0, PasteItem::content_revision);
         let content_changed = local_snapshot.is_some_and(|local| {
             current_payload.paste_type != local.paste_type
                 || current_payload.hash != local.hash
                 || html_bg_changed
+                || local_rev > current_rev
         });
         let merged_payload = if content_changed {
             let mut next = local_snapshot
@@ -291,18 +322,41 @@ where
             next
         };
 
-        let Some(encrypt_key) = resolve_encrypt_key()
-            .await
-            .filter(CloudContentKey::is_valid)
-        else {
-            return CloudManifestMergeResult::Failed(CloudFailure {
-                status: None,
-                code: Some("missing_content_key".to_owned()),
-                message: Some(
-                    "Unable to resolve active content key to encrypt manifest".to_owned(),
-                ),
-                ..CloudFailure::default()
-            });
+        let encrypt_key = match resolve_encrypt_key().await {
+            ContentKeyResolution::Ready(key) if key.is_valid() => key,
+            ContentKeyResolution::Ready(_) => {
+                return CloudManifestMergeResult::Failed(CloudFailure {
+                    status: None,
+                    code: Some("invalid_content_key".to_owned()),
+                    message: Some(
+                        "Resolved active content key failed validation for manifest encryption"
+                            .to_owned(),
+                    ),
+                    ..CloudFailure::default()
+                });
+            }
+            ContentKeyResolution::SignedOut { code } => {
+                return CloudManifestMergeResult::SignedOut { code };
+            }
+            ContentKeyResolution::ClockSkew { .. } => {
+                return CloudManifestMergeResult::Failed(CloudFailure {
+                    status: Some(401),
+                    code: Some("clock_skew".to_owned()),
+                    ..CloudFailure::default()
+                });
+            }
+            ContentKeyResolution::Failed(failure) => {
+                return CloudManifestMergeResult::Failed(failure);
+            }
+            ContentKeyResolution::KeyMismatch {
+                expected_key_id,
+                actual_key_id,
+            } => {
+                return CloudManifestMergeResult::Failed(CloudFailure::content_key_id_mismatch(
+                    &expected_key_id,
+                    &actual_key_id,
+                ));
+            }
         };
 
         let encrypted_bytes = match encrypt_payload_v1(
@@ -1600,14 +1654,14 @@ mod tests {
                 let key = key.clone();
                 move |_| {
                     let key = key.clone();
-                    async move { Some(key) }
+                    async move { ContentKeyResolution::Ready(key) }
                 }
             },
             {
                 let key = key.clone();
                 move || {
                     let key = key.clone();
-                    async move { Some(key) }
+                    async move { ContentKeyResolution::Ready(key) }
                 }
             },
             3,
@@ -1662,14 +1716,14 @@ mod tests {
                 move |_| {
                     get_calls.fetch_add(1, Ordering::Relaxed);
                     let key = key.clone();
-                    async move { Some(key) }
+                    async move { ContentKeyResolution::Ready(key) }
                 }
             },
             {
                 let key = key.clone();
                 move || {
                     let key = key.clone();
-                    async move { Some(key) }
+                    async move { ContentKeyResolution::Ready(key) }
                 }
             },
             3,
@@ -1704,14 +1758,14 @@ mod tests {
                 let key = key.clone();
                 move |_| {
                     let key = key.clone();
-                    async move { Some(key) }
+                    async move { ContentKeyResolution::Ready(key) }
                 }
             },
             {
                 let key = key.clone();
                 move || {
                     let key = key.clone();
-                    async move { Some(key) }
+                    async move { ContentKeyResolution::Ready(key) }
                 }
             },
             3,

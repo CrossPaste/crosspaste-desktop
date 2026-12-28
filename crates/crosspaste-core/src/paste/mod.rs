@@ -113,6 +113,9 @@ pub mod properties {
     pub const SYNC_TO_DOWNLOAD: &str = "syncToDownload";
     /// Preserved allowlisted native Office/WPS/iWork clipboard formats (base64-encoded array).
     pub const NATIVE_FORMATS: &str = "nativeFormats";
+    /// Monotonic local edit revision stamped on in-place content edits so cross-channel
+    /// `pasteUuid` deduplication distinguishes newer edited re-sends from stale deliveries.
+    pub const CONTENT_REVISION: &str = "contentRevision";
 }
 
 /// Canonical desktop paste representation identifiers shared across clipboard capture,
