@@ -615,10 +615,21 @@ impl PasteService {
         update_create_time: bool,
         runtime: &Handle,
     ) -> Result<PasteClipboardOutcome, PasteServiceError> {
-        let paste = self
+        let mut paste = self
             .paste_dao
             .get_no_delete_paste_data(paste_id)?
             .ok_or(PasteServiceError::PasteNotFound { paste_id })?;
+        if paste.is_cloud_original_pending()
+            && let Some(bridge) = self.cloud_bridge.get()
+        {
+            paste = runtime
+                .block_on(bridge.ensure_original_image_loaded(&paste))
+                .ok_or_else(|| {
+                    PasteServiceError::ClipboardWriteFailed(format!(
+                        "failed to download original cloud image for paste {paste_id}"
+                    ))
+                })?;
+        }
         let pasteboard = self
             .pasteboard_service
             .as_ref()
@@ -643,6 +654,25 @@ impl PasteService {
             paste_id,
             written_to_clipboard: true,
         })
+    }
+
+    /// Ensures full-resolution original image file(s) are downloaded locally for `paste_id` when
+    /// it currently displays an inline cloud thumbnail (`cloudOriginalPending == true`).
+    pub async fn ensure_cloud_original_image_loaded(
+        &self,
+        paste_id: i64,
+    ) -> Result<Option<PasteData>, PasteServiceError> {
+        let paste = self
+            .paste_dao
+            .get_no_delete_paste_data(paste_id)?
+            .ok_or(PasteServiceError::PasteNotFound { paste_id })?;
+        if !paste.is_cloud_original_pending() {
+            return Ok(Some(paste));
+        }
+        let Some(bridge) = self.cloud_bridge.get() else {
+            return Ok(None);
+        };
+        Ok(bridge.ensure_original_image_loaded(&paste).await)
     }
 
     pub fn prepare_shortcut_paste(
@@ -696,9 +726,23 @@ impl PasteService {
                 .next(),
         };
 
-        let Some(paste) = target else {
+        let Some(mut paste) = target else {
             return Ok(None);
         };
+
+        if !matches!(kind, PasteShortcutTarget::PlainText)
+            && paste.is_cloud_original_pending()
+            && let Some(bridge) = self.cloud_bridge.get()
+        {
+            paste = runtime
+                .block_on(bridge.ensure_original_image_loaded(&paste))
+                .ok_or_else(|| {
+                    PasteServiceError::ClipboardWriteFailed(format!(
+                        "failed to download original cloud image for paste {}",
+                        paste.id
+                    ))
+                })?;
+        }
 
         let written = match kind {
             PasteShortcutTarget::PlainText => {

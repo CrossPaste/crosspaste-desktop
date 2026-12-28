@@ -116,6 +116,11 @@ pub mod properties {
     /// Monotonic local edit revision stamped on in-place content edits so cross-channel
     /// `pasteUuid` deduplication distinguishes newer edited re-sends from stale deliveries.
     pub const CONTENT_REVISION: &str = "contentRevision";
+    /// Indicates an image paste currently renders an inline cloud thumbnail preview while the
+    /// full-resolution original image(s) remain in R2.
+    pub const CLOUD_ORIGINAL_PENDING: &str = "cloudOriginalPending";
+    /// Total original image count while showing a single inline cloud thumbnail preview.
+    pub const CLOUD_ORIGINAL_COUNT: &str = "cloudOriginalCount";
 }
 
 /// Canonical desktop paste representation identifiers shared across clipboard capture,

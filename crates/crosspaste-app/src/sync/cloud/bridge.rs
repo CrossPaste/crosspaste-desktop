@@ -15,8 +15,8 @@ pub enum CloudEnqueueOutcome {
     Enqueued,
     /// Cloud routing did not apply (signed out, disabled, LAN-covered, unsupported, or tombstoned).
     NotApplicable,
-    /// Cloud routing selected an upload, but the serialized inline manifest + encryption framing
-    /// exceeds the 64 KiB `inlineCipher` limit (before R2 blob upload support lands).
+    /// Cloud routing selected an upload, but the payload exceeds the cloud item size limit
+    /// (2 MiB non-file / 25 MiB image / 100 MiB file / server quota ceiling).
     PayloadTooLarge,
 }
 
@@ -63,6 +63,15 @@ pub trait CloudSyncOutboundBridge: Send + Sync {
     /// Returns all `app_instance_id`s belonging to `account_id` so cloud-to-LAN clipboard relay
     /// only forwards to non-account LAN peers (such as Chrome extensions or unsigned devices).
     fn same_account_peer_app_instance_ids(&self, account_id: &str) -> HashSet<String>;
+
+    /// Ensures full-resolution original image file(s) are downloaded locally for `paste` when it
+    /// currently holds an inline cloud thumbnail (`cloudOriginalPending == true`).
+    fn ensure_original_image_loaded<'a>(
+        &'a self,
+        paste: &'a PasteData,
+    ) -> BoxFuture<'a, Option<PasteData>> {
+        Box::pin(async move { Some(paste.clone()) })
+    }
 }
 
 /// No-op implementation used in pure-LAN tests or when cloud sync is not attached.

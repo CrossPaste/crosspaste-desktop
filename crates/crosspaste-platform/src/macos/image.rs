@@ -561,6 +561,22 @@ impl ImageWriter for MacosImageWriter {
             encode_mcp_image_macos(path, max_edge, max_source_pixels, jpeg_quality)
         })
     }
+
+    fn encode_jpeg_thumbnail(
+        &self,
+        path: &Path,
+        max_edge: u32,
+        max_source_pixels: u64,
+        jpeg_quality: f32,
+    ) -> Option<Vec<u8>> {
+        objc2::rc::autoreleasepool(|_| {
+            encode_jpeg_thumbnail_macos(path, max_edge, max_source_pixels, jpeg_quality)
+        })
+    }
+
+    fn encode_rgba_jpeg(&self, image: &RgbaImage, jpeg_quality: f32) -> Option<Vec<u8>> {
+        objc2::rc::autoreleasepool(|_| encode_rgba_jpeg_macos(image, jpeg_quality))
+    }
 }
 
 fn cg_image_has_alpha(image: &CGImage) -> bool {
@@ -681,6 +697,114 @@ fn encode_mcp_image_macos(
         }
     }
     Some((output.to_vec(), mime))
+}
+
+fn encode_cg_image_jpeg(image: &CGImage, jpeg_quality: f32) -> Option<Vec<u8>> {
+    let quality = if jpeg_quality.is_finite() {
+        jpeg_quality.clamp(0.05, 1.0)
+    } else {
+        0.75
+    };
+    let output = CFMutableData::new(None, 0)?;
+    // SAFETY: destination and options are valid CoreFoundation objects.
+    unsafe {
+        let destination = CGImageDestination::with_data(
+            &output,
+            &CFString::from_static_str("public.jpeg"),
+            1,
+            None,
+        )?;
+        let quality_num = CFNumber::new_f32(quality);
+        let opts = CFDictionary::from_slices(
+            &[kCGImageDestinationLossyCompressionQuality],
+            &[&*quality_num],
+        );
+        destination.add_image(image, Some(opts.as_opaque()));
+        if !destination.finalize() {
+            return None;
+        }
+    }
+    Some(output.to_vec())
+}
+
+fn encode_jpeg_thumbnail_macos(
+    path: &Path,
+    max_edge: u32,
+    max_source_pixels: u64,
+    jpeg_quality: f32,
+) -> Option<Vec<u8>> {
+    if max_edge == 0 {
+        return None;
+    }
+    let path_str = path.to_str()?;
+    let cf_path = CFString::from_str(path_str);
+    let url = CFURL::with_file_system_path(
+        None,
+        Some(&cf_path),
+        CFURLPathStyle::CFURLPOSIXPathStyle,
+        false,
+    )?;
+    // SAFETY: URL is valid; no options dictionary is passed.
+    let source = unsafe { CGImageSource::with_url(&url, None)? };
+    // SAFETY: source is valid.
+    if unsafe { source.count() } == 0 {
+        return None;
+    }
+    // Check pixel dimensions from the header BEFORE decoding pixels (decompression-bomb guard).
+    // SAFETY: source is valid; no options dictionary is passed.
+    let props = unsafe { source.properties_at_index(0, None)? };
+    let cap = max_source_pixels.min(MAX_PIXELS as u64);
+    header_dimensions_within_limit(&props, cap)?;
+    let (orientation, _dpi) = extract_orientation_and_dpi(Some(&props));
+    // SAFETY: source is valid; header dimensions are within limit.
+    let raw_image = unsafe { source.image_at_index(0, None)? };
+    let decoded_pixels = u64::try_from(CGImage::width(Some(&raw_image)))
+        .ok()?
+        .saturating_mul(u64::try_from(CGImage::height(Some(&raw_image))).ok()?);
+    if decoded_pixels == 0 || decoded_pixels > cap {
+        return None;
+    }
+    let image = if (2..=8).contains(&orientation) {
+        apply_exif_orientation(&raw_image, orientation)?
+    } else {
+        raw_image
+    };
+    let scaled = downscale_cg_image(&image, max_edge, true)?;
+    encode_cg_image_jpeg(&scaled, jpeg_quality)
+}
+
+fn encode_rgba_jpeg_macos(image: &RgbaImage, jpeg_quality: f32) -> Option<Vec<u8>> {
+    let width = usize::try_from(image.width).ok()?;
+    let height = usize::try_from(image.height).ok()?;
+    let pixel_count = width.checked_mul(height)?;
+    if pixel_count == 0 || pixel_count > MAX_PIXELS || image.pixels.len() != pixel_count * 4 {
+        return None;
+    }
+    // Composite straight RGBA over opaque black into RGBX (`NoneSkipLast`).
+    let mut rgbx = Vec::new();
+    rgbx.try_reserve_exact(image.pixels.len()).ok()?;
+    for px in image.pixels.as_chunks::<4>().0 {
+        let a = u32::from(px[3]);
+        rgbx.push(((u32::from(px[0]) * a + 127) / 255) as u8);
+        rgbx.push(((u32::from(px[1]) * a + 127) / 255) as u8);
+        rgbx.push(((u32::from(px[2]) * a + 127) / 255) as u8);
+        rgbx.push(255);
+    }
+    let space = srgb_color_space()?;
+    // SAFETY: `rgbx` holds `height` rows of `width * 4` bytes and outlives `context`.
+    let context = unsafe {
+        CGBitmapContextCreate(
+            rgbx.as_mut_ptr().cast::<c_void>(),
+            width,
+            height,
+            8,
+            width * 4,
+            Some(&space),
+            CGImageAlphaInfo::NoneSkipLast.0 | CGImageByteOrderInfo::Order32Big.0,
+        )
+    }?;
+    let cg_image = CGBitmapContextCreateImage(Some(&context))?;
+    encode_cg_image_jpeg(&cg_image, jpeg_quality)
 }
 
 #[cfg(test)]

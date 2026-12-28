@@ -302,6 +302,55 @@ impl PasteItem {
         }
         self.clear_empty_extra_info();
     }
+
+    /// Returns `true` when this image item is currently displaying an inline cloud thumbnail
+    /// preview while full-resolution originals remain in R2 (`extraInfo.cloudOriginalPending`).
+    pub fn is_cloud_original_pending(&self) -> bool {
+        self.extra_info()
+            .and_then(|extra| extra.get(properties::CLOUD_ORIGINAL_PENDING))
+            .is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"))
+    }
+
+    /// Total original image count recorded alongside a cloud thumbnail preview
+    /// (`extraInfo.cloudOriginalCount`).
+    pub fn cloud_original_count(&self) -> Option<usize> {
+        self.extra_info()
+            .and_then(|extra| extra.get(properties::CLOUD_ORIGINAL_COUNT))
+            .and_then(primitive_content)
+            .and_then(|raw| raw.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+    }
+
+    /// Marks this item as a cloud thumbnail preview waiting for `original_count` full-res originals.
+    pub fn set_cloud_original_pending(&mut self, original_count: usize) {
+        let extra = match self {
+            PasteItem::Color(i) => i.extra_info.get_or_insert_with(ExtraInfo::new),
+            PasteItem::Files(i) | PasteItem::Images(i) => {
+                i.extra_info.get_or_insert_with(ExtraInfo::new)
+            }
+            PasteItem::Html(i) => i.extra_info.get_or_insert_with(ExtraInfo::new),
+            PasteItem::Rtf(i) => i.extra_info.get_or_insert_with(ExtraInfo::new),
+            PasteItem::Text(i) => i.extra_info.get_or_insert_with(ExtraInfo::new),
+            PasteItem::Url(i) => i.extra_info.get_or_insert_with(ExtraInfo::new),
+        };
+        extra.insert(
+            properties::CLOUD_ORIGINAL_PENDING.to_owned(),
+            Value::Bool(true),
+        );
+        extra.insert(
+            properties::CLOUD_ORIGINAL_COUNT.to_owned(),
+            Value::Number((original_count.max(1) as u64).into()),
+        );
+    }
+
+    /// Clears `cloudOriginalPending` and `cloudOriginalCount` once full-resolution originals land.
+    pub fn clear_cloud_original_pending(&mut self) {
+        if let Some(extra) = self.extra_info_mut() {
+            extra.shift_remove(properties::CLOUD_ORIGINAL_PENDING);
+            extra.shift_remove(properties::CLOUD_ORIGINAL_COUNT);
+        }
+        self.clear_empty_extra_info();
+    }
 }
 
 impl UrlPasteItem {

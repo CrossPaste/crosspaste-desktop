@@ -89,6 +89,22 @@ impl ImageWriter for WindowsImageWriter {
     ) -> Option<(Vec<u8>, &'static str)> {
         encode_mcp_image_windows(path, max_edge, max_source_pixels)
     }
+
+    fn encode_jpeg_thumbnail(
+        &self,
+        path: &Path,
+        max_edge: u32,
+        max_source_pixels: u64,
+        _jpeg_quality: f32,
+    ) -> Option<Vec<u8>> {
+        encode_jpeg_thumbnail_windows(path, max_edge, max_source_pixels)
+    }
+
+    fn encode_rgba_jpeg(&self, image: &RgbaImage, _jpeg_quality: f32) -> Option<Vec<u8>> {
+        let _com = ComGuard::init(COINIT_MULTITHREADED)?;
+        let factory = create_factory()?;
+        encode_rgba_with_factory(&factory, image, "jpeg")
+    }
 }
 
 fn frame_has_alpha(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) -> bool {
@@ -233,6 +249,46 @@ fn encode_mcp_image_windows(
     };
     let encoded = encode_rgba_with_factory(&factory, &rgba, format)?;
     Some((encoded, mime))
+}
+
+fn encode_jpeg_thumbnail_windows(
+    path: &Path,
+    max_edge: u32,
+    max_source_pixels: u64,
+) -> Option<Vec<u8>> {
+    if max_edge == 0 {
+        return None;
+    }
+    let _com = ComGuard::init(COINIT_MULTITHREADED)?;
+    let factory = create_factory()?;
+    let frame = decode_first_frame_from_file(&factory, path)?;
+
+    // Check header dimensions BEFORE decoding pixels (decompression-bomb guard).
+    let (mut src_w, mut src_h) = (0u32, 0u32);
+    // SAFETY: `frame` is a valid WIC COM pointer.
+    unsafe { frame.GetSize(&mut src_w, &mut src_h) }.ok()?;
+    let total_pixels = u64::from(src_w).saturating_mul(u64::from(src_h));
+    let cap = max_source_pixels.min(MAX_PIXELS as u64);
+    if src_w == 0 || src_h == 0 || total_pixels > cap {
+        return None;
+    }
+
+    let longest = src_w.max(src_h);
+    let scale = (f64::from(max_edge) / f64::from(longest)).min(1.0);
+    let dst_w = ((f64::from(src_w) * scale).round() as u32).max(1);
+    let dst_h = ((f64::from(src_h) * scale).round() as u32).max(1);
+
+    let rgba = if dst_w != src_w || dst_h != src_h {
+        // SAFETY: `factory` and `frame` are valid COM pointers.
+        let scaler = unsafe { factory.CreateBitmapScaler() }.ok()?;
+        unsafe { scaler.Initialize(&frame, dst_w, dst_h, WICBitmapInterpolationModeLinear) }
+            .ok()?;
+        bitmap_source_to_rgba(&factory, &scaler, dst_w, dst_h)?
+    } else {
+        frame_to_rgba(&factory, &frame)?
+    };
+
+    encode_rgba_with_factory(&factory, &rgba, "jpeg")
 }
 
 /// Checks whether WIC can decode the first frame of `data`.

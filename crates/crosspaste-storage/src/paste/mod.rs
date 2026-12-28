@@ -14,9 +14,9 @@ pub use editor::{
 pub use icon::SourceIcon;
 pub(crate) use paste_dao::mark_deleted_and_settle_paste_in_tx;
 pub use paste_dao::{
-    CloudPasteReceipt, CompleteFileReceiveOutcome, DeleteReclaimCache, FileReceivePrepare,
-    InTransactionGuardReject, LivePasteReceipt, PasteCursor, PastePage, PasteResourceInfo,
-    PasteSearch, RawPasteSnapshot, SqlPasteDao, rewrite_managed_base_paths,
+    CloudFileReceivePrepare, CloudPasteReceipt, CompleteFileReceiveOutcome, DeleteReclaimCache,
+    FileReceivePrepare, InTransactionGuardReject, LivePasteReceipt, PasteCursor, PastePage,
+    PasteResourceInfo, PasteSearch, RawPasteSnapshot, SqlPasteDao, rewrite_managed_base_paths,
 };
 pub use tag_dao::{SqlPasteTagDao, SwitchPinOutcome, TagLinkOutcome};
 

@@ -191,6 +191,12 @@ pub trait RemoteIngestGuard: Send + Sync {
     ) -> RemoteIngestDecision {
         RemoteIngestDecision::Allow
     }
+
+    /// Invoked after an unfinished LAN `LOADING` file receive fails, expires, or is discarded
+    /// on startup recovery so any staged `CloudPendingFallbackEntity` can seamlessly take over
+    /// via R2 cloud blob download. MUST NOT be called when a receive was suppressed by tombstone
+    /// or duplicate `LOADED` `pasteUuid`.
+    fn on_lan_file_receive_failed(&self, _local_paste_id: i64, _paste_uuid: Option<&str>) {}
 }
 
 /// Default Phase 0 guard that allows every incoming remote item.
@@ -393,6 +399,13 @@ impl RemotePasteIngest {
     ) -> RemoteIngestDecision {
         self.guard
             .check_before_file_finalize(local_paste_id, origin)
+    }
+
+    /// Notifies [`RemoteIngestGuard`] that an unfinished LAN `LOADING` file receive failed or was
+    /// cleaned up on startup, allowing any staged `CloudPendingFallbackEntity` to take over.
+    pub fn notify_lan_file_receive_failed(&self, local_paste_id: i64, paste_uuid: Option<&str>) {
+        self.guard
+            .on_lan_file_receive_failed(local_paste_id, paste_uuid);
     }
 
     /// Entry point 6 (Cloud non-file): ingests an inline cloud clipboard item (Text, URL, HTML,
@@ -751,6 +764,26 @@ impl RemotePasteIngest {
             pasteboard.enqueue_remote_paste(paste.clone());
         }
         self.maybe_enqueue_relay_guarded(paste.id, origin, relay_seen, Some(relay_guard));
+    }
+
+    /// Entry point 7 (Cloud file/image/archive): runs post-commit side effects after a cloud R2
+    /// file/image/archive paste has been verified, atomically moved into storage, and durably
+    /// committed to `LOADED`.
+    pub fn on_cloud_file_landed(
+        &self,
+        paste: PasteData,
+        origin: RemoteOrigin,
+        write_to_pasteboard: bool,
+        allow_relay: bool,
+    ) {
+        let landed_id = paste.id;
+        let relay_guard = RelayPasteGuard::from_paste(&paste, false);
+        if write_to_pasteboard && let Some(pasteboard) = &self.pasteboard {
+            pasteboard.enqueue_remote_paste(paste);
+        }
+        if allow_relay {
+            self.maybe_enqueue_relay_guarded(landed_id, origin, BTreeSet::new(), Some(relay_guard));
+        }
     }
 
     /// Triggers clipboard relay when `enable_clipboard_relay` is enabled.

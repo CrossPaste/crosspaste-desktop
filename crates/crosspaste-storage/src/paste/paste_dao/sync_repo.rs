@@ -14,6 +14,7 @@ use super::crud::{
 use super::{
     SqlPasteDao, insert_paste_data, paste_data_from_row, search_content, update_file_path,
 };
+use crate::cloud::{CloudPendingFallback, pending_fallback_dao, sync_state_dao};
 use crate::database::immediate;
 use crate::paste::files::{FileReceiveMode, bind_external_receive_paths, bind_file_receive_paths};
 use crate::paste::in_list;
@@ -53,6 +54,18 @@ pub enum CompleteFileReceiveOutcome {
     Committed,
     NotFoundOrStale,
     Suppressed(InTransactionGuardReject),
+}
+
+/// Result of atomically reserving a `LOADING` row for a cloud blob download (`CloudBlobKind::Image`,
+/// `File`, or `Archive`) while guarding against tombstones, `allowReceive = false`, already-`LOADED`
+/// duplicates, and concurrent LAN `LOADING` receives.
+#[derive(Debug, Clone)]
+pub enum CloudFileReceivePrepare {
+    Prepared { local_id: i64 },
+    ReceiveDisabled,
+    Suppressed(InTransactionGuardReject),
+    AlreadyLoaded(Box<PasteData>),
+    ConcurrentLanLoading { local_id: i64 },
 }
 
 pub enum FileReceivePrepare {
@@ -638,6 +651,266 @@ AND EXISTS (SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState = 0)",
     /// longer in `LOADING` state.
     pub fn update_loading_file_path(&self, paste: &PasteData) -> Result<bool> {
         update_file_path(&self.database.write_connection(), paste, true)
+    }
+
+    /// Atomically reserves a `LOADING` row for an inbound cloud file/image/archive download while
+    /// enforcing unified `allowReceive`, `CloudTombstoneEntity`, already-`LOADED` `pasteUuid`
+    /// deduplication, and concurrent LAN `LOADING` detection.
+    pub fn prepare_cloud_file_receive_guarded(
+        &self,
+        account_id: &str,
+        paste: &PasteData,
+    ) -> Result<CloudFileReceivePrepare> {
+        let mut conn = self.database.write_connection();
+        let tx = immediate(&mut conn)?;
+        if !cloud_receive_allowed(&tx, account_id, &paste.app_instance_id)? {
+            return Ok(CloudFileReceivePrepare::ReceiveDisabled);
+        }
+        let uuid = paste.paste_uuid.trim();
+        if !uuid.is_empty() && !PasteData::is_legacy_synthesized_paste_uuid(uuid) {
+            let tombstoned: bool = tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM CloudTombstoneEntity
+                    WHERE accountId = ?1 AND pasteUuid = ?2
+                )",
+                params![account_id, uuid],
+                |row| row.get(0),
+            )?;
+            if tombstoned {
+                return Ok(CloudFileReceivePrepare::Suppressed(
+                    InTransactionGuardReject::Tombstoned,
+                ));
+            }
+            let existing: Option<PasteData> = tx
+                .query_row(
+                    "SELECT * FROM PasteDataEntity
+                     WHERE pasteUuid = ?1 AND pasteState IN (?2, ?3)
+                     LIMIT 1",
+                    params![uuid, paste_state::LOADING, paste_state::LOADED],
+                    paste_data_from_row,
+                )
+                .optional()?;
+            if let Some(existing) = existing {
+                if existing.paste_state == paste_state::LOADED {
+                    return Ok(CloudFileReceivePrepare::AlreadyLoaded(Box::new(existing)));
+                }
+                return Ok(CloudFileReceivePrepare::ConcurrentLanLoading {
+                    local_id: existing.id,
+                });
+            }
+        }
+        let placeholder = PasteData {
+            paste_appear_item: None,
+            paste_collection: PasteCollection {
+                paste_items: Vec::new(),
+            },
+            ..paste.clone()
+        };
+        let local_id = insert_paste_data(&tx, &placeholder, paste_state::LOADING)?;
+        tx.commit()?;
+        Ok(CloudFileReceivePrepare::Prepared { local_id })
+    }
+
+    /// Atomically commits an inline cloud thumbnail preview row (`LOADING` -> `LOADED` with
+    /// `cloudOriginalPending = true`), upserts its `CloudPendingFallbackEntity`, and advances
+    /// `CloudSyncStateEntity.lastSeq` inside one SQLite `IMMEDIATE` transaction.
+    pub fn commit_cloud_thumbnail_preview_and_advance_seq(
+        &self,
+        account_id: &str,
+        paste: &PasteData,
+        fallback: &CloudPendingFallback,
+        synced_at: i64,
+    ) -> Result<bool> {
+        let mut conn = self.database.write_connection();
+        let tx = immediate(&mut conn)?;
+        let stored_uuid: Option<String> = tx
+            .query_row(
+                "SELECT pasteUuid FROM PasteDataEntity
+                 WHERE id = ?1 AND pasteState = ?2",
+                params![paste.id, paste_state::LOADING],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(stored_uuid) = stored_uuid else {
+            return Ok(false);
+        };
+        let effective_uuid = if !stored_uuid.trim().is_empty() {
+            stored_uuid.as_str()
+        } else {
+            paste.paste_uuid.as_str()
+        };
+        if let InTxGuardOutcome::Suppress(_) = check_cloud_ingest_guard_in_tx(
+            &tx,
+            Some(account_id),
+            effective_uuid,
+            None,
+            Some(paste.id),
+        )? {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE PasteDataEntity
+             SET pasteAppearItem = ?1,
+                 pasteCollection = ?2,
+                 pasteSearchContent = ?3,
+                 size = ?4,
+                 hash = ?5,
+                 pasteState = ?6
+             WHERE id = ?7 AND pasteState = ?8",
+            params![
+                paste
+                    .paste_appear_item
+                    .as_ref()
+                    .map(PasteItem::to_stored_json),
+                paste.paste_collection.to_stored_json(),
+                search_content(paste),
+                paste.size,
+                paste.hash,
+                paste_state::LOADED,
+                paste.id,
+                paste_state::LOADING,
+            ],
+        )?;
+        if changed != 1 {
+            return Ok(false);
+        }
+        pending_fallback_dao::upsert_in_conn(&tx, fallback)?;
+        sync_state_dao::advance_last_seq_in_conn(&tx, account_id, fallback.seq, synced_at)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Atomically upgrades an existing `cloudOriginalPending` thumbnail preview row in place with
+    /// full-resolution original image file paths and removes its `CloudPendingFallbackEntity`.
+    pub fn upgrade_cloud_thumbnail_paste_in_place(
+        &self,
+        account_id: &str,
+        paste: &PasteData,
+    ) -> Result<bool> {
+        let mut conn = self.database.write_connection();
+        let tx = immediate(&mut conn)?;
+        let uuid = paste.paste_uuid.trim();
+        if !uuid.is_empty() && !PasteData::is_legacy_synthesized_paste_uuid(uuid) {
+            let tombstoned: bool = tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM CloudTombstoneEntity
+                    WHERE accountId = ?1 AND pasteUuid = ?2
+                )",
+                params![account_id, uuid],
+                |row| row.get(0),
+            )?;
+            if tombstoned {
+                clear_superseded_fallbacks_in_tx(&tx, paste.id, Some(account_id), uuid)?;
+                tx.commit()?;
+                return Ok(false);
+            }
+        }
+        let live: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState != -1)",
+            [paste.id],
+            |row| row.get(0),
+        )?;
+        if !live {
+            clear_superseded_fallbacks_in_tx(&tx, paste.id, Some(account_id), uuid)?;
+            tx.commit()?;
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE PasteDataEntity
+             SET pasteAppearItem = ?1,
+                 pasteCollection = ?2,
+                 pasteSearchContent = ?3,
+                 size = ?4,
+                 hash = ?5
+             WHERE id = ?6 AND pasteState != -1",
+            params![
+                paste
+                    .paste_appear_item
+                    .as_ref()
+                    .map(PasteItem::to_stored_json),
+                paste.paste_collection.to_stored_json(),
+                search_content(paste),
+                paste.size,
+                paste.hash,
+                paste.id,
+            ],
+        )?;
+        clear_superseded_fallbacks_in_tx(&tx, paste.id, Some(account_id), uuid)?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Atomically publishes a downloaded cloud file/image/archive row (`LOADING` -> `LOADED`)
+    /// after verifying `CloudTombstoneEntity` and duplicate `LOADED` `pasteUuid` guards, retiring
+    /// same-hash older rows, and removing `CloudPendingFallbackEntity`.
+    pub fn complete_cloud_file_receive(
+        &self,
+        account_id: &str,
+        paste: &PasteData,
+    ) -> Result<CompleteFileReceiveOutcome> {
+        let mut conn = self.database.write_connection();
+        let tx = immediate(&mut conn)?;
+        let stored_uuid: Option<String> = tx
+            .query_row(
+                "SELECT pasteUuid FROM PasteDataEntity
+                 WHERE id = ?1 AND pasteState = ?2",
+                params![paste.id, paste_state::LOADING],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(stored_uuid) = stored_uuid else {
+            return Ok(CompleteFileReceiveOutcome::NotFoundOrStale);
+        };
+        let effective_uuid = if !stored_uuid.trim().is_empty() {
+            stored_uuid.as_str()
+        } else {
+            paste.paste_uuid.as_str()
+        };
+        if let InTxGuardOutcome::Suppress(reject) = check_cloud_ingest_guard_in_tx(
+            &tx,
+            Some(account_id),
+            effective_uuid,
+            None,
+            Some(paste.id),
+        )? {
+            clear_superseded_fallbacks_in_tx(&tx, paste.id, Some(account_id), effective_uuid)?;
+            tx.execute(
+                "DELETE FROM PasteDataEntity WHERE id = ?1 AND pasteState = ?2",
+                params![paste.id, paste_state::LOADING],
+            )?;
+            tx.commit()?;
+            return Ok(CompleteFileReceiveOutcome::Suppressed(reject));
+        }
+        let changed = tx.execute(
+            "UPDATE PasteDataEntity
+             SET pasteAppearItem = ?1,
+                 pasteCollection = ?2,
+                 pasteSearchContent = ?3,
+                 size = ?4,
+                 hash = ?5,
+                 pasteState = ?6
+             WHERE id = ?7 AND pasteState = ?8",
+            params![
+                paste
+                    .paste_appear_item
+                    .as_ref()
+                    .map(PasteItem::to_stored_json),
+                paste.paste_collection.to_stored_json(),
+                search_content(paste),
+                paste.size,
+                paste.hash,
+                paste_state::LOADED,
+                paste.id,
+                paste_state::LOADING,
+            ],
+        )?;
+        if changed != 1 {
+            return Ok(CompleteFileReceiveOutcome::NotFoundOrStale);
+        }
+        retire_same_hash(&tx, paste, paste.id)?;
+        clear_superseded_fallbacks_in_tx(&tx, paste.id, Some(account_id), effective_uuid)?;
+        tx.commit()?;
+        Ok(CompleteFileReceiveOutcome::Committed)
     }
 
     /// Kotlin `PastePullCursorManager.removeDevice`: forget what was pulled from a removed

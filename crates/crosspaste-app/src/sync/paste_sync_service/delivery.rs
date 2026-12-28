@@ -53,7 +53,6 @@ impl PasteSyncService {
         let is_local_origin = !paste.remote && paste.app_instance_id == self.local_id;
         let mut disallowed_send_peer_ids: Option<HashSet<String>> = None;
         if is_local_origin
-            && !paste.is_file_type()
             && let Some(cloud_bridge) = self.cloud_bridge.as_ref()
             && cloud_bridge.is_cloud_outbound_active()
         {
@@ -139,7 +138,6 @@ impl PasteSyncService {
             }
 
             if !newly_failed_peers.is_empty()
-                && !paste.is_file_type()
                 && let Some(cloud_bridge) = self.cloud_bridge.as_ref()
                 && cloud_bridge.is_cloud_outbound_active()
             {
@@ -312,7 +310,7 @@ impl PasteSyncService {
                             {
                                 CloudEnqueueOutcome::Enqueued => return Ok(()),
                                 CloudEnqueueOutcome::PayloadTooLarge => {
-                                    return Err(cloud_inline_payload_too_large_error());
+                                    return Err(cloud_payload_too_large_error(planned.paste));
                                 }
                                 CloudEnqueueOutcome::NotApplicable => {}
                             }
@@ -344,7 +342,7 @@ impl PasteSyncService {
                     {
                         CloudEnqueueOutcome::Enqueued => return Ok(()),
                         CloudEnqueueOutcome::PayloadTooLarge => {
-                            return Err(cloud_inline_payload_too_large_error());
+                            return Err(cloud_payload_too_large_error(paste));
                         }
                         CloudEnqueueOutcome::NotApplicable => {}
                     }
@@ -593,11 +591,13 @@ impl PasteSyncService {
     }
 }
 
-fn cloud_inline_payload_too_large_error() -> ClientApiError {
-    ClientApiError::with_code(
-        Code::SYNC_PASTE_ERROR,
-        "Content exceeds the 64 KiB inline cloud sync limit",
-    )
+fn cloud_payload_too_large_error(paste: &PasteData) -> ClientApiError {
+    let message = match paste.paste_type() {
+        crosspaste_core::paste::PasteType::IMAGE => "Image exceeds the 25 MiB cloud sync limit",
+        crosspaste_core::paste::PasteType::FILE => "File exceeds the 100 MiB cloud sync limit",
+        _ => "Content exceeds the 2 MiB cloud sync limit",
+    };
+    ClientApiError::with_code(Code::SYNC_PASTE_ERROR, message)
 }
 
 fn is_policy_rejection_for_cloud_fallback(error: &ClientApiError) -> bool {

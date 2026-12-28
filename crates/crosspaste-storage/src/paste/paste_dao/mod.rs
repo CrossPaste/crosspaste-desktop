@@ -28,8 +28,8 @@ pub use crud::RawPasteSnapshot;
 pub use query::{PasteCursor, PastePage, PasteResourceInfo, PasteSearch};
 pub use reclaim::DeleteReclaimCache;
 pub use sync_repo::{
-    CloudPasteReceipt, CompleteFileReceiveOutcome, FileReceivePrepare, InTransactionGuardReject,
-    LivePasteReceipt,
+    CloudFileReceivePrepare, CloudPasteReceipt, CompleteFileReceiveOutcome, FileReceivePrepare,
+    InTransactionGuardReject, LivePasteReceipt,
 };
 pub use transfer::rewrite_managed_base_paths;
 

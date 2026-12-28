@@ -353,6 +353,10 @@ pub fn apply_cli_config_set(
         "sync.enableCloudHistoryBackup" => {
             cfg.sync.enable_cloud_history_backup = parse_bool(raw_value).ok_or_else(|| bad(key))?;
         }
+        "sync.autoDownloadCloudOriginalImage" => {
+            cfg.sync.auto_download_cloud_original_image =
+                parse_bool(raw_value).ok_or_else(|| bad(key))?;
+        }
         "sync.contentTypes.text" => {
             cfg.sync.content_types.text = parse_bool(raw_value).ok_or_else(|| bad(key))?;
         }
@@ -599,6 +603,7 @@ fn is_known_canonical_key(key: &str) -> bool {
             | "sync.enableRemoteShowPairingCode"
             | "sync.enableCloudSync"
             | "sync.enableCloudHistoryBackup"
+            | "sync.autoDownloadCloudOriginalImage"
             | "sync.contentTypes.text"
             | "sync.contentTypes.url"
             | "sync.contentTypes.html"

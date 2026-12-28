@@ -16,20 +16,28 @@
 //!   [`RemotePasteIngest::ingest_cloud_non_file`] with [`RemoteOrigin::Cloud`], deferring
 //!   blob-backed items via `CloudPendingFallbackEntity`.
 
+use std::fs;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crosspaste_core::app_info::AppInfo;
-use crosspaste_core::codec::base64_decode;
-use crosspaste_core::paste::{PasteData, SameUuidConflictAction, paste_state};
+use crosspaste_core::codec::{self, base64_decode};
+use crosspaste_core::paste::{
+    FileInfoTree, PasteCollection, PasteCoordinate, PasteData, PasteItem, PasteType,
+    SameUuidConflictAction, create, paste_state,
+};
 use crosspaste_core::platform::Platform;
 use crosspaste_core::time::now_epoch_millis;
-use crosspaste_crypto::cloud_envelope::{CloudItemPayloadV1, INLINE_BLOB_IDX, decrypt_v1};
+use crosspaste_crypto::cloud_envelope::{
+    CloudBlobKind, CloudItemPayloadV1, INLINE_BLOB_IDX, MAX_THUMBNAIL_BYTES, decrypt_v1,
+};
 use crosspaste_storage::cloud::{
     CloudPendingFallback, DEFAULT_TOMBSTONE_RETENTION_MS, SqlCloudSyncStore,
 };
-use crosspaste_storage::paste::SqlPasteDao;
+use crosspaste_storage::paste::{CloudFileReceivePrepare, SqlPasteDao};
+use crosspaste_storage::path::{AppFileType, UserDataPathProvider, create_paste_relative_path};
+use indexmap::IndexMap;
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, warn};
@@ -40,6 +48,9 @@ use crate::account::{
     DEFAULT_LIST_LIMIT, ProvisionalCloudDeleteStore,
 };
 use crate::concurrency::lock;
+use crate::config::ConfigManager;
+use crate::sync::cloud::blob_download::CloudBlobDownloadManager;
+use crate::sync::cloud::thumbnail::thumbnail_file_name_for_bytes;
 use crate::sync::remote_paste_ingest::{CloudIngestOutcome, RemoteOrigin, RemotePasteIngest};
 
 /// Tuning parameters for [`CloudListener`].
@@ -113,6 +124,13 @@ enum ItemProcessOutcome {
     Stopped,
 }
 
+enum ThumbnailPersistOutcome {
+    Committed,
+    DeferredToActiveLan { local_id: i64 },
+    Skipped,
+    FallbackToDirectDownload,
+}
+
 /// Serialized per-account inbound cloud clipboard consumer.
 pub struct CloudListener {
     app_info: AppInfo,
@@ -126,6 +144,9 @@ pub struct CloudListener {
     remote_ingest: Arc<RemotePasteIngest>,
     provisional_delete_store: Option<Arc<dyn ProvisionalCloudDeleteStore>>,
     clean_delete_drain_notifier: Option<Arc<Notify>>,
+    blob_download_manager: OnceLock<Arc<CloudBlobDownloadManager>>,
+    user_data_path_provider: OnceLock<Arc<UserDataPathProvider>>,
+    config_manager: OnceLock<Arc<ConfigManager>>,
     config: CloudListenerConfig,
     clock_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
     lifecycle_task: Mutex<Option<JoinHandle<()>>>,
@@ -199,6 +220,9 @@ impl CloudListener {
             remote_ingest,
             provisional_delete_store,
             clean_delete_drain_notifier,
+            blob_download_manager: OnceLock::new(),
+            user_data_path_provider: OnceLock::new(),
+            config_manager: OnceLock::new(),
             config,
             clock_ms,
             lifecycle_task: Mutex::new(None),
@@ -206,6 +230,25 @@ impl CloudListener {
             signal_tx,
             last_prune_at_ms: AtomicI64::new(0),
         })
+    }
+
+    /// Attaches R2 blob download, storage path provider, and config support for progressive
+    /// image thumbnails and streaming file/archive downloads.
+    pub fn attach_blob_support(
+        &self,
+        blob_download_manager: Arc<CloudBlobDownloadManager>,
+        user_data_path_provider: Arc<UserDataPathProvider>,
+        config_manager: Arc<ConfigManager>,
+    ) {
+        let _ = self.blob_download_manager.set(blob_download_manager);
+        let _ = self.user_data_path_provider.set(user_data_path_provider);
+        let _ = self.config_manager.set(config_manager);
+    }
+
+    fn auto_download_cloud_original_image(&self) -> bool {
+        self.config_manager
+            .get()
+            .is_none_or(|cm| cm.current().sync.auto_download_cloud_original_image)
     }
 
     /// Starts observing entitled signed-in accounts, `CloudLink`, and catch-up triggers. Idempotent.
@@ -862,6 +905,37 @@ impl CloudListener {
         };
         if let Some(existing) = existing_by_uuid {
             if existing.paste_state == paste_state::LOADED {
+                if existing.is_cloud_original_pending() && !payload.blobs.is_empty() {
+                    if self
+                        .save_pending_fallback_and_advance(
+                            account_id,
+                            item,
+                            &origin_app_instance_id,
+                            Some(existing.id),
+                            &plaintext_json,
+                            &payload,
+                            now,
+                        )
+                        .await
+                        .is_err()
+                    {
+                        return ItemProcessOutcome::RetryLater {
+                            retry_after_seconds: None,
+                        };
+                    }
+                    if self.auto_download_cloud_original_image()
+                        && let Some(manager) = self.blob_download_manager.get()
+                    {
+                        manager.enqueue_fallback(
+                            account_id,
+                            &payload.paste_uuid,
+                            false,
+                            false,
+                            false,
+                        );
+                    }
+                    return ItemProcessOutcome::Advanced;
+                }
                 let needs_in_tx_reconciliation = payload.blobs.is_empty()
                     && payload.appear_item.as_ref().is_some_and(|appear_item| {
                         let candidate = PasteData {
@@ -1021,9 +1095,85 @@ impl CloudListener {
             }
         }
 
-        // L4: Blob-backed items (images/files/large texts) defer to CloudPendingFallbackEntity.
-        let Some(appear_item) = payload.appear_item.clone() else {
-            return match self
+        let write_clipboard = is_single_live_delivery
+            || (is_final_item_of_drain && self.remote_ingest.live_auto_pull_write_clipboard());
+
+        // L4: Blob-backed items (progressive images, files, folder archives, >64 KiB text).
+        if !payload.blobs.is_empty() || payload.appear_item.is_none() {
+            if write_clipboard && let Some(manager) = self.blob_download_manager.get() {
+                manager.record_clipboard_eligible_seq(account_id, item.seq);
+            }
+
+            // Progressive image preview: persist inline thumbnail immediately with
+            // `cloudOriginalPending = true`, then upgrade original automatically (if enabled)
+            // or lazily on demand.
+            if payload.paste_type == PasteType::IMAGE.code
+                && payload.blobs.iter().any(|b| b.kind == CloudBlobKind::Image)
+                && let Some(thumb_b64) = payload
+                    .thumbnail_base64
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                && let Some(path_provider) = self.user_data_path_provider.get()
+                && let Ok(thumb_bytes) = base64_decode(thumb_b64.trim())
+                && !thumb_bytes.is_empty()
+                && thumb_bytes.len() <= MAX_THUMBNAIL_BYTES
+            {
+                match self
+                    .persist_inline_thumbnail_preview(
+                        account_id,
+                        item,
+                        &origin_app_instance_id,
+                        &plaintext_json,
+                        &payload,
+                        &thumb_bytes,
+                        path_provider,
+                        now,
+                    )
+                    .await
+                {
+                    ThumbnailPersistOutcome::Committed => {
+                        if self.auto_download_cloud_original_image()
+                            && let Some(manager) = self.blob_download_manager.get()
+                        {
+                            manager.enqueue_fallback(
+                                account_id,
+                                &payload.paste_uuid,
+                                false,
+                                false,
+                                false,
+                            );
+                        }
+                        return ItemProcessOutcome::Advanced;
+                    }
+                    ThumbnailPersistOutcome::DeferredToActiveLan { local_id } => {
+                        return match self
+                            .save_pending_fallback_and_advance(
+                                account_id,
+                                item,
+                                &origin_app_instance_id,
+                                Some(local_id),
+                                &plaintext_json,
+                                &payload,
+                                now,
+                            )
+                            .await
+                        {
+                            Ok(()) => ItemProcessOutcome::Advanced,
+                            Err(_) => ItemProcessOutcome::RetryLater {
+                                retry_after_seconds: None,
+                            },
+                        };
+                    }
+                    ThumbnailPersistOutcome::Skipped => {
+                        return self.finish_advance(account_id, item.seq, now).await;
+                    }
+                    ThumbnailPersistOutcome::FallbackToDirectDownload => {
+                        // Fall through to standard pending fallback + R2 download below.
+                    }
+                }
+            }
+
+            if self
                 .save_pending_fallback_and_advance(
                     account_id,
                     item,
@@ -1034,32 +1184,27 @@ impl CloudListener {
                     now,
                 )
                 .await
+                .is_err()
             {
-                Ok(()) => ItemProcessOutcome::Advanced,
-                Err(_) => ItemProcessOutcome::RetryLater {
+                return ItemProcessOutcome::RetryLater {
                     retry_after_seconds: None,
-                },
-            };
-        };
-        if !payload.blobs.is_empty() {
-            return match self
-                .save_pending_fallback_and_advance(
+                };
+            }
+            if let Some(manager) = self.blob_download_manager.get() {
+                manager.enqueue_fallback(
                     account_id,
-                    item,
-                    &origin_app_instance_id,
-                    None,
-                    &plaintext_json,
-                    &payload,
-                    now,
-                )
-                .await
-            {
-                Ok(()) => ItemProcessOutcome::Advanced,
-                Err(_) => ItemProcessOutcome::RetryLater {
-                    retry_after_seconds: None,
-                },
-            };
+                    &payload.paste_uuid,
+                    write_clipboard,
+                    relay_eligible,
+                    false,
+                );
+            }
+            return ItemProcessOutcome::Advanced;
         }
+
+        let Some(appear_item) = payload.appear_item.clone() else {
+            return self.finish_advance(account_id, item.seq, now).await;
+        };
 
         let paste_data = PasteData {
             id: 0,
@@ -1083,8 +1228,6 @@ impl CloudListener {
             seq: item.seq,
             history_pull: !relay_eligible,
         };
-        let write_clipboard = is_single_live_delivery
-            || (is_final_item_of_drain && self.remote_ingest.live_auto_pull_write_clipboard());
 
         match self
             .remote_ingest
@@ -1167,6 +1310,179 @@ impl CloudListener {
                 error!(item_id, seq, error = %err, "L0 tombstone worker panicked");
                 Err(err.to_string())
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn persist_inline_thumbnail_preview(
+        &self,
+        account_id: &str,
+        item: &CloudItem,
+        origin_app_instance_id: &str,
+        manifest_json: &str,
+        payload: &CloudItemPayloadV1,
+        thumb_bytes: &[u8],
+        path_provider: &Arc<UserDataPathProvider>,
+        now: i64,
+    ) -> ThumbnailPersistOutcome {
+        let placeholder = PasteData {
+            id: 0,
+            app_instance_id: origin_app_instance_id.to_owned(),
+            paste_appear_item: None,
+            paste_collection: PasteCollection::default(),
+            paste_type: payload.paste_type,
+            source: payload.source.clone(),
+            size: payload.size.max(thumb_bytes.len() as i64),
+            hash: payload.hash.clone(),
+            create_time: now,
+            paste_state: paste_state::LOADING,
+            remote: true,
+            paste_uuid: payload.paste_uuid.clone(),
+            ..PasteData::default()
+        };
+
+        let dao = Arc::clone(&self.paste_dao);
+        let acc = account_id.to_owned();
+        let ph = placeholder.clone();
+        let local_id = match tokio::task::spawn_blocking(move || {
+            dao.prepare_cloud_file_receive_guarded(&acc, &ph)
+        })
+        .await
+        {
+            Ok(Ok(CloudFileReceivePrepare::Prepared { local_id })) => local_id,
+            Ok(Ok(CloudFileReceivePrepare::ReceiveDisabled))
+            | Ok(Ok(CloudFileReceivePrepare::Suppressed(_)))
+            | Ok(Ok(CloudFileReceivePrepare::AlreadyLoaded(_))) => {
+                return ThumbnailPersistOutcome::Skipped;
+            }
+            Ok(Ok(CloudFileReceivePrepare::ConcurrentLanLoading { local_id })) => {
+                return ThumbnailPersistOutcome::DeferredToActiveLan { local_id };
+            }
+            Ok(Err(_)) | Err(_) => return ThumbnailPersistOutcome::FallbackToDirectDownload,
+        };
+
+        let coordinate = PasteCoordinate {
+            id: local_id,
+            app_instance_id: origin_app_instance_id.to_owned(),
+            create_time: now,
+        };
+        let thumb_file_name = thumbnail_file_name_for_bytes(thumb_bytes);
+        let thumb_rel_path =
+            create_paste_relative_path(&coordinate, thumb_file_name).replace('\\', "/");
+        let thumb_abs_path = path_provider
+            .resolve(AppFileType::Image)
+            .join(&thumb_rel_path);
+
+        let write_path = thumb_abs_path.clone();
+        let bytes_owned = thumb_bytes.to_vec();
+        let write_ok = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            if let Some(parent) = write_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&write_path, &bytes_owned)?;
+            Ok(())
+        })
+        .await
+        .ok()
+        .is_some_and(|r| r.is_ok());
+
+        if !write_ok {
+            let mut row = placeholder.clone();
+            row.id = local_id;
+            path_provider.delete_paste_directories(&row);
+            let dao = Arc::clone(&self.paste_dao);
+            let _ = tokio::task::spawn_blocking(move || dao.discard_file_receive(local_id)).await;
+            return ThumbnailPersistOutcome::FallbackToDirectDownload;
+        }
+
+        let image_blob_count = payload
+            .blobs
+            .iter()
+            .filter(|b| b.kind == CloudBlobKind::Image)
+            .count()
+            .max(1);
+        let effective_hash = if payload.hash.is_empty() {
+            codec::hash(thumb_bytes)
+        } else {
+            payload.hash.clone()
+        };
+        let effective_size = payload.size.max(thumb_bytes.len() as i64);
+        let mut tree_map = IndexMap::new();
+        tree_map.insert(
+            thumb_file_name.to_owned(),
+            FileInfoTree::File {
+                size: effective_size,
+                hash: effective_hash.clone(),
+            },
+        );
+        let identifiers = payload
+            .appear_item
+            .as_ref()
+            .map(|i| i.identifiers().to_vec())
+            .unwrap_or_default();
+        let mut images_item = create::files(
+            identifiers,
+            None,
+            vec![thumb_rel_path],
+            tree_map,
+            payload
+                .appear_item
+                .as_ref()
+                .and_then(PasteItem::extra_info)
+                .cloned(),
+        );
+        images_item.count = image_blob_count as i64;
+        images_item.hash = effective_hash.clone();
+        images_item.size = effective_size;
+        let mut appear_item = PasteItem::Images(images_item);
+        appear_item.set_cloud_original_pending(image_blob_count);
+
+        let committed_paste = PasteData {
+            id: local_id,
+            paste_appear_item: Some(appear_item),
+            paste_collection: payload.collection.clone(),
+            size: effective_size,
+            hash: effective_hash,
+            paste_state: paste_state::LOADED,
+            ..placeholder.clone()
+        };
+        let blobs_json = payload
+            .encode_blobs_to_json()
+            .unwrap_or_else(|_| "[]".to_owned());
+        let fallback = CloudPendingFallback {
+            account_id: account_id.to_owned(),
+            paste_uuid: payload.paste_uuid.clone(),
+            local_paste_id: Some(local_id),
+            cloud_item_id: item.item_id.clone(),
+            seq: item.seq,
+            key_id: item.key_id.clone(),
+            origin_app_instance_id: origin_app_instance_id.to_owned(),
+            manifest_json: manifest_json.to_owned(),
+            blobs_json,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let dao = Arc::clone(&self.paste_dao);
+        let acc = account_id.to_owned();
+        let paste_for_db = committed_paste.clone();
+        let committed = tokio::task::spawn_blocking(move || {
+            dao.commit_cloud_thumbnail_preview_and_advance_seq(&acc, &paste_for_db, &fallback, now)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false);
+
+        if committed {
+            ThumbnailPersistOutcome::Committed
+        } else {
+            let mut row = placeholder;
+            row.id = local_id;
+            path_provider.delete_paste_directories(&row);
+            let dao = Arc::clone(&self.paste_dao);
+            let _ = tokio::task::spawn_blocking(move || dao.discard_file_receive(local_id)).await;
+            ThumbnailPersistOutcome::FallbackToDirectDownload
         }
     }
 

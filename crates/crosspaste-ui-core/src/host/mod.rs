@@ -77,6 +77,7 @@ pub struct AppHost {
     universal_clipboard_task: Mutex<Option<tokio::task::AbortHandle>>,
     oversized_paste_task: Mutex<Option<tokio::task::AbortHandle>>,
     legacy_network_interface_task: Mutex<Option<tokio::task::AbortHandle>>,
+    cloud_sync_notices_task: Mutex<Option<tokio::task::AbortHandle>>,
     idle_reclaim_clock_origin: Instant,
     last_idle_memory_reclaim_ms: AtomicI64,
     host_cancel_tx: tokio::sync::watch::Sender<bool>,
@@ -284,6 +285,35 @@ impl AppHost {
             )
         };
 
+        let cloud_sync_notices_task = {
+            let mut rx = app.cloud_transfer_state().subscribe_notices();
+            let toasts = notifications.clone();
+            let i18n = localization.clone();
+            Some(
+                runtime
+                    .spawn(async move {
+                        loop {
+                            match rx.recv().await {
+                                Ok(notice) => {
+                                    let title = i18n.translate(notice.i18n_key(), &[]);
+                                    toasts.send(
+                                        title,
+                                        None,
+                                        NotificationMessageType::Warning,
+                                        Some(DEFAULT_NOTIFICATION_DURATION_MS),
+                                    );
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    continue;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    })
+                    .abort_handle(),
+            )
+        };
+
         Ok(Self {
             sync_status,
             app_instance_id,
@@ -307,6 +337,7 @@ impl AppHost {
             universal_clipboard_task: Mutex::new(universal_clipboard_task),
             oversized_paste_task: Mutex::new(oversized_paste_task),
             legacy_network_interface_task: Mutex::new(legacy_network_interface_task),
+            cloud_sync_notices_task: Mutex::new(cloud_sync_notices_task),
             idle_reclaim_clock_origin: Instant::now(),
             last_idle_memory_reclaim_ms: AtomicI64::new(-IDLE_MEMORY_RECLAIM_COOLDOWN_MS),
             host_cancel_tx: tokio::sync::watch::channel(false).0,
@@ -356,6 +387,14 @@ impl AppHost {
 
     fn stop_presentation_services(&self) {
         let _ = self.host_cancel_tx.send_replace(true);
+        if let Some(handle) = self
+            .cloud_sync_notices_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
         if let Some(handle) = self
             .legacy_network_interface_task
             .lock()

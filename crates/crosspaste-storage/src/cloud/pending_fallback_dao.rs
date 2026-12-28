@@ -106,7 +106,7 @@ impl SqlCloudPendingFallbackDao {
     }
 }
 
-pub(super) fn upsert_in_conn(
+pub(crate) fn upsert_in_conn(
     conn: &Connection,
     fallback: &CloudPendingFallback,
 ) -> Result<CloudPendingFallback> {

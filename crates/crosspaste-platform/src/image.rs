@@ -8,6 +8,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
+/// Maximum pixels decoded or allocated across all platform image codecs (`16384 x 16384`).
+/// Must be validated from image headers BEFORE decoding full pixel buffers (pixel-bomb guard).
+pub const MAX_IMAGE_PIXELS: u64 = 16384 * 16384;
+
 /// An image's pixels: rows of straight (not premultiplied) 8-bit RGBA.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RgbaImage {
@@ -49,6 +53,27 @@ pub trait ImageWriter: Send + Sync {
         _max_source_pixels: u64,
         _jpeg_quality: f32,
     ) -> Option<(Vec<u8>, &'static str)> {
+        None
+    }
+
+    /// Encodes an image file on disk as an opaque JPEG thumbnail for CrossPaste Cloud progressive
+    /// preview: checks image header dimensions against `max_source_pixels` BEFORE decoding pixels
+    /// (decompression-bomb guard), applies EXIF orientation, downscales so the longest edge is at
+    /// most `max_edge`, composites alpha over black, and writes JPEG at `jpeg_quality` (`0.0..=1.0`).
+    fn encode_jpeg_thumbnail(
+        &self,
+        _path: &Path,
+        _max_edge: u32,
+        _max_source_pixels: u64,
+        _jpeg_quality: f32,
+    ) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Encodes straight 8-bit RGBA pixels directly as opaque JPEG bytes at `jpeg_quality`
+    /// (`0.0..=1.0`, compositing alpha over black). Used when a bundled decoder (such as libwebp)
+    /// decoded the source pixels before downscaling.
+    fn encode_rgba_jpeg(&self, _image: &RgbaImage, _jpeg_quality: f32) -> Option<Vec<u8>> {
         None
     }
 }

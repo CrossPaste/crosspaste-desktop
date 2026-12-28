@@ -2293,9 +2293,9 @@ async fn e2e_edited_resend_oversized_manual_send_and_offline_cold_start_wake() {
         "Cloud in-place update must preserve existing PasteTagEntity associations"
     );
 
-    // 3. Oversized manual send (70 KiB > 64 KiB inlineCipher limit) to cloud-only Desktop B
-    //    MUST fail explicitly instead of returning Ok(()) and failing silently in outbox.
-    let big_text = "A".repeat(70 * 1024);
+    // 3. Oversized manual send (> 2 MiB non-file cloud limit) to cloud-only Desktop B
+    //    MUST fail explicitly instead of returning Ok(()) and enqueueing a doomed outbox row.
+    let big_text = "A".repeat(2 * 1024 * 1024 + 1024);
     let big_item = PasteItem::Text(create::text(vec!["text/plain".into()], big_text, None));
     let big_uuid = "uuid-e2e-oversized-manual";
     let big_id = desktop_a
@@ -2319,7 +2319,7 @@ async fn e2e_edited_resend_oversized_manual_send_and_offline_cold_start_wake() {
     let oversized_res = desktop_a.app.send_paste(big_id, &desktop_b.id).await;
     assert!(
         oversized_res.is_err(),
-        "manual cloud send exceeding 64 KiB inline limit must return an explicit error"
+        "manual cloud send exceeding 2 MiB non-file cloud limit must return an explicit error"
     );
     assert!(
         desktop_a

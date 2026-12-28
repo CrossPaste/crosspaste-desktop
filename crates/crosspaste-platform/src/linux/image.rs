@@ -81,6 +81,20 @@ impl ImageWriter for LinuxImageWriter {
     ) -> Option<(Vec<u8>, &'static str)> {
         encode_mcp_image_linux(path, max_edge, max_source_pixels, jpeg_quality)
     }
+
+    fn encode_jpeg_thumbnail(
+        &self,
+        path: &Path,
+        max_edge: u32,
+        max_source_pixels: u64,
+        jpeg_quality: f32,
+    ) -> Option<Vec<u8>> {
+        encode_jpeg_thumbnail_linux(path, max_edge, max_source_pixels, jpeg_quality)
+    }
+
+    fn encode_rgba_jpeg(&self, image: &RgbaImage, jpeg_quality: f32) -> Option<Vec<u8>> {
+        encode_rgba_jpeg_linux(image, jpeg_quality)
+    }
 }
 
 /// Checks whether `data` can be decoded as a bounded image without overflowing `MAX_PIXELS`.
@@ -407,6 +421,64 @@ fn encode_mcp_image_linux(
         let bytes = encode_rgb_jpeg(&rgb, quality)?;
         Some((bytes, "image/jpeg"))
     }
+}
+
+fn encode_jpeg_thumbnail_linux(
+    path: &Path,
+    max_edge: u32,
+    max_source_pixels: u64,
+    jpeg_quality: f32,
+) -> Option<Vec<u8>> {
+    if max_edge == 0 {
+        return None;
+    }
+    let data = std::fs::read(path).ok()?;
+    let decoded = decode_bounded_with_meta(&data, max_source_pixels)?;
+    let img = decoded.image;
+    let (src_w, src_h) = (img.width(), img.height());
+
+    let resized = if src_w.max(src_h) > max_edge {
+        let longest = f64::from(src_w.max(src_h));
+        let scale = (f64::from(max_edge) / longest).min(1.0);
+        let dst_w = ((f64::from(src_w) * scale).round() as u32).max(1);
+        let dst_h = ((f64::from(src_h) * scale).round() as u32).max(1);
+        img.resize_exact(dst_w, dst_h, FilterType::Triangle)
+    } else {
+        img
+    };
+
+    let quality = if jpeg_quality.is_finite() {
+        (jpeg_quality.clamp(0.0, 1.0) * 100.0)
+            .round()
+            .clamp(1.0, 100.0) as u8
+    } else {
+        DEFAULT_JPEG_QUALITY
+    };
+    let rgb = flatten_over_black(&resized);
+    encode_rgb_jpeg(&rgb, quality)
+}
+
+fn encode_rgba_jpeg_linux(image: &RgbaImage, jpeg_quality: f32) -> Option<Vec<u8>> {
+    let pixel_count = usize::try_from(image.width)
+        .ok()?
+        .checked_mul(usize::try_from(image.height).ok()?)?;
+    if pixel_count == 0 || pixel_count > MAX_PIXELS || image.pixels.len() != pixel_count * 4 {
+        return None;
+    }
+    let dynamic = DynamicImage::ImageRgba8(image::RgbaImage::from_raw(
+        image.width,
+        image.height,
+        image.pixels.clone(),
+    )?);
+    let quality = if jpeg_quality.is_finite() {
+        (jpeg_quality.clamp(0.0, 1.0) * 100.0)
+            .round()
+            .clamp(1.0, 100.0) as u8
+    } else {
+        DEFAULT_JPEG_QUALITY
+    };
+    let rgb = flatten_over_black(&dynamic);
+    encode_rgb_jpeg(&rgb, quality)
 }
 
 #[cfg(test)]

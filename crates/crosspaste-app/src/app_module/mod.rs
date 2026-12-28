@@ -27,11 +27,11 @@ use crosspaste_storage::path::UserDataPathProvider;
 use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 
 use crate::account::{
-    AccountDeviceRegistry, CloudAccountClient, CloudContentKeyManager, CloudContentKeyStore,
-    CloudDeviceKey, CloudLink, CloudLinkConfig, CloudSession, CloudSyncApi,
+    AccountDeviceRegistry, CloudAccountClient, CloudBlobTransferClient, CloudContentKeyManager,
+    CloudContentKeyStore, CloudDeviceKey, CloudLink, CloudLinkConfig, CloudSession, CloudSyncApi,
     FileCloudContentKeyStore, FileProvisionalCloudDeleteStore, HttpCloudAccountClient,
-    HttpCloudSyncApi, InMemoryCloudContentKeyStore, ProvisionalCloudDeleteStore,
-    StateCloudSessionStore,
+    HttpCloudBlobTransferClient, HttpCloudSyncApi, InMemoryCloudContentKeyStore,
+    ProvisionalCloudDeleteStore, StateCloudSessionStore,
 };
 use crate::app_info_factory::create_app_info;
 use crate::bootstrap::Bootstrap;
@@ -57,12 +57,15 @@ use crate::secure::SecureStore;
 use crate::shortcut_keys::ShortcutKeysManager;
 use crate::state::StateManager;
 use crate::sync::cloud::{
-    CloudListener, CloudListenerConfig, CloudOutbox, CloudOutboxConfig, CloudRemoteIngestGuard,
-    CloudSyncCoordinator,
+    CloudBlobDownloadConfig, CloudBlobDownloadManager, CloudImageThumbnailEncoder, CloudListener,
+    CloudListenerConfig, CloudOutbox, CloudOutboxConfig, CloudOutboxMediaDeps,
+    CloudRemoteIngestGuard, CloudSyncCoordinator, CloudTransferStateTracker,
+    DesktopCloudImageThumbnailEncoder,
 };
 use crate::sync::file_push_service::FileSendOutcome;
 use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::progress::PasteSyncProgressManager;
+use crate::sync::push_session_manager::PushSessionManager;
 use crate::sync::sync_manager::SyncManager;
 
 use self::control::ControlSubsystem;
@@ -152,7 +155,7 @@ impl AppModule {
         bootstrap: Bootstrap,
         pasteboard: Option<Arc<dyn crosspaste_platform::pasteboard::Pasteboard>>,
     ) -> Result<Self, crosspaste_storage::Error> {
-        Self::new_with_options(bootstrap, pasteboard, None, None, None)
+        Self::new_with_options(bootstrap, pasteboard, None, None, None, None)
     }
 
     /// Like [`Self::new_with_pasteboard`], with an explicit [`CloudAccountClient`] (used by
@@ -167,6 +170,7 @@ impl AppModule {
             bootstrap,
             pasteboard,
             Some(cloud_client),
+            None,
             None,
             Some(Arc::new(InMemoryCloudContentKeyStore::default())),
         )
@@ -184,6 +188,26 @@ impl AppModule {
             pasteboard,
             Some(cloud_client),
             Some(cloud_sync_api),
+            None,
+            Some(Arc::new(InMemoryCloudContentKeyStore::default())),
+        )
+    }
+
+    /// Like [`Self::new_with_cloud_clients`], with an explicit [`CloudBlobTransferClient`] override
+    /// (used by integration tests to inject fault-injecting or instrumented R2 transfer clients).
+    pub fn new_with_cloud_media_clients(
+        bootstrap: Bootstrap,
+        pasteboard: Option<Arc<dyn crosspaste_platform::pasteboard::Pasteboard>>,
+        cloud_client: Arc<dyn CloudAccountClient>,
+        cloud_sync_api: Arc<dyn CloudSyncApi>,
+        blob_transfer_client: Arc<dyn CloudBlobTransferClient>,
+    ) -> Result<Self, crosspaste_storage::Error> {
+        Self::new_with_options(
+            bootstrap,
+            pasteboard,
+            Some(cloud_client),
+            Some(cloud_sync_api),
+            Some(blob_transfer_client),
             Some(Arc::new(InMemoryCloudContentKeyStore::default())),
         )
     }
@@ -193,6 +217,7 @@ impl AppModule {
         pasteboard: Option<Arc<dyn crosspaste_platform::pasteboard::Pasteboard>>,
         cloud_client: Option<Arc<dyn CloudAccountClient>>,
         cloud_sync_api: Option<Arc<dyn CloudSyncApi>>,
+        blob_transfer_client: Option<Arc<dyn CloudBlobTransferClient>>,
         content_key_store: Option<Arc<dyn CloudContentKeyStore>>,
     ) -> Result<Self, crosspaste_storage::Error> {
         let app_info = create_app_info(bootstrap.app_instance_id.clone());
@@ -244,12 +269,27 @@ impl AppModule {
             storage.cloud_sync_store.clone(),
             app_info.app_instance_id.clone(),
         );
-        let cloud_outbox = CloudOutbox::new(
+        let transfer_state_tracker = Arc::new(CloudTransferStateTracker::new());
+        let blob_transfer_client: Arc<dyn CloudBlobTransferClient> = blob_transfer_client
+            .unwrap_or_else(|| {
+                Arc::new(HttpCloudBlobTransferClient::new(
+                    storage.config_manager.clone(),
+                ))
+            });
+        let thumbnail_encoder: Arc<dyn CloudImageThumbnailEncoder> =
+            Arc::new(DesktopCloudImageThumbnailEncoder::new(image_writer.clone()));
+        let cloud_outbox = CloudOutbox::new_with_media(
             cloud_session.clone(),
             cloud_sync_api.clone(),
             content_key_manager.clone(),
             storage.cloud_sync_store.clone(),
             storage.paste_dao.clone(),
+            CloudOutboxMediaDeps {
+                blob_transfer_client: blob_transfer_client.clone(),
+                user_data_path_provider: storage.user_data_path_provider.clone(),
+                thumbnail_encoder,
+                transfer_state_tracker: transfer_state_tracker.clone(),
+            },
             CloudOutboxConfig::default(),
         );
         let cloud_ingest_guard = CloudRemoteIngestGuard::new(
@@ -271,8 +311,23 @@ impl AppModule {
             &storage,
             &paste,
             &bootstrap.config,
-            cloud_ingest_guard,
+            cloud_ingest_guard.clone(),
         );
+        let cloud_blob_download_manager = CloudBlobDownloadManager::new(
+            storage.config_manager.clone(),
+            cloud_session.clone(),
+            cloud_sync_api.clone(),
+            blob_transfer_client,
+            content_key_manager.clone(),
+            storage.cloud_sync_store.clone(),
+            storage.paste_dao.clone(),
+            remote_ingest.clone(),
+            storage.user_data_path_provider.clone(),
+            transfer_state_tracker.clone(),
+            Some(provisional_delete_store.clone()),
+            CloudBlobDownloadConfig::default(),
+        );
+        cloud_ingest_guard.attach_blob_download_manager(cloud_blob_download_manager.clone());
         let cloud_listener = CloudListener::new(
             app_info.clone(),
             platform().clone(),
@@ -287,6 +342,11 @@ impl AppModule {
             Some(paste.clean_scheduler.drain_notifier()),
             CloudListenerConfig::default(),
         );
+        cloud_listener.attach_blob_support(
+            cloud_blob_download_manager.clone(),
+            storage.user_data_path_provider.clone(),
+            storage.config_manager.clone(),
+        );
         let cloud_sync_coordinator = CloudSyncCoordinator::new(
             app_info.clone(),
             storage.config_manager.clone(),
@@ -295,6 +355,8 @@ impl AppModule {
             cloud_link,
             cloud_outbox,
             cloud_listener,
+            Some(cloud_blob_download_manager),
+            transfer_state_tracker,
             content_key_manager,
             provisional_delete_store,
         );
@@ -350,6 +412,28 @@ impl AppModule {
 
     pub fn cloud_sync_coordinator(&self) -> &Arc<CloudSyncCoordinator> {
         &self.cloud_sync_coordinator
+    }
+
+    pub fn cloud_blob_download_manager(&self) -> Option<&Arc<CloudBlobDownloadManager>> {
+        self.cloud_sync_coordinator.blob_download_manager()
+    }
+
+    pub fn cloud_transfer_state(&self) -> &Arc<CloudTransferStateTracker> {
+        self.cloud_sync_coordinator.transfer_state()
+    }
+
+    pub async fn ensure_cloud_original_image_loaded(
+        &self,
+        paste_id: i64,
+    ) -> Result<Option<crosspaste_core::paste::PasteData>, PasteServiceError> {
+        self.paste
+            .paste_service
+            .ensure_cloud_original_image_loaded(paste_id)
+            .await
+    }
+
+    pub fn push_sessions(&self) -> &Arc<PushSessionManager> {
+        &self.sync.push_sessions
     }
 
     pub fn cloud_content_key_store(&self) -> &Arc<dyn CloudContentKeyStore> {

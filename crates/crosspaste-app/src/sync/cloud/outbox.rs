@@ -13,32 +13,57 @@
 //! - Uses version-guarded `complete_in_flight` / `mark_retry` / `mark_failed` so an in-flight
 //!   upload finishing after a concurrent `DELETE` or edit cancellation never clobbers newer intent.
 
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crosspaste_core::cloud::CloudTargetScope;
 use crosspaste_core::codec::base64_encode;
-use crosspaste_core::paste::{PasteData, paste_state};
+use crosspaste_core::paste::{
+    FileInfoTree, FilesPasteItem, ImagesPasteItem, PasteCollection, PasteData, PasteItem,
+    PasteType, paste_state,
+};
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_crypto::cloud_envelope::{
-    CloudEnvelopeError, CloudItemPayloadV1, MAX_INLINE_CIPHER_BYTES, V1_OVERHEAD_BYTES,
-    encrypt_payload_v1,
+    CloudBlobDescriptor, CloudBlobKind, CloudEnvelopeError, CloudItemPayloadV1,
+    CloudLargePayloadBodyV1, DEFAULT_CHUNK_SIZE_BYTES, MAX_INLINE_CIPHER_BYTES,
+    MAX_THUMBNAIL_BYTES, V1_OVERHEAD_BYTES, compute_encrypted_blob_size,
+    compute_sha256_hex_and_size, encrypt_payload_v1,
 };
 use crosspaste_storage::cloud::{
     CloudOutboxEnqueue, CloudOutboxEntry, CloudOutboxOperation, CloudOutboxStatus,
     SqlCloudSyncStore,
 };
 use crosspaste_storage::paste::SqlPasteDao;
+use crosspaste_storage::paste::files::get_file_paths;
+use crosspaste_storage::path::{AppFileType, UserDataPathProvider};
+use indexmap::IndexMap;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::account::{
+    CloudBlobDeclaration, CloudBlobTransferClient, CloudBlobUploadRequest, CloudContentKey,
     CloudContentKeyManager, CloudFailure, CloudItemKind, CloudItemUpsertRequest,
     CloudManifestMergeResult, CloudResult, CloudSession, CloudSessionState, CloudSyncApi,
-    ContentKeyResolution, DEFAULT_MANIFEST_MERGE_MAX_ATTEMPTS, expand_item_target_scope,
+    ContentKeyResolution, DEFAULT_MANIFEST_MERGE_MAX_ATTEMPTS, ERROR_PRESIGNED_EXPIRED,
+    ERROR_SOURCE_MODIFIED, MAX_BLOBS_PER_ITEM, expand_item_target_scope,
 };
 use crate::concurrency::lock;
+use crate::sync::cloud::folder_archive::{
+    self, CloudArchiveErrorReason, MAX_FOLDER_ARCHIVE_BYTES, MAX_FOLDER_ARCHIVE_FILES,
+};
+use crate::sync::cloud::state::{
+    CloudSyncNotice, CloudTransferDirection, CloudTransferStateTracker,
+};
+use crate::sync::cloud::thumbnail::{
+    CloudImageThumbnailEncoder, DEFAULT_THUMBNAIL_MAX_DIMENSION, NoOpCloudImageThumbnailEncoder,
+};
+use crate::sync::peer_router::{
+    DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_NON_FILE_BYTES,
+};
 
 /// Builds the inline `CloudItemPayloadV1` manifest for a non-file local paste.
 pub(crate) fn build_inline_cloud_payload(
@@ -63,7 +88,8 @@ pub(crate) fn build_inline_cloud_payload(
 }
 
 /// Checks whether the serialized inline manifest plus `CloudEnvelope` v1 framing overhead fits
-/// within the 64 KiB `inlineCipher` limit (exact pre-check before R2 blob upload support lands).
+/// within the 64 KiB `inlineCipher` limit.
+#[allow(dead_code)]
 pub(crate) fn fits_inline_cloud_cipher_limit(
     paste_data: &PasteData,
     target_scope: &CloudTargetScope,
@@ -82,6 +108,9 @@ pub struct CloudOutboxConfig {
     pub max_retry_attempts: i32,
     pub batch_size: i64,
     pub max_retry_after_ms: u64,
+    pub max_inline_blob_retry_attempts: usize,
+    pub blob_retry_delay_ms: u64,
+    pub presigned_refresh_slack_seconds: i64,
 }
 
 impl Default for CloudOutboxConfig {
@@ -93,8 +122,19 @@ impl Default for CloudOutboxConfig {
             max_retry_attempts: 12,
             batch_size: 20,
             max_retry_after_ms: 300_000,
+            max_inline_blob_retry_attempts: 3,
+            blob_retry_delay_ms: 1_000,
+            presigned_refresh_slack_seconds: 15,
         }
     }
+}
+
+/// Optional media / R2 blob dependencies for [`CloudOutbox`].
+pub struct CloudOutboxMediaDeps {
+    pub blob_transfer_client: Arc<dyn CloudBlobTransferClient>,
+    pub user_data_path_provider: Arc<UserDataPathProvider>,
+    pub thumbnail_encoder: Arc<dyn CloudImageThumbnailEncoder>,
+    pub transfer_state_tracker: Arc<CloudTransferStateTracker>,
 }
 
 /// Persistent SQLite-backed outbound cloud sync worker.
@@ -104,6 +144,10 @@ pub struct CloudOutbox {
     content_key_manager: Arc<CloudContentKeyManager>,
     cloud_sync_store: Arc<SqlCloudSyncStore>,
     paste_dao: Arc<SqlPasteDao>,
+    blob_transfer_client: Option<Arc<dyn CloudBlobTransferClient>>,
+    user_data_path_provider: Option<Arc<UserDataPathProvider>>,
+    thumbnail_encoder: Arc<dyn CloudImageThumbnailEncoder>,
+    transfer_state_tracker: Arc<CloudTransferStateTracker>,
     config: CloudOutboxConfig,
     clock_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
     runner: Mutex<Option<JoinHandle<()>>>,
@@ -119,12 +163,34 @@ impl CloudOutbox {
         paste_dao: Arc<SqlPasteDao>,
         config: CloudOutboxConfig,
     ) -> Arc<Self> {
-        Self::with_clock(
+        Self::with_clock_and_media(
             cloud_session,
             sync_api,
             content_key_manager,
             cloud_sync_store,
             paste_dao,
+            None,
+            config,
+            Arc::new(now_epoch_millis),
+        )
+    }
+
+    pub fn new_with_media(
+        cloud_session: Arc<CloudSession>,
+        sync_api: Arc<dyn CloudSyncApi>,
+        content_key_manager: Arc<CloudContentKeyManager>,
+        cloud_sync_store: Arc<SqlCloudSyncStore>,
+        paste_dao: Arc<SqlPasteDao>,
+        media: CloudOutboxMediaDeps,
+        config: CloudOutboxConfig,
+    ) -> Arc<Self> {
+        Self::with_clock_and_media(
+            cloud_session,
+            sync_api,
+            content_key_manager,
+            cloud_sync_store,
+            paste_dao,
+            Some(media),
             config,
             Arc::new(now_epoch_millis),
         )
@@ -139,18 +205,72 @@ impl CloudOutbox {
         config: CloudOutboxConfig,
         clock_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
     ) -> Arc<Self> {
+        Self::with_clock_and_media(
+            cloud_session,
+            sync_api,
+            content_key_manager,
+            cloud_sync_store,
+            paste_dao,
+            None,
+            config,
+            clock_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_clock_and_media(
+        cloud_session: Arc<CloudSession>,
+        sync_api: Arc<dyn CloudSyncApi>,
+        content_key_manager: Arc<CloudContentKeyManager>,
+        cloud_sync_store: Arc<SqlCloudSyncStore>,
+        paste_dao: Arc<SqlPasteDao>,
+        media: Option<CloudOutboxMediaDeps>,
+        config: CloudOutboxConfig,
+        clock_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Arc<Self> {
         let (wake_tx, _) = watch::channel(0u64);
+        let (
+            blob_transfer_client,
+            user_data_path_provider,
+            thumbnail_encoder,
+            transfer_state_tracker,
+        ) = match media {
+            Some(m) => (
+                Some(m.blob_transfer_client),
+                Some(m.user_data_path_provider),
+                m.thumbnail_encoder,
+                m.transfer_state_tracker,
+            ),
+            None => (
+                None,
+                None,
+                Arc::new(NoOpCloudImageThumbnailEncoder) as Arc<dyn CloudImageThumbnailEncoder>,
+                Arc::new(CloudTransferStateTracker::new()),
+            ),
+        };
         Arc::new(Self {
             cloud_session,
             sync_api,
             content_key_manager,
             cloud_sync_store,
             paste_dao,
+            blob_transfer_client,
+            user_data_path_provider,
+            thumbnail_encoder,
+            transfer_state_tracker,
             config,
             clock_ms,
             runner: Mutex::new(None),
             wake_tx,
         })
+    }
+
+    pub fn transfer_state_tracker(&self) -> &Arc<CloudTransferStateTracker> {
+        &self.transfer_state_tracker
+    }
+
+    pub fn has_media_support(&self) -> bool {
+        self.blob_transfer_client.is_some() && self.user_data_path_provider.is_some()
     }
 
     /// Starts observing entitled signed-in accounts and draining `CloudOutboxEntity`. Idempotent.
@@ -569,15 +689,6 @@ impl CloudOutbox {
             return false;
         };
 
-        if paste_data.is_file_type() {
-            debug!(
-                paste_uuid = %entry.paste_uuid,
-                "Skipping file-type CloudOutbox upload in text-sync phase"
-            );
-            self.complete_in_flight(entry.id, entry.version).await;
-            return false;
-        }
-
         let Some(kind) = CloudItemKind::from_paste_type(paste_data.paste_type()) else {
             self.mark_terminal_failure(
                 &entry,
@@ -587,8 +698,28 @@ impl CloudOutbox {
             return false;
         };
 
-        let local_snapshot =
-            build_inline_cloud_payload(&paste_data, &entry.paste_uuid, &entry.target_scope);
+        let local_snapshot_for_patch = CloudItemPayloadV1 {
+            schema_version: CloudItemPayloadV1::SCHEMA_VERSION,
+            paste_uuid: entry.paste_uuid.clone(),
+            paste_type: paste_data.paste_type,
+            source: paste_data.source.clone(),
+            size: paste_data.size,
+            hash: paste_data.hash.clone(),
+            origin_create_time: paste_data.create_time,
+            target_scope: Some(entry.target_scope.clone()),
+            appear_item: if paste_data.is_file_type() {
+                None
+            } else {
+                paste_data.paste_appear_item.clone()
+            },
+            collection: if paste_data.is_file_type() {
+                PasteCollection::default()
+            } else {
+                paste_data.paste_collection.clone()
+            },
+            thumbnail_base64: None,
+            blobs: Vec::new(),
+        };
 
         let should_try_manifest_patch_first = entry.operation
             == CloudOutboxOperation::PatchManifest
@@ -599,7 +730,9 @@ impl CloudOutbox {
         }
 
         if should_try_manifest_patch_first {
-            let merge_result = self.run_manifest_patch_merge(&entry, &local_snapshot).await;
+            let merge_result = self
+                .run_manifest_patch_merge(&entry, &local_snapshot_for_patch)
+                .await;
             match merge_result {
                 CloudManifestMergeResult::Updated { .. } => {
                     self.complete_in_flight(entry.id, entry.version).await;
@@ -617,8 +750,13 @@ impl CloudOutbox {
                     // Item does not exist on server yet; fall through to PUT.
                 }
                 CloudManifestMergeResult::Failed(failure) => {
-                    self.handle_manifest_merge_failure(&entry, failure).await;
-                    return false;
+                    if failure.code.as_deref() == Some("inline_cipher_too_large") {
+                        // Edited payload outgrew 64 KiB inline limit; fall through to PUT + R2 PAYLOAD blob.
+                    } else {
+                        self.handle_manifest_merge_failure(&entry, &paste_data, failure)
+                            .await;
+                        return false;
+                    }
                 }
             }
         }
@@ -638,7 +776,16 @@ impl CloudOutbox {
                 return false;
             }
             ContentKeyResolution::Failed(failure) => {
-                if failure.is_retryable() {
+                if failure.is_subscription_required() {
+                    self.transfer_state_tracker.emit_notice(
+                        CloudSyncNotice::SubscriptionRequired {
+                            paste_uuid: entry.paste_uuid.clone(),
+                            message: failure.message.clone(),
+                        },
+                    );
+                    self.mark_terminal_failure(&entry, &failure.describe())
+                        .await;
+                } else if failure.is_retryable() {
                     self.requeue_or_fail(&entry, &failure.describe(), failure.retry_after_seconds)
                         .await;
                 } else {
@@ -654,103 +801,1369 @@ impl CloudOutbox {
             }
         };
 
-        let encrypted = match encrypt_payload_v1(
+        let prepared = match self
+            .prepare_upload(&entry, &paste_data, kind, content_key)
+            .await
+        {
+            PrepareUploadOutcome::Ready(prepared) => prepared,
+            PrepareUploadOutcome::SkipDropped(reason) => {
+                debug!(
+                    paste_uuid = %entry.paste_uuid,
+                    %reason,
+                    "Dropping CloudOutbox upload"
+                );
+                self.complete_in_flight(entry.id, entry.version).await;
+                return false;
+            }
+            PrepareUploadOutcome::TerminalError { error_code, notice } => {
+                if let Some(notice) = notice {
+                    self.transfer_state_tracker.emit_notice(notice);
+                }
+                self.mark_terminal_failure(&entry, &error_code).await;
+                return false;
+            }
+        };
+
+        let _cleanup = UploadTempGuard {
+            paste_uuid: entry.paste_uuid.clone(),
+            paths: prepared.temp_paths_to_clean.clone(),
+            tracker: Arc::clone(&self.transfer_state_tracker),
+        };
+        self.execute_prepared_upload(&entry, &paste_data, &local_snapshot_for_patch, prepared)
+            .await
+    }
+
+    async fn prepare_upload(
+        &self,
+        entry: &CloudOutboxEntry,
+        paste_data: &PasteData,
+        kind: CloudItemKind,
+        content_key: CloudContentKey,
+    ) -> PrepareUploadOutcome {
+        let quota_max = self
+            .cloud_session
+            .current_snapshot()
+            .entitlement
+            .quota
+            .max_item_bytes;
+        let paste_type = paste_data.paste_type();
+        let type_hard_limit = match paste_type {
+            PasteType::IMAGE => DEFAULT_MAX_IMAGE_BYTES,
+            PasteType::FILE => DEFAULT_MAX_FILE_BYTES,
+            _ => DEFAULT_MAX_NON_FILE_BYTES,
+        };
+        let effective_hard_limit = if quota_max > 0 {
+            type_hard_limit.min(quota_max)
+        } else {
+            type_hard_limit
+        };
+
+        if !paste_data.is_file_type() {
+            self.prepare_non_file_upload(entry, paste_data, kind, content_key, effective_hard_limit)
+                .await
+        } else if paste_type == PasteType::IMAGE {
+            self.prepare_image_upload(entry, paste_data, kind, content_key, effective_hard_limit)
+                .await
+        } else {
+            self.prepare_file_or_folder_upload(
+                entry,
+                paste_data,
+                kind,
+                content_key,
+                effective_hard_limit,
+            )
+            .await
+        }
+    }
+
+    async fn prepare_non_file_upload(
+        &self,
+        entry: &CloudOutboxEntry,
+        paste_data: &PasteData,
+        kind: CloudItemKind,
+        content_key: CloudContentKey,
+        effective_hard_limit: i64,
+    ) -> PrepareUploadOutcome {
+        let Some(appear_item) = paste_data.paste_appear_item.clone() else {
+            return PrepareUploadOutcome::SkipDropped("missing_appear_item".to_owned());
+        };
+        if paste_data.size > effective_hard_limit {
+            return PrepareUploadOutcome::TerminalError {
+                error_code: format!("content_too_large:{}", paste_data.size),
+                notice: Some(CloudSyncNotice::ContentTooLarge {
+                    paste_uuid: entry.paste_uuid.clone(),
+                    actual_bytes: paste_data.size,
+                    max_bytes: effective_hard_limit,
+                }),
+            };
+        }
+
+        let full_snapshot =
+            build_inline_cloud_payload(paste_data, &entry.paste_uuid, &entry.target_scope);
+        let inline_encrypted = match encrypt_payload_v1(
             content_key.key_bytes(),
             &entry.account_id,
-            &local_snapshot,
+            &full_snapshot,
             &entry.paste_uuid,
             false,
         ) {
             Ok(bytes) => bytes,
             Err(err) => {
-                error!(
-                    paste_uuid = %entry.paste_uuid,
-                    error = %err,
-                    "Failed to encode/encrypt CloudItemPayloadV1"
-                );
-                self.mark_terminal_failure(&entry, &format!("envelope_error:{:?}", err.reason))
-                    .await;
-                return false;
+                return PrepareUploadOutcome::TerminalError {
+                    error_code: format!("envelope_error:{:?}", err.reason),
+                    notice: None,
+                };
             }
         };
-        if encrypted.len() > MAX_INLINE_CIPHER_BYTES {
-            warn!(
-                paste_uuid = %entry.paste_uuid,
-                size = encrypted.len(),
-                "Encrypted inline payload exceeds 64 KiB limit; requires R2 blob upload"
+
+        if inline_encrypted.len() <= MAX_INLINE_CIPHER_BYTES {
+            return PrepareUploadOutcome::Ready(PreparedUpload {
+                kind,
+                content_key,
+                inline_cipher_base64: base64_encode(&inline_encrypted),
+                blobs: Vec::new(),
+                temp_paths_to_clean: Vec::new(),
+            });
+        }
+
+        // > 64 KiB encrypted non-file payload -> stage full JSON as CloudBlobKind::Payload blob 0
+        // while keeping <= 64 KiB lightweight manifest in inlineCipher.
+        let Some(path_provider) = self.user_data_path_provider.as_ref() else {
+            return PrepareUploadOutcome::TerminalError {
+                error_code: format!("inline_cipher_too_large:{}", inline_encrypted.len()),
+                notice: None,
+            };
+        };
+        if self.blob_transfer_client.is_none() {
+            return PrepareUploadOutcome::TerminalError {
+                error_code: format!("inline_cipher_too_large:{}", inline_encrypted.len()),
+                notice: None,
+            };
+        }
+
+        let body_json = match (CloudLargePayloadBodyV1 {
+            schema_version: CloudItemPayloadV1::SCHEMA_VERSION,
+            appear_item,
+            collection: paste_data.paste_collection.clone(),
+        })
+        .encode_to_json()
+        {
+            Ok(json) => json,
+            Err(err) => {
+                return PrepareUploadOutcome::TerminalError {
+                    error_code: format!("large_payload_encode_error:{err}"),
+                    notice: None,
+                };
+            }
+        };
+        let body_len = body_json.len() as i64;
+        if body_len > effective_hard_limit {
+            return PrepareUploadOutcome::TerminalError {
+                error_code: format!("content_too_large:{body_len}"),
+                notice: Some(CloudSyncNotice::ContentTooLarge {
+                    paste_uuid: entry.paste_uuid.clone(),
+                    actual_bytes: body_len,
+                    max_bytes: effective_hard_limit,
+                }),
+            };
+        }
+
+        let temp_path = self.upload_temp_path(path_provider, &entry.paste_uuid, "payload.json");
+        let write_path = temp_path.clone();
+        let staged = tokio::task::spawn_blocking(move || -> Result<(String, u64), String> {
+            if let Some(parent) = write_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::write(&write_path, body_json.as_bytes()).map_err(|e| e.to_string())?;
+            let mut file = File::open(&write_path).map_err(|e| e.to_string())?;
+            compute_sha256_hex_and_size(&mut file).map_err(|e| e.to_string())
+        })
+        .await;
+
+        let (sha256, plain_size) = match staged {
+            Ok(Ok(res)) => res,
+            Ok(Err(err)) => {
+                let _ = fs::remove_file(&temp_path);
+                return PrepareUploadOutcome::TerminalError {
+                    error_code: format!("large_payload_stage_error:{err}"),
+                    notice: None,
+                };
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&temp_path);
+                return PrepareUploadOutcome::TerminalError {
+                    error_code: format!("large_payload_stage_panic:{err}"),
+                    notice: None,
+                };
+            }
+        };
+
+        let cipher_size = match compute_encrypted_blob_size(plain_size, DEFAULT_CHUNK_SIZE_BYTES) {
+            Ok(size) => size as i64,
+            Err(err) => {
+                let _ = fs::remove_file(&temp_path);
+                return PrepareUploadOutcome::TerminalError {
+                    error_code: format!("envelope_error:{:?}", err.reason),
+                    notice: None,
+                };
+            }
+        };
+        let descriptor = CloudBlobDescriptor {
+            idx: 0,
+            file_name: "payload.json".to_owned(),
+            relative_path: None,
+            size: plain_size as i64,
+            sha256,
+            mime_type: Some("application/json".to_owned()),
+            kind: CloudBlobKind::Payload,
+            chunk_size: DEFAULT_CHUNK_SIZE_BYTES,
+        };
+        let lightweight_manifest = CloudItemPayloadV1 {
+            schema_version: CloudItemPayloadV1::SCHEMA_VERSION,
+            paste_uuid: entry.paste_uuid.clone(),
+            paste_type: paste_data.paste_type,
+            source: paste_data.source.clone(),
+            size: paste_data.size,
+            hash: paste_data.hash.clone(),
+            origin_create_time: paste_data.create_time,
+            target_scope: Some(entry.target_scope.clone()),
+            appear_item: None,
+            collection: PasteCollection::default(),
+            thumbnail_base64: None,
+            blobs: vec![descriptor.clone()],
+        };
+        let encrypted_manifest = match encrypt_payload_v1(
+            content_key.key_bytes(),
+            &entry.account_id,
+            &lightweight_manifest,
+            &entry.paste_uuid,
+            true,
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = fs::remove_file(&temp_path);
+                return PrepareUploadOutcome::TerminalError {
+                    error_code: format!("large_payload_manifest_error:{err}"),
+                    notice: None,
+                };
+            }
+        };
+
+        PrepareUploadOutcome::Ready(PreparedUpload {
+            kind,
+            content_key,
+            inline_cipher_base64: base64_encode(&encrypted_manifest),
+            blobs: vec![StagedBlob {
+                descriptor,
+                declaration: CloudBlobDeclaration {
+                    idx: 0,
+                    cipher_size,
+                },
+                local_source_path: temp_path.clone(),
+            }],
+            temp_paths_to_clean: vec![temp_path],
+        })
+    }
+
+    async fn prepare_image_upload(
+        &self,
+        entry: &CloudOutboxEntry,
+        paste_data: &PasteData,
+        kind: CloudItemKind,
+        content_key: CloudContentKey,
+        effective_hard_limit: i64,
+    ) -> PrepareUploadOutcome {
+        let Some(path_provider) = self.user_data_path_provider.as_ref() else {
+            return PrepareUploadOutcome::SkipDropped("blob_upload_unconfigured".to_owned());
+        };
+        if self.blob_transfer_client.is_none() {
+            return PrepareUploadOutcome::SkipDropped(
+                "blob_transfer_client_unconfigured".to_owned(),
             );
-            self.mark_terminal_failure(
-                &entry,
-                &format!("inline_cipher_too_large:{}", encrypted.len()),
-            )
+        }
+        let Some(appear_item @ PasteItem::Images(images_item)) =
+            paste_data.paste_appear_item.as_ref()
+        else {
+            return PrepareUploadOutcome::SkipDropped("missing_images_item".to_owned());
+        };
+        let file_paths = get_file_paths(appear_item, path_provider);
+        if file_paths.is_empty() {
+            return PrepareUploadOutcome::SkipDropped("empty_image_paths".to_owned());
+        }
+        if file_paths.len() > MAX_BLOBS_PER_ITEM {
+            return PrepareUploadOutcome::TerminalError {
+                error_code: format!("too_many_image_blobs:{}", file_paths.len()),
+                notice: None,
+            };
+        }
+
+        let mut staged_blobs = Vec::with_capacity(file_paths.len());
+        let mut total_plain_bytes: i64 = 0;
+
+        for (idx, path) in file_paths.iter().enumerate() {
+            let meta = match fs::symlink_metadata(path) {
+                Ok(m) => m,
+                Err(_) => {
+                    return PrepareUploadOutcome::SkipDropped(format!(
+                        "missing_image_file:{}",
+                        path.display()
+                    ));
+                }
+            };
+            if meta.file_type().is_symlink() {
+                return PrepareUploadOutcome::TerminalError {
+                    error_code: "image_symlink_not_allowed".to_owned(),
+                    notice: Some(CloudSyncNotice::FolderLimitExceeded {
+                        paste_uuid: entry.paste_uuid.clone(),
+                        reason: CloudArchiveErrorReason::SymlinkNotAllowed,
+                        detail: format!("Symbolic link image rejected: {}", path.display()),
+                    }),
+                };
+            }
+            if !meta.is_file() {
+                return PrepareUploadOutcome::SkipDropped(format!(
+                    "non_regular_image_file:{}",
+                    path.display()
+                ));
+            }
+
+            let path_for_hash = path.clone();
+            let hashed = tokio::task::spawn_blocking(move || {
+                let mut file = File::open(&path_for_hash).map_err(|e| e.to_string())?;
+                compute_sha256_hex_and_size(&mut file).map_err(|e| e.to_string())
+            })
             .await;
+            let (sha256, plain_size) = match hashed {
+                Ok(Ok(res)) => res,
+                Ok(Err(err)) => {
+                    return PrepareUploadOutcome::TerminalError {
+                        error_code: format!("image_hash_error:{err}"),
+                        notice: None,
+                    };
+                }
+                Err(err) => {
+                    return PrepareUploadOutcome::TerminalError {
+                        error_code: format!("image_hash_panic:{err}"),
+                        notice: None,
+                    };
+                }
+            };
+
+            total_plain_bytes = total_plain_bytes.saturating_add(plain_size as i64);
+            if total_plain_bytes > effective_hard_limit {
+                return PrepareUploadOutcome::TerminalError {
+                    error_code: format!("image_too_large:{total_plain_bytes}"),
+                    notice: Some(CloudSyncNotice::ImageTooLarge {
+                        paste_uuid: entry.paste_uuid.clone(),
+                        actual_bytes: total_plain_bytes,
+                        max_bytes: effective_hard_limit,
+                    }),
+                };
+            }
+
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("image.png")
+                .to_owned();
+            let cipher_size =
+                match compute_encrypted_blob_size(plain_size, DEFAULT_CHUNK_SIZE_BYTES) {
+                    Ok(size) => size as i64,
+                    Err(err) => {
+                        return PrepareUploadOutcome::TerminalError {
+                            error_code: format!("envelope_error:{:?}", err.reason),
+                            notice: None,
+                        };
+                    }
+                };
+            let descriptor = CloudBlobDescriptor {
+                idx: idx as i32,
+                file_name: file_name.clone(),
+                relative_path: Some(file_name.clone()),
+                size: plain_size as i64,
+                sha256,
+                mime_type: Some(guess_mime_type(path).to_owned()),
+                kind: CloudBlobKind::Image,
+                chunk_size: DEFAULT_CHUNK_SIZE_BYTES,
+            };
+            staged_blobs.push(StagedBlob {
+                descriptor,
+                declaration: CloudBlobDeclaration {
+                    idx: idx as i32,
+                    cipher_size,
+                },
+                local_source_path: path.clone(),
+            });
+        }
+
+        let mut tree_map = IndexMap::with_capacity(staged_blobs.len());
+        let mut rel_paths = Vec::with_capacity(staged_blobs.len());
+        for blob in &staged_blobs {
+            tree_map.insert(
+                blob.descriptor.file_name.clone(),
+                FileInfoTree::File {
+                    size: blob.descriptor.size,
+                    hash: images_item.hash.clone(),
+                },
+            );
+            rel_paths.push(blob.descriptor.file_name.clone());
+        }
+        let lightweight_appear = PasteItem::Images(ImagesPasteItem {
+            identifiers: images_item.identifiers.clone(),
+            count: staged_blobs.len() as i64,
+            hash: images_item.hash.clone(),
+            size: total_plain_bytes,
+            base_path: None,
+            file_info_tree_map: tree_map,
+            relative_path_list: rel_paths,
+            extra_info: images_item.extra_info.clone(),
+        });
+
+        let descriptors: Vec<CloudBlobDescriptor> =
+            staged_blobs.iter().map(|b| b.descriptor.clone()).collect();
+        let Some(encrypted_manifest) = self
+            .encrypt_lightweight_image_manifest(
+                &entry.account_id,
+                &entry.paste_uuid,
+                paste_data,
+                &entry.target_scope,
+                &content_key,
+                &file_paths[0],
+                &lightweight_appear,
+                &descriptors,
+                total_plain_bytes,
+            )
+            .await
+        else {
+            return PrepareUploadOutcome::TerminalError {
+                error_code: "image_manifest_too_large".to_owned(),
+                notice: None,
+            };
+        };
+
+        PrepareUploadOutcome::Ready(PreparedUpload {
+            kind,
+            content_key,
+            inline_cipher_base64: base64_encode(&encrypted_manifest),
+            blobs: staged_blobs,
+            temp_paths_to_clean: Vec::new(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn encrypt_lightweight_image_manifest(
+        &self,
+        account_id: &str,
+        paste_uuid: &str,
+        paste_data: &PasteData,
+        target_scope: &CloudTargetScope,
+        content_key: &CloudContentKey,
+        first_image_path: &Path,
+        lightweight_appear: &PasteItem,
+        descriptors: &[CloudBlobDescriptor],
+        total_plain_bytes: i64,
+    ) -> Option<Vec<u8>> {
+        let thumb_budgets = [MAX_THUMBNAIL_BYTES, 20 * 1024, 8 * 1024, 0];
+        for budget in thumb_budgets {
+            let thumb_base64 = if budget > 0 {
+                let encoder = Arc::clone(&self.thumbnail_encoder);
+                let img_path = first_image_path.to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    encoder.encode_thumbnail(&img_path, DEFAULT_THUMBNAIL_MAX_DIMENSION, budget)
+                })
+                .await
+                .ok()
+                .flatten()
+                .filter(|bytes| !bytes.is_empty() && bytes.len() <= MAX_THUMBNAIL_BYTES)
+                .map(|bytes| base64_encode(&bytes))
+            } else {
+                None
+            };
+            let manifest = CloudItemPayloadV1 {
+                schema_version: CloudItemPayloadV1::SCHEMA_VERSION,
+                paste_uuid: paste_uuid.to_owned(),
+                paste_type: paste_data.paste_type,
+                source: paste_data.source.clone(),
+                size: total_plain_bytes,
+                hash: paste_data.hash.clone(),
+                origin_create_time: paste_data.create_time,
+                target_scope: Some(target_scope.clone()),
+                appear_item: Some(lightweight_appear.clone()),
+                collection: PasteCollection::default(),
+                thumbnail_base64: thumb_base64,
+                blobs: descriptors.to_vec(),
+            };
+            if let Ok(encrypted) = encrypt_payload_v1(
+                content_key.key_bytes(),
+                account_id,
+                &manifest,
+                paste_uuid,
+                true,
+            ) {
+                return Some(encrypted);
+            }
+        }
+        // Final fallback without appearItem metadata (keeps blobs + essential manifest <= 64 KiB).
+        let minimal = CloudItemPayloadV1 {
+            schema_version: CloudItemPayloadV1::SCHEMA_VERSION,
+            paste_uuid: paste_uuid.to_owned(),
+            paste_type: paste_data.paste_type,
+            source: paste_data.source.clone(),
+            size: total_plain_bytes,
+            hash: paste_data.hash.clone(),
+            origin_create_time: paste_data.create_time,
+            target_scope: Some(target_scope.clone()),
+            appear_item: None,
+            collection: PasteCollection::default(),
+            thumbnail_base64: None,
+            blobs: descriptors.to_vec(),
+        };
+        encrypt_payload_v1(
+            content_key.key_bytes(),
+            account_id,
+            &minimal,
+            paste_uuid,
+            true,
+        )
+        .ok()
+    }
+
+    async fn prepare_file_or_folder_upload(
+        &self,
+        entry: &CloudOutboxEntry,
+        paste_data: &PasteData,
+        kind: CloudItemKind,
+        content_key: CloudContentKey,
+        effective_hard_limit: i64,
+    ) -> PrepareUploadOutcome {
+        let Some(path_provider) = self.user_data_path_provider.as_ref() else {
+            return PrepareUploadOutcome::SkipDropped("blob_upload_unconfigured".to_owned());
+        };
+        if self.blob_transfer_client.is_none() {
+            return PrepareUploadOutcome::SkipDropped(
+                "blob_transfer_client_unconfigured".to_owned(),
+            );
+        }
+        let Some(appear_item @ (PasteItem::Files(files_item) | PasteItem::Images(files_item))) =
+            paste_data.paste_appear_item.as_ref()
+        else {
+            return PrepareUploadOutcome::SkipDropped("missing_files_item".to_owned());
+        };
+        let file_paths = get_file_paths(appear_item, path_provider);
+        if file_paths.is_empty() {
+            return PrepareUploadOutcome::SkipDropped("empty_file_paths".to_owned());
+        }
+
+        let contains_directory = files_item
+            .file_info_tree_map
+            .values()
+            .any(|tree| !tree.is_file())
+            || file_paths
+                .iter()
+                .any(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()));
+
+        if contains_directory {
+            self.prepare_folder_archive_upload(
+                entry,
+                paste_data,
+                files_item,
+                &file_paths,
+                kind,
+                content_key,
+                (effective_hard_limit.max(0) as u64).min(MAX_FOLDER_ARCHIVE_BYTES),
+            )
+            .await
+        } else {
+            self.prepare_direct_files_upload(
+                entry,
+                paste_data,
+                files_item,
+                &file_paths,
+                kind,
+                content_key,
+                effective_hard_limit,
+            )
+            .await
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_folder_archive_upload(
+        &self,
+        entry: &CloudOutboxEntry,
+        paste_data: &PasteData,
+        files_item: &FilesPasteItem,
+        file_paths: &[PathBuf],
+        kind: CloudItemKind,
+        content_key: CloudContentKey,
+        effective_hard_limit: u64,
+    ) -> PrepareUploadOutcome {
+        let path_provider = self
+            .user_data_path_provider
+            .as_ref()
+            .expect("path_provider checked");
+        let temp_zip_path = self.upload_temp_path(path_provider, &entry.paste_uuid, "folder.zip");
+
+        let pack_entries: Vec<(String, PathBuf)> = file_paths
+            .iter()
+            .map(|p| {
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                (name, p.clone())
+            })
+            .collect();
+        let dest_for_pack = temp_zip_path.clone();
+        let packed = tokio::task::spawn_blocking(move || {
+            let result = folder_archive::pack_to_zip(
+                &pack_entries,
+                &dest_for_pack,
+                effective_hard_limit,
+                MAX_FOLDER_ARCHIVE_FILES,
+            )?;
+            let mut file = File::open(&dest_for_pack).map_err(|e| {
+                folder_archive::CloudArchiveError::new(CloudArchiveErrorReason::Io, e.to_string())
+            })?;
+            let (sha256, zip_size) = compute_sha256_hex_and_size(&mut file).map_err(|e| {
+                folder_archive::CloudArchiveError::new(CloudArchiveErrorReason::Io, e.to_string())
+            })?;
+            Ok::<_, folder_archive::CloudArchiveError>((result, sha256, zip_size))
+        })
+        .await;
+
+        let (pack_result, sha256, zip_size) = match packed {
+            Ok(Ok(res)) => res,
+            Ok(Err(err)) => {
+                let _ = fs::remove_file(&temp_zip_path);
+                let notice = match err.reason {
+                    CloudArchiveErrorReason::ArchiveTooLarge => CloudSyncNotice::FileTooLarge {
+                        paste_uuid: entry.paste_uuid.clone(),
+                        actual_bytes: paste_data.size,
+                        max_bytes: effective_hard_limit as i64,
+                    },
+                    _ => CloudSyncNotice::FolderLimitExceeded {
+                        paste_uuid: entry.paste_uuid.clone(),
+                        reason: err.reason,
+                        detail: err.message.clone(),
+                    },
+                };
+                return PrepareUploadOutcome::TerminalError {
+                    error_code: format!("folder_archive_{}", err.reason.wire_code()),
+                    notice: Some(notice),
+                };
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&temp_zip_path);
+                return PrepareUploadOutcome::TerminalError {
+                    error_code: format!("folder_archive_panic:{err}"),
+                    notice: None,
+                };
+            }
+        };
+
+        let archive_name = format!(
+            "{}.zip",
+            pack_result
+                .top_level_names
+                .first()
+                .map(String::as_str)
+                .unwrap_or("folder")
+        );
+        let cipher_size = match compute_encrypted_blob_size(zip_size, DEFAULT_CHUNK_SIZE_BYTES) {
+            Ok(size) => size as i64,
+            Err(err) => {
+                let _ = fs::remove_file(&temp_zip_path);
+                return PrepareUploadOutcome::TerminalError {
+                    error_code: format!("envelope_error:{:?}", err.reason),
+                    notice: None,
+                };
+            }
+        };
+        let descriptor = CloudBlobDescriptor {
+            idx: 0,
+            file_name: archive_name.clone(),
+            relative_path: Some(archive_name.clone()),
+            size: zip_size as i64,
+            sha256,
+            mime_type: Some("application/zip".to_owned()),
+            kind: CloudBlobKind::Archive,
+            chunk_size: DEFAULT_CHUNK_SIZE_BYTES,
+        };
+        let declared_size = (pack_result.total_plaintext_bytes.max(zip_size)) as i64;
+        let mut tree_map = IndexMap::new();
+        tree_map.insert(
+            archive_name.clone(),
+            FileInfoTree::File {
+                size: zip_size as i64,
+                hash: files_item.hash.clone(),
+            },
+        );
+        let lightweight_appear = PasteItem::Files(FilesPasteItem {
+            identifiers: files_item.identifiers.clone(),
+            count: pack_result.file_count as i64,
+            hash: files_item.hash.clone(),
+            size: declared_size,
+            base_path: None,
+            file_info_tree_map: tree_map,
+            relative_path_list: vec![archive_name],
+            extra_info: files_item.extra_info.clone(),
+        });
+        let manifest = CloudItemPayloadV1 {
+            schema_version: CloudItemPayloadV1::SCHEMA_VERSION,
+            paste_uuid: entry.paste_uuid.clone(),
+            paste_type: paste_data.paste_type,
+            source: paste_data.source.clone(),
+            size: declared_size,
+            hash: paste_data.hash.clone(),
+            origin_create_time: paste_data.create_time,
+            target_scope: Some(entry.target_scope.clone()),
+            appear_item: Some(lightweight_appear),
+            collection: PasteCollection::default(),
+            thumbnail_base64: None,
+            blobs: vec![descriptor.clone()],
+        };
+        let encrypted_manifest = match encrypt_payload_v1(
+            content_key.key_bytes(),
+            &entry.account_id,
+            &manifest,
+            &entry.paste_uuid,
+            true,
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = fs::remove_file(&temp_zip_path);
+                return PrepareUploadOutcome::TerminalError {
+                    error_code: format!("folder_manifest_error:{err}"),
+                    notice: None,
+                };
+            }
+        };
+
+        PrepareUploadOutcome::Ready(PreparedUpload {
+            kind,
+            content_key,
+            inline_cipher_base64: base64_encode(&encrypted_manifest),
+            blobs: vec![StagedBlob {
+                descriptor,
+                declaration: CloudBlobDeclaration {
+                    idx: 0,
+                    cipher_size,
+                },
+                local_source_path: temp_zip_path.clone(),
+            }],
+            temp_paths_to_clean: vec![temp_zip_path],
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_direct_files_upload(
+        &self,
+        entry: &CloudOutboxEntry,
+        paste_data: &PasteData,
+        files_item: &FilesPasteItem,
+        file_paths: &[PathBuf],
+        kind: CloudItemKind,
+        content_key: CloudContentKey,
+        effective_hard_limit: i64,
+    ) -> PrepareUploadOutcome {
+        if file_paths.len() > MAX_BLOBS_PER_ITEM {
+            return PrepareUploadOutcome::TerminalError {
+                error_code: format!("too_many_file_blobs:{}", file_paths.len()),
+                notice: Some(CloudSyncNotice::FolderLimitExceeded {
+                    paste_uuid: entry.paste_uuid.clone(),
+                    reason: CloudArchiveErrorReason::TooManyFiles,
+                    detail: format!(
+                        "File item has {} files (max {MAX_BLOBS_PER_ITEM})",
+                        file_paths.len()
+                    ),
+                }),
+            };
+        }
+
+        let mut staged_blobs = Vec::with_capacity(file_paths.len());
+        let mut total_plain_bytes: i64 = 0;
+
+        for (idx, path) in file_paths.iter().enumerate() {
+            let meta = match fs::symlink_metadata(path) {
+                Ok(m) => m,
+                Err(_) => {
+                    return PrepareUploadOutcome::SkipDropped(format!(
+                        "missing_file:{}",
+                        path.display()
+                    ));
+                }
+            };
+            if meta.file_type().is_symlink() {
+                return PrepareUploadOutcome::TerminalError {
+                    error_code: "file_symlink_not_allowed".to_owned(),
+                    notice: Some(CloudSyncNotice::FolderLimitExceeded {
+                        paste_uuid: entry.paste_uuid.clone(),
+                        reason: CloudArchiveErrorReason::SymlinkNotAllowed,
+                        detail: format!("Symbolic link file rejected: {}", path.display()),
+                    }),
+                };
+            }
+            if !meta.is_file() {
+                return PrepareUploadOutcome::SkipDropped(format!(
+                    "non_regular_file:{}",
+                    path.display()
+                ));
+            }
+
+            let path_for_hash = path.clone();
+            let hashed = tokio::task::spawn_blocking(move || {
+                let mut file = File::open(&path_for_hash).map_err(|e| e.to_string())?;
+                compute_sha256_hex_and_size(&mut file).map_err(|e| e.to_string())
+            })
+            .await;
+            let (sha256, plain_size) = match hashed {
+                Ok(Ok(res)) => res,
+                Ok(Err(err)) => {
+                    return PrepareUploadOutcome::TerminalError {
+                        error_code: format!("file_hash_error:{err}"),
+                        notice: None,
+                    };
+                }
+                Err(err) => {
+                    return PrepareUploadOutcome::TerminalError {
+                        error_code: format!("file_hash_panic:{err}"),
+                        notice: None,
+                    };
+                }
+            };
+
+            total_plain_bytes = total_plain_bytes.saturating_add(plain_size as i64);
+            if total_plain_bytes > effective_hard_limit {
+                return PrepareUploadOutcome::TerminalError {
+                    error_code: format!("file_too_large:{total_plain_bytes}"),
+                    notice: Some(CloudSyncNotice::FileTooLarge {
+                        paste_uuid: entry.paste_uuid.clone(),
+                        actual_bytes: total_plain_bytes,
+                        max_bytes: effective_hard_limit,
+                    }),
+                };
+            }
+
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file.bin")
+                .to_owned();
+            let cipher_size =
+                match compute_encrypted_blob_size(plain_size, DEFAULT_CHUNK_SIZE_BYTES) {
+                    Ok(size) => size as i64,
+                    Err(err) => {
+                        return PrepareUploadOutcome::TerminalError {
+                            error_code: format!("envelope_error:{:?}", err.reason),
+                            notice: None,
+                        };
+                    }
+                };
+            let descriptor = CloudBlobDescriptor {
+                idx: idx as i32,
+                file_name: file_name.clone(),
+                relative_path: Some(file_name),
+                size: plain_size as i64,
+                sha256,
+                mime_type: Some(guess_mime_type(path).to_owned()),
+                kind: CloudBlobKind::File,
+                chunk_size: DEFAULT_CHUNK_SIZE_BYTES,
+            };
+            staged_blobs.push(StagedBlob {
+                descriptor,
+                declaration: CloudBlobDeclaration {
+                    idx: idx as i32,
+                    cipher_size,
+                },
+                local_source_path: path.clone(),
+            });
+        }
+
+        let mut tree_map = IndexMap::with_capacity(staged_blobs.len());
+        let mut rel_paths = Vec::with_capacity(staged_blobs.len());
+        for blob in &staged_blobs {
+            tree_map.insert(
+                blob.descriptor.file_name.clone(),
+                FileInfoTree::File {
+                    size: blob.descriptor.size,
+                    hash: files_item.hash.clone(),
+                },
+            );
+            rel_paths.push(blob.descriptor.file_name.clone());
+        }
+        let lightweight_appear = PasteItem::Files(FilesPasteItem {
+            identifiers: files_item.identifiers.clone(),
+            count: staged_blobs.len() as i64,
+            hash: files_item.hash.clone(),
+            size: total_plain_bytes,
+            base_path: None,
+            file_info_tree_map: tree_map,
+            relative_path_list: rel_paths,
+            extra_info: files_item.extra_info.clone(),
+        });
+        let descriptors: Vec<CloudBlobDescriptor> =
+            staged_blobs.iter().map(|b| b.descriptor.clone()).collect();
+        let manifest_with_appear = CloudItemPayloadV1 {
+            schema_version: CloudItemPayloadV1::SCHEMA_VERSION,
+            paste_uuid: entry.paste_uuid.clone(),
+            paste_type: paste_data.paste_type,
+            source: paste_data.source.clone(),
+            size: total_plain_bytes,
+            hash: paste_data.hash.clone(),
+            origin_create_time: paste_data.create_time,
+            target_scope: Some(entry.target_scope.clone()),
+            appear_item: Some(lightweight_appear),
+            collection: PasteCollection::default(),
+            thumbnail_base64: None,
+            blobs: descriptors.clone(),
+        };
+        let encrypted_manifest = match encrypt_payload_v1(
+            content_key.key_bytes(),
+            &entry.account_id,
+            &manifest_with_appear,
+            &entry.paste_uuid,
+            true,
+        ) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                // Drop appearItem summary if file list is large so inlineCipher stays <= 64 KiB.
+                let minimal = CloudItemPayloadV1 {
+                    appear_item: None,
+                    ..manifest_with_appear
+                };
+                match encrypt_payload_v1(
+                    content_key.key_bytes(),
+                    &entry.account_id,
+                    &minimal,
+                    &entry.paste_uuid,
+                    true,
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        return PrepareUploadOutcome::TerminalError {
+                            error_code: "file_manifest_too_large".to_owned(),
+                            notice: None,
+                        };
+                    }
+                }
+            }
+        };
+
+        PrepareUploadOutcome::Ready(PreparedUpload {
+            kind,
+            content_key,
+            inline_cipher_base64: base64_encode(&encrypted_manifest),
+            blobs: staged_blobs,
+            temp_paths_to_clean: Vec::new(),
+        })
+    }
+
+    async fn execute_prepared_upload(
+        &self,
+        entry: &CloudOutboxEntry,
+        paste_data: &PasteData,
+        local_snapshot_for_patch: &CloudItemPayloadV1,
+        prepared: PreparedUpload,
+    ) -> bool {
+        if !self.is_still_owned_in_flight(entry).await {
             return false;
         }
 
         let request = CloudItemUpsertRequest {
-            kind,
-            key_id: content_key.key_id,
-            inline_cipher: Some(base64_encode(&encrypted)),
-            blobs: None,
+            kind: prepared.kind,
+            key_id: prepared.content_key.key_id.clone(),
+            inline_cipher: Some(prepared.inline_cipher_base64),
+            blobs: (!prepared.blobs.is_empty()).then(|| {
+                prepared
+                    .blobs
+                    .iter()
+                    .map(|b| b.declaration.clone())
+                    .collect()
+            }),
             created_at: Some(paste_data.create_time),
         };
 
-        if !self.is_still_owned_in_flight(&entry).await {
+        let mut upsert_response = match self.sync_api.put_item(&entry.paste_uuid, &request).await {
+            CloudResult::Ok(resp) => resp,
+            CloudResult::SignedOut { code } => {
+                self.requeue_entry(entry, &code, None, false).await;
+                return true;
+            }
+            CloudResult::ClockSkew { .. } => {
+                self.requeue_entry(entry, "clock_skew", None, true).await;
+                return false;
+            }
+            CloudResult::Failed(failure) => {
+                return self
+                    .handle_api_upload_failure(
+                        entry,
+                        paste_data,
+                        local_snapshot_for_patch,
+                        failure,
+                        true,
+                    )
+                    .await;
+            }
+        };
+
+        if upsert_response.complete || prepared.blobs.is_empty() {
+            self.complete_in_flight(entry.id, entry.version).await;
             return false;
         }
 
-        match self.sync_api.put_item(&entry.paste_uuid, &request).await {
-            CloudResult::Ok(_) => {
-                self.complete_in_flight(entry.id, entry.version).await;
-                false
-            }
-            CloudResult::SignedOut { code } => {
-                self.requeue_entry(&entry, &code, None, false).await;
-                true
-            }
-            CloudResult::ClockSkew { .. } => {
-                self.requeue_entry(&entry, "clock_skew", None, true).await;
-                false
-            }
-            CloudResult::Failed(failure) => {
-                if failure.is_item_deleted() {
-                    self.record_remote_tombstone_and_complete(&entry).await;
-                } else if failure.is_conflict() {
-                    // A prior PUT may have succeeded on the server before the response dropped
-                    // (and fresh encryption uses a new random nonce, so idempotent PUT returns
-                    // 409 conflict). Reconcile via the optimistic-lock GET + PATCH manifest flow
-                    // so newly merged targetScope or edited content is preserved without failing.
-                    let merge_result = self.run_manifest_patch_merge(&entry, &local_snapshot).await;
-                    match merge_result {
-                        CloudManifestMergeResult::Updated { .. } => {
-                            self.complete_in_flight(entry.id, entry.version).await;
+        let Some(transfer_client) = self.blob_transfer_client.as_ref() else {
+            self.mark_terminal_failure(entry, "blob_transfer_client_unconfigured")
+                .await;
+            return false;
+        };
+
+        let total_blob_bytes: u64 = prepared
+            .blobs
+            .iter()
+            .map(|b| b.descriptor.size.max(0) as u64)
+            .sum::<u64>()
+            .max(1);
+        let mut uploaded_indices: HashSet<i32> = HashSet::with_capacity(prepared.blobs.len());
+        let mut targets_by_idx: HashMap<i32, crate::account::CloudUploadTarget> = upsert_response
+            .uploads
+            .into_iter()
+            .map(|t| (t.idx, t))
+            .collect();
+
+        self.transfer_state_tracker.report_progress(
+            &entry.paste_uuid,
+            Some(paste_data.id),
+            CloudTransferDirection::Upload,
+            0,
+            total_blob_bytes,
+        );
+
+        let mut complete_rounds = 0usize;
+        while complete_rounds < 3 {
+            complete_rounds += 1;
+            let mut completed_bytes_so_far: u64 = prepared
+                .blobs
+                .iter()
+                .filter(|b| uploaded_indices.contains(&b.descriptor.idx))
+                .map(|b| b.descriptor.size.max(0) as u64)
+                .sum();
+
+            for blob in &prepared.blobs {
+                let idx = blob.descriptor.idx;
+                if uploaded_indices.contains(&idx) {
+                    continue;
+                }
+                if !self.is_still_owned_in_flight(entry).await {
+                    return false;
+                }
+
+                let mut blob_uploaded = false;
+                let mut presigned_refreshes = 0usize;
+                let mut transient_attempt = 0usize;
+                let max_transient = self.config.max_inline_blob_retry_attempts.max(1);
+
+                while !blob_uploaded {
+                    if !self.is_still_owned_in_flight(entry).await {
+                        return false;
+                    }
+
+                    let now_sec = (self.clock_ms)() / 1_000;
+                    let needs_refresh = match targets_by_idx.get(&idx) {
+                        None => true,
+                        Some(target) => {
+                            target.expires_at > 0
+                                && now_sec
+                                    >= target
+                                        .expires_at
+                                        .saturating_sub(self.config.presigned_refresh_slack_seconds)
                         }
-                        CloudManifestMergeResult::ItemDeleted { .. } => {
-                            self.record_remote_tombstone_and_complete(&entry).await;
-                        }
-                        CloudManifestMergeResult::SignedOut { code } => {
-                            self.requeue_entry(&entry, &code, None, false).await;
-                            return true;
-                        }
-                        CloudManifestMergeResult::NotFound { .. } => {
-                            self.requeue_or_fail(&entry, "put_conflict_then_not_found", None)
-                                .await;
-                        }
-                        CloudManifestMergeResult::Failed(merge_failure) => {
-                            self.handle_manifest_merge_failure(&entry, merge_failure)
-                                .await;
+                    };
+                    if needs_refresh {
+                        match self.sync_api.put_item(&entry.paste_uuid, &request).await {
+                            CloudResult::Ok(refreshed) => {
+                                upsert_response = refreshed;
+                                if upsert_response.complete {
+                                    self.complete_in_flight(entry.id, entry.version).await;
+                                    return false;
+                                }
+                                targets_by_idx = upsert_response
+                                    .uploads
+                                    .into_iter()
+                                    .map(|t| (t.idx, t))
+                                    .collect();
+                            }
+                            CloudResult::SignedOut { code } => {
+                                self.requeue_entry(entry, &code, None, false).await;
+                                return true;
+                            }
+                            CloudResult::ClockSkew { .. } => {
+                                self.requeue_entry(entry, "clock_skew", None, true).await;
+                                return false;
+                            }
+                            CloudResult::Failed(failure) => {
+                                return self
+                                    .handle_api_upload_failure(
+                                        entry,
+                                        paste_data,
+                                        local_snapshot_for_patch,
+                                        failure,
+                                        true,
+                                    )
+                                    .await;
+                            }
                         }
                     }
-                } else if failure.is_retryable() {
-                    self.requeue_or_fail(&entry, &failure.describe(), failure.retry_after_seconds)
+
+                    let Some(active_target) = targets_by_idx.get(&idx).cloned() else {
+                        self.requeue_or_fail(entry, &format!("missing_upload_target:{idx}"), None)
+                            .await;
+                        return false;
+                    };
+
+                    let tracker = Arc::clone(&self.transfer_state_tracker);
+                    let progress_uuid = entry.paste_uuid.clone();
+                    let local_id = paste_data.id;
+                    let base_done = completed_bytes_so_far;
+                    let progress_cb = Arc::new(move |blob_done: u64, _blob_total: u64| {
+                        tracker.report_progress(
+                            &progress_uuid,
+                            Some(local_id),
+                            CloudTransferDirection::Upload,
+                            base_done.saturating_add(blob_done),
+                            total_blob_bytes,
+                        );
+                    });
+
+                    let put_blob_res = transfer_client
+                        .upload_encrypted_blob(CloudBlobUploadRequest {
+                            target: &active_target,
+                            key: prepared.content_key.key_bytes(),
+                            account_id: &entry.account_id,
+                            item_id: &entry.paste_uuid,
+                            blob_idx: idx,
+                            source_path: &blob.local_source_path,
+                            expected_plaintext_size: blob.descriptor.size.max(0) as u64,
+                            expected_plaintext_sha256: &blob.descriptor.sha256,
+                            chunk_size: blob.descriptor.chunk_size,
+                            on_progress: Some(progress_cb),
+                        })
                         .await;
-                } else {
-                    self.mark_terminal_failure(&entry, &failure.describe())
+
+                    match put_blob_res {
+                        CloudResult::Ok(_) => {
+                            uploaded_indices.insert(idx);
+                            completed_bytes_so_far = completed_bytes_so_far
+                                .saturating_add(blob.descriptor.size.max(0) as u64);
+                            blob_uploaded = true;
+                        }
+                        CloudResult::SignedOut { code } => {
+                            self.requeue_entry(entry, &code, None, false).await;
+                            return true;
+                        }
+                        CloudResult::ClockSkew { .. } => {
+                            self.requeue_entry(entry, "clock_skew", None, true).await;
+                            return false;
+                        }
+                        CloudResult::Failed(failure) => {
+                            if failure.code.as_deref() == Some(ERROR_PRESIGNED_EXPIRED)
+                                && presigned_refreshes < 2
+                            {
+                                presigned_refreshes += 1;
+                                targets_by_idx.remove(&idx);
+                                continue;
+                            }
+                            if failure.code.as_deref() == Some(ERROR_SOURCE_MODIFIED) {
+                                self.requeue_or_fail(entry, &failure.describe(), None).await;
+                                return false;
+                            }
+                            if failure.is_retryable() && transient_attempt + 1 < max_transient {
+                                transient_attempt += 1;
+                                let wait_ms = self
+                                    .config
+                                    .blob_retry_delay_ms
+                                    .saturating_mul(transient_attempt as u64);
+                                if wait_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                                }
+                                continue;
+                            }
+                            if failure.is_retryable() {
+                                self.requeue_or_fail(
+                                    entry,
+                                    &failure.describe(),
+                                    failure.retry_after_seconds,
+                                )
+                                .await;
+                                return false;
+                            }
+                            self.mark_terminal_failure(entry, &failure.describe()).await;
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            if !self.is_still_owned_in_flight(entry).await {
+                return false;
+            }
+
+            match self.sync_api.complete_item(&entry.paste_uuid).await {
+                CloudResult::Ok(_) => {
+                    self.complete_in_flight(entry.id, entry.version).await;
+                    return false;
+                }
+                CloudResult::SignedOut { code } => {
+                    self.requeue_entry(entry, &code, None, false).await;
+                    return true;
+                }
+                CloudResult::ClockSkew { .. } => {
+                    self.requeue_entry(entry, "clock_skew", None, true).await;
+                    return false;
+                }
+                CloudResult::Failed(failure) => {
+                    if !failure.missing_blob_indices.is_empty() && complete_rounds < 3 {
+                        for missing in &failure.missing_blob_indices {
+                            uploaded_indices.remove(missing);
+                        }
+                        targets_by_idx.clear();
+                        continue;
+                    }
+                    return self
+                        .handle_api_upload_failure(
+                            entry,
+                            paste_data,
+                            local_snapshot_for_patch,
+                            failure,
+                            false,
+                        )
                         .await;
                 }
-                false
             }
         }
+
+        self.requeue_or_fail(entry, "complete_missing_blobs_exhausted", None)
+            .await;
+        false
+    }
+
+    async fn handle_api_upload_failure(
+        &self,
+        entry: &CloudOutboxEntry,
+        paste_data: &PasteData,
+        local_snapshot_for_patch: &CloudItemPayloadV1,
+        failure: CloudFailure,
+        allow_conflict_manifest_reconcile: bool,
+    ) -> bool {
+        if failure.is_item_deleted() {
+            self.record_remote_tombstone_and_complete(entry).await;
+            return false;
+        }
+        if failure.is_quota_exceeded() {
+            self.transfer_state_tracker
+                .emit_notice(CloudSyncNotice::QuotaExceeded {
+                    paste_uuid: entry.paste_uuid.clone(),
+                    message: failure.message.clone(),
+                });
+            self.mark_terminal_failure(entry, &failure.describe()).await;
+            return false;
+        }
+        if failure.is_subscription_required() {
+            self.transfer_state_tracker
+                .emit_notice(CloudSyncNotice::SubscriptionRequired {
+                    paste_uuid: entry.paste_uuid.clone(),
+                    message: failure.message.clone(),
+                });
+            self.mark_terminal_failure(entry, &failure.describe()).await;
+            return false;
+        }
+        if failure.is_item_too_large() {
+            let notice = match paste_data.paste_type() {
+                PasteType::IMAGE => CloudSyncNotice::ImageTooLarge {
+                    paste_uuid: entry.paste_uuid.clone(),
+                    actual_bytes: paste_data.size,
+                    max_bytes: DEFAULT_MAX_IMAGE_BYTES,
+                },
+                PasteType::FILE => CloudSyncNotice::FileTooLarge {
+                    paste_uuid: entry.paste_uuid.clone(),
+                    actual_bytes: paste_data.size,
+                    max_bytes: DEFAULT_MAX_FILE_BYTES,
+                },
+                _ => CloudSyncNotice::ContentTooLarge {
+                    paste_uuid: entry.paste_uuid.clone(),
+                    actual_bytes: paste_data.size,
+                    max_bytes: DEFAULT_MAX_NON_FILE_BYTES,
+                },
+            };
+            self.transfer_state_tracker.emit_notice(notice);
+            self.mark_terminal_failure(entry, &failure.describe()).await;
+            return false;
+        }
+        if allow_conflict_manifest_reconcile && failure.is_conflict() {
+            // A prior PUT may have succeeded on the server before the response dropped
+            // (and fresh encryption uses a new random nonce, so idempotent PUT returns
+            // 409 conflict). Reconcile via the optimistic-lock GET + PATCH manifest flow
+            // so newly merged targetScope or edited content is preserved without failing.
+            let merge_result = self
+                .run_manifest_patch_merge(entry, local_snapshot_for_patch)
+                .await;
+            match merge_result {
+                CloudManifestMergeResult::Updated { .. } => {
+                    self.complete_in_flight(entry.id, entry.version).await;
+                }
+                CloudManifestMergeResult::ItemDeleted { .. } => {
+                    self.record_remote_tombstone_and_complete(entry).await;
+                }
+                CloudManifestMergeResult::SignedOut { code } => {
+                    self.requeue_entry(entry, &code, None, false).await;
+                    return true;
+                }
+                CloudManifestMergeResult::NotFound { .. } => {
+                    self.requeue_or_fail(entry, "put_conflict_then_not_found", None)
+                        .await;
+                }
+                CloudManifestMergeResult::Failed(merge_failure) => {
+                    self.handle_manifest_merge_failure(entry, paste_data, merge_failure)
+                        .await;
+                }
+            }
+            return false;
+        }
+        if failure.is_retryable() {
+            self.requeue_or_fail(entry, &failure.describe(), failure.retry_after_seconds)
+                .await;
+        } else {
+            self.mark_terminal_failure(entry, &failure.describe()).await;
+        }
+        false
+    }
+
+    fn upload_temp_path(
+        &self,
+        path_provider: &UserDataPathProvider,
+        paste_uuid: &str,
+        suffix: &str,
+    ) -> PathBuf {
+        let safe_token: String = paste_uuid
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let token = if safe_token.is_empty() {
+            "upload".to_owned()
+        } else {
+            safe_token
+        };
+        path_provider
+            .resolve(AppFileType::Temp)
+            .join("cloud_ul")
+            .join(format!("{token}_{}_{suffix}", (self.clock_ms)()))
     }
 
     async fn run_manifest_patch_merge(
@@ -779,9 +2192,48 @@ impl CloudOutbox {
         .await
     }
 
-    async fn handle_manifest_merge_failure(&self, entry: &CloudOutboxEntry, failure: CloudFailure) {
+    async fn handle_manifest_merge_failure(
+        &self,
+        entry: &CloudOutboxEntry,
+        paste_data: &PasteData,
+        failure: CloudFailure,
+    ) {
         if failure.is_item_deleted() {
             self.record_remote_tombstone_and_complete(entry).await;
+        } else if failure.is_quota_exceeded() {
+            self.transfer_state_tracker
+                .emit_notice(CloudSyncNotice::QuotaExceeded {
+                    paste_uuid: entry.paste_uuid.clone(),
+                    message: failure.message.clone(),
+                });
+            self.mark_terminal_failure(entry, &failure.describe()).await;
+        } else if failure.is_subscription_required() {
+            self.transfer_state_tracker
+                .emit_notice(CloudSyncNotice::SubscriptionRequired {
+                    paste_uuid: entry.paste_uuid.clone(),
+                    message: failure.message.clone(),
+                });
+            self.mark_terminal_failure(entry, &failure.describe()).await;
+        } else if failure.is_item_too_large() {
+            let notice = match paste_data.paste_type() {
+                PasteType::IMAGE => CloudSyncNotice::ImageTooLarge {
+                    paste_uuid: entry.paste_uuid.clone(),
+                    actual_bytes: paste_data.size,
+                    max_bytes: DEFAULT_MAX_IMAGE_BYTES,
+                },
+                PasteType::FILE => CloudSyncNotice::FileTooLarge {
+                    paste_uuid: entry.paste_uuid.clone(),
+                    actual_bytes: paste_data.size,
+                    max_bytes: DEFAULT_MAX_FILE_BYTES,
+                },
+                _ => CloudSyncNotice::ContentTooLarge {
+                    paste_uuid: entry.paste_uuid.clone(),
+                    actual_bytes: paste_data.size,
+                    max_bytes: DEFAULT_MAX_NON_FILE_BYTES,
+                },
+            };
+            self.transfer_state_tracker.emit_notice(notice);
+            self.mark_terminal_failure(entry, &failure.describe()).await;
         } else if failure.code.as_deref() == Some("clock_skew") {
             self.requeue_entry(entry, "clock_skew", None, true).await;
         } else if failure.is_retryable() || failure.is_seq_conflict() {
@@ -936,6 +2388,69 @@ fn entitled_account_id(snapshot: &crate::account::CloudSessionSnapshot) -> Optio
     match &snapshot.state {
         CloudSessionState::SignedIn { account_id, .. } => Some(account_id.clone()),
         CloudSessionState::SignedOut => None,
+    }
+}
+
+struct StagedBlob {
+    descriptor: CloudBlobDescriptor,
+    declaration: CloudBlobDeclaration,
+    local_source_path: PathBuf,
+}
+
+struct PreparedUpload {
+    kind: CloudItemKind,
+    content_key: CloudContentKey,
+    inline_cipher_base64: String,
+    blobs: Vec<StagedBlob>,
+    temp_paths_to_clean: Vec<PathBuf>,
+}
+
+enum PrepareUploadOutcome {
+    Ready(PreparedUpload),
+    SkipDropped(String),
+    TerminalError {
+        error_code: String,
+        notice: Option<CloudSyncNotice>,
+    },
+}
+
+struct UploadTempGuard {
+    paste_uuid: String,
+    paths: Vec<PathBuf>,
+    tracker: Arc<CloudTransferStateTracker>,
+}
+
+impl Drop for UploadTempGuard {
+    fn drop(&mut self) {
+        self.tracker.finish_transfer(&self.paste_uuid);
+        for path in &self.paths {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn guess_mime_type(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("heic") => "image/heic",
+        Some("heif") => "image/heif",
+        Some("bmp") => "image/bmp",
+        Some("tiff" | "tif") => "image/tiff",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
+        Some("zip") => "application/zip",
+        Some("txt") => "text/plain",
+        Some("json") => "application/json",
+        Some("mp4") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        _ => "application/octet-stream",
     }
 }
 

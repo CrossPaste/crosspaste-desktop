@@ -204,10 +204,13 @@ impl FilePullService {
             }
             let landing = Landing {
                 id: paste.id,
+                paste_uuid: paste.paste_uuid.clone(),
                 peer: paste.app_instance_id.clone(),
                 cleanup,
                 runtime,
                 directories: Vec::new(),
+                remote_ingest: None,
+                suppressed: false,
                 permits: Some(Permits {
                     _guard: guard,
                     slot: None,
@@ -256,6 +259,7 @@ impl FilePullService {
             remote_id,
         } = claimed;
         let peer = paste.app_instance_id.clone();
+        landing.remote_ingest = remote_ingest.cloned();
         landing.permits.as_mut().expect("claimed file pull").slot = Some(slot);
         let destination = self.destination.clone();
         let download = tokio::task::spawn_blocking(move || {
@@ -315,6 +319,7 @@ impl FilePullService {
             {
                 let mut suppressed = download.paste.clone();
                 suppressed.id = remote_id;
+                download.landing.suppressed = true;
                 download.landing.discard();
                 let _ = download
                     .landing
@@ -347,6 +352,7 @@ impl FilePullService {
                     CompleteFileReceiveOutcome::Suppressed(_)
                     | CompleteFileReceiveOutcome::NotFoundOrStale,
                 ) => {
+                    download.landing.suppressed = true;
                     download.landing.discard();
                     Ok(None)
                 }
@@ -498,10 +504,13 @@ struct Permits {
 
 struct Landing {
     id: i64,
+    paste_uuid: String,
     peer: String,
     cleanup: Arc<PullCleanup>,
     runtime: Handle,
     directories: Vec<PathBuf>,
+    remote_ingest: Option<Arc<RemotePasteIngest>>,
+    suppressed: bool,
     // Keep the per-peer guard and download slot until the row no longer owns the receipt.
     permits: Option<Permits>,
 }
@@ -509,8 +518,18 @@ struct Landing {
 impl Landing {
     fn discard(&mut self) {
         if let Some(_permits) = self.permits.take() {
-            self.cleanup
-                .discard(&self.peer, self.id, std::mem::take(&mut self.directories));
+            let notify_failed = !self.suppressed;
+            let paste_uuid = notify_failed
+                .then(|| self.paste_uuid.clone())
+                .filter(|uuid| !uuid.trim().is_empty());
+            let remote_ingest = notify_failed.then(|| self.remote_ingest.take()).flatten();
+            self.cleanup.discard(
+                &self.peer,
+                self.id,
+                std::mem::take(&mut self.directories),
+                paste_uuid,
+                remote_ingest,
+            );
         }
     }
 }
@@ -522,15 +541,27 @@ impl Drop for Landing {
             let peer = std::mem::take(&mut self.peer);
             let cleanup = self.cleanup.clone();
             let directories = std::mem::take(&mut self.directories);
+            let notify_failed = !self.suppressed;
+            let paste_uuid = notify_failed
+                .then(|| std::mem::take(&mut self.paste_uuid))
+                .filter(|uuid| !uuid.trim().is_empty());
+            let remote_ingest = notify_failed.then(|| self.remote_ingest.take()).flatten();
             self.runtime.spawn_blocking(move || {
                 let _permits = permits;
-                cleanup.discard(&peer, id, directories);
+                cleanup.discard(&peer, id, directories, paste_uuid, remote_ingest);
             });
         }
     }
 }
 
-type InterruptedPulls = HashMap<String, Vec<(i64, Vec<PathBuf>)>>;
+struct InterruptedPullCleanup {
+    id: i64,
+    directories: Vec<PathBuf>,
+    paste_uuid: Option<String>,
+    remote_ingest: Option<Arc<RemotePasteIngest>>,
+}
+
+type InterruptedPulls = HashMap<String, Vec<InterruptedPullCleanup>>;
 
 struct PullCleanup {
     dao: Arc<SqlPasteDao>,
@@ -540,17 +571,39 @@ struct PullCleanup {
 impl PullCleanup {
     fn retry(&self, peer: &str) {
         let pending = lock(&self.pending).remove(peer).unwrap_or_default();
-        for (id, directories) in pending {
-            self.discard(peer, id, directories);
+        for item in pending {
+            self.discard(
+                peer,
+                item.id,
+                item.directories,
+                item.paste_uuid,
+                item.remote_ingest,
+            );
         }
     }
 
-    fn discard(&self, peer: &str, id: i64, directories: Vec<PathBuf>) {
-        if !discard_file_receive(&self.dao, id, &directories) {
+    fn discard(
+        &self,
+        peer: &str,
+        id: i64,
+        directories: Vec<PathBuf>,
+        paste_uuid: Option<String>,
+        remote_ingest: Option<Arc<RemotePasteIngest>>,
+    ) {
+        if discard_file_receive(&self.dao, id, &directories) {
+            if let Some(ingest) = remote_ingest {
+                ingest.notify_lan_file_receive_failed(id, paste_uuid.as_deref());
+            }
+        } else {
             lock(&self.pending)
                 .entry(peer.to_owned())
                 .or_default()
-                .push((id, directories));
+                .push(InterruptedPullCleanup {
+                    id,
+                    directories,
+                    paste_uuid,
+                    remote_ingest,
+                });
         }
     }
 }
