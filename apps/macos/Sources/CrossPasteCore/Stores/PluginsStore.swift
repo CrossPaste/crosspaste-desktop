@@ -216,11 +216,16 @@ public final class PluginsStore: ObservableObject {
     }
 
     /// Stops and removes an installed official plugin off the main thread.
-    public func uninstallOfficialPlugin(pluginId: String) {
+    /// When `expectedDirectory` is provided, verifies after rescanning that the active copy still
+    /// matches that directory before deleting files.
+    public func uninstallOfficialPlugin(pluginId: String, expectedDirectory: String? = nil) {
         guard let host else { return }
         pendingUninstallPlugin = nil
         managementQueue.async { [weak self] in
-            let snapshot = try? host.uninstallOfficialPlugin(pluginId: pluginId)
+            let snapshot = try? host.uninstallOfficialPlugin(
+                pluginId: pluginId,
+                expectedDirectory: expectedDirectory
+            )
             Task { @MainActor [weak self] in
                 guard let self, let snapshot else { return }
                 self.apply(snapshot: snapshot)
@@ -252,7 +257,7 @@ public final class PluginsStore: ObservableObject {
             if let dir = official.installedDirectory {
                 restartServicePlugin(directoryPath: dir)
             }
-        case .busy, .starting, .incompatible:
+        case .installed, .busy, .starting, .incompatible:
             break
         }
     }
@@ -413,7 +418,11 @@ public final class PluginsStore: ObservableObject {
         lastOfficialRevision = snapshot.revision
         officialPlugins = snapshot
         if let pendingUninstall = pendingUninstallPlugin,
-           !snapshot.plugins.contains(where: { $0.pluginId == pendingUninstall.pluginId && $0.canUninstall })
+           !snapshot.plugins.contains(where: {
+               $0.pluginId == pendingUninstall.pluginId
+                   && $0.installedDirectory == pendingUninstall.installedDirectory
+                   && $0.canUninstall
+           })
         {
             pendingUninstallPlugin = nil
         }

@@ -310,3 +310,5 @@ plugin_install_error_limit = 설치가 차단됨: 아카이브가 크기 제한�
 plugin_install_error_manifest = 잘못된 플러그인 릴리스 메타데이터: { $detail }
 plugin_install_error_io = 플러그인 파일을 쓸 수 없습니다: { $detail }
 plugin_update_available = { $version } 업데이트 사용 가능
+crossmouse_installed_card_desc = 페어링된 macOS, Windows 및 Linux 데스크톱 간에 LAN으로 마우스와 키보드를 공유합니다.
+plugin_official_installed = 설치됨

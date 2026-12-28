@@ -749,9 +749,13 @@ impl AppShellCoordinator {
             .cancel_official_plugin_install(plugin_id)
     }
 
-    pub fn uninstall_official_plugin(&self, plugin_id: String) -> Result<(), UiError> {
+    pub fn uninstall_official_plugin(
+        &self,
+        plugin_id: String,
+        expected_directory: Option<String>,
+    ) -> Result<(), UiError> {
         self.require_host()?
-            .uninstall_official_plugin(plugin_id)
+            .uninstall_official_plugin(plugin_id, expected_directory)
             .map(|_| ())
     }
 

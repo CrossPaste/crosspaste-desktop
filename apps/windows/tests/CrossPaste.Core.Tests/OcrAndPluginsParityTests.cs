@@ -478,7 +478,7 @@ public sealed class OcrAndPluginsParityTests
                 PluginForConsent: consentPlugin);
         };
         host.OnCancelOfficialPluginInstall = pluginId => cancelCalledTcs.TrySetResult(pluginId);
-        host.OnUninstallOfficialPlugin = pluginId =>
+        host.OnUninstallOfficialPlugin = (pluginId, _) =>
         {
             uninstallCalledTcs.TrySetResult(pluginId);
             return new PluginListSnapshot(5, host.StoredPluginsDirectory, Array.Empty<PluginItemViewModel>());

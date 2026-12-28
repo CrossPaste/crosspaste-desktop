@@ -146,7 +146,10 @@ extension AppHostProtocol {
 
     public func cancelOfficialPluginInstall(pluginId: String) throws {}
 
-    public func uninstallOfficialPlugin(pluginId: String) throws -> PluginListSnapshot {
+    public func uninstallOfficialPlugin(
+        pluginId: String,
+        expectedDirectory: String?
+    ) throws -> PluginListSnapshot {
         PluginListSnapshot(revision: 0, pluginsDirectory: "", plugins: [])
     }
 }

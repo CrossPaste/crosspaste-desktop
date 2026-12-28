@@ -104,7 +104,10 @@ impl MainWindowController {
                     .plugins
                     .borrow()
                     .official_plugin(&pending.plugin_id)
-                    .is_some_and(|item| item.can_uninstall)
+                    .is_some_and(|item| {
+                        item.can_uninstall
+                            && item.installed_directory == pending.installed_directory
+                    })
         );
         if should_dismiss_uninstall {
             self.close_app_modal();

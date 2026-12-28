@@ -751,13 +751,17 @@ impl MainWindowController {
         });
     }
 
-    pub fn spawn_uninstall_official_plugin(&self, plugin_id: String) {
+    pub fn spawn_uninstall_official_plugin(
+        &self,
+        plugin_id: String,
+        expected_directory: Option<String>,
+    ) {
         if !self.shell.is_host_running() {
             return;
         }
         let shell = self.shell.clone();
         std::thread::spawn(move || {
-            if let Err(err) = shell.uninstall_official_plugin(plugin_id) {
+            if let Err(err) = shell.uninstall_official_plugin(plugin_id, expected_directory) {
                 tracing::warn!(%err, "Failed to uninstall official plugin");
             }
         });
@@ -804,7 +808,8 @@ impl MainWindowController {
                     self.spawn_restart_service_plugin(dir);
                 }
             }
-            OfficialPluginAction::Busy
+            OfficialPluginAction::Installed
+            | OfficialPluginAction::Busy
             | OfficialPluginAction::Starting
             | OfficialPluginAction::Incompatible => {}
         }

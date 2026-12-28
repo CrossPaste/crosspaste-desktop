@@ -310,3 +310,5 @@ plugin_install_error_limit = Installation blockiert: Archiv überschreitet die G
 plugin_install_error_manifest = Ungültige Plugin-Release-Metadaten: { $detail }
 plugin_install_error_io = Plugin-Dateien konnten nicht geschrieben werden: { $detail }
 plugin_update_available = Update { $version } verfügbar
+crossmouse_installed_card_desc = Teilen Sie Maus und Tastatur im LAN zwischen gekoppelten macOS-, Windows- und Linux-Desktops.
+plugin_official_installed = Installiert

@@ -1030,6 +1030,13 @@ pub async fn install_staged_plugin_atomically(
     };
 
     let was_upgrade = existing_plugin.is_some();
+    if !was_upgrade && target_exists {
+        return Err(PluginInstallError::Io(format!(
+            "refusing to overwrite existing directory '{}' because it is not recognized as plugin '{}'",
+            target_dir.display(),
+            new_manifest.id
+        )));
+    }
     let was_enabled = existing_plugin.as_ref().is_some_and(|p| p.enabled);
     let previous_manifest = existing_plugin.as_ref().and_then(|p| p.manifest.clone());
 
@@ -1086,13 +1093,34 @@ pub async fn install_staged_plugin_atomically(
         )
         .await
     {
-        tracing::warn!(%err, plugin_id = %new_manifest.id, "Failed to persist official plugin state after swap");
-        // Keep plugin installed on disk, but reload & resume supervisor cleanly.
+        tracing::warn!(%err, plugin_id = %new_manifest.id, "Failed to persist official plugin state after swap; rolling back disk files");
+        if let Some(backup) = backup_to_delete {
+            let aborted_dir = plugins_dir.join(format!("{TRASH_DIR_PREFIX}{}", Uuid::new_v4()));
+            match rename_with_retry(&target_dir, &aborted_dir) {
+                Ok(()) => {
+                    if let Err(restore_err) = rename_with_retry(&backup, &target_dir) {
+                        tracing::error!(
+                            %restore_err,
+                            backup = %backup.display(),
+                            "Failed to restore backup directory after SQLite persistence failure"
+                        );
+                    } else {
+                        let _ = fs::remove_dir_all(&aborted_dir);
+                    }
+                }
+                Err(move_err) => {
+                    tracing::error!(
+                        %move_err,
+                        backup = %backup.display(),
+                        "Failed to move new plugin directory aside during SQLite rollback"
+                    );
+                }
+            }
+        } else {
+            let _ = fs::remove_dir_all(&target_dir);
+        }
         let _ = repository.reload().await;
         supervisor.resume_directory(&target_dir).await;
-        if let Some(backup) = backup_to_delete {
-            let _ = fs::remove_dir_all(&backup);
-        }
         return Err(PluginInstallError::Io(err));
     }
 
@@ -1148,10 +1176,16 @@ fn swap_directory_with_rollback(
 }
 
 /// Stops, unregisters, and atomically removes an installed plugin directory by `plugin_id`.
+///
+/// When `expected_directory` is provided, verifies after rescanning that the active plugin still
+/// lives at that exact directory so a stale or duplicate-ID selection can never delete a different
+/// copy. Preserves the moved trash directory until the SQLite state deletion commits, restoring
+/// the directory on database failure.
 pub async fn uninstall_plugin_by_id(
     repository: &PluginRepository,
     supervisor: &ServicePluginSupervisor,
     plugin_id: &str,
+    expected_directory: Option<&Path>,
 ) -> Result<Vec<LocalPlugin>, PluginInstallError> {
     let plugins_dir = repository.plugins_directory();
     let scanned = repository.reload().await;
@@ -1163,6 +1197,14 @@ pub async fn uninstall_plugin_by_id(
     };
 
     let target_dir = existing.directory.clone();
+    if let Some(expected) = expected_directory
+        && target_dir != expected
+    {
+        return Err(PluginInstallError::NotInstalled(format!(
+            "{plugin_id} at '{}'",
+            expected.display()
+        )));
+    }
     if !is_inside(&target_dir, &plugins_dir) {
         return Err(PluginInstallError::UnsafeArchive(
             "refusing to uninstall directory outside plugins root".to_owned(),
@@ -1180,18 +1222,29 @@ pub async fn uninstall_plugin_by_id(
         .pause_directory(&target_dir, ShutdownReason::Disabled)
         .await;
 
-    // Move out of live visibility first (atomic on same mount), then remove recursively.
+    // Move out of live visibility first (atomic on same mount), keeping trash intact until SQLite
+    // deletion commits so we can cleanly restore on DB failure.
     let trash_dir = plugins_dir.join(format!("{TRASH_DIR_PREFIX}{}", Uuid::new_v4()));
     if let Err(err) = rename_with_retry(&target_dir, &trash_dir) {
         supervisor.resume_directory(&target_dir).await;
         return Err(err);
     }
 
-    let _ = fs::remove_dir_all(&trash_dir);
     if let Err(err) = repository.delete_plugin_state(plugin_id).await {
-        tracing::warn!(%err, plugin_id, "Failed to remove SQLite state for uninstalled plugin");
+        tracing::warn!(%err, plugin_id, "Failed to remove SQLite state for uninstalled plugin; restoring directory");
+        if let Err(restore_err) = rename_with_retry(&trash_dir, &target_dir) {
+            tracing::error!(
+                %restore_err,
+                trash = %trash_dir.display(),
+                "Failed to restore plugin directory after SQLite uninstall failure"
+            );
+        }
+        let _ = repository.reload().await;
+        supervisor.resume_directory(&target_dir).await;
+        return Err(PluginInstallError::Io(err));
     }
 
+    let _ = fs::remove_dir_all(&trash_dir);
     let updated = repository.reload().await;
     supervisor.resume_directory(&target_dir).await;
     Ok(updated)
@@ -1570,12 +1623,245 @@ mod tests {
         assert!(!repo.current_plugins()[0].enabled);
 
         // 4. Uninstall -> directory and SQLite state cleanly removed
-        let after_uninstall = uninstall_plugin_by_id(&repo, &supervisor, "com.crosspaste.mouse")
-            .await
-            .unwrap();
+        let after_uninstall = uninstall_plugin_by_id(
+            &repo,
+            &supervisor,
+            "com.crosspaste.mouse",
+            Some(&outcome3.directory),
+        )
+        .await
+        .unwrap();
         assert!(after_uninstall.is_empty());
         assert!(!outcome3.directory.exists());
         assert!(dao.get_all().unwrap().is_empty());
         assert!(dao.get_all_approvals().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fresh_install_refuses_to_overwrite_unrelated_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let dao = Arc::new(PluginStateDao::new(db));
+        let provider = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let env = test_env(Platform::MACOS, "aarch64", "3.0.1");
+        let repo = Arc::new(PluginRepository::with_requirement_checker(
+            env.clone(),
+            dao,
+            provider.clone(),
+            Arc::new(|_| Vec::new()),
+        ));
+        let supervisor = Arc::new(ServicePluginSupervisor::new(
+            repo.clone(),
+            Arc::new(PluginSessionRegistry::new()),
+            provider,
+        ));
+
+        let plugins_dir = repo.plugins_directory();
+        let foreign_dir = plugins_dir.join("com.crosspaste.mouse");
+        fs::create_dir_all(&foreign_dir).unwrap();
+        let marker = foreign_dir.join("user-notes.txt");
+        fs::write(&marker, b"keep-me").unwrap();
+
+        let staging = create_staging_dir(&plugins_dir).unwrap();
+        let extract = staging.join("extract");
+        fs::create_dir_all(extract.join("CrossMouse.app/Contents/MacOS")).unwrap();
+        fs::write(
+            extract.join("CrossMouse.app/Contents/MacOS/crossmouse"),
+            b"bin",
+        )
+        .unwrap();
+        let manifest_json = r#"{
+            "id": "com.crosspaste.mouse",
+            "version": "0.1.0",
+            "minAppVersion": "3.0.1",
+            "name": { "en": "CrossMouse" },
+            "runtime": "service",
+            "capabilities": ["devices.read"],
+            "platforms": { "macos": { "command": ["./CrossMouse.app/Contents/MacOS/crossmouse"] } }
+        }"#;
+        fs::write(extract.join(MANIFEST_FILE_NAME), manifest_json).unwrap();
+        let release = ReleaseManifest {
+            schema_version: 1,
+            plugin_id: "com.crosspaste.mouse".to_owned(),
+            version: "0.1.0".to_owned(),
+            min_app_version: Some("3.0.1".to_owned()),
+            runtime: "service".to_owned(),
+            checksums_file: None,
+            name: Default::default(),
+            description: Default::default(),
+            artifacts: vec![ReleaseArtifact {
+                os: "macos".to_owned(),
+                arch: vec!["arm64".to_owned(), "x64".to_owned()],
+                filename: "crossmouse-0.1.0-macos-universal.zip".to_owned(),
+                archive_format: "zip".to_owned(),
+                size_bytes: 123,
+                sha256: "a".repeat(64),
+                url: None,
+                command: vec!["./CrossMouse.app/Contents/MacOS/crossmouse".to_owned()],
+                signed: true,
+                notarized: true,
+            }],
+        };
+        let parsed =
+            validate_extracted_plugin(&extract, &release, &release.artifacts[0], &env).unwrap();
+
+        let err = install_staged_plugin_atomically(&repo, &supervisor, &extract, parsed)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginInstallError::Io(_)));
+        assert_eq!(fs::read(&marker).unwrap(), b"keep-me");
+        let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[tokio::test]
+    async fn sqlite_failures_roll_back_install_upgrade_and_uninstall_and_reject_mismatched_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let dao = Arc::new(PluginStateDao::new(db.clone()));
+        let provider = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let env = test_env(Platform::MACOS, "aarch64", "3.0.1");
+        let repo = Arc::new(PluginRepository::with_requirement_checker(
+            env.clone(),
+            dao.clone(),
+            provider.clone(),
+            Arc::new(|_| Vec::new()),
+        ));
+        let supervisor = Arc::new(ServicePluginSupervisor::new(
+            repo.clone(),
+            Arc::new(PluginSessionRegistry::new()),
+            provider,
+        ));
+        let plugins_dir = repo.plugins_directory();
+
+        let make_staged = |version: &str| {
+            let staging = create_staging_dir(&plugins_dir).unwrap();
+            let extract = staging.join("extract");
+            fs::create_dir_all(extract.join("CrossMouse.app/Contents/MacOS")).unwrap();
+            fs::write(
+                extract.join("CrossMouse.app/Contents/MacOS/crossmouse"),
+                version.as_bytes(),
+            )
+            .unwrap();
+            let manifest_json = format!(
+                r#"{{
+                    "id": "com.crosspaste.mouse",
+                    "version": "{version}",
+                    "minAppVersion": "3.0.1",
+                    "name": {{ "en": "CrossMouse" }},
+                    "runtime": "service",
+                    "capabilities": ["devices.read"],
+                    "platforms": {{ "macos": {{ "command": ["./CrossMouse.app/Contents/MacOS/crossmouse"] }} }}
+                }}"#
+            );
+            fs::write(extract.join(MANIFEST_FILE_NAME), manifest_json).unwrap();
+            let release = ReleaseManifest {
+                schema_version: 1,
+                plugin_id: "com.crosspaste.mouse".to_owned(),
+                version: version.to_owned(),
+                min_app_version: Some("3.0.1".to_owned()),
+                runtime: "service".to_owned(),
+                checksums_file: None,
+                name: Default::default(),
+                description: Default::default(),
+                artifacts: vec![ReleaseArtifact {
+                    os: "macos".to_owned(),
+                    arch: vec!["arm64".to_owned(), "x64".to_owned()],
+                    filename: format!("crossmouse-{version}-macos-universal.zip"),
+                    archive_format: "zip".to_owned(),
+                    size_bytes: 123,
+                    sha256: "a".repeat(64),
+                    url: None,
+                    command: vec!["./CrossMouse.app/Contents/MacOS/crossmouse".to_owned()],
+                    signed: true,
+                    notarized: true,
+                }],
+            };
+            let parsed =
+                validate_extracted_plugin(&extract, &release, &release.artifacts[0], &env).unwrap();
+            (staging, extract, parsed)
+        };
+
+        // Install and enable v0.1.0 cleanly.
+        let (s1, e1, m1) = make_staged("0.1.0");
+        let out1 = install_staged_plugin_atomically(&repo, &supervisor, &e1, m1.clone())
+            .await
+            .unwrap();
+        let _ = fs::remove_dir_all(&s1);
+        let approval1 = PluginEnableApproval::from_manifest(&m1);
+        repo.set_enabled(&out1.directory, true, Some(&approval1))
+            .await;
+
+        // Inject SQLite failure on PluginStateEntity write -> upgrade to v0.2.0 must restore v0.1.0!
+        db.connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_state_insert BEFORE INSERT ON PluginStateEntity \
+                 BEGIN SELECT RAISE(ABORT, 'injected persist failure'); END; \
+                 CREATE TRIGGER fail_state_update BEFORE UPDATE ON PluginStateEntity \
+                 BEGIN SELECT RAISE(ABORT, 'injected persist failure'); END;",
+            )
+            .unwrap();
+
+        let (s2, e2, m2) = make_staged("0.2.0");
+        let err = install_staged_plugin_atomically(&repo, &supervisor, &e2, m2)
+            .await
+            .unwrap_err();
+        let _ = fs::remove_dir_all(&s2);
+        assert!(matches!(err, PluginInstallError::Io(_)));
+        let restored = repo.reload().await;
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].manifest.as_ref().unwrap().version, "0.1.0");
+        assert!(restored[0].enabled);
+
+        db.connection()
+            .execute_batch("DROP TRIGGER fail_state_insert; DROP TRIGGER fail_state_update;")
+            .unwrap();
+
+        // Duplicate-ID copy in another folder: requesting uninstall with the duplicate's path
+        // must NOT remove the primary installation.
+        let dup_dir = plugins_dir.join("zzz-crossmouse-dup");
+        fs::create_dir_all(dup_dir.join("CrossMouse.app/Contents/MacOS")).unwrap();
+        fs::write(
+            dup_dir.join("CrossMouse.app/Contents/MacOS/crossmouse"),
+            b"dup",
+        )
+        .unwrap();
+        fs::copy(
+            out1.directory.join(MANIFEST_FILE_NAME),
+            dup_dir.join(MANIFEST_FILE_NAME),
+        )
+        .unwrap();
+        let dup_err =
+            uninstall_plugin_by_id(&repo, &supervisor, "com.crosspaste.mouse", Some(&dup_dir))
+                .await
+                .unwrap_err();
+        assert!(matches!(dup_err, PluginInstallError::NotInstalled(_)));
+        assert!(out1.directory.is_dir());
+        let _ = fs::remove_dir_all(&dup_dir);
+
+        // Inject SQLite failure on PluginStateEntity delete -> uninstall must restore the directory
+        // and return Err instead of succeeding with stale DB rows.
+        db.connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_state_delete BEFORE DELETE ON PluginStateEntity \
+                 BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END;",
+            )
+            .unwrap();
+
+        let del_err = uninstall_plugin_by_id(
+            &repo,
+            &supervisor,
+            "com.crosspaste.mouse",
+            Some(&out1.directory),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(del_err, PluginInstallError::Io(_)));
+        assert!(out1.directory.is_dir());
+        assert_eq!(repo.reload().await.len(), 1);
+        assert!(!dao.get_all().unwrap().is_empty());
+
+        db.connection()
+            .execute_batch("DROP TRIGGER fail_state_delete;")
+            .unwrap();
     }
 }

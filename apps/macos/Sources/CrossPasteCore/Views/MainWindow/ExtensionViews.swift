@@ -1361,7 +1361,14 @@ public struct PluginsExtensionView: View {
                 handleToggle(plugin: plugin, enabled: !plugin.enabled)
             }
 
-            let official = pluginsStore.officialPlugin(for: plugin.id)
+            let official: OfficialPluginViewModel? = {
+                guard let candidate = pluginsStore.officialPlugin(for: plugin.id),
+                      candidate.installedDirectory == plugin.directoryPath
+                else {
+                    return nil
+                }
+                return candidate
+            }()
             if let official, official.hasUpdate, official.action == .update {
                 Button {
                     pluginsStore.installOrUpdateOfficialPlugin(pluginId: official.pluginId)
@@ -1610,7 +1617,10 @@ public struct PluginsExtensionView: View {
                         title: localeStore.t("plugin_official_uninstall"),
                         type: .filled
                     ) {
-                        pluginsStore.uninstallOfficialPlugin(pluginId: official.pluginId)
+                        pluginsStore.uninstallOfficialPlugin(
+                            pluginId: official.pluginId,
+                            expectedDirectory: official.installedDirectory
+                        )
                     }
                 }
             }

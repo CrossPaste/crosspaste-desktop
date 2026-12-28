@@ -318,7 +318,11 @@ struct CrossMouseDevicesBannerCard: View {
                                 .background(Capsule().fill(theme.primary))
                         }
                         .buttonStyle(.plain)
-                        .disabled(official?.action == .incompatible)
+                        .disabled(
+                            official?.action == .incompatible
+                                || official?.action == .installed
+                                || official?.action == .starting
+                        )
                     }
                 }
             }
@@ -387,6 +391,7 @@ struct CrossMouseOfficialPluginSection: View {
         let isBusy = item.action == .busy
         let isStarting = item.action == .starting
         let isIncompatible = item.action == .incompatible
+        let isNonActionable = isIncompatible || item.action == .installed
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: CrossPasteUISize.medium) {
@@ -452,20 +457,20 @@ struct CrossMouseOfficialPluginSection: View {
                         Text(item.primaryActionLabel)
                             .font(theme.font(size: 12.5, weight: .semibold))
                             .foregroundStyle(
-                                isIncompatible ? theme.onSurfaceVariant : theme.onPrimary
+                                isNonActionable ? theme.onSurfaceVariant : theme.onPrimary
                             )
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
                             .background(
                                 Capsule().fill(
-                                    isIncompatible
+                                    isNonActionable
                                         ? theme.onSurface.opacity(0.10)
                                         : theme.primary
                                 )
                             )
                     }
                     .buttonStyle(.plain)
-                    .disabled(isIncompatible)
+                    .disabled(isNonActionable)
                 }
             }
 

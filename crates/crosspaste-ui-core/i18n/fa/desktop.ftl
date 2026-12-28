@@ -310,3 +310,5 @@ plugin_install_error_limit = نصب مسدود شد: حجم فایل فشرده 
 plugin_install_error_manifest = فراداده انتشار افزونه نامعتبر است: { $detail }
 plugin_install_error_io = نوشتن فایل‌های افزونه ممکن نشد: { $detail }
 plugin_update_available = نسخه { $version } در دسترس است
+crossmouse_installed_card_desc = ماوس و صفحه‌کلید خود را از طریق شبکه محلی بین رایانه‌های جفت‌شده macOS، Windows و Linux به اشتراک بگذارید.
+plugin_official_installed = نصب شده

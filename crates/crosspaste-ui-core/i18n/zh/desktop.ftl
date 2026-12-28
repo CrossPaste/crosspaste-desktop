@@ -310,3 +310,5 @@ plugin_install_error_limit = 已阻止安装：压缩包超出大小限制。
 plugin_install_error_manifest = 官方插件清单无效：{ $detail }
 plugin_install_error_io = 无法写入插件文件：{ $detail }
 plugin_update_available = 可更新至 { $version }
+crossmouse_installed_card_desc = 在已配对的 macOS、Windows 和 Linux 桌面设备间通过局域网共享一套键鼠。
+plugin_official_installed = 已安装

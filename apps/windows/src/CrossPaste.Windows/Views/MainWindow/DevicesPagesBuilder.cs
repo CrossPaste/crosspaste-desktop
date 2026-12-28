@@ -1689,7 +1689,8 @@ internal static class DevicesPagesBuilder
             }
 
             var isCtaEnabled = official is null
-                || (official.Action != OfficialPluginAction.Starting
+                || (official.Action != OfficialPluginAction.Installed
+                    && official.Action != OfficialPluginAction.Starting
                     && official.Action != OfficialPluginAction.Busy
                     && official.Action != OfficialPluginAction.Incompatible);
 

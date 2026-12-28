@@ -310,3 +310,5 @@ plugin_install_error_limit = Installation bloquée : l'archive dépasse les limi
 plugin_install_error_manifest = Métadonnées de version de l'extension invalides : { $detail }
 plugin_install_error_io = Impossible d'écrire les fichiers de l'extension : { $detail }
 plugin_update_available = Mise à jour { $version } disponible
+crossmouse_installed_card_desc = Partagez une souris et un clavier entre vos ordinateurs macOS, Windows et Linux jumelés sur le réseau local.
+plugin_official_installed = Installé

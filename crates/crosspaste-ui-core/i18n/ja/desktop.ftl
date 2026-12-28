@@ -310,3 +310,5 @@ plugin_install_error_limit = インストールをブロックしました: ア�
 plugin_install_error_manifest = プラグインのリリース情報が無効です: { $detail }
 plugin_install_error_io = プラグインファイルを書き込めませんでした: { $detail }
 plugin_update_available = 更新 { $version } が利用可能です
+crossmouse_installed_card_desc = ペアリング済みの macOS、Windows、Linux デスクトップ間で LAN 経由でマウスとキーボードを共有します。
+plugin_official_installed = インストール済み

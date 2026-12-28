@@ -477,8 +477,10 @@ public sealed class PluginsStore : IDisposable
 
     /// <summary>
     /// Stops, deletes, and cleans up an installed official plugin off the UI thread.
+    /// When <paramref name="expectedDirectory"/> is supplied, verifies after rescanning that the
+    /// active installation still matches that directory.
     /// </summary>
-    public void UninstallOfficialPlugin(string pluginId)
+    public void UninstallOfficialPlugin(string pluginId, string? expectedDirectory = null)
     {
         var host = _host;
         if (host is null || string.IsNullOrWhiteSpace(pluginId))
@@ -500,7 +502,7 @@ public sealed class PluginsStore : IDisposable
 
                 try
                 {
-                    snapshot = host.UninstallOfficialPlugin(pluginId);
+                    snapshot = host.UninstallOfficialPlugin(pluginId, expectedDirectory);
                 }
                 catch
                 {
@@ -566,6 +568,7 @@ public sealed class PluginsStore : IDisposable
                     RestartServicePlugin(item.InstalledDirectory);
                 }
                 break;
+            case OfficialPluginAction.Installed:
             case OfficialPluginAction.Starting:
             case OfficialPluginAction.Busy:
             case OfficialPluginAction.Incompatible:

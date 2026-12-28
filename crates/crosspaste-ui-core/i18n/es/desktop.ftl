@@ -310,3 +310,5 @@ plugin_install_error_limit = Instalación bloqueada: el archivo superó los lím
 plugin_install_error_manifest = Metadatos de versión del complemento no válidos: { $detail }
 plugin_install_error_io = No se pudieron escribir los archivos del complemento: { $detail }
 plugin_update_available = Actualización { $version } disponible
+crossmouse_installed_card_desc = Comparte un ratón y teclado entre equipos macOS, Windows y Linux vinculados por LAN.
+plugin_official_installed = Instalado

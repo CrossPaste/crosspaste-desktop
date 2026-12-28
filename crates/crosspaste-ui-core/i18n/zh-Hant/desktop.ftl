@@ -310,3 +310,5 @@ plugin_install_error_limit = 已封鎖安裝：壓縮檔超出大小上限。
 plugin_install_error_manifest = 官方外掛清單無效：{ $detail }
 plugin_install_error_io = 無法寫入外掛檔案：{ $detail }
 plugin_update_available = 可更新至 { $version }
+crossmouse_installed_card_desc = 在已配對的 macOS、Windows 與 Linux 桌面裝置間透過區域網路共用一套鍵鼠。
+plugin_official_installed = 已安裝

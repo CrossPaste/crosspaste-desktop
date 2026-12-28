@@ -128,7 +128,8 @@ fn build_plugin_row(ctrl: &Rc<MainWindowController>, plugin: PluginItemViewModel
     let official = plugin
         .id
         .as_deref()
-        .and_then(|id| ctrl.stores.plugins.borrow().official_plugin(id).cloned());
+        .and_then(|id| ctrl.stores.plugins.borrow().official_plugin(id).cloned())
+        .filter(|o| o.installed_directory.as_deref() == Some(plugin.directory_path.as_str()));
     let show_update_pill = official
         .as_ref()
         .is_some_and(|o| o.has_update && o.action == OfficialPluginAction::Update);
@@ -486,9 +487,10 @@ pub fn build_uninstall_official_plugin_modal(
     {
         let c = ctrl.clone();
         let pid = official.plugin_id.clone();
+        let expected_dir = official.installed_directory.clone();
         uninstall_btn.connect_clicked(move |_| {
             c.close_app_modal();
-            c.spawn_uninstall_official_plugin(pid.clone());
+            c.spawn_uninstall_official_plugin(pid.clone(), expected_dir.clone());
         });
     }
 
@@ -605,9 +607,14 @@ pub fn build_crossmouse_devices_banner(ctrl: &Rc<MainWindowController>) -> Optio
     let is_retry = official
         .as_ref()
         .is_some_and(|o| o.action == OfficialPluginAction::Retry);
-    let is_incompatible = official
-        .as_ref()
-        .is_some_and(|o| o.action == OfficialPluginAction::Incompatible);
+    let is_incompatible = official.as_ref().is_some_and(|o| {
+        matches!(
+            o.action,
+            OfficialPluginAction::Incompatible
+                | OfficialPluginAction::Installed
+                | OfficialPluginAction::Starting
+        )
+    });
     let palette = ctrl.palette.get();
 
     let title_text = ctrl.translate(if is_owned {
@@ -804,6 +811,7 @@ fn build_official_plugin_row(
     let is_busy = item.action == OfficialPluginAction::Busy;
     let is_starting = item.action == OfficialPluginAction::Starting;
     let is_incompatible = item.action == OfficialPluginAction::Incompatible;
+    let is_non_actionable = is_incompatible || item.action == OfficialPluginAction::Installed;
 
     let outer = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     outer.add_css_class("cp-setting-row");
@@ -879,7 +887,7 @@ fn build_official_plugin_row(
         let cta_btn = gtk4::Button::with_label(&item.primary_action_label);
         cta_btn.add_css_class("cp-primary-btn");
         cta_btn.set_valign(gtk4::Align::Center);
-        cta_btn.set_sensitive(!is_incompatible);
+        cta_btn.set_sensitive(!is_non_actionable);
         {
             let c = ctrl.clone();
             let item_c = item.clone();

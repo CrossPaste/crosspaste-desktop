@@ -802,8 +802,12 @@ impl AppHost {
     pub fn uninstall_official_plugin(
         &self,
         plugin_id: String,
+        expected_directory: Option<String>,
     ) -> Result<PluginListSnapshot, CrossPasteError> {
-        Ok(self.inner.uninstall_official_plugin(plugin_id)?.into())
+        Ok(self
+            .inner
+            .uninstall_official_plugin(plugin_id, expected_directory)?
+            .into())
     }
 
     pub fn consume_dropped_content(

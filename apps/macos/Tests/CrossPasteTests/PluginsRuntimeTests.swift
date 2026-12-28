@@ -574,7 +574,10 @@ private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
         defer { lock.unlock() }
         lastCancelledOfficialPluginId = pluginId
     }
-    func uninstallOfficialPlugin(pluginId: String) throws -> PluginListSnapshot {
+    func uninstallOfficialPlugin(
+        pluginId: String,
+        expectedDirectory: String?
+    ) throws -> PluginListSnapshot {
         lock.lock()
         defer { lock.unlock() }
         lastUninstalledOfficialPluginId = pluginId

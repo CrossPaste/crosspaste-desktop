@@ -362,7 +362,14 @@ internal sealed partial class PluginsPageView : Grid
         Grid.SetColumn(textStack, 1);
         grid.Children.Add(textStack);
 
-        var official = _pluginsStore.OfficialPlugin(plugin.Id);
+        var officialCandidate = _pluginsStore.OfficialPlugin(plugin.Id);
+        var official = officialCandidate is not null
+            && string.Equals(
+                officialCandidate.InstalledDirectory,
+                plugin.DirectoryPath,
+                StringComparison.Ordinal)
+            ? officialCandidate
+            : null;
         var showUpdateBtn = official is not null
             && official.HasUpdate
             && official.Action == OfficialPluginAction.Update;
@@ -505,7 +512,8 @@ internal sealed partial class PluginsPageView : Grid
             or OfficialPluginInstallPhase.Verifying
             or OfficialPluginInstallPhase.Installing;
         var isFailed = item.InstallPhase == OfficialPluginInstallPhase.Failed;
-        var isActionEnabled = item.Action is not OfficialPluginAction.Starting
+        var isActionEnabled = item.Action is not OfficialPluginAction.Installed
+            and not OfficialPluginAction.Starting
             and not OfficialPluginAction.Busy
             and not OfficialPluginAction.Incompatible;
 

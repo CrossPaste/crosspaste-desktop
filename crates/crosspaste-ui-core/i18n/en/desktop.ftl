@@ -310,3 +310,5 @@ plugin_install_error_limit = Installation blocked: archive exceeded size limits.
 plugin_install_error_manifest = Invalid plugin release metadata: { $detail }
 plugin_install_error_io = Could not write plugin files: { $detail }
 plugin_update_available = Update { $version } available
+crossmouse_installed_card_desc = Share one mouse & keyboard across paired macOS, Windows, and Linux desktops over LAN.
+plugin_official_installed = Installed

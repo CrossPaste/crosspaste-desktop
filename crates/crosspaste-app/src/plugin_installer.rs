@@ -70,7 +70,9 @@ pub struct OfficialPluginCatalogRecord {
     pub plugin_id: String,
     pub manifest_url: String,
     pub manifest: ReleaseManifest,
-    pub raw_manifest_bytes: Vec<u8>,
+    /// Exact raw bytes fetched from a standalone `release-manifest.json` endpoint (`None` for
+    /// inline-only catalog entries that did not carry a standalone `manifestUrl`).
+    pub raw_manifest_bytes: Option<Vec<u8>>,
     pub matched_artifact: Result<MatchedReleaseArtifact, PluginProblem>,
 }
 
@@ -504,6 +506,7 @@ pub struct OfficialPluginManager {
     state: Mutex<OfficialPluginManagerSnapshot>,
     state_tx: watch::Sender<OfficialPluginManagerSnapshot>,
     active_cancels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    stale_cleanup: tokio::sync::OnceCell<()>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -542,6 +545,7 @@ impl OfficialPluginManager {
             state: Mutex::new(initial),
             state_tx,
             active_cancels: Arc::new(Mutex::new(HashMap::new())),
+            stale_cleanup: tokio::sync::OnceCell::new(),
             shutdown_tx,
         })
     }
@@ -698,7 +702,11 @@ impl OfficialPluginManager {
 
     /// Stops any running service instance for `plugin_id`, removes its directory and SQLite
     /// state, and reloads [`PluginRepository`].
-    pub async fn uninstall(&self, plugin_id: &str) -> Result<Vec<LocalPlugin>, PluginInstallError> {
+    pub async fn uninstall(
+        &self,
+        plugin_id: &str,
+        expected_directory: Option<&Path>,
+    ) -> Result<Vec<LocalPlugin>, PluginInstallError> {
         {
             let active = self
                 .active_cancels
@@ -709,7 +717,13 @@ impl OfficialPluginManager {
             }
         }
 
-        let updated = uninstall_plugin_by_id(&self.repository, &self.supervisor, plugin_id).await?;
+        let updated = uninstall_plugin_by_id(
+            &self.repository,
+            &self.supervisor,
+            plugin_id,
+            expected_directory,
+        )
+        .await?;
         self.mutate_state(|s| {
             s.operations.remove(plugin_id);
         });
@@ -732,7 +746,17 @@ impl OfficialPluginManager {
         );
 
         let plugins_dir = self.repository.plugins_directory();
-        cleanup_stale_installer_dirs(&plugins_dir);
+        // Run stale staging/trash cleanup strictly once before any install allocates a live
+        // staging directory, preventing concurrent installs of different plugins from deleting
+        // each other's active `archive.part` directories.
+        self.stale_cleanup
+            .get_or_init(|| {
+                let dir = plugins_dir.clone();
+                async move {
+                    cleanup_stale_installer_dirs(&dir);
+                }
+            })
+            .await;
 
         // Always fetch fresh manifest metadata before downloading so installs/updates never use
         // stale URLs or stale checksums.
@@ -771,12 +795,18 @@ impl OfficialPluginManager {
             })?;
             let sums = parse_sha256sums(sums_text)
                 .map_err(|e| PluginInstallError::ManifestInvalid(e.to_string()))?;
-            let manifest_filename = url::Url::parse(&record.manifest_url)
-                .ok()
-                .and_then(|u| u.path_segments()?.next_back().map(str::to_owned));
+            let (raw_manifest_bytes, manifest_filename) = match &record.raw_manifest_bytes {
+                Some(bytes) => {
+                    let filename = url::Url::parse(&record.manifest_url)
+                        .ok()
+                        .and_then(|u| u.path_segments()?.next_back().map(str::to_owned));
+                    (bytes.as_slice(), filename)
+                }
+                None => (&[][..], None),
+            };
             verify_manifest_against_sha256sums(
                 &sums,
-                &record.raw_manifest_bytes,
+                raw_manifest_bytes,
                 manifest_filename.as_deref(),
                 &matched.artifact,
             )
@@ -916,29 +946,18 @@ impl OfficialPluginManager {
                     plugin_id: manifest.plugin_id.clone(),
                     manifest_url: self.catalog_url.clone(),
                     manifest,
-                    raw_manifest_bytes: raw_bytes,
+                    raw_manifest_bytes: Some(raw_bytes),
                     matched_artifact,
                 }])
             }
             ParsedCatalogDocument::CatalogIndex(index) => {
                 let mut records = Vec::with_capacity(index.plugins.len());
                 for entry in index.plugins {
-                    if let Some(inline) = entry.latest_manifest {
-                        let manifest_url = match entry.manifest_url.as_deref() {
-                            Some(rel) => resolve_safe_asset_url(&self.catalog_url, rel)
-                                .map_err(|e| PluginInstallError::ManifestInvalid(e.to_string()))?,
-                            None => self.catalog_url.clone(),
-                        };
-                        let raw_inline = serde_json::to_vec(&inline).unwrap_or_default();
-                        let matched_artifact = match_release_artifact(&inline, &manifest_url, env);
-                        records.push(OfficialPluginCatalogRecord {
-                            plugin_id: inline.plugin_id.clone(),
-                            manifest_url,
-                            manifest: inline,
-                            raw_manifest_bytes: raw_inline,
-                            matched_artifact,
-                        });
-                    } else if let Some(rel_url) = entry.manifest_url.as_deref() {
+                    if let Some(rel_url) = entry.manifest_url.as_deref() {
+                        // Always fetch the exact published manifest bytes when `manifestUrl` is
+                        // provided (even if `latestManifest` is also inlined) so `SHA256SUMS.txt`
+                        // digest verification checks the true wire bytes instead of a
+                        // re-serialized copy.
                         let resolved_url = resolve_safe_asset_url(&self.catalog_url, rel_url)
                             .map_err(|e| PluginInstallError::ManifestInvalid(e.to_string()))?;
                         let bytes = self
@@ -966,7 +985,17 @@ impl OfficialPluginManager {
                             plugin_id: manifest.plugin_id.clone(),
                             manifest_url: resolved_url,
                             manifest,
-                            raw_manifest_bytes: bytes,
+                            raw_manifest_bytes: Some(bytes),
+                            matched_artifact,
+                        });
+                    } else if let Some(inline) = entry.latest_manifest {
+                        let manifest_url = self.catalog_url.clone();
+                        let matched_artifact = match_release_artifact(&inline, &manifest_url, env);
+                        records.push(OfficialPluginCatalogRecord {
+                            plugin_id: inline.plugin_id.clone(),
+                            manifest_url,
+                            manifest: inline,
+                            raw_manifest_bytes: None,
                             matched_artifact,
                         });
                     }
@@ -1271,8 +1300,228 @@ mod tests {
         assert!(!out2.requires_enable_consent);
 
         // 4. Uninstall cleanly removes plugin
-        let remaining = manager.uninstall("com.crosspaste.mouse").await.unwrap();
+        let remaining = manager
+            .uninstall("com.crosspaste.mouse", Some(&out2.directory))
+            .await
+            .unwrap();
         assert!(remaining.is_empty());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn catalog_index_with_inline_and_manifest_url_verifies_published_bytes_and_supports_concurrent_installs()
+     {
+        let zip_a = Arc::new(make_service_plugin_zip("0.1.0", r#"["devices.read"]"#));
+        let (manifest_a_bytes, _) = make_release_manifest_and_sums("0.1.0", &zip_a);
+        // Pretty-print with extra indentation so re-serialization would produce a different digest.
+        let pretty_manifest_a = format!("  {}\n\n", String::from_utf8(manifest_a_bytes).unwrap());
+        let sha_a = sha256_hex(&zip_a);
+        let sums_a = format!(
+            "{}  release-manifest.json\n{sha_a}  crossmouse-0.1.0-universal.zip\n",
+            sha256_hex(pretty_manifest_a.as_bytes())
+        );
+
+        let zip_b_bytes = {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            {
+                let mut writer = zip::ZipWriter::new(&mut cursor);
+                let opts = zip::write::SimpleFileOptions::default();
+                let manifest = r#"{
+                    "id": "com.crosspaste.second",
+                    "version": "0.1.0",
+                    "minAppVersion": "3.0.1",
+                    "name": { "en": "Second Plugin" },
+                    "runtime": "service",
+                    "capabilities": [],
+                    "platforms": {
+                        "macos": { "command": ["./second"] },
+                        "windows": { "command": ["./second.exe"] },
+                        "linux": { "command": ["./second"] }
+                    }
+                }"#;
+                writer.start_file("manifest.json", opts).unwrap();
+                std::io::Write::write_all(&mut writer, manifest.as_bytes()).unwrap();
+                writer.start_file("second", opts).unwrap();
+                std::io::Write::write_all(&mut writer, b"#!/bin/sh\n").unwrap();
+                writer.start_file("second.exe", opts).unwrap();
+                std::io::Write::write_all(&mut writer, b"MZ").unwrap();
+                writer.finish().unwrap();
+            }
+            Arc::new(cursor.into_inner())
+        };
+        let sha_b = sha256_hex(&zip_b_bytes);
+        let manifest_b = serde_json::json!({
+            "schemaVersion": 1,
+            "pluginId": "com.crosspaste.second",
+            "version": "0.1.0",
+            "minAppVersion": "3.0.1",
+            "runtime": "service",
+            "artifacts": [
+                {
+                    "os": "macos",
+                    "arch": ["arm64", "x64"],
+                    "filename": "second-0.1.0.zip",
+                    "archiveFormat": "zip",
+                    "sizeBytes": zip_b_bytes.len(),
+                    "sha256": sha_b,
+                    "command": ["./second"]
+                },
+                {
+                    "os": "windows",
+                    "arch": ["x64", "arm64"],
+                    "filename": "second-0.1.0.zip",
+                    "archiveFormat": "zip",
+                    "sizeBytes": zip_b_bytes.len(),
+                    "sha256": sha_b,
+                    "command": ["./second.exe"]
+                },
+                {
+                    "os": "linux",
+                    "arch": ["x64", "arm64"],
+                    "filename": "second-0.1.0.zip",
+                    "archiveFormat": "zip",
+                    "sizeBytes": zip_b_bytes.len(),
+                    "sha256": sha_b,
+                    "command": ["./second"]
+                }
+            ]
+        });
+        let manifest_a_val: serde_json::Value = serde_json::from_str(&pretty_manifest_a).unwrap();
+        let catalog_json = Arc::new(
+            serde_json::to_string(&serde_json::json!({
+                "schemaVersion": 1,
+                "plugins": [
+                    {
+                        "pluginId": "com.crosspaste.mouse",
+                        "manifestUrl": "mouse/release-manifest.json",
+                        "latestManifest": manifest_a_val
+                    },
+                    {
+                        "pluginId": "com.crosspaste.second",
+                        "latestManifest": manifest_b
+                    }
+                ]
+            }))
+            .unwrap(),
+        );
+
+        let a_started = Arc::new(tokio::sync::Notify::new());
+        let release_a = Arc::new(tokio::sync::Notify::new());
+        let a_started_srv = a_started.clone();
+        let release_a_srv = release_a.clone();
+        let catalog_srv = catalog_json.clone();
+        let m_a_srv = Arc::new(pretty_manifest_a);
+        let sums_a_srv = Arc::new(sums_a);
+        let zip_a_srv = zip_a.clone();
+        let zip_b_srv = zip_b_bytes.clone();
+
+        let app = Router::new()
+            .route(
+                "/catalog.json",
+                get(move || {
+                    let body = (*catalog_srv).clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            )
+            .route(
+                "/mouse/release-manifest.json",
+                get(move || {
+                    let body = (*m_a_srv).clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            )
+            .route(
+                "/mouse/SHA256SUMS.txt",
+                get(move || {
+                    let body = (*sums_a_srv).clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            )
+            .route(
+                "/mouse/crossmouse-0.1.0-universal.zip",
+                get(move || {
+                    let started = a_started_srv.clone();
+                    let rel = release_a_srv.clone();
+                    let body = (*zip_a_srv).clone();
+                    async move {
+                        started.notify_one();
+                        rel.notified().await;
+                        (StatusCode::OK, body)
+                    }
+                }),
+            )
+            .route(
+                "/second-0.1.0.zip",
+                get(move || {
+                    let body = (*zip_b_srv).clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(ConfigManager::for_user_dir(
+            dir.path(),
+            AppConfig::default(),
+        ));
+        let dao = Arc::new(PluginStateDao::new(Arc::new(
+            Database::open_in_memory().unwrap(),
+        )));
+        let provider = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let env = PluginEnvironment::desktop_default(
+            Platform {
+                name: Platform::MACOS.to_owned(),
+                arch: "aarch64".to_owned(),
+                bit_mode: 64,
+                version: "15".to_owned(),
+            },
+            "3.0.1",
+        );
+        let repo = Arc::new(PluginRepository::with_requirement_checker(
+            env,
+            dao,
+            provider.clone(),
+            Arc::new(|_| Vec::new()),
+        ));
+        let supervisor = Arc::new(ServicePluginSupervisor::new(
+            repo.clone(),
+            Arc::new(PluginSessionRegistry::new()),
+            provider,
+        ));
+        let manager = OfficialPluginManager::with_transport(
+            format!("http://{addr}/catalog.json"),
+            Arc::new(HttpOfficialPluginTransport::new(cfg)),
+            repo.clone(),
+            supervisor,
+            PluginArchiveLimits::default(),
+        );
+
+        let mgr_a = manager.clone();
+        let task_a =
+            tokio::spawn(async move { mgr_a.install_or_update("com.crosspaste.mouse").await });
+        a_started.notified().await;
+
+        // While A is mid-download with an active staging dir, install B concurrently.
+        let out_b = manager
+            .install_or_update("com.crosspaste.second")
+            .await
+            .expect("concurrent install B must succeed");
+        assert_eq!(out_b.plugin_id, "com.crosspaste.second");
+
+        // Now let A finish — its staging directory must still be intact and its published
+        // release-manifest.json bytes must pass SHA256SUMS.txt verification!
+        release_a.notify_one();
+        let out_a = task_a
+            .await
+            .unwrap()
+            .expect("concurrent install A must succeed without losing its staging dir");
+        assert_eq!(out_a.plugin_id, "com.crosspaste.mouse");
 
         server.abort();
     }

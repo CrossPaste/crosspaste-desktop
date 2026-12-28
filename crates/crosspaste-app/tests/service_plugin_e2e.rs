@@ -734,7 +734,7 @@ done
     .expect("re-approved v0.3.0 service plugin did not reach Running state");
 
     manager
-        .uninstall(OFFICIAL_CROSSMOUSE_PLUGIN_ID)
+        .uninstall(OFFICIAL_CROSSMOUSE_PLUGIN_ID, Some(&plugin_dir))
         .await
         .expect("uninstall must succeed");
     assert!(!plugin_dir.exists(), "plugin directory must be removed");

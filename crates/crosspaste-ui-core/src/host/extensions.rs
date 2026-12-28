@@ -420,10 +420,12 @@ impl AppHost {
         svc.cancel_install(&plugin_id)
     }
 
-    /// Stops and removes an installed official plugin by `plugin_id`.
+    /// Stops and removes an installed official plugin by `plugin_id`, optionally checking that
+    /// the active directory still matches `expected_directory`.
     pub fn uninstall_official_plugin(
         &self,
         plugin_id: String,
+        expected_directory: Option<String>,
     ) -> Result<PluginListSnapshot, UiError> {
         let svc = self
             .official_plugins
@@ -431,6 +433,6 @@ impl AppHost {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
             .ok_or(UiError::HostStopped)?;
-        svc.uninstall(&plugin_id)
+        svc.uninstall(&plugin_id, expected_directory.as_deref())
     }
 }

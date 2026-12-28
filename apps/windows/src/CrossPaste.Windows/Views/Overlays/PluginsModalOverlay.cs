@@ -232,7 +232,12 @@ internal sealed partial class PluginsModalOverlay : Grid
         }
 
         var latest = _pluginsStore.OfficialPlugin(_pendingUninstallPlugin.PluginId);
-        if (latest is null || !latest.CanUninstall)
+        if (latest is null
+            || !latest.CanUninstall
+            || !string.Equals(
+                latest.InstalledDirectory,
+                _pendingUninstallPlugin.InstalledDirectory,
+                StringComparison.Ordinal))
         {
             Dismiss();
         }
@@ -590,8 +595,9 @@ internal sealed partial class PluginsModalOverlay : Grid
             () =>
             {
                 var pluginId = plugin.PluginId;
+                var expectedDirectory = plugin.InstalledDirectory;
                 Dismiss();
-                _pluginsStore.UninstallOfficialPlugin(pluginId);
+                _pluginsStore.UninstallOfficialPlugin(pluginId, expectedDirectory);
             });
 
         _primaryFocusTarget = cancelBtn.Button;

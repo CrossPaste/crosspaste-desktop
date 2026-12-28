@@ -69,6 +69,7 @@ pub enum OfficialPluginAction {
     Update,
     Enable,
     OpenSettings,
+    Installed,
     Starting,
     Restart,
     Busy,
@@ -477,7 +478,14 @@ impl OfficialPluginsService {
     }
 
     /// Stops and removes an installed official plugin by `plugin_id`.
-    pub fn uninstall(&self, plugin_id: &str) -> Result<PluginListSnapshot, UiError> {
+    ///
+    /// When `expected_directory` is supplied, verifies after rescanning that the active copy still
+    /// matches that directory before deleting files.
+    pub fn uninstall(
+        &self,
+        plugin_id: &str,
+        expected_directory: Option<&str>,
+    ) -> Result<PluginListSnapshot, UiError> {
         let active = self
             .lifecycle_gate
             .read()
@@ -489,7 +497,11 @@ impl OfficialPluginsService {
         let display_name = self.display_name_for_plugin(plugin_id);
         let manager = self.manager.clone();
         let pid = plugin_id.to_owned();
-        match self.runtime.block_on(manager.uninstall(&pid)) {
+        let expected_path = expected_directory.map(std::path::PathBuf::from);
+        match self
+            .runtime
+            .block_on(manager.uninstall(&pid, expected_path.as_deref()))
+        {
             Ok(_) => {
                 let refreshed = self.plugins.reload()?;
                 let title = self.localization.translate(
@@ -665,7 +677,7 @@ fn build_official_plugin_item(
 
     let description = if is_crossmouse {
         if installed {
-            localization.translate("crossmouse_discovery_card_desc", &[])
+            localization.translate("crossmouse_installed_card_desc", &[])
         } else {
             localization.translate(
                 if is_owned_crossmouse {
@@ -872,8 +884,8 @@ fn build_official_plugin_item(
                     )
                 } else {
                     (
-                        OfficialPluginAction::OpenSettings,
-                        localization.translate("plugin_open_settings", &[]),
+                        OfficialPluginAction::Installed,
+                        localization.translate("plugin_official_installed", &[]),
                         Some(local.status_text.clone()),
                         None,
                         None,
@@ -1092,7 +1104,7 @@ mod tests {
                 description: Default::default(),
                 artifacts: vec![],
             },
-            raw_manifest_bytes: Vec::new(),
+            raw_manifest_bytes: None,
             matched_artifact: matched,
         }
     }
@@ -1201,7 +1213,7 @@ mod tests {
         assert_eq!(s4.plugins[0].action, OfficialPluginAction::Enable);
         assert!(s4.plugins[0].can_uninstall);
 
-        // 5. Installed enabled running with settings UI -> OpenSettings
+        // 5. Installed enabled running with settings UI -> OpenSettings + neutral installed copy
         let running_local = PluginListSnapshot {
             revision: 3,
             plugins_directory: "/tmp/plugins".to_owned(),
@@ -1210,6 +1222,25 @@ mod tests {
         let s5 = build_snapshot(5, &mgr, &running_local, &promo_trial, &i18n);
         assert_eq!(s5.plugins[0].action, OfficialPluginAction::OpenSettings);
         assert!(!s5.plugins[0].has_update);
+        assert!(
+            !s5.plugins[0]
+                .description
+                .to_ascii_lowercase()
+                .contains("trial"),
+            "installed CrossMouse card must not display trial copy: {}",
+            s5.plugins[0].description
+        );
+
+        // 5b. Installed enabled without settings UI -> non-actionable Installed state
+        let mut no_settings_plugin = sample_local(true, false, "0.1.0");
+        no_settings_plugin.can_restart = false;
+        let running_no_ui_local = PluginListSnapshot {
+            revision: 4,
+            plugins_directory: "/tmp/plugins".to_owned(),
+            plugins: vec![no_settings_plugin],
+        };
+        let s5b = build_snapshot(6, &mgr, &running_no_ui_local, &promo_trial, &i18n);
+        assert_eq!(s5b.plugins[0].action, OfficialPluginAction::Installed);
 
         // 6. Newer catalog version -> Update
         mgr.catalog.insert(

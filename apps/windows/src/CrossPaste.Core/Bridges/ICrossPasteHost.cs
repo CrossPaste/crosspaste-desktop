@@ -146,7 +146,7 @@ public interface ICrossPasteHost : IDisposable
     OfficialPluginsSnapshot RefreshOfficialPlugins(bool force);
     OfficialPluginInstallOutcome InstallOrUpdateOfficialPlugin(string pluginId);
     void CancelOfficialPluginInstall(string pluginId);
-    PluginListSnapshot UninstallOfficialPlugin(string pluginId);
+    PluginListSnapshot UninstallOfficialPlugin(string pluginId, string? expectedDirectory);
     long? ConsumeDroppedContent(DroppedPastePayload payload);
 
     AccountSnapshot CurrentAccount();
@@ -401,8 +401,8 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
         => _inner.InstallOrUpdateOfficialPlugin(pluginId);
     public void CancelOfficialPluginInstall(string pluginId)
         => _inner.CancelOfficialPluginInstall(pluginId);
-    public PluginListSnapshot UninstallOfficialPlugin(string pluginId)
-        => _inner.UninstallOfficialPlugin(pluginId);
+    public PluginListSnapshot UninstallOfficialPlugin(string pluginId, string? expectedDirectory)
+        => _inner.UninstallOfficialPlugin(pluginId, expectedDirectory);
 
     public long? ConsumeDroppedContent(DroppedPastePayload payload)
         => _inner.ConsumeDroppedContent(payload);

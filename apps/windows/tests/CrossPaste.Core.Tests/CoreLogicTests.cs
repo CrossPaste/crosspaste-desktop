@@ -965,7 +965,7 @@ internal sealed class FakeHost : ICrossPasteHost
     public Func<bool, OfficialPluginsSnapshot>? OnRefreshOfficialPlugins { get; set; }
     public Func<string, OfficialPluginInstallOutcome>? OnInstallOrUpdateOfficialPlugin { get; set; }
     public Action<string>? OnCancelOfficialPluginInstall { get; set; }
-    public Func<string, PluginListSnapshot>? OnUninstallOfficialPlugin { get; set; }
+    public Func<string, string?, PluginListSnapshot>? OnUninstallOfficialPlugin { get; set; }
 
     public PluginListSnapshot CurrentPlugins() =>
         OnCurrentPlugins is not null
@@ -1064,9 +1064,9 @@ internal sealed class FakeHost : ICrossPasteHost
     public void CancelOfficialPluginInstall(string pluginId) =>
         OnCancelOfficialPluginInstall?.Invoke(pluginId);
 
-    public PluginListSnapshot UninstallOfficialPlugin(string pluginId) =>
+    public PluginListSnapshot UninstallOfficialPlugin(string pluginId, string? expectedDirectory) =>
         OnUninstallOfficialPlugin is not null
-            ? OnUninstallOfficialPlugin(pluginId)
+            ? OnUninstallOfficialPlugin(pluginId, expectedDirectory)
             : CurrentPlugins();
 
     public long? ConsumeDroppedContent(DroppedPastePayload payload)
