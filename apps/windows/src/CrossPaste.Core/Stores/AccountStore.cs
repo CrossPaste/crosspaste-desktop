@@ -90,7 +90,7 @@ public sealed class AccountStore : IDisposable
         StorageUsageRatio: 0.0,
         CloudSyncLinkStatus: CloudSyncLinkStatus.Inactive,
         CloudSyncLinkStatusI18nKey: "cloud_sync_status_inactive",
-        SubscriptionActionI18nKey: "account_cloud_upgrade",
+        SubscriptionActionI18nKey: null,
         CloudSyncAlert: null,
         RemovedFromAccount: false,
         Identities: Array.Empty<AccountIdentityViewModel>(),
@@ -531,7 +531,7 @@ public sealed class AccountStore : IDisposable
     public void CheckSessionIfDue() =>
         InvokeHostBestEffort(static host => host.AccountCheckSessionIfDue());
 
-    public string SubscriptionUrl() =>
+    public string? SubscriptionUrl() =>
         CrossPasteWebUrlBuilder.CloudSubscriptionUrl(_localeStore?.Snapshot.Locale);
 
     // =========================================================================

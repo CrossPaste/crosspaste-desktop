@@ -428,7 +428,7 @@ pub fn crosspaste_tutorial_url(locale_code: String) -> String {
 }
 
 #[uniffi::export]
-pub fn crosspaste_cloud_subscription_url(locale_code: String) -> String {
+pub fn crosspaste_cloud_subscription_url(locale_code: String) -> Option<String> {
     ui::crosspaste_cloud_subscription_url(&locale_code)
 }
 

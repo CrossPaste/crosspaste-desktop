@@ -897,8 +897,11 @@ pub fn crosspaste_tutorial_url(locale_code: &str) -> String {
     crosspaste_web_url(locale_code, "tutorial/pasteboard")
 }
 
-pub fn crosspaste_cloud_subscription_url(locale_code: &str) -> String {
-    crosspaste_web_url(locale_code, "cloud")
+/// Returns the locale-aware web subscription management / upgrade URL once the web page is live.
+/// Currently returns `None` because the web subscription endpoints are not published yet; shells
+/// hide the upgrade / manage-subscription CTA whenever this returns `None`.
+pub fn crosspaste_cloud_subscription_url(_locale_code: &str) -> Option<String> {
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1608,26 +1611,9 @@ mod tests {
     }
 
     #[test]
-    fn cloud_subscription_url_follows_locale_prefix() {
-        assert_eq!(
-            crosspaste_cloud_subscription_url("zh"),
-            "https://crosspaste.com/cloud"
-        );
-        assert_eq!(
-            crosspaste_cloud_subscription_url("en"),
-            "https://crosspaste.com/en/cloud"
-        );
-        assert_eq!(
-            crosspaste_cloud_subscription_url("ja"),
-            "https://crosspaste.com/ja/cloud"
-        );
-        assert_eq!(
-            crosspaste_cloud_subscription_url("es"),
-            "https://crosspaste.com/es/cloud"
-        );
-        assert_eq!(
-            crosspaste_cloud_subscription_url("fr"),
-            "https://crosspaste.com/en/cloud"
-        );
+    fn cloud_subscription_url_is_hidden_until_web_page_is_live() {
+        for locale in ["zh", "en", "ja", "es", "fr"] {
+            assert_eq!(crosspaste_cloud_subscription_url(locale), None);
+        }
     }
 }

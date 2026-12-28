@@ -496,7 +496,8 @@ internal sealed partial class AccountPageView : Grid
                 TextWrapping = TextWrapping.Wrap,
             });
         }
-        if (!string.IsNullOrEmpty(snapshot.SubscriptionActionI18nKey))
+        if (!string.IsNullOrEmpty(snapshot.SubscriptionActionI18nKey)
+            && _accountStore.SubscriptionUrl() is { Length: > 0 } alertSubscriptionUrl)
         {
             var actionBtn = new Button
             {
@@ -517,7 +518,7 @@ internal sealed partial class AccountPageView : Grid
             };
             actionBtn.Resources["ButtonBackgroundPointerOver"] = ThemeBrushHelper.BrushFromArgb(fgArgb, 0.22);
             actionBtn.Resources["ButtonBackgroundPressed"] = ThemeBrushHelper.BrushFromArgb(fgArgb, 0.28);
-            actionBtn.Click += (_, _) => Win32Interop.OpenShellTarget(_accountStore.SubscriptionUrl());
+            actionBtn.Click += (_, _) => Win32Interop.OpenShellTarget(alertSubscriptionUrl);
             textStack.Children.Add(actionBtn);
         }
         Grid.SetColumn(textStack, 1);
@@ -619,7 +620,8 @@ internal sealed partial class AccountPageView : Grid
         Grid.SetColumn(textStack, 1);
         topRow.Children.Add(textStack);
 
-        if (!string.IsNullOrEmpty(snapshot.SubscriptionActionI18nKey))
+        if (!string.IsNullOrEmpty(snapshot.SubscriptionActionI18nKey)
+            && _accountStore.SubscriptionUrl() is { Length: > 0 } planSubscriptionUrl)
         {
             var isPrimary = !snapshot.HasCloudEntitlement;
             var btnBg = isPrimary ? _palette.Scheme.Primary : _palette.Scheme.SecondaryContainer;
@@ -643,7 +645,7 @@ internal sealed partial class AccountPageView : Grid
             };
             ctaBtn.Resources["ButtonBackgroundPointerOver"] = ThemeBrushHelper.BrushFromArgb(btnBg, 0.88);
             ctaBtn.Resources["ButtonBackgroundPressed"] = ThemeBrushHelper.BrushFromArgb(btnBg, 0.80);
-            ctaBtn.Click += (_, _) => Win32Interop.OpenShellTarget(_accountStore.SubscriptionUrl());
+            ctaBtn.Click += (_, _) => Win32Interop.OpenShellTarget(planSubscriptionUrl);
             Grid.SetColumn(ctaBtn, 2);
             topRow.Children.Add(ctaBtn);
         }

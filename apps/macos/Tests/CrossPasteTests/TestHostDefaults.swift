@@ -51,7 +51,7 @@ extension AppHostProtocol {
             storageUsageRatio: 0.0,
             cloudSyncLinkStatus: .inactive,
             cloudSyncLinkStatusI18nKey: "cloud_sync_status_inactive",
-            subscriptionActionI18nKey: "account_cloud_upgrade",
+            subscriptionActionI18nKey: nil,
             cloudSyncAlert: nil,
             removedFromAccount: false,
             identities: [],

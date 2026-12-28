@@ -340,10 +340,12 @@ public final class HistoryStore: ObservableObject {
         }
     }
 
-    func applySyncProgressSnapshot(_ snapshot: SyncProgressSnapshot) {
+    public func applySyncProgressSnapshot(_ snapshot: SyncProgressSnapshot) {
         guard isSubscribed else { return }
         guard snapshot.revision > lastAppliedSyncProgressRevision else { return }
         lastAppliedSyncProgressRevision = snapshot.revision
+        let pendingDetailId = activeDetail?.cloudOriginalPending == true ? activeDetail?.id : nil
+        let detailHadActiveProgress = pendingDetailId.map { syncProgressByPasteId[$0] != nil } ?? false
         var next: [Int64: Float] = [:]
         next.reserveCapacity(snapshot.items.count)
         for item in snapshot.items {
@@ -351,6 +353,14 @@ public final class HistoryStore: ObservableObject {
         }
         if syncProgressByPasteId != next {
             syncProgressByPasteId = next
+        }
+        if let detailId = pendingDetailId,
+           detailHadActiveProgress,
+           next[detailId] == nil,
+           !downloadingOriginalPasteIds.contains(detailId),
+           pendingDetailPasteId != detailId
+        {
+            openDetail(pasteId: detailId)
         }
     }
 

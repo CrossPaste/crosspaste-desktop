@@ -271,6 +271,7 @@ public struct PasteDetailSheetView: View {
                                     isPlaying: true,
                                     strategy: fitStrategy
                                 )
+                                .id(path)
                                 .frame(width: previewSize.width, height: previewSize.height)
                                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                             } else {
@@ -281,6 +282,7 @@ public struct PasteDetailSheetView: View {
                                     displayScale: displayScale,
                                     strategy: fitStrategy
                                 )
+                                .id(path)
                                 .frame(width: previewSize.width, height: previewSize.height)
                                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                             }
@@ -291,8 +293,12 @@ public struct PasteDetailSheetView: View {
                                 imageMetadata = cached
                                 return
                             }
-                            ImageMetadataCache.shared.loadMetadata(forPath: path) { meta in
-                                imageMetadata = meta
+                            imageMetadata = nil
+                            let expectedPath = path
+                            ImageMetadataCache.shared.loadMetadata(forPath: expectedPath) { meta in
+                                if detail.imagePath == expectedPath {
+                                    imageMetadata = meta
+                                }
                             }
                         }
                     }

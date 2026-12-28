@@ -99,6 +99,6 @@ public static class CrossPasteWebUrlBuilder
     public static string DownloadUrl(string? localeCode) =>
         CrosspasteFfiMethods.CrosspasteDownloadUrl(localeCode ?? string.Empty);
 
-    public static string CloudSubscriptionUrl(string? localeCode) =>
+    public static string? CloudSubscriptionUrl(string? localeCode) =>
         CrosspasteFfiMethods.CrosspasteCloudSubscriptionUrl(localeCode ?? string.Empty);
 }

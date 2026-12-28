@@ -559,6 +559,8 @@ struct ActiveDetailDialog {
     paste_id: Option<i64>,
     window: gtk4::Window,
     cloud_banner: Option<DetailCloudBannerHandle>,
+    cloud_original_pending: bool,
+    saw_active_download: bool,
 }
 
 struct ShellController {

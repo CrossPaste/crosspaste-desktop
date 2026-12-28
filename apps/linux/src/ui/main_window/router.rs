@@ -252,7 +252,7 @@ impl CrossPasteWebUrl {
         core_metrics::crosspaste_download_url(locale_code)
     }
 
-    pub fn cloud_subscription_url(locale_code: &str) -> String {
+    pub fn cloud_subscription_url(locale_code: &str) -> Option<String> {
         core_metrics::crosspaste_cloud_subscription_url(locale_code)
     }
 
@@ -389,14 +389,8 @@ mod tests {
             CrossPasteWebUrl::download_url("es"),
             "https://crosspaste.com/es/download"
         );
-        assert_eq!(
-            CrossPasteWebUrl::cloud_subscription_url("zh"),
-            "https://crosspaste.com/cloud"
-        );
-        assert_eq!(
-            CrossPasteWebUrl::cloud_subscription_url("en"),
-            "https://crosspaste.com/en/cloud"
-        );
+        assert_eq!(CrossPasteWebUrl::cloud_subscription_url("zh"), None);
+        assert_eq!(CrossPasteWebUrl::cloud_subscription_url("en"), None);
         assert_eq!(
             CrossPasteWebUrl::web_url("en", ""),
             "https://crosspaste.com/en/"

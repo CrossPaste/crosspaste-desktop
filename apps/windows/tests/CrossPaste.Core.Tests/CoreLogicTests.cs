@@ -4001,7 +4001,7 @@ public sealed class CoreLogicTests
         accountStore.DismissCloudSyncAlert();
         Assert.Equal(1, host.AccountDismissCloudAlertCount);
         Assert.Equal("dismissCloudAlert", host.SnapshotAccountEventLog()[^1]);
-        Assert.Equal("https://crosspaste.com/en/cloud", accountStore.SubscriptionUrl());
+        Assert.Null(accountStore.SubscriptionUrl());
 
         using var settingsStore = new SettingsStore(dispatcher, allowOfflineMutations: true);
         Assert.True(settingsStore.Snapshot.EnableCloudSync);

@@ -298,8 +298,10 @@ pub fn account_plan_i18n_key(plan: AccountCloudPlan) -> &'static str {
     }
 }
 
-/// Resolves the subscription / upgrade CTA i18n key for `plan` (`None` for lifetime accounts).
+/// Resolves the subscription / upgrade CTA i18n key for `plan`.
+/// Returns `None` for lifetime accounts or while the web subscription page is not yet published.
 pub fn account_subscription_action_i18n_key(plan: AccountCloudPlan) -> Option<&'static str> {
+    crate::layout_metrics::crosspaste_cloud_subscription_url("en")?;
     match plan {
         AccountCloudPlan::None => Some("account_cloud_upgrade"),
         AccountCloudPlan::CloudMonthly | AccountCloudPlan::CloudYearly => {
@@ -1601,17 +1603,18 @@ mod tests {
             Some(0)
         );
 
+        // Web subscription pages are not yet published, so the CTA remains hidden across plans.
         assert_eq!(
             account_subscription_action_i18n_key(AccountCloudPlan::None),
-            Some("account_cloud_upgrade")
+            None
         );
         assert_eq!(
             account_subscription_action_i18n_key(AccountCloudPlan::CloudMonthly),
-            Some("account_cloud_manage_subscription")
+            None
         );
         assert_eq!(
             account_subscription_action_i18n_key(AccountCloudPlan::CloudYearly),
-            Some("account_cloud_manage_subscription")
+            None
         );
         assert_eq!(
             account_subscription_action_i18n_key(AccountCloudPlan::CloudLifetime),

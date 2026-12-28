@@ -58,6 +58,7 @@ internal static class PasteDetailDialog
         BitmapImage? activeAnimatedBitmap = null;
         AnimatedFramePlayer? activeFramePlayer = null;
         Action? syncProgressSubscription = null;
+        Action? historyStateSubscription = null;
         var linkedTagIds = new HashSet<long>(detail.TagIds);
         var pendingTagIds = new HashSet<long>();
         var tagToggleChain = Task.CompletedTask;
@@ -279,9 +280,103 @@ internal static class PasteDetailDialog
 
             case PasteKind.Image:
             {
-                Image? detailPreviewImage = null;
-                Grid? detailPreviewHost = null;
+                var currentDetail = detail;
+                var previewGeneration = 0;
+                var isRefreshingDetail = false;
+                var sawActiveDownload = historyStore.IsDownloadingOriginal(detail.Id)
+                    || historyStore.GetSyncProgress(detail.Id) is not null;
                 Border? cloudBanner = null;
+                var previewContainer = new ContentPresenter
+                {
+                    Visibility = Visibility.Collapsed,
+                };
+                var fileListContainer = new ContentPresenter
+                {
+                    Visibility = Visibility.Collapsed,
+                };
+
+                void ApplyImagePreview(PasteDetailViewModel targetDetail)
+                {
+                    previewGeneration++;
+                    var capturedGeneration = previewGeneration;
+                    if (activeAnimatedBitmap is not null)
+                    {
+                        activeAnimatedBitmap.Stop();
+                        activeAnimatedBitmap = null;
+                    }
+                    if (activeFramePlayer is not null)
+                    {
+                        activeFramePlayer.Dispose();
+                        activeFramePlayer = null;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(targetDetail.ImagePath) || !File.Exists(targetDetail.ImagePath))
+                    {
+                        previewContainer.Content = null;
+                        previewContainer.Visibility = Visibility.Collapsed;
+                        return;
+                    }
+
+                    var imagePath = targetDetail.ImagePath;
+                    var checkerboardCanvas = new Canvas { IsHitTestVisible = false };
+                    var previewImage = new Image
+                    {
+                        Stretch = Stretch.Uniform,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        MaxWidth = layout.ImagePreviewMaxWidth,
+                        MaxHeight = layout.ImagePreviewMaxHeight,
+                    };
+
+                    var previewHost = new Grid
+                    {
+                        Height = layout.ImagePreviewMaxHeight,
+                        HorizontalAlignment = HorizontalAlignment.Stretch,
+                    };
+                    previewHost.Children.Add(checkerboardCanvas);
+                    previewHost.Children.Add(previewImage);
+                    previewHost.SizeChanged += (_, e) =>
+                        ColorPickerDialog.RenderCheckerboard(checkerboardCanvas, e.NewSize.Width, e.NewSize.Height);
+
+                    previewContainer.Content = new Border
+                    {
+                        CornerRadius = new CornerRadius(8),
+                        BorderThickness = new Thickness(1),
+                        BorderBrush = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OutlineVariant, 0.6),
+                        Child = previewHost,
+                    };
+                    previewContainer.Visibility = Visibility.Visible;
+
+                    _ = LoadImagePreviewAsync(
+                        targetDetail,
+                        imagePath,
+                        dpiScale,
+                        layout.ImagePreviewMaxWidth,
+                        layout.ImagePreviewMaxHeight,
+                        previewImage,
+                        previewHost,
+                        palette,
+                        dispatcherQueue,
+                        () => isClosed || previewGeneration != capturedGeneration,
+                        (w, h, bytes) => UpdateHeaderMeta(w, h, bytes),
+                        animBmp => activeAnimatedBitmap = animBmp,
+                        framePlayer => activeFramePlayer = framePlayer);
+                }
+
+                void ApplyFileList(PasteDetailViewModel targetDetail)
+                {
+                    if (targetDetail.FilePaths.Length > 0)
+                    {
+                        fileListContainer.Content = BuildFileListView(targetDetail.FilePaths, palette, localeStore, fontUri);
+                        fileListContainer.Visibility = Visibility.Visible;
+                    }
+                    else
+                    {
+                        fileListContainer.Content = null;
+                        fileListContainer.Visibility = Visibility.Collapsed;
+                    }
+                }
+
                 if (detail.CloudOriginalPending)
                 {
                     var bannerLabel = new TextBlock
@@ -328,7 +423,7 @@ internal static class PasteDetailDialog
 
                     void SyncDetailCloudBanner()
                     {
-                        if (isClosed)
+                        if (isClosed || !currentDetail.CloudOriginalPending)
                         {
                             return;
                         }
@@ -359,8 +454,86 @@ internal static class PasteDetailDialog
                         }
                     }
 
-                    syncProgressSubscription = SyncDetailCloudBanner;
+                    async Task RefreshDetailIfUpgradedAsync()
+                    {
+                        if (isClosed || isRefreshingDetail || !currentDetail.CloudOriginalPending)
+                        {
+                            return;
+                        }
+                        isRefreshingDetail = true;
+                        try
+                        {
+                            var refreshed = await historyStore.GetPasteDetailAsync(detail.Id);
+                            if (isClosed || refreshed is null)
+                            {
+                                return;
+                            }
+                            currentDetail = refreshed;
+                            if (!refreshed.CloudOriginalPending)
+                            {
+                                sawActiveDownload = false;
+                                if (cloudBanner is not null)
+                                {
+                                    cloudBanner.Visibility = Visibility.Collapsed;
+                                }
+                                UpdateHeaderMeta(
+                                    refreshed.ImageWidth is uint refreshedW && refreshedW > 0 ? (int)refreshedW : null,
+                                    refreshed.ImageHeight is uint refreshedH && refreshedH > 0 ? (int)refreshedH : null,
+                                    refreshed.SizeBytes);
+                                ApplyImagePreview(refreshed);
+                                ApplyFileList(refreshed);
+                            }
+                            else
+                            {
+                                SyncDetailCloudBanner();
+                            }
+                        }
+                        finally
+                        {
+                            isRefreshingDetail = false;
+                        }
+                    }
+
+                    syncProgressSubscription = () =>
+                    {
+                        if (isClosed || !currentDetail.CloudOriginalPending)
+                        {
+                            return;
+                        }
+                        var active = historyStore.IsDownloadingOriginal(detail.Id)
+                            || historyStore.GetSyncProgress(detail.Id) is not null;
+                        SyncDetailCloudBanner();
+                        if (active)
+                        {
+                            sawActiveDownload = true;
+                        }
+                        else if (sawActiveDownload)
+                        {
+                            sawActiveDownload = false;
+                            _ = RefreshDetailIfUpgradedAsync();
+                        }
+                    };
                     historyStore.SyncProgressChanged += syncProgressSubscription;
+
+                    historyStateSubscription = () =>
+                    {
+                        if (isClosed || !currentDetail.CloudOriginalPending)
+                        {
+                            return;
+                        }
+                        foreach (var item in historyStore.Items)
+                        {
+                            if (item.Id == detail.Id)
+                            {
+                                if (!item.CloudOriginalPending)
+                                {
+                                    _ = RefreshDetailIfUpgradedAsync();
+                                }
+                                break;
+                            }
+                        }
+                    };
+                    historyStore.StateChanged += historyStateSubscription;
 
                     var topRow = new Grid { ColumnSpacing = 8 };
                     topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -403,6 +576,7 @@ internal static class PasteDetailDialog
 
                     downloadBtn.Click += async (_, _) =>
                     {
+                        sawActiveDownload = true;
                         var loaded = await onDownloadOriginalAsync(detail.Id);
                         if (isClosed)
                         {
@@ -410,105 +584,24 @@ internal static class PasteDetailDialog
                         }
                         if (loaded)
                         {
-                            if (cloudBanner is not null)
-                            {
-                                cloudBanner.Visibility = Visibility.Collapsed;
-                            }
-                            var refreshed = await historyStore.GetPasteDetailAsync(detail.Id);
-                            if (!isClosed
-                                && refreshed is not null
-                                && detailPreviewImage is not null
-                                && detailPreviewHost is not null
-                                && !string.IsNullOrWhiteSpace(refreshed.ImagePath)
-                                && File.Exists(refreshed.ImagePath))
-                            {
-                                if (activeAnimatedBitmap is not null)
-                                {
-                                    activeAnimatedBitmap.Stop();
-                                    activeAnimatedBitmap = null;
-                                }
-                                if (activeFramePlayer is not null)
-                                {
-                                    activeFramePlayer.Dispose();
-                                    activeFramePlayer = null;
-                                }
-                                _ = LoadImagePreviewAsync(
-                                    refreshed,
-                                    refreshed.ImagePath,
-                                    dpiScale,
-                                    layout.ImagePreviewMaxWidth,
-                                    layout.ImagePreviewMaxHeight,
-                                    detailPreviewImage,
-                                    detailPreviewHost,
-                                    palette,
-                                    dispatcherQueue,
-                                    () => isClosed,
-                                    (w, h, bytes) => UpdateHeaderMeta(w, h, bytes),
-                                    animBmp => activeAnimatedBitmap = animBmp,
-                                    framePlayer => activeFramePlayer = framePlayer);
-                            }
+                            sawActiveDownload = false;
+                            await RefreshDetailIfUpgradedAsync();
                         }
                         else
                         {
+                            sawActiveDownload = false;
                             SyncDetailCloudBanner();
                         }
                     };
+
+                    // Close any race where a background upgrade completed between detail fetch and dialog open.
+                    historyStateSubscription();
                 }
 
-                if (!string.IsNullOrWhiteSpace(detail.ImagePath) && File.Exists(detail.ImagePath))
-                {
-                    var imagePath = detail.ImagePath;
-                    var checkerboardCanvas = new Canvas { IsHitTestVisible = false };
-                    var previewImage = new Image
-                    {
-                        Stretch = Stretch.Uniform,
-                        HorizontalAlignment = HorizontalAlignment.Center,
-                        VerticalAlignment = VerticalAlignment.Center,
-                        MaxWidth = layout.ImagePreviewMaxWidth,
-                        MaxHeight = layout.ImagePreviewMaxHeight,
-                    };
-
-                    var previewHost = new Grid
-                    {
-                        Height = layout.ImagePreviewMaxHeight,
-                        HorizontalAlignment = HorizontalAlignment.Stretch,
-                    };
-                    previewHost.Children.Add(checkerboardCanvas);
-                    previewHost.Children.Add(previewImage);
-                    previewHost.SizeChanged += (_, e) =>
-                        ColorPickerDialog.RenderCheckerboard(checkerboardCanvas, e.NewSize.Width, e.NewSize.Height);
-
-                    detailPreviewImage = previewImage;
-                    detailPreviewHost = previewHost;
-
-                    bodyStack.Children.Add(new Border
-                    {
-                        CornerRadius = new CornerRadius(8),
-                        BorderThickness = new Thickness(1),
-                        BorderBrush = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OutlineVariant, 0.6),
-                        Child = previewHost,
-                    });
-
-                    _ = LoadImagePreviewAsync(
-                        detail,
-                        imagePath,
-                        dpiScale,
-                        layout.ImagePreviewMaxWidth,
-                        layout.ImagePreviewMaxHeight,
-                        previewImage,
-                        previewHost,
-                        palette,
-                        dispatcherQueue,
-                        () => isClosed,
-                        (w, h, bytes) => UpdateHeaderMeta(w, h, bytes),
-                        animBmp => activeAnimatedBitmap = animBmp,
-                        framePlayer => activeFramePlayer = framePlayer);
-                }
-
-                if (detail.FilePaths.Length > 0)
-                {
-                    bodyStack.Children.Add(BuildFileListView(detail.FilePaths, palette, localeStore, fontUri));
-                }
+                bodyStack.Children.Add(previewContainer);
+                bodyStack.Children.Add(fileListContainer);
+                ApplyImagePreview(currentDetail);
+                ApplyFileList(currentDetail);
                 break;
             }
 
@@ -919,6 +1012,10 @@ internal static class PasteDetailDialog
             if (syncProgressSubscription is not null)
             {
                 historyStore.SyncProgressChanged -= syncProgressSubscription;
+            }
+            if (historyStateSubscription is not null)
+            {
+                historyStore.StateChanged -= historyStateSubscription;
             }
             if (activeAnimatedBitmap is not null)
             {

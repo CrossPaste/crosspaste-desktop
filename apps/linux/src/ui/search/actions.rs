@@ -748,7 +748,7 @@ impl ShellController {
         if !self.store.borrow_mut().begin_download_original(paste_id) {
             return;
         }
-        self.sync_cloud_original_visuals();
+        let _ = self.sync_cloud_original_visuals();
         let coordinator = self.shell_coordinator.clone();
         let events = self.events.clone();
         std::thread::spawn(move || {
@@ -1053,6 +1053,8 @@ impl ShellController {
             paste_id: None,
             window: dlg,
             cloud_banner: None,
+            cloud_original_pending: false,
+            saw_active_download: false,
         });
     }
 
@@ -1321,6 +1323,8 @@ impl ShellController {
             paste_id: Some(paste_id),
             window: dlg,
             cloud_banner,
+            cloud_original_pending: detail.cloud_original_pending,
+            saw_active_download: is_downloading_original || download_progress.is_some(),
         });
     }
 

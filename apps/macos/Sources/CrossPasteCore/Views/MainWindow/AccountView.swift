@@ -653,7 +653,9 @@ public struct AccountView: View {
                                 }
                             }
                             Spacer(minLength: 8)
-                            if let ctaKey = snapshot.subscriptionActionI18nKey {
+                            if let ctaKey = snapshot.subscriptionActionI18nKey,
+                               accountStore.subscriptionUrl() != nil
+                            {
                                 Button {
                                     openSubscriptionPage()
                                 } label: {
@@ -1115,7 +1117,9 @@ public struct AccountView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if let ctaKey = snapshot.subscriptionActionI18nKey {
+                if let ctaKey = snapshot.subscriptionActionI18nKey,
+                   accountStore.subscriptionUrl() != nil
+                {
                     Button {
                         openSubscriptionPage()
                     } label: {

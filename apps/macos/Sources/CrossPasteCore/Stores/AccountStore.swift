@@ -77,7 +77,7 @@ public final class AccountStore: ObservableObject {
             storageUsageRatio: 0.0,
             cloudSyncLinkStatus: .inactive,
             cloudSyncLinkStatusI18nKey: "cloud_sync_status_inactive",
-            subscriptionActionI18nKey: "account_cloud_upgrade",
+            subscriptionActionI18nKey: nil,
             cloudSyncAlert: nil,
             removedFromAccount: false,
             identities: [],
@@ -343,7 +343,7 @@ public final class AccountStore: ObservableObject {
 
     public func subscriptionUrl() -> URL? {
         let locale = localeStore?.snapshot.locale ?? "en"
-        return URL(string: CrossPasteFFI.crosspasteCloudSubscriptionUrl(localeCode: locale))
+        return CrossPasteFFI.crosspasteCloudSubscriptionUrl(localeCode: locale).flatMap(URL.init(string:))
     }
 
     public func checkSessionIfDue() {

@@ -205,7 +205,10 @@ extension HistoryStore {
                 guard let self else { return }
                 self.downloadingOriginalPasteIds.remove(pasteId)
                 if loaded {
-                    if self.activeDetail?.id == pasteId {
+                    if self.activeDetail?.id == pasteId,
+                       self.activeDetail?.cloudOriginalPending == true,
+                       self.pendingDetailPasteId != pasteId
+                    {
                         self.openDetail(pasteId: pasteId)
                     }
                 } else {
@@ -215,6 +218,22 @@ extension HistoryStore {
                     )
                 }
             }
+        }
+    }
+
+    /// Reloads the currently open paste detail sheet when a background or card-initiated cloud
+    /// original-image download completes and clears `cloudOriginalPending` in the live snapshot.
+    func refreshActiveDetailIfCloudOriginalUpgraded(fromUpdatedItems updatedItems: [PasteCardViewModel]) {
+        guard let detail = activeDetail,
+              detail.cloudOriginalPending,
+              pendingDetailPasteId != detail.id
+        else {
+            return
+        }
+        if let updated = updatedItems.first(where: { $0.id == detail.id }),
+           !updated.cloudOriginalPending
+        {
+            openDetail(pasteId: detail.id)
         }
     }
 

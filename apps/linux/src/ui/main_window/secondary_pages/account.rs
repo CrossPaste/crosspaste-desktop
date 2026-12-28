@@ -398,14 +398,15 @@ fn build_cloud_sync_alert_banner(
         text_col.append(&detail_lbl);
     }
 
-    if let Some(action_key) = snapshot.subscription_action_i18n_key.as_deref() {
+    if let (Some(action_key), Some(url)) = (
+        snapshot.subscription_action_i18n_key.as_deref(),
+        CrossPasteWebUrl::cloud_subscription_url(ctrl.stores.locale.borrow().locale_code()),
+    ) {
         let action_btn = gtk4::Button::with_label(&ctrl.translate(action_key));
         action_btn.add_css_class("cp-cloud-alert-cta");
         action_btn.set_halign(gtk4::Align::Start);
         let c = ctrl.clone();
         action_btn.connect_clicked(move |_| {
-            let url =
-                CrossPasteWebUrl::cloud_subscription_url(c.stores.locale.borrow().locale_code());
             (c.callbacks.on_open_external)(&url);
         });
         text_col.append(&action_btn);
@@ -461,7 +462,10 @@ fn build_cloud_plan_row(
     }
     top_row.append(&col);
 
-    if let Some(action_key) = snapshot.subscription_action_i18n_key.as_deref() {
+    if let (Some(action_key), Some(url)) = (
+        snapshot.subscription_action_i18n_key.as_deref(),
+        CrossPasteWebUrl::cloud_subscription_url(ctrl.stores.locale.borrow().locale_code()),
+    ) {
         let cta_btn = gtk4::Button::with_label(&ctrl.translate(action_key));
         cta_btn.add_css_class(if snapshot.has_cloud_entitlement {
             "cp-tonal-btn"
@@ -471,8 +475,6 @@ fn build_cloud_plan_row(
         cta_btn.set_valign(gtk4::Align::Center);
         let c = ctrl.clone();
         cta_btn.connect_clicked(move |_| {
-            let url =
-                CrossPasteWebUrl::cloud_subscription_url(c.stores.locale.borrow().locale_code());
             (c.callbacks.on_open_external)(&url);
         });
         top_row.append(&cta_btn);
