@@ -628,7 +628,7 @@ impl MainWindowController {
                     }
                 }
                 MainEvent::OfficialPluginInstallFinished(result) => {
-                    if let Ok(outcome) = result
+                    if let Ok(outcome) = *result
                         && outcome.requires_enable_consent
                         && let Some(plugin) = outcome.plugin_for_consent
                     {

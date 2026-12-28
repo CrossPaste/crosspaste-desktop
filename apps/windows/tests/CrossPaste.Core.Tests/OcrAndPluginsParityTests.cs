@@ -409,27 +409,28 @@ public sealed class OcrAndPluginsParityTests
     public async Task PluginsStore_OfficialPluginsInstallConsentCancelUninstallAndDispatch()
     {
         var host = new FakeHost();
-        var consentPlugin = new PluginItemViewModel(
-            DirectoryPath: @"C:\plugins\com.crosspaste.mouse",
-            Id: PluginsStore.CrossMousePluginId,
-            DisplayName: "CrossMouse",
-            Version: "0.1.0",
-            Runtime: "service",
-            IsService: true,
-            ServiceState: ServicePluginState.Stopped,
-            HasSettingsUi: false,
-            CanRestart: false,
-            Enabled: false,
-            Toggleable: true,
-            Runnable: false,
-            StatusText: "Disabled",
-            HasErrorStatus: false,
-            SupportedKinds: Array.Empty<PasteKind>(),
-            PasteTypes: Array.Empty<string>(),
-            Hosts: Array.Empty<string>(),
-            Capabilities: new[] { "devices.read" },
-            CapabilityLabels: new[] { "Read devices" },
-            Actions: Array.Empty<PluginActionViewModel>());
+        var consentPlugin = MakePlugin(
+            dirName: PluginsStore.CrossMousePluginId,
+            displayName: "CrossMouse",
+            supportedKinds: Array.Empty<PasteKind>(),
+            enabled: false,
+            toggleable: true,
+            runnable: false,
+            hasErrorStatus: false,
+            statusText: "Disabled",
+            hosts: Array.Empty<string>(),
+            runtime: "service",
+            isService: true,
+            pasteTypes: Array.Empty<string>(),
+            capabilities: new[] { "devices.read" },
+            capabilityLabels: new[] { "Read devices" },
+            serviceStatus: ServicePluginStatus.Stopped,
+            hasSettingsUi: false,
+            canRestart: false) with
+        {
+            Id = PluginsStore.CrossMousePluginId,
+            Version = "0.1.0",
+        };
 
         var initialOfficial = new OfficialPluginsSnapshot(
             Revision: 2,

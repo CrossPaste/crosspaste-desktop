@@ -735,7 +735,7 @@ impl MainWindowController {
         let events = self.events.clone();
         std::thread::spawn(move || {
             let result = shell.install_or_update_official_plugin(plugin_id);
-            events.post(MainEvent::OfficialPluginInstallFinished(result));
+            events.post(MainEvent::OfficialPluginInstallFinished(Box::new(result)));
         });
     }
 

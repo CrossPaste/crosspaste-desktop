@@ -119,7 +119,7 @@ pub enum MainEvent {
     PluginsReloadFinished(Result<(), UiError>),
     CrossMousePromoUpdated(CrossMousePromoSnapshot),
     OfficialPluginsUpdated(OfficialPluginsSnapshot),
-    OfficialPluginInstallFinished(Result<OfficialPluginInstallOutcome, UiError>),
+    OfficialPluginInstallFinished(Box<Result<OfficialPluginInstallOutcome, UiError>>),
     McpSettingsUpdateFinished(Result<Box<SettingsSnapshot>, String>),
     OcrLanguageSaveFinished(Result<Box<SettingsSnapshot>, String>),
     StorageStats {

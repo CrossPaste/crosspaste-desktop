@@ -770,14 +770,10 @@ fn build_crossmouse_official_plugin_section(
     let visible: Vec<OfficialPluginViewModel> = official_list
         .into_iter()
         .filter(|item| {
-            if item.plugin_id == CROSSMOUSE_PLUGIN_ID
+            !(item.plugin_id == CROSSMOUSE_PLUGIN_ID
                 && !item.installed
                 && item.install_phase == OfficialPluginInstallPhase::Idle
-                && promo_kind == CrossMousePromoKind::None
-            {
-                return false;
-            }
-            true
+                && promo_kind == CrossMousePromoKind::None)
         })
         .collect();
     if visible.is_empty() {
