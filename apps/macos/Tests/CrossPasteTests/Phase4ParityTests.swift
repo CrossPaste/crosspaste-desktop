@@ -140,7 +140,7 @@ final class Phase4ParityTests: XCTestCase {
             )
         }
 
-        // Higher-priority modals (e.g. GrantAccessibilityDialog) win and prevent stacking.
+        // Higher-priority modals (e.g. user-opened Auto-Paste guidance dialog) win and prevent stacking.
         XCTAssertFalse(
             SettingsStore.shouldShowInstallCliPrompt(
                 isAttached: true,
@@ -195,109 +195,12 @@ final class Phase4ParityTests: XCTestCase {
         XCTAssertFalse(store.isShowingInstallCliPrompt(hasBlockingModal: false))
     }
 
-    func testGrantAccessibilityStartupPromptGatingAndPriorityOverInstallCli() async {
-        XCTAssertTrue(
-            SettingsStore.shouldShowGrantAccessibilityPrompt(
-                isAttached: true,
-                showGrantAccessibility: true,
-                accessibilityTrusted: false,
-                hasBlockingModal: false
-            )
-        )
-        XCTAssertFalse(
-            SettingsStore.shouldShowGrantAccessibilityPrompt(
-                isAttached: false,
-                showGrantAccessibility: true,
-                accessibilityTrusted: false,
-                hasBlockingModal: false
-            )
-        )
-        XCTAssertFalse(
-            SettingsStore.shouldShowGrantAccessibilityPrompt(
-                isAttached: true,
-                showGrantAccessibility: false,
-                accessibilityTrusted: false,
-                hasBlockingModal: false
-            )
-        )
-        XCTAssertFalse(
-            SettingsStore.shouldShowGrantAccessibilityPrompt(
-                isAttached: true,
-                showGrantAccessibility: true,
-                accessibilityTrusted: nil,
-                hasBlockingModal: false
-            )
-        )
-        XCTAssertFalse(
-            SettingsStore.shouldShowGrantAccessibilityPrompt(
-                isAttached: true,
-                showGrantAccessibility: true,
-                accessibilityTrusted: true,
-                hasBlockingModal: false
-            )
-        )
-        XCTAssertFalse(
-            SettingsStore.shouldShowGrantAccessibilityPrompt(
-                isAttached: true,
-                showGrantAccessibility: true,
-                accessibilityTrusted: false,
-                hasBlockingModal: true
-            )
-        )
+    func testDismissingInstallCliPromptClosesModalForSessionEvenWhenPersistenceFails() async {
+        let host = FailingSettingsProbeHost()
+        let store = SettingsStore(allowOfflineMutations: false)
+        store.attach(host: host)
 
-        let store = SettingsStore(allowOfflineMutations: true)
-        XCTAssertTrue(store.snapshot.showGrantAccessibility)
-        XCTAssertNil(store.accessibilityStartupProbeState)
-
-        let accessibilityExp = XCTestExpectation(description: "Accessibility probe completes")
         let cliExp = XCTestExpectation(description: "CLI probe completes")
-        let probeCount = LockedCounter()
-        store.probeAccessibilityPermissionIfNeeded {
-            probeCount.increment()
-            accessibilityExp.fulfill()
-            return false
-        }
-        // Second call is a no-op once the one-time startup probe has started.
-        store.probeAccessibilityPermissionIfNeeded {
-            probeCount.increment()
-            return true
-        }
-        store.probeCliToolStatusIfNeeded {
-            cliExp.fulfill()
-            return CliToolStatus(
-                state: .notInstalled,
-                commandName: "crosspaste",
-                binaryPath: "/Applications/CrossPaste.app/Contents/MacOS/crosspaste-cli",
-                linkPath: "/usr/local/bin/crosspaste",
-                shells: []
-            )
-        }
-
-        await fulfillment(of: [accessibilityExp, cliExp], timeout: 2.0)
-        try? await Task.sleep(nanoseconds: 50_000_000)
-
-        XCTAssertEqual(probeCount.value, 1)
-        XCTAssertEqual(store.accessibilityStartupProbeState, false)
-        // Accessibility prompt shows first and blocks InstallCliDialog.
-        let showingGrant = store.isShowingGrantAccessibilityPrompt(hasBlockingModal: false)
-        XCTAssertTrue(showingGrant)
-        XCTAssertFalse(store.isShowingInstallCliPrompt(hasBlockingModal: showingGrant))
-
-        // Dismissing GrantAccessibilityDialog persists showGrantAccessibility = false and lets InstallCliDialog appear next.
-        store.dismissGrantAccessibilityPrompt()
-        XCTAssertFalse(store.snapshot.showGrantAccessibility)
-        let showingGrantAfterDismiss = store.isShowingGrantAccessibilityPrompt(hasBlockingModal: false)
-        XCTAssertFalse(showingGrantAfterDismiss)
-        let blockedAfterDismiss = store.isAccessibilityStartupPromptPendingOrShowing(hasBlockingModal: false)
-        XCTAssertFalse(blockedAfterDismiss)
-        XCTAssertTrue(store.isShowingInstallCliPrompt(hasBlockingModal: blockedAfterDismiss))
-    }
-
-    func testCliProbeFinishingBeforeAccessibilityProbeWaitsForAccessibilityResult() async {
-        // When both startup prompts are enabled and CLI finishes first with `.notInstalled`,
-        // InstallCliDialog must wait while accessibilityStartupProbeState is still `nil`.
-        let store = SettingsStore(allowOfflineMutations: true)
-        let cliExp = XCTestExpectation(description: "CLI probe completes first")
         store.probeCliToolStatusIfNeeded {
             cliExp.fulfill()
             return CliToolStatus(
@@ -311,68 +214,13 @@ final class Phase4ParityTests: XCTestCase {
         await fulfillment(of: [cliExp], timeout: 2.0)
         try? await Task.sleep(nanoseconds: 50_000_000)
 
-        XCTAssertEqual(store.cliStartupProbeState, .notInstalled)
-        XCTAssertNil(store.accessibilityStartupProbeState)
-        XCTAssertFalse(store.isShowingGrantAccessibilityPrompt(hasBlockingModal: false))
-        let blockedWhilePending = store.isAccessibilityStartupPromptPendingOrShowing(hasBlockingModal: false)
-        XCTAssertTrue(blockedWhilePending)
-        XCTAssertFalse(store.isShowingInstallCliPrompt(hasBlockingModal: blockedWhilePending))
-
-        // Once the accessibility probe finishes with `true` (trusted), InstallCliDialog is allowed.
-        let trustedExp = XCTestExpectation(description: "Accessibility probe resolves trusted")
-        store.probeAccessibilityPermissionIfNeeded {
-            trustedExp.fulfill()
-            return true
-        }
-        await fulfillment(of: [trustedExp], timeout: 2.0)
-        try? await Task.sleep(nanoseconds: 50_000_000)
-
-        XCTAssertEqual(store.accessibilityStartupProbeState, true)
-        let blockedWhenTrusted = store.isAccessibilityStartupPromptPendingOrShowing(hasBlockingModal: false)
-        XCTAssertFalse(blockedWhenTrusted)
-        XCTAssertTrue(store.isShowingInstallCliPrompt(hasBlockingModal: blockedWhenTrusted))
-    }
-
-    func testDismissingStartupPromptsClosesModalForSessionEvenWhenPersistenceFails() async {
-        let host = FailingSettingsProbeHost()
-        let store = SettingsStore(allowOfflineMutations: false)
-        store.attach(host: host)
-
-        let accessibilityExp = XCTestExpectation(description: "Accessibility probe completes")
-        let cliExp = XCTestExpectation(description: "CLI probe completes")
-        store.probeAccessibilityPermissionIfNeeded {
-            accessibilityExp.fulfill()
-            return false
-        }
-        store.probeCliToolStatusIfNeeded {
-            cliExp.fulfill()
-            return CliToolStatus(
-                state: .notInstalled,
-                commandName: "crosspaste",
-                binaryPath: "/Applications/CrossPaste.app/Contents/MacOS/crosspaste-cli",
-                linkPath: "/usr/local/bin/crosspaste",
-                shells: []
-            )
-        }
-        await fulfillment(of: [accessibilityExp, cliExp], timeout: 2.0)
-        try? await Task.sleep(nanoseconds: 50_000_000)
-
-        XCTAssertTrue(store.isShowingGrantAccessibilityPrompt(hasBlockingModal: false))
+        XCTAssertTrue(store.isShowingInstallCliPrompt(hasBlockingModal: false))
 
         // Persistence fails, so snapshot stays `true`, error is surfaced, yet modal still closes for this session.
-        store.dismissGrantAccessibilityPrompt()
-        XCTAssertTrue(store.snapshot.showGrantAccessibility)
-        XCTAssertNotNil(store.lastErrorMessage)
-        XCTAssertFalse(store.isShowingGrantAccessibilityPrompt(hasBlockingModal: false))
-        let blockedForCli = store.isAccessibilityStartupPromptPendingOrShowing(hasBlockingModal: false)
-        XCTAssertFalse(blockedForCli)
-        XCTAssertTrue(store.isShowingInstallCliPrompt(hasBlockingModal: blockedForCli))
-
-        // Same resilience for InstallCliDialog when config persistence fails.
         store.dismissInstallCliPrompt()
         XCTAssertTrue(store.snapshot.showInstallCliPrompt)
         XCTAssertNotNil(store.lastErrorMessage)
-        XCTAssertFalse(store.isShowingInstallCliPrompt(hasBlockingModal: blockedForCli))
+        XCTAssertFalse(store.isShowingInstallCliPrompt(hasBlockingModal: false))
     }
 }
 

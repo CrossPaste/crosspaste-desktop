@@ -16,9 +16,28 @@ enum PasteboardSoundPlayer {
 struct PasteboardSettingsView: View {
     @ObservedObject var localeStore: LocaleStore
     @ObservedObject var settingsStore: SettingsStore
+    @ObservedObject var shortcutsStore: ShortcutsStore
     @ObservedObject var router: MainWindowRouter
 
+    private let permissionChecker: AccessibilityPermissionChecking
+    @State private var trustScope: AccessibilityTrustScope
+
     @Environment(\.crossPasteTheme) private var theme
+
+    init(
+        localeStore: LocaleStore,
+        settingsStore: SettingsStore,
+        shortcutsStore: ShortcutsStore,
+        router: MainWindowRouter,
+        permissionChecker: AccessibilityPermissionChecking = SystemAccessibilityChecker()
+    ) {
+        self.localeStore = localeStore
+        self.settingsStore = settingsStore
+        self.shortcutsStore = shortcutsStore
+        self.router = router
+        self.permissionChecker = permissionChecker
+        self._trustScope = State(initialValue: permissionChecker.accessibilityTrustScope())
+    }
 
     var body: some View {
         let s = settingsStore.snapshot
@@ -116,10 +135,48 @@ struct PasteboardSettingsView: View {
                     ) { enabled in
                         settingsStore.update(SettingsPatch(pastePrimaryTypeOnly: enabled))
                     }
+
+                    SettingRowDivider()
+
+                    SettingNavRow(
+                        title: localeStore.t("auto_paste_permission_setting_title"),
+                        subtitle: autoPastePermissionStatusText,
+                        icon: .approval,
+                        iconColor: trustScope == .allApplications
+                            ? theme.iconColors.green
+                            : theme.iconColors.blue
+                    ) {
+                        shortcutsStore.showGrantAccessibilityDialog = true
+                    }
                 }
             }
             .padding(.horizontal, CrossPasteUISize.medium)
             .padding(.bottom, CrossPasteUISize.medium)
+        }
+        .onAppear {
+            trustScope = permissionChecker.accessibilityTrustScope()
+        }
+        .onChange(of: shortcutsStore.showGrantAccessibilityDialog) { _, isShowing in
+            if !isShowing {
+                trustScope = permissionChecker.accessibilityTrustScope()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            trustScope = permissionChecker.accessibilityTrustScope()
+        }
+    }
+
+    private var autoPastePermissionStatusText: String {
+        switch trustScope {
+        case .allApplications:
+            return localeStore.t("auto_paste_permission_status_all")
+        case .selectedApplications:
+            return localeStore.t("auto_paste_permission_status_selected")
+        case .denied:
+            return localeStore.t(
+                "auto_paste_permission_status_denied",
+                ["shortcut": shortcutsStore.pasteShortcutDisplayString]
+            )
         }
     }
 }
