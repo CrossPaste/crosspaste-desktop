@@ -7,14 +7,20 @@ use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::core::HSTRING;
 
-/// Outcome of attempting to enable a packaged MSIX `StartupTask`.
+/// Observed state of a packaged MSIX `StartupTask`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StartupTaskEnableOutcome {
+pub enum StartupTaskStateKind {
     Enabled,
     EnabledByPolicy,
     DisabledByUser,
     DisabledByPolicy,
     Disabled,
+}
+
+impl StartupTaskStateKind {
+    pub fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled | Self::EnabledByPolicy)
+    }
 }
 
 struct WinRtInitGuard;
@@ -60,13 +66,13 @@ fn winrt_err_to_io(err: windows::core::Error) -> io::Error {
     io::Error::other(err.to_string())
 }
 
-fn map_state_to_outcome(state: StartupTaskState) -> StartupTaskEnableOutcome {
+fn map_state(state: StartupTaskState) -> StartupTaskStateKind {
     match state {
-        StartupTaskState::Enabled => StartupTaskEnableOutcome::Enabled,
-        StartupTaskState::EnabledByPolicy => StartupTaskEnableOutcome::EnabledByPolicy,
-        StartupTaskState::DisabledByUser => StartupTaskEnableOutcome::DisabledByUser,
-        StartupTaskState::DisabledByPolicy => StartupTaskEnableOutcome::DisabledByPolicy,
-        _ => StartupTaskEnableOutcome::Disabled,
+        StartupTaskState::Enabled => StartupTaskStateKind::Enabled,
+        StartupTaskState::EnabledByPolicy => StartupTaskStateKind::EnabledByPolicy,
+        StartupTaskState::DisabledByUser => StartupTaskStateKind::DisabledByUser,
+        StartupTaskState::DisabledByPolicy => StartupTaskStateKind::DisabledByPolicy,
+        _ => StartupTaskStateKind::Disabled,
     }
 }
 
@@ -75,16 +81,13 @@ pub fn is_startup_task_enabled(task_id: &str) -> io::Result<bool> {
     let task_id = task_id.to_owned();
     with_winrt_mta(move || {
         let task = StartupTask::GetAsync(&HSTRING::from(task_id))?.join()?;
-        let state = task.State()?;
-        Ok(matches!(
-            state,
-            StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy
-        ))
+        Ok(map_state(task.State()?).is_enabled())
     })
 }
 
-/// Enables the packaged MSIX `StartupTask` identified by `task_id` when permitted by user/policy.
-pub fn enable_startup_task(task_id: &str) -> io::Result<StartupTaskEnableOutcome> {
+/// Attempts to enable the packaged MSIX `StartupTask` identified by `task_id`, returning the
+/// resulting OS state (including `DisabledByUser` / `DisabledByPolicy` when the OS refuses).
+pub fn enable_startup_task(task_id: &str) -> io::Result<StartupTaskStateKind> {
     let task_id = task_id.to_owned();
     with_winrt_mta(move || {
         let task = StartupTask::GetAsync(&HSTRING::from(task_id))?.join()?;
@@ -94,18 +97,22 @@ pub fn enable_startup_task(task_id: &str) -> io::Result<StartupTaskEnableOutcome
         } else {
             current
         };
-        Ok(map_state_to_outcome(final_state))
+        Ok(map_state(final_state))
     })
 }
 
-/// Disables the packaged MSIX `StartupTask` identified by `task_id` if currently enabled.
-pub fn disable_startup_task(task_id: &str) -> io::Result<()> {
+/// Attempts to disable the packaged MSIX `StartupTask` identified by `task_id`, returning the
+/// resulting OS state (including `EnabledByPolicy` when Group Policy forbids disabling).
+pub fn disable_startup_task(task_id: &str) -> io::Result<StartupTaskStateKind> {
     let task_id = task_id.to_owned();
     with_winrt_mta(move || {
         let task = StartupTask::GetAsync(&HSTRING::from(task_id))?.join()?;
-        if task.State()? == StartupTaskState::Enabled {
+        let current = task.State()?;
+        if current == StartupTaskState::Enabled {
             task.Disable()?;
+            Ok(map_state(task.State()?))
+        } else {
+            Ok(map_state(current))
         }
-        Ok(())
     })
 }

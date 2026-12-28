@@ -19,27 +19,157 @@ use crate::persist::OneFilePersist;
 
 static LAUNCH_AT_LOGIN_SYNC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+/// Reason the operating system refused a requested launch-at-login state transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchAtLoginBlockedReason {
+    /// Disabled by the user in Windows Settings > Apps > Startup or Task Manager.
+    DisabledByUser,
+    /// Disabled by system / Group Policy.
+    DisabledByPolicy,
+    /// Required enabled by system / Group Policy.
+    EnabledByPolicy,
+}
+
+impl LaunchAtLoginBlockedReason {
+    pub fn user_message(self) -> &'static str {
+        match self {
+            Self::DisabledByUser => {
+                "Launch at startup is disabled in Windows Settings or Task Manager. Re-enable CrossPaste in Windows Settings > Apps > Startup."
+            }
+            Self::DisabledByPolicy => {
+                "Launch at startup is disabled by your system administrator's policy."
+            }
+            Self::EnabledByPolicy => {
+                "Launch at startup is required by your system administrator's policy and cannot be disabled here."
+            }
+        }
+    }
+}
+
+/// Result of synchronizing `enable_auto_start_up` with the OS launch-at-login backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchAtLoginSyncOutcome {
+    pub requested_enabled: bool,
+    /// Authoritative OS state when known (`None` if querying/updating failed with an OS error).
+    pub effective_enabled: Option<bool>,
+    pub blocked_reason: Option<LaunchAtLoginBlockedReason>,
+    pub error: Option<String>,
+}
+
+impl LaunchAtLoginSyncOutcome {
+    pub fn applied(enabled: bool) -> Self {
+        Self {
+            requested_enabled: enabled,
+            effective_enabled: Some(enabled),
+            blocked_reason: None,
+            error: None,
+        }
+    }
+
+    pub fn blocked(
+        requested_enabled: bool,
+        effective_enabled: bool,
+        reason: LaunchAtLoginBlockedReason,
+    ) -> Self {
+        Self {
+            requested_enabled,
+            effective_enabled: Some(effective_enabled),
+            blocked_reason: Some(reason),
+            error: None,
+        }
+    }
+
+    pub fn failed(
+        requested_enabled: bool,
+        effective_enabled: Option<bool>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            requested_enabled,
+            effective_enabled,
+            blocked_reason: None,
+            error: Some(message.into()),
+        }
+    }
+
+    /// Returns a user-facing rejection message when the OS did not apply `requested_enabled`.
+    pub fn rejection_message(&self) -> Option<String> {
+        if let Some(reason) = self.blocked_reason {
+            return Some(reason.user_message().to_owned());
+        }
+        if let Some(err) = &self.error {
+            return Some(err.clone());
+        }
+        if self.effective_enabled == Some(!self.requested_enabled) {
+            return Some("Failed to update launch-at-startup state.".to_owned());
+        }
+        None
+    }
+}
+
 /// Serializes OS launch-at-login registration updates and always reads the latest committed
 /// `enable_auto_start_up` value inside the lock so neither startup initialization nor concurrent
 /// CLI/UI writes can overwrite a newer setting with a stale boolean.
-pub fn sync_launch_at_login_from_config(config_manager: &ConfigManager) {
-    sync_launch_at_login_with(config_manager, |enabled| {
-        match DesktopAppStartUpService::for_current_app() {
-            Ok(startup) => startup.follow_config(enabled),
-            Err(error) => {
-                tracing::warn!(%error, "Failed to update launch-at-login registration");
-            }
-        }
-    });
+///
+/// When the OS enforces a different authoritative state (e.g. a Windows Store `StartupTask` is
+/// `DisabledByUser`, `DisabledByPolicy`, or `EnabledByPolicy`), `config_manager` is reconciled to
+/// that real state before releasing the lock.
+pub fn sync_launch_at_login_from_config(
+    config_manager: &ConfigManager,
+) -> LaunchAtLoginSyncOutcome {
+    sync_launch_at_login_from_config_with_fallback(config_manager, None)
 }
 
-fn sync_launch_at_login_with(config_manager: &ConfigManager, apply: impl FnOnce(bool)) {
+/// Same as [`sync_launch_at_login_from_config`], additionally reverting `enable_auto_start_up` to
+/// `revert_to_on_error` when an explicit user update fails with a transient OS error whose
+/// authoritative state is unknown.
+pub fn sync_launch_at_login_from_config_with_fallback(
+    config_manager: &ConfigManager,
+    revert_to_on_error: Option<bool>,
+) -> LaunchAtLoginSyncOutcome {
+    sync_launch_at_login_with(config_manager, revert_to_on_error, |enabled| {
+        match DesktopAppStartUpService::for_current_app() {
+            Ok(startup) => startup.follow_config_checked(enabled),
+            Err(error) => {
+                tracing::warn!(%error, "Failed to update launch-at-login registration");
+                LaunchAtLoginSyncOutcome::failed(
+                    enabled,
+                    None,
+                    format!("Failed to update launch-at-login registration: {error}"),
+                )
+            }
+        }
+    })
+}
+
+fn sync_launch_at_login_with(
+    config_manager: &ConfigManager,
+    revert_to_on_error: Option<bool>,
+    apply: impl FnOnce(bool) -> LaunchAtLoginSyncOutcome,
+) -> LaunchAtLoginSyncOutcome {
     let _guard = LAUNCH_AT_LOGIN_SYNC_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let enabled = config_manager.current().general.enable_auto_start_up;
-    apply(enabled);
+    let outcome = apply(enabled);
+    let reconcile_target = match outcome.effective_enabled {
+        Some(actual) if actual != enabled => Some(actual),
+        None if outcome.error.is_some() => revert_to_on_error.filter(|&prev| prev != enabled),
+        _ => None,
+    };
+    if let Some(target) = reconcile_target
+        && let Err(error) = config_manager.update(|cfg| {
+            cfg.general.enable_auto_start_up = target;
+        })
+    {
+        tracing::warn!(
+            target,
+            %error,
+            "Failed to reconcile enable_auto_start_up with OS launch-at-login state"
+        );
+    }
+    outcome
 }
 
 /// macOS bundle identifier used by Kotlin (`-Dmac.bundleID=com.crosspaste.mac`).
@@ -51,11 +181,12 @@ const MINIMIZE_ARG: &str = "--minimize";
 
 /// Microsoft Store Package Family Name used by legacy `HKCU\...\Run` entries.
 pub const WINDOWS_STORE_PFN: &str = "ShenzhenCompileFutureTech.CrossPaste_gphsk9mrjnczc";
+const WINDOWS_STORE_PACKAGE_NAME_PREFIX: &str = "shenzhencompilefuturetech.crosspaste_";
+const WINDOWS_STORE_PUBLISHER_ID_SUFFIX: &str = "_gphsk9mrjnczc";
 /// MSIX `desktop:StartupTask` TaskId declared in `apps/windows/packaging/msix/AppxManifest.xml.template`.
 pub const WINDOWS_STORE_STARTUP_TASK_ID: &str = "CrossPasteStartupTask";
 /// HKCU registry subkey for per-user Windows login startup entries.
 pub const WINDOWS_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const WINDOWS_APPS_PREFIX: &str = r"C:\Program Files\WindowsApps";
 
 /// macOS LaunchAgent manager (`~/Library/LaunchAgents/<bundleID>.plist`).
 pub struct MacAppStartUpService {
@@ -139,24 +270,63 @@ impl MacAppStartUpService {
     }
 }
 
-/// Returns whether `exe_path` looks like a Microsoft Store packaged install under
-/// `C:\Program Files\WindowsApps` (matching Kotlin `WindowsProcessUtils.isInstalledFromMicrosoftStore`).
+fn is_windows_drive_prefix(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_crosspaste_store_package_dir(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    lower.starts_with(WINDOWS_STORE_PACKAGE_NAME_PREFIX)
+        && lower.ends_with(WINDOWS_STORE_PUBLISHER_ID_SUFFIX)
+}
+
+/// Returns whether `exe_path` looks like a Microsoft Store packaged install under a WindowsApps
+/// package volume (default `<Drive>:\Program Files\WindowsApps`, secondary volume
+/// `<Drive>:\WindowsApps`, or any `WindowsApps\<CrossPastePackageFullName>` directory).
 pub fn is_windows_microsoft_store_path(exe_path: &Path) -> bool {
     let raw = exe_path.to_string_lossy();
     let normalized = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-    let bytes = normalized.as_bytes();
-    let prefix = WINDOWS_APPS_PREFIX.as_bytes();
-    if bytes.len() < prefix.len() {
-        return false;
+    let segments: Vec<&str> = normalized
+        .split(['\\', '/'])
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.len() >= 2 && is_windows_drive_prefix(segments[0]) {
+        if segments[1].eq_ignore_ascii_case("WindowsApps") {
+            return true;
+        }
+        if segments.len() >= 3
+            && segments[1].eq_ignore_ascii_case("Program Files")
+            && segments[2].eq_ignore_ascii_case("WindowsApps")
+        {
+            return true;
+        }
     }
-    if !bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        return false;
+    segments.windows(2).any(|pair| {
+        pair[0].eq_ignore_ascii_case("WindowsApps") && is_crosspaste_store_package_dir(pair[1])
+    })
+}
+
+fn extract_windows_run_exe_path(command: &str) -> &str {
+    let trimmed = command.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        return rest.split('"').next().unwrap_or("");
     }
-    bytes.len() == prefix.len() || matches!(bytes[prefix.len()], b'\\' | b'/')
+    // Unquoted command lines (such as legacy Kotlin entries or paths containing `Program Files`)
+    // may contain spaces before `.exe`; stop at the `.exe` boundary when present.
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(exe_idx) = lower.find(".exe") {
+        let end = exe_idx + ".exe".len();
+        if end == trimmed.len() || trimmed.as_bytes()[end].is_ascii_whitespace() {
+            return &trimmed[..end];
+        }
+    }
+    trimmed
 }
 
 /// Returns whether an `HKCU\...\Run` value points to a legacy Microsoft Store startup entry
-/// (`explorer.exe shell:appsFolder\<PFN>!...` or a binary under `C:\Program Files\WindowsApps`).
+/// (`explorer.exe shell:appsFolder\<PFN>!...` or a Store package binary under `WindowsApps` on
+/// any install volume).
 pub fn is_legacy_windows_store_run_value(value: &str) -> bool {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -170,11 +340,7 @@ pub fn is_legacy_windows_store_run_value(value: &str) -> bool {
     if lower.contains(&legacy_aumid_prefix) {
         return true;
     }
-    let exe_part = if let Some(rest) = trimmed.strip_prefix('"') {
-        rest.split('"').next().unwrap_or("")
-    } else {
-        trimmed.split_whitespace().next().unwrap_or("")
-    };
+    let exe_part = extract_windows_run_exe_path(trimmed);
     is_windows_microsoft_store_path(Path::new(exe_part))
 }
 
@@ -245,10 +411,14 @@ impl WindowsAppStartUpService {
     }
 
     pub fn follow_config(&self, enable_auto_start_up: bool) {
+        let _ = self.follow_config_checked(enable_auto_start_up);
+    }
+
+    pub fn follow_config_checked(&self, enable_auto_start_up: bool) -> LaunchAtLoginSyncOutcome {
         if enable_auto_start_up {
-            self.make_auto_start_up();
+            self.make_auto_start_up_checked()
         } else {
-            self.remove_auto_start_up();
+            self.remove_auto_start_up_checked()
         }
     }
 
@@ -324,21 +494,53 @@ impl WindowsAppStartUpService {
 
     #[cfg(windows)]
     pub fn make_auto_start_up(&self) {
+        let _ = self.make_auto_start_up_checked();
+    }
+
+    #[cfg(windows)]
+    pub fn make_auto_start_up_checked(&self) -> LaunchAtLoginSyncOutcome {
         if let Some(task_id) = self.startup_task_id() {
             self.cleanup_legacy_store_run_entry();
-            match win_startup_task::enable_startup_task(task_id) {
+            return match win_startup_task::enable_startup_task(task_id) {
                 Ok(
-                    win_startup_task::StartupTaskEnableOutcome::Enabled
-                    | win_startup_task::StartupTaskEnableOutcome::EnabledByPolicy,
+                    win_startup_task::StartupTaskStateKind::Enabled
+                    | win_startup_task::StartupTaskStateKind::EnabledByPolicy,
                 ) => {
                     tracing::info!(task_id, "Enabled Windows MSIX StartupTask");
+                    LaunchAtLoginSyncOutcome::applied(true)
                 }
-                Ok(outcome) => {
+                Ok(win_startup_task::StartupTaskStateKind::DisabledByUser) => {
                     tracing::warn!(
                         task_id,
-                        ?outcome,
-                        "Windows MSIX StartupTask could not be enabled (managed by user or policy)"
+                        "Windows MSIX StartupTask is disabled by user in Windows Settings or Task Manager"
                     );
+                    LaunchAtLoginSyncOutcome::blocked(
+                        true,
+                        false,
+                        LaunchAtLoginBlockedReason::DisabledByUser,
+                    )
+                }
+                Ok(win_startup_task::StartupTaskStateKind::DisabledByPolicy) => {
+                    tracing::warn!(
+                        task_id,
+                        "Windows MSIX StartupTask is disabled by system policy"
+                    );
+                    LaunchAtLoginSyncOutcome::blocked(
+                        true,
+                        false,
+                        LaunchAtLoginBlockedReason::DisabledByPolicy,
+                    )
+                }
+                Ok(win_startup_task::StartupTaskStateKind::Disabled) => {
+                    tracing::warn!(
+                        task_id,
+                        "Windows MSIX StartupTask remained disabled after RequestEnableAsync"
+                    );
+                    LaunchAtLoginSyncOutcome::failed(
+                        true,
+                        Some(false),
+                        "Windows did not enable launch at startup for CrossPaste.",
+                    )
                 }
                 Err(error) => {
                     tracing::error!(
@@ -346,15 +548,19 @@ impl WindowsAppStartUpService {
                         %error,
                         "Failed to enable Windows MSIX StartupTask"
                     );
+                    LaunchAtLoginSyncOutcome::failed(
+                        true,
+                        None,
+                        format!("Failed to enable Windows launch at startup: {error}"),
+                    )
                 }
-            }
-            return;
+            };
         }
         if self.is_auto_start_up() {
-            return;
+            return LaunchAtLoginSyncOutcome::applied(true);
         }
         let Some(value) = self.expected_reg_value() else {
-            return;
+            return LaunchAtLoginSyncOutcome::applied(true);
         };
         tracing::info!(
             subkey = %self.subkey,
@@ -369,31 +575,77 @@ impl WindowsAppStartUpService {
                 %error,
                 "Failed to make Windows auto startup"
             );
+            return LaunchAtLoginSyncOutcome::failed(
+                true,
+                None,
+                format!("Failed to enable Windows launch at startup: {error}"),
+            );
         }
+        LaunchAtLoginSyncOutcome::applied(true)
     }
 
     #[cfg(not(windows))]
     pub fn make_auto_start_up(&self) {}
 
+    #[cfg(not(windows))]
+    pub fn make_auto_start_up_checked(&self) -> LaunchAtLoginSyncOutcome {
+        LaunchAtLoginSyncOutcome::applied(true)
+    }
+
     #[cfg(windows)]
     pub fn remove_auto_start_up(&self) {
+        let _ = self.remove_auto_start_up_checked();
+    }
+
+    #[cfg(windows)]
+    pub fn remove_auto_start_up_checked(&self) -> LaunchAtLoginSyncOutcome {
         if let Some(task_id) = self.startup_task_id() {
             self.cleanup_legacy_store_run_entry();
-            if let Err(error) = win_startup_task::disable_startup_task(task_id) {
-                tracing::error!(
-                    task_id,
-                    %error,
-                    "Failed to disable Windows MSIX StartupTask"
-                );
-            } else {
-                tracing::info!(task_id, "Disabled Windows MSIX StartupTask");
-            }
-            return;
+            return match win_startup_task::disable_startup_task(task_id) {
+                Ok(win_startup_task::StartupTaskStateKind::EnabledByPolicy) => {
+                    tracing::warn!(
+                        task_id,
+                        "Windows MSIX StartupTask is enforced enabled by system policy"
+                    );
+                    LaunchAtLoginSyncOutcome::blocked(
+                        false,
+                        true,
+                        LaunchAtLoginBlockedReason::EnabledByPolicy,
+                    )
+                }
+                Ok(win_startup_task::StartupTaskStateKind::Enabled) => {
+                    tracing::warn!(
+                        task_id,
+                        "Windows MSIX StartupTask remained enabled after Disable"
+                    );
+                    LaunchAtLoginSyncOutcome::failed(
+                        false,
+                        Some(true),
+                        "Windows did not disable launch at startup for CrossPaste.",
+                    )
+                }
+                Ok(_) => {
+                    tracing::info!(task_id, "Disabled Windows MSIX StartupTask");
+                    LaunchAtLoginSyncOutcome::applied(false)
+                }
+                Err(error) => {
+                    tracing::error!(
+                        task_id,
+                        %error,
+                        "Failed to disable Windows MSIX StartupTask"
+                    );
+                    LaunchAtLoginSyncOutcome::failed(
+                        false,
+                        None,
+                        format!("Failed to disable Windows launch at startup: {error}"),
+                    )
+                }
+            };
         }
         // Delete any existing entry under `value_name`, including legacy Kotlin Run entries whose
         // command line did not pass `--minimize` or quotes.
         match win_reg::read_hkcu_string(&self.subkey, &self.value_name) {
-            Ok(None) => return,
+            Ok(None) => return LaunchAtLoginSyncOutcome::applied(false),
             Ok(Some(_)) => {}
             Err(error) => {
                 tracing::error!(
@@ -416,11 +668,22 @@ impl WindowsAppStartUpService {
                 %error,
                 "Failed to remove Windows auto startup"
             );
+            return LaunchAtLoginSyncOutcome::failed(
+                false,
+                None,
+                format!("Failed to disable Windows launch at startup: {error}"),
+            );
         }
+        LaunchAtLoginSyncOutcome::applied(false)
     }
 
     #[cfg(not(windows))]
     pub fn remove_auto_start_up(&self) {}
+
+    #[cfg(not(windows))]
+    pub fn remove_auto_start_up_checked(&self) -> LaunchAtLoginSyncOutcome {
+        LaunchAtLoginSyncOutcome::applied(false)
+    }
 }
 
 #[cfg(windows)]
@@ -887,18 +1150,23 @@ impl DesktopAppStartUpService {
     }
 
     pub fn follow_config(&self, enable_auto_start_up: bool) {
+        let _ = self.follow_config_checked(enable_auto_start_up);
+    }
+
+    pub fn follow_config_checked(&self, enable_auto_start_up: bool) -> LaunchAtLoginSyncOutcome {
         if !self.is_production {
-            return;
+            return LaunchAtLoginSyncOutcome::applied(enable_auto_start_up);
         }
         if let Some(macos) = &self.macos {
             macos.follow_config(enable_auto_start_up);
         }
         if let Some(windows) = &self.windows {
-            windows.follow_config(enable_auto_start_up);
+            return windows.follow_config_checked(enable_auto_start_up);
         }
         if let Some(linux) = &self.linux {
             linux.follow_config(enable_auto_start_up);
         }
+        LaunchAtLoginSyncOutcome::applied(enable_auto_start_up)
     }
 
     pub fn is_auto_start_up(&self) -> bool {
@@ -1149,10 +1417,11 @@ mod tests {
         let mgr_a = mgr.clone();
         let applied_a = applied.clone();
         let t1 = std::thread::spawn(move || {
-            sync_launch_at_login_with(&mgr_a, |enabled| {
+            sync_launch_at_login_with(&mgr_a, None, |enabled| {
                 entered_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
                 applied_a.lock().unwrap().push(enabled);
+                LaunchAtLoginSyncOutcome::applied(enabled)
             });
         });
 
@@ -1164,8 +1433,9 @@ mod tests {
         let mgr_b = mgr.clone();
         let applied_b = applied.clone();
         let t2 = std::thread::spawn(move || {
-            sync_launch_at_login_with(&mgr_b, |enabled| {
+            sync_launch_at_login_with(&mgr_b, None, |enabled| {
                 applied_b.lock().unwrap().push(enabled);
+                LaunchAtLoginSyncOutcome::applied(enabled)
             });
         });
 
@@ -1179,6 +1449,55 @@ mod tests {
     }
 
     #[test]
+    fn sync_launch_at_login_reconciles_blocked_os_states_and_reverts_on_error() {
+        use crate::config::AppConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut initial = AppConfig::default();
+        initial.general.enable_auto_start_up = true;
+        let mgr = ConfigManager::for_user_dir(dir.path(), initial);
+
+        // User disabled StartupTask in Task Manager: reconcile config to `false` and surface message.
+        let blocked_enable = sync_launch_at_login_with(&mgr, Some(false), |enabled| {
+            assert!(enabled);
+            LaunchAtLoginSyncOutcome::blocked(
+                true,
+                false,
+                LaunchAtLoginBlockedReason::DisabledByUser,
+            )
+        });
+        assert_eq!(blocked_enable.effective_enabled, Some(false));
+        assert!(blocked_enable.rejection_message().is_some());
+        assert!(!mgr.current().general.enable_auto_start_up);
+
+        // Group Policy enforces EnabledByPolicy: reconcile config back to `true` and surface message.
+        let blocked_disable = sync_launch_at_login_with(&mgr, Some(true), |enabled| {
+            assert!(!enabled);
+            LaunchAtLoginSyncOutcome::blocked(
+                false,
+                true,
+                LaunchAtLoginBlockedReason::EnabledByPolicy,
+            )
+        });
+        assert_eq!(blocked_disable.effective_enabled, Some(true));
+        assert!(blocked_disable.rejection_message().is_some());
+        assert!(mgr.current().general.enable_auto_start_up);
+
+        // Transient OS failure with unknown state reverts explicit toggle to `revert_to_on_error`.
+        mgr.update(|c| c.general.enable_auto_start_up = false)
+            .unwrap();
+        let failed_toggle = sync_launch_at_login_with(&mgr, Some(true), |enabled| {
+            assert!(!enabled);
+            LaunchAtLoginSyncOutcome::failed(false, None, "WinRT failure")
+        });
+        assert_eq!(
+            failed_toggle.rejection_message().as_deref(),
+            Some("WinRT failure")
+        );
+        assert!(mgr.current().general.enable_auto_start_up);
+    }
+
+    #[test]
     fn windows_microsoft_store_path_detection() {
         assert!(is_windows_microsoft_store_path(Path::new(
             r"C:\Program Files\WindowsApps\ShenzhenCompileFutureTech.CrossPaste_1.0\CrossPaste.exe"
@@ -1186,11 +1505,21 @@ mod tests {
         assert!(is_windows_microsoft_store_path(Path::new(
             r"\\?\c:\program files\windowsapps\CrossPaste\CrossPaste.exe"
         )));
+        // Secondary MSIX package volumes (non-system drives and custom package volumes).
+        assert!(is_windows_microsoft_store_path(Path::new(
+            r"D:\WindowsApps\ShenzhenCompileFutureTech.CrossPaste_3.0.0.0_x64__gphsk9mrjnczc\CrossPaste.exe"
+        )));
+        assert!(is_windows_microsoft_store_path(Path::new(
+            r"\\?\E:\StoreApps\WindowsApps\ShenzhenCompileFutureTech.CrossPaste_3.0.0.0_x64__gphsk9mrjnczc\CrossPaste.exe"
+        )));
         assert!(!is_windows_microsoft_store_path(Path::new(
             r"C:\Program Files\WindowsAppsOther\CrossPaste.exe"
         )));
         assert!(!is_windows_microsoft_store_path(Path::new(
             r"C:\Program Files\CrossPaste\CrossPaste.exe"
+        )));
+        assert!(!is_windows_microsoft_store_path(Path::new(
+            r"D:\Apps\CrossPaste\CrossPaste.exe"
         )));
         // Byte offset 28 falls inside a multi-byte UTF-8 character; must not panic.
         assert!(!is_windows_microsoft_store_path(Path::new(
@@ -1227,8 +1556,21 @@ mod tests {
         assert!(is_legacy_windows_store_run_value(
             r#""C:\Program Files\WindowsApps\ShenzhenCompileFutureTech.CrossPaste_3.0.0.0_x64__gphsk9mrjnczc\CrossPaste.exe" --minimize"#
         ));
+        assert!(is_legacy_windows_store_run_value(
+            r"C:\Program Files\WindowsApps\ShenzhenCompileFutureTech.CrossPaste_2.3.0.0_x64__gphsk9mrjnczc\CrossPaste.exe"
+        ));
+        // Secondary-volume Store installs written by 3.0.0 non-Store fallback path.
+        assert!(is_legacy_windows_store_run_value(
+            r#""D:\WindowsApps\ShenzhenCompileFutureTech.CrossPaste_3.0.0.0_x64__gphsk9mrjnczc\CrossPaste.exe" --minimize"#
+        ));
+        assert!(is_legacy_windows_store_run_value(
+            r#""E:\CustomStore\WindowsApps\ShenzhenCompileFutureTech.CrossPaste_3.0.0.0_x64__gphsk9mrjnczc\CrossPaste.exe" --minimize"#
+        ));
         assert!(!is_legacy_windows_store_run_value(
             r#""C:\Program Files\CrossPaste\CrossPaste.exe" --minimize"#
+        ));
+        assert!(!is_legacy_windows_store_run_value(
+            r#""D:\Portable\CrossPaste\CrossPaste.exe" --minimize"#
         ));
         assert!(!is_legacy_windows_store_run_value(
             r#""C:\Users\alice\AppData\Local\Programs\CrossPaste\CrossPaste.exe" --minimize"#

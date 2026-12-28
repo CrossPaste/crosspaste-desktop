@@ -25,7 +25,7 @@ use serde::de::DeserializeOwned;
 use tokio::sync::{Semaphore, mpsc};
 use tracing::warn;
 
-use crate::app_startup::sync_launch_at_login_from_config;
+use crate::app_startup::sync_launch_at_login_from_config_with_fallback;
 use crate::config::ConfigManager;
 use crate::config::cli_keys::{apply_cli_config_set, blocked_key_hint, resolve_cli_key};
 use crate::paste::paste_release_service::PasteReleaseService;
@@ -1080,6 +1080,7 @@ async fn handle_config_set(
     // Dry-run validation against a clone before acquiring blocking disk I/O so invalid values
     // fail fast with HTTP 400.
     let mut preview = state.config_manager.current();
+    let previous_auto_start_up = preview.general.enable_auto_start_up;
     if let Err(reason) = apply_cli_config_set(&mut preview, resolved, &request.value) {
         return msg(StatusCode::BAD_REQUEST, reason);
     }
@@ -1107,10 +1108,21 @@ async fn handle_config_set(
                 && state.apply_launch_at_login.load(Ordering::Acquire)
             {
                 let config_manager = state.config_manager.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    sync_launch_at_login_from_config(&config_manager);
+                let sync_result = tokio::task::spawn_blocking(move || {
+                    sync_launch_at_login_from_config_with_fallback(
+                        &config_manager,
+                        Some(previous_auto_start_up),
+                    )
                 })
                 .await;
+                match sync_result {
+                    Ok(outcome) => {
+                        if let Some(reason) = outcome.rejection_message() {
+                            return msg(StatusCode::CONFLICT, reason);
+                        }
+                    }
+                    Err(err) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+                }
             }
             let summary = match resolved.used_alias() {
                 Some(alias) => format!(

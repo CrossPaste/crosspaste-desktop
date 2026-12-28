@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crosspaste_app::app_startup::sync_launch_at_login_from_config;
+use crosspaste_app::app_startup::sync_launch_at_login_from_config_with_fallback;
 use crosspaste_app::config::{
     AppConfig, ConfigManager, PastePanelButtonSize as ConfigButtonSize, ProxyType,
     ThemeMode as ConfigThemeMode,
@@ -582,6 +582,12 @@ impl SettingsService {
             linux_remote_desktop_restore_token,
         } = patch;
 
+        let previous_auto_start_up = if auto_start_changed {
+            Some(self.config_manager.current().general.enable_auto_start_up)
+        } else {
+            None
+        };
+
         let (cfg_rev, updated_cfg) = if has_config_update {
             self.config_manager
                 .update_with_revision(|cfg| {
@@ -817,7 +823,13 @@ impl SettingsService {
         }
 
         if auto_start_changed && self.apply_launch_at_login {
-            sync_launch_at_login_from_config(&self.config_manager);
+            let outcome = sync_launch_at_login_from_config_with_fallback(
+                &self.config_manager,
+                previous_auto_start_up,
+            );
+            if let Some(reason) = outcome.rejection_message() {
+                return Err(UiError::InvalidInput(reason));
+            }
         }
 
         Ok(self.build_snapshot(
