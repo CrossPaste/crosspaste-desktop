@@ -423,7 +423,7 @@ public struct SetShortcutKeysDialogView: View {
                         clearSelection()
                     }
                 }
-                Spacer(minLength: CrossPasteUISize.tiny)
+                Spacer(minLength: 0)
                 CrossPasteDialogButton(
                     title: localeStore.t("cancel"),
                     type: .text
