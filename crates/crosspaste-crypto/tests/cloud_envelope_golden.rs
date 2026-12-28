@@ -580,6 +580,7 @@ fn payload_wire_examples_and_all_seven_paste_item_types_round_trip() {
             kind: CloudBlobKind::Payload,
             chunk_size: DEFAULT_CHUNK_SIZE_BYTES,
         }],
+        content_revision: None,
     };
 
     let encrypted = encrypt_payload_v1(&key, "acc-1", &payload, &payload.paste_uuid, true).unwrap();
@@ -691,6 +692,7 @@ fn v1_rejects_tampering_context_mismatch_and_invalid_inputs() {
         collection: PasteCollection::default(),
         thumbnail_base64: None,
         blobs: Vec::new(),
+        content_revision: None,
     };
     assert_reason(
         encrypt_payload_v1(&key, "acc-a", &oversized, &oversized.paste_uuid, true),
@@ -718,6 +720,7 @@ fn v1_rejects_tampering_context_mismatch_and_invalid_inputs() {
         collection: PasteCollection::default(),
         thumbnail_base64: Some(oversized_thumb),
         blobs: Vec::new(),
+        content_revision: None,
     };
     assert_reason(
         bad_thumb.validate(),
@@ -758,6 +761,7 @@ fn v1_rejects_tampering_context_mismatch_and_invalid_inputs() {
                 chunk_size: DEFAULT_CHUNK_SIZE_BYTES,
             },
         ],
+        content_revision: None,
     };
     assert_reason(
         dup_blobs.validate(),

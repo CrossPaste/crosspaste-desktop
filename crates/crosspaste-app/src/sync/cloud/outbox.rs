@@ -84,6 +84,7 @@ pub(crate) fn build_inline_cloud_payload(
         collection: paste_data.paste_collection.clone(),
         thumbnail_base64: None,
         blobs: Vec::new(),
+        content_revision: None,
     }
 }
 
@@ -755,6 +756,7 @@ impl CloudOutbox {
             },
             thumbnail_base64: None,
             blobs: Vec::new(),
+            content_revision: None,
         };
 
         let should_try_manifest_patch_first = entry.operation
@@ -1201,6 +1203,7 @@ impl CloudOutbox {
             collection: PasteCollection::default(),
             thumbnail_base64: None,
             blobs: vec![descriptor.clone()],
+            content_revision: Some(paste_data.content_revision()),
         };
         let encrypted_manifest = match encrypt_payload_v1(
             content_key.key_bytes(),
@@ -1464,6 +1467,7 @@ impl CloudOutbox {
                 collection: PasteCollection::default(),
                 thumbnail_base64: thumb_base64,
                 blobs: descriptors.to_vec(),
+                content_revision: None,
             };
             if let Ok(encrypted) = encrypt_payload_v1(
                 content_key.key_bytes(),
@@ -1489,6 +1493,7 @@ impl CloudOutbox {
             collection: PasteCollection::default(),
             thumbnail_base64: None,
             blobs: descriptors.to_vec(),
+            content_revision: None,
         };
         encrypt_payload_v1(
             content_key.key_bytes(),
@@ -1695,6 +1700,7 @@ impl CloudOutbox {
             collection: PasteCollection::default(),
             thumbnail_base64: None,
             blobs: vec![descriptor.clone()],
+            content_revision: None,
         };
         let encrypted_manifest = match encrypt_payload_v1(
             content_key.key_bytes(),
@@ -1891,6 +1897,7 @@ impl CloudOutbox {
             collection: PasteCollection::default(),
             thumbnail_base64: None,
             blobs: descriptors.clone(),
+            content_revision: None,
         };
         let encrypted_manifest = match encrypt_payload_v1(
             content_key.key_bytes(),

@@ -2080,6 +2080,7 @@ async fn e2e_desktop_cloud_relay_reaches_extension_skips_same_account_and_lan_ne
         collection: PasteCollection::default(),
         thumbnail_base64: None,
         blobs: Vec::new(),
+        content_revision: None,
     };
     cloud.state.inject_cloud_item(
         "acc-main",

@@ -2212,6 +2212,7 @@ async fn e2e_already_loaded_dual_path_arrival_skips_r2_download() {
             chunk_size: DEFAULT_CHUNK_SIZE_BYTES,
             sha256: plain_sha,
         }],
+        content_revision: None,
     };
     server.state.reset_counters();
     let seq = server.state.inject_ready_item_with_blobs(
@@ -2459,6 +2460,7 @@ async fn e2e_lan_loading_failure_and_startup_recovery_seamless_cloud_takeover() 
                 chunk_size: DEFAULT_CHUNK_SIZE_BYTES,
                 sha256: plain_sha,
             }],
+            content_revision: None,
         };
         (lan_paste, payload, cipher_path)
     };
@@ -2919,6 +2921,7 @@ async fn e2e_folder_single_package_archive_and_malicious_zip_symlink_rejection()
                 chunk_size: DEFAULT_CHUNK_SIZE_BYTES,
                 sha256: plain_sha,
             }],
+            content_revision: None,
         };
         server.state.inject_ready_item_with_blobs(
             "dev-evil",
@@ -3608,6 +3611,99 @@ async fn e2e_mid_upload_target_scope_expansion_resumes_and_patches_recipients() 
             expected_sha,
             "Desktop {label} file SHA-256 mismatch"
         );
+    }
+
+    // Also verify renaming a synced >64 KiB PAYLOAD-backed text card on Desktop A does NOT break
+    // subsequently expanding recipients to Desktop C via manifest PATCH (no spurious
+    // `EditedInlineContentTooLarge` failure and zero extra R2 PUTs).
+    let renamed_uuid = "uuid-e2e-renamed-large-text-expand";
+    let large_body = "Large-Renamed-Note-Payload-".repeat(4_000); // ~108 KiB > 64 KiB
+    let large_item = PasteItem::Text(create::text(
+        vec!["text/plain".into()],
+        large_body.clone(),
+        None,
+    ));
+    let large_id = desktop_a
+        .app
+        .paste_dao()
+        .create_paste_data(
+            &PasteData {
+                app_instance_id: desktop_a.id.clone(),
+                remote: false,
+                paste_type: PasteType::TEXT.code,
+                source: Some("Notes".into()),
+                size: large_item.size(),
+                hash: large_item.hash().to_owned(),
+                paste_appear_item: Some(large_item),
+                paste_uuid: renamed_uuid.to_owned(),
+                ..PasteData::default()
+            },
+            Some(paste_state::LOADED),
+        )
+        .unwrap();
+    desktop_a
+        .app
+        .send_paste(large_id, &desktop_b.id)
+        .await
+        .unwrap();
+    wait_until(
+        "Desktop B receives initial >64 KiB PAYLOAD text before rename",
+        Duration::from_secs(15),
+        || async {
+            desktop_b
+                .app
+                .paste_dao()
+                .get_loaded_paste_data_by_uuid(renamed_uuid)
+                .unwrap()
+                .is_some()
+        },
+    )
+    .await;
+
+    // Rename card locally on Desktop A, then send the same card to Desktop C.
+    desktop_a
+        .app
+        .paste_service()
+        .update_paste_title(large_id, "Renamed 108 KiB Note")
+        .unwrap();
+    server.state.reset_counters();
+    desktop_a
+        .app
+        .send_paste(large_id, &desktop_c.id)
+        .await
+        .unwrap();
+
+    wait_until(
+        "Desktop C receives renamed >64 KiB PAYLOAD text via recipient PATCH",
+        Duration::from_secs(15),
+        || async {
+            desktop_c
+                .app
+                .paste_dao()
+                .get_loaded_paste_data_by_uuid(renamed_uuid)
+                .unwrap()
+                .is_some()
+        },
+    )
+    .await;
+    assert_eq!(
+        server.state.r2_put_calls.load(Ordering::SeqCst),
+        0,
+        "expanding renamed PAYLOAD text must reuse existing R2 blob without re-uploading"
+    );
+    assert!(
+        server.state.patch_manifest_calls.load(Ordering::SeqCst) >= 1,
+        "expanding renamed PAYLOAD text must PATCH targetScope"
+    );
+    let recv_c = desktop_c
+        .app
+        .paste_dao()
+        .get_loaded_paste_data_by_uuid(renamed_uuid)
+        .unwrap()
+        .unwrap();
+    match recv_c.paste_appear_item {
+        Some(PasteItem::Text(t)) => assert_eq!(t.text, large_body),
+        other => panic!("expected Text item on Desktop C, got {other:?}"),
     }
 
     desktop_a.app.shutdown().await;

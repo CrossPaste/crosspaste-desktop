@@ -1966,6 +1966,7 @@ mod tests {
             collection: PasteCollection::default(),
             thumbnail_base64: None,
             blobs: Vec::new(),
+            content_revision: None,
         };
         let cipher = encrypt_payload_v1(key.key_bytes(), "acc-1", &payload, item_id, true).unwrap();
         CloudItem {
@@ -2399,6 +2400,7 @@ mod tests {
                         collection: PasteCollection::default(),
                         thumbnail_base64: None,
                         blobs: Vec::new(),
+                        content_revision: None,
                     };
                     let cipher = encrypt_payload_v1(
                         key.key_bytes(),
@@ -2619,6 +2621,7 @@ mod tests {
                 collection: PasteCollection::default(),
                 thumbnail_base64: None,
                 blobs: Vec::new(),
+                content_revision: None,
             };
             let cipher =
                 encrypt_payload_v1(key.key_bytes(), "acc-1", &payload, "uuid-edit-sync", false)
@@ -2799,6 +2802,7 @@ mod tests {
                 collection: PasteCollection::default(),
                 thumbnail_base64: None,
                 blobs: Vec::new(),
+                content_revision: None,
             };
             let cipher = encrypt_payload_v1(
                 key.key_bytes(),
@@ -3062,6 +3066,7 @@ mod tests {
                 collection: PasteCollection::default(),
                 thumbnail_base64: None,
                 blobs: Vec::new(),
+                content_revision: None,
             };
             let cipher =
                 encrypt_payload_v1(key.key_bytes(), "acc-1", &payload, "uuid-fork-wm", false)
@@ -3265,6 +3270,7 @@ mod tests {
                 collection: PasteCollection::default(),
                 thumbnail_base64: None,
                 blobs: Vec::new(),
+                content_revision: None,
             };
             let cipher =
                 encrypt_payload_v1(key.key_bytes(), "acc-1", &payload, uuid, false).unwrap();

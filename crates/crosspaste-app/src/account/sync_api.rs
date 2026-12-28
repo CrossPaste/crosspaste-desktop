@@ -23,8 +23,8 @@ use crosspaste_core::cloud::CloudTargetScope;
 use crosspaste_core::codec::{base64_decode, base64_encode};
 use crosspaste_core::paste::PasteItem;
 use crosspaste_crypto::cloud_envelope::{
-    CloudBlobKind, CloudItemPayloadV1, CloudLargePayloadBodyV1, MAX_INLINE_CIPHER_BYTES,
-    compute_sha256_hex_and_size, decrypt_payload_v1, encrypt_payload_v1,
+    CloudBlobKind, CloudItemPayloadV1, MAX_INLINE_CIPHER_BYTES, decrypt_payload_v1,
+    encrypt_payload_v1,
 };
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -295,52 +295,28 @@ where
             }
             _ => false,
         };
-        let current_rev = current_payload
-            .appear_item
-            .as_ref()
-            .map_or(0, PasteItem::content_revision);
-        let local_rev = local_snapshot
-            .and_then(|s| s.appear_item.as_ref())
-            .map_or(0, PasteItem::content_revision);
-        let rev_changed = current_payload.appear_item.is_some() && local_rev > current_rev;
-        // For PAYLOAD-backed non-file items (`appear_item == None`, body stored in R2 blob),
-        // compare the serialized `CloudLargePayloadBodyV1` SHA-256 against the descriptor so an
-        // in-place edit that leaves the primary hash unchanged (e.g. stripping Office native
-        // formats from HTML and reverting the markup) never reuses the stale PAYLOAD blob.
-        let payload_blob_changed = local_snapshot.is_some_and(|local| {
-            let Some(payload_blob) = current_payload
-                .blobs
-                .iter()
-                .find(|blob| blob.kind == CloudBlobKind::Payload)
-            else {
-                return false;
-            };
-            let Some(appear_item) = local.appear_item.clone() else {
-                return false;
-            };
-            let encoded = CloudLargePayloadBodyV1 {
-                schema_version: CloudItemPayloadV1::SCHEMA_VERSION,
-                appear_item,
-                collection: local.collection.clone(),
-            }
-            .encode_to_json();
-            match encoded {
-                Ok(json) => {
-                    let mut cursor = std::io::Cursor::new(json.as_bytes());
-                    match compute_sha256_hex_and_size(&mut cursor) {
-                        Ok((sha256, _)) => !sha256.eq_ignore_ascii_case(&payload_blob.sha256),
-                        Err(_) => true,
-                    }
-                }
-                Err(_) => true,
-            }
-        });
+        let has_payload_blob = current_payload
+            .blobs
+            .iter()
+            .any(|blob| blob.kind == CloudBlobKind::Payload);
+        let current_rev = current_payload.effective_content_revision();
+        let local_rev = local_snapshot.map_or(0, CloudItemPayloadV1::effective_content_revision);
+        // Every real in-place content edit (including stripping nativeFormats and reverting HTML
+        // markup back to the same primary hash) increments `content_revision`, whereas local
+        // display-metadata updates like `PasteService::update_paste_title` leave it unchanged.
+        let rev_changed = if current_payload.appear_item.is_some()
+            || current_payload.content_revision.is_some()
+            || has_payload_blob
+        {
+            local_rev > current_rev
+        } else {
+            false
+        };
         let content_changed = local_snapshot.is_some_and(|local| {
             current_payload.paste_type != local.paste_type
                 || current_payload.hash != local.hash
                 || html_bg_changed
                 || rev_changed
-                || payload_blob_changed
         });
         let merged_payload = if content_changed {
             let mut next = local_snapshot
@@ -1608,6 +1584,7 @@ mod tests {
             collection: PasteCollection::default(),
             thumbnail_base64: None,
             blobs: Vec::new(),
+            content_revision: None,
         }
     }
 
@@ -1822,7 +1799,10 @@ mod tests {
     #[tokio::test]
     async fn expand_item_target_scope_detects_payload_blob_changes_even_with_same_primary_hash() {
         use crosspaste_core::paste::{PasteCollection, PasteType, create};
-        use crosspaste_crypto::cloud_envelope::{CloudBlobDescriptor, DEFAULT_CHUNK_SIZE_BYTES};
+        use crosspaste_crypto::cloud_envelope::{
+            CloudBlobDescriptor, CloudLargePayloadBodyV1, DEFAULT_CHUNK_SIZE_BYTES,
+            compute_sha256_hex_and_size,
+        };
 
         let key = test_key();
         let uuid = "uuid-payload-same-hash";
@@ -1873,14 +1853,16 @@ mod tests {
             collection: PasteCollection::default(),
             thumbnail_base64: None,
             blobs: vec![payload_blob.clone()],
+            content_revision: Some(1),
         };
 
         // 1. Unchanged PAYLOAD-backed item (with content_revision = 1) sent to another device
-        //    MUST match SHA-256, preserve the PAYLOAD blob, and merge targetScope {dev-b, dev-c}.
+        //    MUST preserve the PAYLOAD blob and merge targetScope {dev-b, dev-c}.
         let unchanged_local = CloudItemPayloadV1 {
             appear_item: Some(orig_html.clone()),
-            collection: rich_collection,
+            collection: rich_collection.clone(),
             blobs: Vec::new(),
+            content_revision: None,
             ..remote_manifest.clone()
         };
         let api_same = ScriptedSyncApi::new(
@@ -1920,8 +1902,9 @@ mod tests {
         .await;
         match same_res {
             CloudManifestMergeResult::Updated { payload, .. } => {
-                assert_eq!(payload.blobs, vec![payload_blob]);
+                assert_eq!(payload.blobs, vec![payload_blob.clone()]);
                 assert!(payload.appear_item.is_none());
+                assert_eq!(payload.content_revision, Some(1));
                 assert_eq!(
                     payload.effective_target_scope(),
                     &CloudTargetScope::include_devices(["dev-b", "dev-c"])
@@ -1930,9 +1913,68 @@ mod tests {
             other => panic!("expected Updated preserving PAYLOAD blob, got {other:?}"),
         }
 
+        // 1b. Renaming a PAYLOAD-backed card locally (`set_user_edit_name` only, content_revision
+        //     unchanged) MUST NOT trigger content replacement or `inline_cipher_too_large`; it
+        //     must keep reusing the PAYLOAD blob and merge targetScope {dev-b, dev-c}.
+        let mut renamed_html = orig_html.clone();
+        renamed_html.set_user_edit_name("Quarterly Revenue Table".into());
+        let renamed_local = CloudItemPayloadV1 {
+            appear_item: Some(renamed_html),
+            collection: rich_collection,
+            blobs: Vec::new(),
+            content_revision: None,
+            ..remote_manifest.clone()
+        };
+        let api_renamed = ScriptedSyncApi::new(
+            vec![CloudResult::Ok(make_cloud_item(
+                &key,
+                "acc-1",
+                10,
+                &remote_manifest,
+            ))],
+            vec![CloudResult::Ok(CloudManifestPatchResponse {
+                item_id: uuid.into(),
+                seq: 11,
+            })],
+        );
+        let renamed_res = expand_item_target_scope(
+            &api_renamed,
+            "acc-1",
+            uuid,
+            &CloudTargetScope::include_devices(["dev-c"]),
+            {
+                let key = key.clone();
+                move |_| {
+                    let key = key.clone();
+                    async move { ContentKeyResolution::Ready(key) }
+                }
+            },
+            {
+                let key = key.clone();
+                move || {
+                    let key = key.clone();
+                    async move { ContentKeyResolution::Ready(key) }
+                }
+            },
+            3,
+            Some(&renamed_local),
+        )
+        .await;
+        match renamed_res {
+            CloudManifestMergeResult::Updated { payload, .. } => {
+                assert_eq!(payload.blobs, vec![payload_blob]);
+                assert!(payload.appear_item.is_none());
+                assert_eq!(
+                    payload.effective_target_scope(),
+                    &CloudTargetScope::include_devices(["dev-b", "dev-c"])
+                );
+            }
+            other => panic!("expected Updated preserving PAYLOAD blob after rename, got {other:?}"),
+        }
+
         // 2. Editor strips nativeFormats and bumps content_revision while primary HTML markup
-        //    (and therefore `hash`) reverts to the original value: SHA-256 differs, so the stale
-        //    PAYLOAD blob MUST NOT be reused; the small edited snapshot replaces it inline.
+        //    (and therefore `hash`) reverts to the original value: `local_rev > uploaded_rev`, so
+        //    the stale PAYLOAD blob MUST NOT be reused; the small edited snapshot replaces it inline.
         let mut stripped_html = orig_html;
         stripped_html.set_content_revision(2);
         assert_eq!(stripped_html.hash(), orig_hash);
@@ -1941,6 +1983,7 @@ mod tests {
             collection: PasteCollection::default(),
             blobs: Vec::new(),
             size: 12,
+            content_revision: None,
             ..remote_manifest.clone()
         };
         let api_stripped = ScriptedSyncApi::new(
@@ -2006,6 +2049,7 @@ mod tests {
             appear_item: stripped_local.appear_item.clone(),
             collection: still_huge_collection,
             blobs: Vec::new(),
+            content_revision: None,
             ..remote_manifest.clone()
         };
         let api_huge = ScriptedSyncApi::new(

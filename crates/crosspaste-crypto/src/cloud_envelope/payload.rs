@@ -124,10 +124,28 @@ pub struct CloudItemPayloadV1 {
     pub thumbnail_base64: Option<String>,
     #[serde(default)]
     pub blobs: Vec<CloudBlobDescriptor>,
+    /// Optional content revision stamped onto lightweight `CloudBlobKind::Payload` manifests
+    /// (where `appear_item` is omitted from `inlineCipher` and stored in `blob 0`). Allows
+    /// recipient-scope `PATCH` merges to distinguish real in-place content edits (which always
+    /// increment `content_revision`) from local display-metadata updates such as card renames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_revision: Option<u64>,
 }
 
 impl CloudItemPayloadV1 {
     pub const SCHEMA_VERSION: u32 = 1;
+
+    /// Returns the content revision carried by this manifest, preferring the explicit top-level
+    /// `content_revision` (used for lightweight `CloudBlobKind::Payload` manifests where
+    /// `appear_item` is omitted) and falling back to `appear_item.content_revision()`.
+    pub fn effective_content_revision(&self) -> u64 {
+        let top = self.content_revision.unwrap_or(0);
+        let appear = self
+            .appear_item
+            .as_ref()
+            .map_or(0, PasteItem::content_revision);
+        top.max(appear)
+    }
 
     /// Effective recipient filter. An omitted or `None` `target_scope` is equivalent to
     /// [`CloudTargetScope::All`].
