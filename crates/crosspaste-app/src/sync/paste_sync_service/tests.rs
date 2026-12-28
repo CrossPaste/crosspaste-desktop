@@ -1576,3 +1576,297 @@ async fn queued_lan_relay_is_dropped_when_cloud_history_updates_row_in_place_bef
     manager.stop();
     drop(peer_dst);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resent_file_and_image_relay_succeed_when_signed_out_relay_retains_tagged_copy() {
+    use axum::Router;
+    use axum::body::to_bytes;
+    use axum::extract::Request;
+    use axum::routing::post;
+    use crosspaste_core::paste::FileInfoTree;
+    use crosspaste_storage::paste::FileReceivePrepare;
+    use indexmap::IndexMap;
+
+    use crate::net::client_api::push::PushClientApi;
+    use crate::net::response::success_response;
+    use crate::sync::file_push_service::FilePushService;
+    use crate::sync::paste_sync_queue::{PasteSyncQueue, SyncJob};
+    use crate::sync::remote_paste_ingest::{
+        PulledFileLandingOptions, RemoteOrigin, RemotePasteIngest,
+    };
+    use crate::sync::test_support::{LOOPBACK, wait_until};
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+    let desktop = Device::new("desktop");
+    let dev_src = Device::new("peer-src");
+    let dev_dst = Device::new("peer-dst");
+    desktop.pair(&dev_src);
+    desktop.pair(&dev_dst);
+
+    let dst_received: Arc<Mutex<Vec<PasteData>>> = Arc::default();
+    let peer_dst = {
+        let received = dst_received.clone();
+        dev_dst
+            .serve_routes(
+                dev_dst.sync_manager(),
+                Router::new().route(
+                    "/sync/paste",
+                    post(move |request: Request| {
+                        let received = received.clone();
+                        async move {
+                            let body = to_bytes(request.into_body(), 64 * 1024).await.unwrap();
+                            let paste: PasteData = serde_json::from_slice(&body).unwrap();
+                            received.lock().unwrap().push(paste);
+                            success_response()
+                        }
+                    }),
+                ),
+            )
+            .await
+    };
+
+    desktop.know(
+        &dev_src,
+        13129,
+        Vec::new(),
+        sync_state::CONNECTED,
+        Some("10.0.0.2"),
+    );
+    desktop.know(
+        &dev_dst,
+        peer_dst.port,
+        Vec::new(),
+        sync_state::CONNECTED,
+        Some(LOOPBACK),
+    );
+
+    let manager = desktop.sync_manager();
+    manager.start();
+    wait_until(|| {
+        manager.get_sync_handler("peer-src").is_some()
+            && manager.get_sync_handler("peer-dst").is_some()
+    })
+    .await;
+
+    let dao = Arc::new(SqlPasteDao::new(
+        desktop.app_info.clone(),
+        desktop.database.clone(),
+        storage.clone(),
+    ));
+    let client = Arc::new(PasteClient::new(
+        desktop.id().into(),
+        desktop.secure_store.clone(),
+    ));
+    let file_push = Arc::new(FilePushService::new(
+        PushClientApi::new(client.clone(), false),
+        storage,
+    ));
+    let mut cfg = AppConfig::default();
+    cfg.sync.enable_clipboard_relay = true;
+    let (sync_queue, mut sync_rx) = PasteSyncQueue::new(true, None);
+    let service = PasteSyncService::new_with_queue(
+        desktop.id().into(),
+        dao.clone(),
+        desktop.dao.clone(),
+        client,
+        Arc::new(WsSessionManager::default()),
+        &cfg,
+        sync_queue.clone(),
+    )
+    .with_sync_manager(manager.clone())
+    .with_file_push(file_push);
+
+    let remote_ingest = RemotePasteIngest::new(dao.clone(), desktop.dao.clone(), &cfg)
+        .with_sync_manager(manager.clone())
+        .with_sync_queue(sync_queue);
+
+    let origin = RemoteOrigin::lan(
+        "peer-src",
+        Some(HostInfo {
+            network_prefix_length: 24,
+            host_address: "10.0.0.2".into(),
+            last_seen: 0,
+        }),
+    );
+
+    // Helper to tag an active paste row so `retire_same_hash` preserves it and its original UUID.
+    let tag_paste = |paste_id: i64| {
+        let conn = desktop.database.write_connection();
+        conn.execute(
+            "INSERT OR IGNORE INTO TagEntity(id, name, color, sortOrder) VALUES (1, 'Keep', 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO PasteTagEntity(pasteId, tagId) VALUES (?1, 1)",
+            [paste_id],
+        )
+        .unwrap();
+    };
+
+    // 1. Pushed file resend: signed-out relay already retains a tagged copy holding the sender UUID.
+    let file_item = PasteItem::Files(create::files(
+        vec!["application/x-java-file-list".into()],
+        Some("/tmp/sender-files".into()),
+        vec!["report.pdf".into()],
+        IndexMap::from([(
+            "report.pdf".into(),
+            FileInfoTree::File {
+                size: 128,
+                hash: "file-resend-hash".into(),
+            },
+        )]),
+        None,
+    ));
+    let mut first_file = PasteData {
+        id: 201,
+        app_instance_id: "peer-src".into(),
+        paste_type: PasteType::FILE.code,
+        size: file_item.size(),
+        hash: file_item.hash().into(),
+        paste_appear_item: Some(file_item.clone()),
+        paste_state: paste_state::LOADED,
+        remote: true,
+        paste_uuid: "uuid-tagged-file".into(),
+        ..PasteData::default()
+    };
+    assert!(matches!(
+        dao.prepare_file_push(&mut first_file).unwrap(),
+        FileReceivePrepare::Prepared { .. }
+    ));
+    assert!(dao.complete_file_push(&first_file, Some(201)).unwrap());
+    tag_paste(first_file.id);
+
+    let mut resent_file = PasteData {
+        id: 202,
+        app_instance_id: "peer-src".into(),
+        paste_type: PasteType::FILE.code,
+        size: file_item.size(),
+        hash: file_item.hash().into(),
+        paste_appear_item: Some(file_item),
+        paste_state: paste_state::LOADED,
+        remote: true,
+        paste_uuid: "uuid-tagged-file".into(),
+        ..PasteData::default()
+    };
+    assert!(matches!(
+        dao.prepare_file_push(&mut resent_file).unwrap(),
+        FileReceivePrepare::Prepared { .. }
+    ));
+    assert!(dao.complete_file_push(&resent_file, Some(202)).unwrap());
+    let stored_file = dao
+        .get_no_delete_paste_data(resent_file.id)
+        .unwrap()
+        .expect("resent file row must exist");
+    assert_ne!(
+        stored_file.paste_uuid, resent_file.paste_uuid,
+        "storage assigns a fresh UUID when a tagged copy keeps the original UUID"
+    );
+
+    remote_ingest.on_pushed_file_landed(&resent_file, origin.clone(), Default::default());
+    let SyncJob::Relay(file_relay_job) = sync_rx
+        .try_recv()
+        .expect("expected queued pushed-file relay")
+    else {
+        panic!("expected SyncJob::Relay");
+    };
+    service.relay(file_relay_job).await.unwrap();
+    assert_eq!(
+        dst_received.lock().unwrap().len(),
+        1,
+        "resent pushed file must relay even when storage allocated a fresh DB UUID"
+    );
+    assert_eq!(
+        dst_received.lock().unwrap()[0].paste_type(),
+        PasteType::FILE
+    );
+
+    // 2. Pulled image resend: same tagged-copy UUID collision on the pull-landing path.
+    let image_item = PasteItem::Images(create::files(
+        vec!["image/png".into()],
+        Some("/tmp/sender-images".into()),
+        vec!["shot.png".into()],
+        IndexMap::from([(
+            "shot.png".into(),
+            FileInfoTree::File {
+                size: 256,
+                hash: "image-resend-hash".into(),
+            },
+        )]),
+        None,
+    ));
+    let mut first_image = PasteData {
+        id: 203,
+        app_instance_id: "peer-src".into(),
+        paste_type: PasteType::IMAGE.code,
+        size: image_item.size(),
+        hash: image_item.hash().into(),
+        paste_appear_item: Some(image_item.clone()),
+        paste_state: paste_state::LOADED,
+        remote: true,
+        paste_uuid: "uuid-tagged-image".into(),
+        ..PasteData::default()
+    };
+    assert!(matches!(
+        dao.prepare_live_file_pull(&mut first_image).unwrap(),
+        FileReceivePrepare::Prepared { .. }
+    ));
+    assert!(dao.complete_file_pull(&first_image, 203).unwrap());
+    tag_paste(first_image.id);
+
+    let mut resent_image = PasteData {
+        id: 204,
+        app_instance_id: "peer-src".into(),
+        paste_type: PasteType::IMAGE.code,
+        size: image_item.size(),
+        hash: image_item.hash().into(),
+        paste_appear_item: Some(image_item),
+        paste_state: paste_state::LOADED,
+        remote: true,
+        paste_uuid: "uuid-tagged-image".into(),
+        ..PasteData::default()
+    };
+    assert!(matches!(
+        dao.prepare_live_file_pull(&mut resent_image).unwrap(),
+        FileReceivePrepare::Prepared { .. }
+    ));
+    assert!(dao.complete_file_pull(&resent_image, 204).unwrap());
+    let stored_image = dao
+        .get_no_delete_paste_data(resent_image.id)
+        .unwrap()
+        .expect("resent image row must exist");
+    assert_ne!(
+        stored_image.paste_uuid, resent_image.paste_uuid,
+        "storage assigns a fresh UUID when a tagged image copy keeps the original UUID"
+    );
+
+    remote_ingest.on_pulled_file_landed(
+        resent_image,
+        origin,
+        PulledFileLandingOptions {
+            write_to_pasteboard: false,
+            icon_endpoint: None,
+            relay_seen: Some(Default::default()),
+        },
+    );
+    let SyncJob::Relay(image_relay_job) = sync_rx
+        .try_recv()
+        .expect("expected queued pulled-image relay")
+    else {
+        panic!("expected SyncJob::Relay");
+    };
+    service.relay(image_relay_job).await.unwrap();
+    assert_eq!(
+        dst_received.lock().unwrap().len(),
+        2,
+        "resent pulled image must relay even when storage allocated a fresh DB UUID"
+    );
+    assert_eq!(
+        dst_received.lock().unwrap()[1].paste_type(),
+        PasteType::IMAGE
+    );
+
+    manager.stop();
+    drop(peer_dst);
+}

@@ -714,7 +714,11 @@ impl RemotePasteIngest {
         options: PulledFileLandingOptions,
     ) {
         let landed_id = paste.id;
-        let relay_guard = RelayPasteGuard::from_paste(&paste, true);
+        // File/image rows are never edited in place, and `prepare_file_receive` /
+        // `complete_file_receive` can assign a fresh DB UUID when a tagged or >24h copy still
+        // holds the sender's original UUID; keep content/type/revision checking without forcing
+        // an exact in-memory UUID match.
+        let relay_guard = RelayPasteGuard::from_paste(&paste, false);
         if let (Some(icon_source), Some(icon_pull), Some(endpoint)) =
             (paste.source.clone(), &self.icon_pull, options.icon_endpoint)
         {
@@ -738,7 +742,11 @@ impl RemotePasteIngest {
         origin: RemoteOrigin,
         relay_seen: BTreeSet<String>,
     ) {
-        let relay_guard = RelayPasteGuard::from_paste(paste, true);
+        // File/image rows are never edited in place, and `prepare_file_receive` /
+        // `complete_file_receive` can assign a fresh DB UUID when a tagged or >24h copy still
+        // holds the sender's original UUID; keep content/type/revision checking without forcing
+        // an exact in-memory UUID match.
+        let relay_guard = RelayPasteGuard::from_paste(paste, false);
         if let Some(pasteboard) = &self.pasteboard {
             pasteboard.enqueue_remote_paste(paste.clone());
         }

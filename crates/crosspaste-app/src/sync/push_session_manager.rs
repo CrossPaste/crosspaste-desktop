@@ -493,7 +493,7 @@ impl PushSessionManager {
                     session.relay_seen.clone(),
                     Some(crate::sync::paste_sync_queue::RelayPasteGuard::from_paste(
                         &session.paste,
-                        true,
+                        false,
                     )),
                 );
             }
