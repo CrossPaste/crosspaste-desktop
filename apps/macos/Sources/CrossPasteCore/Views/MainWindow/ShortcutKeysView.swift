@@ -263,7 +263,7 @@ public struct ShortcutsModalOverlay: View {
 
     public var body: some View {
         if let action = shortcutsStore.activeEditingAction {
-            modalContainer(dismissOnClickOutside: true) {
+            modalContainer(width: 380, dismissOnClickOutside: true) {
                 shortcutsStore.endEditing()
             } content: {
                 SetShortcutKeysDialogView(
@@ -278,7 +278,7 @@ public struct ShortcutsModalOverlay: View {
             }
         } else if shortcutsStore.showGrantAccessibilityDialog || isShowingStartupGrantPrompt {
             let dismissForStartup = isShowingStartupGrantPrompt
-            modalContainer(dismissOnClickOutside: false) {
+            modalContainer(width: 360, dismissOnClickOutside: false) {
                 shortcutsStore.showGrantAccessibilityDialog = false
                 if dismissForStartup {
                     onDismissStartupGrantPrompt()
@@ -301,6 +301,7 @@ public struct ShortcutsModalOverlay: View {
     }
 
     private func modalContainer<Content: View>(
+        width: CGFloat = 360,
         dismissOnClickOutside: Bool,
         onDismiss: @escaping () -> Void,
         @ViewBuilder content: () -> Content
@@ -316,7 +317,7 @@ public struct ShortcutsModalOverlay: View {
                 }
 
             content()
-                .frame(width: 360)
+                .frame(width: width)
                 .background(
                     RoundedRectangle(cornerRadius: 24, style: .continuous)
                         .fill(theme.surfaceContainerHigh)
@@ -336,7 +337,8 @@ public struct ShortcutsModalOverlay: View {
     }
 }
 
-/// 1:1 macOS implementation of Kotlin `SetShortcutKeysDialog.kt` (`dialogWidth = 360`).
+/// macOS shortcut editor dialog based on Kotlin `SetShortcutKeysDialog.kt` (`width = 380`),
+/// extended with an explicit leading `Clear` button for assigned shortcuts (issue #5490).
 public struct SetShortcutKeysDialogView: View {
     @ObservedObject public var localeStore: LocaleStore
     @ObservedObject public var shortcutsStore: ShortcutsStore
@@ -402,15 +404,25 @@ public struct SetShortcutKeysDialogView: View {
                 .padding(.horizontal, CrossPasteUISize.medium)
                 .frame(maxWidth: .infinity)
                 .frame(height: 44)
+                .background(theme.surfaceContainer)
+                .clipShape(boxShape)
                 .overlay(
-                    boxShape.stroke(theme.onSurface, lineWidth: CrossPasteUISize.tiny5X)
+                    boxShape.stroke(theme.primary, lineWidth: 1.5)
                 )
             }
             .padding(.top, CrossPasteUISize.medium)
             .padding(.bottom, CrossPasteUISize.xLarge)
 
-            // Actions (`Cancel` text button + `Confirm` tonal button)
+            // Actions (leading `Clear` when assigned + trailing `Cancel` and `Confirm`)
             HStack(spacing: CrossPasteUISize.tiny) {
+                if canClear {
+                    CrossPasteDialogButton(
+                        title: localeStore.t("shortcut_clear"),
+                        type: .errorText
+                    ) {
+                        clearSelection()
+                    }
+                }
                 Spacer(minLength: 0)
                 CrossPasteDialogButton(
                     title: localeStore.t("cancel"),
@@ -420,7 +432,8 @@ public struct SetShortcutKeysDialogView: View {
                 }
                 CrossPasteDialogButton(
                     title: localeStore.t("confirm"),
-                    type: .tonal
+                    type: .tonal,
+                    isEnabled: canConfirm
                 ) {
                     confirmSelection()
                 }
@@ -433,6 +446,25 @@ public struct SetShortcutKeysDialogView: View {
         .onDisappear {
             removeMonitors()
         }
+    }
+
+    public static func canClear(
+        action: ShortcutAction,
+        existingKeys: [ShortcutKeyViewModel]
+    ) -> Bool {
+        action != .paste && !existingKeys.isEmpty
+    }
+
+    public static func canConfirm(capturedKeys: [ShortcutKeyViewModel]) -> Bool {
+        !capturedKeys.isEmpty
+    }
+
+    private var canClear: Bool {
+        Self.canClear(action: action, existingKeys: shortcutsStore.keys(for: action))
+    }
+
+    private var canConfirm: Bool {
+        Self.canConfirm(capturedKeys: capturedKeys)
     }
 
     /// Validates `capturedKeys` against macOS runtime dispatch rules and persists via
@@ -483,9 +515,25 @@ public struct SetShortcutKeysDialogView: View {
     }
 
     private func confirmSelection() {
+        guard canConfirm else { return }
         let saved = Self.submitCapturedKeys(
             action: action,
             capturedKeys: capturedKeys,
+            localeStore: localeStore,
+            shortcutsStore: shortcutsStore,
+            notificationStore: notificationStore
+        )
+        if saved {
+            capturedKeys = []
+            onDismiss()
+        }
+    }
+
+    private func clearSelection() {
+        guard canClear else { return }
+        let saved = Self.submitCapturedKeys(
+            action: action,
+            capturedKeys: [],
             localeStore: localeStore,
             shortcutsStore: shortcutsStore,
             notificationStore: notificationStore

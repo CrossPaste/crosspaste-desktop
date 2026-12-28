@@ -232,13 +232,14 @@ internal static class ShortcutsPagesBuilder
 }
 
 /// <summary>
-/// Centered in-window modal overlay for <c>SetShortcutKeysDialog.kt</c> (width <c>360 epx</c>,
+/// Centered in-window modal overlay for <c>SetShortcutKeysDialog.kt</c> (width <c>380 epx</c>,
 /// corner radius <c>24 epx</c>, live keyboard capture via temporary <c>WH_KEYBOARD_LL</c> hook
-/// with XAML <c>PreviewKeyDown</c> fallback).
+/// with XAML <c>PreviewKeyDown</c> fallback, and an explicit leading <c>Clear</c> button for
+/// assigned shortcuts).
 /// </summary>
 internal sealed partial class ShortcutsModalOverlay : Grid
 {
-    private const double DialogWidth = 360.0;
+    private const double DialogWidth = DialogComponents.StandardDialogWidth;
 
     private readonly LocaleStore _localeStore;
     private readonly ShortcutsStore _shortcutsStore;
@@ -253,6 +254,7 @@ internal sealed partial class ShortcutsModalOverlay : Grid
     private ShortcutAction? _renderedAction;
     private ShortcutKeyViewModel[] _capturedKeys = Array.Empty<ShortcutKeyViewModel>();
     private ContentPresenter? _captureBoxContentHost;
+    private DialogButtonHandle? _confirmBtn;
     private Control? _previouslyFocusedControl;
     private bool _isModalOpen;
     private bool _hookInstalled;
@@ -405,6 +407,7 @@ internal sealed partial class ShortcutsModalOverlay : Grid
         _cardHost.PreviewKeyDown -= OnCardHostPreviewKeyDown;
         _cardHost.Children.Clear();
         _captureBoxContentHost = null;
+        _confirmBtn = null;
         _renderedAction = null;
         _capturedKeys = Array.Empty<ShortcutKeyViewModel>();
         _previouslyFocusedControl = null;
@@ -427,6 +430,7 @@ internal sealed partial class ShortcutsModalOverlay : Grid
         _renderedAction = null;
         _capturedKeys = Array.Empty<ShortcutKeyViewModel>();
         _captureBoxContentHost = null;
+        _confirmBtn = null;
         _cardHost.Children.Clear();
         Visibility = Visibility.Collapsed;
 
@@ -500,7 +504,6 @@ internal sealed partial class ShortcutsModalOverlay : Grid
         {
             ColumnSpacing = 8,
             Padding = new Thickness(16, 0, 16, 0),
-            Height = 44,
         };
         captureGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         captureGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -527,8 +530,9 @@ internal sealed partial class ShortcutsModalOverlay : Grid
         {
             Height = 44,
             CornerRadius = new CornerRadius(8),
-            BorderBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface),
-            BorderThickness = new Thickness(1),
+            Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SurfaceContainer),
+            BorderBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary),
+            BorderThickness = new Thickness(1.5),
             Child = captureGrid,
         };
 
@@ -541,7 +545,29 @@ internal sealed partial class ShortcutsModalOverlay : Grid
         bodyStack.Children.Add(descText);
         bodyStack.Children.Add(captureBox);
 
-        // Actions: Cancel (Text) + Confirm (Tonal)
+        // Actions: leading Clear (ErrorText, when assigned) + trailing Cancel (Text) & Confirm (Tonal)
+        var actionsGrid = new Grid
+        {
+            ColumnSpacing = 8,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+        actionsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        actionsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var canClear = action != ShortcutAction.Paste && _shortcutsStore.Keys(action).Length > 0;
+        if (canClear)
+        {
+            var clearBtn = DialogComponents.CreateDialogButton(
+                palette: _palette,
+                fontUri: _fontUri,
+                title: _localeStore.T("shortcut_clear"),
+                type: CrossPasteDialogButtonType.ErrorText,
+                onClick: () => ClearSelection(action));
+            clearBtn.Button.HorizontalAlignment = HorizontalAlignment.Left;
+            Grid.SetColumn(clearBtn.Button, 0);
+            actionsGrid.Children.Add(clearBtn.Button);
+        }
+
         var cancelBtn = DialogComponents.CreateDialogButton(
             palette: _palette,
             fontUri: _fontUri,
@@ -549,21 +575,24 @@ internal sealed partial class ShortcutsModalOverlay : Grid
             type: CrossPasteDialogButtonType.Text,
             onClick: DismissModal);
 
-        var confirmBtn = DialogComponents.CreateDialogButton(
+        _confirmBtn = DialogComponents.CreateDialogButton(
             palette: _palette,
             fontUri: _fontUri,
             title: _localeStore.T("confirm"),
             type: CrossPasteDialogButtonType.Tonal,
-            onClick: () => ConfirmSelection(action));
+            onClick: () => ConfirmSelection(action),
+            isEnabled: _capturedKeys.Length > 0);
 
-        var actionsRow = new StackPanel
+        var trailingActions = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             Spacing = 8,
             HorizontalAlignment = HorizontalAlignment.Right,
         };
-        actionsRow.Children.Add(cancelBtn.Button);
-        actionsRow.Children.Add(confirmBtn.Button);
+        trailingActions.Children.Add(cancelBtn.Button);
+        trailingActions.Children.Add(_confirmBtn.Button);
+        Grid.SetColumn(trailingActions, 1);
+        actionsGrid.Children.Add(trailingActions);
 
         var content = new StackPanel
         {
@@ -572,7 +601,7 @@ internal sealed partial class ShortcutsModalOverlay : Grid
         };
         content.Children.Add(titleRow);
         content.Children.Add(bodyStack);
-        content.Children.Add(actionsRow);
+        content.Children.Add(actionsGrid);
 
         var card = DialogComponents.CreateModalCard(_palette, content, width: DialogWidth);
         card.Padding = new Thickness(24);
@@ -604,13 +633,42 @@ internal sealed partial class ShortcutsModalOverlay : Grid
         {
             _captureBoxContentHost.Content = ShortcutsPagesBuilder.CreateKeyCapsRow(_palette, _capturedKeys);
         }
+        if (_confirmBtn is not null)
+        {
+            _confirmBtn.IsEnabled = _capturedKeys.Length > 0;
+        }
     }
 
     private void ConfirmSelection(ShortcutAction action)
     {
+        if (_capturedKeys.Length == 0)
+        {
+            return;
+        }
+
         var saved = _shortcutsStore.SubmitCapturedKeys(
             action: action,
             capturedKeys: _capturedKeys,
+            localeStore: _localeStore,
+            notificationStore: _notificationStore);
+
+        if (saved)
+        {
+            _capturedKeys = Array.Empty<ShortcutKeyViewModel>();
+            _shortcutsStore.EndEditing();
+        }
+    }
+
+    private void ClearSelection(ShortcutAction action)
+    {
+        if (action == ShortcutAction.Paste || _shortcutsStore.Keys(action).Length == 0)
+        {
+            return;
+        }
+
+        var saved = _shortcutsStore.SubmitCapturedKeys(
+            action: action,
+            capturedKeys: Array.Empty<ShortcutKeyViewModel>(),
             localeStore: _localeStore,
             notificationStore: _notificationStore);
 

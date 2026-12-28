@@ -174,6 +174,8 @@ pub fn build_shortcuts_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
 pub struct ActiveSetShortcutModal {
     pub modal_seq: u64,
     confirm_btn: glib::WeakRef<gtk4::Button>,
+    clear_btn: Option<glib::WeakRef<gtk4::Button>>,
+    has_captured: Rc<std::cell::Cell<bool>>,
     submitting: Rc<std::cell::Cell<bool>>,
 }
 
@@ -181,13 +183,17 @@ impl ActiveSetShortcutModal {
     pub fn set_submitting(&self, submitting: bool) {
         self.submitting.set(submitting);
         if let Some(btn) = self.confirm_btn.upgrade() {
+            btn.set_sensitive(!submitting && self.has_captured.get());
+        }
+        if let Some(btn) = self.clear_btn.as_ref().and_then(glib::WeakRef::upgrade) {
             btn.set_sensitive(!submitting);
         }
     }
 }
 
-/// Builds the centered in-window `SetShortcutKeysDialog` (`SetShortcutKeysDialog.kt` 1:1,
-/// macOS `SetShortcutKeysDialogView`, Windows `ShortcutsModalOverlay`: 360 px width, 24 px radius).
+/// Builds the centered in-window `SetShortcutKeysDialog` (`SetShortcutKeysDialog.kt` base,
+/// macOS `SetShortcutKeysDialogView`, Windows `ShortcutsModalOverlay`: 380 px width, 24 px radius,
+/// with an explicit leading `Clear` button for assigned shortcuts — issue #5490).
 pub fn build_set_shortcut_modal(
     ctrl: &Rc<MainWindowController>,
     action: ShortcutAction,
@@ -249,17 +255,58 @@ pub fn build_set_shortcut_modal(
 
     let waiting_txt = ctrl.translate("press_shortcut_keys");
     let invalid_txt = ctrl.translate("shortcut_invalid_combination");
+    let has_captured = Rc::new(std::cell::Cell::new(false));
+    let submitting = Rc::new(std::cell::Cell::new(false));
+
+    let can_clear = action != ShortcutAction::Paste
+        && ctrl
+            .stores
+            .shortcuts
+            .borrow()
+            .snapshot()
+            .bindings
+            .iter()
+            .find(|b| b.action == action)
+            .is_some_and(|b| !b.keys.is_empty());
+
+    let clear_btn = can_clear.then(|| {
+        let btn = gtk4::Button::with_label(&ctrl.translate("shortcut_clear"));
+        btn.add_css_class("cp-dialog-error-text-btn");
+        btn.set_focus_on_click(false);
+        btn
+    });
+
+    let confirm_btn = gtk4::Button::with_label(&ctrl.translate("confirm"));
+    confirm_btn.add_css_class("cp-dialog-tonal-btn");
+    confirm_btn.set_focus_on_click(false);
+    confirm_btn.set_sensitive(false);
+
+    let modal_handle = ActiveSetShortcutModal {
+        modal_seq,
+        confirm_btn: confirm_btn.downgrade(),
+        clear_btn: clear_btn.as_ref().map(gtk4::Button::downgrade),
+        has_captured: has_captured.clone(),
+        submitting: submitting.clone(),
+    };
 
     let refresh_preview = {
         let pv = preview_slot.clone();
         let cap = captured.clone();
         let wait = waiting_txt.clone();
+        let has_cap = has_captured.clone();
+        let sub = submitting.clone();
+        let confirm_weak = confirm_btn.downgrade();
         Rc::new(move || {
             while let Some(child) = pv.first_child() {
                 pv.remove(&child);
             }
             let keys = cap.borrow();
-            if keys.is_empty() {
+            let non_empty = !keys.is_empty();
+            has_cap.set(non_empty);
+            if let Some(btn) = confirm_weak.upgrade() {
+                btn.set_sensitive(!sub.get() && non_empty);
+            }
+            if !non_empty {
                 let lbl = gtk4::Label::new(Some(&wait));
                 lbl.add_css_class("cp-shortcut-waiting");
                 pv.append(&lbl);
@@ -312,9 +359,27 @@ pub fn build_set_shortcut_modal(
         })
     };
 
-    // Actions (`Cancel` text button + `Confirm` tonal button, right-aligned)
+    // Actions (leading `Clear` when assigned + trailing `Cancel` text button & `Confirm` tonal button)
     let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    actions.set_halign(gtk4::Align::End);
+    actions.set_hexpand(true);
+
+    if let Some(ref btn) = clear_btn {
+        let c = ctrl.clone();
+        let handle_c = modal_handle.clone();
+        btn.connect_clicked(move |_| {
+            if handle_c.submitting.get() {
+                return;
+            }
+            if c.spawn_update_shortcut(action, Vec::new(), modal_seq) {
+                handle_c.set_submitting(true);
+            }
+        });
+        actions.append(btn);
+    }
+
+    let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    actions.append(&spacer);
 
     let cancel_btn = gtk4::Button::with_label(&ctrl.translate("cancel"));
     cancel_btn.add_css_class("cp-dialog-text-btn");
@@ -324,15 +389,6 @@ pub fn build_set_shortcut_modal(
         cancel_btn.connect_clicked(move |_| c.close_app_modal());
     }
 
-    let confirm_btn = gtk4::Button::with_label(&ctrl.translate("confirm"));
-    confirm_btn.add_css_class("cp-dialog-tonal-btn");
-    confirm_btn.set_focus_on_click(false);
-    let submitting = Rc::new(std::cell::Cell::new(false));
-    let modal_handle = ActiveSetShortcutModal {
-        modal_seq,
-        confirm_btn: confirm_btn.downgrade(),
-        submitting: submitting.clone(),
-    };
     {
         let c = ctrl.clone();
         let cap = captured.clone();
@@ -342,12 +398,16 @@ pub fn build_set_shortcut_modal(
                 return;
             }
             let keys = cap.borrow().clone();
+            if keys.is_empty() {
+                return;
+            }
             if !is_valid_shortcut_combination(&keys) {
                 c.show_toast(&invalid_txt, None, NotificationMessageType::Error, 3_000);
                 return;
             }
-            handle_c.set_submitting(true);
-            c.spawn_update_shortcut(action, keys, modal_seq);
+            if c.spawn_update_shortcut(action, keys, modal_seq) {
+                handle_c.set_submitting(true);
+            }
         });
     }
 
@@ -362,7 +422,7 @@ pub fn build_set_shortcut_modal(
         }
     });
 
-    let card = wrap_centered_modal_card(stack.upcast_ref(), 360);
+    let card = wrap_centered_modal_card(stack.upcast_ref(), 380);
     {
         let cleanup_destroy = cleanup.clone();
         card.connect_destroy(move |_| cleanup_destroy());
