@@ -189,6 +189,11 @@ where
         requested_enabled,
         apply_os,
         mutate_other_fields,
+        || {
+            DesktopAppStartUpService::for_current_app()
+                .ok()
+                .and_then(|startup| startup.query_os_auto_start_up())
+        },
         |enabled| match DesktopAppStartUpService::for_current_app() {
             Ok(startup) => startup.follow_config_checked(enabled),
             Err(error) => {
@@ -208,7 +213,8 @@ fn update_launch_at_login_atomically_with<F>(
     requested_enabled: bool,
     apply_os: bool,
     mutate_other_fields: F,
-    apply: impl FnOnce(bool) -> LaunchAtLoginSyncOutcome,
+    query_previous_os: impl FnOnce() -> Option<bool>,
+    mut apply: impl FnMut(bool) -> LaunchAtLoginSyncOutcome,
 ) -> io::Result<(u64, AppConfig, LaunchAtLoginSyncOutcome)>
 where
     F: FnOnce(&mut AppConfig) + Send,
@@ -217,6 +223,12 @@ where
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let previous_enabled = config_manager.current().general.enable_auto_start_up;
+    let rollback_target = if apply_os {
+        query_previous_os().unwrap_or(previous_enabled)
+    } else {
+        previous_enabled
+    };
     let outcome = if apply_os {
         apply(requested_enabled)
     } else {
@@ -238,31 +250,64 @@ where
         let (rev, cfg) = config_manager.current_with_revision();
         return Ok((rev, cfg, outcome));
     }
-    let (rev, cfg) = config_manager.update_with_revision(|cfg| {
+    match config_manager.update_with_revision(|cfg| {
         mutate_other_fields(cfg);
         cfg.general.enable_auto_start_up = requested_enabled;
-    })?;
-    Ok((rev, cfg, outcome))
+    }) {
+        Ok((rev, cfg)) => Ok((rev, cfg, outcome)),
+        Err(persist_err) => {
+            if apply_os && rollback_target != requested_enabled {
+                let rollback = apply(rollback_target);
+                if let Some(rollback_err) = rollback.rejection_message() {
+                    tracing::error!(
+                        requested_enabled,
+                        rollback_target,
+                        %persist_err,
+                        %rollback_err,
+                        "Failed to roll back OS launch-at-login state after config persistence failure"
+                    );
+                    return Err(io::Error::new(
+                        persist_err.kind(),
+                        format!(
+                            "{persist_err} (also failed to roll back OS launch-at-login state to {rollback_target}: {rollback_err})"
+                        ),
+                    ));
+                }
+            }
+            Err(persist_err)
+        }
+    }
 }
 
 fn should_push_store_startup_enable(
     is_first_launch: bool,
-    removed_legacy_run: bool,
+    has_legacy_run: bool,
     configured_enabled: bool,
 ) -> bool {
-    (is_first_launch || removed_legacy_run) && configured_enabled
+    (is_first_launch || has_legacy_run) && configured_enabled
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn reconcile_store_startup_with(
     configured_enabled: bool,
     is_first_launch: bool,
-    removed_legacy_run: bool,
+    has_legacy_run: bool,
     enable_task: impl FnOnce() -> LaunchAtLoginSyncOutcome,
     query_task_enabled: impl FnOnce() -> io::Result<bool>,
+    remove_legacy_run: impl FnOnce(),
 ) -> LaunchAtLoginSyncOutcome {
-    if should_push_store_startup_enable(is_first_launch, removed_legacy_run, configured_enabled) {
-        return enable_task();
+    if should_push_store_startup_enable(is_first_launch, has_legacy_run, configured_enabled) {
+        let outcome = enable_task();
+        // Only remove the legacy Store Run entry once WinRT returns an authoritative state
+        // (enabled or explicitly blocked by user/policy). On a transient WinRT error
+        // (`effective_enabled.is_none()`), keep the legacy entry so the next startup retries.
+        if has_legacy_run && outcome.effective_enabled.is_some() {
+            remove_legacy_run();
+        }
+        return outcome;
+    }
+    if has_legacy_run {
+        remove_legacy_run();
     }
     match query_task_enabled() {
         Ok(actual_enabled) => LaunchAtLoginSyncOutcome {
@@ -537,10 +582,12 @@ impl WindowsAppStartUpService {
 
     /// Reconciles launch-at-login on application startup.
     ///
-    /// For packaged Microsoft Store builds, cleans up any legacy Store `HKCU\...\Run` entry,
+    /// For packaged Microsoft Store builds, probes for any legacy Store `HKCU\...\Run` entry,
     /// enables `StartupTask` once on brand-new first launch or legacy-Run migration when
-    /// `configured_enabled` is `true`, and otherwise treats the current OS `StartupTask` state as
-    /// authoritative without overwriting changes made in Windows Settings or Task Manager.
+    /// `configured_enabled` is `true` (deferring legacy Run deletion until WinRT returns an
+    /// authoritative state so transient errors retry on the next startup), and otherwise treats
+    /// the current OS `StartupTask` state as authoritative without overwriting changes made in
+    /// Windows Settings or Task Manager.
     #[cfg(windows)]
     pub fn sync_on_startup(
         &self,
@@ -548,13 +595,16 @@ impl WindowsAppStartUpService {
         is_first_launch: bool,
     ) -> LaunchAtLoginSyncOutcome {
         if let Some(task_id) = self.startup_task_id() {
-            let removed_legacy_run = self.cleanup_legacy_store_run_entry();
+            let has_legacy_run = self.has_legacy_store_run_entry();
             return reconcile_store_startup_with(
                 configured_enabled,
                 is_first_launch,
-                removed_legacy_run,
+                has_legacy_run,
                 || self.enable_store_startup_task(task_id),
                 || win_startup_task::is_startup_task_enabled(task_id),
+                || {
+                    let _ = self.cleanup_legacy_store_run_entry();
+                },
             );
         }
         self.follow_config_checked(configured_enabled)
@@ -567,6 +617,42 @@ impl WindowsAppStartUpService {
         _is_first_launch: bool,
     ) -> LaunchAtLoginSyncOutcome {
         LaunchAtLoginSyncOutcome::applied(configured_enabled)
+    }
+
+    #[cfg(windows)]
+    fn has_legacy_store_run_entry(&self) -> bool {
+        match win_reg::read_hkcu_string(&self.subkey, &self.value_name) {
+            Ok(Some(existing)) => is_legacy_windows_store_run_value(&existing),
+            Ok(None) => false,
+            Err(error) => {
+                tracing::error!(
+                    subkey = %self.subkey,
+                    value_name = %self.value_name,
+                    %error,
+                    "Failed to inspect HKCU Run registry value for legacy Store entry"
+                );
+                false
+            }
+        }
+    }
+
+    /// Queries the current live OS auto-startup state (`None` when querying fails).
+    #[cfg(windows)]
+    pub fn query_os_auto_start_up(&self) -> Option<bool> {
+        if let Some(task_id) = self.startup_task_id() {
+            return win_startup_task::is_startup_task_enabled(task_id).ok();
+        }
+        let expected = self.expected_reg_value()?;
+        match win_reg::read_hkcu_string(&self.subkey, &self.value_name) {
+            Ok(Some(value)) => Some(value.trim().eq_ignore_ascii_case(&expected)),
+            Ok(None) => Some(false),
+            Err(_) => None,
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn query_os_auto_start_up(&self) -> Option<bool> {
+        None
     }
 
     /// Removes legacy Microsoft Store `HKCU\...\Run` entries left by 2.x/3.0.0 builds without
@@ -710,8 +796,11 @@ impl WindowsAppStartUpService {
     #[cfg(windows)]
     pub fn make_auto_start_up_checked(&self) -> LaunchAtLoginSyncOutcome {
         if let Some(task_id) = self.startup_task_id() {
-            let _ = self.cleanup_legacy_store_run_entry();
-            return self.enable_store_startup_task(task_id);
+            let outcome = self.enable_store_startup_task(task_id);
+            if outcome.effective_enabled.is_some() {
+                let _ = self.cleanup_legacy_store_run_entry();
+            }
+            return outcome;
         }
         if self.is_auto_start_up() {
             return LaunchAtLoginSyncOutcome::applied(true);
@@ -1346,6 +1435,22 @@ impl DesktopAppStartUpService {
         LaunchAtLoginSyncOutcome::applied(enable_auto_start_up)
     }
 
+    pub fn query_os_auto_start_up(&self) -> Option<bool> {
+        if !self.is_production {
+            return None;
+        }
+        if let Some(macos) = &self.macos {
+            return Some(macos.is_auto_start_up());
+        }
+        if let Some(windows) = &self.windows {
+            return windows.query_os_auto_start_up();
+        }
+        if let Some(linux) = &self.linux {
+            return Some(linux.is_auto_start_up());
+        }
+        None
+    }
+
     pub fn is_auto_start_up(&self) -> bool {
         if !self.is_production {
             return false;
@@ -1645,6 +1750,7 @@ mod tests {
                     LaunchAtLoginSyncOutcome::applied(true)
                 },
                 || Ok(false),
+                || panic!("no legacy run entry to remove"),
             )
         });
         assert!(!pushed_enable);
@@ -1665,32 +1771,65 @@ mod tests {
                     LaunchAtLoginSyncOutcome::applied(true)
                 },
                 || Ok(true),
+                || panic!("no legacy run entry to remove"),
             )
         });
         assert!(!pushed_again);
         assert_eq!(obs_reenabled.effective_enabled, Some(true));
         assert!(mgr.current().general.enable_auto_start_up);
 
-        // 3. Brand-new first launch or legacy Store Run migration with `configured = true` DOES
-        // push enable once.
-        for (first_launch, removed_legacy_run) in [(true, false), (false, true)] {
-            let mut called_enable = false;
-            let outcome = reconcile_store_startup_with(
-                true,
-                first_launch,
-                removed_legacy_run,
-                || {
-                    called_enable = true;
-                    LaunchAtLoginSyncOutcome::applied(true)
-                },
-                || panic!("should not fall back to read-only query when enabling"),
-            );
-            assert!(called_enable);
-            assert_eq!(outcome.effective_enabled, Some(true));
-        }
+        // 3. Legacy Store Run migration experiencing a transient WinRT error preserves the legacy
+        // Run entry and config `true` so the next launch retries and deletes it once succeeded.
+        let mut legacy_run_present = true;
+        let transient_fail = sync_launch_at_login_on_startup_with(&mgr, |configured| {
+            reconcile_store_startup_with(
+                configured,
+                false,
+                legacy_run_present,
+                || LaunchAtLoginSyncOutcome::failed(true, None, "transient WinRT error"),
+                || panic!("should not query while attempting migration enable"),
+                || legacy_run_present = false,
+            )
+        });
+        assert!(transient_fail.rejection_message().is_some());
+        assert!(legacy_run_present);
+        assert!(mgr.current().general.enable_auto_start_up);
 
-        // 4. Upgrade when user had disabled auto-start (`configured = false`) does NOT push enable.
+        let retry_ok = sync_launch_at_login_on_startup_with(&mgr, |configured| {
+            assert!(configured);
+            reconcile_store_startup_with(
+                configured,
+                false,
+                legacy_run_present,
+                || LaunchAtLoginSyncOutcome::applied(true),
+                || panic!("should retry enable while legacy run entry remains"),
+                || legacy_run_present = false,
+            )
+        });
+        assert!(retry_ok.rejection_message().is_none());
+        assert!(!legacy_run_present);
+        assert!(mgr.current().general.enable_auto_start_up);
+
+        // 4. Brand-new first launch with `configured = true` pushes enable once.
+        let mut called_enable = false;
+        let first_outcome = reconcile_store_startup_with(
+            true,
+            true,
+            false,
+            || {
+                called_enable = true;
+                LaunchAtLoginSyncOutcome::applied(true)
+            },
+            || panic!("should not fall back to read-only query when enabling"),
+            || panic!("no legacy run entry on brand-new install"),
+        );
+        assert!(called_enable);
+        assert_eq!(first_outcome.effective_enabled, Some(true));
+
+        // 5. Upgrade when user had disabled auto-start (`configured = false`) removes legacy Run
+        // without pushing enable.
         let mut called_enable_when_off = false;
+        let mut cleaned_legacy_when_off = false;
         let off_outcome = reconcile_store_startup_with(
             false,
             false,
@@ -1700,8 +1839,10 @@ mod tests {
                 LaunchAtLoginSyncOutcome::applied(true)
             },
             || Ok(false),
+            || cleaned_legacy_when_off = true,
         );
         assert!(!called_enable_when_off);
+        assert!(cleaned_legacy_when_off);
         assert_eq!(off_outcome.effective_enabled, Some(false));
     }
 
@@ -1727,6 +1868,7 @@ mod tests {
                 true,
                 true,
                 |_| {},
+                || Some(false),
                 |req| {
                     entered_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
@@ -1752,6 +1894,7 @@ mod tests {
                 true,
                 true,
                 |_| {},
+                || Some(false),
                 |req| {
                     seen_b.lock().unwrap().push(req);
                     LaunchAtLoginSyncOutcome::blocked(
@@ -1784,6 +1927,7 @@ mod tests {
             false,
             true,
             |c| c.general.enable_debug_mode = true,
+            || Some(true),
             |req| {
                 assert!(!req);
                 LaunchAtLoginSyncOutcome::blocked(
@@ -1804,6 +1948,7 @@ mod tests {
             false,
             true,
             |_| {},
+            || Some(true),
             |req| {
                 assert!(!req);
                 LaunchAtLoginSyncOutcome::failed(false, None, "WinRT failure")
@@ -1815,6 +1960,58 @@ mod tests {
             Some("WinRT failure")
         );
         assert!(cfg_after_err.general.enable_auto_start_up);
+    }
+
+    #[test]
+    fn explicit_update_rolls_back_os_state_when_config_persist_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut initial = AppConfig::default();
+        initial.general.enable_auto_start_up = false;
+        let mgr = ConfigManager::for_user_dir(dir.path(), initial);
+
+        // Place a directory at `config.json` so atomic config persistence deterministically fails
+        // across Unix (including root CI) and Windows.
+        fs::create_dir(dir.path().join("config.json")).unwrap();
+
+        let mut os_calls = Vec::new();
+        let err = update_launch_at_login_atomically_with(
+            &mgr,
+            true,
+            true,
+            |_| {},
+            || Some(false),
+            |enabled| {
+                os_calls.push(enabled);
+                LaunchAtLoginSyncOutcome::applied(enabled)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(os_calls, vec![true, false]);
+        assert!(!mgr.current().general.enable_auto_start_up);
+        assert!(!err.to_string().contains("also failed to roll back"));
+
+        // When rollback itself fails, surface both the persistence and rollback failure details.
+        let mut rollback_fail_calls = Vec::new();
+        let combined_err = update_launch_at_login_atomically_with(
+            &mgr,
+            true,
+            true,
+            |_| {},
+            || Some(false),
+            |enabled| {
+                rollback_fail_calls.push(enabled);
+                if enabled {
+                    LaunchAtLoginSyncOutcome::applied(true)
+                } else {
+                    LaunchAtLoginSyncOutcome::failed(false, None, "rollback WinRT error")
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(rollback_fail_calls, vec![true, false]);
+        assert!(combined_err.to_string().contains(
+            "also failed to roll back OS launch-at-login state to false: rollback WinRT error"
+        ));
     }
 
     #[test]
