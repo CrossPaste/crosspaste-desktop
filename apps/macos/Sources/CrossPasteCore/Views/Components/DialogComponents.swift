@@ -12,6 +12,8 @@ public enum CrossPasteDialogButtonType: Equatable, Sendable {
     case tonal
     /// High emphasis destructive pill action (e.g., Remove Device).
     case error
+    /// Low emphasis borderless destructive action (e.g., Clear shortcut).
+    case errorText
 }
 
 /// Reusable dialog action button shared across all modal dialogs and sheets so Cancel, Confirm,
@@ -44,6 +46,10 @@ public struct CrossPasteDialogButton: View {
         isEnabled && !isLoading
     }
 
+    private var isTextStyle: Bool {
+        type == .text || type == .errorText
+    }
+
     public var body: some View {
         Button(action: action) {
             ZStack {
@@ -59,8 +65,8 @@ public struct CrossPasteDialogButton: View {
                         .tint(foregroundColor)
                 }
             }
-            .padding(.horizontal, type == .text ? 12 : 24)
-            .frame(minWidth: type == .text ? 56 : 72, minHeight: 40)
+            .padding(.horizontal, isTextStyle ? 12 : 24)
+            .frame(minWidth: isTextStyle ? 56 : 72, minHeight: 40)
             .background(
                 Capsule()
                     .fill(backgroundColor)
@@ -84,6 +90,8 @@ public struct CrossPasteDialogButton: View {
         switch type {
         case .text:
             return isHovered && effectiveEnabled ? theme.primary.opacity(0.08) : Color.clear
+        case .errorText:
+            return isHovered && effectiveEnabled ? theme.error.opacity(0.08) : Color.clear
         case .filled:
             return effectiveEnabled ? theme.primary : theme.onSurface.opacity(0.12)
         case .tonal:
@@ -100,6 +108,8 @@ public struct CrossPasteDialogButton: View {
         switch type {
         case .text:
             return theme.primary
+        case .errorText:
+            return theme.error
         case .filled:
             return theme.onPrimary
         case .tonal:
@@ -112,7 +122,7 @@ public struct CrossPasteDialogButton: View {
     private var hoverOverlayColor: Color {
         guard isHovered && effectiveEnabled else { return Color.clear }
         switch type {
-        case .text:
+        case .text, .errorText:
             return Color.clear
         case .filled, .error:
             return Color.white.opacity(theme.isDark ? 0.08 : 0.12)

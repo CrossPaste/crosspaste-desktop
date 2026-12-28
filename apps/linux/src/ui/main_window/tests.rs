@@ -2436,6 +2436,41 @@ pub(crate) fn assert_xvfb_main_window_in_place_updates() {
                 .any(|b| b.has_css_class("cp-shortcut-capture-box")),
             "SetShortcut modal must render bordered capture box"
         );
+        let mut sc_btns: Vec<gtk4::Button> = Vec::new();
+        collect_widgets(ctrl.devices_modal_host.upcast_ref(), &mut sc_btns);
+        let clear_btn = sc_btns
+            .iter()
+            .find(|b| b.has_css_class("cp-dialog-error-text-btn"))
+            .expect("Assigned shortcut modal must render explicit Clear button");
+        assert!(clear_btn.is_sensitive());
+        let confirm_btn = sc_btns
+            .iter()
+            .find(|b| b.has_css_class("cp-dialog-tonal-btn"))
+            .expect("SetShortcut modal must render Confirm button");
+        assert!(
+            !confirm_btn.is_sensitive(),
+            "Confirm must stay disabled until a shortcut key combination is captured"
+        );
+        // Unassigned shortcut omits the Clear button and keeps Confirm disabled.
+        ctrl.open_app_modal(ActiveAppModal::SetShortcut {
+            action: crate::stores::shortcuts_store::SHORTCUT_PASTE_ACTIONS[0],
+        });
+        while ctx.iteration(false) {}
+        let mut unassigned_btns: Vec<gtk4::Button> = Vec::new();
+        collect_widgets(ctrl.devices_modal_host.upcast_ref(), &mut unassigned_btns);
+        assert!(
+            !unassigned_btns
+                .iter()
+                .any(|b| b.has_css_class("cp-dialog-error-text-btn")),
+            "Unassigned shortcut modal must hide Clear button"
+        );
+        assert!(
+            !unassigned_btns
+                .iter()
+                .find(|b| b.has_css_class("cp-dialog-tonal-btn"))
+                .expect("Unassigned shortcut modal must render Confirm button")
+                .is_sensitive()
+        );
         // Open a second modal and post a stale ShortcutUpdated for the first modal_seq.
         ctrl.open_app_modal(ActiveAppModal::SetShortcut {
             action: crate::stores::shortcuts_store::SHORTCUT_WINDOW_ACTIONS[1],

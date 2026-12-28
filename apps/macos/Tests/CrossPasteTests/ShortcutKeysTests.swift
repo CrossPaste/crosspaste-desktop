@@ -276,7 +276,14 @@ final class ShortcutKeysTests: XCTestCase {
         )
         XCTAssertEqual(shortcutsStore.keys(for: .pastePlainText).map(\.label), ["⇧", "⌘", "T"])
 
-        // Empty capture clears the binding.
+        // Clear button visibility & Confirm button enablement guards.
+        XCTAssertFalse(SetShortcutKeysDialogView.canClear(action: .paste, existingKeys: originalSearch))
+        XCTAssertFalse(SetShortcutKeysDialogView.canClear(action: .pastePlainText, existingKeys: []))
+        XCTAssertTrue(SetShortcutKeysDialogView.canClear(action: .showSearch, existingKeys: originalSearch))
+        XCTAssertFalse(SetShortcutKeysDialogView.canConfirm(capturedKeys: []))
+        XCTAssertTrue(SetShortcutKeysDialogView.canConfirm(capturedKeys: originalSearch))
+
+        // Empty capture clears the binding (invoked by the explicit Clear button).
         XCTAssertTrue(
             SetShortcutKeysDialogView.submitCapturedKeys(
                 action: .pastePlainText,
@@ -376,19 +383,21 @@ final class ShortcutKeysTests: XCTestCase {
             host.layoutSubtreeIfNeeded()
             XCTAssertGreaterThan(host.fittingSize.height, 0)
 
-            let dialog = SetShortcutKeysDialogView(
-                localeStore: localeStore,
-                shortcutsStore: shortcutsStore,
-                notificationStore: notificationStore,
-                action: .pastePlainText,
-                onDismiss: {}
-            )
-            .environment(\.crossPasteTheme, theme)
+            for action in [ShortcutAction.pastePlainText, ShortcutAction.showSearch] {
+                let dialog = SetShortcutKeysDialogView(
+                    localeStore: localeStore,
+                    shortcutsStore: shortcutsStore,
+                    notificationStore: notificationStore,
+                    action: action,
+                    onDismiss: {}
+                )
+                .environment(\.crossPasteTheme, theme)
 
-            let dialogHost = NSHostingView(rootView: dialog)
-            dialogHost.frame = NSRect(x: 0, y: 0, width: 360, height: 280)
-            dialogHost.layoutSubtreeIfNeeded()
-            XCTAssertGreaterThan(dialogHost.fittingSize.height, 0)
+                let dialogHost = NSHostingView(rootView: dialog)
+                dialogHost.frame = NSRect(x: 0, y: 0, width: 380, height: 280)
+                dialogHost.layoutSubtreeIfNeeded()
+                XCTAssertGreaterThan(dialogHost.fittingSize.height, 0)
+            }
 
             let accessDialog = GrantAccessibilityDialogView(
                 localeStore: localeStore,
