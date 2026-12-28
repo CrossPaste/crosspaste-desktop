@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use crosspaste_core::paste::{PasteData, paste_state};
+use crosspaste_core::paste::{PasteData, SameUuidConflictAction, paste_state};
 use crosspaste_storage::cloud::SqlCloudSyncStore;
 use crosspaste_storage::paste::SqlPasteDao;
 
@@ -84,7 +84,7 @@ impl RemoteIngestGuard for CloudRemoteIngestGuard {
         }
         if let Ok(Some(existing)) = self.paste_dao.get_loaded_paste_data_by_uuid(paste_uuid)
             && existing.paste_state == paste_state::LOADED
-            && !paste.is_valid_content_update_for(&existing)
+            && paste.classify_same_uuid_loaded(&existing) == SameUuidConflictAction::Suppress
         {
             return RemoteIngestDecision::Suppress(RemoteSuppressReason::DuplicatePasteUuid);
         }

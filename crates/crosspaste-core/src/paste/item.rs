@@ -293,6 +293,15 @@ impl PasteItem {
             Value::Number(revision.into()),
         );
     }
+
+    /// Removes `extraInfo.contentRevision` (used when locally editing a remote paste forks it
+    /// away from the sender's sync lineage).
+    pub fn clear_content_revision(&mut self) {
+        if let Some(extra) = self.extra_info_mut() {
+            extra.remove(properties::CONTENT_REVISION);
+        }
+        self.clear_empty_extra_info();
+    }
 }
 
 impl UrlPasteItem {

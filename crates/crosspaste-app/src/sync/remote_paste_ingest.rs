@@ -435,6 +435,9 @@ impl RemotePasteIngest {
                 .await;
         let local_id = match receipt {
             Ok(Ok(CloudPasteReceipt::Accepted { local_id })) => local_id,
+            Ok(Ok(CloudPasteReceipt::RevisionAdvanced)) => {
+                return CloudIngestOutcome::Suppressed(RemoteSuppressReason::DuplicatePasteUuid);
+            }
             Ok(Ok(CloudPasteReceipt::ReceiveDisabled)) => {
                 return CloudIngestOutcome::DiscardedByPolicy;
             }

@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::codec::base64_decode;
-use crosspaste_core::paste::{PasteData, paste_state};
+use crosspaste_core::paste::{PasteData, SameUuidConflictAction, paste_state};
 use crosspaste_core::platform::Platform;
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_crypto::cloud_envelope::{CloudItemPayloadV1, INLINE_BLOB_IDX, decrypt_v1};
@@ -862,7 +862,7 @@ impl CloudListener {
         };
         if let Some(existing) = existing_by_uuid {
             if existing.paste_state == paste_state::LOADED {
-                let is_edited_inline_update = payload.blobs.is_empty()
+                let needs_in_tx_reconciliation = payload.blobs.is_empty()
                     && payload.appear_item.as_ref().is_some_and(|appear_item| {
                         let candidate = PasteData {
                             id: 0,
@@ -879,9 +879,10 @@ impl CloudListener {
                             paste_uuid: payload.paste_uuid.clone(),
                             ..PasteData::default()
                         };
-                        candidate.is_valid_content_update_for(&existing)
+                        candidate.classify_same_uuid_loaded(&existing)
+                            != SameUuidConflictAction::Suppress
                     });
-                if !is_edited_inline_update {
+                if !needs_in_tx_reconciliation {
                     return self.finish_advance(account_id, item.seq, now).await;
                 }
             } else {
@@ -2267,12 +2268,14 @@ mod tests {
         assert_eq!(row_v1.content_revision(), 0);
         assert_eq!(clipboard.0.lock().unwrap().len(), 1);
 
-        // 2. Edited v2 (rev=1) replaces v1 and writes updated text to clipboard, retaining UUID.
+        // 2. Edited v2 (rev=1) updates v1 in place and writes updated text to clipboard, retaining
+        //    both canonical pasteUuid and row id.
         assert_eq!(listener.catch_up_once("acc-1", true).await, 1);
         let row_v2 = paste_dao
             .get_loaded_paste_data_by_uuid("uuid-edit-sync")
             .unwrap()
             .unwrap();
+        assert_eq!(row_v2.id, row_v1.id);
         assert_eq!(row_v2.content_revision(), 1);
         assert!(matches!(
             row_v2.paste_appear_item.as_ref(),
@@ -2293,5 +2296,210 @@ mod tests {
             Some(PasteItem::Text(t)) if t.text == "edited v2"
         ));
         assert_eq!(clipboard.0.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn x0_x2_y1_out_of_order_advances_revision_without_clipboard_rewrite_and_blocks_stale_y1()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let store = Arc::new(SqlCloudSyncStore::new(db.clone()));
+        let paths = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let app_info = create_app_info("app-self".into());
+        let paste_dao = Arc::new(SqlPasteDao::new(app_info.clone(), db.clone(), paths));
+        let peers_dao = Arc::new(SqlSyncRuntimeInfoDao::new(db));
+        peers_dao
+            .insert_or_update_sync_info(
+                &crosspaste_core::dto::sync::SyncInfo {
+                    app_info: create_app_info("app-remote".into()),
+                    endpoint_info: crosspaste_core::dto::sync::EndpointInfo {
+                        device_id: "dev-remote".into(),
+                        device_name: "Remote".into(),
+                        platform: Platform {
+                            name: Platform::MACOS.into(),
+                            arch: "arm64".into(),
+                            bit_mode: 64,
+                            version: "15.0".into(),
+                        },
+                        host_info_list: Vec::new(),
+                        port: 9000,
+                    },
+                },
+                None,
+            )
+            .unwrap();
+        let session = CloudSession::new(
+            app_info.clone(),
+            Arc::new(StubAccountClient),
+            CloudDeviceKey::new(Arc::new(SecureKeyPair::generate())),
+            Arc::new(MemSessionStore(Mutex::new(None))),
+            Arc::new(InMemoryCloudContentKeyStore::default()),
+        );
+        assert!(matches!(
+            session
+                .verify_email_code("u@example.com", "ch", "123456")
+                .await,
+            CloudResult::Ok(())
+        ));
+        let clipboard = Arc::new(RecordingClipboard(Mutex::new(Vec::new())));
+        let guard =
+            CloudRemoteIngestGuard::new(session.clone(), paste_dao.clone(), store.clone(), None);
+        let remote_ingest = Arc::new(
+            RemotePasteIngest::minimal(paste_dao.clone(), peers_dao, 2 * 1024 * 1024)
+                .with_pasteboard(clipboard.clone())
+                .with_guard(guard),
+        );
+        let key = CloudContentKey::new("k1", CloudContentKey::ALGORITHM_AES_256_GCM, [5u8; 32], 10);
+
+        let encrypt_rev = |seq: i64, text: &str, rev: u64| {
+            let mut item =
+                PasteItem::Text(create::text(vec!["text/plain".into()], text.into(), None));
+            item.set_content_revision(rev);
+            let payload = CloudItemPayloadV1 {
+                schema_version: CloudItemPayloadV1::SCHEMA_VERSION,
+                paste_uuid: "uuid-revert-race".into(),
+                paste_type: PasteType::TEXT.code,
+                source: Some("Notes".into()),
+                size: item.size(),
+                hash: item.hash().to_owned(),
+                origin_create_time: 1_700_000_000_000,
+                target_scope: Some(CloudTargetScope::All),
+                appear_item: Some(item),
+                collection: PasteCollection::default(),
+                thumbnail_base64: None,
+                blobs: Vec::new(),
+            };
+            let cipher = encrypt_payload_v1(
+                key.key_bytes(),
+                "acc-1",
+                &payload,
+                "uuid-revert-race",
+                false,
+            )
+            .unwrap();
+            CloudItem {
+                item_id: "uuid-revert-race".into(),
+                seq,
+                kind: CloudItemKind::Text,
+                origin_device_id: "dev-remote".into(),
+                origin_app_instance_id: Some("app-remote".into()),
+                key_id: key.key_id.clone(),
+                cipher_size: cipher.len() as i64,
+                inline_cipher: Some(base64_encode(&cipher)),
+                blob_count: 0,
+                created_at: 1_700_000_000,
+                deleted: false,
+            }
+        };
+
+        let pages = vec![
+            CloudItemPage {
+                items: Vec::new(),
+                next_after: 0,
+                has_more: false,
+            },
+            // X0 arrives first.
+            CloudItemPage {
+                items: vec![encrypt_rev(1, "X", 0)],
+                next_after: 1,
+                has_more: false,
+            },
+            // Sender edits X0 -> Y1 -> X2; X2 arrives via Cloud before delayed Y1 arrives via LAN.
+            CloudItemPage {
+                items: vec![encrypt_rev(2, "X", 2)],
+                next_after: 2,
+                has_more: false,
+            },
+        ];
+
+        let api = ScriptedListApi::new(pages);
+        let key_mgr = Arc::new(CloudContentKeyManager::new(
+            api.clone(),
+            session.content_key_store().clone(),
+            Some(store.clone()),
+        ));
+        let link = CloudLink::new(session.clone(), api.clone(), CloudLinkConfig::default());
+        let listener = CloudListener::with_clock(
+            app_info,
+            Platform {
+                name: Platform::MACOS.into(),
+                arch: "arm64".into(),
+                bit_mode: 64,
+                version: "15.0".into(),
+            },
+            session,
+            api,
+            link,
+            key_mgr,
+            store,
+            paste_dao.clone(),
+            remote_ingest.clone(),
+            None,
+            None,
+            CloudListenerConfig::default(),
+            Arc::new(|| 1_700_000_000_000),
+        );
+
+        assert_eq!(listener.catch_up_once("acc-1", false).await, 0);
+        assert_eq!(listener.catch_up_once("acc-1", true).await, 1);
+        let row_x0 = paste_dao
+            .get_loaded_paste_data_by_uuid("uuid-revert-race")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row_x0.content_revision(), 0);
+        assert_eq!(clipboard.0.lock().unwrap().len(), 1);
+
+        // X2 advances stored contentRevision 0 -> 2 in place WITHOUT rewriting the clipboard!
+        assert_eq!(listener.catch_up_once("acc-1", true).await, 1);
+        let row_x2 = paste_dao
+            .get_loaded_paste_data_by_uuid("uuid-revert-race")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row_x2.id, row_x0.id);
+        assert_eq!(row_x2.content_revision(), 2);
+        assert_eq!(
+            clipboard.0.lock().unwrap().len(),
+            1,
+            "same-content revision advance must not rewrite OS clipboard"
+        );
+
+        // Delayed Y1 arrives over LAN -> must be suppressed because stored revision is already 2!
+        let mut y1_item =
+            PasteItem::Text(create::text(vec!["text/plain".into()], "Y".into(), None));
+        y1_item.set_content_revision(1);
+        let y1_paste = PasteData {
+            id: 55,
+            app_instance_id: "app-remote".into(),
+            remote: true,
+            paste_type: PasteType::TEXT.code,
+            source: Some("Notes".into()),
+            size: y1_item.size(),
+            hash: y1_item.hash().to_owned(),
+            paste_appear_item: Some(y1_item),
+            paste_state: paste_state::LOADED,
+            paste_uuid: "uuid-revert-race".into(),
+            ..PasteData::default()
+        };
+        let lan_res = remote_ingest
+            .ingest_live_non_file(
+                y1_paste,
+                RemoteOrigin::lan("app-remote", None),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lan_res, None, "delayed Y1 must be suppressed after X2");
+
+        let final_row = paste_dao
+            .get_loaded_paste_data_by_uuid("uuid-revert-race")
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_row.id, row_x0.id);
+        assert_eq!(final_row.content_revision(), 2);
+        assert!(matches!(
+            final_row.paste_appear_item.as_ref(),
+            Some(PasteItem::Text(t)) if t.text == "X"
+        ));
+        assert_eq!(clipboard.0.lock().unwrap().len(), 1);
     }
 }

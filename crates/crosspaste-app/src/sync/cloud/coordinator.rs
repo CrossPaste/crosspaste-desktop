@@ -44,6 +44,7 @@ pub struct CloudSyncCoordinator {
     content_key_manager: Arc<CloudContentKeyManager>,
     provisional_delete_store: Arc<dyn ProvisionalCloudDeleteStore>,
     running_tx: watch::Sender<bool>,
+    entitlement_wake_tx: watch::Sender<u64>,
     observer_task: Mutex<Option<JoinHandle<()>>>,
     entitlement_refresh_task: Mutex<Option<JoinHandle<()>>>,
     provisional_reconcile_mutex: AsyncMutex<()>,
@@ -63,6 +64,7 @@ impl CloudSyncCoordinator {
         provisional_delete_store: Arc<dyn ProvisionalCloudDeleteStore>,
     ) -> Arc<Self> {
         let (running_tx, _) = watch::channel(false);
+        let (entitlement_wake_tx, _) = watch::channel(0);
         Arc::new(Self {
             app_info,
             config_manager,
@@ -74,6 +76,7 @@ impl CloudSyncCoordinator {
             content_key_manager,
             provisional_delete_store,
             running_tx,
+            entitlement_wake_tx,
             observer_task: Mutex::new(None),
             entitlement_refresh_task: Mutex::new(None),
             provisional_reconcile_mutex: AsyncMutex::new(()),
@@ -116,9 +119,9 @@ impl CloudSyncCoordinator {
 
     /// Wakes WebSocket reconnect, catch-up pull, and outbox drain after network change or wake.
     ///
-    /// If the user is signed in with cloud sync enabled but cold-started offline (so server
-    /// entitlement has not yet been confirmed), schedules a single-flight access-token + device
-    /// refresh so cloud sync activates and staged provisional deletes are reconciled once online.
+    /// Safe to invoke synchronously from any non-Tokio native OS thread (such as macOS
+    /// `DispatchQueue` network/sleep observers via FFI): only sends on `watch` channels and
+    /// delegates async entitlement refresh to [`Self::run_coordinator_loop`].
     pub fn on_network_or_wake(self: &Arc<Self>) {
         if !*self.running_tx.borrow() {
             return;
@@ -133,10 +136,13 @@ impl CloudSyncCoordinator {
             self.cloud_listener.trigger_catch_up_now(false);
             self.cloud_outbox.wake_now();
         } else if !snapshot.entitlement.entitlement_resolved {
-            self.schedule_unresolved_entitlement_refresh();
+            self.entitlement_wake_tx.send_modify(|seq| {
+                *seq = seq.wrapping_add(1);
+            });
         }
     }
 
+    /// Must only be invoked from inside the Tokio runtime (specifically `run_coordinator_loop`).
     fn schedule_unresolved_entitlement_refresh(self: &Arc<Self>) {
         let mut slot = lock(&self.entitlement_refresh_task);
         if slot.as_ref().is_some_and(|handle| !handle.is_finished()) {
@@ -177,12 +183,15 @@ impl CloudSyncCoordinator {
         let mut running_rx = self.running_tx.subscribe();
         let mut session_rx = self.cloud_session.subscribe();
         let mut config_rx = self.config_manager.subscribe();
+        let mut entitlement_wake_rx = self.entitlement_wake_tx.subscribe();
+        let mut last_entitlement_wake = 0u64;
         let mut previous_account_id: Option<String> = None;
 
         loop {
             let is_running = *running_rx.borrow_and_update();
             let snapshot = session_rx.borrow_and_update().clone();
             let cloud_sync_enabled = config_rx.borrow_and_update().1.sync.enable_cloud_sync;
+            let next_entitlement_wake = *entitlement_wake_rx.borrow_and_update();
 
             let current_account_id = match &snapshot.state {
                 CloudSessionState::SignedIn { account_id, .. } => Some(account_id.clone()),
@@ -198,6 +207,18 @@ impl CloudSyncCoordinator {
                 self.provisional_delete_store.clear_account(prev);
             }
             previous_account_id = current_account_id.clone();
+
+            if next_entitlement_wake != last_entitlement_wake {
+                last_entitlement_wake = next_entitlement_wake;
+                if is_running
+                    && current_account_id.is_some()
+                    && cloud_sync_enabled
+                    && !snapshot.entitlement.has_cloud()
+                    && !snapshot.entitlement.entitlement_resolved
+                {
+                    self.schedule_unresolved_entitlement_refresh();
+                }
+            }
 
             if snapshot.entitlement.entitlement_resolved
                 && let Some(account_id) = current_account_id.as_deref()
@@ -232,6 +253,9 @@ impl CloudSyncCoordinator {
                     if res.is_err() { break; }
                 }
                 res = config_rx.changed() => {
+                    if res.is_err() { break; }
+                }
+                res = entitlement_wake_rx.changed() => {
                     if res.is_err() { break; }
                 }
             }

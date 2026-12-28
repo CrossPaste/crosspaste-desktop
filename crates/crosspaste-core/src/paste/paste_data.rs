@@ -207,21 +207,48 @@ impl PasteData {
         }
     }
 
-    /// Returns `true` when `self` (an incoming remote delivery sharing `pasteUuid` with an
-    /// already-`LOADED` row `existing`) is a strictly newer in-place edited version from the same
-    /// origin device rather than a duplicate or stale out-of-order retry.
-    pub fn is_valid_content_update_for(&self, existing: &PasteData) -> bool {
+    /// Classifies how an incoming remote delivery (`self`) should be reconciled against an
+    /// existing active `LOADED` row (`existing`) sharing the same canonical `pasteUuid`.
+    pub fn classify_same_uuid_loaded(&self, existing: &PasteData) -> SameUuidConflictAction {
         if self.is_file_type() || existing.is_file_type() {
-            return false;
+            return SameUuidConflictAction::Suppress;
         }
         if !existing.remote || existing.app_instance_id != self.app_instance_id {
-            return false;
+            return SameUuidConflictAction::Suppress;
+        }
+        if self.content_revision() <= existing.content_revision() {
+            return SameUuidConflictAction::Suppress;
         }
         if self.has_same_sync_content(existing) {
-            return false;
+            SameUuidConflictAction::AdvanceRevisionOnly
+        } else {
+            SameUuidConflictAction::UpdateContentInPlace
         }
-        self.content_revision() > existing.content_revision()
     }
+
+    /// Returns `true` when `self` (an incoming remote delivery sharing `pasteUuid` with an
+    /// already-`LOADED` row `existing`) is a strictly newer in-place edited content change from
+    /// the same origin device rather than a duplicate or stale out-of-order retry.
+    pub fn is_valid_content_update_for(&self, existing: &PasteData) -> bool {
+        self.classify_same_uuid_loaded(existing) == SameUuidConflictAction::UpdateContentInPlace
+    }
+}
+
+/// Reconciliation decision when an incoming remote paste matches an active `LOADED` local row
+/// by canonical `pasteUuid`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SameUuidConflictAction {
+    /// Duplicate delivery or stale lower/equal revision: ignore without DB or clipboard writes.
+    Suppress,
+    /// Same origin and identical synced content, but strictly higher `contentRevision` (e.g.,
+    /// `X0 -> Y1 -> X2` where `X2` arrives ahead of delayed `Y1`): advance the stored row's
+    /// `contentRevision` in place so delayed `Y1` cannot roll back `X`, without writing the OS
+    /// clipboard or relaying.
+    AdvanceRevisionOnly,
+    /// Same origin, changed content, and strictly higher `contentRevision`: update the existing
+    /// row in place (preserving its `id`, `favorite`, and `PasteTagEntity` tags), write the OS
+    /// clipboard, and allow relay.
+    UpdateContentInPlace,
 }
 
 fn serialize_paste_uuid<S: Serializer>(paste_uuid: &str, serializer: S) -> Result<S::Ok, S::Error> {

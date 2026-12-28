@@ -3,13 +3,14 @@
 
 use std::collections::HashSet;
 
-use crosspaste_core::paste::{PasteCollection, PasteData, paste_state};
+use crosspaste_core::paste::{
+    PasteCollection, PasteData, PasteItem, SameUuidConflictAction, paste_state,
+};
 use rusqlite::{Connection, OptionalExtension, Result, params, params_from_iter};
 
 use super::crud::retire_same_hash;
 use super::{
-    SqlPasteDao, insert_paste_data, mark_deleted_and_queue_delete_tasks, paste_data_from_row,
-    update_file_path,
+    SqlPasteDao, insert_paste_data, paste_data_from_row, search_content, update_file_path,
 };
 use crate::database::immediate;
 use crate::paste::files::{FileReceiveMode, bind_external_receive_paths, bind_file_receive_paths};
@@ -33,7 +34,12 @@ pub enum InTransactionGuardReject {
 /// Result of handling an inbound cloud clipboard item inside one atomic SQLite transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloudPasteReceipt {
-    Accepted { local_id: Option<i64> },
+    Accepted {
+        local_id: Option<i64>,
+    },
+    /// Same origin and unchanged content with a strictly higher `contentRevision`: the stored
+    /// row's revision was advanced in place without writing the OS clipboard or relaying.
+    RevisionAdvanced,
     ReceiveDisabled,
     Suppressed(InTransactionGuardReject),
 }
@@ -194,23 +200,44 @@ VALUES (?, ?)",
         } else {
             InTxGuardOutcome::Allow
         };
-        let effective_keep = match guard_outcome {
-            InTxGuardOutcome::Allow => keep,
-            InTxGuardOutcome::ReplaceSuperseded(superseded_id) => {
-                mark_deleted_and_queue_delete_tasks(&tx, &[superseded_id])?;
-                keep
+        let local_id = match guard_outcome {
+            InTxGuardOutcome::Allow => {
+                let local_id = store_and_settle_receipt(&tx, paste, keep)?;
+                if let Some(inserted_id) = local_id {
+                    clear_superseded_fallbacks_in_tx(
+                        &tx,
+                        inserted_id,
+                        active_account_id,
+                        &paste.paste_uuid,
+                    )?;
+                }
+                local_id
             }
-            InTxGuardOutcome::Suppress(_) => false,
+            InTxGuardOutcome::AdvanceRevisionOnly(existing) => {
+                advance_paste_content_revision_in_tx(&tx, &existing, paste.content_revision())?;
+                clear_superseded_fallbacks_in_tx(
+                    &tx,
+                    existing.id,
+                    active_account_id,
+                    &paste.paste_uuid,
+                )?;
+                settle_pull_receipt(&tx, peer, id)?;
+                None
+            }
+            InTxGuardOutcome::UpdateInPlace(existing) => {
+                let updated_id = update_superseded_paste_in_place(&tx, &existing, paste)?;
+                retire_same_hash(&tx, paste, updated_id)?;
+                clear_superseded_fallbacks_in_tx(
+                    &tx,
+                    updated_id,
+                    active_account_id,
+                    &paste.paste_uuid,
+                )?;
+                settle_pull_receipt(&tx, peer, id)?;
+                Some(updated_id)
+            }
+            InTxGuardOutcome::Suppress(_) => store_and_settle_receipt(&tx, paste, false)?,
         };
-        let local_id = store_and_settle_receipt(&tx, paste, effective_keep)?;
-        if let Some(inserted_id) = local_id {
-            clear_superseded_fallbacks_in_tx(
-                &tx,
-                inserted_id,
-                active_account_id,
-                &paste.paste_uuid,
-            )?;
-        }
         tx.commit()?;
         Ok(local_id)
     }
@@ -253,21 +280,40 @@ VALUES (?, ?)",
         } else {
             InTxGuardOutcome::Allow
         };
-        let effective_keep = match guard_outcome {
-            InTxGuardOutcome::Allow => keep,
-            InTxGuardOutcome::ReplaceSuperseded(superseded_id) => {
-                mark_deleted_and_queue_delete_tasks(&tx, &[superseded_id])?;
-                keep
+        let local_id = match guard_outcome {
+            InTxGuardOutcome::Allow if keep => {
+                let local_id = insert_paste_data(&tx, paste, paste_state::LOADED)?;
+                retire_same_hash(&tx, paste, local_id)?;
+                clear_superseded_fallbacks_in_tx(
+                    &tx,
+                    local_id,
+                    active_account_id,
+                    &paste.paste_uuid,
+                )?;
+                Some(local_id)
             }
-            InTxGuardOutcome::Suppress(_) => false,
-        };
-        let local_id = if effective_keep {
-            let local_id = insert_paste_data(&tx, paste, paste_state::LOADED)?;
-            retire_same_hash(&tx, paste, local_id)?;
-            clear_superseded_fallbacks_in_tx(&tx, local_id, active_account_id, &paste.paste_uuid)?;
-            Some(local_id)
-        } else {
-            None
+            InTxGuardOutcome::Allow | InTxGuardOutcome::Suppress(_) => None,
+            InTxGuardOutcome::AdvanceRevisionOnly(existing) => {
+                advance_paste_content_revision_in_tx(&tx, &existing, paste.content_revision())?;
+                clear_superseded_fallbacks_in_tx(
+                    &tx,
+                    existing.id,
+                    active_account_id,
+                    &paste.paste_uuid,
+                )?;
+                None
+            }
+            InTxGuardOutcome::UpdateInPlace(existing) => {
+                let updated_id = update_superseded_paste_in_place(&tx, &existing, paste)?;
+                retire_same_hash(&tx, paste, updated_id)?;
+                clear_superseded_fallbacks_in_tx(
+                    &tx,
+                    updated_id,
+                    active_account_id,
+                    &paste.paste_uuid,
+                )?;
+                Some(updated_id)
+            }
         };
         if paste.id > 0 {
             // A reused ID can already belong to an unfinished file receive. Keep that
@@ -301,7 +347,7 @@ VALUES (?, ?)",
         if !cloud_receive_allowed(&tx, account_id, peer)? {
             return Ok(CloudPasteReceipt::ReceiveDisabled);
         }
-        if keep {
+        let receipt = if keep {
             match check_cloud_ingest_guard_in_tx(
                 &tx,
                 Some(account_id),
@@ -309,25 +355,51 @@ VALUES (?, ?)",
                 Some(paste),
                 None,
             )? {
-                InTxGuardOutcome::Allow => {}
-                InTxGuardOutcome::ReplaceSuperseded(superseded_id) => {
-                    mark_deleted_and_queue_delete_tasks(&tx, &[superseded_id])?;
+                InTxGuardOutcome::Allow => {
+                    let local_id = insert_paste_data(&tx, paste, paste_state::LOADED)?;
+                    retire_same_hash(&tx, paste, local_id)?;
+                    clear_superseded_fallbacks_in_tx(
+                        &tx,
+                        local_id,
+                        Some(account_id),
+                        &paste.paste_uuid,
+                    )?;
+                    CloudPasteReceipt::Accepted {
+                        local_id: Some(local_id),
+                    }
+                }
+                InTxGuardOutcome::AdvanceRevisionOnly(existing) => {
+                    advance_paste_content_revision_in_tx(&tx, &existing, paste.content_revision())?;
+                    clear_superseded_fallbacks_in_tx(
+                        &tx,
+                        existing.id,
+                        Some(account_id),
+                        &paste.paste_uuid,
+                    )?;
+                    CloudPasteReceipt::RevisionAdvanced
+                }
+                InTxGuardOutcome::UpdateInPlace(existing) => {
+                    let updated_id = update_superseded_paste_in_place(&tx, &existing, paste)?;
+                    retire_same_hash(&tx, paste, updated_id)?;
+                    clear_superseded_fallbacks_in_tx(
+                        &tx,
+                        updated_id,
+                        Some(account_id),
+                        &paste.paste_uuid,
+                    )?;
+                    CloudPasteReceipt::Accepted {
+                        local_id: Some(updated_id),
+                    }
                 }
                 InTxGuardOutcome::Suppress(reject) => {
                     return Ok(CloudPasteReceipt::Suppressed(reject));
                 }
             }
-        }
-        let local_id = if keep {
-            let local_id = insert_paste_data(&tx, paste, paste_state::LOADED)?;
-            retire_same_hash(&tx, paste, local_id)?;
-            clear_superseded_fallbacks_in_tx(&tx, local_id, Some(account_id), &paste.paste_uuid)?;
-            Some(local_id)
         } else {
-            None
+            CloudPasteReceipt::Accepted { local_id: None }
         };
         tx.commit()?;
-        Ok(CloudPasteReceipt::Accepted { local_id })
+        Ok(receipt)
     }
 
     pub fn prepare_file_push(&self, paste: &mut PasteData) -> Result<FileReceivePrepare> {
@@ -632,10 +704,12 @@ WHERE accountId = ?1 AND appInstanceId = ?2",
 
 enum InTxGuardOutcome {
     Allow,
-    /// Incoming non-file delivery is a strictly newer edited revision from the same remote peer;
-    /// soft-delete the superseded `LOADED` row inside the same transaction so the replacement
-    /// reclaims the canonical `pasteUuid`.
-    ReplaceSuperseded(i64),
+    /// Same origin and unchanged content with strictly higher `contentRevision`: bump the stored
+    /// row's revision in place so stale intermediate revisions cannot roll back newer content.
+    AdvanceRevisionOnly(Box<PasteData>),
+    /// Same origin, changed content, and strictly higher `contentRevision`: update the existing
+    /// row in place (preserving its `id`, `favorite`, and `PasteTagEntity` tags).
+    UpdateInPlace(Box<PasteData>),
     Suppress(InTransactionGuardReject),
 }
 
@@ -690,16 +764,85 @@ fn check_cloud_ingest_guard_in_tx(
             .optional()?,
     };
     if let Some(existing) = existing_loaded {
-        if let Some(incoming) = incoming_non_file
-            && incoming.is_valid_content_update_for(&existing)
-        {
-            return Ok(InTxGuardOutcome::ReplaceSuperseded(existing.id));
+        if let Some(incoming) = incoming_non_file {
+            return match incoming.classify_same_uuid_loaded(&existing) {
+                SameUuidConflictAction::Suppress => Ok(InTxGuardOutcome::Suppress(
+                    InTransactionGuardReject::DuplicatePasteUuid,
+                )),
+                SameUuidConflictAction::AdvanceRevisionOnly => {
+                    Ok(InTxGuardOutcome::AdvanceRevisionOnly(Box::new(existing)))
+                }
+                SameUuidConflictAction::UpdateContentInPlace => {
+                    Ok(InTxGuardOutcome::UpdateInPlace(Box::new(existing)))
+                }
+            };
         }
         return Ok(InTxGuardOutcome::Suppress(
             InTransactionGuardReject::DuplicatePasteUuid,
         ));
     }
     Ok(InTxGuardOutcome::Allow)
+}
+
+/// Atomically bumps `extraInfo.contentRevision` on an existing `LOADED` row when the same
+/// origin delivers identical synced content at a higher revision (e.g. `X0 -> Y1 -> X2` arriving
+/// as `X0 -> X2 -> Y1`), preserving all local metadata (`favorite`, tags, OpenGraph title, name).
+fn advance_paste_content_revision_in_tx(
+    conn: &Connection,
+    existing: &PasteData,
+    target_revision: u64,
+) -> Result<()> {
+    let Some(mut updated_item) = existing.paste_appear_item.clone() else {
+        return Ok(());
+    };
+    if updated_item.content_revision() >= target_revision {
+        return Ok(());
+    }
+    updated_item.set_content_revision(target_revision);
+    conn.execute(
+        "UPDATE PasteDataEntity
+         SET pasteAppearItem = ?1
+         WHERE id = ?2 AND pasteState = 1",
+        params![updated_item.to_stored_json(), existing.id],
+    )?;
+    Ok(())
+}
+
+/// Atomically updates an existing `LOADED` remote row in place when a strictly newer edited
+/// revision arrives from the same origin device, preserving `id`, `favorite`, canonical
+/// `pasteUuid`, and every `PasteTagEntity` association.
+fn update_superseded_paste_in_place(
+    conn: &Connection,
+    existing: &PasteData,
+    incoming: &PasteData,
+) -> Result<i64> {
+    conn.execute(
+        "UPDATE PasteDataEntity
+         SET pasteAppearItem = ?1,
+             pasteCollection = ?2,
+             pasteType = ?3,
+             source = ?4,
+             size = ?5,
+             hash = ?6,
+             createTime = ?7,
+             pasteSearchContent = ?8
+         WHERE id = ?9 AND pasteState = 1",
+        params![
+            incoming
+                .paste_appear_item
+                .as_ref()
+                .map(PasteItem::to_stored_json),
+            incoming.paste_collection.to_stored_json(),
+            incoming.paste_type,
+            incoming.source,
+            incoming.size,
+            incoming.hash,
+            incoming.create_time,
+            search_content(incoming),
+            existing.id,
+        ],
+    )?;
+    Ok(existing.id)
 }
 
 fn clear_superseded_fallbacks_in_tx(

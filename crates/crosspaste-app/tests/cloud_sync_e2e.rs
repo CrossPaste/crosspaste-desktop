@@ -2204,8 +2204,36 @@ async fn e2e_edited_resend_oversized_manual_send_and_offline_cold_start_wake() {
     })
     .await;
 
+    // Attach a receiver-side tag to B's v1 row; in-place sync updates MUST preserve both row ID
+    // and tag associations across Cloud and LAN.
+    let b_v1_row = desktop_b
+        .app
+        .paste_dao()
+        .get_loaded_paste_data_by_uuid(&edit_uuid)
+        .unwrap()
+        .unwrap();
+    let tag_id = desktop_b
+        .app
+        .paste_tag_dao()
+        .create_paste_tag("Important", 0xFF00_88FF)
+        .unwrap();
+    desktop_b
+        .app
+        .paste_tag_dao()
+        .switch_pin_paste_tag(b_v1_row.id, tag_id)
+        .unwrap();
+    assert_eq!(
+        desktop_b
+            .app
+            .paste_tag_dao()
+            .get_paste_tags(b_v1_row.id)
+            .unwrap(),
+        vec![tag_id]
+    );
+
     // 2. Edit in place on Desktop A ("v1" -> "v2"), preserving pasteUuid & bumping contentRevision,
-    //    then manually re-send to cloud-only Desktop B -> Desktop B MUST update to "v2"!
+    //    then manually re-send to cloud-only Desktop B -> Desktop B MUST update in place to "v2"
+    //    while preserving its row ID and tag!
     let edit_outcome = desktop_a
         .app
         .paste_service()
@@ -2235,6 +2263,25 @@ async fn e2e_edited_resend_oversized_manual_send_and_offline_cold_start_wake() {
             })
     })
     .await;
+    let b_v2_row = desktop_b
+        .app
+        .paste_dao()
+        .get_loaded_paste_data_by_uuid(&edit_uuid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        b_v2_row.id, b_v1_row.id,
+        "Cloud update must preserve row ID"
+    );
+    assert_eq!(
+        desktop_b
+            .app
+            .paste_tag_dao()
+            .get_paste_tags(b_v2_row.id)
+            .unwrap(),
+        vec![tag_id],
+        "Cloud in-place update must preserve existing PasteTagEntity associations"
+    );
 
     // 3. Oversized manual send (70 KiB > 64 KiB inlineCipher limit) to cloud-only Desktop B
     //    MUST fail explicitly instead of returning Ok(()) and failing silently in outbox.
@@ -2358,16 +2405,154 @@ async fn e2e_edited_resend_oversized_manual_send_and_offline_cold_start_wake() {
         .get_loaded_paste_data_by_uuid(&edit_uuid)
         .unwrap()
         .unwrap();
+    assert_eq!(still_v3.id, b_v1_row.id, "LAN update must preserve row ID");
     assert_eq!(still_v3.content_revision(), 2);
     assert!(matches!(
         still_v3.paste_appear_item.as_ref(),
         Some(PasteItem::Text(t)) if t.text == "edited v3 via lan"
     ));
+    assert_eq!(
+        desktop_b
+            .app
+            .paste_tag_dao()
+            .get_paste_tags(still_v3.id)
+            .unwrap(),
+        vec![tag_id],
+        "LAN in-place update must preserve existing PasteTagEntity associations"
+    );
 
-    // 5. Offline cold-start recovery: restart Desktop A while cloud is offline so restored session
-    //    starts with `entitlement_resolved = false`, explicitly delete an item (staged in
-    //    ProvisionalCloudDeleteStore), restore network, call `on_network_or_wake()` -> entitlement
-    //    resolves, cloud activates, and the staged delete propagates to server!
+    // 4b. Independent receiver-side edit of a remote paste forks away from sender's pasteUuid &
+    //     revision counter: sender's rev=1 is NOT swallowed, and sender's rev=2 does NOT clobber
+    //     receiver's locally edited copy!
+    let fork_orig_item = PasteItem::Text(create::text(
+        vec!["text/plain".into()],
+        "shared orig".into(),
+        None,
+    ));
+    let fork_orig_hash = fork_orig_item.hash().to_owned();
+    let (a_fork_id, fork_uuid) =
+        desktop_a.release_item(fork_orig_item, TargetSelection::AllEligible);
+    wait_until_labeled("b_receives_fork_orig", Duration::from_secs(6), || {
+        desktop_b
+            .app
+            .paste_dao()
+            .get_loaded_paste_data_by_uuid(&fork_uuid)
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    let b_fork_orig = desktop_b
+        .app
+        .paste_dao()
+        .get_loaded_paste_data_by_uuid(&fork_uuid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        desktop_b
+            .app
+            .paste_service()
+            .update_paste_text_content(
+                b_fork_orig.id,
+                "receiver local fork".into(),
+                &b_fork_orig.hash
+            )
+            .unwrap(),
+        crosspaste_app::paste::content_editor::PasteEditOutcome::Updated
+    );
+    let b_local_fork = desktop_b
+        .app
+        .paste_dao()
+        .get_loaded_paste_data(b_fork_orig.id)
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        b_local_fork.paste_uuid, fork_uuid,
+        "editing a remote row on receiver must detach its pasteUuid from sender lineage"
+    );
+    assert_eq!(b_local_fork.content_revision(), 0);
+
+    // Sender edits to rev=1 and resends -> receiver accepts sender rev=1 AND keeps local fork!
+    assert_eq!(
+        desktop_a
+            .app
+            .paste_service()
+            .update_paste_text_content(a_fork_id, "sender rev 1".into(), &fork_orig_hash)
+            .unwrap(),
+        crosspaste_app::paste::content_editor::PasteEditOutcome::Updated
+    );
+    desktop_a
+        .app
+        .send_paste(a_fork_id, &desktop_b.id)
+        .await
+        .unwrap();
+    wait_until_labeled("b_receives_sender_rev1", Duration::from_secs(6), || {
+        desktop_b
+            .app
+            .paste_dao()
+            .get_loaded_paste_data_by_uuid(&fork_uuid)
+            .unwrap()
+            .is_some_and(|p| {
+                p.content_revision() == 1
+                    && matches!(
+                        p.paste_appear_item.as_ref(),
+                        Some(PasteItem::Text(t)) if t.text == "sender rev 1"
+                    )
+            })
+    })
+    .await;
+
+    // Sender edits to rev=2 and resends -> updates sender's row while preserving receiver's fork!
+    let a_rev1 = desktop_a
+        .app
+        .paste_dao()
+        .get_loaded_paste_data(a_fork_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        desktop_a
+            .app
+            .paste_service()
+            .update_paste_text_content(a_fork_id, "sender rev 2".into(), &a_rev1.hash)
+            .unwrap(),
+        crosspaste_app::paste::content_editor::PasteEditOutcome::Updated
+    );
+    desktop_a
+        .app
+        .send_paste(a_fork_id, &desktop_b.id)
+        .await
+        .unwrap();
+    wait_until_labeled("b_receives_sender_rev2", Duration::from_secs(6), || {
+        desktop_b
+            .app
+            .paste_dao()
+            .get_loaded_paste_data_by_uuid(&fork_uuid)
+            .unwrap()
+            .is_some_and(|p| {
+                p.content_revision() == 2
+                    && matches!(
+                        p.paste_appear_item.as_ref(),
+                        Some(PasteItem::Text(t)) if t.text == "sender rev 2"
+                    )
+            })
+    })
+    .await;
+    let b_local_fork_after = desktop_b
+        .app
+        .paste_dao()
+        .get_loaded_paste_data(b_fork_orig.id)
+        .unwrap()
+        .expect("receiver local fork must survive sender rev=1 and rev=2");
+    assert!(matches!(
+        b_local_fork_after.paste_appear_item.as_ref(),
+        Some(PasteItem::Text(t)) if t.text == "receiver local fork"
+    ));
+
+    // 5. Offline cold-start recovery from a plain non-Tokio OS thread (matching macOS
+    //    DispatchQueue / FFI network & wake callbacks): restart Desktop A while cloud is offline
+    //    so restored session starts with `entitlement_resolved = false`, explicitly delete an item
+    //    (staged in ProvisionalCloudDeleteStore), restore network, call `on_network_or_wake()`
+    //    from a non-Tokio `std::thread::spawn` -> zero panic, entitlement resolves, cloud
+    //    activates, and the staged delete propagates to server!
     let (dir_a, kp_a, state_a) = desktop_a.shutdown_preserving_dir().await;
     cloud.state.set_offline(true);
     let desktop_a_cold =
@@ -2389,12 +2574,18 @@ async fn e2e_edited_resend_oversized_manual_send_and_offline_cold_start_wake() {
         .delete_paste(v1_id)
         .unwrap();
 
-    // Bring network back and trigger wake recovery.
+    // Bring network back and trigger wake recovery from a plain OS thread outside Tokio.
     cloud.state.set_offline(false);
-    desktop_a_cold
-        .app
-        .cloud_sync_coordinator()
-        .on_network_or_wake();
+    let coordinator = desktop_a_cold.app.cloud_sync_coordinator().clone();
+    std::thread::spawn(move || {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "wake test must execute outside any Tokio runtime"
+        );
+        coordinator.on_network_or_wake();
+    })
+    .join()
+    .expect("on_network_or_wake must not panic outside Tokio runtime");
     desktop_a_cold.wait_cloud_connected().await;
     wait_until_labeled(
         "provisional_delete_promoted",

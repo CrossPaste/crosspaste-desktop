@@ -65,19 +65,30 @@ impl SqlPasteDao {
         let Some(expected_item) = &expected_paste_data.paste_appear_item else {
             return Ok(false);
         };
-        let next_revision = expected_item
-            .content_revision()
-            .max(paste_item.content_revision())
-            .saturating_add(1);
         let mut stamped_item = paste_item.clone();
-        stamped_item.set_content_revision(next_revision);
+        // Editing a remote-origin paste on the receiver forks it onto a fresh local `pasteUuid`
+        // (and clears any sender `contentRevision`) so receiver edits never share the sender's
+        // version counter, cannot swallow later sender re-sends, and cannot be overwritten or
+        // tombstoned by subsequent updates to the original remote item.
+        let next_paste_uuid = if expected_paste_data.remote {
+            stamped_item.clear_content_revision();
+            PasteData::generate_paste_uuid()
+        } else {
+            let next_revision = expected_item
+                .content_revision()
+                .max(paste_item.content_revision())
+                .saturating_add(1);
+            stamped_item.set_content_revision(next_revision);
+            expected_paste_data.paste_uuid.clone()
+        };
         let changed = self.database.write_connection().execute(
             "UPDATE PasteDataEntity
 SET pasteAppearItem = :pasteAppearItem,
     pasteCollection = :pasteCollection,
     pasteSearchContent = :pasteSearchContent,
     size = size + :addedSize,
-    hash = :hash
+    hash = :hash,
+    pasteUuid = :pasteUuid
 WHERE id = :id AND
     pasteState = 1 AND
     hash = :expectedHash AND
@@ -89,6 +100,7 @@ WHERE id = :id AND
                 ":pasteSearchContent": paste_search_content,
                 ":addedSize": added_size,
                 ":hash": stamped_item.hash(),
+                ":pasteUuid": next_paste_uuid,
                 ":id": expected_paste_data.id,
                 ":expectedHash": expected_hash,
                 ":expectedPasteAppearItem": expected_item.to_stored_json(),
@@ -135,20 +147,27 @@ WHERE id = :id AND
         let Some(expected_raw_appear) = snapshot.raw_appear_item.as_deref() else {
             return Ok(false);
         };
-        let next_revision = snapshot
-            .paste
-            .content_revision()
-            .max(paste_item.content_revision())
-            .saturating_add(1);
         let mut stamped_item = paste_item.clone();
-        stamped_item.set_content_revision(next_revision);
+        let next_paste_uuid = if snapshot.paste.remote {
+            stamped_item.clear_content_revision();
+            PasteData::generate_paste_uuid()
+        } else {
+            let next_revision = snapshot
+                .paste
+                .content_revision()
+                .max(paste_item.content_revision())
+                .saturating_add(1);
+            stamped_item.set_content_revision(next_revision);
+            snapshot.paste.paste_uuid.clone()
+        };
         let changed = self.database.write_connection().execute(
             "UPDATE PasteDataEntity
 SET pasteAppearItem = :pasteAppearItem,
     pasteCollection = :pasteCollection,
     pasteSearchContent = :pasteSearchContent,
     size = size + :addedSize,
-    hash = :hash
+    hash = :hash,
+    pasteUuid = :pasteUuid
 WHERE id = :id AND
     pasteState = 1 AND
     hash = :expectedHash AND
@@ -160,6 +179,7 @@ WHERE id = :id AND
                 ":pasteSearchContent": paste_search_content,
                 ":addedSize": added_size,
                 ":hash": stamped_item.hash(),
+                ":pasteUuid": next_paste_uuid,
                 ":id": snapshot.paste.id,
                 ":expectedHash": expected_hash,
                 ":expectedPasteAppearItem": expected_raw_appear,
