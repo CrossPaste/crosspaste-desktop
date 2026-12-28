@@ -31,7 +31,7 @@ const LANDING_RECORD: &str = ".crosspaste-landing";
 static CLAIM: Mutex<()> = Mutex::new(());
 
 #[derive(Clone)]
-pub(super) struct FileReceiveDestination {
+pub(in crate::sync) struct FileReceiveDestination {
     max_backup_bytes: i64,
     configured: Option<PathBuf>,
     downloads: Option<PathBuf>,
@@ -40,7 +40,7 @@ pub(super) struct FileReceiveDestination {
 }
 
 impl FileReceiveDestination {
-    pub(super) fn new(config: &AppConfig) -> Self {
+    pub(in crate::sync) fn new(config: &AppConfig) -> Self {
         Self {
             max_backup_bytes: config
                 .sync
@@ -53,7 +53,7 @@ impl FileReceiveDestination {
         }
     }
 
-    pub(super) fn with_config_manager(
+    pub(in crate::sync) fn with_config_manager(
         self,
         config_manager: std::sync::Arc<crate::config::ConfigManager>,
     ) -> Self {
@@ -135,7 +135,7 @@ impl FileReceiveDestination {
         Ok(Some(landing))
     }
 
-    pub(super) fn select(
+    pub(in crate::sync) fn select(
         &self,
         paste: &PasteData,
         paths: &UserDataPathProvider,

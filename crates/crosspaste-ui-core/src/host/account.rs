@@ -88,4 +88,27 @@ impl AppHost {
         self.account_service()?.check_session_if_due();
         Ok(())
     }
+
+    /// Returns the latest snapshot of active cloud blob transfers and structured quota/limit notices.
+    pub fn cloud_transfer_state_snapshot(
+        &self,
+    ) -> Result<crosspaste_app::sync::cloud::CloudTransferStateSnapshot, UiError> {
+        let guard = self
+            .service_host
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+        let app = host.app().ok_or(UiError::HostStopped)?;
+        Ok(app.cloud_transfer_state().snapshot())
+    }
+
+    /// Triggers on-demand download of the full-resolution original image(s) for `paste_id` when
+    /// it currently displays an inline cloud thumbnail (`cloudOriginalPending == true`).
+    /// Returns `true` when the original is now available locally.
+    pub fn ensure_cloud_original_image_loaded(&self, paste_id: i64) -> Result<bool, UiError> {
+        let (paste_service, runtime) = self.paste_service_and_runtime()?;
+        let loaded =
+            runtime.block_on(paste_service.ensure_cloud_original_image_loaded(paste_id))?;
+        Ok(loaded.is_some())
+    }
 }

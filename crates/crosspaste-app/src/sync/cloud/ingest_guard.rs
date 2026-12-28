@@ -2,24 +2,26 @@
 //! and `LOADED` `pasteUuid` deduplication across every LAN and Cloud ingress path and file
 //! finalization transaction.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use crosspaste_core::paste::{PasteData, SameUuidConflictAction, paste_state};
 use crosspaste_storage::cloud::SqlCloudSyncStore;
 use crosspaste_storage::paste::SqlPasteDao;
 
 use crate::account::{CloudSession, ProvisionalCloudDeleteStore};
+use crate::sync::cloud::blob_download::CloudBlobDownloadManager;
 use crate::sync::remote_paste_ingest::{
     RemoteIngestDecision, RemoteIngestGuard, RemoteOrigin, RemoteSuppressReason,
 };
 
 /// Cross-channel ingest guard backed by `CloudTombstoneEntity`, [`ProvisionalCloudDeleteStore`],
-/// and [`SqlPasteDao`].
+/// [`SqlPasteDao`], and optional [`CloudBlobDownloadManager`] for failed LAN receive takeover.
 pub struct CloudRemoteIngestGuard {
     cloud_session: Arc<CloudSession>,
     paste_dao: Arc<SqlPasteDao>,
     cloud_sync_store: Arc<SqlCloudSyncStore>,
     provisional_delete_store: Option<Arc<dyn ProvisionalCloudDeleteStore>>,
+    blob_download_manager: OnceLock<Weak<CloudBlobDownloadManager>>,
 }
 
 impl CloudRemoteIngestGuard {
@@ -34,7 +36,15 @@ impl CloudRemoteIngestGuard {
             paste_dao,
             cloud_sync_store,
             provisional_delete_store,
+            blob_download_manager: OnceLock::new(),
         })
+    }
+
+    /// Attaches [`CloudBlobDownloadManager`] via a weak reference (avoiding an `Arc` reference
+    /// cycle with [`crate::sync::remote_paste_ingest::RemotePasteIngest`]) so failed or
+    /// startup-discarded LAN `LOADING` file receives automatically trigger R2 cloud fallback.
+    pub fn attach_blob_download_manager(&self, manager: Arc<CloudBlobDownloadManager>) {
+        let _ = self.blob_download_manager.set(Arc::downgrade(&manager));
     }
 
     fn resolve_account_id(&self, origin: &RemoteOrigin) -> Option<String> {
@@ -123,9 +133,26 @@ impl RemoteIngestGuard for CloudRemoteIngestGuard {
         if let Ok(Some(existing)) = self.paste_dao.get_loaded_paste_data_by_uuid(paste_uuid)
             && existing.id != local_paste_id
             && existing.paste_state == paste_state::LOADED
+            && !existing.is_cloud_original_pending()
         {
             return RemoteIngestDecision::Suppress(RemoteSuppressReason::DuplicatePasteUuid);
         }
         RemoteIngestDecision::Allow
+    }
+
+    fn on_lan_file_receive_failed(&self, local_paste_id: i64, paste_uuid: Option<&str>) {
+        if let Some(manager) = self.blob_download_manager.get().and_then(Weak::upgrade) {
+            manager.trigger_takeover_from_failed_lan_receive(local_paste_id, paste_uuid);
+        }
+    }
+
+    fn on_cloud_clipboard_write(&self, origin: &RemoteOrigin) {
+        if let RemoteOrigin::Cloud {
+            account_id, seq, ..
+        } = origin
+            && let Some(manager) = self.blob_download_manager.get().and_then(Weak::upgrade)
+        {
+            manager.record_clipboard_eligible_seq(account_id, *seq);
+        }
     }
 }

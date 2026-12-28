@@ -17,8 +17,8 @@ use crate::paste::mark_deleted_and_settle_paste_in_tx;
 
 pub use account_device_dao::{CloudAccountDeviceRecord, SqlCloudAccountDeviceDao};
 pub use outbox_dao::{
-    CloudOutboxEnqueue, CloudOutboxEntry, CloudOutboxOperation, CloudOutboxStatus,
-    SqlCloudOutboxDao,
+    CancelledCloudOutboxEntry, CloudOutboxEnqueue, CloudOutboxEntry, CloudOutboxOperation,
+    CloudOutboxStatus, SqlCloudOutboxDao,
 };
 pub use pending_fallback_dao::{CloudPendingFallback, SqlCloudPendingFallbackDao};
 pub use sync_state_dao::{CLOUD_PLAN_NONE, CloudSyncState, SqlCloudSyncStateDao};

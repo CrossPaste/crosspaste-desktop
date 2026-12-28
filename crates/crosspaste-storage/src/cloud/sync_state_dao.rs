@@ -173,7 +173,7 @@ impl SqlCloudSyncStateDao {
     }
 }
 
-pub(super) fn advance_last_seq_in_conn(
+pub(crate) fn advance_last_seq_in_conn(
     conn: &Connection,
     account_id: &str,
     last_seq: i64,

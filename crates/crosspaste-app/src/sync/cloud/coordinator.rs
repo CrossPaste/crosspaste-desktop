@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use crosspaste_core::app_info::AppInfo;
-use crosspaste_core::paste::PasteData;
+use crosspaste_core::paste::{PasteData, PasteItem, PasteType};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -26,10 +26,14 @@ use crate::account::{
 };
 use crate::concurrency::lock;
 use crate::config::ConfigManager;
+use crate::sync::cloud::blob_download::CloudBlobDownloadManager;
 use crate::sync::cloud::bridge::{CloudEnqueueOutcome, CloudSyncOutboundBridge};
 use crate::sync::cloud::listener::CloudListener;
 use crate::sync::cloud::outbox::{CloudOutbox, fits_inline_cloud_cipher_limit};
-use crate::sync::peer_router::{CloudRouteDecision, CloudRoutingPolicy, PeerRouter};
+use crate::sync::cloud::state::{CloudSyncNotice, CloudTransferStateTracker};
+use crate::sync::peer_router::{
+    CloudRouteDecision, CloudRoutingPolicy, CloudSkipReason, PeerRouter,
+};
 use crate::sync::target_planner::TargetSelection;
 
 /// Top-level CrossPaste Cloud sync coordinator owned by `AppModule`.
@@ -41,10 +45,13 @@ pub struct CloudSyncCoordinator {
     cloud_link: Arc<CloudLink>,
     cloud_outbox: Arc<CloudOutbox>,
     cloud_listener: Arc<CloudListener>,
+    blob_download_manager: Option<Arc<CloudBlobDownloadManager>>,
+    transfer_state_tracker: Arc<CloudTransferStateTracker>,
     content_key_manager: Arc<CloudContentKeyManager>,
     provisional_delete_store: Arc<dyn ProvisionalCloudDeleteStore>,
     running_tx: watch::Sender<bool>,
     entitlement_wake_tx: watch::Sender<u64>,
+    fallback_wake_tx: watch::Sender<u64>,
     observer_task: Mutex<Option<JoinHandle<()>>>,
     entitlement_refresh_task: Mutex<Option<JoinHandle<()>>>,
     provisional_reconcile_mutex: AsyncMutex<()>,
@@ -60,11 +67,14 @@ impl CloudSyncCoordinator {
         cloud_link: Arc<CloudLink>,
         cloud_outbox: Arc<CloudOutbox>,
         cloud_listener: Arc<CloudListener>,
+        blob_download_manager: Option<Arc<CloudBlobDownloadManager>>,
+        transfer_state_tracker: Arc<CloudTransferStateTracker>,
         content_key_manager: Arc<CloudContentKeyManager>,
         provisional_delete_store: Arc<dyn ProvisionalCloudDeleteStore>,
     ) -> Arc<Self> {
         let (running_tx, _) = watch::channel(false);
         let (entitlement_wake_tx, _) = watch::channel(0);
+        let (fallback_wake_tx, _) = watch::channel(0);
         Arc::new(Self {
             app_info,
             config_manager,
@@ -73,10 +83,13 @@ impl CloudSyncCoordinator {
             cloud_link,
             cloud_outbox,
             cloud_listener,
+            blob_download_manager,
+            transfer_state_tracker,
             content_key_manager,
             provisional_delete_store,
             running_tx,
             entitlement_wake_tx,
+            fallback_wake_tx,
             observer_task: Mutex::new(None),
             entitlement_refresh_task: Mutex::new(None),
             provisional_reconcile_mutex: AsyncMutex::new(()),
@@ -99,8 +112,28 @@ impl CloudSyncCoordinator {
         &self.cloud_listener
     }
 
+    pub fn blob_download_manager(&self) -> Option<&Arc<CloudBlobDownloadManager>> {
+        self.blob_download_manager.as_ref()
+    }
+
+    pub fn transfer_state(&self) -> &Arc<CloudTransferStateTracker> {
+        &self.transfer_state_tracker
+    }
+
     pub fn content_key_manager(&self) -> &Arc<CloudContentKeyManager> {
         &self.content_key_manager
+    }
+
+    /// Ensures full-resolution original image file(s) are downloaded locally when `paste`
+    /// currently displays an inline cloud thumbnail (`cloudOriginalPending == true`).
+    pub async fn ensure_original_image_loaded(&self, paste: &PasteData) -> Option<PasteData> {
+        if !paste.is_cloud_original_pending() {
+            return Some(paste.clone());
+        }
+        self.blob_download_manager
+            .as_ref()?
+            .ensure_original_loaded(paste)
+            .await
     }
 
     /// Starts observing [`CloudSession`] and [`ConfigManager`] to manage cloud workers. Idempotent.
@@ -135,6 +168,9 @@ impl CloudSyncCoordinator {
             self.cloud_link.reconnect_now();
             self.cloud_listener.trigger_catch_up_now(false);
             self.cloud_outbox.wake_now();
+            self.fallback_wake_tx.send_modify(|seq| {
+                *seq = seq.wrapping_add(1);
+            });
         } else if !snapshot.entitlement.entitlement_resolved {
             self.entitlement_wake_tx.send_modify(|seq| {
                 *seq = seq.wrapping_add(1);
@@ -173,6 +209,9 @@ impl CloudSyncCoordinator {
             handle.abort();
             let _ = handle.await;
         }
+        if let Some(manager) = &self.blob_download_manager {
+            manager.stop().await;
+        }
         self.cloud_listener.stop().await;
         self.cloud_outbox.stop().await;
         self.cloud_link.stop().await;
@@ -184,7 +223,10 @@ impl CloudSyncCoordinator {
         let mut session_rx = self.cloud_session.subscribe();
         let mut config_rx = self.config_manager.subscribe();
         let mut entitlement_wake_rx = self.entitlement_wake_tx.subscribe();
+        let mut fallback_wake_rx = self.fallback_wake_tx.subscribe();
         let mut last_entitlement_wake = 0u64;
+        let mut last_fallback_wake = 0u64;
+        let mut was_running_cloud_sync = false;
         let mut previous_account_id: Option<String> = None;
 
         loop {
@@ -192,15 +234,21 @@ impl CloudSyncCoordinator {
             let snapshot = session_rx.borrow_and_update().clone();
             let cloud_sync_enabled = config_rx.borrow_and_update().1.sync.enable_cloud_sync;
             let next_entitlement_wake = *entitlement_wake_rx.borrow_and_update();
+            let next_fallback_wake = *fallback_wake_rx.borrow_and_update();
 
             let current_account_id = match &snapshot.state {
                 CloudSessionState::SignedIn { account_id, .. } => Some(account_id.clone()),
                 CloudSessionState::SignedOut => None,
             };
 
+            let account_changed = previous_account_id.as_deref() != current_account_id.as_deref();
             if let Some(prev) = previous_account_id.as_deref()
                 && current_account_id.as_deref() != Some(prev)
             {
+                if let Some(manager) = &self.blob_download_manager {
+                    manager.stop().await;
+                }
+                self.transfer_state_tracker.clear_all();
                 self.content_key_manager
                     .clear_memory_cache(Some(prev))
                     .await;
@@ -239,10 +287,29 @@ impl CloudSyncCoordinator {
                 self.cloud_link.start();
                 self.cloud_outbox.start();
                 self.cloud_listener.start();
+                let should_recover_fallbacks = !was_running_cloud_sync
+                    || account_changed
+                    || next_fallback_wake != last_fallback_wake;
+                last_fallback_wake = next_fallback_wake;
+                if should_recover_fallbacks
+                    && let (Some(manager), Some(account_id)) =
+                        (&self.blob_download_manager, current_account_id.clone())
+                {
+                    let manager = Arc::clone(manager);
+                    tokio::spawn(async move {
+                        manager.recover_pending_fallbacks(&account_id).await;
+                    });
+                }
+                was_running_cloud_sync = true;
             } else {
+                last_fallback_wake = next_fallback_wake;
+                if let Some(manager) = &self.blob_download_manager {
+                    manager.stop().await;
+                }
                 self.cloud_listener.stop().await;
                 self.cloud_outbox.stop().await;
                 self.cloud_link.stop().await;
+                was_running_cloud_sync = false;
             }
 
             tokio::select! {
@@ -256,6 +323,9 @@ impl CloudSyncCoordinator {
                     if res.is_err() { break; }
                 }
                 res = entitlement_wake_rx.changed() => {
+                    if res.is_err() { break; }
+                }
+                res = fallback_wake_rx.changed() => {
                     if res.is_err() { break; }
                 }
             }
@@ -353,12 +423,79 @@ impl CloudSyncCoordinator {
 }
 
 impl CloudSyncCoordinator {
-    fn enqueue_inline_upload_if_within_limit(
+    fn effective_cloud_payload_size(paste: &PasteData) -> i64 {
+        let appear_size = match paste.paste_appear_item.as_ref() {
+            Some(PasteItem::Files(files)) => files.size,
+            Some(PasteItem::Images(images)) => images.size,
+            _ => 0,
+        };
+        paste.size.max(appear_size)
+    }
+
+    fn emit_hard_limit_notice(
+        &self,
+        paste: &PasteData,
+        actual_bytes: i64,
+        policy: &CloudRoutingPolicy,
+    ) {
+        let paste_uuid = paste.paste_uuid.clone();
+        let paste_type = paste.paste_type();
+        let type_limit = match paste_type {
+            PasteType::IMAGE => policy.max_image_bytes,
+            PasteType::FILE => policy.max_file_bytes,
+            _ => policy.max_non_file_bytes,
+        };
+        let max_bytes = if policy.quota_max_item_bytes > 0 {
+            type_limit.min(policy.quota_max_item_bytes)
+        } else {
+            type_limit
+        };
+        let notice = match paste_type {
+            PasteType::IMAGE => CloudSyncNotice::ImageTooLarge {
+                paste_uuid,
+                actual_bytes,
+                max_bytes,
+            },
+            PasteType::FILE => CloudSyncNotice::FileTooLarge {
+                paste_uuid,
+                actual_bytes,
+                max_bytes,
+            },
+            _ => CloudSyncNotice::ContentTooLarge {
+                paste_uuid,
+                actual_bytes,
+                max_bytes,
+            },
+        };
+        self.transfer_state_tracker.emit_notice(notice);
+    }
+
+    fn enqueue_upload_plan(
         &self,
         paste: &PasteData,
         plan: &crate::sync::peer_router::CloudUploadPlan,
         prefer_manifest_patch: bool,
     ) -> CloudEnqueueOutcome {
+        if self.cloud_outbox.has_media_support() {
+            return if self
+                .cloud_outbox
+                .enqueue_upload(
+                    &plan.account_id,
+                    &paste.paste_uuid,
+                    Some(paste.id),
+                    plan.target_scope.clone(),
+                    prefer_manifest_patch,
+                )
+                .is_some()
+            {
+                CloudEnqueueOutcome::Enqueued
+            } else {
+                CloudEnqueueOutcome::NotApplicable
+            };
+        }
+        if paste.is_file_type() {
+            return CloudEnqueueOutcome::NotApplicable;
+        }
         match fits_inline_cloud_cipher_limit(paste, &plan.target_scope) {
             Ok(true) => {
                 if self
@@ -414,12 +551,13 @@ impl CloudSyncOutboundBridge for CloudSyncCoordinator {
         disallowed_send_peer_ids: &'a HashSet<String>,
     ) -> BoxFuture<'a, CloudEnqueueOutcome> {
         Box::pin(async move {
-            if paste.remote || paste.is_file_type() {
+            if paste.remote {
                 return CloudEnqueueOutcome::NotApplicable;
             }
             let policy = self.current_routing_policy(explicit_manual_sync);
             let sync_config = self.config_manager.current().sync.paste_sync_policy();
             let account_devices = self.account_device_registry.current_snapshot().devices;
+            let effective_size = Self::effective_cloud_payload_size(paste);
             let decision = PeerRouter::plan_cloud_upload(
                 &self.app_info.app_instance_id,
                 paste.remote,
@@ -429,14 +567,39 @@ impl CloudSyncOutboundBridge for CloudSyncCoordinator {
                 &sync_config,
                 &account_devices,
                 &policy,
-                Some(paste.size),
+                Some(effective_size),
                 explicit_manual_sync,
                 disallowed_send_peer_ids,
             );
-            if let CloudRouteDecision::Upload(plan) = decision {
-                self.enqueue_inline_upload_if_within_limit(paste, &plan, explicit_manual_sync)
-            } else {
-                CloudEnqueueOutcome::NotApplicable
+            match decision {
+                CloudRouteDecision::Upload(plan) => {
+                    self.enqueue_upload_plan(paste, &plan, explicit_manual_sync)
+                }
+                CloudRouteDecision::Skip(CloudSkipReason::ExceedsHardLimit) => {
+                    // Only surface a cloud size-limit notice when an off-LAN cloud peer or cloud
+                    // history backup actually wanted to upload this paste (avoiding noisy cloud
+                    // warnings during pure-LAN large file sync).
+                    let uncapped = PeerRouter::plan_cloud_upload(
+                        &self.app_info.app_instance_id,
+                        paste.remote,
+                        paste.paste_type(),
+                        selection,
+                        covered_lan_peer_ids,
+                        &sync_config,
+                        &account_devices,
+                        &policy,
+                        None,
+                        explicit_manual_sync,
+                        disallowed_send_peer_ids,
+                    );
+                    if matches!(uncapped, CloudRouteDecision::Upload(_)) {
+                        self.emit_hard_limit_notice(paste, effective_size, &policy);
+                        CloudEnqueueOutcome::PayloadTooLarge
+                    } else {
+                        CloudEnqueueOutcome::NotApplicable
+                    }
+                }
+                CloudRouteDecision::Skip(_) => CloudEnqueueOutcome::NotApplicable,
             }
         })
     }
@@ -450,12 +613,13 @@ impl CloudSyncOutboundBridge for CloudSyncCoordinator {
         disallowed_send_peer_ids: &'a HashSet<String>,
     ) -> BoxFuture<'a, CloudEnqueueOutcome> {
         Box::pin(async move {
-            if paste.remote || paste.is_file_type() || failed_lan_peer_ids.is_empty() {
+            if paste.remote || failed_lan_peer_ids.is_empty() {
                 return CloudEnqueueOutcome::NotApplicable;
             }
             let policy = self.current_routing_policy(explicit_manual_sync);
             let sync_config = self.config_manager.current().sync.paste_sync_policy();
             let account_devices = self.account_device_registry.current_snapshot().devices;
+            let effective_size = Self::effective_cloud_payload_size(paste);
             let decision = PeerRouter::plan_lan_failure_fallback(
                 &self.app_info.app_instance_id,
                 paste.remote,
@@ -465,14 +629,34 @@ impl CloudSyncOutboundBridge for CloudSyncCoordinator {
                 &sync_config,
                 &account_devices,
                 &policy,
-                Some(paste.size),
+                Some(effective_size),
                 explicit_manual_sync,
                 disallowed_send_peer_ids,
             );
-            if let CloudRouteDecision::Upload(plan) = decision {
-                self.enqueue_inline_upload_if_within_limit(paste, &plan, true)
-            } else {
-                CloudEnqueueOutcome::NotApplicable
+            match decision {
+                CloudRouteDecision::Upload(plan) => self.enqueue_upload_plan(paste, &plan, true),
+                CloudRouteDecision::Skip(CloudSkipReason::ExceedsHardLimit) => {
+                    let uncapped = PeerRouter::plan_lan_failure_fallback(
+                        &self.app_info.app_instance_id,
+                        paste.remote,
+                        paste.paste_type(),
+                        selection,
+                        failed_lan_peer_ids,
+                        &sync_config,
+                        &account_devices,
+                        &policy,
+                        None,
+                        explicit_manual_sync,
+                        disallowed_send_peer_ids,
+                    );
+                    if matches!(uncapped, CloudRouteDecision::Upload(_)) {
+                        self.emit_hard_limit_notice(paste, effective_size, &policy);
+                        CloudEnqueueOutcome::PayloadTooLarge
+                    } else {
+                        CloudEnqueueOutcome::NotApplicable
+                    }
+                }
+                CloudRouteDecision::Skip(_) => CloudEnqueueOutcome::NotApplicable,
             }
         })
     }
@@ -504,5 +688,14 @@ impl CloudSyncOutboundBridge for CloudSyncCoordinator {
     fn same_account_peer_app_instance_ids(&self, account_id: &str) -> HashSet<String> {
         self.account_device_registry
             .account_device_app_instance_ids(account_id)
+    }
+
+    fn ensure_original_image_loaded<'a>(
+        &'a self,
+        paste: &'a PasteData,
+    ) -> BoxFuture<'a, Option<PasteData>> {
+        Box::pin(
+            async move { CloudSyncCoordinator::ensure_original_image_loaded(self, paste).await },
+        )
     }
 }

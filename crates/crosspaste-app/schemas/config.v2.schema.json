@@ -172,6 +172,10 @@
           "type": "boolean",
           "default": false
         },
+        "autoDownloadCloudOriginalImage": {
+          "type": "boolean",
+          "default": true
+        },
         "contentTypes": {
           "type": "object",
           "additionalProperties": true,

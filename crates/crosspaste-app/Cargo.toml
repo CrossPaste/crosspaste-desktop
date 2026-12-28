@@ -14,6 +14,7 @@ test-support = []
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 base64 = { workspace = true }
+bytes = "1"
 crosspaste-core = { path = "../crosspaste-core" }
 crosspaste-crypto = { path = "../crosspaste-crypto" }
 crosspaste-mcp = { path = "../crosspaste-mcp" }
@@ -35,7 +36,7 @@ indexmap = { workspace = true }
 mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
 # Plain HTTP on the LAN (`PasteClient` calls `.no_proxy()`) + HTTPS/proxy for web resources
 # (`DesktopResourcesClient` / OpenGraph URL previews, cross-platform via rustls + OS verifier).
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "socks", "gzip", "deflate", "brotli", "charset"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "socks", "gzip", "deflate", "brotli", "charset", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 rustls-pki-types = "1"
 rustls-platform-verifier = "0.6"

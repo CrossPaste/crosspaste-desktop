@@ -36,6 +36,13 @@ const MAX_ACTIVE: usize = 16;
 const SESSION_TTL: Duration = Duration::from_secs(90);
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(15);
 
+struct InterruptedPushCleanup {
+    id: i64,
+    directories: Vec<PathBuf>,
+    paste_uuid: Option<String>,
+    notify_cloud_takeover: bool,
+}
+
 pub struct PushSessionManager {
     dao: Arc<SqlPasteDao>,
     paths: Arc<UserDataPathProvider>,
@@ -47,7 +54,7 @@ pub struct PushSessionManager {
     accepting: RwLock<bool>,
     slots: Arc<Semaphore>,
     sessions: Mutex<HashMap<i64, Arc<PushSession>>>,
-    interrupted: Mutex<Vec<(i64, Vec<PathBuf>)>>,
+    interrupted: Mutex<Vec<InterruptedPushCleanup>>,
     progress_manager: Option<Arc<PasteSyncProgressManager>>,
 }
 
@@ -197,8 +204,17 @@ impl PushSessionManager {
         let files = match files {
             Ok(files) => files,
             Err(error) => {
-                if !self.discard(paste.id, &created_directories) {
-                    lock(&self.interrupted).push((paste.id, created_directories));
+                let paste_uuid =
+                    (!paste.paste_uuid.trim().is_empty()).then(|| paste.paste_uuid.clone());
+                if self.discard(paste.id, &created_directories) {
+                    self.notify_lan_receive_failed(paste.id, paste_uuid.as_deref());
+                } else {
+                    lock(&self.interrupted).push(InterruptedPushCleanup {
+                        id: paste.id,
+                        directories: created_directories,
+                        paste_uuid,
+                        notify_cloud_takeover: true,
+                    });
                 }
                 return Err(rejected(&paste, error));
             }
@@ -424,7 +440,12 @@ impl PushSessionManager {
                 guard.clear();
             }
             if !self.discard(id, &session.directories) {
-                lock(&self.interrupted).push((id, session.directories.clone()));
+                lock(&self.interrupted).push(InterruptedPushCleanup {
+                    id,
+                    directories: session.directories.clone(),
+                    paste_uuid: None,
+                    notify_cloud_takeover: false,
+                });
             }
             if let Some(remote_id) = session.receipt {
                 let mut suppressed = session.paste.clone();
@@ -463,7 +484,12 @@ impl PushSessionManager {
                     guard.clear();
                 }
                 if !self.discard(id, &session.directories) {
-                    lock(&self.interrupted).push((id, session.directories.clone()));
+                    lock(&self.interrupted).push(InterruptedPushCleanup {
+                        id,
+                        directories: session.directories.clone(),
+                        paste_uuid: None,
+                        notify_cloud_takeover: false,
+                    });
                 }
                 return Ok(());
             }
@@ -507,7 +533,16 @@ impl PushSessionManager {
             .dao
             .discard_interrupted_receives()?
             .into_iter()
-            .map(|paste| (paste.id, file_receive_directories(&paste, &self.paths)))
+            .map(|paste| {
+                let directories = file_receive_directories(&paste, &self.paths);
+                let paste_uuid = (!paste.paste_uuid.trim().is_empty()).then_some(paste.paste_uuid);
+                InterruptedPushCleanup {
+                    id: paste.id,
+                    directories,
+                    paste_uuid,
+                    notify_cloud_takeover: true,
+                }
+            })
             .collect();
         self.retry_interrupted_cleanup();
         *accepting = true;
@@ -556,19 +591,46 @@ impl PushSessionManager {
                 guard.clear();
             }
             let id = session.paste.id;
+            let paste_uuid = (!session.paste.paste_uuid.trim().is_empty())
+                .then(|| session.paste.paste_uuid.clone());
             let directories = session.directories.clone();
+            let notify_cloud_takeover = !stopping;
             drop(transfer);
             drop(session);
-            if !self.discard(id, &directories) {
-                lock(&self.interrupted).push((id, directories));
+            if self.discard(id, &directories) {
+                if notify_cloud_takeover {
+                    self.notify_lan_receive_failed(id, paste_uuid.as_deref());
+                }
+            } else {
+                lock(&self.interrupted).push(InterruptedPushCleanup {
+                    id,
+                    directories,
+                    paste_uuid,
+                    notify_cloud_takeover,
+                });
             }
         }
     }
 
     fn retry_interrupted_cleanup(&self) {
-        let mut interrupted = std::mem::take(&mut *lock(&self.interrupted));
-        interrupted.retain(|(id, directories)| !self.discard(*id, directories));
-        lock(&self.interrupted).append(&mut interrupted);
+        let interrupted = std::mem::take(&mut *lock(&self.interrupted));
+        let mut remaining = Vec::new();
+        for item in interrupted {
+            if self.discard(item.id, &item.directories) {
+                if item.notify_cloud_takeover {
+                    self.notify_lan_receive_failed(item.id, item.paste_uuid.as_deref());
+                }
+            } else {
+                remaining.push(item);
+            }
+        }
+        lock(&self.interrupted).append(&mut remaining);
+    }
+
+    fn notify_lan_receive_failed(&self, id: i64, paste_uuid: Option<&str>) {
+        if let Some(ingest) = &self.remote_ingest {
+            ingest.notify_lan_file_receive_failed(id, paste_uuid);
+        }
     }
 
     fn discard(&self, id: i64, directories: &[PathBuf]) -> bool {

@@ -16,20 +16,28 @@
 //!   [`RemotePasteIngest::ingest_cloud_non_file`] with [`RemoteOrigin::Cloud`], deferring
 //!   blob-backed items via `CloudPendingFallbackEntity`.
 
+use std::fs;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crosspaste_core::app_info::AppInfo;
-use crosspaste_core::codec::base64_decode;
-use crosspaste_core::paste::{PasteData, SameUuidConflictAction, paste_state};
+use crosspaste_core::codec::{self, base64_decode};
+use crosspaste_core::paste::{
+    FileInfoTree, PasteCollection, PasteCoordinate, PasteData, PasteItem, PasteType,
+    SameUuidConflictAction, create, paste_state,
+};
 use crosspaste_core::platform::Platform;
 use crosspaste_core::time::now_epoch_millis;
-use crosspaste_crypto::cloud_envelope::{CloudItemPayloadV1, INLINE_BLOB_IDX, decrypt_v1};
+use crosspaste_crypto::cloud_envelope::{
+    CloudBlobKind, CloudItemPayloadV1, INLINE_BLOB_IDX, MAX_THUMBNAIL_BYTES, decrypt_v1,
+};
 use crosspaste_storage::cloud::{
     CloudPendingFallback, DEFAULT_TOMBSTONE_RETENTION_MS, SqlCloudSyncStore,
 };
-use crosspaste_storage::paste::SqlPasteDao;
+use crosspaste_storage::paste::{CloudFileReceivePrepare, SqlPasteDao};
+use crosspaste_storage::path::{AppFileType, UserDataPathProvider, create_paste_relative_path};
+use indexmap::IndexMap;
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, warn};
@@ -40,6 +48,9 @@ use crate::account::{
     DEFAULT_LIST_LIMIT, ProvisionalCloudDeleteStore,
 };
 use crate::concurrency::lock;
+use crate::config::ConfigManager;
+use crate::sync::cloud::blob_download::CloudBlobDownloadManager;
+use crate::sync::cloud::thumbnail::thumbnail_file_name_for_bytes;
 use crate::sync::remote_paste_ingest::{CloudIngestOutcome, RemoteOrigin, RemotePasteIngest};
 
 /// Tuning parameters for [`CloudListener`].
@@ -113,6 +124,13 @@ enum ItemProcessOutcome {
     Stopped,
 }
 
+enum ThumbnailPersistOutcome {
+    Committed,
+    DeferredToActiveLan { local_id: i64 },
+    Skipped,
+    FallbackToDirectDownload,
+}
+
 /// Serialized per-account inbound cloud clipboard consumer.
 pub struct CloudListener {
     app_info: AppInfo,
@@ -126,6 +144,9 @@ pub struct CloudListener {
     remote_ingest: Arc<RemotePasteIngest>,
     provisional_delete_store: Option<Arc<dyn ProvisionalCloudDeleteStore>>,
     clean_delete_drain_notifier: Option<Arc<Notify>>,
+    blob_download_manager: OnceLock<Arc<CloudBlobDownloadManager>>,
+    user_data_path_provider: OnceLock<Arc<UserDataPathProvider>>,
+    config_manager: OnceLock<Arc<ConfigManager>>,
     config: CloudListenerConfig,
     clock_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
     lifecycle_task: Mutex<Option<JoinHandle<()>>>,
@@ -199,6 +220,9 @@ impl CloudListener {
             remote_ingest,
             provisional_delete_store,
             clean_delete_drain_notifier,
+            blob_download_manager: OnceLock::new(),
+            user_data_path_provider: OnceLock::new(),
+            config_manager: OnceLock::new(),
             config,
             clock_ms,
             lifecycle_task: Mutex::new(None),
@@ -206,6 +230,25 @@ impl CloudListener {
             signal_tx,
             last_prune_at_ms: AtomicI64::new(0),
         })
+    }
+
+    /// Attaches R2 blob download, storage path provider, and config support for progressive
+    /// image thumbnails and streaming file/archive downloads.
+    pub fn attach_blob_support(
+        &self,
+        blob_download_manager: Arc<CloudBlobDownloadManager>,
+        user_data_path_provider: Arc<UserDataPathProvider>,
+        config_manager: Arc<ConfigManager>,
+    ) {
+        let _ = self.blob_download_manager.set(blob_download_manager);
+        let _ = self.user_data_path_provider.set(user_data_path_provider);
+        let _ = self.config_manager.set(config_manager);
+    }
+
+    fn auto_download_cloud_original_image(&self) -> bool {
+        self.config_manager
+            .get()
+            .is_none_or(|cm| cm.current().sync.auto_download_cloud_original_image)
     }
 
     /// Starts observing entitled signed-in accounts, `CloudLink`, and catch-up triggers. Idempotent.
@@ -862,6 +905,37 @@ impl CloudListener {
         };
         if let Some(existing) = existing_by_uuid {
             if existing.paste_state == paste_state::LOADED {
+                if existing.is_cloud_original_pending() && !payload.blobs.is_empty() {
+                    if self
+                        .save_pending_fallback_and_advance(
+                            account_id,
+                            item,
+                            &origin_app_instance_id,
+                            Some(existing.id),
+                            &plaintext_json,
+                            &payload,
+                            now,
+                        )
+                        .await
+                        .is_err()
+                    {
+                        return ItemProcessOutcome::RetryLater {
+                            retry_after_seconds: None,
+                        };
+                    }
+                    if self.auto_download_cloud_original_image()
+                        && let Some(manager) = self.blob_download_manager.get()
+                    {
+                        manager.enqueue_fallback(
+                            account_id,
+                            &payload.paste_uuid,
+                            false,
+                            false,
+                            false,
+                        );
+                    }
+                    return ItemProcessOutcome::Advanced;
+                }
                 let needs_in_tx_reconciliation = payload.blobs.is_empty()
                     && payload.appear_item.as_ref().is_some_and(|appear_item| {
                         let candidate = PasteData {
@@ -887,24 +961,19 @@ impl CloudListener {
                 }
             } else {
                 // Existing row is LOADING (e.g. in-flight LAN file transfer): persist recoverable
-                // fallback atomically with lastSeq advancement.
-                return match self
-                    .save_pending_fallback_and_advance(
+                // fallback atomically with lastSeq advancement, then Dekker re-check in case LAN
+                // failed or completed concurrently before our bind landed.
+                return self
+                    .save_lan_loading_fallback_with_dekker_check(
                         account_id,
                         item,
                         &origin_app_instance_id,
-                        Some(existing.id),
+                        existing.id,
                         &plaintext_json,
                         &payload,
                         now,
                     )
-                    .await
-                {
-                    Ok(()) => ItemProcessOutcome::Advanced,
-                    Err(_) => ItemProcessOutcome::RetryLater {
-                        retry_after_seconds: None,
-                    },
-                };
+                    .await;
             }
         } else if payload.blobs.is_empty() {
             // Check forked-remote revision watermark: if an earlier synced row for
@@ -1001,29 +1070,93 @@ impl CloudListener {
                 if legacy.paste_state == paste_state::LOADED {
                     return self.finish_advance(account_id, item.seq, now).await;
                 }
-                return match self
-                    .save_pending_fallback_and_advance(
+                return self
+                    .save_lan_loading_fallback_with_dekker_check(
                         account_id,
                         item,
                         &origin_app_instance_id,
-                        Some(legacy.id),
+                        legacy.id,
                         &plaintext_json,
                         &payload,
                         now,
                     )
-                    .await
-                {
-                    Ok(()) => ItemProcessOutcome::Advanced,
-                    Err(_) => ItemProcessOutcome::RetryLater {
-                        retry_after_seconds: None,
-                    },
-                };
+                    .await;
             }
         }
 
-        // L4: Blob-backed items (images/files/large texts) defer to CloudPendingFallbackEntity.
-        let Some(appear_item) = payload.appear_item.clone() else {
-            return match self
+        let write_clipboard = is_single_live_delivery
+            || (is_final_item_of_drain && self.remote_ingest.live_auto_pull_write_clipboard());
+
+        // L4: Blob-backed items (progressive images, files, folder archives, >64 KiB text).
+        if !payload.blobs.is_empty() || payload.appear_item.is_none() {
+            if write_clipboard && let Some(manager) = self.blob_download_manager.get() {
+                manager.record_clipboard_eligible_seq(account_id, item.seq);
+            }
+
+            // Progressive image preview: persist inline thumbnail immediately with
+            // `cloudOriginalPending = true`, then upgrade original automatically (if enabled)
+            // or lazily on demand.
+            if payload.paste_type == PasteType::IMAGE.code
+                && payload.blobs.iter().any(|b| b.kind == CloudBlobKind::Image)
+                && let Some(thumb_b64) = payload
+                    .thumbnail_base64
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                && let Some(path_provider) = self.user_data_path_provider.get()
+                && let Ok(thumb_bytes) = base64_decode(thumb_b64.trim())
+                && !thumb_bytes.is_empty()
+                && thumb_bytes.len() <= MAX_THUMBNAIL_BYTES
+            {
+                match self
+                    .persist_inline_thumbnail_preview(
+                        account_id,
+                        item,
+                        &origin_app_instance_id,
+                        &plaintext_json,
+                        &payload,
+                        &thumb_bytes,
+                        path_provider,
+                        now,
+                    )
+                    .await
+                {
+                    ThumbnailPersistOutcome::Committed => {
+                        if self.auto_download_cloud_original_image()
+                            && let Some(manager) = self.blob_download_manager.get()
+                        {
+                            manager.enqueue_fallback(
+                                account_id,
+                                &payload.paste_uuid,
+                                false,
+                                false,
+                                false,
+                            );
+                        }
+                        return ItemProcessOutcome::Advanced;
+                    }
+                    ThumbnailPersistOutcome::DeferredToActiveLan { local_id } => {
+                        return self
+                            .save_lan_loading_fallback_with_dekker_check(
+                                account_id,
+                                item,
+                                &origin_app_instance_id,
+                                local_id,
+                                &plaintext_json,
+                                &payload,
+                                now,
+                            )
+                            .await;
+                    }
+                    ThumbnailPersistOutcome::Skipped => {
+                        return self.finish_advance(account_id, item.seq, now).await;
+                    }
+                    ThumbnailPersistOutcome::FallbackToDirectDownload => {
+                        // Fall through to standard pending fallback + R2 download below.
+                    }
+                }
+            }
+
+            if self
                 .save_pending_fallback_and_advance(
                     account_id,
                     item,
@@ -1034,32 +1167,27 @@ impl CloudListener {
                     now,
                 )
                 .await
+                .is_err()
             {
-                Ok(()) => ItemProcessOutcome::Advanced,
-                Err(_) => ItemProcessOutcome::RetryLater {
+                return ItemProcessOutcome::RetryLater {
                     retry_after_seconds: None,
-                },
-            };
-        };
-        if !payload.blobs.is_empty() {
-            return match self
-                .save_pending_fallback_and_advance(
+                };
+            }
+            if let Some(manager) = self.blob_download_manager.get() {
+                manager.enqueue_fallback(
                     account_id,
-                    item,
-                    &origin_app_instance_id,
-                    None,
-                    &plaintext_json,
-                    &payload,
-                    now,
-                )
-                .await
-            {
-                Ok(()) => ItemProcessOutcome::Advanced,
-                Err(_) => ItemProcessOutcome::RetryLater {
-                    retry_after_seconds: None,
-                },
-            };
+                    &payload.paste_uuid,
+                    write_clipboard,
+                    relay_eligible,
+                    false,
+                );
+            }
+            return ItemProcessOutcome::Advanced;
         }
+
+        let Some(appear_item) = payload.appear_item.clone() else {
+            return self.finish_advance(account_id, item.seq, now).await;
+        };
 
         let paste_data = PasteData {
             id: 0,
@@ -1083,17 +1211,22 @@ impl CloudListener {
             seq: item.seq,
             history_pull: !relay_eligible,
         };
-        let write_clipboard = is_single_live_delivery
-            || (is_final_item_of_drain && self.remote_ingest.live_auto_pull_write_clipboard());
 
         match self
             .remote_ingest
             .ingest_cloud_non_file(paste_data, origin, write_clipboard, relay_eligible)
             .await
         {
-            CloudIngestOutcome::Ingested { .. }
-            | CloudIngestOutcome::DiscardedByPolicy
-            | CloudIngestOutcome::Suppressed(_) => {
+            CloudIngestOutcome::Ingested { local_id } => {
+                if write_clipboard
+                    && local_id.is_some()
+                    && let Some(manager) = self.blob_download_manager.get()
+                {
+                    manager.record_clipboard_eligible_seq(account_id, item.seq);
+                }
+                self.finish_advance(account_id, item.seq, now).await
+            }
+            CloudIngestOutcome::DiscardedByPolicy | CloudIngestOutcome::Suppressed(_) => {
                 self.finish_advance(account_id, item.seq, now).await
             }
             CloudIngestOutcome::Failed(err) => {
@@ -1107,6 +1240,94 @@ impl CloudListener {
                 }
             }
         }
+    }
+
+    /// Saves a `CloudPendingFallbackEntity` bound to an active LAN `LOADING` row and performs a
+    /// post-commit Dekker re-check so a LAN failure or completion racing right before the bind
+    /// never strands the fallback or leaves stale entries behind.
+    #[allow(clippy::too_many_arguments)]
+    async fn save_lan_loading_fallback_with_dekker_check(
+        &self,
+        account_id: &str,
+        item: &CloudItem,
+        origin_app_instance_id: &str,
+        loading_local_id: i64,
+        plaintext_json: &str,
+        payload: &CloudItemPayloadV1,
+        now: i64,
+    ) -> ItemProcessOutcome {
+        if self
+            .save_pending_fallback_and_advance(
+                account_id,
+                item,
+                origin_app_instance_id,
+                Some(loading_local_id),
+                plaintext_json,
+                payload,
+                now,
+            )
+            .await
+            .is_err()
+        {
+            return ItemProcessOutcome::RetryLater {
+                retry_after_seconds: None,
+            };
+        }
+
+        let dao = Arc::clone(&self.paste_dao);
+        let post_state = tokio::task::spawn_blocking(move || {
+            let live = dao.get_no_delete_paste_data(loading_local_id)?;
+            let deleted = if live.is_none() {
+                dao.get_delete_paste_data(loading_local_id)?.is_some()
+            } else {
+                false
+            };
+            Ok::<_, crosspaste_storage::Error>((live, deleted))
+        })
+        .await
+        .ok()
+        .and_then(Result::ok);
+
+        match post_state {
+            Some((Some(row), _)) if row.paste_state == paste_state::LOADING => {
+                // Bound LAN transfer is genuinely still active.
+            }
+            Some((Some(row), _))
+                if row.paste_state == paste_state::LOADED && !row.is_cloud_original_pending() =>
+            {
+                // LAN completed concurrently before our bind landed: drop fallback immediately.
+                let store = Arc::clone(&self.cloud_sync_store);
+                let acc = account_id.to_owned();
+                let uuid = payload.paste_uuid.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    store.pending_fallbacks().delete(&acc, &uuid)
+                })
+                .await;
+            }
+            Some((None, true)) => {
+                // User soft-deleted the row concurrently: drop fallback and never resurrect.
+                let store = Arc::clone(&self.cloud_sync_store);
+                let acc = account_id.to_owned();
+                let uuid = payload.paste_uuid.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    store.pending_fallbacks().delete(&acc, &uuid)
+                })
+                .await;
+            }
+            Some((None, false)) => {
+                // LAN failed and discarded the LOADING row during our bind window: immediately
+                // trigger cloud blob takeover so the item is not stranded until next wake.
+                if let Some(manager) = self.blob_download_manager.get() {
+                    manager.trigger_takeover_from_failed_lan_receive(
+                        loading_local_id,
+                        Some(&payload.paste_uuid),
+                    );
+                }
+            }
+            _ => {}
+        }
+
+        ItemProcessOutcome::Advanced
     }
 
     async fn finish_advance(&self, account_id: &str, seq: i64, now: i64) -> ItemProcessOutcome {
@@ -1167,6 +1388,179 @@ impl CloudListener {
                 error!(item_id, seq, error = %err, "L0 tombstone worker panicked");
                 Err(err.to_string())
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn persist_inline_thumbnail_preview(
+        &self,
+        account_id: &str,
+        item: &CloudItem,
+        origin_app_instance_id: &str,
+        manifest_json: &str,
+        payload: &CloudItemPayloadV1,
+        thumb_bytes: &[u8],
+        path_provider: &Arc<UserDataPathProvider>,
+        now: i64,
+    ) -> ThumbnailPersistOutcome {
+        let placeholder = PasteData {
+            id: 0,
+            app_instance_id: origin_app_instance_id.to_owned(),
+            paste_appear_item: None,
+            paste_collection: PasteCollection::default(),
+            paste_type: payload.paste_type,
+            source: payload.source.clone(),
+            size: payload.size.max(thumb_bytes.len() as i64),
+            hash: payload.hash.clone(),
+            create_time: now,
+            paste_state: paste_state::LOADING,
+            remote: true,
+            paste_uuid: payload.paste_uuid.clone(),
+            ..PasteData::default()
+        };
+
+        let dao = Arc::clone(&self.paste_dao);
+        let acc = account_id.to_owned();
+        let ph = placeholder.clone();
+        let local_id = match tokio::task::spawn_blocking(move || {
+            dao.prepare_cloud_file_receive_guarded(&acc, &ph)
+        })
+        .await
+        {
+            Ok(Ok(CloudFileReceivePrepare::Prepared { local_id })) => local_id,
+            Ok(Ok(CloudFileReceivePrepare::ReceiveDisabled))
+            | Ok(Ok(CloudFileReceivePrepare::Suppressed(_)))
+            | Ok(Ok(CloudFileReceivePrepare::AlreadyLoaded(_))) => {
+                return ThumbnailPersistOutcome::Skipped;
+            }
+            Ok(Ok(CloudFileReceivePrepare::ConcurrentLanLoading { local_id })) => {
+                return ThumbnailPersistOutcome::DeferredToActiveLan { local_id };
+            }
+            Ok(Err(_)) | Err(_) => return ThumbnailPersistOutcome::FallbackToDirectDownload,
+        };
+
+        let coordinate = PasteCoordinate {
+            id: local_id,
+            app_instance_id: origin_app_instance_id.to_owned(),
+            create_time: now,
+        };
+        let thumb_file_name = thumbnail_file_name_for_bytes(thumb_bytes);
+        let thumb_rel_path =
+            create_paste_relative_path(&coordinate, thumb_file_name).replace('\\', "/");
+        let thumb_abs_path = path_provider
+            .resolve(AppFileType::Image)
+            .join(&thumb_rel_path);
+
+        let write_path = thumb_abs_path.clone();
+        let bytes_owned = thumb_bytes.to_vec();
+        let write_ok = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            if let Some(parent) = write_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&write_path, &bytes_owned)?;
+            Ok(())
+        })
+        .await
+        .ok()
+        .is_some_and(|r| r.is_ok());
+
+        if !write_ok {
+            let mut row = placeholder.clone();
+            row.id = local_id;
+            path_provider.delete_paste_directories(&row);
+            let dao = Arc::clone(&self.paste_dao);
+            let _ = tokio::task::spawn_blocking(move || dao.discard_file_receive(local_id)).await;
+            return ThumbnailPersistOutcome::FallbackToDirectDownload;
+        }
+
+        let image_blob_count = payload
+            .blobs
+            .iter()
+            .filter(|b| b.kind == CloudBlobKind::Image)
+            .count()
+            .max(1);
+        let effective_hash = if payload.hash.is_empty() {
+            codec::hash(thumb_bytes)
+        } else {
+            payload.hash.clone()
+        };
+        let effective_size = payload.size.max(thumb_bytes.len() as i64);
+        let mut tree_map = IndexMap::new();
+        tree_map.insert(
+            thumb_file_name.to_owned(),
+            FileInfoTree::File {
+                size: effective_size,
+                hash: effective_hash.clone(),
+            },
+        );
+        let identifiers = payload
+            .appear_item
+            .as_ref()
+            .map(|i| i.identifiers().to_vec())
+            .unwrap_or_default();
+        let mut images_item = create::files(
+            identifiers,
+            None,
+            vec![thumb_rel_path],
+            tree_map,
+            payload
+                .appear_item
+                .as_ref()
+                .and_then(PasteItem::extra_info)
+                .cloned(),
+        );
+        images_item.count = image_blob_count as i64;
+        images_item.hash = effective_hash.clone();
+        images_item.size = effective_size;
+        let mut appear_item = PasteItem::Images(images_item);
+        appear_item.set_cloud_original_pending(image_blob_count);
+
+        let committed_paste = PasteData {
+            id: local_id,
+            paste_appear_item: Some(appear_item),
+            paste_collection: payload.collection.clone(),
+            size: effective_size,
+            hash: effective_hash,
+            paste_state: paste_state::LOADED,
+            ..placeholder.clone()
+        };
+        let blobs_json = payload
+            .encode_blobs_to_json()
+            .unwrap_or_else(|_| "[]".to_owned());
+        let fallback = CloudPendingFallback {
+            account_id: account_id.to_owned(),
+            paste_uuid: payload.paste_uuid.clone(),
+            local_paste_id: Some(local_id),
+            cloud_item_id: item.item_id.clone(),
+            seq: item.seq,
+            key_id: item.key_id.clone(),
+            origin_app_instance_id: origin_app_instance_id.to_owned(),
+            manifest_json: manifest_json.to_owned(),
+            blobs_json,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let dao = Arc::clone(&self.paste_dao);
+        let acc = account_id.to_owned();
+        let paste_for_db = committed_paste.clone();
+        let committed = tokio::task::spawn_blocking(move || {
+            dao.commit_cloud_thumbnail_preview_and_advance_seq(&acc, &paste_for_db, &fallback, now)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false);
+
+        if committed {
+            ThumbnailPersistOutcome::Committed
+        } else {
+            let mut row = placeholder;
+            row.id = local_id;
+            path_provider.delete_paste_directories(&row);
+            let dao = Arc::clone(&self.paste_dao);
+            let _ = tokio::task::spawn_blocking(move || dao.discard_file_receive(local_id)).await;
+            ThumbnailPersistOutcome::FallbackToDirectDownload
         }
     }
 
@@ -1572,6 +1966,7 @@ mod tests {
             collection: PasteCollection::default(),
             thumbnail_base64: None,
             blobs: Vec::new(),
+            content_revision: None,
         };
         let cipher = encrypt_payload_v1(key.key_bytes(), "acc-1", &payload, item_id, true).unwrap();
         CloudItem {
@@ -2005,6 +2400,7 @@ mod tests {
                         collection: PasteCollection::default(),
                         thumbnail_base64: None,
                         blobs: Vec::new(),
+                        content_revision: None,
                     };
                     let cipher = encrypt_payload_v1(
                         key.key_bytes(),
@@ -2225,6 +2621,7 @@ mod tests {
                 collection: PasteCollection::default(),
                 thumbnail_base64: None,
                 blobs: Vec::new(),
+                content_revision: None,
             };
             let cipher =
                 encrypt_payload_v1(key.key_bytes(), "acc-1", &payload, "uuid-edit-sync", false)
@@ -2405,6 +2802,7 @@ mod tests {
                 collection: PasteCollection::default(),
                 thumbnail_base64: None,
                 blobs: Vec::new(),
+                content_revision: None,
             };
             let cipher = encrypt_payload_v1(
                 key.key_bytes(),
@@ -2668,6 +3066,7 @@ mod tests {
                 collection: PasteCollection::default(),
                 thumbnail_base64: None,
                 blobs: Vec::new(),
+                content_revision: None,
             };
             let cipher =
                 encrypt_payload_v1(key.key_bytes(), "acc-1", &payload, "uuid-fork-wm", false)
@@ -2765,5 +3164,222 @@ mod tests {
             Some(PasteItem::Text(t)) if t.text == "receiver local edit of X2"
         ));
         assert_eq!(clipboard.0.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn suppressed_revision_advanced_inline_update_does_not_advance_clipboard_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_provider = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let store = Arc::new(SqlCloudSyncStore::new(db.clone()));
+        let app_info = create_app_info("app-local".into());
+        let paste_dao = Arc::new(SqlPasteDao::new(
+            app_info.clone(),
+            db.clone(),
+            path_provider.clone(),
+        ));
+        let peers_dao = Arc::new(SqlSyncRuntimeInfoDao::new(db));
+        peers_dao
+            .insert_or_update_sync_info(
+                &crosspaste_core::dto::sync::SyncInfo {
+                    app_info: create_app_info("app-remote".into()),
+                    endpoint_info: crosspaste_core::dto::sync::EndpointInfo {
+                        device_id: "dev-remote".into(),
+                        device_name: "Remote".into(),
+                        platform: Platform {
+                            name: Platform::MACOS.into(),
+                            arch: "arm64".into(),
+                            bit_mode: 64,
+                            version: "15.0".into(),
+                        },
+                        host_info_list: Vec::new(),
+                        port: 9000,
+                    },
+                },
+                None,
+            )
+            .unwrap();
+        let session = CloudSession::new(
+            app_info.clone(),
+            Arc::new(StubAccountClient),
+            CloudDeviceKey::new(Arc::new(SecureKeyPair::generate())),
+            Arc::new(MemSessionStore(Mutex::new(None))),
+            Arc::new(InMemoryCloudContentKeyStore::default()),
+        );
+        assert!(matches!(
+            session
+                .verify_email_code("u@example.com", "ch", "123456")
+                .await,
+            CloudResult::Ok(())
+        ));
+        let clipboard = Arc::new(RecordingClipboard(Mutex::new(Vec::new())));
+        let guard =
+            CloudRemoteIngestGuard::new(session.clone(), paste_dao.clone(), store.clone(), None);
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.sync.enable_auto_pull_write_clipboard = true;
+        let config_manager = Arc::new(crate::config::ConfigManager::for_user_dir(
+            dir.path(),
+            cfg.clone(),
+        ));
+        let remote_ingest = Arc::new(
+            RemotePasteIngest::new(paste_dao.clone(), peers_dao, &cfg)
+                .with_pasteboard(clipboard.clone())
+                .with_guard(guard.clone()),
+        );
+        let key = CloudContentKey::new("k1", CloudContentKey::ALGORITHM_AES_256_GCM, [5u8; 32], 10);
+
+        // Seed an already-LOADED paste with rev=1 ("same body").
+        let mut initial_item = PasteItem::Text(create::text(
+            vec!["text/plain".into()],
+            "same body".into(),
+            None,
+        ));
+        initial_item.set_content_revision(1);
+        paste_dao
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: "app-remote".into(),
+                    remote: true,
+                    paste_type: PasteType::TEXT.code,
+                    source: Some("Notes".into()),
+                    size: initial_item.size(),
+                    hash: initial_item.hash().to_owned(),
+                    paste_appear_item: Some(initial_item),
+                    paste_state: paste_state::LOADED,
+                    paste_uuid: "uuid-same-body".into(),
+                    ..PasteData::default()
+                },
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+
+        let make_inline = |seq: i64, uuid: &str, text: &str, rev: u64| {
+            let mut item =
+                PasteItem::Text(create::text(vec!["text/plain".into()], text.into(), None));
+            item.set_content_revision(rev);
+            let payload = CloudItemPayloadV1 {
+                schema_version: CloudItemPayloadV1::SCHEMA_VERSION,
+                paste_uuid: uuid.into(),
+                paste_type: PasteType::TEXT.code,
+                source: Some("Notes".into()),
+                size: item.size(),
+                hash: item.hash().to_owned(),
+                origin_create_time: 1_700_000_000_000,
+                target_scope: Some(CloudTargetScope::All),
+                appear_item: Some(item),
+                collection: PasteCollection::default(),
+                thumbnail_base64: None,
+                blobs: Vec::new(),
+                content_revision: None,
+            };
+            let cipher =
+                encrypt_payload_v1(key.key_bytes(), "acc-1", &payload, uuid, false).unwrap();
+            CloudItem {
+                item_id: uuid.into(),
+                seq,
+                kind: CloudItemKind::Text,
+                origin_device_id: "dev-remote".into(),
+                origin_app_instance_id: Some("app-remote".into()),
+                key_id: key.key_id.clone(),
+                cipher_size: cipher.len() as i64,
+                inline_cipher: Some(base64_encode(&cipher)),
+                blob_count: 0,
+                created_at: 1_700_000_000,
+                deleted: false,
+            }
+        };
+
+        let pages = vec![
+            // Pass 1: seq=11 has identical content ("same body") with rev=2 -> RevisionAdvanced
+            // (Suppressed, does NOT write clipboard). MUST NOT raise clipboard seq past 10!
+            CloudItemPage {
+                items: vec![make_inline(11, "uuid-same-body", "same body", 2)],
+                next_after: 11,
+                has_more: false,
+            },
+            // Pass 2: seq=12 is a genuinely new text item -> Accepted & written to clipboard.
+            // MUST raise clipboard seq to 12 so seq=10 is now superseded.
+            CloudItemPage {
+                items: vec![make_inline(12, "uuid-brand-new", "new content", 0)],
+                next_after: 12,
+                has_more: false,
+            },
+        ];
+
+        let api = ScriptedListApi::new(pages);
+        let key_mgr = Arc::new(CloudContentKeyManager::new(
+            api.clone(),
+            session.content_key_store().clone(),
+            Some(store.clone()),
+        ));
+        let link = CloudLink::new(session.clone(), api.clone(), CloudLinkConfig::default());
+        let blob_manager = crate::sync::cloud::blob_download::CloudBlobDownloadManager::new(
+            config_manager.clone(),
+            session.clone(),
+            api.clone(),
+            Arc::new(crate::account::HttpCloudBlobTransferClient::new(
+                config_manager.clone(),
+            )),
+            key_mgr.clone(),
+            store.clone(),
+            paste_dao.clone(),
+            remote_ingest.clone(),
+            path_provider.clone(),
+            Arc::new(crate::sync::cloud::state::CloudTransferStateTracker::new()),
+            None,
+            crate::sync::cloud::blob_download::CloudBlobDownloadConfig::default(),
+        );
+        guard.attach_blob_download_manager(blob_manager.clone());
+        let listener = CloudListener::with_clock(
+            app_info,
+            Platform {
+                name: Platform::MACOS.into(),
+                arch: "arm64".into(),
+                bit_mode: 64,
+                version: "15.0".into(),
+            },
+            session,
+            api,
+            link,
+            key_mgr,
+            store,
+            paste_dao.clone(),
+            remote_ingest,
+            None,
+            None,
+            CloudListenerConfig::default(),
+            Arc::new(|| 1_700_000_000_000),
+        );
+        listener.attach_blob_support(blob_manager.clone(), path_provider, config_manager);
+        // Simulate an in-flight file blob download at seq=10 already registered.
+        blob_manager.record_clipboard_eligible_seq("acc-1", 10);
+
+        // Pass 1: RevisionAdvanced inline update at seq=11 is suppressed (no clipboard write).
+        assert_eq!(listener.catch_up_once("acc-1", true).await, 1);
+        assert_eq!(
+            paste_dao
+                .get_loaded_paste_data_by_uuid("uuid-same-body")
+                .unwrap()
+                .unwrap()
+                .content_revision(),
+            2,
+            "Pass 1 must actually decrypt and advance revision via RevisionAdvanced"
+        );
+        assert!(
+            clipboard.0.lock().unwrap().is_empty(),
+            "RevisionAdvanced update must not write to clipboard"
+        );
+        assert!(
+            blob_manager.is_still_latest_for_clipboard("acc-1", 10),
+            "suppressed RevisionAdvanced update at seq=11 must NOT supersede in-flight seq=10"
+        );
+
+        // Pass 2: Genuinely accepted inline item at seq=12 writes to clipboard and advances seq.
+        assert_eq!(listener.catch_up_once("acc-1", true).await, 1);
+        assert_eq!(clipboard.0.lock().unwrap().len(), 1);
+        assert!(
+            !blob_manager.is_still_latest_for_clipboard("acc-1", 10),
+            "accepted clipboard write at seq=12 must supersede older in-flight seq=10"
+        );
     }
 }

@@ -8,6 +8,7 @@
 //!   single HTTP 401 retry
 //! - Account info, active device list, device removal, sign-out, and account deletion
 
+pub mod blob_transfer;
 pub mod client;
 pub mod cloud_link;
 pub mod content_key;
@@ -21,6 +22,12 @@ pub mod sync_api;
 pub mod sync_models;
 pub mod types;
 
+pub use blob_transfer::{
+    BlobCheckpointCallback, BlobProgressCallback, CloudBlobDownloadRequest,
+    CloudBlobTransferClient, CloudBlobUploadRequest, ERROR_CRYPTO_FAILED, ERROR_INTEGRITY_MISMATCH,
+    ERROR_PRESIGNED_EXPIRED, ERROR_RANGE_RESET_REQUIRED, ERROR_SOURCE_MODIFIED,
+    ERROR_STREAM_TRUNCATED, HttpCloudBlobTransferClient,
+};
 pub use client::{
     CLOUD_API_BASE_URL, CLOUD_API_BASE_URL_ENV, CloudAccountClient, HttpCloudAccountClient,
 };

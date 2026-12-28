@@ -469,13 +469,26 @@ impl CloudFailure {
     pub fn is_subscription_required(&self) -> bool {
         self.status == Some(402) || self.code.as_deref() == Some(Self::SUBSCRIPTION_REQUIRED)
     }
+
+    pub fn is_item_too_large(&self) -> bool {
+        self.code.as_deref() == Some(Self::ITEM_TOO_LARGE)
+    }
+
+    pub fn is_quota_exceeded(&self) -> bool {
+        self.code.as_deref() == Some(Self::QUOTA_EXCEEDED)
+            || (self.status == Some(413) && !self.is_item_too_large())
+    }
+
     pub fn is_rate_limited(&self) -> bool {
         self.status == Some(429) || self.code.as_deref() == Some(Self::RATE_LIMITED)
     }
 
     pub fn is_retryable(&self) -> bool {
         match self.status {
-            None => self.code.is_none() || self.code.as_deref() == Some("ws_disconnected"),
+            None => matches!(
+                self.code.as_deref(),
+                None | Some("ws_disconnected") | Some("stream_truncated")
+            ),
             Some(408 | 429 | 500..=599) => true,
             Some(_) => false,
         }

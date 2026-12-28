@@ -1,5 +1,6 @@
 //! Networking, mDNS discovery, pairing v3, LAN sync, file transfer, and HTTP/WS server subsystem.
 
+use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
 
@@ -41,7 +42,7 @@ use crate::routing::paste::PasteRouting;
 use crate::routing::pull::PullRouting;
 use crate::routing::sync::SyncRouting;
 use crate::server::{PasteServer, server_module};
-use crate::sync::cloud::CloudSyncOutboundBridge;
+use crate::sync::cloud::{CloudEnqueueOutcome, CloudSyncOutboundBridge};
 use crate::sync::file_push_service::{FilePushService, FileSendOutcome};
 use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::paste_pull_trigger::PastePullTrigger;
@@ -283,6 +284,7 @@ pub(super) struct SyncSubsystem {
         tokio::task::JoinHandle<()>,
     )>,
     pub(super) paste_sync: Arc<PasteSyncService>,
+    cloud_bridge: Arc<dyn CloudSyncOutboundBridge>,
     pub(super) sync_queue: Option<tokio::sync::mpsc::UnboundedReceiver<SyncJob>>,
     sync_worker: Option<tokio::task::JoinHandle<()>>,
     push_sweep: Option<(
@@ -342,7 +344,7 @@ impl SyncSubsystem {
         .with_open_graph(paste.open_graph_scheduler.clone())
         .with_file_push(core.file_push_service.clone())
         .with_remote_ingest(remote_ingest.clone())
-        .with_cloud_bridge(cloud_bridge);
+        .with_cloud_bridge(cloud_bridge.clone());
         if let Some(pasteboard) = &paste.pasteboard_service {
             paste_sync = paste_sync.with_pasteboard(pasteboard.clone());
         }
@@ -474,6 +476,7 @@ impl SyncSubsystem {
             ws_inbound_paste_rx: Some(core.ws_inbound_paste_rx),
             ws_paste_dispatcher: None,
             paste_sync,
+            cloud_bridge,
             sync_queue: Some(core.sync_queue),
             sync_worker: None,
             push_sweep: None,
@@ -512,6 +515,7 @@ pub struct PasteSender {
     paste_dao: Arc<SqlPasteDao>,
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
     file_push_service: Arc<FilePushService>,
+    cloud_bridge: Option<Arc<dyn CloudSyncOutboundBridge>>,
 }
 
 impl PasteSender {
@@ -537,26 +541,132 @@ impl PasteSender {
         .map_err(|error| ClientApiError::with_code(Code::UNKNOWN_ERROR, error.to_string()))?;
         // Explicit manual sync ("Sync to" / CLI send-file / MCP sync_paste_to_device) overrides
         // auto-sync content-type and file-size settings (`#5472`) while preserving per-device
-        // `allow_send` and `CONNECTED` checks via `SyncTargetPlanner`.
+        // `allow_send` and `CONNECTED` checks via `SyncTargetPlanner`, falling back to CrossPaste
+        // Cloud when the peer is cloud-only, offline on LAN, or LAN push fails with a non-policy
+        // error.
         let selection = TargetSelection::explicit_or_none([peer.to_owned()]);
-        let planned = SyncTargetPlanner::plan_manual_send(
+        let mut disallowed = HashSet::new();
+        if info.as_ref().is_some_and(|peer_info| !peer_info.allow_send) {
+            disallowed.insert(peer.to_owned());
+        }
+        match SyncTargetPlanner::plan_manual_send(
             &self.local_id,
             paste.as_ref(),
             info.as_ref(),
             &selection,
             ManualSendKind::File,
-        )
-        .map_err(|code| ClientApiError::with_code(code, code.name()))?;
-        let address = planned.http_address.ok_or_else(|| {
-            ClientApiError::with_code(
-                Code::CANT_GET_SYNC_ADDRESS,
-                "Device has no connected address",
-            )
-        })?;
-        self.file_push_service
-            .push_files(planned.paste.clone(), peer, &address)
-            .await
+        ) {
+            Ok(planned) => {
+                if let Some(address) = planned.http_address {
+                    match self
+                        .file_push_service
+                        .push_files(planned.paste.clone(), peer, &address)
+                        .await
+                    {
+                        Ok(outcome) => Ok(outcome),
+                        Err(lan_error) => {
+                            if !is_file_policy_rejection_for_cloud_fallback(&lan_error)
+                                && let Some(cloud_bridge) = self.cloud_bridge.as_ref()
+                            {
+                                let failed = HashSet::from([peer.to_owned()]);
+                                match cloud_bridge
+                                    .on_lan_delivery_failed(
+                                        planned.paste,
+                                        &selection,
+                                        &failed,
+                                        true,
+                                        &disallowed,
+                                    )
+                                    .await
+                                {
+                                    CloudEnqueueOutcome::Enqueued => {
+                                        return Ok(FileSendOutcome::Pushed);
+                                    }
+                                    CloudEnqueueOutcome::PayloadTooLarge => {
+                                        return Err(cloud_file_payload_too_large_error(
+                                            planned.paste,
+                                        ));
+                                    }
+                                    CloudEnqueueOutcome::NotApplicable => {}
+                                }
+                            }
+                            Err(lan_error)
+                        }
+                    }
+                } else {
+                    if let Some(cloud_bridge) = self.cloud_bridge.as_ref() {
+                        match cloud_bridge
+                            .on_local_sync_planned(
+                                planned.paste,
+                                &selection,
+                                &HashSet::new(),
+                                true,
+                                &disallowed,
+                            )
+                            .await
+                        {
+                            CloudEnqueueOutcome::Enqueued => return Ok(FileSendOutcome::Pushed),
+                            CloudEnqueueOutcome::PayloadTooLarge => {
+                                return Err(cloud_file_payload_too_large_error(planned.paste));
+                            }
+                            CloudEnqueueOutcome::NotApplicable => {}
+                        }
+                    }
+                    Err(ClientApiError::with_code(
+                        Code::CANT_GET_SYNC_ADDRESS,
+                        "Device has no connected address",
+                    ))
+                }
+            }
+            Err(code)
+                if (code == Code::NOT_FOUND_APP_INSTANCE_ID
+                    || code == Code::CANT_GET_SYNC_ADDRESS)
+                    && !disallowed.contains(peer) =>
+            {
+                if let (Some(paste), Some(cloud_bridge)) =
+                    (paste.as_ref(), self.cloud_bridge.as_ref())
+                    && !paste.remote
+                    && paste.app_instance_id == self.local_id
+                    && paste.is_file_type()
+                {
+                    match cloud_bridge
+                        .on_local_sync_planned(
+                            paste,
+                            &selection,
+                            &HashSet::new(),
+                            true,
+                            &disallowed,
+                        )
+                        .await
+                    {
+                        CloudEnqueueOutcome::Enqueued => return Ok(FileSendOutcome::Pushed),
+                        CloudEnqueueOutcome::PayloadTooLarge => {
+                            return Err(cloud_file_payload_too_large_error(paste));
+                        }
+                        CloudEnqueueOutcome::NotApplicable => {}
+                    }
+                }
+                Err(ClientApiError::with_code(code, code.name()))
+            }
+            Err(code) => Err(ClientApiError::with_code(code, code.name())),
+        }
     }
+}
+
+fn is_file_policy_rejection_for_cloud_fallback(error: &ClientApiError) -> bool {
+    error.error_code().is_some_and(|code| {
+        code == Code::SYNC_NOT_ALLOW_SEND_BY_USER.code()
+            || code == Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER.code()
+            || code == Code::SYNC_PASTE_REJECTED_BY_PEER.code()
+    })
+}
+
+fn cloud_file_payload_too_large_error(paste: &crosspaste_core::paste::PasteData) -> ClientApiError {
+    let message = match paste.paste_type() {
+        crosspaste_core::paste::PasteType::IMAGE => "Image exceeds the 25 MiB cloud sync limit",
+        _ => "File exceeds the 100 MiB cloud sync limit",
+    };
+    ClientApiError::with_code(Code::SYNC_PASTE_ERROR, message)
 }
 
 impl SyncSubsystem {
@@ -567,6 +677,7 @@ impl SyncSubsystem {
             paste_dao: storage.paste_dao.clone(),
             sync_runtime_info_dao: storage.sync_runtime_info_dao.clone(),
             file_push_service: self.file_push_service.clone(),
+            cloud_bridge: Some(self.cloud_bridge.clone()),
         }
     }
 

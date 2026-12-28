@@ -173,6 +173,14 @@ impl PasteData {
         matches!(self.paste_type(), PasteType::FILE | PasteType::IMAGE)
     }
 
+    /// Returns `true` when this paste currently shows a cloud inline thumbnail preview while
+    /// full-resolution originals remain in R2 (`extraInfo.cloudOriginalPending == true`).
+    pub fn is_cloud_original_pending(&self) -> bool {
+        self.paste_appear_item
+            .as_ref()
+            .is_some_and(PasteItem::is_cloud_original_pending)
+    }
+
     /// Monotonic in-place edit revision carried on `pasteAppearItem.extraInfo.contentRevision`.
     pub fn content_revision(&self) -> u64 {
         self.paste_appear_item

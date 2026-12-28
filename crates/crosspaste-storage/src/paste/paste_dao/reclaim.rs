@@ -670,7 +670,11 @@ LIMIT ?3",
             return Ok(());
         };
         plan.execute(&paste_data, &self.user_data_path_provider);
-        delete_paste_row(&mut self.database.write_connection(), id)?;
+        delete_paste_row(
+            &mut self.database.write_connection(),
+            id,
+            paste_data.is_cloud_original_pending(),
+        )?;
         if let Some(cache) = reclaim_cache {
             cache.entries.remove(&id);
         }
@@ -678,7 +682,7 @@ LIMIT ?3",
     }
 }
 
-fn delete_paste_row(conn: &mut Connection, id: i64) -> Result<()> {
+fn delete_paste_row(conn: &mut Connection, id: i64, is_cloud_original_pending: bool) -> Result<()> {
     let tx = immediate(conn)?;
     let still_deleted: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState = ?2)",
@@ -686,6 +690,21 @@ fn delete_paste_row(conn: &mut Connection, id: i64) -> Result<()> {
         |row| row.get(0),
     )?;
     if still_deleted {
+        if is_cloud_original_pending {
+            // Reclaiming a cut/expired cloud thumbnail preview also drops its pending fallback.
+            tx.execute(
+                "DELETE FROM CloudPendingFallbackEntity WHERE localPasteId = ?1",
+                [id],
+            )?;
+        } else {
+            // User-deleted rows already removed their fallback in `mark_deleted_and_queue_tasks`.
+            // If `CleanService` reclaims a startup-interrupted legacy LAN `LOADING` row before
+            // cloud recovery runs, detach `localPasteId` so cloud takeover remains intact.
+            tx.execute(
+                "UPDATE CloudPendingFallbackEntity SET localPasteId = NULL WHERE localPasteId = ?1",
+                [id],
+            )?;
+        }
         tx.execute("DELETE FROM PasteTagEntity WHERE pasteId IN (?1)", [id])?;
         tx.execute("DELETE FROM PasteDataEntity\nWHERE id IN (?1)", [id])?;
     }
@@ -699,8 +718,38 @@ fn mark_deleted_and_queue_tasks(
 ) -> Result<Vec<i64>> {
     if settle_receipts {
         settle_deleted_receipts(conn, ids)?;
+        clear_cloud_fallbacks_for_deleted_rows(conn, ids)?;
     }
     mark_deleted_and_queue_delete_tasks(conn, ids)
+}
+
+/// Removes `CloudPendingFallbackEntity` entries owned by user-deleted/expired rows so toggling
+/// cloud sync off, deleting a thumbnail preview, and re-enabling cloud sync can never resurrect it.
+fn clear_cloud_fallbacks_for_deleted_rows(conn: &Connection, ids: &[i64]) -> Result<()> {
+    for &id in ids {
+        let uuid: Option<String> = conn
+            .query_row(
+                "SELECT pasteUuid FROM PasteDataEntity WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        conn.execute(
+            "DELETE FROM CloudPendingFallbackEntity WHERE localPasteId = ?1",
+            [id],
+        )?;
+        if let Some(uuid) = uuid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !PasteData::is_legacy_synthesized_paste_uuid(s))
+        {
+            conn.execute(
+                "DELETE FROM CloudPendingFallbackEntity WHERE pasteUuid = ?1",
+                [uuid],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn pending_delayed_delete_deadlines(

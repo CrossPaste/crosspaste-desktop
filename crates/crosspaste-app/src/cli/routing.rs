@@ -322,34 +322,46 @@ async fn handle_paste_image(
     let max_height = query.max_height.unwrap_or(MAX_BOX_PX);
 
     let dao = state.paste_dao.clone();
-    let path_provider = state.user_data_path_provider.clone();
-    let resolved_path = tokio::task::spawn_blocking(move || {
-        let Some(paste) = dao.get_no_delete_paste_data(id)? else {
-            return Ok::<_, crosspaste_storage::Error>(Err((
-                StatusCode::NOT_FOUND,
-                format!("Paste #{id} not found."),
-            )));
-        };
-        let path = paste
-            .paste_appear_item
-            .as_ref()
-            .filter(|it| matches!(it, PasteItem::Files(_) | PasteItem::Images(_)))
-            .and_then(|it| get_file_paths(it, &path_provider).into_iter().nth(index));
-        match path {
-            Some(path) => Ok(Ok(path)),
-            None => Ok(Err((
-                StatusCode::NOT_FOUND,
-                format!("Paste #{id} has no stored file at index {index}."),
-            ))),
-        }
-    })
-    .await;
-
-    let path = match resolved_path {
-        Ok(Ok(Ok(path))) => path,
-        Ok(Ok(Err((status, message)))) => return msg(status, message),
+    let paste = match tokio::task::spawn_blocking(move || dao.get_no_delete_paste_data(id)).await {
+        Ok(Ok(Some(paste))) => paste,
+        Ok(Ok(None)) => return msg(StatusCode::NOT_FOUND, format!("Paste #{id} not found.")),
         Ok(Err(err)) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         Err(err) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    let paste = if paste.is_cloud_original_pending() {
+        let Some(bridge) = state.cloud_bridge.as_ref() else {
+            return msg(
+                StatusCode::BAD_GATEWAY,
+                format!("Failed to download original cloud image for paste #{id}."),
+            );
+        };
+        match bridge.ensure_original_image_loaded(&paste).await {
+            Some(upgraded) => upgraded,
+            None => {
+                return msg(
+                    StatusCode::BAD_GATEWAY,
+                    format!("Failed to download original cloud image for paste #{id}."),
+                );
+            }
+        }
+    } else {
+        paste
+    };
+
+    let path_provider = state.user_data_path_provider.clone();
+    let path = match paste
+        .paste_appear_item
+        .as_ref()
+        .filter(|it| matches!(it, PasteItem::Files(_) | PasteItem::Images(_)))
+        .and_then(|it| get_file_paths(it, &path_provider).into_iter().nth(index))
+    {
+        Some(path) => path,
+        None => {
+            return msg(
+                StatusCode::NOT_FOUND,
+                format!("Paste #{id} has no stored file at index {index}."),
+            );
+        }
     };
 
     let Ok(_permit) = state.image_transcode_semaphore.acquire().await else {
@@ -412,6 +424,25 @@ async fn handle_paste_copy(
         Ok(Ok(None)) => return msg(StatusCode::NOT_FOUND, format!("Paste #{id} not found.")),
         Ok(Err(err)) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         Err(err) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    let paste = if paste.is_cloud_original_pending() {
+        let Some(bridge) = state.cloud_bridge.as_ref() else {
+            return msg(
+                StatusCode::BAD_GATEWAY,
+                format!("Failed to download original cloud image for paste #{id}."),
+            );
+        };
+        match bridge.ensure_original_image_loaded(&paste).await {
+            Some(upgraded) => upgraded,
+            None => {
+                return msg(
+                    StatusCode::BAD_GATEWAY,
+                    format!("Failed to download original cloud image for paste #{id}."),
+                );
+            }
+        }
+    } else {
+        paste
     };
 
     let Some(pasteboard) = &state.pasteboard_service else {
