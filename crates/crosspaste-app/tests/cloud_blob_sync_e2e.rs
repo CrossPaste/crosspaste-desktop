@@ -647,7 +647,6 @@ async fn api_get_account(
     if state.bearer_device_id(&headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    state.patch_manifest_calls.fetch_add(1, Ordering::SeqCst);
     let plan = state.plan.lock().unwrap().clone();
     Json(json!({
         "accountId": state.account_id,
@@ -672,7 +671,6 @@ async fn api_get_content_key(
     if state.bearer_device_id(&headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    state.patch_manifest_calls.fetch_add(1, Ordering::SeqCst);
     Json(json!({
         "keyId": state.key_id,
         "key": base64_encode(&state.content_key),
@@ -894,7 +892,6 @@ async fn api_complete_item(
     if state.bearer_device_id(&headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    state.patch_manifest_calls.fetch_add(1, Ordering::SeqCst);
     state.complete_item_calls.fetch_add(1, Ordering::SeqCst);
 
     let mut items = state.items.lock().unwrap();
@@ -955,7 +952,6 @@ async fn api_item_downloads(
     if state.bearer_device_id(&headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    state.patch_manifest_calls.fetch_add(1, Ordering::SeqCst);
     state.downloads_api_calls.fetch_add(1, Ordering::SeqCst);
 
     let items = state.items.lock().unwrap();
@@ -1003,7 +999,6 @@ async fn api_list_items(
     if state.bearer_device_id(&headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    state.patch_manifest_calls.fetch_add(1, Ordering::SeqCst);
     let after = query.after.unwrap_or(0);
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let mut ready_items: Vec<MockCloudItemRecord> = state
@@ -1038,7 +1033,6 @@ async fn api_get_item(
     if state.bearer_device_id(&headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    state.patch_manifest_calls.fetch_add(1, Ordering::SeqCst);
     let items = state.items.lock().unwrap();
     let Some(item) = items.get(&item_id).filter(|it| it.ready) else {
         return (

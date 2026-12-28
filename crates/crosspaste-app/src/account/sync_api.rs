@@ -23,7 +23,8 @@ use crosspaste_core::cloud::CloudTargetScope;
 use crosspaste_core::codec::{base64_decode, base64_encode};
 use crosspaste_core::paste::PasteItem;
 use crosspaste_crypto::cloud_envelope::{
-    CloudItemPayloadV1, MAX_INLINE_CIPHER_BYTES, decrypt_payload_v1, encrypt_payload_v1,
+    CloudBlobKind, CloudItemPayloadV1, CloudLargePayloadBodyV1, MAX_INLINE_CIPHER_BYTES,
+    compute_sha256_hex_and_size, decrypt_payload_v1, encrypt_payload_v1,
 };
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -302,11 +303,44 @@ where
             .and_then(|s| s.appear_item.as_ref())
             .map_or(0, PasteItem::content_revision);
         let rev_changed = current_payload.appear_item.is_some() && local_rev > current_rev;
+        // For PAYLOAD-backed non-file items (`appear_item == None`, body stored in R2 blob),
+        // compare the serialized `CloudLargePayloadBodyV1` SHA-256 against the descriptor so an
+        // in-place edit that leaves the primary hash unchanged (e.g. stripping Office native
+        // formats from HTML and reverting the markup) never reuses the stale PAYLOAD blob.
+        let payload_blob_changed = local_snapshot.is_some_and(|local| {
+            let Some(payload_blob) = current_payload
+                .blobs
+                .iter()
+                .find(|blob| blob.kind == CloudBlobKind::Payload)
+            else {
+                return false;
+            };
+            let Some(appear_item) = local.appear_item.clone() else {
+                return false;
+            };
+            let encoded = CloudLargePayloadBodyV1 {
+                schema_version: CloudItemPayloadV1::SCHEMA_VERSION,
+                appear_item,
+                collection: local.collection.clone(),
+            }
+            .encode_to_json();
+            match encoded {
+                Ok(json) => {
+                    let mut cursor = std::io::Cursor::new(json.as_bytes());
+                    match compute_sha256_hex_and_size(&mut cursor) {
+                        Ok((sha256, _)) => !sha256.eq_ignore_ascii_case(&payload_blob.sha256),
+                        Err(_) => true,
+                    }
+                }
+                Err(_) => true,
+            }
+        });
         let content_changed = local_snapshot.is_some_and(|local| {
             current_payload.paste_type != local.paste_type
                 || current_payload.hash != local.hash
                 || html_bg_changed
                 || rev_changed
+                || payload_blob_changed
         });
         let merged_payload = if content_changed {
             let mut next = local_snapshot
@@ -1782,6 +1816,237 @@ mod tests {
                 );
             }
             other => panic!("expected Updated on content edit, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn expand_item_target_scope_detects_payload_blob_changes_even_with_same_primary_hash() {
+        use crosspaste_core::paste::{PasteCollection, PasteType, create};
+        use crosspaste_crypto::cloud_envelope::{CloudBlobDescriptor, DEFAULT_CHUNK_SIZE_BYTES};
+
+        let key = test_key();
+        let uuid = "uuid-payload-same-hash";
+        let mut orig_html = PasteItem::Html(create::html(
+            vec!["text/html".into()],
+            "<p>table</p>".into(),
+            None,
+        ));
+        orig_html.set_content_revision(1);
+        let orig_hash = orig_html.hash().to_owned();
+        let rich_collection = PasteCollection {
+            paste_items: vec![PasteItem::Text(create::text(
+                vec!["com.microsoft.Word".into()],
+                "O".repeat(70 * 1024),
+                None,
+            ))],
+        };
+
+        let orig_body_json = CloudLargePayloadBodyV1 {
+            schema_version: CloudItemPayloadV1::SCHEMA_VERSION,
+            appear_item: orig_html.clone(),
+            collection: rich_collection.clone(),
+        }
+        .encode_to_json()
+        .unwrap();
+        let mut cursor = std::io::Cursor::new(orig_body_json.as_bytes());
+        let (orig_sha256, orig_plain_size) = compute_sha256_hex_and_size(&mut cursor).unwrap();
+        let payload_blob = CloudBlobDescriptor {
+            idx: 0,
+            file_name: "payload.json".into(),
+            relative_path: None,
+            size: orig_plain_size as i64,
+            sha256: orig_sha256,
+            mime_type: Some("application/json".into()),
+            kind: CloudBlobKind::Payload,
+            chunk_size: DEFAULT_CHUNK_SIZE_BYTES,
+        };
+        let remote_manifest = CloudItemPayloadV1 {
+            schema_version: CloudItemPayloadV1::SCHEMA_VERSION,
+            paste_uuid: uuid.into(),
+            paste_type: PasteType::HTML.code,
+            source: Some("Excel".into()),
+            size: orig_plain_size as i64,
+            hash: orig_hash.clone(),
+            origin_create_time: 1_700_000_000_000,
+            target_scope: Some(CloudTargetScope::include_devices(["dev-b"])),
+            appear_item: None,
+            collection: PasteCollection::default(),
+            thumbnail_base64: None,
+            blobs: vec![payload_blob.clone()],
+        };
+
+        // 1. Unchanged PAYLOAD-backed item (with content_revision = 1) sent to another device
+        //    MUST match SHA-256, preserve the PAYLOAD blob, and merge targetScope {dev-b, dev-c}.
+        let unchanged_local = CloudItemPayloadV1 {
+            appear_item: Some(orig_html.clone()),
+            collection: rich_collection,
+            blobs: Vec::new(),
+            ..remote_manifest.clone()
+        };
+        let api_same = ScriptedSyncApi::new(
+            vec![CloudResult::Ok(make_cloud_item(
+                &key,
+                "acc-1",
+                10,
+                &remote_manifest,
+            ))],
+            vec![CloudResult::Ok(CloudManifestPatchResponse {
+                item_id: uuid.into(),
+                seq: 11,
+            })],
+        );
+        let same_res = expand_item_target_scope(
+            &api_same,
+            "acc-1",
+            uuid,
+            &CloudTargetScope::include_devices(["dev-c"]),
+            {
+                let key = key.clone();
+                move |_| {
+                    let key = key.clone();
+                    async move { ContentKeyResolution::Ready(key) }
+                }
+            },
+            {
+                let key = key.clone();
+                move || {
+                    let key = key.clone();
+                    async move { ContentKeyResolution::Ready(key) }
+                }
+            },
+            3,
+            Some(&unchanged_local),
+        )
+        .await;
+        match same_res {
+            CloudManifestMergeResult::Updated { payload, .. } => {
+                assert_eq!(payload.blobs, vec![payload_blob]);
+                assert!(payload.appear_item.is_none());
+                assert_eq!(
+                    payload.effective_target_scope(),
+                    &CloudTargetScope::include_devices(["dev-b", "dev-c"])
+                );
+            }
+            other => panic!("expected Updated preserving PAYLOAD blob, got {other:?}"),
+        }
+
+        // 2. Editor strips nativeFormats and bumps content_revision while primary HTML markup
+        //    (and therefore `hash`) reverts to the original value: SHA-256 differs, so the stale
+        //    PAYLOAD blob MUST NOT be reused; the small edited snapshot replaces it inline.
+        let mut stripped_html = orig_html;
+        stripped_html.set_content_revision(2);
+        assert_eq!(stripped_html.hash(), orig_hash);
+        let stripped_local = CloudItemPayloadV1 {
+            appear_item: Some(stripped_html),
+            collection: PasteCollection::default(),
+            blobs: Vec::new(),
+            size: 12,
+            ..remote_manifest.clone()
+        };
+        let api_stripped = ScriptedSyncApi::new(
+            vec![CloudResult::Ok(make_cloud_item(
+                &key,
+                "acc-1",
+                11,
+                &remote_manifest,
+            ))],
+            vec![CloudResult::Ok(CloudManifestPatchResponse {
+                item_id: uuid.into(),
+                seq: 12,
+            })],
+        );
+        let stripped_res = expand_item_target_scope(
+            &api_stripped,
+            "acc-1",
+            uuid,
+            &CloudTargetScope::include_devices(["dev-c"]),
+            {
+                let key = key.clone();
+                move |_| {
+                    let key = key.clone();
+                    async move { ContentKeyResolution::Ready(key) }
+                }
+            },
+            {
+                let key = key.clone();
+                move || {
+                    let key = key.clone();
+                    async move { ContentKeyResolution::Ready(key) }
+                }
+            },
+            3,
+            Some(&stripped_local),
+        )
+        .await;
+        match stripped_res {
+            CloudManifestMergeResult::Updated { payload, .. } => {
+                assert!(
+                    payload.blobs.is_empty(),
+                    "edited item must not retain stale PAYLOAD blob with stripped nativeFormats"
+                );
+                assert!(payload.appear_item.is_some());
+                assert_eq!(
+                    payload.effective_target_scope(),
+                    &CloudTargetScope::include_devices(["dev-c"])
+                );
+            }
+            other => panic!("expected Updated replacing stale PAYLOAD blob, got {other:?}"),
+        }
+
+        // 3. Edited PAYLOAD-backed item that is still > 64 KiB fails cleanly with
+        //    `inline_cipher_too_large` instead of reusing the stale PAYLOAD blob.
+        let still_huge_collection = PasteCollection {
+            paste_items: vec![PasteItem::Text(create::text(
+                vec!["com.microsoft.Word".into()],
+                "M".repeat(70 * 1024),
+                None,
+            ))],
+        };
+        let still_huge_local = CloudItemPayloadV1 {
+            appear_item: stripped_local.appear_item.clone(),
+            collection: still_huge_collection,
+            blobs: Vec::new(),
+            ..remote_manifest.clone()
+        };
+        let api_huge = ScriptedSyncApi::new(
+            vec![CloudResult::Ok(make_cloud_item(
+                &key,
+                "acc-1",
+                12,
+                &remote_manifest,
+            ))],
+            vec![],
+        );
+        let huge_res = expand_item_target_scope(
+            &api_huge,
+            "acc-1",
+            uuid,
+            &CloudTargetScope::include_devices(["dev-c"]),
+            {
+                let key = key.clone();
+                move |_| {
+                    let key = key.clone();
+                    async move { ContentKeyResolution::Ready(key) }
+                }
+            },
+            {
+                let key = key.clone();
+                move || {
+                    let key = key.clone();
+                    async move { ContentKeyResolution::Ready(key) }
+                }
+            },
+            3,
+            Some(&still_huge_local),
+        )
+        .await;
+        match huge_res {
+            CloudManifestMergeResult::Failed(failure) => {
+                assert_eq!(failure.code.as_deref(), Some("inline_cipher_too_large"));
+            }
+            other => panic!(
+                "expected Failed(inline_cipher_too_large) for >64 KiB edited PAYLOAD item, got {other:?}"
+            ),
         }
     }
 }
