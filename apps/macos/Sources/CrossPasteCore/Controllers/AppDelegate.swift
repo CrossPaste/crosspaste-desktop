@@ -871,51 +871,35 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate,
         let pasteKeys = shortcutsStore.keys(for: .paste)
         let pasteSpec = MacShortcutKeyMapper.cgEventSpec(for: pasteKeys)
             ?? (keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
-        let targetBundleIdentifier = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        let checker = accessibilityPermissionChecker
-        let dispatcher = pasteKeystrokeDispatcher
 
-        ClipboardWriteQueue.shared.async { [weak self] in
-            do {
-                let outcome = try host.prepareShortcutPaste(kind: kind)
-                guard let outcome, outcome.writtenToClipboard else {
-                    Task { @MainActor [weak self] in
-                        self?.isShortcutPasteInFlight = false
-                    }
-                    return
-                }
-
-                let isTrusted = checker.isAccessibilityTrusted(
-                    forTargetBundleIdentifier: targetBundleIdentifier
-                )
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    defer { self.isShortcutPasteInFlight = false }
-                    guard outcome.readyToPaste, isTrusted else {
-                        let shortcut = self.shortcutsStore.pasteShortcutDisplayString
-                        let message = self.localeStore.t(
-                            "paste_manually_required",
-                            ["shortcut": shortcut]
-                        )
-                        self.fallbackHUD.show(message: message)
-                        return
-                    }
-
-                    // Wait for the user's held shortcut modifiers to release before injecting
-                    // the paste keystroke (matching Kotlin `awaitShortcutReleased`).
-                    await ShortcutKeyReleaseWaiter.waitUntilModifiersReleased()
-                    self.hotKeyManager?.suppressTemporarily(for: 0.25)
-                    dispatcher.sendPasteKeystroke(keyCode: pasteSpec.keyCode, flags: pasteSpec.flags)
-                }
-            } catch {
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.isShortcutPasteInFlight = false
+        PasteActionController.executeGlobalShortcutPaste(
+            kind: kind,
+            host: host,
+            pasteSpec: pasteSpec,
+            permissionChecker: accessibilityPermissionChecker,
+            keystrokeDispatcher: pasteKeystrokeDispatcher,
+            onBeforeSendKeystroke: { [weak self] in
+                self?.hotKeyManager?.suppressTemporarily(for: 0.25)
+            },
+            onComplete: { [weak self] result in
+                guard let self else { return }
+                self.isShortcutPasteInFlight = false
+                switch result {
+                case .noOp, .pastedAutomatically:
+                    break
+                case .copiedManualPasteRequired:
+                    let shortcut = self.shortcutsStore.pasteShortcutDisplayString
+                    let message = self.localeStore.t(
+                        "paste_manually_required",
+                        ["shortcut": shortcut]
+                    )
+                    self.fallbackHUD.show(message: message)
+                case .failed:
                     let message = self.localeStore.t("copy_failed")
                     self.fallbackHUD.show(message: message)
                 }
             }
-        }
+        )
     }
 
     private func setupSignalHandlers() {

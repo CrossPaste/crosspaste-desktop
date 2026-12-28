@@ -352,16 +352,24 @@ final class PastePanelAndTrayTests: XCTestCase {
         // one app allowed), Safari is allowed, and Terminal / unbundled processes are disallowed.
         let perAppChecker = PerTargetAccessibilityChecker(allowedBundleIds: ["com.apple.Safari"])
         let localeStore = LocaleStore(initialLocale: "en")
-        let host = PastePanelProbeHost()
+        let host = PastePanelProbeHost(
+            shortcutPasteOutcome: PasteWriteOutcome(
+                pasteId: 301,
+                writtenToClipboard: true,
+                readyToPaste: true
+            )
+        )
         let item = makeCard(id: 301, kind: .text, preview: "Scoped paste")
 
         // 1. PastePanelStore: allowed frontmost app pastes automatically.
+        let safariApp = FrontmostApplicationIdentity(processIdentifier: 101, bundleIdentifier: "com.apple.Safari")
+        let terminalApp = FrontmostApplicationIdentity(processIdentifier: 202, bundleIdentifier: "com.apple.Terminal")
         let allowedSpy = RecordingPasteKeystrokeDispatcher()
         let allowedStore = PastePanelStore(
             localeStore: localeStore,
             permissionChecker: perAppChecker,
             keystrokeDispatcher: allowedSpy,
-            frontmostBundleIdentifierProvider: { "com.apple.Safari" },
+            frontmostApplicationProvider: { safariApp },
             repeatPressGuardNanoseconds: 0
         )
         allowedStore.attachHostForTesting(host)
@@ -379,7 +387,7 @@ final class PastePanelAndTrayTests: XCTestCase {
             localeStore: localeStore,
             permissionChecker: perAppChecker,
             keystrokeDispatcher: deniedSpy,
-            frontmostBundleIdentifierProvider: { "com.apple.Terminal" },
+            frontmostApplicationProvider: { terminalApp },
             repeatPressGuardNanoseconds: 0
         )
         deniedStore.attachHostForTesting(host)
@@ -391,7 +399,82 @@ final class PastePanelAndTrayTests: XCTestCase {
         await fulfillment(of: [deniedExp], timeout: 2.0)
         XCTAssertEqual(deniedSpy.commandVCount, 0)
 
-        // 3. PasteActionController: enforces targetBundleIdentifier for allowed vs disallowed/nil targets.
+        // 3. PastePanelStore: focus switches from allowed Safari to disallowed Terminal during
+        // async clipboard write -> must skip synthetic keystroke and surface manual-paste toast.
+        let switchNotifications = NotificationStore()
+        let switchedPanelSpy = RecordingPasteKeystrokeDispatcher()
+        var panelFrontmostCalls = 0
+        let switchedStore = PastePanelStore(
+            localeStore: localeStore,
+            notificationStore: switchNotifications,
+            permissionChecker: perAppChecker,
+            keystrokeDispatcher: switchedPanelSpy,
+            frontmostApplicationProvider: {
+                panelFrontmostCalls += 1
+                return panelFrontmostCalls == 1 ? safariApp : terminalApp
+            },
+            repeatPressGuardNanoseconds: 0
+        )
+        switchedStore.attachHostForTesting(host)
+        let switchedPanelExp = expectation(description: "paste panel degrades on focus switch")
+        switchedStore.paste(item: item) { outcome in
+            XCTAssertEqual(outcome, .copiedManualPasteRequired(pasteId: 301))
+            switchedPanelExp.fulfill()
+        }
+        await fulfillment(of: [switchedPanelExp], timeout: 2.0)
+        XCTAssertEqual(switchedPanelSpy.commandVCount, 0)
+        XCTAssertEqual(switchNotifications.activeToasts.count, 1)
+
+        // 4. Global shortcut paste: focus switches from allowed Safari to disallowed Terminal
+        // while waiting for shortcut modifiers to release -> skips keystroke & returns manual fallback.
+        let globalSpy = RecordingPasteKeystrokeDispatcher()
+        var activeGlobalTarget: FrontmostApplicationIdentity? = safariApp
+        var globalSuppressCount = 0
+        let globalSwitchedExp = expectation(description: "global shortcut paste degrades on focus switch")
+        PasteActionController.executeGlobalShortcutPaste(
+            kind: .plainText,
+            host: host,
+            pasteSpec: (keyCode: 9, flags: .maskCommand),
+            permissionChecker: perAppChecker,
+            keystrokeDispatcher: globalSpy,
+            frontmostApplicationProvider: { activeGlobalTarget },
+            waitForModifiersRelease: {
+                await MainActor.run {
+                    activeGlobalTarget = terminalApp
+                }
+            },
+            onBeforeSendKeystroke: { globalSuppressCount += 1 },
+            onComplete: { result in
+                XCTAssertEqual(result, .copiedManualPasteRequired)
+                globalSwitchedExp.fulfill()
+            }
+        )
+        await fulfillment(of: [globalSwitchedExp], timeout: 2.0)
+        XCTAssertEqual(globalSpy.commandVCount, 0)
+        XCTAssertEqual(globalSuppressCount, 0)
+
+        // 5. Global shortcut paste: stays on allowed Safari -> dispatches synthetic paste.
+        activeGlobalTarget = safariApp
+        let globalAllowedExp = expectation(description: "global shortcut paste succeeds when focus stays")
+        PasteActionController.executeGlobalShortcutPaste(
+            kind: .plainText,
+            host: host,
+            pasteSpec: (keyCode: 9, flags: .maskCommand),
+            permissionChecker: perAppChecker,
+            keystrokeDispatcher: globalSpy,
+            frontmostApplicationProvider: { activeGlobalTarget },
+            waitForModifiersRelease: {},
+            onBeforeSendKeystroke: { globalSuppressCount += 1 },
+            onComplete: { result in
+                XCTAssertEqual(result, .pastedAutomatically)
+                globalAllowedExp.fulfill()
+            }
+        )
+        await fulfillment(of: [globalAllowedExp], timeout: 2.0)
+        XCTAssertEqual(globalSpy.commandVCount, 1)
+        XCTAssertEqual(globalSuppressCount, 1)
+
+        // 6. PasteActionController: enforces targetBundleIdentifier for allowed vs disallowed/nil targets.
         let controllerSpy = RecordingPasteKeystrokeDispatcher()
         let controller = PasteActionController(
             permissionChecker: perAppChecker,
@@ -959,13 +1042,16 @@ final class PastePanelProbeHost: AppHostProtocol, @unchecked Sendable {
     private var _releaseIdleMemoryCount: Int = 0
     private let nextPage: HistorySnapshot?
     private let onQueryPage: (@Sendable (HistoryQuery) -> HistorySnapshot)?
+    private let shortcutPasteOutcome: PasteWriteOutcome?
 
     init(
         nextPage: HistorySnapshot? = nil,
-        onQueryPage: (@Sendable (HistoryQuery) -> HistorySnapshot)? = nil
+        onQueryPage: (@Sendable (HistoryQuery) -> HistorySnapshot)? = nil,
+        shortcutPasteOutcome: PasteWriteOutcome? = nil
     ) {
         self.nextPage = nextPage
         self.onQueryPage = onQueryPage
+        self.shortcutPasteOutcome = shortcutPasteOutcome
     }
 
     var pastedIds: [Int64] {
@@ -1198,5 +1284,7 @@ final class PastePanelProbeHost: AppHostProtocol, @unchecked Sendable {
     func subscribeShortcuts(listener: ShortcutsListener) throws -> ShortcutsSubscriptionHandle {
         throw NSError(domain: "PastePanelProbeHost", code: 0)
     }
-    func prepareShortcutPaste(kind: ShortcutPasteKind) throws -> PasteWriteOutcome? { nil }
+    func prepareShortcutPaste(kind: ShortcutPasteKind) throws -> PasteWriteOutcome? {
+        shortcutPasteOutcome
+    }
 }

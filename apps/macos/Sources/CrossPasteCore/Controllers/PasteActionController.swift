@@ -250,6 +250,36 @@ public enum ShortcutKeyReleaseWaiter {
     }
 }
 
+/// Lightweight snapshot of the frontmost target application captured when a paste command starts
+/// and re-verified right before dispatching synthetic paste keystrokes.
+public struct FrontmostApplicationIdentity: Equatable, Sendable {
+    public let processIdentifier: pid_t
+    public let bundleIdentifier: String?
+
+    public init(processIdentifier: pid_t, bundleIdentifier: String?) {
+        self.processIdentifier = processIdentifier
+        self.bundleIdentifier = bundleIdentifier
+    }
+
+    @MainActor
+    public static func current() -> Self? {
+        guard let app = NSWorkspace.shared.frontmostApplication, !app.isTerminated else {
+            return nil
+        }
+        return Self(
+            processIdentifier: app.processIdentifier,
+            bundleIdentifier: app.bundleIdentifier
+        )
+    }
+}
+
+public enum GlobalShortcutPasteResult: Equatable, Sendable {
+    case noOp
+    case pastedAutomatically
+    case copiedManualPasteRequired
+    case failed
+}
+
 public enum PasteDispatchResult: Equatable, Sendable {
     case pastedAutomatically(pasteId: Int64)
     case copiedManualPasteRequired(pasteId: Int64)
@@ -564,6 +594,80 @@ public final class PasteActionController {
     public static func openAccessibilitySettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Executes a global shortcut paste (`pastePlainText`, `pastePrimaryType`, `pasteLocalLast`,
+    /// `pasteRemoteLast`), verifying that the originally authorized frontmost target application
+    /// is still frontmost after the asynchronous clipboard write and modifier-release wait before
+    /// posting the synthetic paste keystroke.
+    public static func executeGlobalShortcutPaste(
+        kind: ShortcutPasteKind,
+        host: AppHostProtocol,
+        pasteSpec: (keyCode: CGKeyCode, flags: CGEventFlags),
+        permissionChecker: AccessibilityPermissionChecking = SystemAccessibilityChecker(),
+        keystrokeDispatcher: PasteKeystrokeDispatching = SystemPasteKeystrokeDispatcher(),
+        workQueue: DispatchQueue = ClipboardWriteQueue.shared,
+        frontmostApplicationProvider: @escaping @MainActor () -> FrontmostApplicationIdentity? = {
+            FrontmostApplicationIdentity.current()
+        },
+        waitForModifiersRelease: @escaping @Sendable () async -> Void = {
+            await ShortcutKeyReleaseWaiter.waitUntilModifiersReleased()
+        },
+        onBeforeSendKeystroke: (@MainActor () -> Void)? = nil,
+        onComplete: @escaping @MainActor (GlobalShortcutPasteResult) -> Void
+    ) {
+        let initialTarget = frontmostApplicationProvider()
+
+        workQueue.async {
+            do {
+                let outcome = try host.prepareShortcutPaste(kind: kind)
+                guard let outcome, outcome.writtenToClipboard else {
+                    Task { @MainActor in
+                        onComplete(.noOp)
+                    }
+                    return
+                }
+
+                let isTrusted: Bool
+                if let initialTarget {
+                    isTrusted = permissionChecker.isAccessibilityTrusted(
+                        forTargetBundleIdentifier: initialTarget.bundleIdentifier
+                    )
+                } else {
+                    isTrusted = false
+                }
+
+                Task { @MainActor in
+                    guard outcome.readyToPaste, isTrusted, let initialTarget else {
+                        onComplete(.copiedManualPasteRequired)
+                        return
+                    }
+
+                    // Wait for the user's held shortcut modifiers to release before injecting
+                    // the paste keystroke (matching Kotlin `awaitShortcutReleased`).
+                    await waitForModifiersRelease()
+
+                    // Re-verify that the same authorized target app is still frontmost right
+                    // before posting synthetic keystrokes so focus changes during clipboard write
+                    // or modifier release degrade cleanly to manual paste.
+                    guard frontmostApplicationProvider() == initialTarget else {
+                        onComplete(.copiedManualPasteRequired)
+                        return
+                    }
+
+                    onBeforeSendKeystroke?()
+                    keystrokeDispatcher.sendPasteKeystroke(
+                        keyCode: pasteSpec.keyCode,
+                        flags: pasteSpec.flags
+                    )
+                    onComplete(.pastedAutomatically)
+                }
+            } catch {
+                Task { @MainActor in
+                    onComplete(.failed)
+                }
+            }
         }
     }
 }

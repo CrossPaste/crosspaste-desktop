@@ -37,7 +37,7 @@ public final class PastePanelStore: ObservableObject {
     private let notificationStore: NotificationStore?
     private let permissionChecker: AccessibilityPermissionChecking
     private let keystrokeDispatcher: PasteKeystrokeDispatching
-    private let frontmostBundleIdentifierProvider: @MainActor () -> String?
+    private let frontmostApplicationProvider: @MainActor () -> FrontmostApplicationIdentity?
     private let pageSize: UInt32
     private let repeatPressGuardNanoseconds: UInt64
 
@@ -67,8 +67,8 @@ public final class PastePanelStore: ObservableObject {
         notificationStore: NotificationStore? = nil,
         permissionChecker: AccessibilityPermissionChecking = SystemAccessibilityChecker(),
         keystrokeDispatcher: PasteKeystrokeDispatching = SystemPasteKeystrokeDispatcher(),
-        frontmostBundleIdentifierProvider: @escaping @MainActor () -> String? = {
-            NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        frontmostApplicationProvider: @escaping @MainActor () -> FrontmostApplicationIdentity? = {
+            FrontmostApplicationIdentity.current()
         },
         pageSize: UInt32 = PastePanelMetrics.pageSize,
         repeatPressGuardNanoseconds: UInt64 = PastePanelMetrics.repeatPressGuardNanoseconds,
@@ -78,7 +78,7 @@ public final class PastePanelStore: ObservableObject {
         self.notificationStore = notificationStore
         self.permissionChecker = permissionChecker
         self.keystrokeDispatcher = keystrokeDispatcher
-        self.frontmostBundleIdentifierProvider = frontmostBundleIdentifierProvider
+        self.frontmostApplicationProvider = frontmostApplicationProvider
         self.pageSize = max(1, pageSize)
         self.repeatPressGuardNanoseconds = repeatPressGuardNanoseconds
         self.workQueue = workQueue
@@ -234,18 +234,24 @@ public final class PastePanelStore: ObservableObject {
         let guardNs = repeatPressGuardNanoseconds
         let checker = permissionChecker
         let dispatcher = keystrokeDispatcher
-        let targetBundleIdentifier = frontmostBundleIdentifierProvider()
+        let initialTarget = frontmostApplicationProvider()
         let shortcut = pasteShortcutProvider?()
             ?? (keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand, display: "⌘V")
 
         workQueue.async { [weak self] in
             do {
                 let outcome = try host.pasteSelected(pasteId: pasteId, mode: .default)
-                let canAutoPaste = outcome.writtenToClipboard
-                    && outcome.readyToPaste
-                    && checker.isAccessibilityTrusted(
-                        forTargetBundleIdentifier: targetBundleIdentifier
+                let targetTrusted: Bool
+                if let initialTarget {
+                    targetTrusted = checker.isAccessibilityTrusted(
+                        forTargetBundleIdentifier: initialTarget.bundleIdentifier
                     )
+                } else {
+                    targetTrusted = false
+                }
+                let canAutoPasteInitially = outcome.writtenToClipboard
+                    && outcome.readyToPaste
+                    && targetTrusted
 
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -255,8 +261,13 @@ public final class PastePanelStore: ObservableObject {
                         return
                     }
 
+                    // Re-verify that the same authorized target app is still frontmost right
+                    // before injecting synthetic paste keystrokes.
+                    let stillSameTarget = initialTarget != nil
+                        && self.frontmostApplicationProvider() == initialTarget
+
                     let result: PastePanelPasteOutcome
-                    if canAutoPaste {
+                    if canAutoPasteInitially && stillSameTarget {
                         self.onBeforeSendPasteKeystroke?()
                         dispatcher.sendPasteKeystroke(
                             keyCode: shortcut.keyCode,
