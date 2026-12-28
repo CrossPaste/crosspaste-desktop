@@ -197,6 +197,10 @@ pub trait RemoteIngestGuard: Send + Sync {
     /// via R2 cloud blob download. MUST NOT be called when a receive was suppressed by tombstone
     /// or duplicate `LOADED` `pasteUuid`.
     fn on_lan_file_receive_failed(&self, _local_paste_id: i64, _paste_uuid: Option<&str>) {}
+
+    /// Invoked right before an accepted cloud non-file item is written to the system clipboard
+    /// so slower in-flight R2 blob downloads from older `seq` values cannot overwrite it.
+    fn on_cloud_clipboard_write(&self, _origin: &RemoteOrigin) {}
 }
 
 /// Default Phase 0 guard that allows every incoming remote item.
@@ -471,6 +475,9 @@ impl RemotePasteIngest {
         if let Some(local_paste_id) = local_id {
             if has_url_item && let Some(open_graph) = &self.open_graph {
                 open_graph.enqueue_open_graph(local_paste_id);
+            }
+            if write_to_pasteboard {
+                self.guard.on_cloud_clipboard_write(&origin);
             }
             if let Some(pasteboard) = &self.pasteboard
                 && let Some(mut stored) = clipboard_paste

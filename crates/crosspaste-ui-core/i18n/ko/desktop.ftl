@@ -252,6 +252,7 @@ close = 닫기
 cloud_quota_exceeded = 클라우드 동기화 할당량에 도달했습니다. 클라우드 저장 공간을 비우거나 나중에 다시 시도하세요.
 cloud_subscription_required = 클라우드 동기화를 사용하려면 활성화된 CrossPaste Cloud 구독이 필요합니다.
 cloud_limit_content_too_large = 콘텐츠가 클라우드 동기화 제한(2 MB)을 초과합니다.
+cloud_limit_edited_inline_too_large = 이미 동기화된 항목의 편집 내용이 64 KB 인라인 클라우드 동기화 제한을 초과합니다. 새 항목으로 복사하여 동기화하세요.
 cloud_limit_image_too_large = 이미지가 클라우드 동기화 제한(25 MB)을 초과합니다.
 cloud_limit_file_too_large = 파일이 클라우드 동기화 제한(100 MB)을 초과합니다.
 cloud_limit_folder_exceeded = 폴더를 클라우드로 동기화할 수 없습니다(100 MB 이하, 최대 200개 파일, 심볼릭 링크 제외).

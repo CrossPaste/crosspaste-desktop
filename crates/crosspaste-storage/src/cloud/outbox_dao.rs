@@ -65,6 +65,15 @@ impl CloudOutboxStatus {
     }
 }
 
+/// Metadata for a cancelled non-`DELETE` cloud outbox row returned atomically by cancel operations
+/// so callers can clean up on-disk upload checkpoints scoped strictly to the cancelled row ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelledCloudOutboxEntry {
+    pub id: i64,
+    pub account_id: String,
+    pub paste_uuid: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloudOutboxEntry {
     pub id: i64,
@@ -242,6 +251,45 @@ impl SqlCloudOutboxDao {
         Ok(changed > 0)
     }
 
+    /// Requeues an in-flight entry back to `PENDING` while transitioning its `operation`
+    /// (for example switching an `UPSERT` to `PATCH_MANIFEST` after `/complete` succeeded and
+    /// only the post-complete recipient-scope `PATCH` needs to be retried).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_retry_with_operation(
+        &self,
+        id: i64,
+        expected_version: i64,
+        operation: CloudOutboxOperation,
+        attempt_count: i32,
+        next_attempt_at: i64,
+        last_error: Option<&str>,
+        updated_at: i64,
+    ) -> Result<bool> {
+        let changed = self.database.write_connection().execute(
+            "UPDATE CloudOutboxEntity
+             SET operation = ?1,
+                 status = 'PENDING',
+                 attemptCount = ?2,
+                 nextAttemptAt = ?3,
+                 lastError = ?4,
+                 version = version + 1,
+                 updatedAt = ?5
+             WHERE id = ?6
+               AND status = 'IN_FLIGHT'
+               AND version = ?7",
+            params![
+                operation.wire_value(),
+                attempt_count.max(0),
+                next_attempt_at,
+                last_error,
+                updated_at,
+                id,
+                expected_version,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn mark_failed(
         &self,
         id: i64,
@@ -309,19 +357,43 @@ impl SqlCloudOutboxDao {
     /// content edit so stale pre-edit recipients are not merged on a subsequent retarget).
     /// Existing `DELETE` rows are preserved.
     pub fn cancel_non_delete(&self, account_id: &str, paste_uuid: &str) -> Result<bool> {
+        Ok(self
+            .cancel_non_delete_returning(account_id, paste_uuid)?
+            .is_some())
+    }
+
+    /// Like [`Self::cancel_non_delete`], returning the cancelled row metadata so callers can clean
+    /// up on-disk upload checkpoints strictly matching the cancelled row ID.
+    pub fn cancel_non_delete_returning(
+        &self,
+        account_id: &str,
+        paste_uuid: &str,
+    ) -> Result<Option<CancelledCloudOutboxEntry>> {
         require_non_blank(account_id, "account_id")?;
         require_non_blank(paste_uuid, "paste_uuid")?;
         let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
-        let changed = tx.execute(
-            "DELETE FROM CloudOutboxEntity
-             WHERE accountId = ?1
-               AND pasteUuid = ?2
-               AND operation != 'DELETE'",
-            params![account_id, paste_uuid],
-        )?;
+        let cancelled = tx
+            .query_row(
+                "SELECT id, accountId, pasteUuid FROM CloudOutboxEntity
+                 WHERE accountId = ?1
+                   AND pasteUuid = ?2
+                   AND operation != 'DELETE'",
+                params![account_id, paste_uuid],
+                |row| {
+                    Ok(CancelledCloudOutboxEntry {
+                        id: row.get(0)?,
+                        account_id: row.get(1)?,
+                        paste_uuid: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(ref entry) = cancelled {
+            tx.execute("DELETE FROM CloudOutboxEntity WHERE id = ?1", [entry.id])?;
+        }
         tx.commit()?;
-        Ok(changed > 0)
+        Ok(cancelled)
     }
 
     /// Deletes all non-`DELETE` outbox rows (`UPSERT` / `PATCH_MANIFEST`) matching `paste_uuid`
@@ -335,36 +407,72 @@ impl SqlCloudOutboxDao {
         paste_uuid: Option<&str>,
         local_paste_id: Option<i64>,
     ) -> Result<usize> {
+        Ok(self
+            .cancel_non_delete_for_paste_all_accounts_returning(paste_uuid, local_paste_id)?
+            .len())
+    }
+
+    /// Like [`Self::cancel_non_delete_for_paste_all_accounts`], returning each cancelled row's
+    /// `(id, account_id, paste_uuid)` so callers can clean up matching on-disk upload checkpoints
+    /// without touching newer replacement uploads.
+    pub fn cancel_non_delete_for_paste_all_accounts_returning(
+        &self,
+        paste_uuid: Option<&str>,
+        local_paste_id: Option<i64>,
+    ) -> Result<Vec<CancelledCloudOutboxEntry>> {
         let trimmed_uuid = paste_uuid.map(str::trim).filter(|s| !s.is_empty());
         let valid_local_id = local_paste_id.filter(|&id| id > 0);
         if trimmed_uuid.is_none() && valid_local_id.is_none() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let mut conn = self.database.write_connection();
         let tx = immediate(&mut conn)?;
-        let changed = match (trimmed_uuid, valid_local_id) {
-            (Some(uuid), Some(local_id)) => tx.execute(
-                "DELETE FROM CloudOutboxEntity
-                 WHERE operation != 'DELETE'
-                   AND (pasteUuid = ?1 OR localPasteId = ?2)",
-                params![uuid, local_id],
-            )?,
-            (Some(uuid), None) => tx.execute(
-                "DELETE FROM CloudOutboxEntity
-                 WHERE operation != 'DELETE'
-                   AND pasteUuid = ?1",
-                [uuid],
-            )?,
-            (None, Some(local_id)) => tx.execute(
-                "DELETE FROM CloudOutboxEntity
-                 WHERE operation != 'DELETE'
-                   AND localPasteId = ?1",
-                [local_id],
-            )?,
-            (None, None) => 0,
+        let map_row = |row: &rusqlite::Row<'_>| -> Result<CancelledCloudOutboxEntry> {
+            Ok(CancelledCloudOutboxEntry {
+                id: row.get(0)?,
+                account_id: row.get(1)?,
+                paste_uuid: row.get(2)?,
+            })
         };
+        let cancelled = match (trimmed_uuid, valid_local_id) {
+            (Some(uuid), Some(local_id)) => {
+                let mut stmt = tx.prepare(
+                    "SELECT id, accountId, pasteUuid FROM CloudOutboxEntity
+                     WHERE operation != 'DELETE'
+                       AND (pasteUuid = ?1 OR localPasteId = ?2)",
+                )?;
+                let res = stmt
+                    .query_map(params![uuid, local_id], map_row)?
+                    .collect::<Result<Vec<_>>>();
+                res?
+            }
+            (Some(uuid), None) => {
+                let mut stmt = tx.prepare(
+                    "SELECT id, accountId, pasteUuid FROM CloudOutboxEntity
+                     WHERE operation != 'DELETE'
+                       AND pasteUuid = ?1",
+                )?;
+                let res = stmt.query_map([uuid], map_row)?.collect::<Result<Vec<_>>>();
+                res?
+            }
+            (None, Some(local_id)) => {
+                let mut stmt = tx.prepare(
+                    "SELECT id, accountId, pasteUuid FROM CloudOutboxEntity
+                     WHERE operation != 'DELETE'
+                       AND localPasteId = ?1",
+                )?;
+                let res = stmt
+                    .query_map([local_id], map_row)?
+                    .collect::<Result<Vec<_>>>();
+                res?
+            }
+            (None, None) => Vec::new(),
+        };
+        for entry in &cancelled {
+            tx.execute("DELETE FROM CloudOutboxEntity WHERE id = ?1", [entry.id])?;
+        }
         tx.commit()?;
-        Ok(changed)
+        Ok(cancelled)
     }
 
     pub fn delete_by_id(&self, id: i64) -> Result<()> {

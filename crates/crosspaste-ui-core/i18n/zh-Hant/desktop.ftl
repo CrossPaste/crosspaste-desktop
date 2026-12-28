@@ -252,6 +252,7 @@ close = 關閉
 cloud_quota_exceeded = 雲端同步配額已滿，請清理雲端空間或稍後重試。
 cloud_subscription_required = 雲端同步需要有效的 CrossPaste Cloud 訂閱。
 cloud_limit_content_too_large = 內容超過 2 MB 雲端同步上限。
+cloud_limit_edited_inline_too_large = 已同步項目的編輯內容超過 64 KB 內嵌雲端同步上限，請將其作為新內容複製以同步。
 cloud_limit_image_too_large = 圖片超過 25 MB 雲端同步上限。
 cloud_limit_file_too_large = 檔案超過 100 MB 雲端同步上限。
 cloud_limit_folder_exceeded = 資料夾無法透過雲端同步（須不超過 100 MB、200 個檔案，且不包含符號連結）。

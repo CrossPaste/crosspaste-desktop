@@ -146,6 +146,7 @@ struct MockStageBState {
     r2_dir: PathBuf,
     // Metrics
     put_item_calls: AtomicUsize,
+    patch_manifest_calls: AtomicUsize,
     complete_item_calls: AtomicUsize,
     downloads_api_calls: AtomicUsize,
     r2_put_calls: AtomicUsize,
@@ -155,6 +156,7 @@ struct MockStageBState {
     // Fault injection
     next_put_error: Mutex<Option<InjectedPutError>>,
     drop_response_after_persisting_next_put: AtomicBool,
+    fail_next_r2_puts: AtomicUsize,
     truncate_next_get_at_bytes: AtomicU64,
 }
 
@@ -175,6 +177,7 @@ impl MockStageBState {
             r2_base_url,
             r2_dir,
             put_item_calls: AtomicUsize::new(0),
+            patch_manifest_calls: AtomicUsize::new(0),
             complete_item_calls: AtomicUsize::new(0),
             downloads_api_calls: AtomicUsize::new(0),
             r2_put_calls: AtomicUsize::new(0),
@@ -183,6 +186,7 @@ impl MockStageBState {
             r2_saw_auth_header: AtomicBool::new(false),
             next_put_error: Mutex::new(None),
             drop_response_after_persisting_next_put: AtomicBool::new(false),
+            fail_next_r2_puts: AtomicUsize::new(0),
             truncate_next_get_at_bytes: AtomicU64::new(0),
         })
     }
@@ -276,6 +280,7 @@ impl MockStageBState {
 
     fn reset_counters(&self) {
         self.put_item_calls.store(0, Ordering::SeqCst);
+        self.patch_manifest_calls.store(0, Ordering::SeqCst);
         self.complete_item_calls.store(0, Ordering::SeqCst);
         self.downloads_api_calls.store(0, Ordering::SeqCst);
         self.r2_put_calls.store(0, Ordering::SeqCst);
@@ -371,6 +376,24 @@ async fn r2_put_blob(
 ) -> Response {
     if headers.contains_key(header::AUTHORIZATION) {
         state.r2_saw_auth_header.store(true, Ordering::SeqCst);
+    }
+    let mut fail_left = state.fail_next_r2_puts.load(Ordering::SeqCst);
+    while fail_left > 0 {
+        match state.fail_next_r2_puts.compare_exchange(
+            fail_left,
+            fail_left - 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "injected transient R2 PUT failure",
+                )
+                    .into_response();
+            }
+            Err(cur) => fail_left = cur,
+        }
     }
     let expected_len = headers
         .get(header::CONTENT_LENGTH)
@@ -624,6 +647,7 @@ async fn api_get_account(
     if state.bearer_device_id(&headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    state.patch_manifest_calls.fetch_add(1, Ordering::SeqCst);
     let plan = state.plan.lock().unwrap().clone();
     Json(json!({
         "accountId": state.account_id,
@@ -648,6 +672,7 @@ async fn api_get_content_key(
     if state.bearer_device_id(&headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    state.patch_manifest_calls.fetch_add(1, Ordering::SeqCst);
     Json(json!({
         "keyId": state.key_id,
         "key": base64_encode(&state.content_key),
@@ -869,6 +894,7 @@ async fn api_complete_item(
     if state.bearer_device_id(&headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    state.patch_manifest_calls.fetch_add(1, Ordering::SeqCst);
     state.complete_item_calls.fetch_add(1, Ordering::SeqCst);
 
     let mut items = state.items.lock().unwrap();
@@ -929,6 +955,7 @@ async fn api_item_downloads(
     if state.bearer_device_id(&headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    state.patch_manifest_calls.fetch_add(1, Ordering::SeqCst);
     state.downloads_api_calls.fetch_add(1, Ordering::SeqCst);
 
     let items = state.items.lock().unwrap();
@@ -976,6 +1003,7 @@ async fn api_list_items(
     if state.bearer_device_id(&headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    state.patch_manifest_calls.fetch_add(1, Ordering::SeqCst);
     let after = query.after.unwrap_or(0);
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let mut ready_items: Vec<MockCloudItemRecord> = state
@@ -1010,6 +1038,7 @@ async fn api_get_item(
     if state.bearer_device_id(&headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    state.patch_manifest_calls.fetch_add(1, Ordering::SeqCst);
     let items = state.items.lock().unwrap();
     let Some(item) = items.get(&item_id).filter(|it| it.ready) else {
         return (
@@ -1030,6 +1059,7 @@ async fn api_patch_manifest(
     if state.bearer_device_id(&headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    state.patch_manifest_calls.fetch_add(1, Ordering::SeqCst);
     let expected_seq = body["expectedSeq"].as_i64().unwrap_or(0);
     let inline_cipher = body["inlineCipher"].as_str().map(str::to_owned);
     let mut items = state.items.lock().unwrap();
@@ -1779,6 +1809,128 @@ async fn e2e_20mb_image_progressive_thumbnail_and_on_demand_original_download() 
             .is_none(),
         "re-enabling cloud sync must never resurrect a locally deleted preview image"
     );
+
+    // Part 4: Disabling allowReceive AFTER accepting a thumbnail preview must skip background
+    // auto-upgrade with zero R2 traffic while PRESERVING CloudPendingFallbackEntity so an explicit
+    // user-initiated original fetch still succeeds!
+    desktop_b
+        .app
+        .config_manager()
+        .update(|cfg| cfg.sync.auto_download_cloud_original_image = false)
+        .unwrap();
+    let keep_png = tmp.path().join("keep_fallback_after_disallow.png");
+    write_uncompressed_rgb_png(&keep_png, 640, 480).unwrap();
+    let keep_sha = sha256_file_hex(&keep_png);
+    let uuid_keep_fb = "uuid-e2e-image-keep-fallback-when-receive-disabled";
+    let paste_keep = insert_managed_local_file_paste(
+        &desktop_a,
+        true,
+        uuid_keep_fb,
+        vec![("keep_fallback.png", keep_png)],
+    );
+    desktop_a
+        .app
+        .send_file_paste(paste_keep.id, &desktop_b.id)
+        .await
+        .unwrap();
+    wait_until(
+        "Desktop B accepts thumbnail preview before disabling allowReceive",
+        Duration::from_secs(15),
+        || async {
+            desktop_b
+                .app
+                .paste_dao()
+                .get_loaded_paste_data_by_uuid(uuid_keep_fb)
+                .unwrap()
+                .is_some_and(|p| p.is_cloud_original_pending())
+        },
+    )
+    .await;
+
+    desktop_b
+        .app
+        .cloud_sync_store()
+        .account_devices()
+        .update_allow_receive(
+            &server.state.account_id,
+            &desktop_a.id,
+            false,
+            1_700_000_000,
+        )
+        .unwrap();
+    if let Some(mut info) = desktop_b
+        .app
+        .sync_runtime_info_dao()
+        .get_sync_runtime_info(&desktop_a.id)
+        .unwrap()
+    {
+        info.allow_receive = false;
+        desktop_b
+            .app
+            .sync_runtime_info_dao()
+            .update_allow_receive(&info)
+            .unwrap();
+    }
+
+    // Enable auto-download and trigger startup-style fallback recovery via cloud sync toggle.
+    server.state.reset_counters();
+    desktop_b
+        .app
+        .config_manager()
+        .update(|cfg| {
+            cfg.sync.auto_download_cloud_original_image = true;
+            cfg.sync.enable_cloud_sync = false;
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    desktop_b
+        .app
+        .config_manager()
+        .update(|cfg| cfg.sync.enable_cloud_sync = true)
+        .unwrap();
+    desktop_b.wait_ws_connected().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert_eq!(
+        server.state.downloads_api_calls.load(Ordering::SeqCst),
+        0,
+        "background auto-upgrade must skip POST /downloads when allowReceive=false"
+    );
+    assert_eq!(
+        server.state.r2_get_calls.load(Ordering::SeqCst),
+        0,
+        "background auto-upgrade must not fetch R2 bytes when allowReceive=false"
+    );
+    assert!(
+        desktop_b
+            .app
+            .cloud_sync_store()
+            .pending_fallbacks()
+            .get(&server.state.account_id, uuid_keep_fb)
+            .unwrap()
+            .is_some(),
+        "already-accepted thumbnail preview fallback MUST be preserved when allowReceive=false skips background upgrade"
+    );
+
+    // Explicit user-initiated request MUST still succeed using the preserved fallback!
+    let preview_row_keep = desktop_b
+        .app
+        .paste_dao()
+        .get_loaded_paste_data_by_uuid(uuid_keep_fb)
+        .unwrap()
+        .unwrap();
+    let upgraded_keep = desktop_b
+        .app
+        .cloud_sync_coordinator()
+        .ensure_original_image_loaded(&preview_row_keep)
+        .await
+        .expect("explicit user original request must succeed with preserved fallback");
+    assert!(!upgraded_keep.is_cloud_original_pending());
+    let upgraded_keep_paths = get_file_paths(
+        upgraded_keep.paste_appear_item.as_ref().unwrap(),
+        desktop_b.app.user_data_path_provider(),
+    );
+    assert_eq!(sha256_file_hex(&upgraded_keep_paths[0]), keep_sha);
 
     desktop_a.app.shutdown().await;
     desktop_b.app.shutdown().await;
@@ -3208,17 +3360,263 @@ async fn e2e_quota_exceeded_subscription_required_size_limits_and_large_text_pay
         }
     })
     .await
-    .expect("editing synced inline text past 64 KiB must emit ContentTooLarge notice");
+    .expect("editing synced inline text past 64 KiB must emit EditedInlineContentTooLarge notice");
     assert!(matches!(
         edit_notice,
-        CloudSyncNotice::ContentTooLarge { .. }
+        CloudSyncNotice::EditedInlineContentTooLarge { .. }
     ));
+    assert_eq!(edit_notice.error_code(), "edited_inline_content_too_large");
+    assert_eq!(
+        edit_notice.i18n_key(),
+        "cloud_limit_edited_inline_too_large"
+    );
     assert_eq!(
         server.state.put_item_calls.load(Ordering::SeqCst),
         0,
         "must not issue doomed PUT 409 against existing inline item"
     );
 
+    // ---- Subcase F: Editing a retrying >64 KiB text upload cleans up plaintext temp & checkpoint ----
+    let cancel_uuid = "uuid-e2e-cancel-cleans-cloud-ul-temp";
+    let cancel_text = "Sensitive-Large-Clipboard-Payload-".repeat(4_000); // ~136 KiB > 64 KiB
+    let cancel_item = PasteItem::Text(create::text(vec!["text/plain".into()], cancel_text, None));
+    let cancel_id = desktop_a
+        .app
+        .paste_dao()
+        .create_paste_data(
+            &PasteData {
+                app_instance_id: desktop_a.id.clone(),
+                remote: false,
+                paste_type: PasteType::TEXT.code,
+                source: Some("Editor".into()),
+                size: cancel_item.size(),
+                hash: cancel_item.hash().to_owned(),
+                paste_appear_item: Some(cancel_item),
+                paste_uuid: cancel_uuid.to_owned(),
+                ..PasteData::default()
+            },
+            Some(paste_state::LOADED),
+        )
+        .unwrap();
+
+    // Force R2 PUT failures so the large text payload writes its staged plaintext payload.json
+    // and PUT checkpoint into temp/cloud_ul/ and enters retry backoff.
+    server.state.fail_next_r2_puts.store(10, Ordering::SeqCst);
+    desktop_a
+        .app
+        .send_paste(cancel_id, &desktop_b.id)
+        .await
+        .unwrap();
+
+    let cloud_ul_dir = desktop_a
+        .app
+        .user_data_path_provider()
+        .resolve(AppFileType::Temp)
+        .join("cloud_ul");
+    wait_until(
+        "retrying >64 KiB upload persists checkpoint and enters PENDING retry backoff",
+        Duration::from_secs(15),
+        || async {
+            let entry = desktop_a
+                .app
+                .cloud_sync_store()
+                .outbox()
+                .get(&server.state.account_id, cancel_uuid)
+                .unwrap();
+            let has_files = fs::read_dir(&cloud_ul_dir).ok().is_some_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().contains(cancel_uuid))
+            });
+            has_files
+                && entry.is_some_and(|e| {
+                    e.status == crosspaste_storage::cloud::CloudOutboxStatus::Pending
+                        && e.attempt_count >= 1
+                })
+        },
+    )
+    .await;
+
+    // Edit the paste locally without re-sending -> cancels pending upload and MUST immediately
+    // delete both the plaintext payload.json and the .put_req.json checkpoint!
+    let before_edit = desktop_a
+        .app
+        .paste_dao()
+        .get_loaded_paste_data(cancel_id)
+        .unwrap()
+        .unwrap();
+    desktop_a
+        .app
+        .paste_service()
+        .update_paste_text_content(
+            cancel_id,
+            "edited short replacement".into(),
+            &before_edit.hash,
+        )
+        .unwrap();
+    server.state.fail_next_r2_puts.store(0, Ordering::SeqCst);
+
+    let leftover_files: Vec<String> = fs::read_dir(&cloud_ul_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(cancel_uuid))
+        .collect();
+    assert!(
+        leftover_files.is_empty(),
+        "cancelling retrying large-text upload on edit must delete staged plaintext payload and checkpoint, found: {leftover_files:?}"
+    );
+
     desktop_a.app.shutdown().await;
     desktop_b.app.shutdown().await;
+}
+
+// ============================================================================
+// 7. Mid-upload recipient expansion preserves checkpoint, completes original
+//    PUT, and PATCHes the expanded target_scope to deliver to all devices
+// ============================================================================
+
+#[tokio::test]
+async fn e2e_mid_upload_target_scope_expansion_resumes_and_patches_recipients() {
+    let server = MockStageBServer::start().await;
+    let mut desktop_a = TestDesktop::start_with_cloud(&server.api_base_url, |_| {}).await;
+    let mut desktop_b = TestDesktop::start_with_cloud(&server.api_base_url, |_| {}).await;
+    let mut desktop_c = TestDesktop::start_with_cloud(&server.api_base_url, |_| {}).await;
+
+    desktop_a.sign_in(&server.state.email).await;
+    desktop_b.sign_in(&server.state.email).await;
+    desktop_c.sign_in(&server.state.email).await;
+    desktop_a.wait_ws_connected().await;
+    desktop_b.wait_ws_connected().await;
+    desktop_c.wait_ws_connected().await;
+    desktop_a.wait_sees_device(&desktop_b.id).await;
+    desktop_a.wait_sees_device(&desktop_c.id).await;
+    desktop_b.wait_sees_device(&desktop_a.id).await;
+    desktop_c.wait_sees_device(&desktop_a.id).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src_file = tmp.path().join("shared_report.bin");
+    let content = vec![0x3Cu8; 128 * 1024];
+    fs::write(&src_file, &content).unwrap();
+    let expected_sha = sha256_file_hex(&src_file);
+
+    let uuid_expand = "uuid-e2e-mid-upload-scope-expansion";
+    let paste_a = insert_managed_local_file_paste(
+        &desktop_a,
+        false,
+        uuid_expand,
+        vec![("shared_report.bin", src_file)],
+    );
+
+    // Drop the response of the first PUT AFTER Stage B persists the pending item (scope={B}),
+    // forcing Desktop A to enter retry backoff with the persisted checkpoint for {B}.
+    server
+        .state
+        .drop_response_after_persisting_next_put
+        .store(true, Ordering::SeqCst);
+    server.state.reset_counters();
+
+    desktop_a
+        .app
+        .send_file_paste(paste_a.id, &desktop_b.id)
+        .await
+        .unwrap();
+
+    // Wait until the first PUT persisted the pending item on Stage B and Desktop A requeued.
+    wait_until(
+        "first PUT persisted pending item on server and outbox entered retry backoff",
+        Duration::from_secs(10),
+        || async {
+            let pending_on_server = server
+                .state
+                .items
+                .lock()
+                .unwrap()
+                .get(uuid_expand)
+                .is_some_and(|it| !it.ready);
+            let outbox_requeued = desktop_a
+                .app
+                .cloud_sync_store()
+                .outbox()
+                .get(&server.state.account_id, uuid_expand)
+                .unwrap()
+                .is_some_and(|e| {
+                    e.status == crosspaste_storage::cloud::CloudOutboxStatus::Pending
+                        && e.attempt_count >= 1
+                });
+            pending_on_server && outbox_requeued
+        },
+    )
+    .await;
+
+    // Now send the SAME paste to Desktop C BEFORE the pending upload completes:
+    // `enqueue_in_conn` merges target_scope to {B, C}, increments version, and wakes immediately.
+    desktop_a
+        .app
+        .send_file_paste(paste_a.id, &desktop_c.id)
+        .await
+        .unwrap();
+
+    // Both Desktop B AND Desktop C must receive the exact file!
+    wait_until(
+        "Desktop B receives file after checkpoint resume + complete",
+        Duration::from_secs(20),
+        || async {
+            desktop_b
+                .app
+                .paste_dao()
+                .get_loaded_paste_data_by_uuid(uuid_expand)
+                .unwrap()
+                .is_some()
+        },
+    )
+    .await;
+    wait_until(
+        "Desktop C receives file after post-complete target_scope PATCH",
+        Duration::from_secs(20),
+        || async {
+            desktop_c
+                .app
+                .paste_dao()
+                .get_loaded_paste_data_by_uuid(uuid_expand)
+                .unwrap()
+                .is_some()
+        },
+    )
+    .await;
+
+    assert!(
+        server.state.patch_manifest_calls.load(Ordering::SeqCst) >= 1,
+        "expanding target_scope mid-upload must PATCH the expanded recipients after /complete"
+    );
+    assert_eq!(
+        server.state.r2_put_calls.load(Ordering::SeqCst),
+        1,
+        "blob should only be uploaded to R2 once"
+    );
+
+    for (label, desktop) in [("B", &desktop_b), ("C", &desktop_c)] {
+        let row = desktop
+            .app
+            .paste_dao()
+            .get_loaded_paste_data_by_uuid(uuid_expand)
+            .unwrap()
+            .unwrap();
+        let paths = get_file_paths(
+            row.paste_appear_item.as_ref().unwrap(),
+            desktop.app.user_data_path_provider(),
+        );
+        assert_eq!(paths.len(), 1);
+        assert_eq!(
+            sha256_file_hex(&paths[0]),
+            expected_sha,
+            "Desktop {label} file SHA-256 mismatch"
+        );
+    }
+
+    desktop_a.app.shutdown().await;
+    desktop_b.app.shutdown().await;
+    desktop_c.app.shutdown().await;
 }

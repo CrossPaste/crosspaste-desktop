@@ -252,6 +252,7 @@ close = Cerrar
 cloud_quota_exceeded = Se alcanzó la cuota de sincronización en la nube. Libera espacio en la nube o inténtalo más tarde.
 cloud_subscription_required = Se requiere una suscripción activa a CrossPaste Cloud para la sincronización en la nube.
 cloud_limit_content_too_large = El contenido supera el límite de 2 MB de sincronización en la nube.
+cloud_limit_edited_inline_too_large = El contenido editado de un elemento ya sincronizado supera el límite en línea de 64 KB de sincronización en la nube. Cópialo como un elemento nuevo para sincronizarlo.
 cloud_limit_image_too_large = La imagen supera el límite de 25 MB de sincronización en la nube.
 cloud_limit_file_too_large = El archivo supera el límite de 100 MB de sincronización en la nube.
 cloud_limit_folder_exceeded = No se puede sincronizar la carpeta en la nube (debe pesar menos de 100 MB, tener como máximo 200 archivos y no contener enlaces simbólicos).

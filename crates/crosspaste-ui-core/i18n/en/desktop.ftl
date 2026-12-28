@@ -252,6 +252,7 @@ close = Close
 cloud_quota_exceeded = Cloud sync quota reached. Free up cloud storage or try again later.
 cloud_subscription_required = An active CrossPaste Cloud subscription is required for cloud sync.
 cloud_limit_content_too_large = Content exceeds the 2 MB cloud sync limit.
+cloud_limit_edited_inline_too_large = Edited content for an already-synced item exceeds the 64 KB inline cloud sync limit. Copy it as a new item to sync.
 cloud_limit_image_too_large = Image exceeds the 25 MB cloud sync limit.
 cloud_limit_file_too_large = File exceeds the 100 MB cloud sync limit.
 cloud_limit_folder_exceeded = Folder cannot be synced via cloud (must be under 100 MB, at most 200 files, and contain no symlinks).

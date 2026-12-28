@@ -1189,23 +1189,6 @@ impl CloudListener {
             return self.finish_advance(account_id, item.seq, now).await;
         };
 
-        // Record inline seq before writing to clipboard so any slower in-flight R2 blob download
-        // from an earlier seq cannot overwrite this newer inline clipboard item when it finishes.
-        if write_clipboard && let Some(manager) = self.blob_download_manager.get() {
-            let dao = Arc::clone(&self.paste_dao);
-            let acc = account_id.to_owned();
-            let orig = origin_app_instance_id.clone();
-            let allowed =
-                tokio::task::spawn_blocking(move || dao.is_cloud_receive_allowed(&acc, &orig))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or(true);
-            if allowed {
-                manager.record_clipboard_eligible_seq(account_id, item.seq);
-            }
-        }
-
         let paste_data = PasteData {
             id: 0,
             app_instance_id: origin_app_instance_id.clone(),
@@ -1234,8 +1217,11 @@ impl CloudListener {
             .ingest_cloud_non_file(paste_data, origin, write_clipboard, relay_eligible)
             .await
         {
-            CloudIngestOutcome::Ingested { .. } => {
-                if write_clipboard && let Some(manager) = self.blob_download_manager.get() {
+            CloudIngestOutcome::Ingested { local_id } => {
+                if write_clipboard
+                    && local_id.is_some()
+                    && let Some(manager) = self.blob_download_manager.get()
+                {
                     manager.record_clipboard_eligible_seq(account_id, item.seq);
                 }
                 self.finish_advance(account_id, item.seq, now).await
@@ -3173,5 +3159,221 @@ mod tests {
             Some(PasteItem::Text(t)) if t.text == "receiver local edit of X2"
         ));
         assert_eq!(clipboard.0.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn suppressed_revision_advanced_inline_update_does_not_advance_clipboard_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_provider = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let store = Arc::new(SqlCloudSyncStore::new(db.clone()));
+        let app_info = create_app_info("app-local".into());
+        let paste_dao = Arc::new(SqlPasteDao::new(
+            app_info.clone(),
+            db.clone(),
+            path_provider.clone(),
+        ));
+        let peers_dao = Arc::new(SqlSyncRuntimeInfoDao::new(db));
+        peers_dao
+            .insert_or_update_sync_info(
+                &crosspaste_core::dto::sync::SyncInfo {
+                    app_info: create_app_info("app-remote".into()),
+                    endpoint_info: crosspaste_core::dto::sync::EndpointInfo {
+                        device_id: "dev-remote".into(),
+                        device_name: "Remote".into(),
+                        platform: Platform {
+                            name: Platform::MACOS.into(),
+                            arch: "arm64".into(),
+                            bit_mode: 64,
+                            version: "15.0".into(),
+                        },
+                        host_info_list: Vec::new(),
+                        port: 9000,
+                    },
+                },
+                None,
+            )
+            .unwrap();
+        let session = CloudSession::new(
+            app_info.clone(),
+            Arc::new(StubAccountClient),
+            CloudDeviceKey::new(Arc::new(SecureKeyPair::generate())),
+            Arc::new(MemSessionStore(Mutex::new(None))),
+            Arc::new(InMemoryCloudContentKeyStore::default()),
+        );
+        assert!(matches!(
+            session
+                .verify_email_code("u@example.com", "ch", "123456")
+                .await,
+            CloudResult::Ok(())
+        ));
+        let clipboard = Arc::new(RecordingClipboard(Mutex::new(Vec::new())));
+        let guard =
+            CloudRemoteIngestGuard::new(session.clone(), paste_dao.clone(), store.clone(), None);
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.sync.enable_auto_pull_write_clipboard = true;
+        let config_manager = Arc::new(crate::config::ConfigManager::for_user_dir(
+            dir.path(),
+            cfg.clone(),
+        ));
+        let remote_ingest = Arc::new(
+            RemotePasteIngest::new(paste_dao.clone(), peers_dao, &cfg)
+                .with_pasteboard(clipboard.clone())
+                .with_guard(guard.clone()),
+        );
+        let key = CloudContentKey::new("k1", CloudContentKey::ALGORITHM_AES_256_GCM, [5u8; 32], 10);
+
+        // Seed an already-LOADED paste with rev=1 ("same body").
+        let mut initial_item = PasteItem::Text(create::text(
+            vec!["text/plain".into()],
+            "same body".into(),
+            None,
+        ));
+        initial_item.set_content_revision(1);
+        paste_dao
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: "app-remote".into(),
+                    remote: true,
+                    paste_type: PasteType::TEXT.code,
+                    source: Some("Notes".into()),
+                    size: initial_item.size(),
+                    hash: initial_item.hash().to_owned(),
+                    paste_appear_item: Some(initial_item),
+                    paste_state: paste_state::LOADED,
+                    paste_uuid: "uuid-same-body".into(),
+                    ..PasteData::default()
+                },
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+
+        let make_inline = |seq: i64, uuid: &str, text: &str, rev: u64| {
+            let mut item =
+                PasteItem::Text(create::text(vec!["text/plain".into()], text.into(), None));
+            item.set_content_revision(rev);
+            let payload = CloudItemPayloadV1 {
+                schema_version: CloudItemPayloadV1::SCHEMA_VERSION,
+                paste_uuid: uuid.into(),
+                paste_type: PasteType::TEXT.code,
+                source: Some("Notes".into()),
+                size: item.size(),
+                hash: item.hash().to_owned(),
+                origin_create_time: 1_700_000_000_000,
+                target_scope: Some(CloudTargetScope::All),
+                appear_item: Some(item),
+                collection: PasteCollection::default(),
+                thumbnail_base64: None,
+                blobs: Vec::new(),
+            };
+            let cipher =
+                encrypt_payload_v1(key.key_bytes(), "acc-1", &payload, uuid, false).unwrap();
+            CloudItem {
+                item_id: uuid.into(),
+                seq,
+                kind: CloudItemKind::Text,
+                origin_device_id: "dev-remote".into(),
+                origin_app_instance_id: Some("app-remote".into()),
+                key_id: key.key_id.clone(),
+                cipher_size: cipher.len() as i64,
+                inline_cipher: Some(base64_encode(&cipher)),
+                blob_count: 0,
+                created_at: 1_700_000_000,
+                deleted: false,
+            }
+        };
+
+        let pages = vec![
+            // Pass 1: seq=11 has identical content ("same body") with rev=2 -> RevisionAdvanced
+            // (Suppressed, does NOT write clipboard). MUST NOT raise clipboard seq past 10!
+            CloudItemPage {
+                items: vec![make_inline(11, "uuid-same-body", "same body", 2)],
+                next_after: 11,
+                has_more: false,
+            },
+            // Pass 2: seq=12 is a genuinely new text item -> Accepted & written to clipboard.
+            // MUST raise clipboard seq to 12 so seq=10 is now superseded.
+            CloudItemPage {
+                items: vec![make_inline(12, "uuid-brand-new", "new content", 0)],
+                next_after: 12,
+                has_more: false,
+            },
+        ];
+
+        let api = ScriptedListApi::new(pages);
+        let key_mgr = Arc::new(CloudContentKeyManager::new(
+            api.clone(),
+            session.content_key_store().clone(),
+            Some(store.clone()),
+        ));
+        let link = CloudLink::new(session.clone(), api.clone(), CloudLinkConfig::default());
+        let blob_manager = crate::sync::cloud::blob_download::CloudBlobDownloadManager::new(
+            config_manager.clone(),
+            session.clone(),
+            api.clone(),
+            Arc::new(crate::account::HttpCloudBlobTransferClient::new(
+                config_manager.clone(),
+            )),
+            key_mgr.clone(),
+            store.clone(),
+            paste_dao.clone(),
+            remote_ingest.clone(),
+            path_provider.clone(),
+            Arc::new(crate::sync::cloud::state::CloudTransferStateTracker::new()),
+            None,
+            crate::sync::cloud::blob_download::CloudBlobDownloadConfig::default(),
+        );
+        guard.attach_blob_download_manager(blob_manager.clone());
+        let listener = CloudListener::with_clock(
+            app_info,
+            Platform {
+                name: Platform::MACOS.into(),
+                arch: "arm64".into(),
+                bit_mode: 64,
+                version: "15.0".into(),
+            },
+            session,
+            api,
+            link,
+            key_mgr,
+            store,
+            paste_dao.clone(),
+            remote_ingest,
+            None,
+            None,
+            CloudListenerConfig::default(),
+            Arc::new(|| 1_700_000_000_000),
+        );
+        listener.attach_blob_support(blob_manager.clone(), path_provider, config_manager);
+        // Simulate an in-flight file blob download at seq=10 already registered.
+        blob_manager.record_clipboard_eligible_seq("acc-1", 10);
+
+        // Pass 1: RevisionAdvanced inline update at seq=11 is suppressed (no clipboard write).
+        assert_eq!(listener.catch_up_once("acc-1", true).await, 1);
+        assert_eq!(
+            paste_dao
+                .get_loaded_paste_data_by_uuid("uuid-same-body")
+                .unwrap()
+                .unwrap()
+                .content_revision(),
+            2,
+            "Pass 1 must actually decrypt and advance revision via RevisionAdvanced"
+        );
+        assert!(
+            clipboard.0.lock().unwrap().is_empty(),
+            "RevisionAdvanced update must not write to clipboard"
+        );
+        assert!(
+            blob_manager.is_still_latest_for_clipboard("acc-1", 10),
+            "suppressed RevisionAdvanced update at seq=11 must NOT supersede in-flight seq=10"
+        );
+
+        // Pass 2: Genuinely accepted inline item at seq=12 writes to clipboard and advances seq.
+        assert_eq!(listener.catch_up_once("acc-1", true).await, 1);
+        assert_eq!(clipboard.0.lock().unwrap().len(), 1);
+        assert!(
+            !blob_manager.is_still_latest_for_clipboard("acc-1", 10),
+            "accepted clipboard write at seq=12 must supersede older in-flight seq=10"
+        );
     }
 }

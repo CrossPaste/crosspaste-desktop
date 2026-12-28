@@ -301,11 +301,12 @@ where
         let local_rev = local_snapshot
             .and_then(|s| s.appear_item.as_ref())
             .map_or(0, PasteItem::content_revision);
+        let rev_changed = current_payload.appear_item.is_some() && local_rev > current_rev;
         let content_changed = local_snapshot.is_some_and(|local| {
             current_payload.paste_type != local.paste_type
                 || current_payload.hash != local.hash
                 || html_bg_changed
-                || local_rev > current_rev
+                || rev_changed
         });
         let merged_payload = if content_changed {
             let mut next = local_snapshot

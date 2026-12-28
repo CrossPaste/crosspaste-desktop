@@ -252,6 +252,7 @@ close = 閉じる
 cloud_quota_exceeded = クラウド同期の容量上限に達しました。クラウド容量を空けるか、後でもう一度お試しください。
 cloud_subscription_required = クラウド同期には有効な CrossPaste Cloud サブスクリプションが必要です。
 cloud_limit_content_too_large = コンテンツがクラウド同期の上限（2 MB）を超えています。
+cloud_limit_edited_inline_too_large = 同期済み項目の編集内容が 64 KB のインラインクラウド同期上限を超えています。新しい項目としてコピーして同期してください。
 cloud_limit_image_too_large = 画像がクラウド同期の上限（25 MB）を超えています。
 cloud_limit_file_too_large = ファイルがクラウド同期の上限（100 MB）を超えています。
 cloud_limit_folder_exceeded = フォルダをクラウド同期できません（100 MB 以下、最大 200 ファイル、シンボリックリンク不可）。

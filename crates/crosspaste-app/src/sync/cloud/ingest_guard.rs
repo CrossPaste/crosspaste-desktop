@@ -145,4 +145,14 @@ impl RemoteIngestGuard for CloudRemoteIngestGuard {
             manager.trigger_takeover_from_failed_lan_receive(local_paste_id, paste_uuid);
         }
     }
+
+    fn on_cloud_clipboard_write(&self, origin: &RemoteOrigin) {
+        if let RemoteOrigin::Cloud {
+            account_id, seq, ..
+        } = origin
+            && let Some(manager) = self.blob_download_manager.get().and_then(Weak::upgrade)
+        {
+            manager.record_clipboard_eligible_seq(account_id, *seq);
+        }
+    }
 }

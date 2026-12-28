@@ -56,6 +56,12 @@ pub enum CloudSyncNotice {
         actual_bytes: i64,
         max_bytes: i64,
     },
+    /// An in-place edit of an already-synced inline item exceeded the 64 KiB inline manifest limit.
+    EditedInlineContentTooLarge {
+        paste_uuid: String,
+        actual_bytes: i64,
+        max_bytes: i64,
+    },
     /// Image exceeded the 25 MiB cloud image ceiling (or server `quota.maxItemBytes`).
     ImageTooLarge {
         paste_uuid: String,
@@ -82,6 +88,7 @@ impl CloudSyncNotice {
             Self::QuotaExceeded { paste_uuid, .. }
             | Self::SubscriptionRequired { paste_uuid, .. }
             | Self::ContentTooLarge { paste_uuid, .. }
+            | Self::EditedInlineContentTooLarge { paste_uuid, .. }
             | Self::ImageTooLarge { paste_uuid, .. }
             | Self::FileTooLarge { paste_uuid, .. }
             | Self::FolderLimitExceeded { paste_uuid, .. } => paste_uuid,
@@ -94,6 +101,7 @@ impl CloudSyncNotice {
             Self::QuotaExceeded { .. } => "quota_exceeded",
             Self::SubscriptionRequired { .. } => "subscription_required",
             Self::ContentTooLarge { .. } => "content_too_large",
+            Self::EditedInlineContentTooLarge { .. } => "edited_inline_content_too_large",
             Self::ImageTooLarge { .. } => "image_too_large",
             Self::FileTooLarge { .. } => "file_too_large",
             Self::FolderLimitExceeded { .. } => "folder_limit_exceeded",
@@ -106,6 +114,7 @@ impl CloudSyncNotice {
             Self::QuotaExceeded { .. } => "cloud_quota_exceeded",
             Self::SubscriptionRequired { .. } => "cloud_subscription_required",
             Self::ContentTooLarge { .. } => "cloud_limit_content_too_large",
+            Self::EditedInlineContentTooLarge { .. } => "cloud_limit_edited_inline_too_large",
             Self::ImageTooLarge { .. } => "cloud_limit_image_too_large",
             Self::FileTooLarge { .. } => "cloud_limit_file_too_large",
             Self::FolderLimitExceeded { .. } => "cloud_limit_folder_exceeded",

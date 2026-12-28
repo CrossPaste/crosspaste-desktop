@@ -222,7 +222,7 @@ impl CloudBlobDownloadManager {
         }
     }
 
-    fn is_still_latest_for_clipboard(&self, account_id: &str, seq: i64) -> bool {
+    pub(crate) fn is_still_latest_for_clipboard(&self, account_id: &str, seq: i64) -> bool {
         let map = lock(&self.latest_clipboard_seq);
         let latest = map.get(account_id).copied().unwrap_or(0);
         seq >= latest
@@ -673,7 +673,12 @@ impl CloudBlobDownloadManager {
                     .and_then(Result::ok)
                     .unwrap_or(true);
             if !allowed {
-                self.delete_fallback(account_id, paste_uuid).await;
+                // Only drop the fallback for unaccepted items; preserve it for already-accepted
+                // thumbnail previews (`is_thumbnail_upgrade`) so explicit user requests or a later
+                // re-enable of `allowReceive` can still fetch the original image.
+                if !is_thumbnail_upgrade {
+                    self.delete_fallback(account_id, paste_uuid).await;
+                }
                 self.cleanup_blob_temp_files(paste_uuid);
                 return CloudBlobDownloadOutcome::SkippedByPolicy;
             }
