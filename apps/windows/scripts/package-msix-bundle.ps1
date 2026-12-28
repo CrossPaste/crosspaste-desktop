@@ -170,7 +170,7 @@ foreach ($rawPath in $MsixPaths) {
             throw "Input MSIX '$leafName' windows.startupTask must target CrossPaste.exe with EntryPoint Windows.FullTrustApplication."
         }
         $startupTask = $startupExt.SelectSingleNode("./desktop:StartupTask", $ns)
-        if ($null -eq $startupTask -or $startupTask.Attributes["TaskId"].Value -ne "CrossPasteStartupTask" -or $startupTask.Attributes["Enabled"].Value -ne "true" -or $startupTask.Attributes["DisplayName"].Value -ne "CrossPaste") {
+        if ($null -eq $startupTask -or $startupTask.Attributes["TaskId"].Value -ne "CrossPasteStartupTask" -or $startupTask.Attributes["Enabled"].Value -ne "false" -or $startupTask.Attributes["DisplayName"].Value -ne "CrossPaste") {
             throw "Input MSIX '$leafName' desktop:StartupTask attributes mismatch."
         }
         $aliasExt = $doc.SelectSingleNode("//uap3:Extension[@Category='windows.appExecutionAlias']", $ns)

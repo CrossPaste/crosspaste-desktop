@@ -262,7 +262,7 @@ function Assert-MsixArchive {
         $startupExt = $doc.SelectSingleNode("//desktop:Extension[@Category='windows.startupTask']", $ns)
         Assert-Condition ($null -ne $startupExt -and $startupExt.Attributes["Executable"].Value -eq "CrossPaste.exe" -and $startupExt.Attributes["EntryPoint"].Value -eq "Windows.FullTrustApplication") "$Label windows.startupTask must target CrossPaste.exe with EntryPoint Windows.FullTrustApplication"
         $startupTask = $startupExt.SelectSingleNode("./desktop:StartupTask", $ns)
-        Assert-Condition ($null -ne $startupTask -and $startupTask.Attributes["TaskId"].Value -eq "CrossPasteStartupTask" -and $startupTask.Attributes["Enabled"].Value -eq "true" -and $startupTask.Attributes["DisplayName"].Value -eq "CrossPaste") "$Label desktop:StartupTask attributes mismatch"
+        Assert-Condition ($null -ne $startupTask -and $startupTask.Attributes["TaskId"].Value -eq "CrossPasteStartupTask" -and $startupTask.Attributes["Enabled"].Value -eq "false" -and $startupTask.Attributes["DisplayName"].Value -eq "CrossPaste") "$Label desktop:StartupTask attributes mismatch"
         $aliasExt = $doc.SelectSingleNode("//uap3:Extension[@Category='windows.appExecutionAlias']", $ns)
         Assert-Condition ($null -ne $aliasExt -and $aliasExt.Attributes["Executable"].Value -eq "bin\crosspaste-cli.exe") "$Label execution alias must target bin\crosspaste-cli.exe"
         $aliases = @($aliasExt.SelectNodes(".//uap8:ExecutionAlias", $ns) | ForEach-Object { $_.Attributes["Alias"].Value })

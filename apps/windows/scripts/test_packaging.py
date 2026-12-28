@@ -301,7 +301,7 @@ class WindowsPackagingConfigTests(unittest.TestCase):
         startup_task = startup_ext.find("desktop:StartupTask", ns)
         self.assertIsNotNone(startup_task)
         self.assertEqual(startup_task.attrib["TaskId"], "CrossPasteStartupTask")
-        self.assertEqual(startup_task.attrib["Enabled"], "true")
+        self.assertEqual(startup_task.attrib["Enabled"], "false")
         self.assertEqual(startup_task.attrib["DisplayName"], "CrossPaste")
 
         protocol = apps[0].find("m:Extensions/uap:Extension[@Category='windows.protocol']/uap:Protocol", ns)

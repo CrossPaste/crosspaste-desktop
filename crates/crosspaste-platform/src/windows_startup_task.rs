@@ -76,13 +76,18 @@ fn map_state(state: StartupTaskState) -> StartupTaskStateKind {
     }
 }
 
-/// Returns whether the packaged MSIX `StartupTask` identified by `task_id` is currently enabled.
-pub fn is_startup_task_enabled(task_id: &str) -> io::Result<bool> {
+/// Returns the current OS state of the packaged MSIX `StartupTask` identified by `task_id`.
+pub fn query_startup_task_state(task_id: &str) -> io::Result<StartupTaskStateKind> {
     let task_id = task_id.to_owned();
     with_winrt_mta(move || {
         let task = StartupTask::GetAsync(&HSTRING::from(task_id))?.join()?;
-        Ok(map_state(task.State()?).is_enabled())
+        Ok(map_state(task.State()?))
     })
+}
+
+/// Returns whether the packaged MSIX `StartupTask` identified by `task_id` is currently enabled.
+pub fn is_startup_task_enabled(task_id: &str) -> io::Result<bool> {
+    query_startup_task_state(task_id).map(StartupTaskStateKind::is_enabled)
 }
 
 /// Attempts to enable the packaged MSIX `StartupTask` identified by `task_id`, returning the

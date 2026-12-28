@@ -54,7 +54,7 @@
           EntryPoint="Windows.FullTrustApplication">
           <desktop:StartupTask
             TaskId="CrossPasteStartupTask"
-            Enabled="true"
+            Enabled="false"
             DisplayName="CrossPaste" />
         </desktop:Extension>
         <uap:Extension Category="windows.protocol">
